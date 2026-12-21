@@ -1,4 +1,4 @@
-# Imperium-AI design documents
+# Imperium-App design documents
 
 These documents describe what Imperium will be and how it will be built. They are the
 source of truth until code exists; once code lands, each document is updated to describe the

@@ -17,7 +17,7 @@ Steps
 | 7 | Where files live | Same section | Rows "App settings and layout" (path), "Daemon settings" (path of the user config file, or "connect to imperium-core to see it") |
 | 8 | Reset app settings | Row "Reset app settings" (description names how many changed) -> "Reset" | All app settings return to defaults except the tour state and tips seen; disabled when nothing changed. No confirmation (record; suspected S-08) |
 | 9 | Reset layout | Row "Reset layout" -> "Reset" | Default panels and sizes |
-| 10 | About | Section "About" | Rows: Imperium (`v<version> - <channel>` or "browser preview"), imperium-core (`<version> - protocol x.y` or "not connected"), Tour ("Take the tour"), Source (github.com/Densetsu152637/Imperium-AI, plain text not a link: suspected S-13) |
+| 10 | About | Section "About" | Rows: Imperium (`v<version> - <channel>` or "browser preview"), imperium-core (`<version> - protocol x.y` or "not connected"), Tour ("Take the tour"), Source (github.com/Densetsu152637/Imperium-App, plain text not a link: suspected S-13) |
 | 11 | Close | Esc or the close button | Settings closes; focus returns to the opener |
 
 Settings covered here
