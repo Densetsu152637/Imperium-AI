@@ -293,6 +293,7 @@ impl DaemonState {
                 local,
                 structured: imperium_engine::ratio::lang::frame::Structured::None,
                 logprobs: false,
+                thinking_cap: false,
             },
             watch: None,
             keys,

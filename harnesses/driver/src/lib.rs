@@ -112,6 +112,7 @@ fn run_scripted(func: &str, replies: Vec<Scripted>) -> Ran {
                 local: true,
                 structured: Structured::None,
                 logprobs: false,
+                thinking_cap: false,
             },
         });
     }
