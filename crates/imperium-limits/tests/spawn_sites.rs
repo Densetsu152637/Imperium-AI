@@ -3,7 +3,8 @@
 //!
 //! Each entry pins how many production lines of a file name a process API, so a second spawn in
 //! a file that already has one changes its count and fails the test just as a spawn in a new file
-//! does. Code in a trailing `#[cfg(test)] mod`, and a module folder's `tests.rs` that its parent declares as `#[cfg(test)] mod tests;`, is not production and is not counted. An entry
+//! does. Code in a trailing `#[cfg(test)] mod`, and a module folder's `tests.rs` that its parent
+//! declares as `#[cfg(test)] mod tests;`, is not production and is not counted. An entry
 //! whose file has fewer lines than listed fails too, so the list cannot rot. Spawning through an
 //! alias (`use std::process::Command as C`) is caught by the `Command as ` marker.
 //!
@@ -37,15 +38,31 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-cli/src/pack.rs", 1, USER),
     ("crates/imperium-cli/src/remote.rs", 3, USER),
     ("crates/imperium-client/src/launch.rs", 3, USER),
-    ("crates/imperium-core/src/autofix/git_fixture.rs", 3, TEST_FIXTURE),
-    ("crates/imperium-core/src/autofix/review/parent_folder_tests.rs", 2, TEST_FIXTURE),
+    (
+        "crates/imperium-core/src/autofix/git_fixture.rs",
+        3,
+        TEST_FIXTURE,
+    ),
+    (
+        "crates/imperium-core/src/autofix/review/parent_folder_tests.rs",
+        2,
+        TEST_FIXTURE,
+    ),
     ("crates/imperium-core/src/checkpoints.rs", 1, BUILDS),
     ("crates/imperium-core/src/cloud/mod.rs", 4, ONE_SHOT),
     ("crates/imperium-core/src/extension_install.rs", 1, BUILDS),
     ("crates/imperium-core/src/files/open.rs", 1, ONE_SHOT),
-    ("crates/imperium-core/src/llama_runtime/update.rs", 1, MODELS),
+    (
+        "crates/imperium-core/src/llama_runtime/update.rs",
+        1,
+        MODELS,
+    ),
     ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
-    ("crates/imperium-core/src/rpc/caller_key_tests.rs", 2, TEST_PROCESS),
+    (
+        "crates/imperium-core/src/rpc/caller_key_tests.rs",
+        2,
+        TEST_PROCESS,
+    ),
     ("crates/imperium-core/src/review.rs", 3, BUILDS),
     ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
     ("crates/imperium-core/src/state/workspaces.rs", 4, ONE_SHOT),
@@ -55,7 +72,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-github/src/secret.rs", 1, BUILDS),
     ("crates/imperium-ipc/src/inherited_fds.rs", 3, BUILDS),
     ("crates/imperium-ipc/src/landlock_exec.rs", 2, BUILDS),
-    ("crates/imperium-ipc/src/windows/confine/spawn.rs", 3, OWN_UNIT),
+    (
+        "crates/imperium-ipc/src/windows/confine/spawn.rs",
+        3,
+        OWN_UNIT,
+    ),
     ("crates/imperium-local/src/gpu.rs", 2, ONE_SHOT),
     ("crates/imperium-local/src/gpu_profile.rs", 2, ONE_SHOT),
     ("crates/imperium-local/src/hardware.rs", 2, ONE_SHOT),
@@ -64,7 +85,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-local/src/runtime_check.rs", 1, MODELS),
     ("crates/imperium-local/src/searxng_env/runner.rs", 1, MODELS),
     ("crates/imperium-local/src/searxng_env/smoke.rs", 7, MODELS),
-    ("crates/imperium-local/src/runtime_shared/elevate.rs", 1, ELEVATED),
+    (
+        "crates/imperium-local/src/runtime_shared/elevate.rs",
+        1,
+        ELEVATED,
+    ),
     ("crates/imperium-local/src/speech.rs", 2, MODELS),
     ("crates/imperium-local/src/vllm_env/runner.rs", 3, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
@@ -76,8 +101,16 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-sandbox/src/backend.rs", 1, BUILDS),
     ("crates/imperium-sandbox/src/exec.rs", 2, BUILDS),
     ("crates/imperium-sandbox/src/linux.rs", 2, BUILDS),
-    ("crates/imperium-script-worker/src/bin/confinement_probe.rs", 1, PROBE),
-    ("crates/imperium-script-worker/src/bin/windows_probe.rs", 3, PROBE),
+    (
+        "crates/imperium-script-worker/src/bin/confinement_probe.rs",
+        1,
+        PROBE,
+    ),
+    (
+        "crates/imperium-script-worker/src/bin/windows_probe.rs",
+        3,
+        PROBE,
+    ),
     ("crates/imperium-script/src/process.rs", 2, OWN_UNIT),
     ("crates/imperium-script/src/windows/launch.rs", 2, OWN_UNIT),
     ("crates/imperium-tools/src/caps.rs", 4, BUILDS),
