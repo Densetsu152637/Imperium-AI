@@ -36,7 +36,7 @@ What it does not do:
   path grants, permission mode (`permissions.mode`) and rules, safety floor, budgets, isolation
   tier and hooks as for a terminal session. The operator-approved reference flow below is an
   explicit opt-in; it does not bypass those rules or prompts.
-- **It answers nothing on its own.** A permission request an agent raises stays pending until
+- **It answers nothing on its own.** In an ordinary session, a request stays pending until
   the caller sends `respond_permission` with an explicit decision; there is no auto-approve
   option, and the harness never calls `session.control` `set_permission_mode`. It also refuses
   to answer an `mcp_sampling` request (an MCP server asking to use the user's model, see
