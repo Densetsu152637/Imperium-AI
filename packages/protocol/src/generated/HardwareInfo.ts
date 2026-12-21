@@ -9,4 +9,16 @@ overridden: boolean,
 /**
  * Memory local models may use: free VRAM, and free RAM less the headroom.
  */
-budget_vram_bytes: number, budget_ram_bytes: number, };
+budget_vram_bytes: number, budget_ram_bytes: number, 
+/**
+ * Free space on the drive holding `models.download_dir` (the nearest folder of it that
+ * exists), when it could be read.
+ */
+download_dir_free_bytes?: number, 
+/**
+ * The budget a model to download is judged against (`models.hf_files` and
+ * `models.recommend` use exactly this): the total VRAM of the GPUs models are planned on,
+ * and the total RAM less `runtime.llamacpp.ram_headroom_mb`, not net of what is loaded.
+ * With `unified_memory` the GPU shares the RAM figure and the VRAM figure is not used.
+ */
+budget_total_vram_bytes?: number, budget_total_ram_bytes?: number, };

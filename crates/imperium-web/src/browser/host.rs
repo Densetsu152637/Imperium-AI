@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::conn::Conn;
+use super::proxy::{PreviewPorts, Proxy, ProxyConfig};
 use super::{LOAD_TIMEOUT, REQUEST_TIMEOUT, log_tail, redact};
 use crate::cdp::Pipe;
 use crate::launch::{self, Process};
@@ -68,10 +70,11 @@ impl Launcher for DirectLauncher {
 }
 
 /// What the browser is started with: the debugger on its pipe, never a port; its own profile;
-/// and WebRTC kept off the network except through a proxy, so a page cannot send UDP straight
-/// out to probe the local network or learn the machine's local addresses. The sandbox is never
-/// turned off.
-pub(crate) fn launch_args(profile_dir: &Path, headless: bool) -> Vec<OsString> {
+/// all its traffic through the daemon's proxy at `proxy`, loopback included (the bypass list
+/// `<-loopback>` removes the browser's default of going direct to loopback); and WebRTC kept
+/// off the network except through that proxy, so a page cannot send UDP straight out to probe
+/// the local network or learn the machine's local addresses. The sandbox is never turned off.
+pub(crate) fn launch_args(profile_dir: &Path, headless: bool, proxy: SocketAddr) -> Vec<OsString> {
     let mut user_data_dir = OsString::from("--user-data-dir=");
     user_data_dir.push(profile_dir.as_os_str());
     let mut args: Vec<OsString> = vec![
@@ -80,7 +83,14 @@ pub(crate) fn launch_args(profile_dir: &Path, headless: bool) -> Vec<OsString> {
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         "--window-size=1280,900".into(),
+        // Chrome and Edge read the WebRTC policy from `--webrtc-ip-handling-policy` (into the
+        // profile's `webrtc.ip_handling_policy` preference, for every context of the process);
+        // `--force-webrtc-ip-handling-policy` is read only by the old headless shell and
+        // content shell, so on its own it leaves a real browser's WebRTC free to send UDP.
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
+        format!("--proxy-server=http://{proxy}").into(),
+        "--proxy-bypass-list=<-loopback>".into(),
     ];
     if headless {
         args.push("--headless=new".into());
@@ -111,6 +121,10 @@ pub(crate) struct ProcessHost {
     profile_dir: PathBuf,
     /// The profile folder is deleted with the process (a throwaway profile).
     remove_profile: bool,
+    /// The proxy the browser's traffic goes through; it ends with the host.
+    proxy: Option<Proxy>,
+    /// The loopback ports the proxy lets the browser reach.
+    preview: PreviewPorts,
 }
 
 impl std::fmt::Debug for ProcessHost {
@@ -156,6 +170,7 @@ impl ProcessHost {
         profile_dir: &Path,
         headless: bool,
         remove_profile: bool,
+        proxy: &ProxyConfig,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(profile_dir).map_err(|error| error.to_string())?;
         // Defence in depth next to the debugger's refusal: should a download ever get through,
@@ -165,9 +180,15 @@ impl ProcessHost {
         }
         let log_path = profile_dir.join("imperium-browser.log");
         let log = File::create(&log_path).map_err(|error| error.to_string())?;
+        // Before the browser, which is told where it is: a browser whose proxy cannot start is
+        // never started, so none runs with a way out that is not checked.
+        let proxy_handle = Proxy::start(proxy)
+            .await
+            .map_err(|error| format!("could not start the browser's network proxy: {error}"))?;
         let deadline = Instant::now() + START_TIMEOUT;
+        let args = launch_args(profile_dir, headless, proxy_handle.address());
         let Launched { mut process, pipe } = launcher
-            .launch(program, &launch_args(profile_dir, headless), log)
+            .launch(program, &args, log)
             .map_err(|error| format!("could not start {}: {error}", program.display()))?;
         let conn = Conn::new(pipe, log_path.clone());
         let waited = wait_for_page(&conn, deadline, || process.exited().is_some()).await;
@@ -187,6 +208,8 @@ impl ProcessHost {
         };
         let mut host = ProcessHost::assemble(conn, Some(process), first, profile_dir);
         host.remove_profile = remove_profile;
+        host.proxy = Some(proxy_handle);
+        host.preview = proxy.preview.clone();
         host.warm_up().await?;
         // After the warm-up, so the browser has finished starting. Failing to refuse downloads
         // fails the start: a browser that might save files by itself is not offered.
@@ -209,6 +232,8 @@ impl ProcessHost {
             warmed: false,
             profile_dir: profile_dir.to_path_buf(),
             remove_profile: false,
+            proxy: None,
+            preview: PreviewPorts::default(),
         }
     }
 
@@ -309,8 +334,8 @@ impl ProcessHost {
                 return Ok(None);
             }
         };
-        let url = match listener.local_addr() {
-            Ok(address) => format!("http://{address}/"),
+        let (url, port) = match listener.local_addr() {
+            Ok(address) => (format!("http://{address}/"), address.port()),
             Err(error) => {
                 tracing::warn!(%error, "could not serve a page to warm the browser up");
                 return Ok(None);
@@ -319,6 +344,11 @@ impl ProcessHost {
         // Stopped however this ends, a warm-up cut off by its time limit included: the guard
         // goes with this future, and the page is served only for the moment of the warm-up.
         let _server = AbortOnDrop(tokio::spawn(serve_blank(listener)));
+        // The daemon's own empty page is the one loopback address the browser may reach for
+        // the moment of the warm-up; the grant goes with this future. Declared after the
+        // server, so it is dropped first: the port is never granted while nothing of the
+        // daemon's serves it.
+        let _grant = self.preview.grant(port);
         self.throwaway(&url, limit).await
     }
 
@@ -593,7 +623,8 @@ mod tests {
     fn the_debugger_is_on_the_pipe_never_a_port_and_webrtc_sends_no_direct_udp() {
         let profile = Path::new("/data/browser");
         for headless in [true, false] {
-            let args: Vec<String> = launch_args(profile, headless)
+            let proxy = SocketAddr::from(([127, 0, 0, 1], 4321));
+            let args: Vec<String> = launch_args(profile, headless, proxy)
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
@@ -608,11 +639,13 @@ mod tests {
                         || arg.starts_with("--remote-debugging-address")),
                 "{args:?}"
             );
-            assert!(
-                args.iter()
-                    .any(|arg| arg == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"),
-                "{args:?}"
-            );
+            // Both spellings: the browser's own (Chrome, Edge) and the headless shell's.
+            for policy in [
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ] {
+                assert!(args.iter().any(|arg| arg == policy), "{args:?}");
+            }
             assert_eq!(
                 args.iter().any(|arg| arg == "--headless=new"),
                 headless,
@@ -620,6 +653,22 @@ mod tests {
             );
             assert!(args.contains(&format!("--user-data-dir={}", profile.display())));
             assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+            // All traffic, loopback included, goes through the daemon's proxy.
+            assert!(
+                args.contains(&"--proxy-server=http://127.0.0.1:4321".to_string()),
+                "{args:?}"
+            );
+            assert!(
+                args.contains(&"--proxy-bypass-list=<-loopback>".to_string()),
+                "{args:?}"
+            );
+            assert_eq!(
+                args.iter()
+                    .filter(|arg| arg.starts_with("--proxy-server"))
+                    .count(),
+                1,
+                "{args:?}"
+            );
             // The browser's own sandbox stays on.
             assert!(
                 !args.iter().any(|arg| arg.contains("no-sandbox")

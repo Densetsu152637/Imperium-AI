@@ -19,7 +19,7 @@ use imperium_protocol::methods::{SESSION_UPDATED, SessionSummary};
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, SessionStatus};
 use serde_json::Value;
 
-use super::{CreateError, DaemonState, write_meta};
+use super::{CreateError, DaemonState, same_path, write_meta};
 
 /// How often the daemon looks for sessions idle long enough to archive.
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -27,8 +27,59 @@ const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const FIRST_IDLE_CHECK_AFTER: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The archived sessions whose worktrees are to be removed (`worktrees.cleanup = "on-archive"`),
+/// done one at a time by a single worker thread that runs only while there is work.
+#[derive(Debug, Default)]
+pub(super) struct Cleanups {
+    /// Waiting for the worker.
+    queue: std::collections::VecDeque<String>,
+    /// Queued or being cleaned: such a session cannot be unarchived until it is done.
+    cleaning: std::collections::HashSet<String>,
+    /// Whether the worker thread is running.
+    running: bool,
+}
+
+/// Ends one session's cleanup, however the worker leaves it: the session may be unarchived
+/// again. If the worker is panicking, it also lets a new worker start and frees what was queued
+/// behind it, which would otherwise never be cleaned or unarchived.
+struct CleanupDone<'a> {
+    state: &'a DaemonState,
+    id: String,
+}
+
+/// A session claimed for an `on-merge` cleanup ([`DaemonState::claim_cleanup`]); dropping it
+/// lets the session be unarchived again.
+pub(super) struct CleanupClaim<'a> {
+    state: &'a DaemonState,
+    id: String,
+}
+
+impl Drop for CleanupClaim<'_> {
+    fn drop(&mut self) {
+        self.state.cleanups().cleaning.remove(&self.id);
+    }
+}
+
+impl Drop for CleanupDone<'_> {
+    fn drop(&mut self) {
+        let mut cleanups = self.state.cleanups();
+        cleanups.cleaning.remove(&self.id);
+        if std::thread::panicking() {
+            cleanups.running = false;
+            let queued: Vec<String> = cleanups.queue.drain(..).collect();
+            for id in queued {
+                cleanups.cleaning.remove(&id);
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
+    #[error(
+        "session {0}: its worktrees are being removed after it was archived; try again in a moment"
+    )]
+    Cleaning(String),
     #[error("no session {0:?}")]
     NotFound(String),
     #[error("session {0} is a persistent or project agent, which runs while the daemon does")]
@@ -121,6 +172,7 @@ impl DaemonState {
             // Its placement may be gone while it is archived: its recorded environment and
             // starter count too, so the client unarchives it on the user's own connection
             // whenever the daemon might ask for that.
+            harness: None,
             reaches_further: self.session_reaches_further(id)
                 || meta["started_by"].is_object()
                 || meta["environment_id"]
@@ -205,22 +257,19 @@ impl DaemonState {
         if self.take_archived(id).is_none() {
             return false;
         }
-        let path = self.meta_path(id);
-        if let Some(mut meta) = read_meta(&path) {
-            if let Some(fields) = meta.as_object_mut() {
-                for key in [
-                    "archived",
-                    "archived_at",
-                    "status",
-                    "status_detail",
-                    "pull_request_url",
-                ] {
-                    fields.remove(key);
-                }
+        let unarchived = self.modify_meta(id, |fields| {
+            for key in [
+                "archived",
+                "archived_at",
+                "status",
+                "status_detail",
+                "pull_request_url",
+            ] {
+                fields.remove(key);
             }
-            if let Err(error) = write_meta(&path, &meta.to_string()) {
-                tracing::warn!(session = %id, %error, "could not unarchive the session's metadata");
-            }
+        });
+        if let Err(error) = unarchived {
+            tracing::warn!(session = %id, %error, "could not unarchive the session's metadata");
         }
         true
     }
@@ -231,16 +280,46 @@ impl DaemonState {
         now: SystemTime,
         retired_agent: bool,
     ) -> Result<SessionSummary, ArchiveError> {
+        let (summary, idle) = self.archive_locked(id, now, retired_agent)?;
+        // After the working-folders lock is let go: removing a worktree runs git, which must not
+        // hold up every other change to the working folders.
+        if idle.is_some() {
+            self.forget_release(id);
+        }
+        if let Some(idle) = idle {
+            self.clean_worktrees_after_archive(id, idle);
+            // Its last session archived, a temporary environment has served its task.
+            if let Some(environment) = &summary.environment_id {
+                self.sweep_temporary_environment(environment);
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Archives the session under the working-folders lock. Returns the summary and, when the
+    /// session was archived now (not already), whether it was idle with nothing queued.
+    fn archive_locked(
+        &self,
+        id: &str,
+        now: SystemTime,
+        retired_agent: bool,
+    ) -> Result<(SessionSummary, Option<bool>), ArchiveError> {
         let _workspaces = self
             .workspaces_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(summary) = self.archived_map().get(id) {
-            return Ok(summary.clone());
+            return Ok((summary.clone(), None));
         }
         let session = self
             .session(id)
             .ok_or_else(|| ArchiveError::NotFound(id.to_string()))?;
+        // Whether a turn or a queued message could still be writing in its worktrees: asked
+        // before it is stopped, as stopping makes it look idle.
+        let idle = matches!(
+            session.status().0,
+            SessionStatus::Idle | SessionStatus::Watching | SessionStatus::Merged
+        ) && session.queue(None).map_or(true, |queue| queue.is_empty());
         let placement = self.placement(id);
         if !retired_agent && (placement.persistent || placement.project_agent) {
             return Err(ArchiveError::Persistent(id.to_string()));
@@ -254,6 +333,9 @@ impl DaemonState {
             summary.status_detail = None;
         }
         let path = self.meta_path(id);
+        // Read and written under `meta_lock`, so a title or other change written meanwhile from
+        // an earlier read cannot drop `archived` (it reads this record again first).
+        let meta_guard = self.lock_meta();
         let mut meta = read_meta(&path).unwrap_or_else(|| {
             serde_json::json!({
                 "project_dir": summary.project_dir,
@@ -263,6 +345,7 @@ impl DaemonState {
                 "pinned": summary.pinned,
             })
         });
+        // The rest of the record, the caller key's digest included, is kept for an unarchive.
         meta["archived"] = Value::Bool(true);
         meta["archived_at"] = summary.archived_at.into();
         meta["title"] = summary.title.clone().into();
@@ -276,7 +359,10 @@ impl DaemonState {
         }
         meta["pull_request_url"] = summary.pull_request_url.clone().into();
         write_meta(&path, &meta.to_string())?;
-        session.stop_processes();
+        drop(meta_guard);
+        // Finished before the scratch folder is deleted below: a command still running in it
+        // would keep the folder from being removed.
+        run_blocking(|| session.stop_processes_now());
         // Dropping the daemon's handle stops the session once its current step ends.
         self.sessions
             .lock()
@@ -285,6 +371,8 @@ impl DaemonState {
         // After the session left the map: a terminal still starting then sees it gone (see
         // `open_terminal`).
         self.end_session_terminals(id);
+        // Its file handles close before its scratch folder is removed below.
+        self.end_session_files(id);
         // An archived session is over for good as far as its own browser profile goes.
         self.forget_browser(id, true);
         self.pr_monitor().forget(self, id);
@@ -300,7 +388,183 @@ impl DaemonState {
         }
         tracing::info!(session = %id, "archived the session");
         self.announce(SESSION_UPDATED, &summary);
-        Ok(summary)
+        Ok((summary, Some(idle)))
+    }
+
+    /// With `worktrees.cleanup = "on-archive"`, removes the worktrees of the archived session
+    /// `id` that no other session works in, and of its writers: with `worktrees.keep_unmerged`,
+    /// not those that hold uncommitted changes or commits their start commit lacks. Branches
+    /// are kept.
+    ///
+    /// A session that was not idle when it was archived (a turn running, a message queued) keeps
+    /// every worktree: it, or a writer of it, may still be writing in them. Otherwise the work
+    /// is done on its own thread, as it runs git on every worktree, and what goes is then
+    /// dropped from the archived summary and the meta file, so unarchiving starts on the
+    /// environment's folders again.
+    fn clean_worktrees_after_archive(&self, id: &str, idle: bool) {
+        if self.worktree_settings().worktrees.cleanup != imperium_config::WorktreeCleanup::OnArchive
+        {
+            return;
+        }
+        if !idle {
+            tracing::info!(
+                session = %id,
+                "the session was working when it was archived: its worktrees are kept"
+            );
+            return;
+        }
+        let start = {
+            let mut cleanups = self.cleanups();
+            if !cleanups.cleaning.insert(id.to_string()) {
+                return;
+            }
+            cleanups.queue.push_back(id.to_string());
+            !std::mem::replace(&mut cleanups.running, true)
+        };
+        if start {
+            // One worker for all archives: it runs git on worktrees, one session after another,
+            // and ends when the queue is empty.
+            let me = self.me.clone();
+            std::thread::spawn(move || {
+                while let Some(state) = me.upgrade() {
+                    let Some(next) = state.next_cleanup() else {
+                        return;
+                    };
+                    let _done = CleanupDone {
+                        state: &state,
+                        id: next.clone(),
+                    };
+                    state.clean_archived_worktrees(&next);
+                }
+                // The daemon is gone.
+            });
+        }
+    }
+
+    fn cleanups(&self) -> std::sync::MutexGuard<'_, Cleanups> {
+        self.worktree_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next session to clean, or `None` (and the worker ends) when there is none.
+    fn next_cleanup(&self) -> Option<String> {
+        let mut cleanups = self.cleanups();
+        let next = cleanups.queue.pop_front();
+        if next.is_none() {
+            cleanups.running = false;
+        }
+        next
+    }
+
+    /// The work of [`Self::clean_worktrees_after_archive`], for the session `id` if it is still
+    /// archived.
+    fn clean_archived_worktrees(&self, id: &str) {
+        let settings = self.worktree_settings().worktrees;
+        let Some(archived) = self.archived_map().get(id).cloned() else {
+            return;
+        };
+        let others = self.worktree_paths_in_use_except(id);
+        let own: Vec<_> = archived
+            .worktrees
+            .iter()
+            .filter(|tree| !others.iter().any(|path| same_path(path, &tree.path)))
+            .cloned()
+            .collect();
+        let mut cleaned = crate::worktrees::Cleaned::default();
+        for tree in &own {
+            // Folders of one worktree (a record per environment folder) go with it once.
+            if cleaned
+                .removed
+                .iter()
+                .any(|root| Path::new(&tree.path).starts_with(root))
+            {
+                continue;
+            }
+            // Re-checked before each removal. (`unarchive` also refuses while this runs.)
+            if !self.still_archived(id) {
+                return;
+            }
+            let one = crate::worktrees::remove_unless_unmerged(
+                std::slice::from_ref(tree),
+                settings.keep_unmerged,
+            );
+            cleaned.removed.extend(one.removed);
+            cleaned.kept.extend(one.kept);
+            cleaned.failed.extend(one.failed);
+        }
+        if !self.still_archived(id) {
+            return;
+        }
+        let writers = crate::writers::GitWriterTrees::remove_recorded_unless_unmerged(
+            &self.journal_path(id),
+            settings.keep_unmerged,
+        );
+        cleaned.removed.extend(writers.removed);
+        cleaned.kept.extend(writers.kept);
+        cleaned.failed.extend(writers.failed);
+        if !cleaned.kept.is_empty() || !cleaned.failed.is_empty() {
+            tracing::info!(
+                session = %id,
+                kept = ?cleaned.kept,
+                failed = ?cleaned.failed,
+                "worktrees kept when archiving the session"
+            );
+        }
+        if cleaned.removed.is_empty() {
+            return;
+        }
+        let gone = |path: &str| {
+            cleaned
+                .removed
+                .iter()
+                .any(|root| same_path(root, path) || Path::new(path).starts_with(root))
+        };
+        // Under the working-folders lock, with the archived record: the check and the write
+        // are one step, so a stale meta file is never put back over a session that has been
+        // resumed. A session unarchived meanwhile has no archived summary left to cut down.
+        let workspaces = self
+            .workspaces_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let summary = {
+            let mut archived = self.archived_map();
+            let Some(summary) = archived.get_mut(id) else {
+                return;
+            };
+            summary.worktrees.retain(|tree| !gone(&tree.path));
+            summary.clone()
+        };
+        let worktrees = serde_json::to_value(&summary.worktrees).unwrap_or(Value::Null);
+        let _ = self.modify_meta(id, |meta| {
+            meta.insert("worktrees".into(), worktrees);
+        });
+        drop(workspaces);
+        self.announce(SESSION_UPDATED, &summary);
+    }
+
+    /// Whether the session `id` is still archived (not unarchived or deleted meanwhile), asked
+    /// under the working-folders lock.
+    pub(super) fn still_archived(&self, id: &str) -> bool {
+        let _workspaces = self
+            .workspaces_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.archived_map().contains_key(id)
+    }
+
+    /// Marks the session `id` as having its worktrees removed outside the archive worker (the
+    /// `on-merge` cleanup), so it cannot be unarchived meanwhile, until the claim is dropped.
+    /// `None` when it is already being cleaned (by the worker, or another claim): that one does
+    /// the work.
+    pub(super) fn claim_cleanup(&self, id: &str) -> Option<CleanupClaim<'_>> {
+        self.cleanups()
+            .cleaning
+            .insert(id.to_string())
+            .then(|| CleanupClaim {
+                state: self,
+                id: id.to_string(),
+            })
     }
 
     /// Resumes an archived session and tells every client. Unarchiving a running session
@@ -309,16 +573,25 @@ impl DaemonState {
         if let Some(session) = self.session(id) {
             return Ok(self.summary(&session));
         }
+        // Its worktrees are being removed: resuming now would start it on folders going away.
+        if self.cleanups().cleaning.contains(id) {
+            return Err(ArchiveError::Cleaning(id.to_string()));
+        }
         let Some(archived) = self.archived_map().remove(id) else {
             return Err(ArchiveError::NotFound(id.to_string()));
         };
+        self.forget_release(id);
         let path = self.meta_path(id);
         let restore = |state: &Self| {
             state
                 .archived_map()
                 .insert(id.to_string(), archived.clone());
         };
+        // The record is read and written under `meta_lock`, and let go before the resume below,
+        // which records the session itself.
+        let meta_guard = self.lock_meta();
         let Some(mut meta) = read_meta(&path) else {
+            drop(meta_guard);
             restore(self);
             return Err(ArchiveError::NotFound(id.to_string()));
         };
@@ -329,14 +602,19 @@ impl DaemonState {
                 "status",
                 "status_detail",
                 "pull_request_url",
+                // Someone resuming the session takes it over from the harness that made it.
+                super::release::META_FIELD,
             ] {
                 fields.remove(key);
             }
+            // The caller key's digest is kept: the resume below carries it over.
         }
         if let Err(error) = write_meta(&path, &meta.to_string()) {
+            drop(meta_guard);
             restore(self);
             return Err(error.into());
         }
+        drop(meta_guard);
         match self.resume_from_meta(id, &meta, &self.journal_path(id), false) {
             Ok((session, _)) => {
                 let summary = self.summary(&session);
@@ -344,9 +622,10 @@ impl DaemonState {
                 Ok(summary)
             }
             Err(error) => {
-                meta["archived"] = Value::Bool(true);
-                meta["archived_at"] = archived.archived_at.into();
-                let _ = write_meta(&path, &meta.to_string());
+                let _ = self.modify_meta(id, |meta| {
+                    meta.insert("archived".into(), Value::Bool(true));
+                    meta.insert("archived_at".into(), archived.archived_at.into());
+                });
                 restore(self);
                 Err(error.into())
             }
@@ -448,6 +727,17 @@ impl DaemonState {
             .get(id)
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+/// Runs `work`, which blocks for a while, without holding a runtime worker thread still (the
+/// archive and delete paths are called from async code as well as from plain threads).
+pub(super) fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
     }
 }
 

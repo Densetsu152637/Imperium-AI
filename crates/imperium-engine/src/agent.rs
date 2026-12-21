@@ -8,13 +8,12 @@ use std::time::Instant;
 
 use imperium_api::{ChatMessage, ToolCall, ToolSpec, Usage};
 use imperium_api::{
-    Effort, Load, LocalRequest, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest,
-    ToolContext, ToolEvent, ToolGroup, ToolProvider, parse_arguments as parse,
-    truncate_chars as truncate,
+    Effort, Load, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest, ToolContext,
+    ToolEvent, ToolGroup, ToolProvider, parse_arguments as parse, truncate_chars as truncate,
 };
 use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_config::{Location, Tier};
-use imperium_models::{ChatClient, ChatRequest, Endpoint, StreamDelta};
+use imperium_models::{ChatClient, ChatRequest, StreamDelta};
 use imperium_policy::permissions::{CallKind, Decision, Judgement, Refusal, Target, suggest};
 use imperium_policy::{SHELL_TOOLS, ToolSource};
 use imperium_protocol::patterns;
@@ -38,6 +37,7 @@ use imperium_memory::{NewEntry, Scope};
 use imperium_protocol::methods::{Compaction, ContextFit};
 
 mod attachments;
+pub(crate) use attachments::describing_model_for;
 mod auto;
 mod background;
 mod call_repair;
@@ -52,12 +52,16 @@ mod memory;
 mod parallel;
 mod prompts;
 mod recall;
+mod rejections;
+mod result;
 mod sampling;
 mod scoping;
+mod script;
 mod specs;
 mod tools;
 mod turn;
 
+use crate::runtime::{DEFAULT_WINDOW_TOKENS, currency_of, millis, token_usage};
 pub(crate) use auto::AutoGuard;
 use auto::{AutoGate, builtin_input, provider_input};
 use catalog::*;
@@ -65,7 +69,7 @@ pub(crate) use catalog::{CALL_TOOL, TOOL_SEARCH, effective_call, first_sentence}
 #[cfg(test)]
 pub(crate) use catalog::{test_call, test_proxied};
 use delegation::*;
-pub(crate) use delegation::{cancel_subagent, resume_subagent};
+pub(crate) use delegation::{cancel_subagent, resume_subagent, resume_subagent_as};
 pub(crate) use fork::run_fork;
 use memory::*;
 use prompts::*;
@@ -77,7 +81,6 @@ pub(crate) use specs::{
 };
 pub(crate) use tools::shown;
 use tools::*;
-pub(crate) use turn::effective_window;
 use turn::*;
 
 use crate::agents::{AgentKind, Frozen, FrozenTool, NamedAgent, task_number};
@@ -93,7 +96,7 @@ use crate::queue::{Inbox, QueueError, steering_text};
 use crate::session::{SessionMemory, Shared, lock};
 use crate::spill;
 use crate::{ResolvedModel, TaskRequest, escalate, route, route_noted};
-use imperium_api::{LocalLease, LocalModels, LocalPresence};
+use imperium_api::{LocalModels, LocalPresence};
 
 /// Longest tool output or report shown in events (the model receives the full text).
 const EVENT_OUTPUT_CHARS: usize = 2_000;
@@ -111,8 +114,6 @@ const MAX_CHUNKS: usize = 64;
 const MAX_CHUNK_AGENTS: usize = 256;
 /// Share of a chunk model's window, in percent, that one chunk may take.
 const CHUNK_WINDOW_PERCENT: u64 = 60;
-/// The window assumed when none is known, in tokens.
-const DEFAULT_WINDOW_TOKENS: u64 = 32_768;
 /// How long `ask_user` waits for an answer before taking the recommendations.
 const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// Most options a `request_clarification` shows.
@@ -124,8 +125,6 @@ const MAX_AMBIGUITY_HINTS: usize = 2;
 const MAX_REWRITE_TOKENS: u32 = 2_000;
 const MAX_REWRITE_SECONDS: u64 = 120;
 const MAX_REWRITE_HISTORY_CHARS: usize = 20_000;
-/// How often a call waiting for a local model looks at why it waits.
-const WAIT_REASON_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 /// What a turn produced, for a parent awaiting a subagent.
 pub(crate) struct TurnOutcome {
     pub text: String,
@@ -133,6 +132,10 @@ pub(crate) struct TurnOutcome {
     /// The turn stopped early because the user steered the root agent; `text` says how far
     /// it got.
     pub paused: bool,
+    /// The turn stopped before the task was done, with its conversation intact and the model
+    /// at no fault: a step cap (`agents.max_steps`, when the user set one) or the loop guard.
+    /// The agent is continued, never replaced by a fresh one.
+    pub unfinished: bool,
     pub usage: Usage,
     pub cost_usd: Option<f64>,
 }
@@ -143,6 +146,12 @@ pub(crate) struct TaskReport {
     /// Paused for a steering message to the root: `report` is its progress so far.
     paused: bool,
     report: String,
+    /// It stopped before it was done and can be continued with `resume_agent`
+    /// ([`TurnOutcome::unfinished`]); `ok` is false.
+    unfinished: bool,
+    /// What it did so far (its tool calls and latest words), so a fresh agent started after a
+    /// hard failure does not begin from nothing. Empty when nothing ran.
+    transcript: String,
     /// It failed because the Imperium Cloud balance or a cap is used up (`402`): a budget stop,
     /// never a reason to retry the task on another, stronger paid route.
     budget_stopped: bool,
@@ -155,15 +164,27 @@ impl TaskReport {
             "paused"
         } else if self.ok {
             "finished"
+        } else if self.unfinished {
+            "unfinished"
         } else {
             "failed"
         };
-        format!(
+        let mut text = format!(
             "## {} ({}, {state})\n{}",
             self.task_id,
             self.model,
             clip(&self.report, cap)
-        )
+        );
+        if self.unfinished {
+            text.push_str(&format!(
+                "\n\n{id} stopped before it finished; nothing is lost: its conversation is kept. \
+                 Continue it with resume_agent (agent_id {id}, a follow-up saying what to do \
+                 next). Do not spawn_agent the same task again: a new agent starts from nothing \
+                 and repeats its work.",
+                id = self.task_id
+            ));
+        }
+        text
     }
 }
 
@@ -196,6 +217,13 @@ pub(crate) struct Agent {
     role: String,
     /// Required references from the latest manifest that are not loaded yet.
     unloaded: Mutex<Vec<String>>,
+    /// References this agent loaded with `context_load`. A later turn's manifest asks again only
+    /// for the ones not in here: a compaction keeps what was loaded verbatim (`compact::
+    /// pinned_context`), so what the agent has read stays read for the agent's life.
+    loaded: Mutex<HashSet<String>>,
+    /// Required references a Ratio turn placed in its message, counted as loaded once the
+    /// harness has appended that message (RATIO-CTX-GATE).
+    inline_pending: Mutex<Vec<String>>,
     /// The latest local call's exact prompt plus completion tokens, and the number of messages
     /// (its reply included) they cover; the next call's prompt estimate starts from it.
     last_call: Option<(u64, usize)>,
@@ -231,6 +259,11 @@ pub(crate) struct Agent {
     /// Whether the latest tool call succeeded (only successful file calls load instruction
     /// files).
     last_tool_ok: std::sync::atomic::AtomicBool,
+    /// The gate of the harness call this agent is running for its Ratio harness, if any: the
+    /// call starts through it, and a pending approval registers its withdrawal with it.
+    dispatch_gate: Mutex<Option<Arc<crate::ratio::CallGate>>>,
+    /// What refused the call running now before it ran, for a harness call's outcome.
+    refused_by: Mutex<Option<crate::ratio::CallOutcome>>,
     /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
     budget_stopped: bool,
     /// What the turn running now has cost.
@@ -253,7 +286,7 @@ pub(crate) struct Agent {
     state: SessionState,
     /// The latest plan the agent set with `update_plan`, carried across a compaction (see
     /// [`crate::plan`]); read back from the conversation when it is restored.
-    plan: Mutex<Option<Plan>>,
+    plan: Arc<Mutex<Option<Plan>>>,
     /// The ids of the plan's steps and the scopes of the work that loaded the conversation's
     /// material (`harness.task_scope`; bookkeeping only, off by default).
     plan_ids: crate::plan::PlanIds,
@@ -267,6 +300,9 @@ pub(crate) struct Agent {
     /// The loader sentence in the system prompt while reactive tool loading is on (its own
     /// swappable region, beside `harness_text`, in the same tail).
     loader_text: String,
+    /// The code-mode sentence of the system prompt while `run_script` is offered (its own
+    /// swappable region, after `loader_text`, in the same tail).
+    script_text: String,
     /// Where the system message's fixed part ends. What follows is the swappable tail (the
     /// harness paragraph, then the loader sentence), so a swap changes only the end of the
     /// prompt and the prefix a provider or a local runtime has cached stays as it was.
@@ -309,15 +345,50 @@ pub(crate) struct Agent {
     /// `with_schema_advice`.
     call_started: std::sync::atomic::AtomicBool,
     call_args_failed: std::sync::atomic::AtomicBool,
+    /// The `run_script` program running now, if any (see [`script`]).
+    program: Mutex<Option<script::Program>>,
+    /// The folders the file calls of the latest program worked in, which the turn loop loads
+    /// instruction files for once the program's own call is done.
+    program_touched: Mutex<Vec<PathBuf>>,
     /// The labels (Ratio's label bits) the conversation holds: set when a Ratio turn's reply or
     /// main conversation was labelled, and never cleared while the conversation keeps it. While
     /// set, no hosted model is given the conversation. Kept across restarts by the journal's
     /// `conversation_labelled` events on the main conversation.
     labelled: u32,
+    /// For a subagent that runs a Ratio harness instead of the native loop: the harness, and
+    /// the authority it may not exceed.
+    ratio: Option<SubagentRatio>,
+    /// The scope of the harness frame whose call this agent is running now (its Ratio
+    /// harness's `spawn_agent`), so a subagent it starts is never wider than that frame.
+    dispatch_scope: Option<Arc<::ratio::frame::Scope>>,
+    /// That frame's budget ledger, which a harness subagent it starts is carved from.
+    dispatch_ledger: Option<crate::ratio::FrameLedger>,
+    /// Its harness turn was cancelled: it takes no further turn.
+    cancelled: bool,
+    /// For a harness subagent: the cancellation of its whole run (every turn it takes before it
+    /// reports), registered while the run lasts so a cancel before or between turns stops it.
+    ratio_cancel: Option<::ratio::CancelToken>,
+    /// For a harness subagent: the frame its run is charged to (that of the call that started or
+    /// resumed it; none for a native or the user's).
+    run_frame: Option<crate::ratio::RunFrame>,
     /// The largest id of this agent's scopes that the journal's `scope_ejected` events name: a
     /// restored book's new scopes start above it (and above the store's), so while the journal
     /// survives an id is never given out twice.
     scope_journal_floor: crate::scope::ScopeId,
+}
+
+/// A subagent's Ratio harness (RatioHost stage 6): the package it runs instead of the native
+/// loop, and the authority of whoever started it, which its session scope is narrowed to.
+#[derive(Debug, Clone)]
+pub(crate) struct SubagentRatio {
+    pub(crate) harness: Arc<crate::ratio::Harness>,
+    pub(crate) parent: Arc<::ratio::frame::Scope>,
+    /// The agent file it runs as (`TaskInput.profile`).
+    pub(crate) profile: Option<String>,
+    /// The task's title (`TaskInput.title`).
+    pub(crate) title: String,
+    /// Its budget (`spawn_agent`'s `budget`, and what it has spent of it).
+    pub(crate) carve: Arc<crate::ratio::Carve>,
 }
 
 /// The labels the journal says the main conversations of `agents` hold: every
@@ -365,7 +436,9 @@ impl Agent {
         let mut system = if can_delegate {
             root_prompt(&root, shared.knowledge.enabled())
         } else {
-            subagent_prompt(&root)
+            let mut prompt = subagent_prompt(&root);
+            prompt.push_str(&format!(" Your task id is {id}."));
+            prompt
         };
         // An environment's further folders are also open to the tools, by absolute path.
         let others = workspace.folders_display().split_off(1);
@@ -533,6 +606,8 @@ impl Agent {
             pause: None,
             role: "leaf".into(),
             unloaded: Mutex::new(Vec::new()),
+            loaded: Mutex::new(HashSet::new()),
+            inline_pending: Mutex::new(Vec::new()),
             last_call: None,
             last_reported: None,
             single_call: false,
@@ -546,6 +621,8 @@ impl Agent {
             compact_skip_noticed: false,
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
+            dispatch_gate: Mutex::new(None),
+            refused_by: Mutex::new(None),
             budget_stopped: false,
             turn_cost: turn::TurnCost::default(),
             bridged: std::sync::atomic::AtomicBool::new(false),
@@ -554,12 +631,13 @@ impl Agent {
             ran_rewritten: Mutex::new(None),
             prefetched: Mutex::new(HashMap::new()),
             state: SessionState::default(),
-            plan: Mutex::new(None),
+            plan: Arc::new(Mutex::new(None)),
             plan_ids: crate::plan::PlanIds::default(),
             scopes,
             finished_tasks: Vec::new(),
             harness_text: String::new(),
             loader_text: String::new(),
+            script_text: String::new(),
             fixed_len,
             can_ask: true,
             kind: AgentKind::Ordinary,
@@ -575,7 +653,15 @@ impl Agent {
             reported_tools: Mutex::new(HashSet::new()),
             call_started: std::sync::atomic::AtomicBool::new(false),
             call_args_failed: std::sync::atomic::AtomicBool::new(false),
+            program: Mutex::new(None),
+            program_touched: Mutex::new(Vec::new()),
             labelled: 0,
+            ratio: None,
+            dispatch_scope: None,
+            dispatch_ledger: None,
+            cancelled: false,
+            ratio_cancel: None,
+            run_frame: None,
             scope_journal_floor: crate::scope::UNSCOPED,
         }
     }
@@ -744,6 +830,7 @@ impl Agent {
         self.spans = HashMap::from([(0, spans)]);
         self.harness_text.clear();
         self.loader_text.clear();
+        self.script_text.clear();
         self.single_call = true;
         self.can_ask = false;
         self.kind = AgentKind::SingleCall;
@@ -820,7 +907,7 @@ impl Agent {
     }
     /// The local runtime, when this agent's model runs on it.
     fn local_models(&self) -> Option<&dyn LocalModels> {
-        self.shared.local.as_deref().filter(|_| self.model.local)
+        self.shared.runtime.local_for(&self.model)
     }
     /// Runs a tool call an outside caller sent through the MCP bridge (`imperium mcp-serve
     /// --tools`), between turns. It is dispatched exactly like a call the model makes: every
@@ -875,40 +962,43 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn a_streamed_window_is_shown_and_recorded() {
-        let (shown, recorded) =
-            generation_speed(40, Duration::from_secs(5), Some(Duration::from_secs(2)));
-        assert_eq!(shown, Some(20.0));
-        assert_eq!(recorded, Some(Duration::from_secs(2)));
-    }
-
-    #[test]
-    fn a_short_reply_is_shown_over_the_whole_call_but_not_recorded() {
-        let (shown, recorded) =
-            generation_speed(2, Duration::from_secs(10), Some(Duration::from_millis(50)));
-        assert_eq!(shown, Some(0.2));
-        assert_eq!(recorded, None);
-        let (shown, recorded) = generation_speed(30, Duration::from_secs(3), None);
-        assert_eq!(shown, Some(10.0));
-        assert_eq!(recorded, None);
-    }
-
-    #[test]
-    fn the_window_falls_back_to_the_reported_one_then_to_the_default() {
-        assert_eq!(effective_window(Some(8_000), false, Some(4_096)), 8_000);
-        assert_eq!(effective_window(Some(8_000), true, Some(4_096)), 4_096);
-        assert_eq!(effective_window(None, false, Some(16_384)), 16_384);
-        assert_eq!(effective_window(None, false, None), DEFAULT_WINDOW_TOKENS);
-        assert_eq!(effective_window(Some(8_000), true, None), 8_000);
-    }
 
     #[test]
     fn clipped_reports_say_so() {
         assert_eq!(clip("short", 10), "short");
         assert!(clip(&"x".repeat(50), 10).ends_with("truncated to fit the merge window]"));
+    }
+
+    #[test]
+    fn an_unfinished_report_tells_the_parent_to_resume_not_respawn() {
+        let report = |ok, unfinished| TaskReport {
+            task_id: "t4".into(),
+            model: "m".into(),
+            ok,
+            paused: false,
+            report: "stopped after 3 model calls".into(),
+            unfinished,
+            transcript: String::new(),
+            budget_stopped: false,
+        };
+        let text = report(false, true).render(1000);
+        assert!(text.contains("(m, unfinished)"), "{text}");
+        assert!(text.contains("resume_agent"), "{text}");
+        assert!(
+            text.contains("Do not spawn_agent the same task again"),
+            "{text}"
+        );
+        assert!(!needs_escalation_unless_unfinished(&report(false, true)));
+        let failed = report(false, false).render(1000);
+        assert!(
+            failed.contains("failed") && !failed.contains("resume_agent"),
+            "{failed}"
+        );
+    }
+
+    /// An unfinished report is continued by the engine, never sent to a fresh agent.
+    fn needs_escalation_unless_unfinished(report: &TaskReport) -> bool {
+        !report.unfinished && needs_escalation(report)
     }
 
     #[test]
@@ -919,6 +1009,8 @@ mod tests {
             ok,
             paused,
             report: text.into(),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
         assert!(needs_escalation(&report(false, false, "it broke")));
@@ -1019,6 +1111,15 @@ mod prompt_tests {
             "list_models",
         ] {
             assert!(root.contains(rule), "{rule} missing");
+        }
+    }
+
+    /// "subagent" marks the subagent prompts (test endpoints route by it); the root's never says it.
+    #[test]
+    fn the_root_prompt_never_says_subagent() {
+        for knowledge in [false, true] {
+            let root = root_prompt("/work", knowledge);
+            assert!(!root.to_lowercase().contains("subagent"), "{root}");
         }
     }
 

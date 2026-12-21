@@ -10,6 +10,17 @@ impl Agent {
     /// while the agent is idle is reported at the first safe point of its next turn (nothing
     /// wakes an idle session for it). Each notice is also shown to clients as a `notice` event.
     pub(super) fn take_background_notices(&mut self) {
+        // What the daemon reported about the session's files (`Session::report`): the root's.
+        if self.id == ROOT_AGENT {
+            for framed in self.shared.controls.take_reports() {
+                let (content, spans) = join_parts(vec![(Category::User, framed)]);
+                self.spans.insert(self.messages.len(), spans);
+                self.messages.push(ChatMessage::User {
+                    content,
+                    images: Vec::new(),
+                });
+            }
+        }
         let owner = self.workspace.owner().map(str::to_string);
         let finished = self
             .workspace

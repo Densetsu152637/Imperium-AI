@@ -15,6 +15,8 @@ export type Chip = {
   attachment?: Attachment;
   /** Whether the session's model sees images (from `session.attach`). */
   vision?: boolean;
+  /** Whether another model will describe the file for a model that cannot see it (from `session.attach`). */
+  describe?: boolean;
   /** A small `data:` thumbnail for images. */
   preview?: string;
   error?: string;
@@ -51,6 +53,7 @@ export function markReady(chips: Chip[], key: string, result: SessionAttachResul
           name: result.attachment.name,
           attachment: result.attachment,
           vision: result.vision,
+          describe: result.describe === true,
           preview: preview ?? chip.preview,
         }
       : chip,
@@ -80,12 +83,23 @@ export function canSend(text: string, chips: Chip[]): boolean {
   return text.trim().length > 0 || readyAttachments(chips).length > 0 || chips.some((chip) => chip.directory && chip.state === "ready");
 }
 
+/**
+ * The note on an image chip when the model cannot see it: "described" when another model will
+ * describe it for the model, "path only" when the model gets just the file's path; null when the
+ * model sees images (or the file is not an image).
+ */
+export function imageNote(attachment: Pick<Attachment, "kind"> | undefined, vision: boolean | undefined, describe: boolean | undefined): "described" | "path only" | null {
+  if (attachment?.kind !== "image" || vision) return null;
+  return describe ? "described" : "path only";
+}
+
 /** How the model receives an attachment, for its chip's tooltip. */
-export function deliveryLabel(attachment: Pick<Attachment, "kind">, vision: boolean): string {
+export function deliveryLabel(attachment: Pick<Attachment, "kind">, vision: boolean, describe = false): string {
   switch (attachment.kind) {
     case "image":
-      return vision
-        ? "Sent as an image the model can see"
+      if (vision) return "Sent as an image the model can see";
+      return describe
+        ? "This model cannot see images: another model will describe it, and the description is sent in its place"
         : "This model cannot see images: sent as a file path the agent can read with its tools";
     case "pdf":
       return vision ? "Its text is extracted; its page images go to the model" : "Its text is extracted for the model";

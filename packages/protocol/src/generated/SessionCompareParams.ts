@@ -12,4 +12,10 @@ models: Array<string>,
 /**
  * Whether each branch gets its own worktree; by default whenever the folders allow it.
  */
-worktree?: boolean, };
+worktree?: boolean, 
+/**
+ * A person typed the message in one of their own clients, so a leading `/<skill>` or
+ * `/<command>` in it is expanded in each branch, as for `session.send`'s `typed`; without it
+ * (the default) the message reaches every branch as written.
+ */
+typed?: boolean, };

@@ -74,6 +74,7 @@ impl Connection {
                         "set_permission_mode" => {
                             self.user_only_widening(false, "change a session's permission mode")
                         }
+                        "set_harness" => self.user_only("change a session's harness"),
                         // Resuming starts the session's turns again, as a message would.
                         "resume" | "resume_now" | "unarchive" => {
                             self.steering_gate(&params.session_id, "resume this session")
@@ -125,7 +126,9 @@ impl Connection {
                 call::<SessionSubscribe>(c.params.take(), |params: SessionSubscribeParams| {
                     // An archived session's history comes from its journal; nothing follows.
                     if let Some(history) = self.state.archived_history(&params.session_id) {
-                        return Ok(SessionSubscribeResult { history });
+                        return Ok(SessionSubscribeResult {
+                            history: history_after(history, params.after),
+                        });
                     }
                     let (history, events) =
                         self.session(&params.session_id)?.subscribe_with_history();
@@ -133,7 +136,9 @@ impl Connection {
                         session_id: params.session_id,
                         events,
                     });
-                    Ok(SessionSubscribeResult { history })
+                    Ok(SessionSubscribeResult {
+                        history: history_after(history, params.after),
+                    })
                 })
             }
             SessionSend::NAME => {
@@ -156,6 +161,12 @@ impl Connection {
                         let session = session?;
                         crate::attachments::files(&session, params).await
                     }
+                })
+            }
+            imperium_protocol::methods::SessionSkills::NAME => {
+                call::<imperium_protocol::methods::SessionSkills>(c.params.take(), |params| {
+                    let session = self.session(&params.session_id)?;
+                    Ok(slash_skills(&session))
                 })
             }
             // `session.init` is what `session.builtin` does for `init`, kept for older clients.
@@ -246,6 +257,27 @@ impl Connection {
                             .compare(params)
                             .await
                             .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+                    }
+                },
+            ),
+            SessionMerge::NAME => call_later::<SessionMerge, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionMergeParams| {
+                    // The merge writes into the source's files and tells its agent: when the
+                    // branch or its source reaches further than a plain session it is the user's
+                    // own call, like a turn there. Both are gated, as either may have been
+                    // widened since the branch was made.
+                    let admitted = self
+                        .steering_gate(&params.session_id, "merge a branch")
+                        .and_then(|()| match self.state.branch_source(&params.session_id) {
+                            Some(source) => self.steering_gate(&source, "merge a branch"),
+                            None => Ok(()),
+                        });
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        blocking(move || state.merge_branch(&params)).await
                     }
                 },
             ),
@@ -519,11 +551,31 @@ impl Connection {
                 call::<SessionRespond>(c.params.take(), |params: SessionRespondParams| {
                     // Allowing a permission request is the user's own call, so an agent's command
                     // cannot approve its own; denying narrows, so anyone may (the MCP bridge
-                    // denies what nobody answered in time).
-                    if params.decision != imperium_protocol::session::PermissionDecision::Deny {
+                    // denies what nobody answered in time). The one exception is the session's
+                    // creator, presenting the caller key it was given at `session.create`
+                    // (`caller_key_gate`): it answers its own session's requests, as a
+                    // subagent's caller does.
+                    let allows =
+                        params.decision != imperium_protocol::session::PermissionDecision::Deny;
+                    if allows && params.caller_key.is_none() {
                         self.user_only_widening(false, "allow a permission request")?;
                     }
-                    self.session(&params.session_id)?
+                    let session = self.session(&params.session_id)?;
+                    if allows && let Some(key) = &params.caller_key {
+                        self.caller_key_gate(&session, &params.session_id, params.request_id, key)?;
+                    }
+                    // A request a program waited too long for was taken back (it was denied
+                    // and a `permission_withdrawn` event said so): the answer comes too late.
+                    if session.request_expired(params.request_id) {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            format!(
+                                "permission request {} expired: it was withdrawn before it was answered",
+                                params.request_id
+                            ),
+                        ));
+                    }
+                    session
                         .respond(params.request_id, params.decision)
                         .map_err(stopped)?;
                     Ok(Accepted {})
@@ -632,6 +684,8 @@ impl Connection {
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
+                warnings: Vec::new(),
+                caller_key: None,
             },
             events,
         ))
@@ -646,6 +700,16 @@ impl Connection {
         // whose own permissions allow more (path grants, allow rules) is the user's own call: an
         // agent's command starting one would run under rules wider than its own. The request
         // itself names no mode or profile (unknown fields are ignored).
+        // A harness other than the native loop is the user's own choice (RatioHost D8): an
+        // agent's command, a mod's page, a paired phone or the MCP bridge cannot pick the loop
+        // a session runs.
+        if params
+            .harness
+            .as_deref()
+            .is_some_and(|spec| spec.trim() != "native")
+        {
+            self.user_only("select a session's harness")?;
+        }
         let target = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.environments().get(env),
             (None, Some(dir)) => self
@@ -656,7 +720,10 @@ impl Connection {
                 .flatten(),
             (None, None) => self.state.environments().get(crate::environments::HOME_ID),
         };
-        if target.is_some_and(|env| widening_permissions(&env.permissions)) {
+        if target
+            .as_ref()
+            .is_some_and(|env| widening_permissions(&env.permissions))
+        {
             self.user_only_widening(
                 false,
                 "start a session in an environment whose own permissions allow more",
@@ -671,21 +738,40 @@ impl Connection {
                 .check_selectable(&resolved)
                 .map_err(|error| ErrorObject::new(codes::MODEL_UNAVAILABLE, error))?;
         }
+        // With `worktrees.mode = "per-session"`, a session in an environment with local folders
+        // starts on worktrees unless it says `worktree: false`.
+        let per_session = self.state.worktrees_per_session()
+            && params.subfolder.is_none()
+            && !params.read_only.unwrap_or(false)
+            && match &target {
+                Some(env) => !env.folders.is_empty() && !env.runtime.is_remote(),
+                None => params.project_dir.is_some(),
+            };
         // Without a model (and no models.default) the session still starts; it waits for one.
         let options = || SessionOptions {
             may_wait_for_model: true,
-            worktree: params.worktree.unwrap_or(false),
+            worktree: params.worktree.unwrap_or(per_session),
+            worktree_required: params.worktree == Some(true),
             worktree_branch: params.worktree_branch.clone(),
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),
+            harness: params.harness.clone(),
             ..SessionOptions::default()
         };
         let created = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.create_in_environment(env, model, options()),
             // A bare folder: the environment it is the working directory of, made if needed.
-            (None, Some(dir)) => match self.state.environments().for_folder(dir) {
-                Ok(env) => {
+            (None, Some(dir)) => match self
+                .state
+                .environments()
+                .for_folder_marked(dir, params.temporary_environment == Some(true))
+            {
+                Ok((env, made)) => {
                     let created = self.state.create_in_environment(&env.id, model, options());
+                    // A temporary environment made for a session that did not start is not left.
+                    if made && created.is_err() {
+                        self.state.sweep_temporary_environment(&env.id);
+                    }
                     self.state.announce_environments();
                     created
                 }
@@ -719,7 +805,35 @@ impl Connection {
             };
             ErrorObject::new(code, error.to_string())
         })?;
+        if params.release_on_idle == Some(true) {
+            self.state.claim_release(session.id(), self.release_id);
+        }
         let summary = self.state.summary(&session);
+        // A request the settings overrule is answered, not silently dropped.
+        let mut warnings = Vec::new();
+        if params.worktree == Some(true) && self.state.worktrees_off() {
+            warnings.push(
+                "worktrees.mode is off: the session shares the environment's folders instead of \
+                 starting on a worktree"
+                    .to_string(),
+            );
+        }
+        // The creator asked for the right to answer this session's permission requests itself.
+        let caller_key = if params.caller_key == Some(true) {
+            match self.caller_key_grantable() {
+                Ok(()) => Some(self.state.mint_caller_key(session.id())),
+                Err(refused) => {
+                    warnings.push(format!(
+                        "no caller key was given, so only the user can allow this session's \
+                         permission requests ({})",
+                        refused.message
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok((
             SessionCreateResult {
                 session_id: session.id().to_string(),
@@ -728,6 +842,8 @@ impl Connection {
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
+                warnings,
+                caller_key,
             },
             events,
         ))
@@ -753,9 +869,20 @@ impl Connection {
         params: SessionControlParams,
     ) -> impl Future<Output = Result<SessionControlResult, ErrorObject>> + Send + 'static {
         let state = Arc::clone(&self.state);
+        let release_id = self.release_id;
         async move {
             // Archiving works on archived sessions too (which are not running).
             match params.action.as_str() {
+                "release_on_idle" => {
+                    if state.session(&params.session_id).is_none() {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            format!("no running session {}", params.session_id),
+                        ));
+                    }
+                    state.claim_release(&params.session_id, release_id);
+                    return Ok(SessionControlResult::default());
+                }
                 "archive" => {
                     state.archive(&params.session_id).map_err(archive_error)?;
                     return Ok(SessionControlResult::default());
@@ -840,6 +967,20 @@ impl Connection {
                     Some(session.set_model(model).await.map_err(switch_error)?)
                 }
                 "compact" => Some(session.compact().await.map_err(switch_error)?),
+                "set_harness" => {
+                    let spec = params.harness.as_deref().ok_or_else(|| {
+                        ErrorObject::new(codes::INVALID_PARAMS, "set_harness needs harness")
+                    })?;
+                    let (harness, previous, _notices) = state
+                        .set_harness(&session, spec)
+                        .await
+                        .map_err(|(code, message)| ErrorObject::new(code, message))?;
+                    return Ok(SessionControlResult {
+                        harness: Some(harness),
+                        previous_harness: Some(previous),
+                        ..SessionControlResult::default()
+                    });
+                }
                 "set_effort" => {
                     let effort = params
                         .effort
@@ -994,6 +1135,8 @@ impl Connection {
             agent_id: None,
             confirm_budget,
             attachments: Vec::new(),
+            // A built-in prompt, not one the user wrote: nothing in it is expanded.
+            typed: false,
         })
     }
 
@@ -1003,6 +1146,9 @@ impl Connection {
         // whose own permissions allow more is the user's own to start or steer.
         self.steering_gate(&params.session_id, "send a message to this session")?;
         let session = self.session(&params.session_id)?;
+        // Anyone but the harness that made the session writing to it takes it over.
+        self.state
+            .release_taken_over(&params.session_id, self.release_id);
         // A message that starts a turn waits on the session's budgets; steering
         // joins a running turn, which always finishes.
         let steering = params.mode == Some(imperium_protocol::session::SendMode::Steer)
@@ -1026,6 +1172,10 @@ impl Connection {
                 attachments,
                 params.mode.unwrap_or_default(),
                 params.agent_id.as_deref(),
+                // The client says a person typed it (the chat, the desktop composer, a headless
+                // run's task, and a paired phone client may); left out (`mcp-serve`, a mod, an
+                // older client, any other caller) the text reaches the model as written.
+                params.typed,
             )
             .map_err(queue_error)?;
         Ok(SessionSendResult { id })
@@ -1051,6 +1201,45 @@ pub(super) fn builtin_text(command: BuiltinCommand, args: &str) -> String {
     }
 }
 
+/// `session.skills`: what `/` completes to in the session.
+fn slash_skills(
+    session: &imperium_engine::Session,
+) -> imperium_protocol::methods::SessionSkillsResult {
+    imperium_protocol::methods::SessionSkillsResult {
+        skills: session
+            .slash_skills()
+            .into_iter()
+            .map(|skill| imperium_protocol::methods::SessionSkill {
+                name: skill.full_name(),
+                description: skill.description,
+                argument_hint: skill.argument_hint,
+                origin: skill.origin,
+                kind: None,
+            })
+            .chain(session.slash_prompts().into_iter().map(|prompt| {
+                let hint: Vec<String> = prompt
+                    .arguments
+                    .iter()
+                    .map(|argument| {
+                        if argument.required {
+                            format!("<{}>", argument.name)
+                        } else {
+                            format!("[{}]", argument.name)
+                        }
+                    })
+                    .collect();
+                imperium_protocol::methods::SessionSkill {
+                    name: prompt.command,
+                    description: prompt.description,
+                    argument_hint: (!hint.is_empty()).then(|| hint.join(" ")),
+                    origin: format!("mcp:{}", prompt.server),
+                    kind: Some(imperium_protocol::methods::SessionSkillKind::McpPrompt),
+                }
+            }))
+            .collect(),
+    }
+}
+
 /// Whether an environment's own permissions allow more than the user's rules alone: a path grant
 /// or an allow rule (deny and ask rules only narrow).
 pub(crate) fn widening_permissions(
@@ -1061,4 +1250,29 @@ pub(crate) fn widening_permissions(
             .rules
             .iter()
             .any(|rule| rule.action == imperium_protocol::permissions::RuleAction::Allow)
+}
+
+/// The events of `history` from index `after` on; all of them when `after` is `None`, none when
+/// it is past the end.
+fn history_after<T>(mut history: Vec<T>, after: Option<u64>) -> Vec<T> {
+    if let Some(after) = after {
+        let skip = usize::try_from(after).map_or(history.len(), |n| n.min(history.len()));
+        history.drain(..skip);
+    }
+    history
+}
+
+#[cfg(test)]
+mod history_after_tests {
+    use super::history_after;
+
+    #[test]
+    fn history_is_cut_at_the_cursor() {
+        let all = vec![1, 2, 3, 4];
+        assert_eq!(history_after(all.clone(), None), all);
+        assert_eq!(history_after(all.clone(), Some(0)), all);
+        assert_eq!(history_after(all.clone(), Some(3)), vec![4]);
+        assert_eq!(history_after(all.clone(), Some(4)), Vec::<i32>::new());
+        assert_eq!(history_after(all, Some(u64::MAX)), Vec::<i32>::new());
+    }
 }

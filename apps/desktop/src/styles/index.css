@@ -1,14 +1,15 @@
 /* The desktop stylesheet: one file per surface, imported in cascade order. Rules that compete at the
-   same specificity are decided by this order, so keep it. models/modelConfig.css is imported by its
+   same specificity are decided by this order, so keep it: glass.css comes after every surface it tints, and
+   forced-colors.css last. models/modelConfig.css is imported by its
    dialog and loads before all of these. */
 
 @import "@fontsource-variable/inter/index.css";
-@import "./tokens.css";
+@import "@imperium/ui/styles/tokens.css";
 @import "./base.css";
 @import "./dialog.css";
 @import "./shell.css";
 @import "./sidebar.css";
-@import "./palette.css";
+@import "@imperium/ui/styles/palette.css";
 @import "./session.css";
 @import "./pull-request.css";
 @import "./settings.css";
@@ -17,8 +18,11 @@
 @import "./models.css";
 @import "./environments.css";
 @import "./panels.css";
+@import "./editor.css";
 @import "./tour.css";
+@import "./tips.css";
 @import "./house-models.css";
 @import "./mods.css";
 @import "./primitives.css";
+@import "@imperium/ui/styles/glass.css";
 @import "./forced-colors.css";

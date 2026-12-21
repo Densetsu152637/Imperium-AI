@@ -6,10 +6,9 @@ import { useEffect, useRef, useState } from "react";
 
 import type { SessionSearchHit } from "@imperium/protocol";
 
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { highlightSegments, hitKindLabel, searchSessions, type SearchClient } from "../sessions/sessionSearch";
 
 /** Wait this long after typing stops before searching. */

@@ -99,6 +99,23 @@ mod tests {
                 let target = params["targetId"].as_str().unwrap_or_default();
                 Reply::Answer(json!({"sessionId": target.replacen('T', "S", 1)}))
             }
+            // Session `Sn` shows page `Tn`, whose main frame has the page's id.
+            "Page.getFrameTree" => {
+                let session = command["sessionId"].as_str().unwrap_or("S0");
+                Reply::Answer(json!({"frameTree": {"frame": {
+                    "id": session.replacen('S', "T", 1), "loaderId": "L0"
+                }}}))
+            }
+            // The context is reported, as a browser does, before the answer.
+            "Page.createIsolatedWorld" => Reply::EventThen(
+                json!({"method": "Runtime.executionContextCreated",
+                "sessionId": command["sessionId"],
+                "params": {"context": {
+                    "id": 7, "name": params["worldName"], "uniqueId": "U7",
+                    "auxData": {"frameId": params["frameId"]}
+                }}}),
+                json!({"executionContextId": 7}),
+            ),
             "Target.getTargets" => Reply::Answer(json!({"targetInfos": [
                 {"targetId": "T0", "type": "page", "url": "about:blank", "title": ""}
             ]})),
@@ -164,8 +181,9 @@ mod tests {
         }
     }
 
-    /// Every process id the operating system lists.
-    fn all_processes() -> Vec<(u32, u32)> {
+    /// Every process the operating system lists: its id, its parent's id, and on Windows when
+    /// it started (100 ns ticks; 0 when unknown, and everywhere else).
+    fn all_processes() -> Vec<(u32, u32, u64)> {
         let listing = if cfg!(windows) {
             run_os_tool(
                 "powershell",
@@ -173,7 +191,7 @@ mod tests {
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }",
+                    "Get-CimInstance Win32_Process | ForEach-Object { $t = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks } else { 0 }; \"$($_.ProcessId) $($_.ParentProcessId) $t\" }",
                 ],
             )
         } else {
@@ -183,20 +201,37 @@ mod tests {
             .lines()
             .filter_map(|line| {
                 let mut parts = line.split_whitespace();
-                Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+                let pid = parts.next()?.parse().ok()?;
+                let ppid = parts.next()?.parse().ok()?;
+                let started = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+                Some((pid, ppid, started))
             })
             .collect()
     }
 
     /// `root` and every process descended from it.
+    ///
+    /// Windows keeps a process's parent id after the parent has ended, and reuses ids, so a
+    /// process whose long-gone parent had the id one of the tree's processes has now (such as
+    /// `wininit`, whose parent `smss` instance exits at boot) would look like a descendant. A
+    /// child is counted only when it started no earlier than the parent that holds that id.
     pub(crate) fn process_tree(root: u32) -> Vec<u32> {
-        let pairs = all_processes();
+        let processes = all_processes();
+        let started = |id: u32| {
+            processes
+                .iter()
+                .find(|(pid, _, _)| *pid == id)
+                .map_or(0, |(_, _, started)| *started)
+        };
         let mut tree = vec![root];
         let mut index = 0;
         while index < tree.len() {
             let parent = tree[index];
-            for (pid, ppid) in &pairs {
-                if *ppid == parent && *pid != parent && !tree.contains(pid) {
+            let parent_started = started(parent);
+            for (pid, ppid, child_started) in &processes {
+                let after_parent =
+                    parent_started == 0 || *child_started == 0 || *child_started >= parent_started;
+                if *ppid == parent && *pid != parent && after_parent && !tree.contains(pid) {
                     tree.push(*pid);
                 }
             }
@@ -207,6 +242,6 @@ mod tests {
 
     /// Whether a process with this id exists now.
     pub(crate) fn process_exists(pid: u32) -> bool {
-        all_processes().iter().any(|(known, _)| *known == pid)
+        all_processes().iter().any(|(known, _, _)| *known == pid)
     }
 }

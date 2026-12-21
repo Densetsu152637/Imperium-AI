@@ -13,12 +13,20 @@
 //!
 //! Not mediated by Landlock: `connect` to a pathname Unix socket (the daemon's socket is
 //! protected by its token, which lives in files the ruleset hides), UDP, and, before ABI 6, signals
-//! and abstract sockets. The ruleset is built here, in the parent, and applied in the child by
-//! `imperium_ipc::confine_before_exec`; a kernel that does not enforce it fails the spawn.
+//! and abstract sockets. The ruleset is described here, in the parent, as an
+//! [`imperium_limits::confine::Confinement`], and built once to check that the kernel enforces
+//! it. A command with no cap unit applies it in the child by `imperium_ipc::confine_before_exec`;
+//! a command in a cap unit starts through the unit's launcher, which cannot carry that hook, so the
+//! launcher applies the same confinement itself after joining the unit. Either way a kernel that
+//! does not enforce it fails the command, which never runs unconfined.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+use imperium_limits::confine::Access;
+pub(crate) use imperium_limits::confine::Confinement;
 
 use crate::ToolError;
 
@@ -197,23 +205,34 @@ fn sweep_stale_temp_folders() {
     }
 }
 
-/// The process that runs `command` in `plan.cwd` under a Landlock ruleset built from `plan`.
-#[cfg(target_os = "linux")]
+/// The process that runs `command` in `plan.cwd` under a Landlock ruleset built from `plan`
+/// (the tests' entry; commands start through [`confined_command`]).
+#[cfg(all(target_os = "linux", test))]
 pub(crate) fn command(
     plan: &Plan<'_>,
     command: &str,
 ) -> Result<tokio::process::Command, ToolError> {
+    confined_command(plan, command).map(|(process, _)| process)
+}
+
+/// [`command`], with the confinement its hook applies: a cap unit's launcher applies it instead,
+/// since the unit's command is rebuilt behind the launcher without the hook.
+#[cfg(target_os = "linux")]
+pub(crate) fn confined_command(
+    plan: &Plan<'_>,
+    command: &str,
+) -> Result<(tokio::process::Command, Confinement), ToolError> {
     command_with(plan, command, true)
 }
 
-/// [`command`], where `kernel_has_landlock` false stands for a kernel that does not enforce
-/// Landlock (tests only pass false): the command is refused, never run unconfined.
+/// [`confined_command`], where `kernel_has_landlock` false stands for a kernel that does not
+/// enforce Landlock (tests only pass false): the command is refused, never run unconfined.
 #[cfg(target_os = "linux")]
 fn command_with(
     plan: &Plan<'_>,
     command: &str,
     kernel_has_landlock: bool,
-) -> Result<tokio::process::Command, ToolError> {
+) -> Result<(tokio::process::Command, Confinement), ToolError> {
     if !kernel_has_landlock {
         return Err(no_landlock());
     }
@@ -225,7 +244,8 @@ fn command_with(
             "cannot make the command's temporary folder: {error}"
         ))
     })?;
-    let ruleset = enforceable_ruleset(plan, &temp).inspect_err(|_| {
+    let confinement = confinement(plan, &temp);
+    let ruleset = enforceable_ruleset(&confinement).inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&temp);
     })?;
     let mut process = crate::exec::shell(command);
@@ -236,7 +256,15 @@ fn command_with(
         .env("TEMP", &temp)
         .env("XDG_CACHE_HOME", temp.join("cache"));
     imperium_ipc::confine_before_exec(process.as_std_mut(), ruleset);
-    Ok(process)
+    Ok((process, confinement))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn confined_command(
+    plan: &Plan<'_>,
+    command_line: &str,
+) -> Result<(tokio::process::Command, Confinement), ToolError> {
+    command(plan, command_line).map(|process| (process, Confinement::default()))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -251,87 +279,54 @@ pub(crate) fn command(
     ))
 }
 
-/// The ruleset for `plan` with `temp` writable, after checking that this kernel can enforce it.
+/// What `plan` allows, with `temp` writable: the system folders (read and run), `/proc` (read),
+/// `/dev` (devices), the named home files (read), the readable and writable folders.
 #[cfg(target_os = "linux")]
-fn enforceable_ruleset(
-    plan: &Plan<'_>,
-    temp: &Path,
-) -> Result<landlock::RulesetCreated, ToolError> {
-    use landlock::{
-        ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd,
-        Ruleset, RulesetAttr, RulesetCreatedAttr, Scope,
-    };
-    // The newest rights the crate knows (ABI 10): truncation, device `ioctl`, and on the newest
-    // kernels connecting to a pathname Unix socket, which only a folder with a rule may be used
-    // for. A kernel that lacks some drops them (best effort), but never the rest.
-    const ABI_FS: ABI = ABI::V10;
-    // Landlock is there at all: a hard requirement for its first ABI.
-    Ruleset::default()
-        .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(AccessFs::from_all(ABI::V1))
-        .and_then(Ruleset::create)
-        .map_err(|_| no_landlock())?;
-    let mut ruleset = Ruleset::default()
-        .handle_access(AccessFs::from_all(ABI_FS))
-        .and_then(|ruleset| ruleset.scope(Scope::from_all(ABI::V6)))
-        .map_err(|error| ToolError::Io(format!("Landlock ruleset: {error}")))?;
-    if !plan.network {
-        // TCP `connect` and `bind` are denied (ABI 4, Linux 6.7). Without the ABI the command
-        // is refused rather than run with a network it was told not to have.
-        ruleset = ruleset
-            .set_compatibility(CompatLevel::HardRequirement)
-            .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
-            .map_err(|_| {
-                unavailable(
-                    "isolation.network = false needs Landlock ABI 4 (Linux 6.7 or later), which \
-                     this kernel does not have",
-                )
-            })?
-            .set_compatibility(CompatLevel::BestEffort);
+fn confinement(plan: &Plan<'_>, temp: &Path) -> Confinement {
+    let mut rules: Vec<(PathBuf, Access)> = SYSTEM_FOLDERS
+        .iter()
+        .map(|folder| (PathBuf::from(folder), Access::Read))
+        .collect();
+    rules.push((PathBuf::from("/proc"), Access::Read));
+    rules.push((PathBuf::from("/dev"), Access::Device));
+    if let Some(home) = plan.home {
+        rules.extend(
+            HOME_FILES
+                .iter()
+                .map(|file| (home.join(file), Access::ReadFile)),
+        );
     }
-    let mut created = ruleset
-        .create()
-        .map_err(|error| ToolError::Io(format!("Landlock ruleset: {error}")))?;
+    rules.extend(
+        plan.readable
+            .iter()
+            .map(|folder| (folder.clone(), Access::Read)),
+    );
+    rules.extend(
+        plan.writable
+            .iter()
+            .map(|folder| (folder.clone(), Access::ReadWrite)),
+    );
+    rules.push((temp.to_owned(), Access::ReadWrite));
+    Confinement {
+        rules,
+        deny_tcp: !plan.network,
+    }
+}
 
-    let read = AccessFs::from_read(ABI_FS);
-    let all = AccessFs::from_all(ABI_FS);
-    let device = AccessFs::ReadFile
-        | AccessFs::ReadDir
-        | AccessFs::WriteFile
-        | AccessFs::Truncate
-        | AccessFs::IoctlDev;
-    let mut rules: Vec<(&Path, BitFlags<AccessFs>)> = Vec::new();
-    for folder in SYSTEM_FOLDERS {
-        rules.push((Path::new(folder), read));
-    }
-    rules.push((Path::new("/proc"), read));
-    rules.push((Path::new("/dev"), device));
-    let home_files: Vec<PathBuf> = plan
-        .home
-        .map(|home| HOME_FILES.iter().map(|file| home.join(file)).collect())
-        .unwrap_or_default();
-    for file in &home_files {
-        rules.push((file, AccessFs::ReadFile.into()));
-    }
-    for folder in plan.readable {
-        rules.push((folder, read));
-    }
-    for folder in plan.writable {
-        rules.push((folder, all));
-    }
-    rules.push((temp, all));
-    for (path, access) in rules {
-        // A path that does not exist has nothing to allow.
-        let Ok(fd) = PathFd::new(path) else {
-            continue;
-        };
-        created = created
-            .add_rule(PathBeneath::new(fd, access))
-            .map_err(|error| {
-                ToolError::Io(format!("Landlock rule for {}: {error}", path.display()))
-            })?;
-    }
-    Ok(created)
+/// The ruleset for `confinement`, after checking that this kernel can enforce it.
+#[cfg(target_os = "linux")]
+fn enforceable_ruleset(confinement: &Confinement) -> Result<landlock::RulesetCreated, ToolError> {
+    use imperium_limits::confine::ConfineError;
+    confinement.ruleset().map_err(|error| match error {
+        ConfineError::NoLandlock => no_landlock(),
+        // Without the ABI the command is refused rather than run with a network it was told
+        // not to have.
+        ConfineError::NoTcpRules => unavailable(
+            "isolation.network = false needs Landlock ABI 4 (Linux 6.7 or later), which this \
+             kernel does not have",
+        ),
+        ConfineError::Ruleset(message) => ToolError::Io(message),
+    })
 }
 
 #[cfg(test)]

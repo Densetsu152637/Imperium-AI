@@ -1,0 +1,43 @@
+/* Native glass: where the window itself is translucent (Acrylic or Mica on Windows 11, vibrancy
+   on macOS; settings.ts sets data-native="on" once the shell says the effect is on), the
+   backdrop's ground thins by --window-t and the blurred desktop shows through it, under the
+   lights and the panes. Past the safe limit (0.15) the panes keep a floor that rises with the
+   slider, 2 for 1, to its full value (0.7) at half way and stays there to the top, where no
+   ground is left. :where keeps reduced transparency on top. */
+:root:where([data-native="on"]) {
+  --backing-alpha: calc(1 - var(--window-t));
+  --glass-floor: min(0.7, calc(2 * max(0, calc(var(--window-t) - 0.15))));
+}
+
+/* Reduced transparency: data-transparency="reduced" on the root (settings.ts sets it from
+   Settings → Appearance → Transparency, which follows the operating system until one is chosen).
+   Every glass token takes its opaque partner, so no component branches on the mode; glass.css
+   also turns backdrop-filter off, so it computes to none and not to blur(0px). */
+:root[data-transparency="reduced"] {
+  --backdrop: none; /* flat: glass.css paints --bg under it */
+  --glass-0: var(--surface);
+  --glass-1: var(--surface);
+  --glass-2: var(--surface-raised);
+  --glass-3: var(--surface-overlay);
+  --glass-blur-3: 0px;
+  --backing-alpha: 1;
+  --glass-edge: var(--border-strong);
+  --glass-shine: 0 0 0 0 transparent; /* draws nothing, and unlike none can stay in a list of shadows */
+}
+
+/* Forced colours are always reduced, whatever the setting says: the system palette replaces the
+   tints, and a blur over it would only cost frames. */
+@media (forced-colors: active) {
+  :root,
+  :root[data-theme] {
+    --backdrop: none;
+    --glass-0: var(--surface);
+    --glass-1: var(--surface);
+    --glass-2: var(--surface-raised);
+    --glass-3: var(--surface-overlay);
+    --glass-blur-3: 0px;
+    --backing-alpha: 1;
+    --glass-edge: var(--border-strong);
+    --glass-shine: 0 0 0 0 transparent; /* draws nothing, and unlike none can stay in a list of shadows */
+  }
+}

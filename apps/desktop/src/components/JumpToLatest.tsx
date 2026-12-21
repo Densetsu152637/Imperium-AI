@@ -4,7 +4,7 @@
 
 import { ArrowDown } from "lucide-react";
 
-import { jumpLabel } from "../sessions/follow";
+import { jumpLabel } from "@imperium/client";
 import type { FollowScroll } from "../sessions/useFollowScroll";
 
 export function JumpToLatest({ follow }: { follow: FollowScroll }) {

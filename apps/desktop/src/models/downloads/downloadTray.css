@@ -1,0 +1,95 @@
+/* The model downloads card at the foot of the corner stack (the ToastHost, primitives.css .toast-host): a raised
+   card, one row a download, the failed ones in the danger colour. */
+
+.download-tray {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--elev-2);
+  animation: rise-in var(--dur-base) var(--ease-standard);
+}
+
+.download-tray-title {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+}
+
+.download-tray ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  max-height: calc(320 * var(--px));
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.download-tray-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.download-tray-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.download-tray-name {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.download-tray-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+}
+
+.download-tray-quant {
+  flex: none;
+  color: var(--text-muted);
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
+}
+
+.download-tray-row progress {
+  width: 100%;
+}
+
+.download-tray-status {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.download-tray-status.failed {
+  color: var(--danger);
+}
+
+.download-tray-row.done .download-tray-status {
+  color: var(--ok);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .download-tray {
+    animation: none;
+  }
+}

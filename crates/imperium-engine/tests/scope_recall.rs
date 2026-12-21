@@ -158,6 +158,7 @@ fn spawn(
         instructions: None,
         personality: None,
         max_steps: 30,
+        loop_guard: Default::default(),
         auto_compact: false,
         auto_compact_at: None,
         attended: true,

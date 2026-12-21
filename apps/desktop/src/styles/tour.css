@@ -64,7 +64,7 @@
   height: calc(6 * var(--px));
   border-radius: var(--radius-full);
   background: var(--border-control);
-  opacity: 0.45;
+  opacity: var(--opacity-disabled);
 }
 
 .tour-dot.done {
@@ -72,7 +72,7 @@
 }
 
 .tour-dot.current {
-  background: var(--accent);
+  background: var(--accent-strong);
   opacity: 1;
 }
 

@@ -170,6 +170,9 @@ pub(crate) struct Recorder {
     pub variant: Arc<EvalVariant>,
     pub placeholders: Placeholders,
     pub pricing: Option<Pricing>,
+    /// The ids of the models a `--model-alias` names other than the run's own: the run holds
+    /// no prices for them, so their calls are not priced as the run's model.
+    pub unpriced: Arc<[String]>,
 }
 
 impl ChatClient for Recorder {
@@ -228,7 +231,8 @@ impl Recorder {
         };
         let reported = completion.usage;
         let usage = reported.unwrap_or_else(|| estimate(&messages, &completion));
-        self.account(root, &usage, reported.is_none());
+        let priced = !self.unpriced.iter().any(|id| id == request.model);
+        self.account(root, &usage, reported.is_none(), priced);
         if root {
             self.remember_reply(&completion);
         }
@@ -270,10 +274,11 @@ impl Recorder {
         lock(&self.record).last_reply = Some(message.to_wire());
     }
 
-    fn account(&self, root: bool, usage: &Usage, estimated: bool) {
+    fn account(&self, root: bool, usage: &Usage, estimated: bool, priced: bool) {
         let cost = self
             .pricing
             .as_ref()
+            .filter(|_| priced)
             .map_or(0.0, |pricing| pricing.cost_usd(usage));
         let mut record = lock(&self.record);
         if estimated {

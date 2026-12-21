@@ -7,8 +7,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-import { Badge } from "../components/Badge";
-import { Notice } from "../components/Notice";
+import { Badge, Notice } from "@imperium/ui";
 import { Row, RowNote } from "../components/SettingsRow";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";

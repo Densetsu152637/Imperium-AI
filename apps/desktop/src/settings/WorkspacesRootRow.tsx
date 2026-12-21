@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import type { ConfigEntry, WorkspacesProgress } from "@imperium/protocol";
 import { Row } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { pickFolder } from "../daemon/connection";
 
 /**

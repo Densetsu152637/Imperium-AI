@@ -510,6 +510,7 @@ mod tests {
     fn loaded(id: &str, pid: Option<u32>, in_use: u32) -> LoadedStatus {
         let idle = (in_use == 0).then(|| Duration::from_secs(60));
         LoadedStatus {
+            cpu_moe_layers: 0,
             model_id: id.into(),
             runtime: "llamacpp".into(),
             base_url: "http://127.0.0.1:1/v1".into(),
@@ -520,6 +521,8 @@ mod tests {
             context: 4096,
             pool_tokens: 8192,
             pool_reserved_tokens: in_use * 1024,
+            pool_elastic: true,
+            squeezed: false,
             gpu_layers: 20,
             all_layers_on_gpu: false,
             vram_bytes: 5 * GIB,

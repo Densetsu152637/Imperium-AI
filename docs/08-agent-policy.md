@@ -4,14 +4,14 @@
 
 **Status:** packs load from folders listed in `workflow.packs` through the
 [workflow contract](18-workflow-contract.md). With no packs listed, the bundled snapshot of
-Agent-Custom-Workflow in `policy/agent-custom-workflow` (pinned commit in its `PINNED` file,
+Imperium Doctrine in `policy/imperium-doctrine` (pinned commit in its `PINNED` file,
 MIT, shipped beside the daemon) is used; `workflow.default_pack = false` turns that off, and
 `workflow.enabled = false` turns off packs and project instruction files entirely. Root
 personality selection is implemented ([Personalities](#personalities)), with Marcus Aurelius as
 the default. Fetching updates and the diff-and-accept flow are implemented ([Pack updates](#pack-updates));
 the policy crate that layers packs and decides permissions is implemented (see *The policy crate* below).
 
-Imperium ships with [Agent-Custom-Workflow](https://github.com/Densetsu152637/Agent-Custom-Workflow)
+Imperium ships with [Imperium Doctrine](https://github.com/Densetsu152637/Imperium-Doctrine)
 as its default **policy pack**: the root/manager/leaf roles, delegation defaults, validation,
 git, research, debugging, and other workflows, plus personalities.
 
@@ -22,6 +22,19 @@ git, research, debugging, and other workflows, plus personalities.
 - Upstream adds an **Imperium host adapter** section alongside its Claude Code and Codex
   adapters, mapping its concepts to Imperium tools (`spawn_agent`, `await_tasks`, routing
   hints, telemetry).
+
+### Migrating a clone of the old workflow
+
+The workflow was renamed Imperium Doctrine and moved its domain procedures into skills
+(`skills/<name>/SKILL.md`), its triggers into tables in `workflows/AGENTS.root.md` and
+`workflows/AGENTS.leaf.md`, and left stubs ("Moved to skill ...") at the old paths. If a folder
+in `workflow.packs` is a clone of the old workflow and you pull the new layout, Imperium reads
+it through IWC 1.1 ([18](18-workflow-contract.md#iwc-11-the-imperium-doctrine-layout)): table
+rows are triggers, skills are served through `context_load`, stubs lead to their skill, and
+root-only text is kept from other roles. An older Imperium reads such a folder as entry-index
+links only and would serve role files and nothing matched to tasks; this version says so at
+load time if a pack still yields only role files. A pack pinned with `imperium pack` shows the
+change in `imperium pack diff`, including the items it stops offering, before you accept it.
 
 ## Pack updates
 
@@ -128,6 +141,26 @@ daemon finds the bundled pack itself; the command line has its own lookup of the
 stays in `imperium-engine`, where it is tied to the agent's state. The
 [cleanup plan](plans/cleanup.md#decision-the-policy-crate) records the decisions.
 
+**Rule strings (parser and matcher built, not yet used by evaluation).** The `rules` module of
+`imperium-policy` reads Claude Code's rule syntax: `Tool` or `Tool(specifier)` in `allow`, `ask`
+and `deny` lists. `Bash(...)` is a whole-text wildcard (`*` matches any text including spaces;
+a trailing space and star, or a trailing colon and star, also matches the bare command); a command line is read into its parts
+(`&&`, `||`, `;`, `|`, `|&`, `&`, newline, and commands inside `$( )`, backticks, `<( )`, groups and
+loop bodies) and its redirect targets, fixed wrappers (`timeout`, `time`, `nice`, `nohup`,
+`stdbuf`, `command`, `builtin`, `noglob`, bare `xargs`) and leading assignments are stripped before
+matching, and an allow rule matches past only a short list of safe variables. A line that cannot be
+read in full, or ends in a dangling `&&`, `||` or `|`, is never allowed by a rule: the reader fails
+closed on `$'...'`, `${` other than `${NAME}`, nested backticks, unclear arithmetic and here-document
+delimiters, and bare carriage returns, and it reads Windows `cmd /C` lines with their own rules.
+Deny and ask rules also see through quotes in a program name, a path, case, launchers (`sudo`,
+`env`, `exec`), `sh -c`, `eval`, `xargs` and `find -exec`; a program the reader cannot name matches
+every deny and ask rule. `Read` and
+`Edit` take gitignore-style paths with four anchors (`//` root, `~/` home, `/` the scope's folder,
+and relative to the working directory) and a `Read` deny also covers `Edit`. `WebFetch` takes
+`domain:` patterns, and MCP rules take `mcp__<server>`, `mcp__<server>__*` or a tool glob (an allow
+glob must follow a literal `mcp__<server>__`). Imperium's own tool names are accepted as aliases.
+The old `rules` table and its evaluator are unchanged until the evaluator moves to these rules.
+
 ## How a pack maps onto the engine
 
 | Pack concept                    | Imperium mechanism                                              |
@@ -138,6 +171,18 @@ stays in `imperium-engine`, where it is tied to the agent's state. The
 | Personalities                   | Root-only persona, selectable in settings                       |
 | Host adapter                    | Tool-name and capability mapping table                          |
 | Learning lessons                | Optional memory entries injected for matching tasks             |
+
+## Git rules the pack relies on
+
+The pack tells leaves they never push and that hooks are not skipped; Imperium enforces both
+instead of trusting the text, so a pack's wording cannot lower them. A subagent's `git push` is
+refused in every permission mode, and asks every time when the user sets
+`permissions.subagent_push = "ask"`; `--no-verify` and `core.hooksPath` overrides ask for every
+agent; a force push keeps asking; a subagent cannot start another subagent (delegation depth is
+one). The rules are part of the safety floor and read the command line like a permission rule
+does, so wrappers, shell strings and global options (`git -C dir push`) are seen
+([05](05-tools-and-isolation.md#git-rules-implemented)). Auto-fix sessions are root sessions and
+keep their own push setting.
 
 ## Layering and overrides
 
@@ -210,7 +255,7 @@ is later work; until then, put Markdown files in `<config>/personalities/` by ha
 
 ## Local paths come from app settings
 
-Agent-Custom-Workflow reads per-user machine values from its gitignored `local-paths/` files.
+Imperium Doctrine reads per-user machine values from its gitignored `local-paths/` files.
 Under Imperium those values come from **Imperium's configuration instead**, so there is one
 place to set them:
 
@@ -237,7 +282,7 @@ retrieval that serves pack files to agents are defined in
 A pack is a directory or Git repository with an `imperium-pack.toml`:
 
 ```toml
-name = "agent-custom-workflow"
+name = "imperium-doctrine"
 version = "git:<commit>"
 entry = "AGENTS.md"                 # always-loaded index
 roles = { root = "workflows/AGENTS.root.md", manager = "workflows/AGENTS.manager.md",

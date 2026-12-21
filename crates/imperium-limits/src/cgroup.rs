@@ -230,6 +230,32 @@ impl Tree {
         self.enable(rel)
     }
 
+    /// A group's memory charge (`memory.current`), if it exists.
+    pub(crate) fn group_memory(&self, rel: &str) -> Option<u64> {
+        let dir = open_dir_at(&self.dir, rel).ok()?;
+        read_at(&dir, "memory.current").ok()?.trim().parse().ok()
+    }
+
+    /// Stops everything in a group and removes it, waiting up to 10 s for its units to clean up
+    /// their own cgroups first. Best effort: a group left behind is swept like a stale unit.
+    pub(crate) fn remove_group(&self, rel: &str) {
+        let (parent, name) = rel.rsplit_once('/').unwrap_or((".", rel));
+        let Ok(parent_dir) = open_dir_at(&self.dir, parent) else {
+            return;
+        };
+        if let Ok(dir) = open_dir_at(&parent_dir, name) {
+            // Linux 5.14: the whole subtree at once; older kernels leave it to the units.
+            let _ = write_at(&dir, "cgroup.kill", "1");
+        }
+        for _ in 0..100 {
+            match rmdir_at(&parent_dir, name) {
+                Ok(()) => return,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+    }
+
     /// Creates a unit's cgroup under `parent` (relative to the root; `.` for the root itself).
     pub(crate) fn unit(
         &self,
@@ -274,6 +300,20 @@ impl Tree {
 /// Writes a group's or unit's caps. A unit also gets no swap and `memory.oom.group`, so the
 /// kernel stops it whole rather than one process of it.
 fn write_caps(dir: &OwnedFd, caps: &Caps, unit: bool, cpu: bool) -> io::Result<()> {
+    // A group's caps can be lifted again (`warn` mode, a raised setting): no cap is `max`. A
+    // unit is new, so it has no cap to lift.
+    if !unit {
+        if caps.memory_bytes.is_none() {
+            set_at(dir, "memory.max", "max")?;
+        }
+        if caps.tasks.is_none() {
+            set_at(dir, "pids.max", "max")?;
+        }
+        if cpu && caps.cpu_percent.is_none() {
+            // Reads back as `max <period>`.
+            write_at(dir, "cpu.max", "max")?;
+        }
+    }
     if let Some(bytes) = caps.memory_bytes {
         // The kernel keeps whole pages; caps are whole MiB, so the value reads back unchanged.
         set_at(dir, "memory.max", &bytes.to_string())?;
@@ -318,7 +358,16 @@ fn sweep(dir: &OwnedFd, prefix: &str, keep: Option<&str>) {
         }
     }
     for name in names {
+        remove_kill_child(dir, &name);
         let _ = rmdir_at(dir, &name);
+    }
+}
+
+/// The terminal supervisor's `k` child group (`cgroup.kill`, L8): a unit that still has one
+/// cannot be removed, so a dropped or stale unit removes it first (best effort).
+fn remove_kill_child(parent: &OwnedFd, name: &str) {
+    if let Ok(unit) = open_dir_at(parent, name) {
+        let _ = rmdir_at(&unit, "k");
     }
 }
 
@@ -335,6 +384,16 @@ pub(crate) struct UnitCgroup {
 impl UnitCgroup {
     pub(crate) fn read(&self, name: &str) -> io::Result<String> {
         read_at(&self.dir, name)
+    }
+
+    /// Moves the process `pid` into the unit.
+    pub(crate) fn join(&self, pid: i32) -> io::Result<()> {
+        write_at(&self.dir, "cgroup.procs", &pid.to_string())
+    }
+
+    /// Sets the caps of a unit that already runs (`memory.max`, `pids.max`, `cpu.max`).
+    pub(crate) fn set_caps(&self, caps: &Caps, cpu: bool) -> io::Result<()> {
+        write_caps(&self.dir, caps, true, cpu)
     }
 
     /// The process ids in the unit.
@@ -382,6 +441,7 @@ impl UnitCgroup {
 
 impl Drop for UnitCgroup {
     fn drop(&mut self) {
+        let _ = rmdir_at(&self.dir, "k");
         let _ = rmdir_at(&self.parent, &self.name);
     }
 }

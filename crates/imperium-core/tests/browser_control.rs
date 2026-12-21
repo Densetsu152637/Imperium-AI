@@ -214,6 +214,8 @@ async fn the_user_takes_the_browser_over_drives_it_and_gives_it_back() {
         eprintln!("no Chrome, Chromium, or Edge found; skipping");
         return;
     }
+    // The fixtures are served from loopback, which the browser's proxy otherwise refuses.
+    imperium_web::browser::allow_loopback_for_tests();
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), true);
@@ -360,6 +362,8 @@ async fn stopping_the_daemon_leaves_no_browser_process_behind() {
         eprintln!("no Chrome, Chromium, or Edge found; skipping");
         return;
     }
+    // The fixtures are served from loopback, which the browser's proxy otherwise refuses.
+    imperium_web::browser::allow_loopback_for_tests();
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), true);

@@ -272,7 +272,8 @@ async fn changing_the_root_moves_the_folders_and_a_target_that_is_not_empty_is_r
     )
     .unwrap();
 
-    let mut connection = Connection::new(Arc::clone(&state));
+    // The user's own process: the working folders' place is a setting only the user changes.
+    let mut connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
     handshake(&mut connection);
 
     // A folder that is not empty is refused: nothing moves and the setting is not written.
@@ -352,6 +353,70 @@ async fn changing_the_root_moves_the_folders_and_a_target_that_is_not_empty_is_r
             .join(second.id())
             .is_dir()
     );
+}
+
+/// `workspaces.root` and `workspaces.move` are the user's own: any other caller (here a
+/// connection off the local socket, as an agent's command over TCP) is refused with
+/// `USER_ONLY_SETTING` and nothing moves. The user is refused a place inside, or holding, the
+/// configuration or data folder.
+#[tokio::test]
+async fn only_the_user_moves_the_folders_and_never_into_the_own_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "http://127.0.0.1:9/v1");
+    let env = environment(&state, "Work", project.path());
+    let (session, _events) = state
+        .create_in_environment(&env, None, SessionOptions::default())
+        .unwrap();
+    let id = session.id().to_string();
+    drop(session);
+    seed_session_files(home.path(), &env, &id);
+    let config_file = home.path().join("config").join("config.toml");
+    let before = std::fs::read_to_string(&config_file).ok();
+
+    let target = elsewhere.path().join("moved");
+    let mut agent = Connection::new(Arc::clone(&state));
+    handshake(&mut agent);
+    let refused = set_root(&mut agent, 2, json!(target.display().to_string()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, -32013, "{}", refused.message);
+    let frame = json!({"jsonrpc": "2.0", "id": 3, "method": "workspaces.move",
+        "params": {"path": target.display().to_string()}});
+    let handled = agent.handle_text(&frame.to_string());
+    let outcome = match handled.response {
+        Some(Response { outcome, .. }) => outcome,
+        None => handled.deferred.expect("a reply").await.outcome,
+    };
+    match outcome {
+        Outcome::Error(error) => assert_eq!(error.code, -32013, "{}", error.message),
+        Outcome::Result(value) => panic!("moved for another caller: {value}"),
+    }
+    assert!(!target.exists(), "nothing moved");
+    assert!(scratch(home.path(), &env, &id).join("notes.txt").is_file());
+    assert_eq!(std::fs::read_to_string(&config_file).ok(), before);
+
+    let mut user = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
+    handshake(&mut user);
+    for (id_, inside) in [
+        (4, home.path().join("config").join("x")),
+        (5, home.path().join("config")),
+        (6, home.path().join("data").join("other")),
+        (7, home.path().to_path_buf()),
+    ] {
+        let refused = set_root(&mut user, id_, json!(inside.display().to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("Imperium's"),
+            "{}: {}",
+            inside.display(),
+            refused.message
+        );
+    }
+    assert!(scratch(home.path(), &env, &id).join("notes.txt").is_file());
+    assert_eq!(std::fs::read_to_string(&config_file).ok(), before);
 }
 
 #[tokio::test]
@@ -925,4 +990,79 @@ async fn saved_tool_results_outlive_archiving_and_go_with_the_deleted_session() 
 
     state.delete_session(&id, false).unwrap();
     assert!(!results.exists(), "deleting the session deletes them");
+}
+
+#[tokio::test]
+async fn a_move_is_refused_while_a_session_has_a_background_command_running() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let url = fake_model(Arc::clone(&prompts)).await;
+    let state = daemon(home.path(), &url);
+    let env = environment(&state, "Work", project.path());
+    let (session, _events) = state
+        .create_in_environment(&env, None, SessionOptions::default())
+        .unwrap();
+    let id = session.id().to_string();
+    let command = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 > NUL"
+    } else {
+        "sleep 30"
+    };
+    session
+        .workspace()
+        .processes()
+        .start(session.workspace(), command)
+        .unwrap();
+
+    let target = elsewhere.path().join("moved");
+    let error = state
+        .move_workspaces(&target.display().to_string())
+        .unwrap_err();
+    assert!(error.contains("background commands running"), "{error}");
+    assert!(error.contains(&id), "{error}");
+    assert!(error.contains(command), "{error}");
+    assert!(!target.exists(), "nothing was moved");
+    assert!(root_of(home.path()).exists(), "the folders stayed");
+
+    // Stopping them lets the move through.
+    session.stop_processes_now();
+    state
+        .move_workspaces(&target.display().to_string())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_session_ends_its_background_command_and_removes_the_scratch_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let url = fake_model(Arc::clone(&prompts)).await;
+    let state = daemon(home.path(), &url);
+    let env = environment(&state, "Work", project.path());
+    let (session, _events) = state
+        .create_in_environment(&env, None, SessionOptions::default())
+        .unwrap();
+    let id = session.id().to_string();
+    let folder = scratch(home.path(), &env, &id);
+    assert!(folder.is_dir());
+    let command = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 > NUL"
+    } else {
+        "sleep 30"
+    };
+    session
+        .workspace()
+        .processes()
+        .start(session.workspace(), command)
+        .unwrap();
+    assert_eq!(session.workspace().processes().active_commands().len(), 1);
+
+    state.delete_session(&id, false).unwrap();
+    assert!(!folder.exists(), "the scratch folder is gone");
+    assert!(
+        session.workspace().processes().active_commands().is_empty(),
+        "the command is gone"
+    );
 }

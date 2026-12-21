@@ -37,7 +37,7 @@ impl<W: Write> Masked<W> {
         let text = String::from_utf8_lossy(&self.buffer).into_owned();
         self.buffer.clear();
         self.inner
-            .write_all(imperium_cloud_api::key::redact(&text).as_bytes())?;
+            .write_all(imperium_cloud_client::key::redact(&text).as_bytes())?;
         self.inner.flush()
     }
 }

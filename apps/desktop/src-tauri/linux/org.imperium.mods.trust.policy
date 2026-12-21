@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  The OS confirmation behind trusting a mod to run in the app's own window (docs/06-extensibility.md,
+  "Who may grant trust and approval"). After the daemon's process check, imperium-core asks polkit
+  to authenticate the user for this action, with itself as the subject. auth_self, never
+  auth_self_keep: every grant asks again. Installed by the .deb and .rpm under
+  /usr/share/polkit-1/actions. Where it is not registered, no mod is trusted.
+-->
+<policyconfig>
+  <vendor>Imperium</vendor>
+  <vendor_url>https://github.com/Densetsu152637/Imperium-AI</vendor_url>
+  <action id="org.imperium.mods.trust">
+    <description>Trust an Imperium mod to run inside the app's own window</description>
+    <message>Authentication is required to let an Imperium mod run inside the app's own window, where it can read and change everything the app can and act as you (the mod is named in the terminal that asked)</message>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

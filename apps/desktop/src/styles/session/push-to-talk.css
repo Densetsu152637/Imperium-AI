@@ -1,0 +1,28 @@
+/* Push-to-talk status */
+.composer .mic.recording {
+  background: var(--danger);
+  color: var(--on-danger);
+  border-color: transparent;
+}
+
+.ptt-status {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+
+.ptt-status.error {
+  color: var(--danger);
+}
+
+.ptt-dot {
+  display: inline-block;
+  width: calc(9 * var(--px));
+  height: calc(9 * var(--px));
+  border-radius: var(--radius-full);
+  background: var(--danger);
+  animation: pulse var(--dur-pulse) var(--ease-standard) infinite;
+}

@@ -18,11 +18,12 @@ number: number,
 at_unix_ms: number, 
 /**
  * `turn`: the files before a root turn that changed them. `rewind`: the files just before
- * a rewind, so the rewind can be undone by rewinding to it.
+ * a rewind, so the rewind can be undone by rewinding to it. `merge`: the files just before
+ * a branch was merged in (`session.merge`), likewise.
  */
-kind: "turn" | "rewind", 
+kind: "turn" | "rewind" | "merge", 
 /**
- * For `turn`: the message the turn started with.
+ * For `turn`: the message the turn started with. For `merge`: the branch merged in.
  */
 prompt: string, 
 /**

@@ -12,15 +12,12 @@ import { type FormEvent, type KeyboardEvent, type MouseEvent, useCallback, useEf
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { BrowserAction } from "@imperium/protocol";
 
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
 import { type TabItem, Tabs, tabPanelProps } from "../components/Tabs";
-import type { DaemonClient } from "../daemon/client";
+import { type DaemonClient, browserAddress, clickFraction, keyAction, shownTab, type SessionState } from "@imperium/client";
 import { withAttachedDaemon } from "../daemon/userCall";
 import { actInBrowser, controlBrowser } from "../sessions/browserTakeover";
-import { browserAddress, clickFraction, keyAction, shownTab } from "../sessions/preview";
-import type { SessionState } from "../sessions/sessions";
 
 /** How long typed characters are gathered before they are sent as one action. */
 const TYPE_DELAY_MS = 200;

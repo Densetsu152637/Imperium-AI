@@ -15,10 +15,11 @@ pub struct SessionCheckpoint {
     #[ts(type = "number")]
     pub at_unix_ms: u64,
     /// `turn`: the files before a root turn that changed them. `rewind`: the files just before
-    /// a rewind, so the rewind can be undone by rewinding to it.
-    #[ts(type = "\"turn\" | \"rewind\"")]
+    /// a rewind, so the rewind can be undone by rewinding to it. `merge`: the files just before
+    /// a branch was merged in (`session.merge`), likewise.
+    #[ts(type = "\"turn\" | \"rewind\" | \"merge\"")]
     pub kind: String,
-    /// For `turn`: the message the turn started with.
+    /// For `turn`: the message the turn started with. For `merge`: the branch merged in.
     #[serde(default)]
     pub prompt: String,
     /// One commit per repository.

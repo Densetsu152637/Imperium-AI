@@ -4,10 +4,8 @@
 import { ArrowLeft, Check, CircleArrowUp, Puzzle, SearchX } from "lucide-react";
 import { useEffect, useRef } from "react";
 import type { InstalledPlugin, MarketplaceInfo, PluginListing } from "@imperium/protocol";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { categoriesOf, componentSummary, filterListings, installedById, listingState, plain, type ListingState } from "./model";
 
 export function StateBadge({ state }: { state: ListingState }) {

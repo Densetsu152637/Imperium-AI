@@ -14,7 +14,9 @@ pub enum ToolError {
     UnknownTool(String),
     #[error("invalid arguments: {0}")]
     Invalid(String),
-    #[error("{0} is outside the workspace")]
+    #[error(
+        "{0} is outside the workspace; use a path inside it (a relative path works, and `.` is the workspace root)"
+    )]
     OutsideWorkspace(String),
     #[error("{0} is read-only: a read-only grant or mount allows reading it, not writing")]
     ReadOnly(String),
@@ -379,6 +381,19 @@ impl Invocation {
         }
     }
 
+    /// What the built-in tool `name` does, from its name alone (`None` for any other tool).
+    /// The same answer as [`Invocation::access`] for a call to it.
+    pub fn access_of(name: &str) -> Option<Access> {
+        match name {
+            "read_file" | "list_dir" | "glob" | "grep" | "command_output" | "command_stop" => {
+                Some(Access::Read)
+            }
+            "write_file" | "edit_file" => Some(Access::Write),
+            "run_command" => Some(Access::Execute),
+            _ => None,
+        }
+    }
+
     /// Whether the call only reads files or searches them, so it may run beside other such
     /// calls in one step. [`Invocation::access`] also counts `command_output` and
     /// `command_stop` as reads, but they depend on, or change, a running process, so they stay
@@ -496,6 +511,12 @@ impl Invocation {
                 replace_all,
             } => files::edit_file(workspace, path, old_string, new_string, *replace_all).await,
             Invocation::ListDir { path, offset } => files::list_dir(workspace, path, *offset).await,
+            Invocation::Glob { pattern, scope } if workspace.runtime().is_some() => {
+                search::glob_remote(workspace, pattern, scope).await
+            }
+            Invocation::Grep { query, scope } if workspace.runtime().is_some() => {
+                search::grep_remote(workspace, query, scope).await
+            }
             Invocation::Glob { pattern, scope } => {
                 let (workspace, pattern, scope) =
                     (workspace.clone(), pattern.clone(), scope.clone());
@@ -510,7 +531,14 @@ impl Invocation {
                 background: true,
                 ..
             } => {
-                let id = workspace.processes().start(workspace, command)?;
+                let id = if workspace.runtime().is_some() {
+                    workspace
+                        .processes()
+                        .start_remote(workspace, command)
+                        .await?
+                } else {
+                    workspace.processes().start(workspace, command)?
+                };
                 Ok(format!(
                     "started {id} in the background. Read its output with command_output \
                      {{\"id\": \"{id}\"}} and stop it with command_stop; it is stopped with the \
@@ -619,6 +647,23 @@ pub fn specs() -> Vec<ToolSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_outside_the_workspace_says_what_to_use_instead() {
+        let error = ToolError::OutsideWorkspace("/x".into()).to_string();
+        assert!(error.starts_with("/x is outside the workspace"), "{error}");
+        assert!(error.contains("a relative path works"), "{error}");
+    }
+
+    #[test]
+    fn every_built_in_tool_has_an_access_by_name() {
+        for spec in specs() {
+            assert!(Invocation::access_of(&spec.name).is_some(), "{}", spec.name);
+        }
+        assert_eq!(Invocation::access_of("grep"), Some(Access::Read));
+        assert_eq!(Invocation::access_of("edit_file"), Some(Access::Write));
+        assert_eq!(Invocation::access_of("something_else"), None);
+    }
 
     #[test]
     fn edit_file_takes_replace_all_as_a_flag_or_the_word_in_quotes() {

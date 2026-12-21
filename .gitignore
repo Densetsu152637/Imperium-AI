@@ -3,6 +3,8 @@ __pycache__/
 node_modules/
 packages/protocol/src/index.ts
 apps/desktop/dist/
+apps/desktop/test-results/
+apps/desktop/playwright-report/
 apps/desktop/src-tauri/gen/
 apps/desktop/src-tauri/binaries/
 

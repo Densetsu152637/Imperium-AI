@@ -1,0 +1,44 @@
+# A llama.cpp server for one model, as its own service beside the daemon (the GPU is the service's,
+# not the daemon's). The daemon reaches it as the endpoint `llamacpp`; the service has no published
+# port and no Docker socket. Name the GGUF file under the imperium-models volume:
+#   LLAMACPP_MODEL=qwen3-8b-q4_k_m.gguf docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml up -d
+# Needs the NVIDIA Container Toolkit. Not run in CI (no GPU there): CI renders this file and runs
+# check-compose.py on it. The image is pinned by digest; its tag is the llama.cpp build in
+# pins.env (see there for how it relates to runtimes/llama-cpp.env).
+services:
+  llamacpp:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda-b12182@sha256:77e84a5d6d885c07afbda0ae2fe48f4943f5181c8c8fe3b2e4231e8a1498bb24
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    command:
+      - --model
+      - /models/${LLAMACPP_MODEL:?set LLAMACPP_MODEL to a .gguf file in the imperium-models volume}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${GPU_COUNT:-1}
+              capabilities: [gpu]
+    volumes:
+      - imperium-models:/models:ro
+    networks: [models]
+
+  imperium:
+    networks: [default, models]
+    environment:
+      IMPERIUM_ENDPOINTS__LLAMACPP__BASE_URL: http://llamacpp:8080/v1
+
+networks:
+  # Shared only by the daemon and the model services, with no route out.
+  models:
+    internal: true

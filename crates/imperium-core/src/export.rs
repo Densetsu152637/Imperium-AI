@@ -178,6 +178,7 @@ fn build(session_id: &str, title: &str, events: &[AgentEvent], subagents: bool) 
                 tool,
                 summary,
                 arguments,
+                ..
             } => agents.get_mut(agent_id).unwrap().entries.push(Entry::Tool {
                 call_id: call_id.clone(),
                 tool: tool.clone(),
@@ -720,7 +721,7 @@ pub(crate) fn render(
     };
     // A key in a transcript recorded before keys were masked, or split across pieces of text
     // the transcript joins, is masked here too.
-    let content = imperium_cloud_api::key::redact(&content).into_owned();
+    let content = imperium_cloud_client::key::redact(&content).into_owned();
     SessionExportResult {
         format,
         filename: filename(title, session_id, format),
@@ -787,6 +788,7 @@ mod tests {
                     tool: "spawn_agent".into(),
                     summary: "spawn".into(),
                     arguments: Some("{\"brief\":\"look\"}".into()),
+                    parent_call_id: None,
                 },
             ),
             at(
@@ -820,6 +822,7 @@ mod tests {
                     report: "found it".into(),
                     usage: TokenUsage::default(),
                     cost_usd: None,
+                    result: None,
                     at_ms: None,
                 },
             ),

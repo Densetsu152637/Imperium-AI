@@ -5,10 +5,8 @@
 import { KeyRound, Puzzle, RefreshCw, ShieldCheck, Trash } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { InstalledPlugin, PluginsListResult, SkillInfo } from "@imperium/protocol";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { Switch } from "../components/Switch";
 import { SecretsForm } from "./SecretsForm";
 import { matches, plain } from "./model";
@@ -17,7 +15,7 @@ import { kindLabel, offersApprove } from "./trust";
 export type Scope = "user" | "environment";
 
 const part = (n: number, noun: string) => (n > 0 ? `${n} ${noun}${n === 1 ? "" : "s"}` : null);
-const runsCode = (p: InstalledPlugin) => p.hooks > 0 || p.servers.length > 0;
+const runsCode = (p: InstalledPlugin) => p.hooks > 0 || p.servers.length > 0 || p.harnesses.length > 0;
 /** Needs an approval to load: it runs code, or an agent installed it. */
 const needsApprovalBadge = (p: InstalledPlugin) => runsCode(p) || p.origin === "agent";
 
@@ -158,7 +156,11 @@ export function InstalledView({
                     ))}
                   {plugin.missing_secrets.length > 0 && <Badge tone="warn">Needs secrets</Badge>}
                   <span className="connector-row-counts">
-                    {[part(plugin.hooks, "hook"), plugin.servers.length > 0 ? `servers: ${plugin.servers.map(plain).join(", ")}` : null].filter(Boolean).join(" · ")}
+                    {[
+                      part(plugin.hooks, "hook"),
+                      plugin.servers.length > 0 ? `servers: ${plugin.servers.map(plain).join(", ")}` : null,
+                      plugin.harnesses.length > 0 ? `harnesses: ${plugin.harnesses.map(plain).join(", ")}` : null,
+                    ].filter(Boolean).join(" · ")}
                   </span>
                 </div>
                 <div className="connector-row-actions">

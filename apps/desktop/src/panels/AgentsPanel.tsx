@@ -6,15 +6,21 @@
 import { BookOpen, CircleX, PanelTop, Play } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { RESUME_TEXT, formatElapsed, taskElapsed } from "../sessions/agentView";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import {
+  RESUME_TEXT,
+  formatElapsed,
+  taskElapsed,
+  canKeep,
+  rowNote,
+  formatCost,
+  type SessionState,
+  type TaskState,
+} from "@imperium/client";
+import { Badge, EmptyState } from "@imperium/ui";
 import { Menu, type MenuItem } from "../components/Menu";
-import { canKeep, rowNote } from "../sessions/knowledge";
 import { modelName, useModelNames } from "../models/modelNames";
 import type { KnowledgeCard } from "@imperium/protocol";
 
-import { formatCost, type SessionState, type TaskState } from "../sessions/sessions";
 import { isStopped, shownTaskStatus } from "../sessions/stop";
 
 
@@ -134,7 +140,7 @@ function AgentRow({
           <span className={`status-dot task-${status}`} role="img" aria-label={status} />
           <span className="name">{task.title}</span>
           {note && (
-            <Badge tone="accent" className="knowledge" title={note.title}>
+            <Badge tone="accent" className="knowledge" title={note.title} focusable={false}>
               {note.badge}
             </Badge>
           )}

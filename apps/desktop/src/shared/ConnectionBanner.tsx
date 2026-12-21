@@ -2,8 +2,8 @@
 
 import { useState } from "react";
 
-import { Notice } from "../components/Notice";
-import type { DaemonClient, DaemonConnection } from "../daemon/client";
+import { Notice } from "@imperium/ui";
+import type { DaemonClient, DaemonConnection } from "@imperium/client";
 import { insideTauri } from "../daemon/connection";
 import type { Daemon } from "./DaemonControl";
 
@@ -23,7 +23,7 @@ export function ConnectionBanner({
   if (status.kind === "connecting") {
     return (
       <div className="connection-banner" data-state="connecting" role="status">
-        <span className="daemon-dot" aria-hidden="true" /> Connecting to imperium-core…
+        <span className="daemon-dot" aria-hidden="true" /> Connecting to Imperium Core…
       </div>
     );
   }
@@ -31,13 +31,13 @@ export function ConnectionBanner({
     <div className="connection-banner" data-state="offline" role="status">
       <span className="daemon-dot" aria-hidden="true" />
       <span className="connection-message">
-        <strong>imperium-core is not connected.</strong> {status.kind === "failed" ? status.message : ""} Showing what was
+        <strong>Imperium Core is not connected.</strong> {status.kind === "failed" ? status.message : ""} Showing what was
         last known.
       </span>
       {daemon?.error && <Notice tone="danger" className="connection-error">{daemon.error}</Notice>}
       {daemon?.status.can_start && !daemon.status.running && (
         <button className="primary" onClick={() => daemon.run("start")} disabled={daemon.busy !== null}>
-          {daemon.busy ? "Starting…" : "Start imperium-core"}
+          {daemon.busy ? "Starting…" : "Start Imperium Core"}
         </button>
       )}
       {insideTauri() ? (

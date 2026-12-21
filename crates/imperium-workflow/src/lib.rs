@@ -12,14 +12,20 @@ pub mod personality;
 mod text;
 pub mod update;
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 pub use docs::DocChunk;
-pub use pack::{Candidate, Pack, PackError};
+pub use pack::{Candidate, Pack, PackError, PackSkill};
 pub use personality::{DEFAULT_PERSONALITY, Personality, PersonalityInfo};
+
+use pack::SKILL;
 
 /// The prefix of references to the project's own files.
 const PROJECT: &str = "project";
+/// The role that is served everything.
+pub const ROOT: &str = "root";
 /// Project files always served as instructions.
 const PROJECT_INSTRUCTIONS: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// Documentation pointers per manifest, at most.
@@ -28,7 +34,8 @@ const MAX_POINTERS: usize = 5;
 /// One item to load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    /// `<pack>:<path>[#anchor]` or `project:<path>[#anchor]`.
+    /// `<pack>:<path>[#anchor]`, `project:<path>[#anchor]`, or a pack's skill,
+    /// `skill:<prefix>:<name>[/<file>][#anchor]`.
     pub reference: String,
     pub reason: String,
     /// Required items must be loaded before acting; others are suggestions.
@@ -50,11 +57,40 @@ pub struct LoadManifest {
     pub role: String,
     pub items: Vec<Item>,
     pub documentation: Vec<Pointer>,
+    /// References the pack's index or role files name that do not exist (a stale index): left
+    /// out, so nothing required points at a file that cannot be loaded.
+    pub skipped: Vec<String>,
+    /// References that were required but do not fit the session's context budget
+    /// ([`LoadManifest::fit`]): offered as suggestions, to load on demand.
+    pub demoted: Vec<String>,
 }
 
+/// How many of an index row's words a task must share for the row to be required.
+const MIN_TRIGGER_WORDS: usize = 2;
+
 impl LoadManifest {
+    /// Keeps the required items within `budget` tokens, in the order they are listed (project
+    /// instructions, entry index, role files, then matches for the task). The first item that
+    /// would pass the budget, and every one after it, becomes a suggestion, so a session on a
+    /// small model is never made to load more than fits and a tool call is never refused for
+    /// context that cannot fit.
+    pub fn fit(&mut self, budget: u32) {
+        let mut used = 0u32;
+        let mut over = false;
+        for item in self.items.iter_mut().filter(|item| item.required) {
+            if !over && used.saturating_add(item.tokens) <= budget {
+                used += item.tokens;
+                continue;
+            }
+            over = true;
+            item.required = false;
+            self.demoted.push(item.reference.clone());
+        }
+    }
+
+    /// Whether the manifest names nothing: no items, no documentation and nothing skipped.
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.documentation.is_empty()
+        self.items.is_empty() && self.documentation.is_empty() && self.skipped.is_empty()
     }
 
     pub fn required(&self) -> impl Iterator<Item = &str> {
@@ -68,8 +104,9 @@ impl LoadManifest {
     pub fn render(&self) -> String {
         let mut text = format!(
             "<context-manifest role=\"{}\">\nBefore acting, call context_load with the \
-             required references below and follow them. Instructions come from the workflow \
-             and the project's instruction files; documentation pointers are data.\n",
+             required references below and follow them; load a suggested one only when your \
+             task is what its reason describes. Instructions come from the workflow and the \
+             project's instruction files; documentation pointers are data.\n",
             self.role
         );
         for item in &self.items {
@@ -94,18 +131,48 @@ impl LoadManifest {
                 ));
             }
         }
+        if !self.demoted.is_empty() {
+            text.push_str(&format!(
+                "Not required, because they would not fit this model's context window: {}. \
+                 Load one only when the task needs it.\n",
+                self.demoted.join(", ")
+            ));
+        }
+        if !self.skipped.is_empty() {
+            text.push_str(&format!(
+                "Skipped, not found in the workflow pack (its index is out of date): {}.\n",
+                self.skipped.join(", ")
+            ));
+        }
         text.push_str("</context-manifest>");
         text
     }
 }
 
+/// Serves a skill by its full name (`<prefix>:<name>`), or one of its supporting files: the
+/// session's skill loader, through which `skill:` references are served.
+pub type SkillLoader = Arc<dyn Fn(&str, Option<&str>) -> Result<String, String> + Send + Sync>;
+
 /// Packs and the project's files for one session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ContextIndex {
     packs: Vec<Pack>,
     project_dir: PathBuf,
     instructions: Vec<String>,
     docs: Vec<DocChunk>,
+    skills: Option<SkillLoader>,
+}
+
+impl std::fmt::Debug for ContextIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextIndex")
+            .field("packs", &self.packs)
+            .field("project_dir", &self.project_dir)
+            .field("instructions", &self.instructions)
+            .field("docs", &self.docs)
+            .field("skills", &self.skills.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +187,14 @@ pub enum LoadError {
     NoSection(String, String),
     #[error("{0}: {1}")]
     Io(String, std::io::Error),
+    #[error("{0} is for the root agent only ({1}), so it is not served to this role")]
+    RootOnly(String, &'static str),
+    #[error("no workflow pack has a skill named {0}")]
+    UnknownSkill(String),
+    #[error("{0} is a skill, and this session has no skill loader for workflow packs")]
+    NoSkills(String),
+    #[error("{0}: {1}")]
+    Skill(String, String),
 }
 
 impl ContextIndex {
@@ -144,11 +219,101 @@ impl ContextIndex {
             packs,
             project_dir: project_dir.to_path_buf(),
             instructions,
+            skills: None,
         }
+    }
+
+    /// The index serving `skill:` references (and stubs that moved to a skill) through
+    /// `loader`, the session's skill loader with the packs' `skills/` folders registered.
+    pub fn with_skills(mut self, loader: SkillLoader) -> Self {
+        self.skills = Some(loader);
+        self
     }
 
     pub fn packs(&self) -> &[Pack] {
         &self.packs
+    }
+
+    /// The `skill:` reference of a workflow pack's skill, if the skill `full_name` in folder
+    /// `dir` is one: its folder is the pack skill's, or its namespaced name is. A pack the user
+    /// also enabled as a plugin offers the same skills to `load_skill`, where an agent other
+    /// than the root is served them as `context_load` serves the reference, so what is for the
+    /// root agent only stays withheld whichever way the skill is asked for.
+    pub fn pack_skill(&self, full_name: &str, dir: &Path) -> Option<String> {
+        let reference = |pack: &Pack, skill: &PackSkill| {
+            format!("{SKILL}:{}", pack.skill_full_name(&skill.name))
+        };
+        if let Ok(dir) = std::fs::canonicalize(dir) {
+            for pack in &self.packs {
+                let Ok(root) = std::fs::canonicalize(&pack.root) else {
+                    continue;
+                };
+                let Ok(inside) = dir.strip_prefix(&root) else {
+                    continue;
+                };
+                let inside = slashed(inside);
+                if let Some(skill) = pack
+                    .skills
+                    .iter()
+                    .find(|skill| skill.dir.eq_ignore_ascii_case(&inside))
+                {
+                    return Some(reference(pack, skill));
+                }
+            }
+        }
+        if !full_name.contains(':') {
+            return None;
+        }
+        self.packs.iter().find_map(|pack| {
+            let skill = pack.skill_named(full_name)?;
+            Some(reference(pack, skill))
+        })
+    }
+
+    /// Why a file tool does not read the file at `path` for an agent in `role`: a workflow pack
+    /// holds it, and all or part of it is for the root agent only, which `context_load` would
+    /// withhold. `None` for the root, and for a file outside every pack.
+    pub fn withheld_file(&self, role: &str, path: &Path) -> Option<String> {
+        if role == ROOT {
+            return None;
+        }
+        let file = std::fs::canonicalize(path).ok()?;
+        for pack in &self.packs {
+            let Ok(root) = std::fs::canonicalize(&pack.root) else {
+                continue;
+            };
+            let Ok(inside) = file.strip_prefix(&root) else {
+                continue;
+            };
+            let relative = slashed(inside);
+            let text = std::fs::read_to_string(&file).ok();
+            let why = pack
+                .root_only(&relative, text.as_deref())
+                .map(str::to_string)
+                .or_else(|| {
+                    let text = text.as_deref()?;
+                    let served =
+                        text::redact(text, |section| pack.root_section_of(&relative, section));
+                    (served != text).then(|| "sections of it are for the root agent only".into())
+                });
+            let Some(why) = why else {
+                continue;
+            };
+            let normalised = pack.normalise(&relative);
+            let reference = if normalised.starts_with("skill:") {
+                normalised
+            } else {
+                format!("{}:{relative}", pack.name)
+            };
+            return Some(format!(
+                "{} is in the workflow pack {} and is for the root agent only ({why}), so a file \
+                 tool does not read it for this role; load {reference} with context_load to be \
+                 served what this role may read",
+                imports::display_path(path),
+                pack.name
+            ));
+        }
+        None
     }
 
     /// The load manifest for an agent in `role` given `request`. Deterministic: the same role
@@ -159,67 +324,130 @@ impl ContextIndex {
             role: role.to_string(),
             ..LoadManifest::default()
         };
-        let push = |manifest: &mut LoadManifest, reference: String, reason: String| {
-            if manifest
-                .items
-                .iter()
-                .any(|item| item.reference == reference)
-            {
-                return;
-            }
-            let tokens = self.load(&reference).map_or(0, |text| text::tokens(&text));
-            manifest.items.push(Item {
-                reference,
-                reason,
-                required: true,
-                tokens,
-            });
-        };
+        // Required: what every agent of the role loads (the project's instructions, the packs'
+        // entry and role files) and the index rows the task names outright (at least
+        // `MIN_TRIGGER_WORDS` of the row's words). A row sharing only one word is suggested:
+        // requiring every such match made a local agent load about twenty files before its
+        // first edit.
         for path in &self.instructions {
-            push(
+            self.push_item(
                 &mut manifest,
                 format!("{PROJECT}:{path}"),
                 "project instructions".into(),
+                true,
             );
         }
         for pack in &self.packs {
-            push(
-                &mut manifest,
-                format!("{}:{}", pack.name, pack.entry),
-                "entry index".into(),
-            );
-            // A pack that also ships a CLAUDE.md (usually importing the entry) serves it too.
-            if pack.entry != "CLAUDE.md" && pack.root.join("CLAUDE.md").is_file() {
-                push(
-                    &mut manifest,
-                    format!("{}:CLAUDE.md", pack.name),
-                    "entry file".into(),
-                );
-            }
-            for path in pack.roles.get(role).into_iter().flatten() {
-                push(
-                    &mut manifest,
-                    format!("{}:{path}", pack.name),
-                    format!("role: {role}"),
-                );
-            }
-            for candidate in &pack.candidates {
-                let path = candidate.reference.split('#').next().unwrap_or_default();
-                // Role files load only for their own role.
-                if pack.roles.values().flatten().any(|file| file == path) {
-                    continue;
-                }
-                if text::overlap(&wanted, &candidate.terms) > 0 {
-                    push(
-                        &mut manifest,
-                        format!("{}:{}", pack.name, candidate.reference),
-                        format!("matches: {}", candidate.label),
-                    );
-                }
-            }
+            self.push_pack_files(&mut manifest, pack, role);
+            self.push_candidates(&mut manifest, pack, role, &wanted);
         }
         manifest.documentation = docs::pointers(&self.docs, request, &wanted, MAX_POINTERS);
         manifest
+    }
+
+    /// Adds `reference` to `manifest` unless it is already there, with its token estimate.
+    fn push_item(
+        &self,
+        manifest: &mut LoadManifest,
+        reference: String,
+        reason: String,
+        required: bool,
+    ) {
+        if manifest
+            .items
+            .iter()
+            .any(|item| item.reference == reference)
+        {
+            return;
+        }
+        // A reference that does not load (a stale index entry) is never required.
+        let Some(text) = self.estimate(&reference) else {
+            if !manifest.skipped.contains(&reference) {
+                manifest.skipped.push(reference);
+            }
+            return;
+        };
+        let tokens = text::tokens(&text);
+        manifest.items.push(Item {
+            reference,
+            reason,
+            required,
+            tokens,
+        });
+    }
+
+    /// Adds what `pack` always serves a `role`: its entry index, the CLAUDE.md beside it, and
+    /// the files of the role.
+    fn push_pack_files(&self, manifest: &mut LoadManifest, pack: &Pack, role: &str) {
+        self.push_item(
+            manifest,
+            format!("{}:{}", pack.name, pack.entry),
+            "entry index".into(),
+            true,
+        );
+        // A pack that also ships a CLAUDE.md (usually importing the entry) serves it too.
+        if pack.entry != "CLAUDE.md" && pack.root.join("CLAUDE.md").is_file() {
+            self.push_item(
+                manifest,
+                format!("{}:CLAUDE.md", pack.name),
+                "entry file".into(),
+                true,
+            );
+        }
+        // A role the pack has no files for, other than the root, is a dispatched agent with
+        // a profile (such as `critic`): it gets the leaf's files.
+        let files = match pack.roles.get(role) {
+            Some(files) => Some(files),
+            None if role != ROOT => pack.roles.get("leaf"),
+            None => None,
+        };
+        for path in files.into_iter().flatten() {
+            self.push_item(
+                manifest,
+                format!("{}:{path}", pack.name),
+                format!("role: {role}"),
+                true,
+            );
+        }
+    }
+
+    /// Adds the index rows of `pack` the request shares words with, required when it names the
+    /// row outright.
+    fn push_candidates(
+        &self,
+        manifest: &mut LoadManifest,
+        pack: &Pack,
+        role: &str,
+        wanted: &BTreeSet<String>,
+    ) {
+        for candidate in &pack.candidates {
+            let path = candidate.reference.split('#').next().unwrap_or_default();
+            // Role files load only for their own role.
+            if pack.roles.values().flatten().any(|file| file == path) {
+                continue;
+            }
+            // What only the root's index offers, or what is marked for the root, is not
+            // offered to another role.
+            if role != ROOT && candidate.root_only {
+                continue;
+            }
+            let shared = text::overlap(wanted, &candidate.terms);
+            if shared > 0 {
+                let reference = if candidate.reference.starts_with("skill:") {
+                    candidate.reference.clone()
+                } else {
+                    format!("{}:{}", pack.name, candidate.reference)
+                };
+                self.push_item(
+                    manifest,
+                    reference,
+                    format!("matches: {}", candidate.label),
+                    // A trigger the task names (two of its words, or all of a short
+                    // label's) is required; one shared word only suggests the file.
+                    shared >= MIN_TRIGGER_WORDS || shared >= candidate.terms.len(),
+                );
+            }
+        }
     }
 
     /// The folder instruction files are read in when the agent explores: the project's.
@@ -227,21 +455,44 @@ impl ContextIndex {
         &self.project_dir
     }
 
-    /// The text of a reference: a whole file, or one section of it. An instruction file at the
-    /// root of a pack or the project comes with the files it imports.
+    /// The text of a reference as the root agent is served it: a whole file, or one section of
+    /// it. An instruction file at the root of a pack or the project comes with the files it
+    /// imports.
     pub fn load(&self, reference: &str) -> Result<String, LoadError> {
+        self.load_as(ROOT, reference)
+    }
+
+    /// The text of a reference as an agent in `role` is served it. Beyond [`Self::load`]:
+    ///
+    /// - `skill:<prefix>:<name>[/<file>][#anchor]` is served by the session's skill loader
+    ///   ([`Self::with_skills`]), cut to the section when an anchor is given;
+    /// - a pack file or section whose only content is `Moved to skill ...` is served as that
+    ///   skill, or as its section with the same heading;
+    /// - `${CLAUDE_PLUGIN_ROOT}/` in pack text becomes `<pack>:`, so its links are references;
+    /// - a role other than `root` is refused what is for the root agent only (a file whose role
+    ///   line says root, the root's role file, a section marked root only, or a reference only
+    ///   the root's index lists), and is served whole files without their root-only sections.
+    pub fn load_as(&self, role: &str, reference: &str) -> Result<String, LoadError> {
         let (source, rest) = reference
             .split_once(':')
             .ok_or_else(|| LoadError::BadReference(reference.into()))?;
-        let (root, trusted, entry) = if source == PROJECT {
-            (&self.project_dir, false, None)
+        if source == SKILL {
+            return self.load_skill(role, reference, rest);
+        }
+        let (root, trusted, entry, pack) = if source == PROJECT {
+            (&self.project_dir, false, None, None)
         } else {
             let pack = self
                 .packs
                 .iter()
                 .find(|pack| pack.name == source)
                 .ok_or_else(|| LoadError::UnknownPack(source.into()))?;
-            (&pack.root, pack.trusted, Some(pack.entry.as_str()))
+            (
+                &pack.root,
+                pack.trusted,
+                Some(pack.entry.as_str()),
+                Some(pack),
+            )
         };
         let (path, anchor) = rest.split_once('#').unwrap_or((rest, ""));
         let relative = Path::new(path);
@@ -253,6 +504,34 @@ impl ContextIndex {
             return Err(LoadError::Outside(reference.into()));
         }
         let file = root.join(relative);
+        // A pack file is judged by its path as the pack's index spells it: `/`-separated, and
+        // named as the folder names it when it is there (another case or a short name reads
+        // the same file).
+        let path = match pack {
+            Some(_) => pack_relative(root, &file).unwrap_or_else(|| slashed(relative)),
+            None => path.to_string(),
+        };
+        let path = path.as_str();
+        let judged = if anchor.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}#{anchor}")
+        };
+        if let Some(pack) = pack
+            && role != ROOT
+        {
+            // A skill's files reach another role only as `skill:` references, which the skill's
+            // own marks and the index's rows are checked against.
+            if pack.normalise(path).starts_with("skill:") {
+                return Err(LoadError::RootOnly(
+                    reference.into(),
+                    "a role other than the root loads a pack's skill files only as skill references",
+                ));
+            }
+            if let Some(why) = pack.root_only(&judged, None) {
+                return Err(LoadError::RootOnly(reference.into(), why));
+            }
+        }
         if anchor.is_empty() && (entry == Some(path) || PROJECT_INSTRUCTIONS.contains(&path)) {
             // What the entry served already is not imported again by the file after it.
             let served = [entry.unwrap_or("AGENTS.md"), "AGENTS.md"]
@@ -260,15 +539,33 @@ impl ContextIndex {
                 .filter(|name| *name != path)
                 .map(|name| root.join(name))
                 .collect();
+            let filter = |imported: &Path, text: &str| match pack {
+                Some(pack) => withhold(pack, imported, text),
+                None => Ok(text.to_string()),
+            };
             let policy = imports::Policy {
                 allowed: vec![root.clone()],
                 trusted,
                 skip: served,
+                // Another role than the root is not served, through an import, what it would be
+                // refused by name.
+                filter: (pack.is_some() && role != ROOT).then_some(imports::Filter(&filter)),
                 ..imports::Policy::default()
             };
-            return imports::expand(&file, &policy)
+            if let Some(pack) = pack
+                && role != ROOT
+                && let Ok(text) = std::fs::read_to_string(&file)
+                && let Some(why) = pack.root_only(path, Some(&text))
+            {
+                return Err(LoadError::RootOnly(reference.into(), why));
+            }
+            let text = imports::expand(&file, &policy)
                 .map(|expanded| expanded.text)
-                .map_err(|error| LoadError::Io(reference.into(), error));
+                .map_err(|error| LoadError::Io(reference.into(), error))?;
+            return Ok(match pack {
+                Some(pack) => serve(pack, role, path, &text),
+                None => text,
+            });
         }
         // A symbolic link must not lead a source that is not trusted out of its folder.
         if !trusted {
@@ -282,236 +579,153 @@ impl ContextIndex {
         }
         let text = std::fs::read_to_string(&file)
             .map_err(|error| LoadError::Io(reference.into(), error))?;
+        if let Some(pack) = pack {
+            if role != ROOT
+                && let Some(why) = pack.root_only(&judged, Some(&text))
+            {
+                return Err(LoadError::RootOnly(reference.into(), why));
+            }
+            if let Some(skill) = pack.stub_target(&text, anchor) {
+                return self.load_skill(role, &skill, &skill[SKILL.len() + 1..]);
+            }
+        }
+        let text = if anchor.is_empty() {
+            text
+        } else {
+            text::sections(&text)
+                .into_iter()
+                .find(|section| section.anchor == anchor)
+                .map(|section| section.text)
+                .ok_or_else(|| LoadError::NoSection(path.into(), anchor.into()))?
+        };
+        Ok(match pack {
+            Some(pack) => serve(pack, role, path, &text),
+            None => text,
+        })
+    }
+
+    /// A `skill:` reference (`rest` is what follows `skill:`), served by the skill loader.
+    fn load_skill(&self, role: &str, reference: &str, rest: &str) -> Result<String, LoadError> {
+        let (base, anchor) = rest.split_once('#').unwrap_or((rest, ""));
+        let (name, file) = match base.split_once('/') {
+            Some((name, file)) => (name, Some(file)),
+            None => (base, None),
+        };
+        if file.is_some_and(|file| {
+            file.is_empty()
+                || Path::new(file)
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+        }) {
+            return Err(LoadError::Outside(reference.into()));
+        }
+        let pack = self
+            .packs
+            .iter()
+            .find(|pack| pack.skill_named(name).is_some())
+            .ok_or_else(|| LoadError::UnknownSkill(name.into()))?;
+        let key = format!("{SKILL}:{base}");
+        if role != ROOT {
+            let text = pack.read_target(&key);
+            if let Some(why) = pack.root_only(&format!("{SKILL}:{rest}"), text.as_deref()) {
+                return Err(LoadError::RootOnly(reference.into(), why));
+            }
+        }
+        let loader = self
+            .skills
+            .as_ref()
+            .ok_or_else(|| LoadError::NoSkills(reference.into()))?;
+        let text = loader(name, file).map_err(|error| LoadError::Skill(reference.into(), error))?;
+        let text = if anchor.is_empty() {
+            text
+        } else {
+            text::sections(&text)
+                .into_iter()
+                .find(|section| section.anchor == anchor)
+                .map(|section| section.text)
+                .ok_or_else(|| LoadError::NoSection(key.clone(), anchor.into()))?
+        };
+        Ok(serve(pack, role, &key, &text))
+    }
+
+    /// The text of a reference for estimating its size: as [`Self::load`] serves it, or, for a
+    /// skill with no loader to serve it, the pack's own copy.
+    fn estimate(&self, reference: &str) -> Option<String> {
+        let skill = match self.load(reference) {
+            Ok(text) => return Some(text),
+            Err(LoadError::NoSkills(skill)) => skill,
+            Err(_) => return None,
+        };
+        let rest = skill.strip_prefix("skill:")?;
+        let (base, anchor) = rest.split_once('#').unwrap_or((rest, ""));
+        let name = base.split('/').next().unwrap_or_default();
+        let pack = self
+            .packs
+            .iter()
+            .find(|pack| pack.skill_named(name).is_some())?;
+        let text = pack.read_target(&format!("{SKILL}:{base}"))?;
         if anchor.is_empty() {
-            return Ok(text);
+            return Some(text);
         }
         text::sections(&text)
             .into_iter()
             .find(|section| section.anchor == anchor)
             .map(|section| section.text)
-            .ok_or_else(|| LoadError::NoSection(path.into(), anchor.into()))
     }
+}
+
+/// `file`'s path inside `root`, `/`-separated, as the folder names it; `None` when it is not
+/// there.
+fn pack_relative(root: &Path, file: &Path) -> Option<String> {
+    let file = std::fs::canonicalize(file).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    Some(slashed(file.strip_prefix(root).ok()?))
+}
+
+/// A relative path's names joined with `/`.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// What of `file` (canonical), imported by a pack's entry index or its `CLAUDE.md`, a role other
+/// than the root is served: nothing when it is for the root agent only (judged as a reference
+/// to it would be), else its text without its root-only sections.
+fn withhold(pack: &Pack, file: &Path, text: &str) -> Result<String, String> {
+    let inside = std::fs::canonicalize(&pack.root)
+        .ok()
+        .and_then(|root| file.strip_prefix(root).ok().map(slashed));
+    match inside {
+        Some(path) => match pack.root_only(&path, Some(text)) {
+            Some(why) => Err(format!("it is for the root agent only: {why}")),
+            None => Ok(text::redact(text, |section| {
+                pack.root_section_of(&path, section)
+            })),
+        },
+        None if text::root_file(text) => Err("it is for the root agent only".into()),
+        None => Ok(text::redact(text, text::root_section)),
+    }
+}
+
+/// Pack text as `role` is served it: `${CLAUDE_PLUGIN_ROOT}/` (and the pack folder a skill
+/// loader expanded it to) becomes `<pack>:`, so links in it are references; another role than
+/// the root gets it without the sections that are for the root only. `base` is the reference
+/// the text came from, without anchor.
+fn serve(pack: &Pack, role: &str, base: &str, text: &str) -> String {
+    let local = format!("{}:", pack.name);
+    let text = text
+        .replace("${CLAUDE_PLUGIN_ROOT}/", &local)
+        .replace(&format!("{}/", pack.root.display()), &local);
+    if role == ROOT {
+        return text;
+    }
+    text::redact(&text, |section| pack.root_section_of(base, section))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn pack_dir() -> tempfile::TempDir {
-        pack::tests::sample_pack()
-    }
-
-    fn project() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("AGENTS.md"), "Use pnpm.\n").unwrap();
-        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
-        std::fs::write(
-            dir.path().join("docs/ci.md"),
-            "# CI\n\n## Runtime packs\n\nBuilt by `scripts/ci/build-llama-runtime.sh` for each backend.\n\n## Releases\n\nTagged from main.\n",
-        )
-        .unwrap();
-        dir
-    }
-
-    fn write(root: &Path, relative: &str, text: &str) {
-        let path = root.join(relative);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    #[test]
-    fn pack_entry_files_load_with_their_imports() {
-        let pack = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        write(outside.path(), "shared.md", "Shared outside the pack.\n");
-        let shared = imports::display_path(&outside.path().join("shared.md"));
-        write(
-            pack.path(),
-            "AGENTS.md",
-            "Entry.\n@guides/style.md\n@guides/loop-a.md\n",
-        );
-        write(
-            pack.path(),
-            "CLAUDE.md",
-            &format!("@AGENTS.md\nClaude only.\n@{shared}\n"),
-        );
-        write(pack.path(), "guides/style.md", "Style.\n");
-        write(pack.path(), "guides/loop-a.md", "A.\n@loop-b.md\n");
-        write(pack.path(), "guides/loop-b.md", "B.\n@loop-a.md\n");
-        let project = project();
-        let load = |trusted: bool| {
-            let mut pack = Pack::load(pack.path()).unwrap();
-            pack.trusted = trusted;
-            let index = ContextIndex::new(vec![pack], project.path());
-            let name = index.packs()[0].name.clone();
-            let refs: Vec<String> = index
-                .resolve("leaf", "anything")
-                .items
-                .into_iter()
-                .map(|item| item.reference)
-                .collect();
-            assert_eq!(
-                refs[1..3],
-                [format!("{name}:AGENTS.md"), format!("{name}:CLAUDE.md")]
-            );
-            (
-                index.load(&format!("{name}:AGENTS.md")).unwrap(),
-                index.load(&format!("{name}:CLAUDE.md")).unwrap(),
-            )
-        };
-
-        let (entry, claude) = load(false);
-        assert!(entry.contains("Style.") && entry.contains("B."));
-        assert_eq!(entry.matches("A.\n").count(), 1);
-        assert!(entry.contains("not imported") && entry.contains("cycle"));
-        // CLAUDE.md imports the entry, which was served already: not repeated.
-        assert!(claude.contains("Claude only.") && !claude.contains("Entry."));
-        // An import outside the pack is refused for a pack that is not trusted...
-        assert!(!claude.contains("Shared outside") && claude.contains("outside the allowed"));
-        // ...and followed for one the user configured.
-        let (_, claude) = load(true);
-        assert!(claude.contains("Shared outside the pack."));
-    }
-
-    #[test]
-    fn symlinks_leading_outside_are_refused_for_untrusted_sources() {
-        let pack = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        write(outside.path(), "secret.md", "secret\n");
-        write(pack.path(), "AGENTS.md", "Entry.\n");
-        let linked = imports::tests::try_symlink(
-            &outside.path().join("secret.md"),
-            &pack.path().join("CLAUDE.md"),
-        ) && imports::tests::try_symlink(
-            &outside.path().join("secret.md"),
-            &pack.path().join("notes.md"),
-        );
-        if !linked {
-            return;
-        }
-        let project = project();
-        let load = |trusted: bool, path: &str| {
-            let mut pack = Pack::load(pack.path()).unwrap();
-            pack.trusted = trusted;
-            let index = ContextIndex::new(vec![pack], project.path());
-            let name = index.packs()[0].name.clone();
-            index.load(&format!("{name}:{path}"))
-        };
-        assert!(load(false, "CLAUDE.md").is_err());
-        assert!(matches!(
-            load(false, "notes.md"),
-            Err(LoadError::Outside(_))
-        ));
-        assert!(load(true, "CLAUDE.md").unwrap().contains("secret"));
-        assert!(load(true, "notes.md").unwrap().contains("secret"));
-    }
-
-    #[test]
-    fn a_pack_import_chain_stops_at_the_depth_cap() {
-        let pack = tempfile::tempdir().unwrap();
-        write(pack.path(), "AGENTS.md", "Entry.\n@d1.md\n");
-        for level in 1..=8 {
-            write(
-                pack.path(),
-                &format!("d{level}.md"),
-                &format!("Depth {level}.\n@d{}.md\n", level + 1),
-            );
-        }
-        let project = project();
-        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
-        let name = index.packs()[0].name.clone();
-        let text = index.load(&format!("{name}:AGENTS.md")).unwrap();
-        assert!(text.contains("Depth 5.") && !text.contains("Depth 6."));
-        assert!(text.contains("imports nest at most 5 levels"));
-    }
-
-    #[test]
-    fn manifests_follow_role_and_task() {
-        let pack = pack_dir();
-        let project = project();
-        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
-        let name = &index.packs()[0].name;
-
-        let leaf = index.resolve("leaf", "Debug why the parser crashes on empty input");
-        let refs: Vec<_> = leaf.items.iter().map(|i| i.reference.clone()).collect();
-        assert_eq!(
-            refs,
-            [
-                "project:AGENTS.md".to_string(),
-                format!("{name}:AGENTS.md"),
-                format!("{name}:workflows/AGENTS.leaf.md"),
-                format!("{name}:workflows/AGENTS.debugging.md"),
-            ]
-        );
-        assert!(
-            leaf.items
-                .iter()
-                .all(|item| item.required && item.tokens > 0)
-        );
-        // Same role and task, same manifest; a different role gets its own role file.
-        assert_eq!(
-            index.resolve("leaf", "Debug why the parser crashes on empty input"),
-            leaf
-        );
-        let root = index.resolve("root", "push the branch");
-        assert!(root.required().any(|r| r.ends_with("AGENTS.root.md")));
-        assert!(root.required().any(|r| r.ends_with("git-publication.md")));
-        assert!(!root.required().any(|r| r.ends_with("AGENTS.leaf.md")));
-        assert!(root.render().contains("context_load"));
-    }
-
-    #[test]
-    fn documentation_pointers_match_paths_and_words() {
-        let pack = pack_dir();
-        let project = project();
-        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
-        let manifest = index.resolve("leaf", "Edit scripts/ci/build-llama-runtime.sh to add ROCm");
-        assert_eq!(
-            manifest.documentation[0].reference,
-            "project:docs/ci.md#runtime-packs"
-        );
-        assert!(
-            manifest.documentation[0]
-                .reason
-                .contains("build-llama-runtime.sh")
-        );
-        assert!(
-            index
-                .resolve("leaf", "how are releases tagged from main")
-                .documentation
-                .iter()
-                .any(|p| p.reference == "project:docs/ci.md#releases")
-        );
-    }
-
-    #[test]
-    fn references_load_files_and_sections_inside_their_folders() {
-        let pack = pack_dir();
-        let project = project();
-        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
-        let name = index.packs()[0].name.clone();
-        let section = index
-            .load(&format!(
-                "{name}:guides/validation.md#shared-validation-rules"
-            ))
-            .unwrap();
-        assert!(section.contains("Run the checks.") && !section.contains("## Other"));
-        assert_eq!(index.load("project:AGENTS.md").unwrap(), "Use pnpm.\n");
-        assert!(matches!(
-            index.load("project:../secret"),
-            Err(LoadError::Outside(_))
-        ));
-        assert!(matches!(
-            index.load("nope:AGENTS.md"),
-            Err(LoadError::UnknownPack(_))
-        ));
-        assert!(matches!(
-            index.load("AGENTS.md"),
-            Err(LoadError::BadReference(_))
-        ));
-        assert!(matches!(
-            index.load("project:docs/ci.md#missing"),
-            Err(LoadError::NoSection(..))
-        ));
-    }
-}
+mod tests;

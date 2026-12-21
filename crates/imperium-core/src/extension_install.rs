@@ -223,7 +223,15 @@ async fn install_in(
         revision,
     } = fetch(config_dir, staging, request, subdir).await?;
     let fallback = default_name(&request.source, subdir);
-    let (name, mut notes, Runs { hooks, servers }) = inspect(request.kind, &out, &fallback)?;
+    let (
+        name,
+        mut notes,
+        Runs {
+            hooks,
+            servers,
+            harnesses,
+        },
+    ) = inspect(request.kind, &out, &fallback)?;
     let dest = request.kind.dir(config_dir).join(&name);
     if dest.exists() {
         return Err(format!(
@@ -252,14 +260,22 @@ async fn install_in(
     }
     let mut disabled = false;
     let mut newly_disabled = false;
-    if request.kind == ExtensionKind::Plugin && (hooks > 0 || servers > 0) {
-        let has = match (hooks, servers) {
-            (0, servers) => format!("{servers} MCP server(s), which would run its code"),
-            (hooks, 0) => format!("{hooks} hook(s), which would run on every matching event"),
-            (hooks, servers) => {
-                format!("{hooks} hook(s) and {servers} MCP server(s), which would run its code")
-            }
-        };
+    if request.kind == ExtensionKind::Plugin && (hooks > 0 || servers > 0 || harnesses > 0) {
+        let mut parts = Vec::new();
+        if hooks > 0 {
+            parts.push(format!(
+                "{hooks} hook(s), which would run on every matching event"
+            ));
+        }
+        if servers > 0 {
+            parts.push(format!("{servers} MCP server(s), which would run its code"));
+        }
+        if harnesses > 0 {
+            parts.push(format!(
+                "{harnesses} Ratio harness(es), which would run with its trust"
+            ));
+        }
+        let has = parts.join(" and ");
         // Turned off before the folder appears, so no new session can see it enabled.
         let was_listed = state
             .settings()
@@ -269,7 +285,7 @@ async fn install_in(
             .any(|entry| entry == &name);
         if let Err(error) = set_plugin_disabled(state, &name, true) {
             return Err(format!(
-                "the plugin has hooks or servers and could not be turned off ({error}), so it \
+                "the plugin has hooks, servers or harnesses and could not be turned off ({error}), so it \
                  was not installed"
             ));
         }
@@ -287,6 +303,11 @@ async fn install_in(
              it in the Imperium desktop app (Plugins, Installed)."
         ));
     } else {
+        if request.kind == ExtensionKind::Mod {
+            // A mod an agent installs never loads in the app's window on a confirmation the user
+            // gave earlier in this run for whatever had its id.
+            crate::mod_install::forget_load_confirmed(state, &name);
+        }
         move_tree(&out, &dest)?;
     }
     let mut sha256 = None;
@@ -484,11 +505,13 @@ pub(crate) fn check_subdir(subdir: &str) -> Result<String, String> {
     Ok(subdir.replace('\\', "/").trim_end_matches('/').to_string())
 }
 
-/// What a plugin would run once enabled: the hooks and MCP servers it declares.
+/// What a plugin would run once enabled: the hooks and MCP servers it declares, and the Ratio
+/// packages in its `harnesses/`.
 #[derive(Debug, Default, Clone, Copy)]
 struct Runs {
     hooks: usize,
     servers: usize,
+    harnesses: usize,
 }
 
 /// Checks that `dir` (a copy of `original`) is a `kind`, and returns its name, notes for the
@@ -543,6 +566,7 @@ fn inspect(
                 Runs {
                     hooks: plugin.hooks.len(),
                     servers: plugin.servers.len(),
+                    harnesses: imperium_extensions::plugins::harness_names(&plugin.root).len(),
                 },
             ))
         }
@@ -655,10 +679,17 @@ async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
-    let output = tokio::time::timeout(GIT_TIMEOUT, command.output())
-        .await
-        .map_err(|_| "git took longer than 5 minutes".to_string())?
-        .map_err(|error| format!("could not run git: {error}"))?;
+    let output = tokio::time::timeout(
+        GIT_TIMEOUT,
+        imperium_tools::internal::output(
+            imperium_tools::CapClass::Command,
+            command,
+            "git (extension install)",
+        ),
+    )
+    .await
+    .map_err(|_| "git took longer than 5 minutes".to_string())?
+    .map_err(|error| format!("could not run git: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git {} failed: {}", args[0], stderr.trim()));

@@ -12,7 +12,13 @@ impl Method for PhonePair {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct PhonePairParams {}
+pub struct PhonePairParams {
+    /// Replace the phone listener's key and certificate first (when it serves TLS): every paired
+    /// phone pinned the old key and must pair again.
+    #[serde(default)]
+    #[ts(optional)]
+    pub new_certificate: Option<bool>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -20,6 +26,19 @@ pub struct PhonePairResult {
     pub pairing: PairingCode,
     /// Where the phone app is served, when the phone listener is on.
     pub url: Option<String>,
+    /// The SHA-256 fingerprint of the listener's certificate (uppercase hex pairs joined by
+    /// colons), when it serves TLS. The user compares it with the browser's certificate details
+    /// before accepting the warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fingerprint: Option<String>,
+    /// The SHA-256 of the certificate's SubjectPublicKeyInfo (lowercase hex, no separators),
+    /// when it serves TLS: what a phone pins. It stays the same when the certificate is made
+    /// again (on expiry, for new names, or when its file is damaged) and changes only with
+    /// `new_certificate` or when the key file can no longer be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub spki_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

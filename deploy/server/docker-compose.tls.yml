@@ -1,0 +1,27 @@
+# The opt-in TLS listener. Two opt-ins expose it beyond this host: this file, and an
+# IMPERIUM_TLS_BIND that is not loopback. Authentication is the Docker secret imperium-remote-token
+# (secrets/README.md): without it the listener does not start. Use it with:
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
+services:
+  imperium:
+    ports:
+      - "${IMPERIUM_TLS_BIND:-127.0.0.1}:7443:7443"
+    environment:
+      # The container's own interface is not the host's, so the listener binds all of it and the
+      # daemon is told that is intended. Docker publishes it only on IMPERIUM_TLS_BIND.
+      IMPERIUM_REMOTE__TLS__LISTEN: 0.0.0.0:7443
+      IMPERIUM_REMOTE__TLS__ALLOW_NON_LOOPBACK: "true"
+    secrets:
+      - imperium-remote-token
+      # To use your own certificate instead of the self-signed one the daemon makes, add the two
+      # files named in secrets/README.md to `secrets:` below and list them here.
+      # - imperium-tls-cert
+      # - imperium-tls-key
+
+secrets:
+  imperium-remote-token:
+    file: ./secrets/imperium-remote-token
+  # imperium-tls-cert:
+  #   file: ./secrets/imperium-tls-cert
+  # imperium-tls-key:
+  #   file: ./secrets/imperium-tls-key

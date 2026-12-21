@@ -11,7 +11,7 @@ import { IconButton } from "../components/IconButton";
 import { Select, type SelectOption } from "../components/Select";
 import { modelOptions } from "../models/modelOptions";
 import { effortHint, effortToSend } from "../sessions/effort";
-import { formatTokens } from "../sessions/sessions";
+import { formatTokens } from "@imperium/client";
 import { useSettings } from "../settings/settings";
 
 export { asSpec, localDescription, localSpec, memoryPlan, modelOptions, sizeShort, tokensShort } from "../models/modelOptions";
@@ -42,7 +42,7 @@ export function SessionModelSelect({
   local: LocalModelRow[];
   /** The llama.cpp runtime (`models.local`); a llama.cpp model is chosen after a warning when it is missing. */
   runtime?: RuntimeInfo | null;
-  /** Opens the Local models panel, where the runtime is installed or chosen. */
+  /** Opens the model dialog's Local models page, where the runtime is installed or chosen. */
   onOpenLocalModels?: () => void;
   /** Switches the model; rejects with the daemon's reason. */
   onSwitch: (model: string) => Promise<SessionControlResult>;

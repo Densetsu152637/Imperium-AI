@@ -67,125 +67,163 @@ const STRENGTHS: [(&str, &[&str]); 8] = [
 /// The model's card from its metadata, as a few short lines; empty when nothing is known
 /// beyond the id.
 pub fn metadata_card(model: &LocalModel) -> String {
+    let about = &model.info.about;
+    let readme = readme_of(model);
+    let languages = if about.languages.is_empty() {
+        &readme.languages
+    } else {
+        &about.languages
+    };
+    [
+        identity_line(model),
+        build_line(model),
+        strengths_line(model, &readme),
+        model
+            .mmproj
+            .is_some()
+            .then(|| "Reads images: a vision projector (mmproj) is beside it.".to_string()),
+        (model.format == Format::Safetensors)
+            .then(|| "A Hugging Face folder, served by vLLM.".to_string()),
+        (model.format == Format::NcmSafetensors)
+            .then(|| "An NCM weight file (Princeps), served by ncm-server.".to_string()),
+        list_line("Tags", &unique(about.tags.iter().chain(&readme.tags))),
+        list_line(
+            "Languages",
+            &languages.iter().map(String::as_str).collect::<Vec<_>>(),
+        ),
+        readme
+            .base_model
+            .as_ref()
+            .map(|base| format!("Base model: {base}.")),
+        about
+            .license
+            .as_ref()
+            .or(readme.license.as_ref())
+            .map(|license| format!("License: {license}.")),
+        about
+            .description
+            .as_ref()
+            .or(readme.summary.as_ref())
+            .map(|description| clip(description)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// `label: a, b, c.`, or `None` for no items.
+fn list_line(label: &str, items: &[&str]) -> Option<String> {
+    (!items.is_empty()).then(|| format!("{label}: {}.", items.join(", ")))
+}
+
+/// The texts without repeats, in the order first seen.
+fn unique<'a>(texts: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+    texts
+        .map(String::as_str)
+        .fold(Vec::new(), |mut seen, text| {
+            if !seen.contains(&text) {
+                seen.push(text);
+            }
+            seen
+        })
+}
+
+/// Who the model is: its name, size, fine-tune and repository.
+fn identity_line(model: &LocalModel) -> Option<String> {
     let info = &model.info;
     let about = &info.about;
-    let readme = readme_of(model);
-    let mut lines = Vec::new();
-
-    let mut identity: Vec<String> = Vec::new();
-    if let Some(name) = info.name.as_ref().or(about.basename.as_ref()) {
-        identity.push(name.clone());
-    }
-    if let Some(size) = &about.size_label {
-        identity.push(format!("{size} parameters"));
-    }
-    if let Some(finetune) = &about.finetune {
-        identity.push(format!("{finetune} fine-tune"));
-    }
-    if let Some(repo) = &model.repo {
-        identity.push(format!("from {repo}"));
-    }
-    if !identity.is_empty() {
-        lines.push(format!("{}.", identity.join(", ")));
-    }
-
-    let mut build = Vec::new();
-    if let Some(arch) = &info.architecture {
-        build.push(format!("architecture {arch}"));
-    }
-    if let Some(quant) = info.quantization() {
-        build.push(format!("quantisation {quant}"));
-    }
-    if let Some(context) = info.context_length {
-        build.push(format!("trained for {context} tokens of context"));
-    }
-    if !build.is_empty() {
-        lines.push(format!("{}.", capitalise(&build.join("; "))));
-    }
-
-    // Words that suggest strengths: the id, names, tags and the model card's pipeline.
-    let mut words: Vec<String> = Vec::new();
-    let mut add_words = |text: &str| {
-        words.extend(
-            text.split(|c: char| !c.is_alphanumeric() && c != '-')
-                .flat_map(|part| {
-                    let part = part.to_lowercase();
-                    let mut out: Vec<String> = part.split('-').map(str::to_string).collect();
-                    out.push(part);
-                    out
-                })
-                .filter(|word| !word.is_empty()),
-        );
-    };
-    add_words(&model.id);
-    for text in [&info.name, &about.basename, &about.finetune, &model.repo]
+    let parts: Vec<String> = info
+        .name
+        .as_ref()
+        .or(about.basename.as_ref())
+        .cloned()
         .into_iter()
-        .flatten()
-    {
-        add_words(text);
-    }
-    for tag in about.tags.iter().chain(&readme.tags) {
-        add_words(tag);
-    }
-    if let Some(pipeline) = &readme.pipeline {
-        add_words(pipeline);
-    }
-    let mut strengths: Vec<&str> = STRENGTHS
+        .chain(
+            about
+                .size_label
+                .as_ref()
+                .map(|size| format!("{size} parameters")),
+        )
+        .chain(
+            about
+                .finetune
+                .as_ref()
+                .map(|finetune| format!("{finetune} fine-tune")),
+        )
+        .chain(model.repo.as_ref().map(|repo| format!("from {repo}")))
+        .collect();
+    (!parts.is_empty()).then(|| format!("{}.", parts.join(", ")))
+}
+
+/// How it is built: architecture, quantisation and trained context.
+fn build_line(model: &LocalModel) -> Option<String> {
+    let info = &model.info;
+    let parts: Vec<String> = info
+        .architecture
+        .as_ref()
+        .map(|arch| format!("architecture {arch}"))
+        .into_iter()
+        .chain(
+            info.quantization()
+                .map(|quant| format!("quantisation {quant}")),
+        )
+        .chain(
+            info.context_length
+                .map(|context| format!("trained for {context} tokens of context")),
+        )
+        .collect();
+    (!parts.is_empty()).then(|| format!("{}.", capitalise(&parts.join("; "))))
+}
+
+/// The lowercase words of `text`, each hyphen-separated part and the whole hyphenated word.
+fn cue_words_of(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '-')
+        .flat_map(|part| {
+            let part = part.to_lowercase();
+            let mut out: Vec<String> = part.split('-').map(str::to_string).collect();
+            out.push(part);
+            out
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Words that suggest strengths: the id, names, tags and the model card's pipeline.
+fn cue_words(model: &LocalModel, readme: &Readme) -> Vec<String> {
+    let info = &model.info;
+    let about = &info.about;
+    std::iter::once(&model.id)
+        .chain(
+            [&info.name, &about.basename, &about.finetune, &model.repo]
+                .into_iter()
+                .flatten(),
+        )
+        .chain(about.tags.iter().chain(&readme.tags))
+        .chain(readme.pipeline.iter())
+        .flat_map(|text| cue_words_of(text))
+        .collect()
+}
+
+/// What the model is likely good at, from the words of its name and metadata.
+fn strengths_line(model: &LocalModel, readme: &Readme) -> Option<String> {
+    let words = cue_words(model, readme);
+    let found: Vec<&str> = STRENGTHS
         .iter()
         .filter(|(_, cues)| cues.iter().any(|cue| words.iter().any(|w| w == cue)))
         .map(|(strength, _)| *strength)
         .collect();
-    if model.mmproj.is_some() && !strengths.contains(&"reading images") {
-        strengths.push("reading images");
-    }
-    if !strengths.is_empty() {
-        lines.push(format!(
+    let vision = model.mmproj.is_some() && !found.contains(&"reading images");
+    let strengths: Vec<&str> = found
+        .into_iter()
+        .chain(vision.then_some("reading images"))
+        .collect();
+    (!strengths.is_empty()).then(|| {
+        format!(
             "Likely good at (from its name and metadata): {}.",
             strengths.join(", ")
-        ));
-    }
-    if model.mmproj.is_some() {
-        lines.push("Reads images: a vision projector (mmproj) is beside it.".into());
-    }
-    if model.format == Format::Safetensors {
-        lines.push("A Hugging Face folder, served by vLLM.".into());
-    }
-    if model.format == Format::NcmSafetensors {
-        lines.push("An NCM weight file (Princeps), served by ncm-server.".into());
-    }
-
-    let tags: Vec<&str> = about
-        .tags
-        .iter()
-        .chain(&readme.tags)
-        .map(String::as_str)
-        .fold(Vec::new(), |mut seen, tag| {
-            if !seen.contains(&tag) {
-                seen.push(tag);
-            }
-            seen
-        });
-    if !tags.is_empty() {
-        lines.push(format!("Tags: {}.", tags.join(", ")));
-    }
-    let languages: Vec<&str> = if about.languages.is_empty() {
-        readme.languages.iter().map(String::as_str).collect()
-    } else {
-        about.languages.iter().map(String::as_str).collect()
-    };
-    if !languages.is_empty() {
-        lines.push(format!("Languages: {}.", languages.join(", ")));
-    }
-    if let Some(base) = &readme.base_model {
-        lines.push(format!("Base model: {base}."));
-    }
-    if let Some(license) = about.license.as_ref().or(readme.license.as_ref()) {
-        lines.push(format!("License: {license}."));
-    }
-    if let Some(description) = about.description.as_ref().or(readme.summary.as_ref()) {
-        lines.push(clip(description));
-    }
-    lines.join("\n")
+        )
+    })
 }
 
 fn capitalise(text: &str) -> String {
@@ -396,5 +434,24 @@ mod tests {
         // A README without front matter is not a model card.
         std::fs::write(dir.path().join("README.md"), "# My models\n\nAll sorts.\n").unwrap();
         assert!(!metadata_card(&writer).contains("All sorts"));
+    }
+
+    #[test]
+    fn repeated_tags_are_listed_once_in_the_order_first_seen() {
+        let tags = ["b".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(unique(tags.iter()), ["b", "a"]);
+        assert_eq!(
+            list_line("Tags", &["b", "a"]).as_deref(),
+            Some("Tags: b, a.")
+        );
+        assert_eq!(list_line("Tags", &[]), None);
+    }
+
+    #[test]
+    fn cue_words_split_on_punctuation_and_keep_the_hyphenated_word() {
+        assert_eq!(
+            cue_words_of("Qwen2.5-Coder"),
+            ["qwen2", "qwen2", "5", "coder", "5-coder"]
+        );
     }
 }

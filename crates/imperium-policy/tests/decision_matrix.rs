@@ -5,7 +5,7 @@
 
 use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_policy::permissions::{
-    CallKind, Decision, Permissions, Refusal, SharedRules, Target, decide_call,
+    CallKind, Caller, Decision, Permissions, Refusal, SharedRules, Target, decide_call,
 };
 
 const R: Decision = Decision::Run;
@@ -119,7 +119,7 @@ fn judged(
     kind: CallKind,
     floor: Option<bool>,
 ) -> (Decision, Option<RuleAction>, bool) {
-    let judgement = permissions.judge(tool, target, kind, floor);
+    let judgement = permissions.judge(Caller::ROOT, tool, target, kind, floor);
     (judgement.decision, judgement.rule, judgement.floored)
 }
 

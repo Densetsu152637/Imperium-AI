@@ -140,6 +140,8 @@ impl DaemonState {
                 agent_recorded: serde_json::from_value(meta["agent_permissions"].clone()).ok(),
                 subfolder: meta["subfolder"].as_str().map(str::to_string),
                 read_only: meta["read_only"].as_bool().unwrap_or(false),
+                // An older record has none: the folders are identified again.
+                root_ids: serde_json::from_value(meta["root_ids"].clone()).unwrap_or_default(),
                 ..SessionOptions::default()
             };
             let created = match meta["environment_id"].as_str() {
@@ -171,6 +173,11 @@ impl DaemonState {
                 },
             };
             let (session, events) = created?;
+            // The right of its creator to answer its requests (the caller key's digest), which
+            // the rewritten record would otherwise lose.
+            self.restore_caller_key(session.id(), meta);
+            // Its release when idle, for a creator that is gone.
+            self.restore_release(session.id(), meta);
             // The pull request it was bound to, with its switches and last status. An older
             // record has none.
             if let Some(record) = meta.get("pull_request") {
@@ -224,26 +231,56 @@ impl DaemonState {
     }
 
     /// Changes a remembered session's `.meta.json`; sessions that are not remembered have none.
+    /// A failure is logged: the record is a copy of what the daemon holds.
     pub(super) fn update_meta(
         &self,
         id: &str,
         change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
     ) {
-        let path = self
-            .paths
-            .data_dir()
-            .join("sessions")
-            .join(format!("{id}.meta.json"));
-        let Some(serde_json::Value::Object(mut meta)) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+        if let Err(error) = self.modify_meta(id, change) {
+            tracing::warn!(session = %id, %error, "could not record the session");
+        }
+    }
+
+    /// Changes a remembered session's `.meta.json` as one step under `meta_lock`: it is read
+    /// again inside the lock, so a change another writer made meanwhile (an archive's
+    /// `archived`) is kept. `Ok(false)` when the session has no record (not remembered, or
+    /// deleted); an error when the record cannot be parsed or saved. `change` must not take a
+    /// lock.
+    pub(super) fn modify_meta(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> std::io::Result<bool> {
+        let path = self.meta_path(id);
+        let _meta = self.lock_meta();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(false);
+        };
+        let serde_json::Value::Object(mut meta) =
+            serde_json::from_str(&text).map_err(std::io::Error::other)?
         else {
-            return;
+            return Err(std::io::Error::other("the session record is not an object"));
         };
         change(&mut meta);
-        if let Err(error) = write_meta(&path, &serde_json::Value::Object(meta).to_string()) {
-            tracing::warn!(path = %path.display(), %error, "could not record the session");
-        }
+        write_meta(&path, &serde_json::Value::Object(meta).to_string())?;
+        Ok(true)
+    }
+
+    /// Takes `meta_lock`, held by every read-modify-write of a session's record. The innermost
+    /// lock: take no other lock while holding it.
+    pub(super) fn lock_meta(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.meta_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records the file identities of a session's folders again (`root_ids`), after the file
+    /// pane found a folder replaced by a plain one at the same place.
+    pub(crate) fn record_root_ids(&self, id: &str, roots: &[crate::files::RecordedRoot]) {
+        self.update_meta(id, |meta| {
+            meta.insert("root_ids".into(), serde_json::json!(roots));
+        });
     }
 
     /// Records a session's pull-request binding (its URL, switches and last status) with the
@@ -299,7 +336,7 @@ impl DaemonState {
         id: &str,
         remove_worktrees: bool,
     ) -> Result<SessionDeleteResult, String> {
-        let _workspaces = self
+        let workspaces = self
             .workspaces_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -325,22 +362,55 @@ impl DaemonState {
                 "this is a persistent agent of its environment; delete the agent in the environment".into(),
             );
         }
+        // Its background commands end first, and the kills finish before the scratch folder is
+        // deleted below: a command still running in it would keep the folder from being removed.
+        let handle = self.session(id);
+        if let Some(session) = &handle {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
         self.forget_session(id);
+        // Once more, in case a command started between the first stop and the session leaving.
+        if let Some(session) = &handle {
+            super::archive::run_blocking(|| session.stop_processes_now());
+        }
         // A browser profile of its own goes with it.
         self.forget_browser(id, true);
         // A pull request it had turned auto-merge on for is not watched any more: off.
         self.pr_monitor().forget(self, id);
         self.forget_eval(id);
+        // So does its creator's right to answer its requests.
+        self.forget_caller_key(id);
+        self.forget_release(id);
         // Files copied into its attachments folder go with it.
         let _ = std::fs::remove_dir_all(crate::attachments::store_dir(self.paths.data_dir(), id));
         let sessions = self.paths.data_dir().join("sessions");
-        let _ = std::fs::remove_file(sessions.join(format!("{id}.meta.json")));
+        // The branch point it recorded, read before its record goes. Under `meta_lock`, so a
+        // writer that read the record before cannot put it back after the delete.
+        let recorded_base = {
+            let _meta = self.lock_meta();
+            let recorded_base = std::fs::read_to_string(sessions.join(format!("{id}.meta.json")))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|meta| {
+                    serde_json::from_value::<Vec<crate::merge::BranchBase>>(meta["base"].clone())
+                        .ok()
+                })
+                .unwrap_or_default();
+            let _ = std::fs::remove_file(sessions.join(format!("{id}.meta.json")));
+            recorded_base
+        };
         // So do its checkpoints: their refs in each repository and their records.
         crate::checkpoints::forget(self.paths.data_dir(), id);
+        // And the branch point it kept for merging back.
+        self.forget_branch_base(id, &placement, &recorded_base);
         // So does its scratch folder.
         if let Some(environment) = &placement.environment_id {
             self.remove_session_scratch(environment, id);
         }
+        // Its Ratio key and its agents' store heads leave the secret store (only the root agent
+        // runs a harness so far), and the harness it pinned is forgotten.
+        crate::ratio_state::forget_session(self.secrets().as_ref(), id, &["root"]);
+        self.set_session_harness_info(id, None);
         // Its agents' kept state goes with it.
         let agents = imperium_engine::agents_dir(&sessions.join(format!("{id}.jsonl")));
         if agents.exists()
@@ -399,6 +469,12 @@ impl DaemonState {
                 remove_worktrees,
             },
         );
+        // A temporary environment goes with its last session. After the working-folders lock is
+        // let go: a session start takes the temporary-environment lock before that one.
+        drop(workspaces);
+        if let Some(environment) = &placement.environment_id {
+            self.sweep_temporary_environment(environment);
+        }
         Ok(result)
     }
 
@@ -505,43 +581,71 @@ impl DaemonState {
         found
     }
 
-    /// Where sessions put their worktrees (`sessions.worktree_dir`), read afresh so a change in
-    /// Settings applies to the next one; `None` puts them inside their repositories.
-    pub(super) fn worktree_dir(&self) -> Option<PathBuf> {
+    /// The `[worktrees]` settings (with `sessions.worktree_dir`, the deprecated folder), read
+    /// afresh from the user's config file and the environment, so a change made after the
+    /// daemon started applies to the next worktree. No project's or environment's own
+    /// `.imperium/config.toml` is read: they cannot change them. With no user file, or one that
+    /// does not load, the settings the daemon started with stand in.
+    pub(crate) fn worktree_settings(&self) -> imperium_config::Settings {
         let fresh = crate::connectors::saved_settings(&self.paths);
         let current = self.settings();
-        fresh
-            .as_ref()
-            .unwrap_or(&*current)
-            .sessions
-            .worktree_dir
-            .clone()
-            .filter(|dir| !dir.as_os_str().is_empty())
+        fresh.unwrap_or_else(|| (*current).clone())
     }
 
-    /// Where the sessions of `environment_id` put their worktrees: the environment's own folder
-    /// when it sets one, else [`Self::worktree_dir`].
-    pub fn worktree_dir_for(&self, environment_id: Option<&str>) -> Option<PathBuf> {
-        environment_id
+    /// Whether `worktrees.mode` is `off`: sessions never start on worktrees, and a request for
+    /// one shares the folders instead.
+    pub fn worktrees_off(&self) -> bool {
+        self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::Off
+    }
+
+    /// Whether `worktrees.mode` is `per-session`: new sessions in a git environment start on
+    /// worktrees unless they ask not to.
+    pub fn worktrees_per_session(&self) -> bool {
+        self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::PerSession
+    }
+
+    /// How the sessions of `environment_id` make their worktrees (and the session `session`'s
+    /// writers): the environment's own folder when it sets one, else `[worktrees]`.
+    pub fn worktree_layout_for(
+        &self,
+        environment_id: Option<&str>,
+        session: &str,
+    ) -> crate::worktrees::Layout {
+        let env_dir = environment_id
             .and_then(|id| self.environments.get(id))
             .and_then(|env| env.worktree_dir)
             .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.worktree_dir())
+            .map(PathBuf::from);
+        let mut layout = crate::worktrees::Layout::from_settings(
+            &self.worktree_settings(),
+            env_dir,
+            self.paths.data_dir(),
+            session,
+        );
+        // What sessions record counts against the limits, whatever its branch is called.
+        layout.recorded = self.worktree_paths_in_use();
+        layout
     }
 
     /// Worktree folders that running and archived sessions work in.
     pub(super) fn worktree_paths_in_use(&self) -> Vec<String> {
+        self.worktree_paths_in_use_except("")
+    }
+
+    /// [`Self::worktree_paths_in_use`] without what the session `except` itself works in.
+    pub(super) fn worktree_paths_in_use_except(&self, except: &str) -> Vec<String> {
         let mut paths: Vec<String> = self
             .placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .flat_map(|placement| placement.worktrees.iter().map(|tree| tree.path.clone()))
+            .iter()
+            .filter(|(id, _)| id.as_str() != except)
+            .flat_map(|(_, placement)| placement.worktrees.iter().map(|tree| tree.path.clone()))
             .collect();
         paths.extend(
             self.archived_sessions()
                 .into_iter()
+                .filter(|summary| summary.session_id != except)
                 .flat_map(|summary| summary.worktrees.into_iter().map(|tree| tree.path)),
         );
         // Sessions with a meta file on disk that are neither running nor archived (not resumed
@@ -552,7 +656,9 @@ impl DaemonState {
                 if !path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".meta.json"))
+                    .is_some_and(|name| {
+                        name.ends_with(".meta.json") && name != format!("{except}.meta.json")
+                    })
                 {
                     continue;
                 }
@@ -643,15 +749,11 @@ impl DaemonState {
     /// Pins or unpins a session, records it with the session so it survives a restart, and
     /// tells every client.
     pub fn set_pinned(&self, session: &Session, pinned: bool) -> std::io::Result<()> {
-        let path = self.meta_path(session.id());
         // Sessions that are not remembered (project agents) have no meta file; their pin lasts
         // until the daemon stops.
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let mut meta: serde_json::Value =
-                serde_json::from_str(&text).map_err(std::io::Error::other)?;
-            meta["pinned"] = serde_json::Value::Bool(pinned);
-            write_meta(&path, &meta.to_string())?;
-        }
+        self.modify_meta(session.id(), |meta| {
+            meta.insert("pinned".into(), serde_json::Value::Bool(pinned));
+        })?;
         self.placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -692,6 +794,10 @@ impl DaemonState {
                 .then_some(true),
             created_at: created_at(&self.journal_path(session.id())),
             reaches_further: self.session_reaches_further(session.id()),
+            harness: Some(
+                self.session_harness_info(session.id())
+                    .unwrap_or_else(imperium_protocol::methods::HarnessInfo::native),
+            ),
             title: placement
                 .title
                 .unwrap_or_else(|| titles::from_first_message(&session.title())),
@@ -741,8 +847,9 @@ impl DaemonState {
         if let Some(session) = removed {
             session.stop_processes();
         }
-        // So do its terminals.
+        // So do its terminals, and its file handles (before anything is removed).
         self.end_session_terminals(id);
+        self.end_session_files(id);
         self.placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -886,6 +993,9 @@ impl DaemonState {
                 fields.remove("deferred_brief");
                 // The pull request belongs to the session it was bound to.
                 fields.remove("pull_request");
+                // So does the right to answer its requests: the creator's caller key.
+                fields.remove(super::caller_keys::META_FIELD);
+                fields.remove(super::release::META_FIELD);
             }
             write_meta(&self.meta_path(&new_id), &meta.to_string())
                 .map_err(|error| error.to_string())?;
@@ -943,11 +1053,9 @@ impl DaemonState {
             service.reconfigure(program, headless);
             return service;
         }
-        let service = BrowserService::new(BrowserConfig::new(
-            program,
-            self.paths.browser_profile_dir(),
-            headless,
-        ));
+        let mut config = BrowserConfig::new(program, self.paths.browser_profile_dir(), headless);
+        config.preview = self.preview_ports.clone();
+        let service = BrowserService::new(config);
         let mut slot = self
             .browser_service
             .lock()

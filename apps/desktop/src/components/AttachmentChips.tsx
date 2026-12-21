@@ -5,7 +5,7 @@ import { File, FileText, Folder, Image as ImageIcon, LoaderCircle, TriangleAlert
 
 import type { Attachment } from "@imperium/protocol";
 
-import { deliveryLabel, formatBytes, type Chip } from "../sessions/attachments";
+import { deliveryLabel, formatBytes, imageNote, type Chip } from "../sessions/attachments";
 import { IconButton } from "./IconButton";
 
 function KindIcon({ kind }: { kind: Attachment["kind"] | undefined }) {
@@ -27,9 +27,9 @@ export function ComposerChips({ chips, onRemove }: { chips: Chip[]; onRemove: (k
               ? `${chip.directory}
 A folder: its path goes in the message, its files are not attached`
               : chip.attachment
-              ? `${chip.attachment.path}\n${deliveryLabel(chip.attachment, chip.vision ?? false)}`
+              ? `${chip.attachment.path}\n${deliveryLabel(chip.attachment, chip.vision ?? false, chip.describe ?? false)}`
               : "Uploading…";
-        const noVision = chip.attachment?.kind === "image" && !chip.vision;
+        const note = imageNote(chip.attachment, chip.vision, chip.describe);
         return (
           <li key={chip.key} className={`attachment-chip ${chip.state}`} title={title}>
             {chip.preview ? (
@@ -45,7 +45,7 @@ A folder: its path goes in the message, its files are not attached`
             {chip.state === "ready" && chip.attachment && (
               <span className="attachment-size muted">
                 {formatBytes(chip.attachment.size)}
-                {noVision && " · path only"}
+                {note && ` · ${note}`}
               </span>
             )}
             <IconButton icon={X} label={`Remove ${chip.name}`} tooltip="Remove" size="sm" onClick={() => onRemove(chip.key)} />

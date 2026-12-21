@@ -14,10 +14,12 @@ pub mod errors;
 pub mod initiative;
 pub mod jsonrpc;
 pub mod knowledge_eval;
+pub mod limits;
 pub mod methods;
 pub mod patterns;
 pub mod permissions;
 pub mod session;
+pub mod subagent_result;
 pub mod tools;
 pub mod workspaces;
 
@@ -27,9 +29,7 @@ use ts_rs::TS;
 /// The protocol version this build speaks.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: 0,
-    // Placeholder: the next minor after this branch's base (0.82), for the `scope_ejected`
-    // session event. The minor is a deferred counter, assigned when the pull request merges.
-    minor: 83,
+    minor: 117,
 };
 
 /// Protocol version exchanged in the handshake. Peers are compatible when majors match.

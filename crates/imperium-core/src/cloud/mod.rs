@@ -28,10 +28,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use imperium_api::cloud_host;
-use imperium_cloud_api::account::{NoticeList, UsageGroupBy, UsageReport};
-use imperium_cloud_api::key::{ApiKey, redact};
-use imperium_cloud_api::oauth::{AccountInfo, IdentityProvider};
-use imperium_cloud_api::routes;
+use imperium_cloud_client::account::{NoticeList, UsageGroupBy, UsageReport};
+use imperium_cloud_client::key::{ApiKey, redact};
+use imperium_cloud_client::oauth::{AccountInfo, IdentityProvider};
+use imperium_cloud_client::routes;
 use imperium_config::{CloudSecret, CloudSecrets, IMPERIUM_ENDPOINT};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
@@ -45,9 +45,12 @@ use tokio::task::JoinHandle;
 
 use crate::DaemonState;
 
+mod catalogue;
 mod log;
+mod money;
 mod sign_in;
 
+pub(crate) use catalogue::{add_model, catalogue};
 pub use log::Redacting;
 
 /// How long a sign-in waits for the browser (or the device code) and then for the user to
@@ -150,6 +153,8 @@ struct Timing {
     sign_in: Duration,
     notices: Duration,
     revoke_first: Duration,
+    /// The shortest wait between two catalogue fetches, whoever asks.
+    catalogue_gap: Duration,
 }
 
 impl Default for Timing {
@@ -158,6 +163,7 @@ impl Default for Timing {
             sign_in: SIGN_IN_TIMEOUT,
             notices: NOTICE_INTERVAL,
             revoke_first: REVOKE_RETRY_FIRST,
+            catalogue_gap: catalogue::MIN_GAP,
         }
     }
 }
@@ -179,6 +185,10 @@ pub struct Cloud {
     usage: Mutex<Option<(std::time::Instant, CloudUsageParams, CloudUsageResult)>>,
     /// Serialises what stores or deletes the key (a confirmed sign-in, a sign-out).
     keys: tokio::sync::Mutex<()>,
+    /// Serialises catalogue fetches, so two callers opening the picker together make one request.
+    /// Holds the last attempt (when it began and the error it ended in, if any), so a fetch that
+    /// failed is not retried inside the gap either.
+    catalogue: tokio::sync::Mutex<Option<catalogue::Attempt>>,
 }
 
 impl Cloud {
@@ -194,6 +204,7 @@ impl Cloud {
             timing: Mutex::default(),
             usage: Mutex::default(),
             keys: tokio::sync::Mutex::new(()),
+            catalogue: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -245,11 +256,19 @@ impl Cloud {
     /// tests.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_timing_for_tests(&self, sign_in: Duration, notices: Duration, revoke: Duration) {
-        *lock(&self.timing) = Timing {
+        let mut timing = lock(&self.timing);
+        *timing = Timing {
             sign_in,
             notices,
             revoke_first: revoke,
+            ..*timing
         };
+    }
+
+    /// Sets the shortest wait between two catalogue fetches. For tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_catalogue_gap_for_tests(&self, gap: Duration) {
+        lock(&self.timing).catalogue_gap = gap;
     }
 
     fn timing(&self) -> Timing {
@@ -281,7 +300,7 @@ fn gateway(state: &DaemonState) -> Result<String, String> {
         .filter(|url| !url.trim().is_empty())
         .unwrap_or_else(cloud_host::default_base_url);
     cloud_host::check(&url).map_err(|refusal| refusal.message().to_string())?;
-    Ok(imperium_cloud_api::origin(&url))
+    Ok(imperium_cloud_client::origin(&url))
 }
 
 /// The HTTP client for the gateway: certificate verification on (the default), no redirects
@@ -297,7 +316,7 @@ fn http() -> Result<reqwest::Client, String> {
 
 /// `application/x-www-form-urlencoded` text of `pairs`.
 fn form(pairs: &[(&str, String)]) -> String {
-    use imperium_cloud_api::oauth::percent_encode;
+    use imperium_cloud_client::oauth::percent_encode;
     pairs
         .iter()
         .map(|(name, value)| format!("{}={}", percent_encode(name), percent_encode(value)))
@@ -511,7 +530,7 @@ pub(crate) async fn usage(
         return Ok(answer.clone());
     }
     for date in [&params.from, &params.to].into_iter().flatten() {
-        if !imperium_cloud_api::account::is_date(date) {
+        if !imperium_cloud_client::account::is_date(date) {
             return Err(invalid("dates are YYYY-MM-DD"));
         }
     }
@@ -768,7 +787,7 @@ pub(crate) async fn sign_out(state: Arc<DaemonState>) -> Result<CloudSignOutResu
     };
     if let Some(key) = key {
         let origin = gateway(&state)
-            .unwrap_or_else(|_| imperium_cloud_api::origin(&cloud_host::default_base_url()));
+            .unwrap_or_else(|_| imperium_cloud_client::origin(&cloud_host::default_base_url()));
         match revoke(&origin, &key).await {
             Ok(()) => result.revoked = true,
             Err(error) => {
@@ -786,6 +805,7 @@ pub(crate) async fn sign_out(state: Arc<DaemonState>) -> Result<CloudSignOutResu
     imperium_config::remove_imperium_endpoint(state.paths(), std::env::vars())
         .map_err(|error| internal(error.to_string()))?;
     let _ = std::fs::remove_file(account_file(&state));
+    *state.cloud().catalogue.lock().await = None;
     crate::onboarding::apply_saved(&state, |next, fresh| {
         next.endpoints.clone_from(&fresh.endpoints);
     })?;
@@ -880,7 +900,7 @@ fn start_revoker(state: &Arc<DaemonState>) {
             tokio::time::sleep(wait).await;
             let Some(state) = weak.upgrade() else { return };
             let secrets = secrets(&state);
-            let origin = imperium_cloud_api::origin(&cloud_host::default_base_url());
+            let origin = imperium_cloud_client::origin(&cloud_host::default_base_url());
             let mut revoked = Vec::new();
             for key in pending_revocations(&secrets) {
                 if revoke(&origin, &key).await.is_ok() {
@@ -1038,7 +1058,7 @@ mod tests {
             Arc::new(imperium_config::MemorySecrets::new());
         let secrets = CloudSecrets::new(Arc::clone(&store));
         let key = ApiKey::from_body(
-            imperium_cloud_api::key::KeyKind::Test,
+            imperium_cloud_client::key::KeyKind::Test,
             "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345",
         )
         .unwrap();

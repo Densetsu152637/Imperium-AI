@@ -68,6 +68,15 @@ impl Keys {
         Ok((session, Keys::derive(&session)))
     }
 
+    /// These keys with tapes' redaction digests under the user's tape key `user` instead of
+    /// the session's, so a digest in one run's tape is the same in every run of that user and
+    /// a tape replays across runs.
+    #[must_use]
+    pub fn with_user_tape(mut self, user: &[u8; 32]) -> Keys {
+        self.tape = derive(user, "tape");
+        self
+    }
+
     /// The key of tapes' redaction digests.
     pub fn tape(&self) -> [u8; 32] {
         self.tape

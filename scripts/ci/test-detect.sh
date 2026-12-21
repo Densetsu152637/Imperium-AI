@@ -6,7 +6,81 @@ set -euo pipefail
 
 detect="$(cd "$(dirname "$0")" && pwd)/detect.sh"
 repo="$(mktemp -d)"
-trap 'rm -rf "$repo"' EXIT
+stub="$(mktemp -d)"
+trap 'rm -rf "$repo" "$stub"' EXIT
+
+# A stand-in for gh, for base-green.sh: it answers with GitHub-shaped JSON, one page per item, and
+# applies --jq with the real jq to each page as gh does (--paginate returns every page, else only the
+# first), so base-green.sh's filters and its pagination are what is tested. The merge base is
+# 1111..., the pull request that produced it has head 4444.... STUB_OWN and STUB_PR are the
+# `CI gate` runs of each (space-separated status:conclusion, or none); a failed `github live check`
+# sits beside them and must be filtered out by the check_name the script asks for. STUB_PULLS is the
+# pull requests listed for the merge base (space-separated state:merge_commit_sha:base_ref:head,
+# with state merged or open). STUB_ERROR makes every call fail.
+command -v jq > /dev/null || {
+  echo "test-detect.sh needs jq" >&2
+  exit 1
+}
+mb=1111111111111111111111111111111111111111
+pr=4444444444444444444444444444444444444444
+cat > "$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${STUB_ERROR:-}" ]; then exit 1; fi
+mb=1111111111111111111111111111111111111111
+pr=4444444444444444444444444444444444444444
+paginate=false filter='' path=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    api) ;;
+    --paginate) paginate=true ;;
+    --jq)
+      filter="$2"
+      shift
+      ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+pages=()
+check_runs() {
+  local spec="$1" run
+  if [[ "$path" != *"check_name=CI%20gate"* ]]; then
+    pages+=('{"total_count":1,"check_runs":[{"name":"github live check","status":"completed","conclusion":"failure"}]}')
+  fi
+  [ "$spec" = none ] && spec=''
+  for run in $spec; do
+    pages+=("$(jq -cn --arg s "${run%%:*}" --arg c "${run#*:}" \
+      '{total_count: 1, check_runs: [{name: "CI gate", status: $s, conclusion: (if $c == "null" then null else $c end)}]}')")
+  done
+  [ "${#pages[@]}" -gt 0 ] || pages+=('{"total_count":0,"check_runs":[]}')
+}
+case "$path" in
+  *"check_name=CI%20gate%20%28experimental%29"*) pages+=('{"total_count":0,"check_runs":[]}') ;;
+  *"/compare/"*) pages+=("{\"merge_base_commit\":{\"sha\":\"$mb\"}}") ;;
+  *"/commits/$mb/check-runs"*) check_runs "${STUB_OWN:-none}" ;;
+  *"/commits/$pr/check-runs"*) check_runs "${STUB_PR:-completed:success}" ;;
+  *"/commits/$mb/pulls"*)
+    spec="${STUB_PULLS-merged:$mb:experimental:$pr}"
+    for p in $spec; do
+      IFS=: read -r state merge base head <<< "$p"
+      pages+=("$(jq -cn --arg st "$state" --arg m "$merge" --arg b "$base" --arg h "$head" \
+        '[{merged_at: (if $st == "merged" then "2026-12-01T00:00:00Z" else null end),
+           merge_commit_sha: $m, base: {ref: $b}, head: {sha: $h}}]')")
+    done
+    [ "${#pages[@]}" -gt 0 ] || pages+=('[]')
+    ;;
+  *) exit 1 ;;
+esac
+[ "$paginate" = true ] || pages=("${pages[0]}")
+for page in "${pages[@]}"; do
+  if [ -n "$filter" ]; then jq -r "$filter" <<< "$page"; else printf '%s\n' "$page"; fi
+done
+STUB
+chmod +x "$stub/gh"
+export GH="$stub/gh" GITHUB_REPOSITORY=owner/repo BASE_REF=experimental
+export BASE_SHA=2222222222222222222222222222222222222222 HEAD_SHA=3333333333333333333333333333333333333333
+
 cd "$repo"
 git init -q
 git config user.email ci@example.invalid
@@ -53,6 +127,88 @@ expect "an edit of a watched file" true "$(presence "$(git rev-parse HEAD~1)")"
 expect "an unreadable base" true "$(presence deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
 expect "no base" true "$(presence "")"
 
+# The server image job: it needs deploy/server/Dockerfile, and a change must touch what the image is
+# built from.
+server() {
+  local out
+  out="$(mktemp)"
+  DIFF_BASE="$1" GITHUB_OUTPUT="$out" bash "$detect"
+  sed -n 's/^server=//p' "$out"
+  rm -f "$out"
+}
+expect "no server image files" false "$(server "")"
+mkdir -p deploy/server
+printf 'FROM scratch
+' > deploy/server/Dockerfile
+git add -A
+git commit -qm "server image"
+expect "the server image files, no base" true "$(server "")"
+expect "the server image files added" true "$(server "$(git rev-parse HEAD~1)")"
+before="$(git rev-parse HEAD)"
+printf 'more
+' >> docs/notes.md
+git commit -qam "docs again"
+expect "an unrelated edit skips the server job" false "$(server "$before")"
+before="$(git rev-parse HEAD)"
+printf 'x
+' >> deploy/server/Dockerfile
+git commit -qam "dockerfile"
+expect "an edit in deploy/server" true "$(server "$before")"
+before="$(git rev-parse HEAD)"
+printf 'pub fn more() {}
+' >> crates/imperium-core/src/moved.rs
+git commit -qam "crate"
+expect "a crate edit" true "$(server "$before")"
+before="$(git rev-parse HEAD)"
+mkdir -p runtimes
+printf 'LLAMA_CPP_REF=b2
+' > runtimes/llama-cpp.env
+git add -A
+git commit -qm "pin"
+expect "a llama.cpp pin edit" true "$(server "$before")"
+expect "an unreadable base runs the server job" true "$(server deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
+
+# The relay protocol's fuzz job: it needs the crate's fuzz target, and a change must touch the crate,
+# the lockfile, the fuzz script or the workflow.
+remote_proto() {
+  local out
+  out="$(mktemp)"
+  DIFF_BASE="$1" GITHUB_OUTPUT="$out" bash "$detect"
+  sed -n 's/^remote_proto=//p' "$out"
+  rm -f "$out"
+}
+expect "no relay protocol fuzz target" false "$(remote_proto "")"
+mkdir -p crates/imperium-remote-proto/fuzz
+printf '[package]\n' > crates/imperium-remote-proto/fuzz/Cargo.toml
+git add -A
+git commit -qm "fuzz target"
+expect "the fuzz target, no base" true "$(remote_proto "")"
+expect "the fuzz target added" true "$(remote_proto "$(git rev-parse HEAD~1)")"
+before="$(git rev-parse HEAD)"
+printf 'more\n' >> docs/notes.md
+git commit -qam "docs for the fuzz job"
+expect "an unrelated edit skips the fuzz job" false "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+printf 'pub fn more() {}\n' >> crates/imperium-core/src/moved.rs
+git commit -qam "another crate"
+expect "another crate's edit skips the fuzz job" false "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+mkdir -p crates/imperium-remote-proto/src
+printf 'pub fn decode() {}\n' > crates/imperium-remote-proto/src/lib.rs
+git add -A
+git commit -qm "protocol"
+expect "a relay protocol edit" true "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+printf 'y\n' >> Cargo.lock
+git commit -qam "lock again"
+expect "a lockfile edit alone does not run the fuzz job (nightly.yml covers it)" false "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+printf 'z
+' >> crates/imperium-remote-proto/fuzz/Cargo.toml
+git commit -qam "fuzz target edit"
+expect "a fuzz target edit" true "$(remote_proto "$before")"
+expect "an unreadable base runs the fuzz job" true "$(remote_proto deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
+
 # The sidecar outputs: each job runs only when its own sidecar exists.
 output() {
   local out
@@ -94,12 +250,15 @@ changes() {
 }
 git add -A
 git commit -qm sidecars
-changes "docs and markdown only" false pull_request docs/a.md docs/guides/b.md README.md
-changes "root markdown and a nested docs markdown" false pull_request CONTRIBUTING.md docs/guides/deep/c.md
-changes "a licence and an issue template" false pull_request LICENSE LICENSE-MIT .github/ISSUE_TEMPLATE/bug.yml
-changes "a non-markdown file under docs" false pull_request docs/diagram.svg
+changes "docs markdown only" false pull_request docs/a.md docs/guides/b.md docs/guides/deep/c.md
 changes "docs only in a merge group" false merge_group docs/a.md
 changes "docs only on a push" true push docs/a.md
+changes "a root readme" true pull_request README.md
+changes "a root CONTRIBUTING.md" true pull_request CONTRIBUTING.md
+changes "a root AGENTS.md, read as project notes" true pull_request AGENTS.md
+changes "a licence" true pull_request LICENSE
+changes "an issue template" true pull_request .github/ISSUE_TEMPLATE/bug.yml
+changes "a non-markdown file under docs" true pull_request docs/diagram.svg
 changes "docs and a source file" true pull_request docs/a.md crates/imperium-core/src/lib.rs
 changes "a workflow" true pull_request .github/workflows/ci.yml
 changes "a script" true pull_request scripts/ci/detect.sh
@@ -110,6 +269,35 @@ changes "a crate readme" true pull_request crates/imperium-core/README.md
 changes "a non-ASCII path git quotes" true pull_request "docs/café.md"
 changes "a workflow notes file is not an issue template" true pull_request .github/workflows/notes.txt
 changes "a text file at the top" true pull_request notes.txt
+# A docs-only change skips only when the commit it branched from passed its CI gate, or (with no
+# finished gate of its own) the pull request merged as that commit passed its gate.
+STUB_OWN=completed:success STUB_PULLS='' changes "docs only on a base whose own gate passed" false pull_request docs/a.md
+STUB_OWN=completed:failure changes "docs only on a base whose own gate failed" true pull_request docs/a.md
+STUB_OWN="completed:success completed:failure" changes "docs only on a base with a passed and a failed gate" true pull_request docs/a.md
+STUB_OWN=completed:timed_out changes "docs only on a base whose own gate timed out" true pull_request docs/a.md
+changes "docs only on a base whose pull request passed its gate" false pull_request docs/a.md
+STUB_OWN="completed:success completed:skipped" changes "docs only on a base with a passed gate and the skipped twin of a pull request into experimental" false pull_request docs/a.md
+STUB_OWN=completed:skipped changes "docs only on a base whose only own gate was skipped, its pull request's passed" false pull_request docs/a.md
+STUB_OWN=completed:cancelled changes "docs only on a base whose own gate was cancelled, its pull request's passed" false pull_request docs/a.md
+STUB_OWN=in_progress:null changes "docs only on a base whose own gate runs, its pull request's passed" false pull_request docs/a.md
+STUB_OWN="completed:failure in_progress:null" changes "docs only on a base with a failed and a running gate, its pull request's passed" false pull_request docs/a.md
+STUB_OWN="completed:success in_progress:null" STUB_PR=none changes "docs only on a base with a passed and a running gate, no pull request gate" true pull_request docs/a.md
+STUB_PR="completed:success in_progress:null" changes "docs only on a base whose pull request has a passed and a running gate" true pull_request docs/a.md
+STUB_PR=completed:failure changes "docs only on a base whose pull request's gate failed" true pull_request docs/a.md
+STUB_PR=completed:cancelled changes "docs only on a base whose pull request's gate was cancelled" true pull_request docs/a.md
+STUB_PR=in_progress:null changes "docs only on a base whose pull request's gate runs" true pull_request docs/a.md
+STUB_PR=none changes "docs only on a base whose pull request has no gate" true pull_request docs/a.md
+STUB_PULLS='' changes "docs only on a base with no gate and no pull request" true pull_request docs/a.md
+STUB_PR="completed:success completed:failure" changes "docs only on a base whose pull request has a passed and a failed gate" true pull_request docs/a.md
+STUB_PULLS="open:$mb:experimental:$pr" changes "docs only on a base whose pull request is not merged" true pull_request docs/a.md
+STUB_PULLS="merged:2222222222222222222222222222222222222222:experimental:$pr" changes "docs only on a base that is not the pull request's merge commit" true pull_request docs/a.md
+STUB_PULLS="merged:$mb:main:$pr" changes "docs only on a base whose pull request went into another branch" true pull_request docs/a.md
+STUB_PULLS="open:$mb:experimental:$pr merged:$mb:experimental:$pr" changes "docs only, the merged pull request on the second page" false pull_request docs/a.md
+STUB_PULLS="merged:$mb:experimental:$pr merged:$mb:experimental:$pr" changes "docs only on a base with two matching pull requests" true pull_request docs/a.md
+STUB_ERROR=1 changes "docs only when the API fails" true pull_request docs/a.md
+BASE_SHA="" changes "docs only with no base commit for the API" true pull_request docs/a.md
+BASE_REF="" changes "docs only with no base branch for the API" true pull_request docs/a.md
+GITHUB_REPOSITORY="" changes "docs only with no repository for the API" true pull_request docs/a.md
 expect "docs only with an unreadable base" true "$(code deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request)"
 expect "docs only with no base" true "$(code "" pull_request)"
 expect "an empty diff" true "$(code "$(git rev-parse HEAD)" pull_request)"
@@ -133,4 +321,79 @@ expect "a deleted source file" true "$(code "$before" pull_request)"
 before="$(git rev-parse HEAD)"
 git rm -q docs/a.md
 git commit -qm "delete doc"
-expect "a deleted doc" false "$(code "$before" pull_request)"
+expect "a deleted doc" true "$(code "$before" pull_request)"
+before="$(git rev-parse HEAD)"
+git mv docs/guides/b.md docs/guides/renamed.md
+git commit -qm "rename doc"
+expect "a doc renamed within docs" true "$(code "$before" pull_request)"
+before="$(git rev-parse HEAD)"
+chmod +x docs/guides/deep/c.md
+git update-index --chmod=+x docs/guides/deep/c.md
+git commit -qm "mode change"
+expect "a doc made executable (modified)" false "$(code "$before" pull_request)"
+
+# The path filters of a pull request: the CAS sidecar, the web job and the Windows legs. Anything but
+# a pull request (a push, a merge group) keeps everything that exists, and so does an unreadable
+# base; a pull request into experimental drops Windows unless OS-specific code or the `security`
+# label is involved. pr_output <key> <base> <event> <base_ref> <labels json>
+pr_output() {
+  local out
+  out="$(mktemp)"
+  EVENT_NAME="$3" DIFF_BASE="$2" BASE_REF="$4" PR_LABELS="$5" GITHUB_OUTPUT="$out" bash "$detect"
+  sed -n "s/^$1=//p" "$out"
+  rm -f "$out"
+}
+mkdir -p apps/desktop/src-tauri packages/protocol sidecars/cas crates/imperium-limits/src
+printf '{}
+' > package.json
+git add -A
+git commit -qm "web and cas files"
+# A change that touches only the Rust core.
+before="$(git rev-parse HEAD)"
+printf 'pub fn core() {}
+' >> crates/imperium-core/src/moved.rs
+git commit -qam "core only"
+expect "a core-only pull request skips python-cas" false "$(pr_output python_cas "$before" pull_request experimental '[]')"
+expect "a core-only pull request skips the web job" false "$(pr_output web "$before" pull_request experimental '[]')"
+expect "a core-only pull request into experimental skips Windows" false "$(pr_output windows "$before" pull_request experimental '[]')"
+expect "a core-only pull request into main runs Windows" true "$(pr_output windows "$before" pull_request main '[]')"
+expect "a core-only pull request into main keeps python-cas" true "$(pr_output python_cas "$before" pull_request main '[]')"
+expect "a core-only pull request into main keeps the web job" true "$(pr_output web "$before" pull_request main '[]')"
+expect "a core-only push keeps python-cas" true "$(pr_output python_cas "$before" push experimental '[]')"
+expect "a core-only push keeps the web job" true "$(pr_output web "$before" push experimental '[]')"
+expect "a core-only push keeps Windows" true "$(pr_output windows "$before" push experimental '[]')"
+expect "a core-only merge group keeps python-cas" true "$(pr_output python_cas "$before" merge_group main '[]')"
+expect "an unreadable base keeps python-cas" true "$(pr_output python_cas deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request experimental '[]')"
+expect "an unreadable base keeps Windows" true "$(pr_output windows deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request experimental '[]')"
+expect "the security label brings Windows back" true "$(pr_output windows "$before" pull_request experimental '["docs","security"]')"
+expect "another label does not" false "$(pr_output windows "$before" pull_request experimental '["security-review"]')"
+# Each filtered family on its own paths.
+change() { # change <path> <content>: commit one file on top of the current head, print the base
+  before="$(git rev-parse HEAD)"
+  mkdir -p "$(dirname "$1")"
+  printf '%s
+' "$2" >> "$1"
+  git add -A
+  git commit -qm "edit $1"
+}
+change sidecars/cas/src.py x
+expect "a CAS sidecar edit runs python-cas" true "$(pr_output python_cas "$before" pull_request experimental '[]')"
+change scripts/limited.sh x
+expect "an edit of a script the CAS checks run through runs python-cas" true "$(pr_output python_cas "$before" pull_request experimental '[]')"
+change apps/desktop/src/App.tsx x
+expect "an interface edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+expect "an interface edit alone skips python-cas" false "$(pr_output python_cas "$before" pull_request experimental '[]')"
+change packages/protocol/index.ts x
+expect "a shared package edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+change pnpm-lock.yaml x
+expect "a pnpm lock edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+change crates/imperium-limits/src/lib.rs x
+expect "a limits crate edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+change apps/desktop/src-tauri/tauri.conf.json x
+expect "a desktop shell edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+change scripts/ci/gate.sh x
+expect "a CI script edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+expect "a CI script edit runs python-cas (detect.sh and ci.yml are the listed CI paths only)" false "$(pr_output python_cas "$before" pull_request experimental '[]')"
+change scripts/ci/detect.sh x
+expect "an edit of detect.sh runs python-cas" true "$(pr_output python_cas "$before" pull_request experimental '[]')"
+expect "an edit of detect.sh runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"

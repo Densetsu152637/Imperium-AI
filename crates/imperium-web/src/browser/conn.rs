@@ -53,7 +53,24 @@ struct Shared {
     /// session, by that session: `Target.setAutoAttach` reports them, and a frame's id is its
     /// target's id.
     attached: Mutex<Vec<(String, Vec<String>)>>,
+    /// Execution contexts the tabs reported (`Runtime.executionContextCreated`), newest last:
+    /// which debugger session, the numeric id, the frame, the world's name and the id that is
+    /// never reused.
+    contexts: Mutex<Vec<Context>>,
 }
+
+/// An execution context a tab reported.
+#[derive(Debug, Clone)]
+struct Context {
+    session: String,
+    id: i64,
+    frame: String,
+    name: String,
+    unique: String,
+}
+
+/// The most execution contexts remembered across the process's tabs.
+const CONTEXTS: usize = 256;
 
 /// Frames remembered per tab session, and tab sessions watched; the oldest session makes room
 /// for a new one.
@@ -240,6 +257,27 @@ impl Conn {
     pub(crate) fn has_downloads(&self) -> bool {
         !locked(&self.shared.downloads).is_empty()
     }
+
+    /// The never-reused id of the execution context `id` that `session` reported for the world
+    /// `name` of `frame`, if it reported one and it still exists.
+    pub(crate) fn unique_context(
+        &self,
+        session: &str,
+        id: i64,
+        frame: &str,
+        name: &str,
+    ) -> Option<String> {
+        locked(&self.shared.contexts)
+            .iter()
+            .rev()
+            .find(|context| {
+                context.session == session
+                    && context.id == id
+                    && context.frame == frame
+                    && context.name == name
+            })
+            .map(|context| context.unique.clone())
+    }
 }
 
 /// A session counted as using a connection.
@@ -303,6 +341,36 @@ async fn read_loop(mut pipe: Pipe, shared: Arc<Shared>, mut stopped: oneshot::Re
                 for (_, frames) in attached.iter_mut() {
                     frames.retain(|frame| frame != target);
                 }
+            }
+        } else if value["method"] == "Runtime.executionContextCreated" {
+            let context = &value["params"]["context"];
+            if let (Some(session), Some(id), Some(unique)) = (
+                value["sessionId"].as_str(),
+                context["id"].as_i64(),
+                context["uniqueId"].as_str(),
+            ) {
+                let mut contexts = locked(&shared.contexts);
+                contexts.push(Context {
+                    session: session.to_string(),
+                    id,
+                    frame: context["auxData"]["frameId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: context["name"].as_str().unwrap_or_default().to_string(),
+                    unique: unique.to_string(),
+                });
+                if contexts.len() > CONTEXTS {
+                    contexts.remove(0);
+                }
+            }
+        } else if value["method"] == "Runtime.executionContextDestroyed" {
+            if let Some(unique) = value["params"]["executionContextUniqueId"].as_str() {
+                locked(&shared.contexts).retain(|context| context.unique != unique);
+            }
+        } else if value["method"] == "Runtime.executionContextsCleared" {
+            if let Some(session) = value["sessionId"].as_str() {
+                locked(&shared.contexts).retain(|context| context.session != session);
             }
         } else if value["method"] == "Browser.downloadWillBegin" {
             let mut downloads = locked(&shared.downloads);

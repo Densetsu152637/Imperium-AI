@@ -1,10 +1,20 @@
 use super::*;
 
+/// A session's harness request as [`DaemonState::early_harness`] answers it: the spec, the hash
+/// a recorded selection pinned, and what selecting it gave.
+pub(super) type EarlyHarness = (
+    String,
+    Option<String>,
+    Result<crate::harnesses::Choice, String>,
+);
+
 impl DaemonState {
     /// The workspace for a session in `project_dir` (plus `folders`) under `runtime`, with the
     /// path grants and permission rules of `environment_id` and the global ones. A remote
     /// runtime gets only the environment's grants, since the global ones are paths on this
-    /// machine.
+    /// machine. `fixed_rules` and `repository_rules` are the environment configuration's ask and
+    /// deny rules, in the older shape and as the repository's lists.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn workspace(
         &self,
         project_dir: &str,
@@ -13,15 +23,24 @@ impl DaemonState {
         environment_id: Option<&str>,
         isolation: &IsolationSettings,
         fixed_rules: Vec<imperium_api::PermissionRule>,
+        repository_rules: imperium_policy::rules::RuleSet,
     ) -> Result<Workspace, CreateError> {
         let env = environment_id.and_then(|id| self.environments.get(id));
+        let settings = self.settings();
         let permissions = self
             .permissions
             .for_session(
                 env.as_ref()
                     .map(|env| (env.id.as_str(), env.permissions.rules.as_slice())),
             )
-            .with_fixed_rules(fixed_rules);
+            .with_fixed_rules(fixed_rules)
+            .with_repository_rules(repository_rules)
+            .with_opt_ins(imperium_policy::permissions::OptIns {
+                read_only_commands: settings.permissions.read_only_commands,
+                check_redirect_targets: settings.permissions.check_redirect_targets,
+            })
+            .with_config_dir(&self.paths.config_dir().to_string_lossy())
+            .with_subagent_push(settings.permissions.subagent_push);
         let mut grants: Vec<imperium_api::PathGrant> = env
             .iter()
             .flat_map(|env| &env.permissions.grants)
@@ -434,6 +453,9 @@ impl DaemonState {
 
     /// Starts a session with extra options: pre-approved tools, or a project agent's launcher
     /// and instructions.
+    // `SessionOptions` gains `read_gate` with the engine's `testing` feature, so its update is
+    // needed in some builds only.
+    #[allow(clippy::needless_update)]
     pub fn create_session_with(
         &self,
         project_dir: &str,
@@ -444,6 +466,39 @@ impl DaemonState {
         // The user's settings, narrowed by the environment's own configuration files.
         let env_config = self.environment_settings(options.environment_id.as_deref());
         let settings = &env_config.settings;
+        // The harness the session starts with is chosen before anything is made, so a refused
+        // selection leaves no scratch folder, store or browser behind, and its profile's model
+        // is the one the session resolves.
+        let early_harness = if options.eval.is_some() {
+            None
+        } else {
+            self.early_harness(
+                &options,
+                settings,
+                Some(Path::new(project_dir)),
+                options.environment_id.as_deref(),
+            )?
+        };
+        let profile_agent = early_harness
+            .as_ref()
+            .and_then(|early| early.2.as_ref().ok())
+            .and_then(crate::harnesses::Choice::agent)
+            .cloned();
+        // A resumed session keeps the tools and instructions of the profile it started with,
+        // recorded apart from its harness: a later `set_harness`, or a profile that no longer
+        // selects, never widens it.
+        let resumed_profile = match options.resume_id.as_deref() {
+            Some(id) if options.eval.is_none() => self
+                .resumed_root_profile(id, early_harness.as_ref().map(|early| &early.2))
+                .map_err(CreateError::Harness)?,
+            _ => None,
+        };
+        let profile_model = profile_agent
+            .as_ref()
+            .and_then(|agent| agent.model.clone())
+            .filter(|spec| spec != "inherit");
+        // A model the caller names wins over the profile's own.
+        let model = model.or(profile_model.as_deref());
         let mut notices: Vec<String> = Vec::new();
         let mut fixed_rules = Vec::new();
         for rule in &env_config.permission_rules {
@@ -454,6 +509,26 @@ impl DaemonState {
                      {error}"
                 )),
             }
+        }
+        // The repository's ask and deny lists (`.imperium/config.toml`, `.claude/settings.json`)
+        // apply from the first call; its allow rules wait for the trust step and are not given.
+        let repository = &env_config.repository_permissions;
+        let ask: Vec<String> = repository
+            .ask
+            .iter()
+            .map(|rule| rule.rule.clone())
+            .collect();
+        let deny: Vec<String> = repository
+            .deny
+            .iter()
+            .map(|rule| rule.rule.clone())
+            .collect();
+        let (repository_rules, skipped) =
+            imperium_policy::permissions::parse_lists(&[], &ask, &deny);
+        for line in skipped {
+            notices.push(format!(
+                "The repository's configuration has a permission rule that was ignored: {line}"
+            ));
         }
         if !env_config.refused.is_empty() {
             notices.push(format!(
@@ -473,6 +548,7 @@ impl DaemonState {
             options.environment_id.as_deref(),
             &settings.isolation,
             fixed_rules,
+            repository_rules,
         )?;
         // An evaluation session (a headless run) never starts a process on this machine, in any
         // permission mode and any tier: its commands run only in a throwaway sandbox, and none
@@ -560,6 +636,7 @@ impl DaemonState {
             title_by_user: false,
             project_agent: options.launcher.is_some(),
             branched_from: None,
+            branch_base: Vec::new(),
             comparison_id: None,
             read_only: options.read_only,
             started_by: options.started_by.clone(),
@@ -642,8 +719,10 @@ impl DaemonState {
         };
         notices.extend(mcp_notices);
         // Plugins' servers are not among `mcp`: they start when an agent activates the plugin.
-        let mut extensions = if eval.is_some() {
-            imperium_extensions::Extensions::default()
+        // An evaluation has none of the user's extensions, only the skills of its
+        // `--plugin-dir` folders (none when it names no folder).
+        let mut extensions = if let Some(eval) = &eval {
+            imperium_extensions::Extensions::plugin_skills(&eval.plugin_dirs)
         } else {
             self.extensions(
                 project_dir_path,
@@ -687,6 +766,9 @@ impl DaemonState {
                 self.personality(&settings.policy.personality, &mut notices),
             )
         };
+        if let Some(index) = &context {
+            super::extensions::with_pack_agents(&mut extensions, index);
+        }
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {
@@ -694,6 +776,9 @@ impl DaemonState {
             None => new_session_id().map_err(|error| CreateError::Start(error.to_string()))?,
         };
         let remember = options.launcher.is_none() && eval.is_none();
+        // The session's commands count against its aggregate cap, and its environment's own
+        // command cap applies to them.
+        let workspace = workspace.with_cap_scope(Some(id.clone()), options.environment_id.clone());
         // Files attached from outside the session's folders are copied into its attachments
         // folder, which its tools may read. A remote runtime cannot reach this machine's
         // folders, so it gets no grant (attached text is inlined either way).
@@ -728,6 +813,10 @@ impl DaemonState {
             },
             _ => workspace,
         };
+        // What the file pane may show: the folders and scratch folder, before the workspace
+        // moves into the session.
+        let file_roots = crate::files::roots_of(&workspace, &options.worktrees);
+        let files_remote = !local;
         if resume {
             // A resumed session keeps its pin and its title.
             let meta = std::fs::read_to_string(self.meta_path(&id))
@@ -742,6 +831,8 @@ impl DaemonState {
             placement.title_by_user =
                 placement.title.is_some() && meta["title_by_user"].as_bool() == Some(true);
             placement.branched_from = serde_json::from_value(meta["branched_from"].clone()).ok();
+            placement.branch_base =
+                serde_json::from_value(meta["base"].clone()).unwrap_or_default();
             placement.comparison_id = meta["comparison_id"].as_str().map(str::to_string);
             placement.started_by = serde_json::from_value(meta["started_by"].clone()).ok();
         }
@@ -783,7 +874,10 @@ impl DaemonState {
         // this machine offers one; it stops when the session's tools are dropped. A read-only
         // mount gets none, since a dev server writes to its folders.
         if !remote && !options.read_only {
-            tools.push(Arc::new(PreviewTools::new(workspace.clone())));
+            tools.push(Arc::new(
+                PreviewTools::new(workspace.clone())
+                    .with_ports(self.preview_ports.for_session(&id)),
+            ));
         }
         if let Some(agent_id) = &options.initiative_agent {
             tools.push(Arc::new(crate::initiative::InitiativeTools {
@@ -836,14 +930,24 @@ impl DaemonState {
         // folders only, and not for a read-only mount). Not in an evaluation session: making one
         // runs `git worktree add` (and later `git add -A`) in the host repository, whose filter
         // drivers git would run; its writers share the session's folder instead.
-        let workspace = if remote || options.read_only || eval.is_some() {
+        // With `worktrees.mode = "off"` they share the session's folder as they do outside git.
+        let worktrees_off =
+            self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::Off;
+        let workspace = if remote || options.read_only || eval.is_some() || worktrees_off {
             workspace
         } else {
-            workspace.with_writer_trees(Arc::new(crate::writers::GitWriterTrees::new(
-                &id,
-                &journal_path,
-                self.worktree_dir_for(options.environment_id.as_deref()),
-            )))
+            workspace.with_writer_trees(Arc::new(
+                crate::writers::GitWriterTrees::new(&id, &journal_path, None)
+                    .with_layout(self.worktree_layout_for(options.environment_id.as_deref(), &id))
+                    .with_recorded(crate::writers::RecordedPaths::new({
+                        let me = self.me.clone();
+                        move || {
+                            me.upgrade()
+                                .map(|state| state.worktree_paths_in_use())
+                                .unwrap_or_default()
+                        }
+                    })),
+            ))
         };
         // Remembered sessions on this machine checkpoint their repositories' files before each
         // turn that changes them.
@@ -869,13 +973,90 @@ impl DaemonState {
         let eval_flags = eval.as_ref().map(|eval| eval.flags.clone());
         // A run's Ratio harness: only when the user's own
         // configuration turns `ratio.enabled` on and the environment's does not turn it off.
+        // An interactive session's: what `session.create` named, what a resumed session
+        // recorded, else `harness.select` for a session a person starts.
+        let mut interactive_harness = None;
+        let mut profile_agent = profile_agent;
         let ratio_harness = match eval.as_ref() {
             Some(eval) => match &eval.harness {
-                Some(spec) => Some(self.ratio_harness(eval, spec, settings)?),
-                None => None,
+                Some(spec) => {
+                    let (harness, agent) = self.ratio_harness(
+                        eval,
+                        spec,
+                        settings,
+                        Path::new(project_dir),
+                        options.environment_id.as_deref(),
+                    )?;
+                    // A run's model is its `--model`: a profile's own is not applied, and the
+                    // run says so.
+                    if let Some(agent) = &agent
+                        && let Some(wanted) =
+                            agent.model.as_deref().filter(|wanted| *wanted != "inherit")
+                    {
+                        notices.push(format!(
+                            "The profile {} sets the model {wanted}, which a run does not apply: it runs on the model --model names",
+                            agent.name
+                        ));
+                    }
+                    profile_agent = agent;
+                    harness
+                }
+                // `--print-prompt --harness` runs the native loop, but the engine composes the
+                // profile's tools and body into the prompt the way the harness session would,
+                // so the preview prints what the entry sees.
+                None => {
+                    if let Some(spec) = &eval.preview_harness {
+                        profile_agent = crate::harnesses::select(
+                            spec,
+                            &self.harness_profiles(),
+                            &settings.harness.settings,
+                            self.paths.config_dir(),
+                            &self.harness_sources(
+                                Some(Path::new(project_dir)),
+                                settings,
+                                options.environment_id.as_deref(),
+                            ),
+                            &self.settings().harness.offered,
+                        )
+                        .map_err(|error| {
+                            CreateError::Harness(format!("--harness {spec}: {error}"))
+                        })?
+                        .agent()
+                        .cloned();
+                    }
+                    None
+                }
             },
-            None => None,
+            None => {
+                let local = model.as_ref().is_some_and(|model| model.local);
+                let chosen = self.interactive_selection(
+                    &id,
+                    &options,
+                    early_harness,
+                    settings,
+                    remember.then_some(journal_path.as_path()),
+                    local,
+                    &mut notices,
+                )?;
+                let harness = chosen.as_ref().and_then(|(harness, _, _)| harness.clone());
+                interactive_harness = chosen.map(|(_, info, spec)| (info, spec));
+                harness
+            }
         };
+        // The selected profile's tools and instructions apply to the root the way an agent file's
+        // do to a subagent (narrowing only); an evaluation's own `--agent` file comes first.
+        // A resumed session takes them from its record, not from the profile as it is now.
+        let start_profile = match (&resumed_profile, &eval) {
+            (Some(recorded), _) => Some(recorded.clone()),
+            (None, None) => profile_agent.as_ref().map(super::harness::RootProfile::of),
+            (None, Some(_)) => None,
+        };
+        let root_agent = root_agent.or(match &resumed_profile {
+            Some(recorded) => recorded.agent(),
+            None => profile_agent.filter(|agent| {
+                agent.tools.is_some() || agent.no_tools || !agent.prompt.trim().is_empty()
+            }),
+        });
         let session = Session::spawn_with(
             SessionConfig {
                 attended,
@@ -956,6 +1137,17 @@ impl DaemonState {
                 max_steps: eval_flags
                     .as_ref()
                     .map_or(self.settings().agents.max_steps, |flags| flags.max_steps),
+                // Evaluations run bounded and unchanged: no loop guard.
+                loop_guard: if eval_flags.is_some() {
+                    imperium_engine::LoopGuardConfig::off()
+                } else {
+                    let agents = &self.settings().agents;
+                    imperium_engine::LoopGuardConfig {
+                        enabled: agents.loop_detection,
+                        repeat_limit: agents.loop_repeat_limit,
+                        window: agents.loop_window,
+                    }
+                },
                 auto_compact: eval_flags
                     .as_ref()
                     .map_or(options.auto_compact, |flags| flags.auto_compact),
@@ -1011,11 +1203,54 @@ impl DaemonState {
                     .map(|eval| eval.run.tool_edits())
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
+                // An evaluation answers every permission request with a deny (nobody is there).
+                headless: eval.is_some(),
                 ratio_harness,
+                // Escalation, bound only by the user's own config (nothing by default); an
+                // evaluation run is unbound.
+                escalation: match &eval {
+                    Some(_) => None,
+                    None => crate::harnesses::escalation(
+                        &self.settings().escalation,
+                        self.paths.config_dir(),
+                    ),
+                },
+                // The harnesses subagents may run (RatioHost stage 6): `ratio.enabled` and
+                // `harness.offered` as the session has them, the user's own harness settings.
+                subagent_harnesses: Some(Arc::new(crate::harnesses::SubagentRegistry {
+                    config_dir: self.paths.config_dir().to_path_buf(),
+                    enabled: settings.ratio.enabled,
+                    offered: settings.harness.offered.clone(),
+                    settings: self.settings().harness.settings.clone(),
+                    base: eval.as_ref().map_or_else(
+                        || crate::harnesses::HarnessBase::interactive(settings),
+                        |eval| eval.subagent_base(settings),
+                    ),
+                })
+                    as Arc<dyn imperium_engine::ratio::SubagentHarnesses>),
+                // An evaluation session is given no runner (code mode there waits for the
+                // throwaway sandbox); for the rest, a runner exists only when code mode is on or
+                // `auto` and the worker is installed beside the daemon.
+                script: match &eval {
+                    Some(_) => None,
+                    None => crate::code_mode::runner(
+                        &self.paths,
+                        &self.workspaces_root(),
+                        &self.settings().harness,
+                    ),
+                },
+                // `read_gate` exists only with the engine's `testing` feature.
                 ..imperium_engine::SessionOptions::default()
             },
         )
         .map_err(|error| CreateError::Start(error.to_string()))?;
+        // The folders' identities are recorded now (a resumed session keeps the ones it had).
+        let root_ids = if eval.is_none() {
+            self.files()
+                .register(&id, files_remote, file_roots, &options.root_ids)
+        } else {
+            Vec::new()
+        };
         // Ordinary sessions are remembered so they continue after a restart; project agents
         // start afresh with the daemon.
         if remember {
@@ -1029,10 +1264,12 @@ impl DaemonState {
                 "environment_id": placement.environment_id,
                 "folders": placement.folders,
                 "worktrees": placement.worktrees,
+                "root_ids": root_ids,
                 "pinned": placement.pinned,
                 "title": placement.title,
                 "title_by_user": placement.title_by_user,
                 "branched_from": placement.branched_from,
+                "base": placement.branch_base,
                 "comparison_id": placement.comparison_id,
                 "subfolder": options.subfolder,
                 "read_only": placement.read_only,
@@ -1041,11 +1278,19 @@ impl DaemonState {
                 "permission_mode": permission_mode.as_str(),
                 "agent_id": options.agent_id,
                 "agent_permissions": bound.as_ref().map(|(_, permissions)| permissions),
+                // `super::harness::ROOT_PROFILE_KEY`.
+                "root_profile": start_profile,
             });
             let path = self.meta_path(&id);
             if let Err(error) = write_meta(&path, &meta.to_string()) {
                 tracing::warn!(path = %path.display(), %error, "could not record the session");
             }
+        }
+        if let Some((info, spec)) = interactive_harness {
+            if remember {
+                self.record_harness(&id, &info, &spec);
+            }
+            self.set_session_harness_info(&id, Some(info));
         }
         if options.run_now {
             session.run_now().release();
@@ -1060,6 +1305,7 @@ impl DaemonState {
                 titles::watch(&me, id.clone(), session.subscribe());
             }
             crate::resources::watch_session(&me, id.clone(), session.subscribe());
+            me.watch_release(id.clone(), session.subscribe());
             crate::budgets::watch_session(
                 &me,
                 id.clone(),
@@ -1104,11 +1350,30 @@ impl DaemonState {
         model: Option<&str>,
         options: SessionOptions,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+        // For a temporary environment the lookup and the session's registration are one step
+        // against its sweep ([`Self::sweep_temporary_environment`]). The hold covers only this
+        // synchronous start, never a wait on a model.
+        let _temporary_guard = self
+            .environments
+            .get(environment_id)
+            .is_some_and(|env| env.temporary)
+            .then(|| {
+                self.temporary_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
         let env = self
             .environments
             .get(environment_id)
             .ok_or_else(|| EnvironmentError::NotFound(environment_id.to_string()))?;
         let mut options = options;
+        // A harness the caller names is checked before a worktree, a folder or a branch is made,
+        // so a refused selection leaves nothing behind.
+        if options.eval.is_none() && options.harness.is_some() {
+            let narrowed = self.environment_settings(Some(&env.id)).settings;
+            let project = env.folders.first().map(Path::new);
+            self.early_harness(&options, &narrowed, project, Some(&env.id))?;
+        }
         if options.subfolder.is_some() && env.folders.is_empty() {
             return Err(EnvironmentError::Invalid(format!(
                 "the environment {} has no folders to narrow a session to",
@@ -1192,6 +1457,15 @@ impl DaemonState {
         if !options.worktrees.is_empty() {
             // A resumed session goes back to its worktrees.
             folders = crate::worktrees::apply(&folders, &options.worktrees);
+        } else if options.worktree
+            && self.worktree_settings().worktrees.mode == imperium_config::WorktreeMode::Off
+        {
+            // `worktrees.mode = "off"`: the session shares the environment's folders, as it
+            // does outside git.
+            tracing::info!(
+                environment = %env.id,
+                "worktrees.mode is off: the session shares the environment's folders"
+            );
         } else if options.worktree {
             if env.runtime.is_remote() {
                 return Err(CreateError::Worktree(
@@ -1206,10 +1480,22 @@ impl DaemonState {
                 .worktree_branch
                 .clone()
                 .filter(|branch| !branch.trim().is_empty())
-                .unwrap_or_else(|| format!("imperium/{}", &id[..id.len().min(8)]));
-            let dir = self.worktree_dir_for(Some(&env.id));
-            let (used, made) = crate::worktrees::create(&folders, branch.trim(), dir.as_deref())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}{}",
+                        self.worktree_settings().worktrees.branch_prefix,
+                        &id[..id.len().min(8)]
+                    )
+                });
+            let layout = self.worktree_layout_for(Some(&env.id), &id);
+            let (used, made) = crate::worktrees::create(&folders, branch.trim(), &layout)
                 .map_err(CreateError::Worktree)?;
+            if options.worktree_required && made.is_empty() {
+                return Err(CreateError::Worktree(format!(
+                    "a worktree was asked for but no folder of the environment is in a git repository ({}), so there is nothing to make one of",
+                    folders.join(", ")
+                )));
+            }
             folders = used;
             options.worktrees = made;
             options.id = Some(id);
@@ -1232,15 +1518,143 @@ impl DaemonState {
 }
 
 impl DaemonState {
-    /// The Ratio harness an evaluation run names, checked against `ratio.enabled` (the user's
-    /// own, narrowed by the environment's) and resolved through the harness registry.
+    /// What the session names as its harness, selected now: the spec and the hash its record
+    /// pinned, with the selection's outcome. A refusal of one the caller made (`session.create`'s
+    /// `harness`) is returned at once; any other refusal waits for [`Self::interactive_selection`]
+    /// to turn it into a notice. `None`: the native loop with nothing to record.
+    pub(super) fn early_harness(
+        &self,
+        options: &SessionOptions,
+        settings: &imperium_config::Settings,
+        project: Option<&Path>,
+        environment_id: Option<&str>,
+    ) -> Result<Option<EarlyHarness>, CreateError> {
+        let recorded = options.resume_id.as_ref().and_then(|id| {
+            let text = std::fs::read_to_string(self.meta_path(id)).ok()?;
+            let meta: serde_json::Value = serde_json::from_str(&text).ok()?;
+            Self::recorded_harness(meta.as_object()?)
+        });
+        let attended_start = options.resume_id.is_none()
+            && !options.background
+            && !options.persistent
+            && options.launcher.is_none();
+        let (spec, pinned_hash) = match (&options.harness, recorded) {
+            (Some(spec), _) => (spec.clone(), None),
+            (None, Some((spec, hash))) => (spec, hash),
+            // `harness.select` is the user's own setting, never an environment's.
+            (None, None) if attended_start => match &self.settings().harness.select {
+                Some(spec) if spec.trim() != "native" => (spec.clone(), None),
+                _ => return Ok(None),
+            },
+            (None, None) => return Ok(None),
+        };
+        let choice = self.select_harness(&spec, settings, project, environment_id);
+        if options.harness.is_some()
+            && let Err(error) = &choice
+        {
+            return Err(CreateError::Harness(error.clone()));
+        }
+        Ok(Some((spec, pinned_hash, choice)))
+    }
+
+    /// The harness an interactive session starts with, compiled and pinned: the one
+    /// `session.create` named; for a resumed session, the one its record names (recompiled:
+    /// when the files changed since, the session runs the native loop and says so rather than
+    /// running another version); else `harness.select` for a session a person starts.
+    /// `early` is [`Self::early_harness`]'s answer. `Ok(None)`: the native loop with nothing to
+    /// record.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn interactive_selection(
+        &self,
+        id: &str,
+        options: &SessionOptions,
+        early: Option<EarlyHarness>,
+        settings: &imperium_config::Settings,
+        journal: Option<&Path>,
+        local: bool,
+        notices: &mut Vec<String>,
+    ) -> Result<
+        Option<(
+            Option<Arc<imperium_engine::ratio::Harness>>,
+            imperium_protocol::methods::HarnessInfo,
+            String,
+        )>,
+        CreateError,
+    > {
+        use crate::harnesses::Choice;
+        let Some((spec, pinned_hash, choice)) = early else {
+            return Ok(None);
+        };
+        let choice = match choice {
+            Ok(choice) => choice,
+            // A resumed session or the default selection that no longer resolves runs the
+            // native loop with a notice; a selection the caller made now is refused.
+            Err(error) if options.harness.is_none() => {
+                notices.push(format!("{error}; this session runs the native loop"));
+                return Ok(None);
+            }
+            Err(error) => return Err(CreateError::Harness(error)),
+        };
+        match choice {
+            Choice::Native { profile, .. } => Ok(Some((
+                None,
+                imperium_protocol::methods::HarnessInfo {
+                    profile,
+                    ..imperium_protocol::methods::HarnessInfo::native()
+                },
+                spec,
+            ))),
+            Choice::Ratio(selection) => {
+                if let Some(pinned) = pinned_hash
+                    && pinned != selection.resolved.program.hash
+                {
+                    notices.push(format!(
+                        "The harness {spec} changed since this session pinned it (hash {pinned}); \
+                         the session runs the native loop until you select a harness again"
+                    ));
+                    return Ok(None);
+                }
+                notices.extend(selection.notices.iter().cloned());
+                let harness = self
+                    .session_harness(notices, id, journal, &selection, settings, local)
+                    .map_err(CreateError::Harness)?;
+                Ok(Some((
+                    Some(Arc::new(harness)),
+                    super::harness::info(&selection),
+                    spec,
+                )))
+            }
+        }
+    }
+
+    /// The Ratio harness an evaluation run names (`--harness`: a profile, a package or a file),
+    /// checked against `ratio.enabled` (the user's own, narrowed by the environment's) and
+    /// selected as a session's is, so a profile's `harness_settings` reach the package.
+    /// `Ok(None)`: the selection is the native loop.
     fn ratio_harness(
         &self,
         eval: &crate::eval::Prepared,
         spec: &str,
         settings: &imperium_config::Settings,
-    ) -> Result<Arc<imperium_engine::ratio::Harness>, CreateError> {
-        if !settings.ratio.enabled {
+        project: &Path,
+        environment_id: Option<&str>,
+    ) -> Result<
+        (
+            Option<Arc<imperium_engine::ratio::Harness>>,
+            Option<imperium_extensions::AgentDef>,
+        ),
+        CreateError,
+    > {
+        let choice = crate::harnesses::select(
+            spec,
+            &self.harness_profiles(),
+            &settings.harness.settings,
+            self.paths.config_dir(),
+            &self.harness_sources(Some(project), settings, environment_id),
+            &self.settings().harness.offered,
+        )
+        .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
+        if matches!(choice, crate::harnesses::Choice::Ratio(_)) && !settings.ratio.enabled {
             let why = if self.settings().ratio.enabled {
                 "the environment's .imperium/config.toml turns `ratio.enabled` off"
             } else {
@@ -1251,11 +1665,27 @@ impl DaemonState {
                 "--harness {spec} was refused: {why}"
             )));
         }
-        let resolved = crate::harnesses::resolve(spec, self.paths.config_dir())
-            .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
-        eval.harness_for(resolved, settings)
-            .map(Arc::new)
-            .map_err(CreateError::Harness)
+        let agent = choice.agent().cloned();
+        let crate::harnesses::Choice::Ratio(selection) = choice else {
+            return Ok((None, agent));
+        };
+        // Without the secret store the run's tape names labelled values under a key of its
+        // own (as a key the store cannot keep would): the tape then replays only in this run.
+        let tape_key = match crate::ratio_state::user_tape_key(self.secrets().as_ref()) {
+            Ok(key) => Some(key),
+            Err(error) => {
+                tracing::warn!(%error, "the run's tape uses a key of its own");
+                None
+            }
+        };
+        eval.harness_for(
+            selection.resolved,
+            settings,
+            selection.settings,
+            tape_key.as_ref(),
+        )
+        .map(|harness| (Some(Arc::new(harness)), agent))
+        .map_err(CreateError::Harness)
     }
 }
 

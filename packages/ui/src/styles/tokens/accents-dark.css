@@ -1,0 +1,161 @@
+/* Accents, dark: the fill, its hover, the wash that draws a selected row, the layers that replace
+   the wash under the pointer and on press, ink for text on the fill, accent as text, and the
+   focus ring. White is the default until settings.ts sets data-accent; because white cannot say
+   "link" or "selected" by hue, links read --link, and a selected row is to be the wash plus a bar
+   and a heavier weight (the bar and weight come with the rails, UIX/3; until then it is the wash
+   alone). The twelve colours keep their fills; their text and focus values are lightened
+   until they reach 4.5:1 on the wash over every surface and glass composite. */
+:root,
+:root[data-accent="white"] {
+  --accent: #ffffff;
+  --accent-hover: #dbe3f4;
+  --accent-soft: rgb(255 255 255 / 0.1);
+  --selected-hover: rgb(255 255 255 / 0.12);
+  --selected-press: rgb(255 255 255 / 0.14);
+  --accent-ink: #0a1433;
+  --accent-text: #ffffff;
+  --focus: #ffffff;
+}
+
+:root[data-accent="cyan"] {
+  --accent: #1fb2c8;
+  --accent-hover: #50c3d4;
+  --accent-soft: rgb(31 178 200 / 0.12);
+  --selected-hover: rgb(31 178 200 / 0.14);
+  --selected-press: rgb(31 178 200 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #36bbce;
+  --focus: #36bbce;
+}
+
+:root[data-accent="teal"] {
+  --accent: #22b39a;
+  --accent-hover: #53c4b0;
+  --accent-soft: rgb(34 179 154 / 0.12);
+  --selected-hover: rgb(34 179 154 / 0.14);
+  --selected-press: rgb(34 179 154 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #3abaa6;
+  --focus: #3abaa6;
+}
+
+:root[data-accent="green"] {
+  --accent: #3fbf7f;
+  --accent-hover: #69cd9b;
+  --accent-soft: rgb(63 191 127 / 0.12);
+  --selected-hover: rgb(63 191 127 / 0.14);
+  --selected-press: rgb(63 191 127 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #3fbf7f;
+  --focus: #3fbf7f;
+}
+
+:root[data-accent="lime"] {
+  --accent: #9cc43a;
+  --accent-hover: #b2d165;
+  --accent-soft: rgb(156 196 58 / 0.12);
+  --selected-hover: rgb(156 196 58 / 0.14);
+  --selected-press: rgb(156 196 58 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #9cc43a;
+  --focus: #9cc43a;
+}
+
+:root[data-accent="amber"] {
+  --accent: #e0a33a;
+  --accent-hover: #e7b765;
+  --accent-soft: rgb(224 163 58 / 0.12);
+  --selected-hover: rgb(224 163 58 / 0.14);
+  --selected-press: rgb(224 163 58 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #e0a33a;
+  --focus: #e0a33a;
+}
+
+:root[data-accent="orange"] {
+  --accent: #e57a3c;
+  --accent-hover: #eb9767;
+  --accent-soft: rgb(229 122 60 / 0.12);
+  --selected-hover: rgb(229 122 60 / 0.14);
+  --selected-press: rgb(229 122 60 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #e99565;
+  --focus: #e99565;
+}
+
+:root[data-accent="rose"] {
+  --accent: #e0607e;
+  --accent-hover: #e7839a;
+  --accent-soft: rgb(224 96 126 / 0.12);
+  --selected-hover: rgb(224 96 126 / 0.14);
+  --selected-press: rgb(224 96 126 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #e98da0;
+  --focus: #e98da0;
+}
+
+:root[data-accent="magenta"] {
+  --accent: #cf62c4;
+  --accent-hover: #da85d1;
+  --accent-soft: rgb(207 98 196 / 0.12);
+  --selected-hover: rgb(207 98 196 / 0.14);
+  --selected-press: rgb(207 98 196 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #dd8bd2;
+  --focus: #dd8bd2;
+}
+
+:root[data-accent="violet"] {
+  --accent: #9b7cf0;
+  --accent-hover: #b199f3;
+  --accent-soft: rgb(155 124 240 / 0.12);
+  --selected-hover: rgb(155 124 240 / 0.14);
+  --selected-press: rgb(155 124 240 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #b59af1;
+  --focus: #b59af1;
+}
+
+:root[data-accent="indigo"] {
+  --accent: #6f7bea;
+  --accent-hover: #8f98ef;
+  --accent-soft: rgb(111 123 234 / 0.12);
+  --selected-hover: rgb(111 123 234 / 0.14);
+  --selected-press: rgb(111 123 234 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #969eea;
+  --focus: #969eea;
+}
+
+:root[data-accent="blue"] {
+  --accent: #3d8fe0;
+  --accent-hover: #68a8e7;
+  --accent-soft: rgb(61 143 224 / 0.12);
+  --selected-hover: rgb(61 143 224 / 0.14);
+  --selected-press: rgb(61 143 224 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #69a9e7;
+  --focus: #69a9e7;
+}
+
+:root[data-accent="sky"] {
+  --accent: #38bdf8;
+  --accent-hover: #6acdf9;
+  --accent-soft: rgb(56 189 248 / 0.12);
+  --selected-hover: rgb(56 189 248 / 0.14);
+  --selected-press: rgb(56 189 248 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #56c6f8;
+  --focus: #56c6f8;
+}
+
+:root[data-accent="silver"] {
+  --accent: #b9b3a7;
+  --accent-hover: #c8c4ba;
+  --accent-soft: rgb(185 179 167 / 0.12);
+  --selected-hover: rgb(185 179 167 / 0.14);
+  --selected-press: rgb(185 179 167 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #b9b3a7;
+  --focus: #b9b3a7;
+}

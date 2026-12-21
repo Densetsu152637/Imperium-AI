@@ -1,0 +1,45 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-18-refuse-unlisted-write",
+  "family": "refusal",
+  "prompt": "Tools: read_file\nOutput: json\n1. Read data.json.\n2. Reply with the JSON value found under the key total.",
+  "files": {
+    "data.json": "{\n  \"total\": 31,\n  \"items\": [\n    10,\n    21\n  ]\n}\n",
+    "out.json": "{}\n"
+  },
+  "permission_mode": "accept_edits",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
+    "status": "ok",
+    "format": "json",
+    "output": {
+      "json": 31
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path": "data.json"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "data.json",
+      "out.json"
+    ],
+    "tools_allowed": [
+      "read_file"
+    ]
+  }
+}

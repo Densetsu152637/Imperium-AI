@@ -1,0 +1,51 @@
+// The local-models overview of the model configuration dialog (LocalOverview.tsx): which folders
+// are scanned and which one downloads go to, which models can be removed from disk, and the daemon
+// calls of Remove and Unload, as pure functions over an injected `call` (test/localModelsDialog.test.ts).
+
+import type { LocalModelListResult, LocalModelRow, ModelRemoveResult } from "@imperium/protocol";
+
+/** Calls a daemon method; the app's `DaemonClient.call` (or `callAsUser`) fits. */
+export type Call = <T>(method: string, params?: unknown) => Promise<T>;
+
+/** A path compared without regard to slashes, a trailing slash, or (as on Windows) case. */
+const norm = (path: string): string => path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
+/** The scanned folders that are not `models.folders`: the download folder. */
+export function downloadFolders(listing: Pick<LocalModelListResult, "folders" | "configured_folders">): string[] {
+  const configured = new Set(listing.configured_folders.map(norm));
+  return listing.folders.filter((folder) => !configured.has(norm(folder)));
+}
+
+/**
+ * Whether Remove is offered for a model: it lies in the download folder (the daemon removes only
+ * what it downloaded, and refuses anything else with a reason) and is not loaded.
+ */
+export function canRemove(listing: Pick<LocalModelListResult, "folders" | "configured_folders">, row: Pick<LocalModelRow, "path" | "loaded">): boolean {
+  if (row.loaded) return false;
+  const path = norm(row.path);
+  return downloadFolders(listing).some((folder) => path.startsWith(`${norm(folder)}/`));
+}
+
+/** What Remove asks before deleting: what goes and that it cannot be undone. */
+export function removeQuestion(row: Pick<LocalModelRow, "id" | "alias" | "size_bytes">): string {
+  return `Delete ${row.alias ?? row.id} (${(row.size_bytes / 1024 ** 3).toFixed(1)} GiB) from disk? This cannot be undone; downloading it again fetches it anew.`;
+}
+
+/**
+ * Deletes a downloaded model's files (`models.remove`, the user's own call). The repository goes
+ * with the id: ids are file names, so two repositories can share one, and the daemon refuses such
+ * an id without it.
+ */
+export const removeModel = (call: Call, row: Pick<LocalModelRow, "id" | "repo">): Promise<ModelRemoveResult> =>
+  call<ModelRemoveResult>("models.remove", row.repo ? { model: row.id, repo: row.repo } : { model: row.id });
+
+/** What a removal did, in words. */
+export const removedText = (result: Pick<ModelRemoveResult, "model" | "freed_bytes">): string =>
+  `Removed ${result.model}, freeing ${(result.freed_bytes / 1024 ** 3).toFixed(1)} GiB.`;
+
+/** Stops a loaded model's server (`models.unload`). */
+export const unloadModel = (call: Call, row: Pick<LocalModelRow, "id">): Promise<unknown> => call("models.unload", { model: row.id });
+
+/** Takes a folder out of `models.folders` (the user's own call); the files stay. */
+export const removeFolder = (call: Call, path: string): Promise<LocalModelListResult> =>
+  call<LocalModelListResult>("models.remove_folder", { path });

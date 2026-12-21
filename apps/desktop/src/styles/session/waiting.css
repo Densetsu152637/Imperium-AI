@@ -1,0 +1,83 @@
+/* ---- Waiting: the working line, the core's wait line, steering marks ---- */
+.conversation > .working {
+  font-size: var(--fs-md);
+  color: var(--text-muted);
+}
+
+/* "Working…" with a breathing accent dot */
+.conversation > .working::before {
+  content: "";
+  display: inline-block;
+  width: calc(7 * var(--px));
+  height: calc(7 * var(--px));
+  margin-right: var(--sp-2);
+  border-radius: var(--radius-full);
+  background: var(--accent-strong);
+  vertical-align: 0.05em;
+  animation: pulse var(--dur-pulse) var(--ease-standard) infinite;
+}
+
+/* A message sent from this window that has not started its turn yet. */
+.conversation > .message.user.pending {
+  opacity: var(--opacity-rest);
+}
+
+/* What the core is doing before the agent's first output (packages/ui components/WaitLine.tsx). */
+.wait-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-md);
+  color: var(--text-muted);
+}
+
+.wait-line.compact {
+  max-width: none;
+  margin: var(--sp-1) 0 0;
+  font-size: var(--fs-sm);
+}
+
+.conversation > .wait-line.compact {
+  max-width: var(--col-max);
+}
+
+.wait-line .wait-text {
+  color: var(--text);
+}
+
+.wait-line .wait-elapsed {
+  font-variant-numeric: tabular-nums;
+}
+
+.wait-line .wait-spinner {
+  width: var(--icon);
+  height: var(--icon);
+  color: var(--accent-text);
+  animation: spin var(--dur-spin) linear infinite;
+}
+
+
+.wait-line button svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.turn-summary {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Failures and notes in the transcript are Notices, set in the reading column. The base `.error`
+   look comes from primitives.css; this is only its width and margin, for every `.error` in the app. */
+.error {
+  width: 100%;
+  max-width: var(--prose-max);
+  margin: 0 auto;
+}
+
+.entry-notice {
+  align-self: stretch;
+}

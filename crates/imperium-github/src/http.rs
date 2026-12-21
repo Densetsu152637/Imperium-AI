@@ -18,10 +18,12 @@ use serde_json::{Value, json};
 
 use crate::secret::{Secret, TokenSource, scrub};
 use crate::types::{
-    AutoMerge, MergeSettings, Permission, PrStatus, ReviewComment, ReviewThread, parse_checks,
-    parse_comment, parse_status,
+    AutoMerge, MergeSettings, Permission, PrStatus, ReviewComment, ReviewThread, WorkItem,
+    parse_checks, parse_comment, parse_status, parse_work_items,
 };
-use crate::{FailingPr, GhFuture, GitHub, job_id, queries};
+use crate::{FailingPr, job_id, queries};
+
+mod github_impl;
 
 /// The only host the daemon sends the token to. No setting, environment variable or file changes
 /// it; a different base URL exists only as the argument of [`HttpGitHub::new`], for tests.
@@ -40,6 +42,7 @@ struct Limits {
     last_cost: u32,
 }
 
+/// The GitHub client over GraphQL and REST, with the safeguards the module describes.
 pub struct HttpGitHub {
     client: Client,
     base: String,
@@ -62,7 +65,9 @@ impl fmt::Debug for HttpGitHub {
     }
 }
 
-/// Splits `owner/name`, accepting only the characters GitHub allows in each part.
+/// Splits `owner/name`, accepting only the characters GitHub allows in each part. An owner never
+/// starts with a dot and a name is never `.` or `..` (`.github` is a real name), so no part can
+/// climb out of a URL path.
 pub fn split_repo(repo: &str) -> Result<(&str, &str), String> {
     let valid = |part: &str| {
         !part.is_empty()
@@ -71,7 +76,14 @@ pub fn split_repo(repo: &str) -> Result<(&str, &str), String> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     match repo.split_once('/') {
-        Some((owner, name)) if valid(owner) && valid(name) => Ok((owner, name)),
+        Some((owner, name))
+            if valid(owner)
+                && valid(name)
+                && !owner.starts_with('.')
+                && !matches!(name, "." | "..") =>
+        {
+            Ok((owner, name))
+        }
         _ => Err(format!("not an owner/name repository: {repo:?}")),
     }
 }
@@ -131,6 +143,7 @@ impl HttpGitHub {
         self
     }
 
+    /// The base URL requests are sent to.
     pub fn base_url(&self) -> &str {
         &self.base
     }
@@ -514,6 +527,23 @@ impl HttpGitHub {
         .await
     }
 
+    async fn work(&self, repo: &str, limit: u32) -> Result<Vec<WorkItem>, String> {
+        let (owner, name) = split_repo(repo)?;
+        let per_page = limit.clamp(1, 100);
+        let page = self
+            .rest(
+                &format!(
+                    "/repos/{owner}/{name}/issues?state=open&sort=updated&direction=desc&per_page={per_page}"
+                ),
+                false,
+            )
+            .await?
+            .unwrap_or(Value::Null);
+        let mut items = parse_work_items(&page);
+        items.truncate(per_page as usize);
+        Ok(items)
+    }
+
     async fn head_repo(&self, repo: &str, number: u64) -> Result<Option<String>, String> {
         let (owner, name) = split_repo(repo)?;
         let pull = self
@@ -687,88 +717,25 @@ impl HttpGitHub {
     }
 }
 
-impl GitHub for HttpGitHub {
-    fn failing_prs<'a>(&'a self, repo: &'a str) -> GhFuture<'a, Vec<FailingPr>> {
-        Box::pin(self.failing(repo))
-    }
+#[cfg(test)]
+mod split_tests {
+    use super::split_repo;
 
-    fn failure_log<'a>(&'a self, repo: &'a str, details_url: &'a str) -> GhFuture<'a, String> {
-        Box::pin(self.log(repo, details_url))
-    }
-
-    fn pr_state<'a>(&'a self, repo: &'a str, number: u64) -> GhFuture<'a, String> {
-        Box::pin(async move { Ok(self.status(repo, number).await?.state) })
-    }
-
-    fn pr_status<'a>(&'a self, repo: &'a str, number: u64) -> GhFuture<'a, PrStatus> {
-        Box::pin(self.status(repo, number))
-    }
-
-    fn review_threads<'a>(&'a self, repo: &'a str, number: u64) -> GhFuture<'a, Vec<ReviewThread>> {
-        Box::pin(self.threads(repo, number))
-    }
-
-    fn new_comments<'a>(
-        &'a self,
-        repo: &'a str,
-        number: u64,
-        since: Option<u64>,
-    ) -> GhFuture<'a, Vec<ReviewComment>> {
-        Box::pin(self.comments_after(repo, number, since))
-    }
-
-    fn new_reviews<'a>(
-        &'a self,
-        repo: &'a str,
-        number: u64,
-        since: Option<u64>,
-    ) -> GhFuture<'a, Vec<ReviewComment>> {
-        Box::pin(self.reviews_after(repo, number, since))
-    }
-
-    fn new_issue_comments<'a>(
-        &'a self,
-        repo: &'a str,
-        number: u64,
-        since: Option<u64>,
-    ) -> GhFuture<'a, Vec<ReviewComment>> {
-        Box::pin(self.issue_comments_after(repo, number, since))
-    }
-
-    fn is_own_pull_request<'a>(&'a self, repo: &'a str, number: u64) -> GhFuture<'a, bool> {
-        Box::pin(self.is_own(repo, number))
-    }
-
-    fn pr_head_repo<'a>(&'a self, repo: &'a str, number: u64) -> GhFuture<'a, Option<String>> {
-        Box::pin(self.head_repo(repo, number))
-    }
-
-    fn login(&self) -> GhFuture<'_, String> {
-        Box::pin(self.viewer_login())
-    }
-
-    fn collaborator_permission<'a>(
-        &'a self,
-        repo: &'a str,
-        login: &'a str,
-    ) -> GhFuture<'a, Permission> {
-        Box::pin(self.permission(repo, login))
-    }
-
-    fn repo_merge_settings<'a>(&'a self, repo: &'a str) -> GhFuture<'a, MergeSettings> {
-        Box::pin(self.merge_settings(repo))
-    }
-
-    fn reply_to_thread<'a>(&'a self, thread_id: &'a str, body: &'a str) -> GhFuture<'a, u64> {
-        Box::pin(self.reply(thread_id, body))
-    }
-
-    fn set_auto_merge<'a>(
-        &'a self,
-        repo: &'a str,
-        number: u64,
-        change: &'a AutoMerge,
-    ) -> GhFuture<'a, ()> {
-        Box::pin(self.auto_merge(repo, number, change))
+    #[test]
+    fn dot_parts_cannot_climb_out_of_a_url_path() {
+        for bad in [
+            "./x",
+            "../x",
+            ".hidden/x",
+            "o/.",
+            "o/..",
+            "o/",
+            "/x",
+            "o/a/b",
+        ] {
+            assert!(split_repo(bad).is_err(), "{bad}");
+        }
+        assert_eq!(split_repo("o/.github").unwrap(), ("o", ".github"));
+        assert_eq!(split_repo("a-b/c_d.e").unwrap(), ("a-b", "c_d.e"));
     }
 }

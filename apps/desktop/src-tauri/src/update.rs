@@ -128,6 +128,32 @@ fn plan(switching: bool, downloaded: Option<&str>, found: &Found) -> Plan {
     }
 }
 
+/// What a check does when the channel's newest feed has no build for this platform.
+#[derive(Debug, PartialEq, Eq)]
+enum MissingPlatform {
+    /// Stay on the installed build, which is up to date as far as the channel goes.
+    Current,
+    /// Report the check as failed with this message.
+    Error(String),
+}
+
+/// An experimental release gains each OS once that OS's build passed CI, so its feed may not
+/// have this platform yet, and it never has Intel Macs: an install following experimental stays
+/// on its build. A switch to experimental has no build to offer here, and a main release that
+/// leaves out a platform is a release defect, so both stay visible as errors.
+fn missing_platform(channel: Channel, switching: bool) -> MissingPlatform {
+    match (channel, switching) {
+        (Channel::Experimental, false) => MissingPlatform::Current,
+        (Channel::Experimental, true) => MissingPlatform::Error(
+            "The experimental channel has no build for this platform".to_owned(),
+        ),
+        (Channel::Main, _) => MissingPlatform::Error(
+            "Checking for updates failed: the main release has no build for this platform"
+                .to_owned(),
+        ),
+    }
+}
+
 /// Whether `remote` has a lower version than `current`, so installing it is a downgrade by
 /// number. Unparsable versions are not called older.
 fn is_older(current: &str, remote: &str) -> bool {
@@ -594,7 +620,7 @@ async fn find<R: Runtime>(
     let Some(feed) = release.asset("latest.json") else {
         return Ok(Feed::Empty);
     };
-    let update = app
+    let checked = app
         .updater_builder()
         .endpoints(vec![feed.url.clone()])
         .and_then(|builder| builder.header("Accept", "application/octet-stream"))
@@ -607,8 +633,20 @@ async fn find<R: Runtime>(
         .and_then(|builder| builder.build())
         .map_err(|error| error.to_string())?
         .check()
-        .await
-        .map_err(|error| format!("Checking for updates failed: {error}"))?;
+        .await;
+    let update = match checked {
+        Ok(update) => update,
+        Err(
+            tauri_plugin_updater::Error::TargetNotFound(_)
+            | tauri_plugin_updater::Error::TargetsNotFound(_),
+        ) => {
+            return match missing_platform(channel, switching) {
+                MissingPlatform::Current => Ok(Feed::Current),
+                MissingPlatform::Error(message) => Err(message),
+            };
+        }
+        Err(error) => return Err(format!("Checking for updates failed: {error}")),
+    };
     let Some(mut update) = update else {
         return Ok(Feed::Current);
     };
@@ -1039,5 +1077,25 @@ mod tests {
     fn unparsable_versions_are_not_called_older() {
         assert!(!is_older("garbage", "0.1.0"));
         assert!(!is_older("0.1.0", "garbage"));
+    }
+
+    #[test]
+    fn a_platform_missing_from_the_feed_is_current_only_when_following_experimental() {
+        assert_eq!(
+            missing_platform(Channel::Experimental, false),
+            MissingPlatform::Current
+        );
+        assert!(matches!(
+            missing_platform(Channel::Experimental, true),
+            MissingPlatform::Error(_)
+        ));
+        assert!(matches!(
+            missing_platform(Channel::Main, false),
+            MissingPlatform::Error(_)
+        ));
+        assert!(matches!(
+            missing_platform(Channel::Main, true),
+            MissingPlatform::Error(_)
+        ));
     }
 }

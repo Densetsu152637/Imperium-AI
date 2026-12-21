@@ -317,6 +317,12 @@ impl ScopeBook {
         self.enabled
     }
 
+    /// Turns the book off for good: a knowledge agent keeps its own context on purpose, so
+    /// `auto` and `on` never apply to it (the setting's per-agent resolution).
+    pub(crate) fn disable(&mut self) {
+        self.enabled = false;
+    }
+
     pub(crate) fn scopes(&self) -> &[Scope] {
         &self.scopes
     }
@@ -592,6 +598,16 @@ mod tests {
     use imperium_protocol::session::{Plan, PlanStep};
 
     use super::*;
+
+    #[test]
+    fn a_disabled_book_tags_nothing() {
+        let mut book = ScopeBook::new(true, default_policies());
+        assert!(book.enabled());
+        book.disable();
+        assert!(!book.enabled());
+        book.tag(3);
+        assert_eq!(book.scope_of(3), UNSCOPED);
+    }
 
     fn plan(steps: &[(&str, StepStatus)]) -> Plan {
         Plan {

@@ -1,0 +1,445 @@
+//! Requests to widen an environment on behalf of a caller that may not widen access itself (the
+//! MCP server): `environments.request_folder` adds a folder and `environments.request_memory`
+//! writes an entry to the environment's `Memory.md`.
+//!
+//! Nothing is widened silently. A request is checked first (a folder the daemon never hands out,
+//! or an entry `memory_remember` would refuse, ends it), then decided by the user's own
+//! configuration: a deny rule refuses; an `allow` rule for the tool `environment_add_folder`
+//! (named exactly, never a `*` rule) applies a folder, `memory.write.environment = auto` applies
+//! an entry; everything else is queued as an approval the user answers in `approvals.list`, and
+//! applied when they approve. The caller cannot answer it: `approvals.respond` is the user's.
+//! Every change is logged with who asked and how it was decided.
+
+mod folders;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use imperium_api::{PermissionRule, RuleAction};
+use imperium_config::WritePolicy;
+use imperium_memory::environment::EnvironmentMemory;
+use imperium_policy::permissions::{Target, evaluate};
+use imperium_protocol::jsonrpc::{ErrorObject, codes};
+use imperium_protocol::methods::{
+    AccessStatus, EnvironmentAccessResult, EnvironmentFolderRequest, EnvironmentInfo,
+    EnvironmentMemoryRequest,
+};
+use tokio::sync::oneshot;
+
+use crate::state::DaemonState;
+
+/// The tool name a rule uses to allow, ask about or deny adding a folder; its pattern is a path.
+pub(crate) const FOLDER_TOOL: &str = "environment_add_folder";
+/// The `kind` of the approvals these requests queue.
+const APPROVAL_KIND: &str = "environment_access";
+/// Requests that may wait for the user at once; more are refused rather than queued.
+const MAX_WAITING: usize = 16;
+/// The longest a call waits for an answer.
+const MAX_WAIT_S: u64 = 600;
+
+type Outcome = Result<EnvironmentAccessResult, ErrorObject>;
+
+fn refuse(message: impl std::fmt::Display) -> ErrorObject {
+    ErrorObject::new(codes::FORBIDDEN, format!("permission denied: {message}"))
+}
+
+fn invalid(message: impl std::fmt::Display) -> ErrorObject {
+    ErrorObject::new(codes::INVALID_PARAMS, message.to_string())
+}
+
+fn result(status: AccessStatus, detail: String, env: Option<EnvironmentInfo>) -> Outcome {
+    Ok(EnvironmentAccessResult {
+        status,
+        detail,
+        approval_id: None,
+        environment: env,
+    })
+}
+
+/// How the user's configuration decides a folder.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Deny(String),
+    Allow,
+    Ask,
+}
+
+/// What the rules say about adding `folder` (an absolute path, `/` separators): any matching
+/// deny refuses, and only an allow rule that names [`FOLDER_TOOL`] itself lets it through.
+fn folder_decision(global: &[PermissionRule], env: &[PermissionRule], folder: &str) -> Decision {
+    let target = Target::Path {
+        absolute: folder.to_string(),
+        relative: None,
+    };
+    if evaluate(global, env, FOLDER_TOOL, &target) == Some(RuleAction::Deny) {
+        return Decision::Deny("a deny rule covers this folder".into());
+    }
+    let named = |rules: &[PermissionRule]| -> Vec<PermissionRule> {
+        rules
+            .iter()
+            .filter(|rule| rule.tool.trim() == FOLDER_TOOL)
+            .cloned()
+            .collect()
+    };
+    match evaluate(&named(global), &named(env), FOLDER_TOOL, &target) {
+        Some(RuleAction::Allow) => Decision::Allow,
+        _ => Decision::Ask,
+    }
+}
+
+/// `environments.request_folder`.
+pub(crate) async fn request_folder(
+    state: &Arc<DaemonState>,
+    request: EnvironmentFolderRequest,
+) -> Outcome {
+    let env = state
+        .environments()
+        .get(&request.id)
+        .ok_or_else(|| invalid(format!("no environment has the id {}", request.id)))?;
+    let folder = checked_folder(state, &env, &request.folder)?;
+    if env
+        .folders
+        .iter()
+        .any(|known| folders::same_folder(known, &folder))
+    {
+        return result(
+            AccessStatus::Unchanged,
+            format!("{folder} is already a folder of {}", env.name),
+            Some(env),
+        );
+    }
+    let permissions = state
+        .permissions()
+        .for_session(Some((&env.id, &env.permissions.rules)));
+    let shown = folder.replace('\\', "/");
+    match folder_decision(
+        &permissions.global.get(),
+        &permissions.environment.get(),
+        &shown,
+    ) {
+        Decision::Deny(why) => {
+            tracing::warn!(environment = %env.id, %folder, "a folder request was refused: {why}");
+            result(AccessStatus::Denied, format!("{folder}: {why}"), Some(env))
+        }
+        Decision::Allow => {
+            apply_folder(state, &env.id, (&request.folder, &folder), "an allow rule")
+        }
+        Decision::Ask => {
+            let summary = format!(
+                "Add the folder {folder} to the environment {} ({}), requested over MCP. Agents \
+                 started in it afterwards can read and write inside that folder.",
+                env.name, env.id
+            );
+            let (id, wait) = (env.id.clone(), request.wait_s);
+            let (given, approved) = (request.folder, folder);
+            ask(state, summary, wait, move |state| {
+                apply_folder(&state, &id, (&given, &approved), "the user's approval")
+            })
+            .await
+        }
+    }
+}
+
+/// The folder's resolved path when an environment on this machine may have it.
+fn checked_folder(
+    state: &DaemonState,
+    env: &EnvironmentInfo,
+    folder: &str,
+) -> Result<String, ErrorObject> {
+    if env.runtime.is_remote() {
+        return Err(invalid(
+            "this environment runs elsewhere (WSL, SSH or a container); add its folders in the app",
+        ));
+    }
+    let given = std::path::Path::new(folder.trim());
+    if !given.is_absolute() {
+        return Err(invalid(format!("{folder} is not an absolute path")));
+    }
+    let resolved = given
+        .canonicalize()
+        .map_err(|error| invalid(format!("{folder}: {error}")))?;
+    if !resolved.is_dir() {
+        return Err(invalid(format!("{folder} is not a folder")));
+    }
+    let list = folders::protected(state);
+    if let Some(reason) = folders::refusal(folder.trim(), &resolved, &list) {
+        tracing::warn!(environment = %env.id, folder, "a folder request was refused: {reason}");
+        return Err(refuse(reason));
+    }
+    shown_path(&resolved)
+}
+
+/// A resolved path as shown to the user and compared: without the verbatim prefix (a UNC
+/// share becomes `\\server\share`), and refused when that leaves anything but an absolute path.
+fn shown_path(resolved: &std::path::Path) -> Result<String, ErrorObject> {
+    let shown = folders::plain(&resolved.display().to_string());
+    if std::path::Path::new(&shown).is_absolute() {
+        Ok(shown)
+    } else {
+        Err(invalid(format!(
+            "{shown} does not resolve to an absolute path"
+        )))
+    }
+}
+
+/// Adds `approved` (the path resolved when the request was made, and the one the user was
+/// shown) after every check again, since the answer may come long after the request: `given`,
+/// the caller's own spelling, must still resolve to exactly `approved` (a link may have been
+/// retargeted), the protected list and the deny rules are applied again, and only `approved`
+/// is added.
+fn apply_folder(
+    state: &Arc<DaemonState>,
+    id: &str,
+    (given, approved): (&str, &str),
+    by: &str,
+) -> Outcome {
+    let env = state
+        .environments()
+        .get(id)
+        .ok_or_else(|| invalid("the environment no longer exists"))?;
+    let now = checked_folder(state, &env, given)?;
+    if !folders::same_folder(&now, approved) {
+        tracing::warn!(environment = %id, %approved, %now, "a folder moved while its request waited");
+        return Err(refuse(format!(
+            "{given} resolved to {approved} when it was requested and to {now} now; nothing was \
+             added, so request it again"
+        )));
+    }
+    let permissions = state
+        .permissions()
+        .for_session(Some((&env.id, &env.permissions.rules)));
+    let shown = approved.replace('\\', "/");
+    if let Decision::Deny(why) = folder_decision(
+        &permissions.global.get(),
+        &permissions.environment.get(),
+        &shown,
+    ) {
+        tracing::warn!(environment = %id, %approved, "a folder request was refused: {why}");
+        return result(
+            AccessStatus::Denied,
+            format!("{approved}: {why}"),
+            Some(env),
+        );
+    }
+    let (env, stored, added) = state
+        .environments()
+        .add_folder_stored(id, approved)
+        .map_err(invalid)?;
+    // The store resolves the path once more: what this call kept must be what the user approved.
+    if !folders::same_folder(&stored, approved) {
+        if rolls_back(added) {
+            if let Err(error) = state.environments().remove_folder(id, &stored) {
+                tracing::warn!(environment = %id, folder = %stored, "the stray folder could not be removed: {error}");
+            }
+            state.announce_environments();
+        }
+        tracing::warn!(environment = %id, %approved, %stored, added, "the store resolved another folder than the approved one");
+        return Err(refuse(format!(
+            "{approved} became {stored} when it was stored; nothing was added, so request it again"
+        )));
+    }
+    state.sync_environment_agent(id);
+    state.announce_environments();
+    tracing::info!(environment = %id, folder = %approved, by, "a folder was added to an environment over MCP");
+    result(
+        AccessStatus::Applied,
+        format!("{approved} was added to {} by {by}", env.name),
+        Some(env),
+    )
+}
+
+/// Whether a mismatched folder is taken out again: only one this call added. A folder the
+/// environment already had was the user's, and stays.
+fn rolls_back(added: bool) -> bool {
+    added
+}
+
+/// `environments.request_memory`.
+pub(crate) async fn request_memory(
+    state: &Arc<DaemonState>,
+    request: EnvironmentMemoryRequest,
+) -> Outcome {
+    let env = state
+        .environments()
+        .get(&request.id)
+        .ok_or_else(|| invalid(format!("no environment has the id {}", request.id)))?;
+    let settings = state.settings();
+    if !settings.memory.enabled {
+        return Err(refuse("memory is turned off (memory.enabled)"));
+    }
+    let policy = settings.memory.write.environment;
+    if policy == WritePolicy::Off {
+        return Err(refuse(
+            "writing environment memory is off (memory.write.environment = off)",
+        ));
+    }
+    let memory = memory_of(state, &env.id)?;
+    memory
+        .check_fits(
+            &request.name,
+            &request.description,
+            &request.kind,
+            &request.body,
+        )
+        .map_err(invalid)?;
+    if policy == WritePolicy::Auto {
+        return write_memory(state, &env.id, &request, "memory.write.environment = auto");
+    }
+    let summary = format!(
+        "Write the memory entry {} to the environment {} ({})'s Memory.md, requested over MCP. \
+         Every later session in that environment reads it. Type {}. {}\n\n{}",
+        request.name, env.name, env.id, request.kind, request.description, request.body
+    );
+    let (id, wait) = (env.id.clone(), request.wait_s);
+    ask(state, summary, wait, move |state| {
+        write_memory(&state, &id, &request, "the user's approval")
+    })
+    .await
+}
+
+fn memory_of(state: &DaemonState, environment: &str) -> Result<EnvironmentMemory, ErrorObject> {
+    if !crate::workspaces::safe_id(environment) {
+        return Err(invalid("this environment has no Memory.md"));
+    }
+    crate::workspaces::memory_file(&state.workspaces_root(), environment)
+        .map(EnvironmentMemory::new)
+        .ok_or_else(|| invalid("this environment has no Memory.md"))
+}
+
+fn write_memory(
+    state: &Arc<DaemonState>,
+    id: &str,
+    request: &EnvironmentMemoryRequest,
+    by: &str,
+) -> Outcome {
+    let env = state.environments().get(id);
+    let replaced = memory_of(state, id)?
+        .remember(
+            &request.name,
+            &request.description,
+            &request.kind,
+            &request.body,
+        )
+        .map_err(invalid)?;
+    tracing::info!(environment = %id, entry = %request.name, replaced, by, "an environment memory entry was written over MCP");
+    let verb = if replaced { "replaced" } else { "added" };
+    result(
+        AccessStatus::Applied,
+        format!("the entry {} was {verb} in Memory.md by {by}", request.name),
+        env,
+    )
+}
+
+/// Queues `summary` for the user and applies `apply` when they approve, even after this call
+/// has stopped waiting. Replies with the outcome when the answer comes within `wait_s`, else
+/// `pending` with the approval's id.
+async fn ask(
+    state: &Arc<DaemonState>,
+    summary: String,
+    wait_s: Option<u64>,
+    apply: impl FnOnce(Arc<DaemonState>) -> Outcome + Send + 'static,
+) -> Outcome {
+    let waiting = state
+        .approvals()
+        .list()
+        .iter()
+        .filter(|approval| approval.kind == APPROVAL_KIND)
+        .count();
+    if waiting >= MAX_WAITING {
+        return Err(refuse(format!(
+            "{waiting} requests are already waiting for the user to answer; they must answer or \
+             clear some first"
+        )));
+    }
+    let (approval, answer) = state
+        .approvals()
+        .request_with_id(state, APPROVAL_KIND, summary);
+    let (done, outcome) = oneshot::channel();
+    let daemon = Arc::clone(state);
+    tokio::spawn(async move {
+        let reply = if answer.await.unwrap_or(false) {
+            apply(daemon)
+        } else {
+            result(
+                AccessStatus::Denied,
+                "the user declined the request".into(),
+                None,
+            )
+        };
+        let _ = done.send(reply);
+    });
+    let wait = Duration::from_secs(wait_s.unwrap_or(0).min(MAX_WAIT_S));
+    match tokio::time::timeout(wait, outcome).await {
+        Ok(Ok(reply)) => reply,
+        _ => Ok(EnvironmentAccessResult {
+            status: AccessStatus::Pending,
+            detail: format!(
+                "waiting for the user to approve request {approval} in Imperium; it is applied \
+                 when they do, and list_environments shows it then"
+            ),
+            approval_id: Some(approval),
+            environment: None,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mismatch_removes_only_what_the_call_added() {
+        assert!(rolls_back(true));
+        assert!(
+            !rolls_back(false),
+            "an entry the environment already had stays"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_unc_share_is_shown_as_an_absolute_unc_path() {
+        let shown = shown_path(std::path::Path::new(r"\\?\UNC\srv\share\d")).unwrap();
+        assert_eq!(shown, r"\\srv\share\d");
+        assert!(shown_path(std::path::Path::new(r"UNC\srv\share")).is_err());
+    }
+
+    fn rule(tool: &str, pattern: &str, action: RuleAction) -> PermissionRule {
+        PermissionRule {
+            tool: tool.into(),
+            pattern: pattern.into(),
+            action,
+        }
+    }
+
+    #[test]
+    fn a_folder_asks_unless_a_rule_names_the_tool_and_allows_it() {
+        let allow = rule(FOLDER_TOOL, "/work/**", RuleAction::Allow);
+        assert_eq!(folder_decision(&[], &[], "/work/a"), Decision::Ask);
+        assert_eq!(
+            folder_decision(std::slice::from_ref(&allow), &[], "/work/a"),
+            Decision::Allow
+        );
+        assert_eq!(folder_decision(&[], &[allow], "/other/a"), Decision::Ask);
+    }
+
+    #[test]
+    fn a_blanket_allow_rule_does_not_hand_out_folders() {
+        for blanket in [
+            rule("*", "", RuleAction::Allow),
+            rule("environment_*", "", RuleAction::Allow),
+        ] {
+            assert_eq!(folder_decision(&[blanket], &[], "/work/a"), Decision::Ask);
+        }
+    }
+
+    #[test]
+    fn a_deny_rule_refuses_whatever_else_allows() {
+        let allow = rule(FOLDER_TOOL, "/work/**", RuleAction::Allow);
+        let deny = rule("*", "/work/secret/**", RuleAction::Deny);
+        assert!(matches!(
+            folder_decision(&[allow], &[deny], "/work/secret/x"),
+            Decision::Deny(_)
+        ));
+    }
+}

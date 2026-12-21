@@ -40,6 +40,7 @@ fn tool(summary: &str) -> AgentEvent {
             tool: "edit_file".into(),
             summary: summary.into(),
             arguments: None,
+            parent_call_id: None,
         },
     )
 }

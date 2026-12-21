@@ -132,6 +132,13 @@ impl EnvironmentMemory {
                  split it or keep the detail in the project's files"
             )));
         }
+        if breaks_structure(body) {
+            return Err(MemoryError::Edit(
+                "an environment memory entry cannot have a heading line outside a code block or \
+                 an unclosed code fence; it would change Memory.md's structure"
+                    .into(),
+            ));
+        }
         if let Some(reason) = looks_secret(&format!("{description}\n{body}")) {
             return Err(MemoryError::LooksSecret(reason));
         }
@@ -428,6 +435,21 @@ pub(crate) fn within_cap(text: &str) -> Result<(), MemoryError> {
         )));
     }
     Ok(())
+}
+
+/// Whether `body` would change Memory.md's structure: a heading line outside a fenced code block
+/// (fences counted as [`upsert_section`] counts them) or a fence left open.
+fn breaks_structure(body: &str) -> bool {
+    let mut fenced = false;
+    for line in body.lines() {
+        let line = line.trim_start();
+        if line.starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced && line.starts_with('#') {
+            return true;
+        }
+    }
+    fenced
 }
 
 /// `text` with `section` (starting `## <name>`) replacing the section of that name, or

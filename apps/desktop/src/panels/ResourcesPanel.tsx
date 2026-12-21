@@ -5,13 +5,11 @@
 import { Cpu, Globe, Gpu, MemoryStick, PowerOff, Server } from "lucide-react";
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import type { ResourceSnapshot } from "@imperium/protocol";
-import type { DaemonClient } from "../daemon/client";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import type { DaemonClient } from "@imperium/client";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
 import { ModelName } from "../components/ModelName";
-import { Notice } from "../components/Notice";
 
 /** Samples kept for the sparklines: two minutes at one every two seconds. */
 const HISTORY = 60;
@@ -84,7 +82,7 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
       .finally(() => setUnloading(null));
   };
 
-  if (!client) return <EmptyState className="compact" title="Not connected" body="Resources appear once imperium-core is connected." />;
+  if (!client) return <EmptyState className="compact" title="Not connected" body="Resources appear once Imperium Core is connected." />;
   if (!snapshot) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState label="Reading resources…" />;
   const { cpu, memory } = snapshot;
   const daemon = snapshot.processes.find((process) => process.role === "daemon");

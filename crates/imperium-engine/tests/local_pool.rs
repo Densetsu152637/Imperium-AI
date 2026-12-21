@@ -3,14 +3,15 @@
 //! overflow) once without a cap. The local runtime and the model are scripted fakes.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest};
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest, LocalWait};
 use imperium_api::{FunctionCall, ToolCall, Usage};
 use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
 use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, ModelError};
-use imperium_protocol::session::SessionEvent;
+use imperium_protocol::session::{LocalWaitReason, SessionEvent};
 use imperium_tools::Workspace;
 
 /// The `max_tokens` every capped lease carries.
@@ -53,6 +54,8 @@ struct Script {
     replies: Mutex<VecDeque<Result<Completion, ModelError>>>,
     /// The `max_tokens` and the messages (as JSON) of each request.
     seen: Mutex<Vec<(Option<u32>, String)>>,
+    /// How long the de-reference rewrite call stalls before it answers.
+    rewrite_stall: Duration,
 }
 
 impl ChatClient for Script {
@@ -66,6 +69,13 @@ impl ChatClient for Script {
                 request.max_tokens,
                 serde_json::to_string(request.messages).unwrap(),
             ));
+            if !self.rewrite_stall.is_zero()
+                && serde_json::to_string(request.messages)
+                    .unwrap()
+                    .contains("standalone prompt")
+            {
+                tokio::time::sleep(self.rewrite_stall).await;
+            }
             let reply = self
                 .replies
                 .lock()
@@ -108,7 +118,31 @@ fn overflow() -> Result<Completion, ModelError> {
 }
 
 /// A session on a local model whose server is `script`, behind `pool`.
-fn start(pool: &Arc<Pool>, script: &Arc<Script>, dir: &std::path::Path) -> Session {
+fn start<P: LocalModels + 'static>(
+    pool: &Arc<P>,
+    script: &Arc<Script>,
+    dir: &std::path::Path,
+) -> Session {
+    start_with(
+        pool,
+        script,
+        dir,
+        imperium_config::HarnessSettings {
+            dereference: imperium_config::HarnessMode::Off,
+            state: imperium_config::HarnessMode::Off,
+            hints: imperium_config::HarnessMode::Off,
+            clarify: imperium_config::HarnessMode::Off,
+            ..Default::default()
+        },
+    )
+}
+
+fn start_with<P: LocalModels + 'static>(
+    pool: &Arc<P>,
+    script: &Arc<Script>,
+    dir: &std::path::Path,
+    harness: imperium_config::HarnessSettings,
+) -> Session {
     let mut clients = ChatClients::default();
     let shared = Arc::clone(script);
     clients.register("scripted", move |_http, _endpoint| {
@@ -148,6 +182,7 @@ fn start(pool: &Arc<Pool>, script: &Arc<Script>, dir: &std::path::Path) -> Sessi
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
@@ -156,13 +191,7 @@ fn start(pool: &Arc<Pool>, script: &Arc<Script>, dir: &std::path::Path) -> Sessi
         attended: true,
         attachments: Default::default(),
         auto_permissions: Default::default(),
-        harness: imperium_config::HarnessSettings {
-            dereference: imperium_config::HarnessMode::Off,
-            state: imperium_config::HarnessMode::Off,
-            hints: imperium_config::HarnessMode::Off,
-            clarify: imperium_config::HarnessMode::Off,
-            ..Default::default()
-        },
+        harness,
         keep_agent_state: true,
         effort: Default::default(),
         knowledge: Default::default(),
@@ -361,4 +390,180 @@ async fn a_pool_overflow_is_retried_once_uncapped_and_a_second_failure_is_not() 
     let seen = turn(&session, &mut events, "go").await;
     assert!(matches!(seen.last(), Some(SessionEvent::TurnFailed { .. })));
     assert_eq!(pool.requests.lock().unwrap().len(), 1);
+}
+
+/// A runtime whose model `m` has every slot busy: calls wait until `released`, and say why.
+#[derive(Debug, Default)]
+struct Crowded {
+    released: AtomicBool,
+}
+
+impl LocalModels for Crowded {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Loaded
+    }
+
+    fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
+        self.acquire_with(model, holder, LocalRequest::default())
+    }
+
+    fn acquire_with<'a>(
+        &'a self,
+        _model: &'a str,
+        _holder: &'a str,
+        _request: LocalRequest,
+    ) -> AcquireFuture<'a> {
+        Box::pin(async move {
+            while !self.released.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(LocalLease::new("http://fake/v1".into(), Some(0), None, ()))
+        })
+    }
+
+    fn wait_reason(&self, _holder: &str) -> Option<LocalWait> {
+        (!self.released.load(Ordering::SeqCst)).then_some(LocalWait::Slot)
+    }
+
+    fn slots_in_use(&self, model: &str) -> Option<u32> {
+        (model == "m").then_some(3)
+    }
+}
+
+#[tokio::test]
+async fn a_call_waiting_for_a_slot_says_so_and_how_many_are_in_use() {
+    let runtime = Arc::new(Crowded::default());
+    let script = Arc::new(Script::default());
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(reply("done", "stop"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&runtime, &script, dir.path());
+    let mut events = session.subscribe();
+    session.send("hello".into()).unwrap();
+    let mut told = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event within 10 s")
+            .unwrap()
+            .event;
+        match event {
+            SessionEvent::LocalModelWaiting {
+                model,
+                reason,
+                slots_in_use,
+                ..
+            } => {
+                told.push((model, reason, slots_in_use));
+                runtime.released.store(true, Ordering::SeqCst);
+            }
+            SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => break,
+            _ => {}
+        }
+    }
+    // Said once, with the count; nothing else said about the wait.
+    assert_eq!(
+        told,
+        [("m".to_string(), LocalWaitReason::Slot, Some(3))],
+        "{told:?}"
+    );
+}
+
+/// A runtime whose second acquisition (the de-reference rewrite after the first turn's call)
+/// waits `wait` for a slot; the others are immediate.
+#[derive(Debug)]
+struct SlowSlot {
+    acquired: std::sync::atomic::AtomicUsize,
+    wait: Duration,
+}
+
+impl LocalModels for SlowSlot {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Loaded
+    }
+
+    fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
+        self.acquire_with(model, holder, LocalRequest::default())
+    }
+
+    fn acquire_with<'a>(
+        &'a self,
+        _model: &'a str,
+        _holder: &'a str,
+        _request: LocalRequest,
+    ) -> AcquireFuture<'a> {
+        Box::pin(async move {
+            if self.acquired.fetch_add(1, Ordering::SeqCst) == 1 {
+                tokio::time::sleep(self.wait).await;
+            }
+            Ok(LocalLease::new("http://fake/v1".into(), Some(0), None, ()))
+        })
+    }
+}
+
+const REWRITTEN: &str = r#"{"prompt":"Say goodbye to the user","state":{}}"#;
+
+/// Two turns on a local model with the de-reference rewrite on and a one-second limit; the
+/// rewrite is the second turn's first call. Returns the second turn's events.
+async fn rewrite_turn(wait: Duration, stall: Duration) -> Vec<SessionEvent> {
+    let runtime = Arc::new(SlowSlot {
+        acquired: Default::default(),
+        wait,
+    });
+    let script = Arc::new(Script {
+        rewrite_stall: stall,
+        ..Script::default()
+    });
+    {
+        let mut replies = script.replies.lock().unwrap();
+        replies.push_back(reply("hello", "stop"));
+        replies.push_back(reply(REWRITTEN, "stop"));
+        replies.push_back(reply("bye", "stop"));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let session = start_with(
+        &runtime,
+        &script,
+        dir.path(),
+        imperium_config::HarnessSettings {
+            dereference: imperium_config::HarnessMode::On,
+            dereference_timeout_s: 1,
+            state: imperium_config::HarnessMode::Off,
+            hints: imperium_config::HarnessMode::Off,
+            clarify: imperium_config::HarnessMode::Off,
+            ..Default::default()
+        },
+    );
+    let mut events = session.subscribe();
+    turn(&session, &mut events, "hi").await;
+    turn(&session, &mut events, "and now say that to it").await
+}
+
+fn timed_out(events: &[SessionEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(event, SessionEvent::Notice { message } if message.contains("took longer"))
+    })
+}
+
+#[tokio::test]
+async fn a_local_rewrite_is_not_timed_while_it_waits_for_a_slot() {
+    // The slot takes 2 s against a 1 s limit; the rewrite itself is instant.
+    let events = rewrite_turn(Duration::from_secs(2), Duration::ZERO).await;
+    assert!(!timed_out(&events), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Notice { message } if message.contains("Say goodbye to the user")
+        )),
+        "the rewrite was used: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_local_rewrite_that_stalls_once_it_holds_a_slot_times_out() {
+    let events = rewrite_turn(Duration::ZERO, Duration::from_secs(3)).await;
+    assert!(timed_out(&events), "{events:?}");
 }

@@ -8,6 +8,7 @@
 #![warn(unreachable_pub)]
 
 pub mod environment;
+pub mod lessons;
 pub mod migrate;
 pub mod models;
 pub mod retrieval;

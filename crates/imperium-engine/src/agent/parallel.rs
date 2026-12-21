@@ -138,6 +138,7 @@ impl Agent {
                 return None;
             }
             let judged = self.workspace.permissions().judge(
+                self.caller(),
                 name,
                 &Target::Other,
                 CallKind::Other { asks: false },
@@ -156,10 +157,19 @@ impl Agent {
         let target = invocation
             .path()
             .map_or(Target::Other, |path| self.workspace.rule_target(path));
-        let judged = self
-            .workspace
-            .permissions()
-            .judge(tool, &target, CallKind::Read, None);
+        // A path an active skill's `allowed-tools` leaves out is refused in turn, not read ahead.
+        if self
+            .shared
+            .skill_limits
+            .call_refusal(&self.id, tool, &target)
+            .is_some()
+        {
+            return None;
+        }
+        let judged =
+            self.workspace
+                .permissions()
+                .judge(self.caller(), tool, &target, CallKind::Read, None);
         matches!(judged.decision, Decision::Run).then_some(Ahead {
             ran: Ran::File(invocation),
             provider: None,

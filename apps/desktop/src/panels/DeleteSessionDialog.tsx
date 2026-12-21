@@ -4,7 +4,7 @@
 import { useState } from "react";
 
 import { Dialog } from "../components/Dialog";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { deleteConfirmation } from "../sessions/deleteSession";
 import { message } from "../shared/plainText";
 

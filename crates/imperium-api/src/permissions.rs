@@ -20,7 +20,9 @@ pub enum PathMode {
 /// package cache or a toolchain. `~` at the start means the home folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PathGrant {
+    /// The path, with `~` at the start meaning the home folder.
     pub path: String,
+    /// Whether the path is read-only or readable and writable.
     #[serde(default)]
     pub mode: PathMode,
 }
@@ -42,9 +44,12 @@ pub enum RuleAction {
 /// tools. An empty pattern matches every call of the tool.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PermissionRule {
+    /// The tool's name; `*` wildcards are allowed, and `*` alone matches every tool.
     pub tool: String,
+    /// The argument pattern, empty to match every call of the tool.
     #[serde(default)]
     pub pattern: String,
+    /// What the rule does with a matching call.
     pub action: RuleAction,
 }
 
@@ -71,6 +76,18 @@ pub enum PermissionMode {
     Full,
 }
 
+/// What a subagent's `git push` does (`permissions.subagent_push`). Only the root agent
+/// publishes work: a subagent hands its commits back to the agent that started it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentPush {
+    /// Refused in every permission mode, whatever a rule or an answer says.
+    #[default]
+    Deny,
+    /// Asks the user every time, in every mode.
+    Ask,
+}
+
 impl PermissionMode {
     /// Every mode, most cautious first.
     pub const ALL: [PermissionMode; 6] = [
@@ -82,6 +99,7 @@ impl PermissionMode {
         PermissionMode::Full,
     ];
 
+    /// The mode's name as it is stored and sent.
     pub fn as_str(self) -> &'static str {
         match self {
             PermissionMode::Ask => "ask",

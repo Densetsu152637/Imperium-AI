@@ -16,7 +16,7 @@ use imperium_protocol::discovery::{DaemonEndpoint, read_endpoint};
 use imperium_protocol::jsonrpc::codes;
 use imperium_protocol::methods::{LeaseKind, Peer};
 
-use crate::{Client, ClientError};
+use crate::{Client, ClientError, Route, SpkiPin};
 
 /// How long a freshly started daemon may take to listen.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -177,12 +177,36 @@ enum Attempt {
     Failed(ClientError),
 }
 
-async fn attempt(endpoint_file: &Path, peer: &Peer, lease: Option<&LeaseRequest>) -> Attempt {
-    let endpoint = match read_endpoint(endpoint_file) {
-        Ok(endpoint) => endpoint,
-        Err(error) => return Attempt::NotUp(error.into()),
+async fn attempt(
+    endpoint_file: &Path,
+    peer: &Peer,
+    lease: Option<&LeaseRequest>,
+    route: Route,
+) -> Attempt {
+    match read_endpoint(endpoint_file) {
+        Ok(endpoint) => attempt_at(endpoint, Reach::Route(route), peer, lease).await,
+        Err(error) => Attempt::NotUp(error.into()),
+    }
+}
+
+/// How [`attempt_at`] connects: along a [`Route`] for a local daemon, or to a `wss://` server
+/// verified against a recorded pin (none: the platform's roots) for a remote one.
+enum Reach {
+    Route(Route),
+    Pinned(Option<SpkiPin>),
+}
+
+async fn attempt_at(
+    endpoint: DaemonEndpoint,
+    reach: Reach,
+    peer: &Peer,
+    lease: Option<&LeaseRequest>,
+) -> Attempt {
+    let connected = match reach {
+        Reach::Route(route) => Client::connect_via(&endpoint, peer.clone(), route).await,
+        Reach::Pinned(pin) => Client::connect_pinned(&endpoint, pin, peer.clone()).await,
     };
-    let mut client = match Client::connect(&endpoint, peer.clone()).await {
+    let mut client = match connected {
         Ok(client) => client,
         Err(error @ (ClientError::Connect(_) | ClientError::Protocol(_))) => {
             return Attempt::NotUp(error);
@@ -210,6 +234,22 @@ fn is_stopping(error: &ClientError) -> bool {
     matches!(error, ClientError::Rpc(error) if error.code == codes::DAEMON_STOPPING)
 }
 
+/// Connects to the daemon `endpoint` names, once, and takes `lease` on it: for an endpoint the
+/// caller completed itself, such as a `wss://` remote whose token it read from the secret store
+/// (the endpoint file never holds one) and whose server `pin` it recorded. Nothing is started and nothing is retried: a failure,
+/// including a TLS server that fails verification, is returned as it is.
+pub async fn attach_to(
+    endpoint: DaemonEndpoint,
+    pin: Option<SpkiPin>,
+    peer: Peer,
+    lease: Option<LeaseRequest>,
+) -> Result<(Client, DaemonEndpoint), ClientError> {
+    match attempt_at(endpoint, Reach::Pinned(pin), &peer, lease.as_ref()).await {
+        Attempt::Attached(client, endpoint) => Ok((*client, endpoint)),
+        Attempt::NotUp(error) | Attempt::Failed(error) => Err(error),
+    }
+}
+
 /// Connects to the daemon the endpoint file names and takes `lease` on it, returning the
 /// connection (which holds the lease) and the endpoint it reached. When none answers (or the
 /// one that does is exiting) and `launch` is given, starts one and waits for it; a daemon that
@@ -220,7 +260,18 @@ pub async fn attach(
     lease: Option<LeaseRequest>,
     launch: Option<&Launch>,
 ) -> Result<(Client, DaemonEndpoint), ClientError> {
-    let mut last = match attempt(endpoint_file, &peer, lease.as_ref()).await {
+    attach_via(endpoint_file, peer, lease, launch, Route::SocketFirst).await
+}
+
+/// [`attach`], connecting along `route` (see [`Route`]).
+pub async fn attach_via(
+    endpoint_file: &Path,
+    peer: Peer,
+    lease: Option<LeaseRequest>,
+    launch: Option<&Launch>,
+    route: Route,
+) -> Result<(Client, DaemonEndpoint), ClientError> {
+    let mut last = match attempt(endpoint_file, &peer, lease.as_ref(), route).await {
         Attempt::Attached(client, endpoint) => return Ok((*client, endpoint)),
         Attempt::Failed(error) => return Err(error),
         Attempt::NotUp(error) => error,
@@ -241,7 +292,7 @@ pub async fn attach(
             started = Some(Instant::now());
         }
         tokio::time::sleep(POLL).await;
-        match attempt(endpoint_file, &peer, lease.as_ref()).await {
+        match attempt(endpoint_file, &peer, lease.as_ref(), route).await {
             Attempt::Attached(client, endpoint) => return Ok((*client, endpoint)),
             Attempt::Failed(error) => return Err(error),
             Attempt::NotUp(error) => last = error,

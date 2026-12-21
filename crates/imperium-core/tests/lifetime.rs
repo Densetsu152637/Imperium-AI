@@ -276,6 +276,7 @@ async fn a_running_turn_holds_the_daemon_until_it_ends() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();
@@ -426,6 +427,7 @@ async fn a_failed_turn_is_not_a_request_a_phone_can_answer() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();

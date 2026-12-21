@@ -3,6 +3,8 @@
 //! `imperium --remote <name> ...` talks to the remote daemon, which owns the host's files,
 //! processes, models, and GPUs. Keys stay in the user's SSH agent; nothing is stored but the
 //! remote daemon's per-launch token, in a file only the user can read.
+//!
+//! Remotes over TLS (`imperium remote add`) are in [`tls`].
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -29,6 +31,17 @@ fn port_of(url: &str) -> Option<u16> {
         .ok()
 }
 
+/// `connect` writes (and later deletes) `remotes/<name>.json`: it must not take the name of a TLS
+/// remote, whose record and token are the user's to remove.
+fn refuse_tls_name(paths: &Paths, name: &str) -> anyhow::Result<()> {
+    if tls_record(paths, name)?.is_some() {
+        bail!(
+            "{name} is a TLS remote; choose another --name, or `imperium remote remove {name}` first"
+        );
+    }
+    Ok(())
+}
+
 /// `ssh` arguments that forward `local` on this machine to `remote` on the host's loopback.
 pub fn forward_args(destination: &str, local: u16, remote: u16) -> Vec<String> {
     vec![
@@ -39,6 +52,8 @@ pub fn forward_args(destination: &str, local: u16, remote: u16) -> Vec<String> {
         "ServerAliveInterval=30".into(),
         "-L".into(),
         format!("127.0.0.1:{local}:127.0.0.1:{remote}"),
+        // A destination that starts with `-` is a host name, never an option.
+        "--".into(),
         destination.into(),
     ]
 }
@@ -63,13 +78,15 @@ pub fn socket_forward_args(
         "StreamLocalBindUnlink=yes".into(),
         "-L".into(),
         format!("{}:{remote}", local.display()),
+        // A destination that starts with `-` is a host name, never an option.
+        "--".into(),
         destination.into(),
     ]
 }
 
 fn ssh_output(destination: &str, remote_command: &str) -> anyhow::Result<std::process::Output> {
     Command::new("ssh")
-        .args(["-o", "BatchMode=yes", destination, remote_command])
+        .args(["-o", "BatchMode=yes", "--", destination, remote_command])
         .stdin(Stdio::null())
         .output()
         .context("could not run ssh")
@@ -97,6 +114,54 @@ fn remote_endpoint(destination: &str) -> anyhow::Result<DaemonEndpoint> {
     serde_json::from_slice(&output.stdout).context("the remote endpoint was not valid JSON")
 }
 
+/// The host folder of a server's socket (`--server-dir`), as it is put inside single quotes in
+/// the command run over SSH. It must be absolute and hold no character that could end the
+/// quoting or start another line: a quote of either kind, a control character (a newline among
+/// them) or a NUL. Returns it without a trailing slash.
+fn server_dir_arg(dir: &str) -> anyhow::Result<String> {
+    if !dir.starts_with('/') {
+        bail!("--server-dir must be an absolute folder on the host (starting with /), not {dir:?}");
+    }
+    if dir
+        .chars()
+        .any(|character| matches!(character, '\'' | '"' | ':') || character.is_control())
+    {
+        bail!(
+            "--server-dir must not contain a quote, a colon, a newline or another control \
+             character"
+        );
+    }
+    Ok(dir.trim_end_matches('/').to_string())
+}
+
+/// The command that prints a server's `endpoint.json` on the host: `cat`, so the host needs no
+/// `imperium`. `dir` is a result of [`server_dir_arg`], passed as one quoted argument.
+fn endpoint_read_command(dir: &str) -> String {
+    format!("cat -- '{dir}/{}'", imperium_config::SOCKET_DIR_ENDPOINT)
+}
+
+/// A server's endpoint, read from `<dir>/endpoint.json` on the host. Nothing is started there: a
+/// missing file means the stack is not running (or `dir` is not its socket folder).
+fn server_endpoint(destination: &str, dir: &str) -> anyhow::Result<DaemonEndpoint> {
+    let output = ssh_output(destination, &endpoint_read_command(dir))?;
+    if !output.status.success() {
+        bail!(
+            "could not read {dir}/{} on {destination}: {}. Start the server stack there, and check \
+             that {dir} is the host folder mounted as its socket folder.",
+            imperium_config::SOCKET_DIR_ENDPOINT,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let endpoint: DaemonEndpoint = serde_json::from_slice(&output.stdout)
+        .context("the server's endpoint.json was not valid JSON")?;
+    if endpoint.socket.is_none() {
+        bail!(
+            "{destination}'s endpoint.json names no socket; its daemon runs without daemon.socket"
+        );
+    }
+    Ok(endpoint)
+}
+
 fn free_port() -> anyhow::Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
@@ -104,11 +169,22 @@ fn free_port() -> anyhow::Result<u16> {
 }
 
 fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    write_private_with(path, text, false)
+}
+
+/// Like [`write_private`], but with `exclusive` it fails when the file already exists (the
+/// check and the create are one step, so nothing is replaced in between).
+fn write_private_with(path: &std::path::Path, text: &str, exclusive: bool) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -125,19 +201,31 @@ pub fn connect(
     name: Option<String>,
     local_port: Option<u16>,
     over_socket: bool,
+    server_dir: Option<String>,
 ) -> anyhow::Result<()> {
     let name = name.unwrap_or_else(|| destination.replace(['@', ':', '/', '\\'], "_"));
-    let remote = remote_endpoint(destination)?;
+    // A server in a container: its folder is on the host, `imperium` need not be (it never is
+    // started there), and the socket is the folder's `daemon.sock`.
+    let server_dir = server_dir.as_deref().map(server_dir_arg).transpose()?;
+    if server_dir.is_some() && !over_socket {
+        bail!("--server-dir forwards the server's socket; add --socket");
+    }
     let paths = Paths::from_env()?;
+    refuse_tls_name(&paths, &name)?;
+    let remote = match &server_dir {
+        Some(dir) => server_endpoint(destination, dir)?,
+        None => remote_endpoint(destination)?,
+    };
     let file = endpoint_file(&paths, &name);
     let (forwarded, args) = if over_socket {
-        let remote_socket = match remote.socket.clone() {
-            Some(socket) if socket.starts_with('/') => socket,
-            Some(_) => bail!(
+        let remote_socket = match (&server_dir, remote.socket.clone()) {
+            (Some(dir), _) => format!("{dir}/{}", imperium_config::SOCKET_FILE),
+            (None, Some(socket)) if socket.starts_with('/') => socket,
+            (None, Some(_)) => bail!(
                 "{destination} listens on a Windows named pipe, which SSH cannot forward; \
                  connect without --socket"
             ),
-            None => bail!(
+            (None, None) => bail!(
                 "{destination} has no local socket; set daemon.socket = true there and restart its daemon, \
                  or check its log for why the socket could not open"
             ),
@@ -227,6 +315,10 @@ pub fn start_daemon() -> anyhow::Result<()> {
     bail!("imperium-core did not start within 15 s")
 }
 
+mod tls;
+
+pub use tls::{add, connect_tls, list, remove, tls_record};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,7 +330,64 @@ mod tests {
         let args = forward_args("gpu-box", 40000, 52011).join(" ");
         assert_eq!(
             args,
-            "-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:40000:127.0.0.1:52011 gpu-box"
+            "-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:40000:127.0.0.1:52011 -- gpu-box"
+        );
+    }
+
+    #[test]
+    fn a_server_folder_is_read_with_cat_as_one_quoted_argument() {
+        let dir = server_dir_arg("/srv/imperium/run").unwrap();
+        assert_eq!(
+            endpoint_read_command(&dir),
+            "cat -- '/srv/imperium/run/endpoint.json'"
+        );
+        // A trailing slash does not double up; spaces stay inside the quotes.
+        let dir = server_dir_arg("/srv/my stack/run/").unwrap();
+        assert_eq!(
+            endpoint_read_command(&dir),
+            "cat -- '/srv/my stack/run/endpoint.json'"
+        );
+    }
+
+    #[test]
+    fn a_relative_server_folder_or_one_that_could_break_the_quoting_is_refused() {
+        for bad in [
+            "run",
+            "./run",
+            "",
+            "~/run",
+            "/srv/it's",
+            "/srv/\"run\"",
+            "/srv/a:b",
+            "/srv/run\nrm -rf x",
+            "/srv/run\rx",
+            "/srv/run\0x",
+            "/srv/run\t",
+        ] {
+            assert!(server_dir_arg(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_server_socket_forward_matches_the_host_socket_forward() {
+        let dir = server_dir_arg("/srv/imperium/run").unwrap();
+        let socket = format!("{dir}/{}", imperium_config::SOCKET_FILE);
+        let server = socket_forward_args(
+            "gpu-box",
+            std::path::Path::new("/home/me/remotes/gpu-box.sock"),
+            &socket,
+        );
+        let host = socket_forward_args(
+            "gpu-box",
+            std::path::Path::new("/home/me/remotes/gpu-box.sock"),
+            "/srv/imperium/run/daemon.sock",
+        );
+        assert_eq!(server, host);
+        assert!(server.contains(&"StreamLocalBindMask=0177".to_string()));
+        assert_eq!(
+            server.last().map(String::as_str),
+            Some("gpu-box"),
+            "the destination ends the arguments"
         );
     }
 
@@ -254,7 +403,7 @@ mod tests {
             args,
             "-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
              -o StreamLocalBindMask=0177 -o StreamLocalBindUnlink=yes \
-             -L /home/me/remotes/gpu-box.sock:/home/me/.local/share/imperium/ipc/daemon.sock gpu-box"
+             -L /home/me/remotes/gpu-box.sock:/home/me/.local/share/imperium/ipc/daemon.sock -- gpu-box"
         );
     }
 }

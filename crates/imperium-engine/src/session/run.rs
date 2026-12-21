@@ -1,0 +1,550 @@
+//! The session's loop: its commands, the turns they start, and the bridged tool calls.
+
+use super::*;
+
+/// What a session's task starts with besides its configuration.
+pub(super) struct Started {
+    pub(super) bridge: Arc<BridgeResults>,
+    pub(super) emitter: Arc<Emitter>,
+    pub(super) inboxes: Arc<Inboxes>,
+    pub(super) agents: Arc<AgentStore>,
+    pub(super) slot: SharedSlot,
+    pub(super) effort: SessionEffort,
+    pub(super) replay: Option<Arc<dyn crate::SubagentReplay>>,
+    pub(super) root_agent: Option<imperium_extensions::AgentDef>,
+    pub(super) tool_edits: imperium_protocol::methods::ToolEdits,
+    pub(super) tool_watch: Option<Arc<dyn crate::ToolWatch>>,
+    pub(super) headless: bool,
+    pub(super) ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    pub(super) escalation: Option<crate::escalation::EscalationConfig>,
+    pub(super) subagent_harnesses: Option<Arc<dyn crate::ratio::SubagentHarnesses>>,
+    pub(super) script: Option<Arc<dyn imperium_script::ScriptRunner>>,
+    #[cfg(feature = "testing")]
+    pub(super) read_gate: Option<Arc<dyn crate::ReadGate>>,
+}
+
+/// The root agent's task: one turn at a time, in message order, while
+/// permission answers are routed to whichever agent asked.
+pub(super) async fn run(
+    config: SessionConfig,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    started: Started,
+    model: Arc<Mutex<Option<String>>>,
+) {
+    let loaded_skills = announce_start(&config, &started.emitter).await;
+    let settings = LoopSettings {
+        id: config.id.clone(),
+        model: config.model.clone(),
+        journal_path: config.journal_path.clone(),
+        resume: config.resume,
+        auto_compact: config.auto_compact,
+        checkpoints: config.checkpoints.clone(),
+    };
+    let (shared, bridge, root_agent) = build_shared(config, started, loaded_skills);
+    shared
+        .hook(
+            HookEvent::SessionStart,
+            None,
+            json!({"session_id": settings.id, "project_dir": shared.workspace.root_display(), "harness": harness_name(&shared)}),
+        )
+        .await;
+    let first = settings.model.clone();
+    let Some(mut root) =
+        open_root(&shared, first, &root_agent, &mut commands, &model, &bridge).await
+    else {
+        return session_ended(&shared, &settings.id, "closed");
+    };
+    let messages_path = crate::journal::messages_path(&settings.journal_path);
+    if settings.resume {
+        restore_root(&shared, &mut root, &messages_path);
+    }
+    let queue = shared.inboxes.open(ROOT_AGENT);
+    let mut stop = shared.controls.stop_signal();
+    let mut idle = Loop {
+        shared: &shared,
+        bridge: &bridge,
+        commands: &mut commands,
+        model: &model,
+        settings: &settings,
+        messages_path,
+    };
+    loop {
+        let message = match idle.next_message(&mut root, &queue, &mut stop).await {
+            Next::Message(message) => message,
+            Next::Again => continue,
+            Next::End(reason) => return session_ended(&shared, &settings.id, reason),
+        };
+        if let Err(reason) = idle.take_turn(&mut root, message).await {
+            return session_ended(&shared, &settings.id, reason);
+        }
+    }
+}
+
+/// Tells the session's start before its first turn: the notices it was given, the providers
+/// (MCP servers connect) and the plugins that start now. Returns the skills a resumed session
+/// had loaded. Messages sent meanwhile wait in the command queue.
+async fn announce_start(config: &SessionConfig, emitter: &Emitter) -> HashSet<(String, String)> {
+    for message in &config.notices {
+        emitter.emit(
+            ROOT_AGENT,
+            SessionEvent::Notice {
+                message: message.clone(),
+            },
+        );
+    }
+    for provider in &config.tools {
+        for message in provider.start().await {
+            emitter.emit(ROOT_AGENT, SessionEvent::Notice { message });
+        }
+    }
+    // Plugins start on first use, except eager ones and those a resumed session had activated.
+    let (loaded_skills, activated) = replay_extensions(&emitter.history.lock());
+    for message in config.extensions.plugins.start(&activated).await {
+        emitter.emit(ROOT_AGENT, SessionEvent::Notice { message });
+    }
+    loaded_skills
+}
+
+/// The state every agent of the session shares, made from its configuration and what its task
+/// starts with. Also the bridge's results and the root agent's definition, which the loop uses.
+fn build_shared(
+    config: SessionConfig,
+    started: Started,
+    loaded_skills: HashSet<(String, String)>,
+) -> (
+    Arc<Shared>,
+    Arc<BridgeResults>,
+    Option<imperium_extensions::AgentDef>,
+) {
+    // The folder the session made at its start, when large results are saved in it.
+    let spill_dir = (config.harness.result_spill && config.workspace.runtime().is_none())
+        .then(|| crate::spill::results_dir(&config.journal_path))
+        .filter(|dir| !crate::spill::is_link(dir) && dir.is_dir());
+    let emitter = started.emitter;
+    let shared = Arc::new(Shared {
+        session_id: config.id.clone(),
+        controls: Arc::clone(&emitter.controls),
+        emitter,
+        broker: PermissionBroker::default(),
+        runtime: Arc::new(crate::runtime::ModelRuntime::new(
+            config.clients,
+            reqwest::Client::new(),
+            config.local.clone(),
+        )),
+        workspace: config.workspace,
+        spill_dir,
+        scopes_dir: crate::scope_store::scopes_dir(&config.journal_path),
+        catalog: config.catalog,
+        routing: config.routing,
+        local: config.local,
+        root_model: Mutex::new(config.model.clone()),
+        max_steps: config.max_steps,
+        loop_guard: config.loop_guard,
+        auto_compact_at: config.auto_compact_at,
+        harness: config.harness,
+        attachments: config.attachments,
+        auto_permissions: config.auto_permissions,
+        auto_guard: Mutex::default(),
+        user_requests: Mutex::default(),
+        descriptions: Mutex::new(std::collections::HashMap::new()),
+        labels: Mutex::default(),
+        attended: config.attended,
+        // A pre-approved `run_command` is honoured through `pre_approved` (never for a floored
+        // call); it is not a session allowance, which covers one exact command line only.
+        allowed_tools: Mutex::new(
+            config
+                .pre_approved
+                .iter()
+                .filter(|tool| tool.as_str() != imperium_policy::permissions::COMMAND_TOOL)
+                .cloned()
+                .collect(),
+        ),
+        ignored_command_allowance: AtomicBool::new(false),
+        pre_approved: config.pre_approved.into_iter().collect(),
+        tools: config.tools,
+        extensions: config.extensions,
+        loaded_skills: Mutex::new(loaded_skills),
+        skill_limits: Default::default(),
+        memory: config.memory,
+        lesson_proposals: Default::default(),
+        context: config.context,
+        enforce: config.enforce,
+        launcher: config.launcher,
+        budget_gate: config.budget_gate,
+        budget_ask: tokio::sync::Mutex::new(()),
+        instructions: config.instructions,
+        personality: config.personality,
+        background: config.background,
+        tokens: TokenCounter::default(),
+        artefacts: Artefacts::default(),
+        questions: QuestionBroker::default(),
+        chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
+        chunk_agents: AtomicUsize::new(0),
+        snapshot_ready: tokio::sync::watch::channel(true).0,
+        checkpoints: config.checkpoints,
+        activity: crate::turn_changes::TurnActivity::default(),
+        effort: started.effort,
+        knowledge: crate::knowledge::Knowledge::new(config.knowledge),
+        replay: started.replay,
+        headless: started.headless,
+        ratio_harness: Mutex::new(started.ratio_harness),
+        escalation: crate::escalation::Escalation::new(started.escalation),
+        subagent_harnesses: started.subagent_harnesses,
+        subagent_ratio: Mutex::new(HashMap::new()),
+        ratio_cancels: Mutex::new(HashMap::new()),
+        script: started.script,
+        #[cfg(feature = "testing")]
+        read_gate: started.read_gate,
+        tool_edits: (started.tool_watch.is_some()
+            || started.tool_edits != imperium_protocol::methods::ToolEdits::default())
+        .then(|| crate::tool_edits::ToolEditing::new(started.tool_edits, started.tool_watch)),
+        inboxes: started.inboxes,
+        // Task ids continue after those of earlier runs, whose state is kept.
+        next_task: AtomicU32::new(started.agents.last_task_number()),
+        agents: started.agents,
+    });
+    let _ = started.slot.0.set(Arc::clone(&shared));
+    (shared, started.bridge, started.root_agent)
+}
+
+/// The root agent: on the session's first model, or on the one a person picks (the session
+/// waits for it), named for the definition it was started as. `None` when the session closed
+/// while it waited.
+async fn open_root(
+    shared: &Arc<Shared>,
+    first: Option<ResolvedModel>,
+    root_agent: &Option<imperium_extensions::AgentDef>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    model: &Mutex<Option<String>>,
+    bridge: &BridgeResults,
+) -> Option<Agent> {
+    let mut root = match first {
+        Some(first) => Agent::new(
+            ROOT_AGENT.into(),
+            Arc::clone(shared),
+            first,
+            true,
+            "root".into(),
+        ),
+        None => wait_for_model(shared, commands, model, bridge).await?,
+    };
+    if let Some(def) = root_agent {
+        let (named, notes) = root.into_named_root(def);
+        root = named;
+        for message in notes {
+            shared
+                .emitter
+                .emit(ROOT_AGENT, SessionEvent::Notice { message });
+        }
+    }
+    Some(root)
+}
+
+/// Brings a resumed session's root agent back to where the restart cut it off.
+fn restore_root(shared: &Shared, root: &mut Agent, messages_path: &std::path::Path) {
+    if let Some(messages) = std::fs::read_to_string(messages_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+    {
+        root.restore(messages);
+    }
+    shared
+        .emitter
+        .with_history(|history| root.rebuild_loaded(history, root.messages()));
+    shared
+        .emitter
+        .with_history(|history| root.restore_labels(history));
+    shared
+        .emitter
+        .with_history(|history| root.restore_scope_fingerprints(history));
+    // A switch the restart came between and no turn followed is fitted by the next turn.
+    if shared.emitter.switched_since_last_turn() {
+        root.mark_unfitted();
+    }
+    // A turn the restart cut off never finished; say so, so clients stop waiting for it.
+    if shared.emitter.turn_was_running() {
+        shared.emitter.emit(
+            ROOT_AGENT,
+            SessionEvent::TurnFailed {
+                message: "the daemon stopped during this turn".into(),
+            },
+        );
+    }
+    // Subagents the restart cut off end their task, and can be resumed from where they
+    // last saved their conversation.
+    let interrupted = shared.agents.running_subagents();
+    for id in &interrupted {
+        shared.emitter.emit(
+            id,
+            SessionEvent::TaskFinished {
+                task_id: id.clone(),
+                ok: false,
+                report: "The daemon stopped while this subagent was working. Resume it with \
+                         a follow-up to continue from where it was."
+                    .into(),
+                usage: Default::default(),
+                cost_usd: None,
+                result: None,
+                at_ms: Some(imperium_api::time::unix_ms()),
+            },
+        );
+    }
+    shared.agents.mark_interrupted(&interrupted);
+}
+
+/// Passes the user's answer to a permission request on. An answer to a request that was taken
+/// back (a program waited too long for it) is ignored, and a notice says so: the call was
+/// already denied.
+pub(super) fn respond(shared: &Shared, request_id: u64, decision: PermissionDecision) {
+    if shared.broker.resolve(request_id, decision) == Resolved::Late {
+        shared.emitter.emit(
+            ROOT_AGENT,
+            SessionEvent::Notice {
+                message: format!(
+                    "Permission request {request_id} was answered after it was withdrawn; the \
+                     answer was ignored and the call stays denied."
+                ),
+            },
+        );
+    }
+}
+
+/// Answers one command that arrives while the session is busy (before a turn or during one).
+/// Returns whether the session must end (every handle is gone and it is stopped).
+pub(super) fn serve_busy(
+    command: Option<Command>,
+    shared: &Shared,
+    bridge: &BridgeResults,
+    handles_open: &mut bool,
+) -> bool {
+    match command {
+        Some(Command::Respond {
+            request_id,
+            decision,
+        }) => respond(shared, request_id, decision),
+        Some(Command::Answer {
+            request_id,
+            answers,
+        }) => shared.questions.resolve(request_id, answers),
+        // Busy: the message waits, or (steering) joins the turn at its next safe point.
+        Some(Command::Message(message)) => shared.inboxes.queue_for_root(message),
+        // Never while busy: the conversation is in use. Answered at once, so a picker never
+        // waits on a turn (or the model call before it) that is stuck.
+        Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
+            let _ = reply.send(Err(SwitchError::Busy));
+        }
+        Some(Command::SetHarness { reply, .. }) => {
+            let _ = reply.send(Err(SwitchError::Busy));
+        }
+        Some(Command::RunTool(run)) => bridge.finish(
+            &run.id,
+            false,
+            "error: the session is running a turn; call the tool again when it ends".into(),
+        ),
+        // Every handle is gone and the session is stopped: its agents would wait forever, so
+        // the turn is dropped (a restart reports it as cut off).
+        None if shared.controls.is_stopped() => return true,
+        // Every handle is gone: nobody can answer, so deny what is pending.
+        None => {
+            *handles_open = false;
+            shared.broker.deny_all();
+            shared.questions.close();
+        }
+    }
+    false
+}
+
+/// Runs `work` while answering the session's commands as [`serve_busy`] does. `Err` when the
+/// session must end.
+pub(super) async fn busy_wait<T>(
+    work: impl std::future::Future<Output = T>,
+    shared: &Shared,
+    bridge: &BridgeResults,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    handles_open: &mut bool,
+) -> Result<T, ()> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            output = &mut work => return Ok(output),
+            command = commands.recv(), if *handles_open => {
+                if serve_busy(command, shared, bridge, handles_open) {
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
+/// Runs bridged tool calls one after another, starting with `first`, answering the commands
+/// that arrive meanwhile (a permission answer reaches the call that asked). Returns whether a
+/// handle to the session is still open.
+pub(super) async fn run_bridged_calls(
+    root: &mut Agent,
+    shared: &Arc<Shared>,
+    bridge: &BridgeResults,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    first: BridgedRun,
+) -> bool {
+    let mut waiting = std::collections::VecDeque::from([first]);
+    let mut open = true;
+    let mut stop = shared.controls.stop_signal();
+    while let Some(run) = waiting.pop_front() {
+        if shared.controls.is_stopped() {
+            bridge.finish(
+                &run.id,
+                false,
+                "error: the session is stopped; resume it before calling tools".into(),
+            );
+            continue;
+        }
+        let (ok, output) = {
+            let work = root.run_bridged(&run.id, &run.name, &run.arguments);
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    done = &mut work => break done,
+                    // The user stopped the session: a call waiting for an answer is refused and
+                    // the call ends here.
+                    _ = stop.changed() => {
+                        if *stop.borrow_and_update() {
+                            shared.broker.deny_all();
+                            break (
+                                false,
+                                "error: the session was stopped while this call ran".to_string(),
+                            );
+                        }
+                    }
+                    command = commands.recv(), if open => match command {
+                        Some(Command::Respond { request_id, decision }) => {
+                            respond(shared, request_id, decision);
+                        }
+                        Some(Command::Answer { request_id, answers }) => {
+                            shared.questions.resolve(request_id, answers);
+                        }
+                        Some(Command::Message(message)) => shared.inboxes.queue_for_root(message),
+                        Some(Command::RunTool(next)) => {
+                            if waiting.len() < crate::bridge::MAX_PENDING {
+                                waiting.push_back(next);
+                            } else {
+                                bridge.finish(
+                                    &next.id,
+                                    false,
+                                    "error: too many bridged calls are waiting".into(),
+                                );
+                            }
+                        }
+                        Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
+                            let _ = reply.send(Err(SwitchError::Busy));
+                        }
+                        Some(Command::SetHarness { reply, .. }) => {
+                            let _ = reply.send(Err(SwitchError::Busy));
+                        }
+                        // Every handle is gone: nobody can answer, so deny what is pending.
+                        None => {
+                            open = false;
+                            shared.broker.deny_all();
+                            shared.questions.close();
+                        }
+                    },
+                }
+            }
+        };
+        root.end_bridged();
+        bridge.finish(&run.id, ok, output);
+    }
+    open
+}
+
+/// What the root agent runs, for hooks' `harness` field: `native` or the pinned package's
+/// qualified name.
+pub(super) fn harness_name(shared: &Shared) -> String {
+    lock(&shared.ratio_harness)
+        .as_ref()
+        .map_or_else(|| "native".to_owned(), |h| h.program.name.clone())
+}
+
+/// Starts the `session.end` hooks as the session's task finishes: `reason` is `closed` (every
+/// handle was dropped) or `stopped`. They run detached, so ending never waits for them.
+pub(super) fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
+    crate::knowledge::session_closed(shared);
+    shared.runtime.drop_saved_pools();
+    shared.observe_in(
+        &shared.workspace,
+        HookEvent::SessionEnd,
+        None,
+        json!({"session_id": session_id, "reason": reason, "harness": harness_name(shared)}),
+    );
+}
+
+/// The longest observer-only hooks (see [`Shared::observe_in`]) may run in all.
+pub(super) const OBSERVER_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Holds a session that has no model until one is set: messages wait in the root's queue and
+/// the status says a model is needed. Returns the root agent on the model it was given, or
+/// `None` when every handle is gone.
+pub(super) async fn wait_for_model(
+    shared: &Arc<Shared>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    model: &Mutex<Option<String>>,
+    bridge: &BridgeResults,
+) -> Option<Agent> {
+    let needs_model = |needs: bool| {
+        if let Some(event) = shared.controls.set_needs_model(needs) {
+            shared.emitter.emit_raw(ROOT_AGENT, event);
+        }
+    };
+    // Messages a resumed session queued before the daemon stopped still wait.
+    if !shared.inboxes.open(ROOT_AGENT).list().is_empty() {
+        needs_model(true);
+    }
+    loop {
+        match commands.recv().await? {
+            Command::Message(message) => {
+                shared.inboxes.queue_for_root(message);
+                needs_model(true);
+            }
+            Command::Respond {
+                request_id,
+                decision,
+            } => respond(shared, request_id, decision),
+            Command::Answer {
+                request_id,
+                answers,
+            } => shared.questions.resolve(request_id, answers),
+            Command::SetHarness { harness, reply } => {
+                *lock(&shared.ratio_harness) = harness;
+                let _ = reply.send(Ok(()));
+            }
+            Command::SetModel {
+                model: target,
+                reply,
+            } => {
+                // Nothing is loaded now: the first turn loads the model and fits the
+                // conversation to it.
+                let spec = target.spec.clone();
+                *lock(&shared.root_model) = Some((*target).clone());
+                let mut root = Agent::new(
+                    ROOT_AGENT.into(),
+                    Arc::clone(shared),
+                    *target,
+                    true,
+                    "root".into(),
+                );
+                let fit = root.adopt_first_model();
+                *lock(model) = Some(spec);
+                needs_model(false);
+                let _ = reply.send(Ok(fit));
+                return Some(root);
+            }
+            Command::Compact { reply } => {
+                let _ = reply.send(Err(SwitchError::NoModel));
+            }
+            Command::RunTool(run) => bridge.finish(
+                &run.id,
+                false,
+                "error: this session has no model yet, so it cannot run tools".into(),
+            ),
+        }
+    }
+}

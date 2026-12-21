@@ -10,7 +10,7 @@
 
 mod record;
 mod replay;
-mod variant;
+pub(crate) mod variant;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -139,12 +139,16 @@ pub(crate) struct Prepared {
     pub permission_mode: PermissionMode,
     pub effort: Option<Effort>,
     pub agent: Option<String>,
+    /// `--plugin-dir`: the plugin folders whose skills (and nothing else) the session has.
+    pub plugin_dirs: Vec<std::path::PathBuf>,
     pub timeout_s: Option<u64>,
     pub subagent_replay: Option<Arc<dyn SubagentReplay>>,
     /// Answer every model call with a fixed reply (a prompt preview).
     pub preview: bool,
     /// The Ratio harness the root agent runs (`--harness`), resolved when the session is made.
     pub harness: Option<String>,
+    /// `--print-prompt --harness`: the harness whose entry the preview shows.
+    pub preview_harness: Option<String>,
     /// `--model-alias`: each name to the run's own model (`None`) or another model id at its
     /// endpoint.
     pub aliases: BTreeMap<String, Option<String>>,
@@ -164,6 +168,16 @@ impl Prepared {
         let variant = Arc::clone(&self.run.variant);
         let extra_body = self.extra_body.clone();
         let (placeholders, pricing, preview) = (self.placeholders, self.pricing, self.preview);
+        // An alias to another model of the endpoint is priced from that model's own card, and
+        // the run has no prices for it: only the run's own model is priced.
+        let unpriced: Arc<[String]> = self
+            .aliases
+            .values()
+            .flatten()
+            .filter(|id| **id != self.model.model)
+            .cloned()
+            .collect();
+        let cloud_unpriced = Arc::clone(&unpriced);
         // A session of the run that reaches an Imperium Cloud model (a subagent routed to one) is
         // recorded and held to the ceilings like any other call, never made around them.
         let (cloud_record, cloud_variant) = (Arc::clone(&record), Arc::clone(&variant));
@@ -176,6 +190,7 @@ impl Prepared {
                 variant: Arc::clone(&cloud_variant),
                 placeholders,
                 pricing,
+                unpriced: cloud_unpriced.clone(),
             })
         });
         clients.register("openai", move |http, endpoint| {
@@ -189,6 +204,7 @@ impl Prepared {
                 variant: Arc::clone(&variant),
                 placeholders,
                 pricing,
+                unpriced: Arc::clone(&unpriced),
             })
         });
         clients
@@ -210,6 +226,20 @@ impl Prepared {
                     .into(),
             );
         }
+        let plugin_dirs = options
+            .plugin_dirs
+            .iter()
+            .map(|dir| {
+                let path = std::path::PathBuf::from(dir);
+                if path.is_absolute() && path.is_dir() {
+                    Ok(path)
+                } else {
+                    Err(format!(
+                        "the plugin folder {dir} is not the absolute path of a folder"
+                    ))
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let pricing = match (options.model.price_in, options.model.price_out) {
             (None, None) => None,
             (input, output) => Some(Pricing {
@@ -288,10 +318,8 @@ impl Prepared {
                 }
             }),
         };
-        if options.harness.is_some() && preview {
-            return Err(
-                "--print-prompt --harness arrives with harness profiles (RatioHost stage 4)".into(),
-            );
+        if options.ratio_tape.is_some() && preview {
+            return Err("--print-prompt does not record or replay a tape".into());
         }
         // Micro-units of money per million tokens, as Ratio's model cards price.
         let micros = |usd: f64| (usd * 1_000_000.0).round().max(0.0) as u64;
@@ -306,6 +334,7 @@ impl Prepared {
             // No constrained decoding or log probabilities yet.
             structured: Structured::None,
             logprobs: false,
+            thinking_cap: false,
         };
         let subagent_replay = replay
             .clone()
@@ -346,10 +375,22 @@ impl Prepared {
             permission_mode,
             effort,
             agent: options.agent.clone(),
+            plugin_dirs,
             timeout_s: options.timeout_s,
             subagent_replay,
             preview,
-            harness: options.harness.clone(),
+            // A preview runs the native loop for the engine's assembled prompt and adds the
+            // harness's entry to it afterwards (`preview_harness`), so no harness turn runs.
+            harness: if preview {
+                None
+            } else {
+                options.harness.clone()
+            },
+            preview_harness: if preview {
+                options.harness.clone()
+            } else {
+                None
+            },
             aliases,
             cost_cap: options.cost_ceiling_usd.map(micros),
             token_cap: options.token_ceiling,
@@ -360,10 +401,27 @@ impl Prepared {
 
     /// The engine's harness for a resolved package: the run's aliases, caps and model card,
     /// `[harness.settings]` of the user's configuration, and this run as its watch.
+    /// What a run's subagent harnesses share: the run's model names, caps and card, headless.
+    pub(crate) fn subagent_base(
+        &self,
+        settings: &imperium_config::Settings,
+    ) -> crate::harnesses::HarnessBase {
+        crate::harnesses::HarnessBase {
+            aliases: self.aliases.clone(),
+            headless: true,
+            cost_cap: self.cost_cap,
+            token_cap: self.token_cap,
+            card: self.card,
+            limits: crate::harnesses::limits(&settings.ratio.limits),
+        }
+    }
+
     pub(crate) fn harness_for(
         &self,
         resolved: crate::harnesses::Resolved,
         settings: &imperium_config::Settings,
+        harness_settings: BTreeMap<String, BTreeMap<String, String>>,
+        user_tape_key: Option<&[u8; 32]>,
     ) -> Result<Harness, String> {
         let program = resolved.program;
         *self
@@ -379,13 +437,18 @@ impl Prepared {
             turn: None,
         });
         // A run never resumes: its key and its store's journal live as long as it does
-        // (a resumable session keeps them in the secret store, `crate::ratio_state`).
+        // (a resumable session keeps them in the secret store, `crate::ratio_state`). Its tape
+        // names labelled values under the user's tape key, so a tape replays in another run.
         let (_, keys): ([u8; 32], Keys) = Keys::fresh()?;
+        let keys = match user_tape_key {
+            Some(user) => keys.with_user_tape(user),
+            None => keys,
+        };
         Ok(Harness {
             program,
             source: resolved.source,
             aliases: self.aliases.clone(),
-            settings: settings.harness.settings.clone(),
+            settings: harness_settings,
             headless: true,
             cost_cap: self.cost_cap,
             token_cap: self.token_cap,
@@ -395,6 +458,7 @@ impl Prepared {
             journal: Arc::new(MemoryJournal::default()) as Arc<dyn StoreJournal>,
             tape: self.tape.clone(),
             store: Arc::default(),
+            limits: crate::harnesses::limits(&settings.ratio.limits),
         })
     }
 }
@@ -451,7 +515,8 @@ impl SearchProvider for OfflineSearch {
     ) -> SearchFuture<'a> {
         Box::pin(async {
             Err(WebError::Http(
-                "web search is turned off in headless evals".into(),
+                "web search is turned off in headless evals; do not retry it. Use the files in the workspace, or say the step needs the web."
+                    .into(),
             ))
         })
     }
@@ -634,6 +699,7 @@ impl EvalRun {
                 .map(variant::tool_entry)
                 .collect(),
             tool_loading: result.tool_loading,
+            harness: None,
         })
     }
 }

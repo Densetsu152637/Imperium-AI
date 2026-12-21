@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  PANEL_SHORTCUTS,
   SHORTCUT_ACTIONS,
   bindingFor,
   chordFromEvent,
@@ -171,4 +172,39 @@ test("a bare Shift chord is refused with the reason", () => {
 test("shortcuts are written for the platform", () => {
   assert.equal(formatChord("Mod+Shift+K", false), "Ctrl+Shift+K");
   assert.equal(formatChord("Mod+Alt+K", true), "⌘⌥K");
+});
+
+test("session switching and panel toggles are rebindable actions with their own defaults", () => {
+  assert.equal(triggers(key("PageDown", { ctrlKey: true }), {}, "session.next"), true);
+  assert.equal(triggers(key("PageUp", { metaKey: true }), {}, "session.previous"), true);
+  assert.equal(triggers(key("PageDown"), {}, "session.next"), false, "a bare PageDown scrolls");
+  assert.equal(triggers(key("s", { ctrlKey: true, shiftKey: true }), {}, "panel.sessions.toggle"), true);
+  assert.equal(triggers(key("s", { ctrlKey: true }), {}, "panel.sessions.toggle"), false);
+  // Every panel shortcut names a registered action, and each action serves one panel.
+  const ids = new Set(SHORTCUT_ACTIONS.map((action) => action.id));
+  for (const action of Object.values(PANEL_SHORTCUTS)) assert.ok(ids.has(action), action);
+  assert.equal(new Set(Object.values(PANEL_SHORTCUTS)).size, Object.keys(PANEL_SHORTCUTS).length);
+  // A new binding for one is saved, and one that takes another action's default is refused.
+  assert.deepEqual(sanitizeOverrides({ "panel.usage.toggle": "mod+alt+u" }), { "panel.usage.toggle": "Mod+Alt+U" });
+  assert.deepEqual(sanitizeOverrides({ "panel.usage.toggle": "Mod+PageDown" }), {});
+  assert.equal(findConflict({}, "panel.models.toggle", "Mod+Shift+U")?.with, "panel.usage.toggle");
+});
+
+const BROWSER_CHORDS = ["Mod+Shift+T", "Mod+Shift+N", "Mod+Shift+W", "Mod+Shift+Q", "Mod+Shift+J", "Mod+Shift+I", "Mod+Shift+C", "Mod+Shift+P", "Mod+Shift+V", "Mod+Shift+R", "Mod+Shift+Delete"];
+
+test("every built-in panel has a shortcut, and Approvals' goes to it rather than hiding it", async () => {
+  const { PANELS } = await import("../src/app/panelCatalog.ts");
+  for (const panel of PANELS) assert.ok(PANEL_SHORTCUTS[panel.id], `${panel.id} has no shortcut`);
+  assert.equal(PANEL_SHORTCUTS.approvals, "panel.approvals.focus");
+  assert.equal(triggers(key("a", { ctrlKey: true, shiftKey: true }), {}, "panel.approvals.focus"), true);
+  assert.equal(triggers(key("a", { metaKey: true, shiftKey: true }), {}, "panel.approvals.focus"), true);
+  // The scheme stays one family: Mod+Shift and a letter, none clashing with another or a reserved chord.
+  for (const action of Object.values(PANEL_SHORTCUTS)) {
+    const chord = bindingFor({}, action);
+    assert.match(chord, /^Mod\+Shift\+[A-Z]$/, action);
+    assert.equal(findConflict({}, action, chord), null, action);
+    // Not a chord browsers keep for themselves (new or reopened tab or window, private window,
+    // developer tools) or a text box's paste-as-plain-text, so it also works in a browser preview.
+    assert.ok(!BROWSER_CHORDS.includes(chord), `${action} uses ${chord}, which browsers reserve`);
+  }
 });

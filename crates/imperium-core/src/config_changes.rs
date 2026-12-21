@@ -257,6 +257,10 @@ pub(crate) fn uninstall_folder(
     std::fs::create_dir_all(&trash)
         .map_err(|error| format!("could not create {}: {error}", trash.display()))?;
     let kept = trash.join(format!("{}-{}-{folder}", unix_ms(), kind.as_str()));
+    if kind == ExtensionKind::Mod {
+        // A load later in this run no longer skips the prompt on the strength of an earlier one.
+        forget_mod_confirmations(state, name, &dir);
+    }
     move_tree(&dir, &kept)?;
     if let Some(key) = &skill_key
         && let Err(error) = crate::skill_records::take_record(state.paths(), key)
@@ -288,6 +292,17 @@ pub(crate) fn uninstall_folder(
         }
     }
     Ok((record(state, change), notes))
+}
+
+/// Forgets this run's load confirmations of the mod `name` whose folder is `dir`, by both its
+/// name and its folder's name (a trusted load reads `mods/<id>`).
+fn forget_mod_confirmations(state: &DaemonState, name: &str, dir: &Path) {
+    if !name.is_empty() {
+        crate::mod_install::forget_load_confirmed(state, name);
+    }
+    if let Some(folder) = dir.file_name() {
+        crate::mod_install::forget_load_confirmed(state, &folder.to_string_lossy());
+    }
 }
 
 /// Whether the `kind` called `name` was installed by an agent (its folder records a session).
@@ -396,6 +411,9 @@ fn undo_install(state: &DaemonState, change: &ConfigChange) -> Result<String, St
     let skill_key = (kind == ExtensionKind::Skill)
         .then(|| plugin_records::key_of(&path))
         .flatten();
+    if kind == ExtensionKind::Mod {
+        forget_mod_confirmations(state, name, &path);
+    }
     remove_tree(&path);
     if path.exists() {
         return Err(format!("could not remove {}", path.display()));
@@ -465,6 +483,10 @@ fn undo_uninstall(state: &DaemonState, change: &ConfigChange) -> Result<String, 
                 kept.display()
             ));
         }
+    }
+    if change.extension_kind.as_deref() == Some("mod") {
+        // A restored mod is loaded in the app's window only after the user confirms again.
+        forget_mod_confirmations(state, change.name.as_deref().unwrap_or_default(), &path);
     }
     move_tree(&kept, &path)?;
     if is_plugin && let Some(text) = &change.record {

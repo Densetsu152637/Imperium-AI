@@ -5,13 +5,52 @@
 //! required = weights + kv_bytes_per_token × pool_tokens + runtime_overhead
 //! ```
 
-use imperium_config::ModelLaunch;
+use imperium_config::{CpuMoeLayers, ModelLaunch};
 
 use crate::hardware::Hardware;
 use crate::scan::LocalModel;
 
 /// Compute buffers and runtime state llama.cpp needs beyond weights and KV cache.
 pub const RUNTIME_OVERHEAD_BYTES: u64 = 512 * 1024 * 1024;
+/// The fixed part of [`runtime_overhead`]: the GPU runtime's context and small buffers.
+pub const BASE_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Tokens llama.cpp computes in one step (`--ubatch-size`, its default), which sizes the logits
+/// buffer.
+const UBATCH_TOKENS: u64 = 512;
+/// Bytes of compute buffer per token of context per unit of embedding width: f32 working
+/// buffers that scale with the context (attention, the flash-attention tiles, the K and V views),
+/// counted twice to stay on the safe side.
+const CONTEXT_BUFFER_BYTES: u64 = 2 * 4;
+
+/// What llama.cpp needs beside the weights and the KV cache for a context of `context` tokens:
+/// a base, the logits of one step (`ubatch × vocabulary × 4` bytes), and buffers that grow with
+/// the context (`context × embedding × 8` bytes). It never plans below the flat
+/// [`RUNTIME_OVERHEAD_BYTES`], and is that flat figure when the header gives neither the
+/// embedding width nor the vocabulary. [`Footprint::calibrated`] corrects it per model and
+/// split from measurements.
+pub fn runtime_overhead(context: u64, embedding: Option<u64>, vocab: Option<u64>) -> u64 {
+    let Some((base, per_token)) = overhead_terms(embedding, vocab) else {
+        return RUNTIME_OVERHEAD_BYTES;
+    };
+    base.saturating_add(context.saturating_mul(per_token))
+        .max(RUNTIME_OVERHEAD_BYTES)
+}
+
+/// The two terms of [`runtime_overhead`], for a client to work it out at any context as
+/// `max(RUNTIME_OVERHEAD_BYTES, base + per_token × context)`: the base (the fixed part and the
+/// logits of one step) and the bytes each token of context adds. `None` when the header gives
+/// neither the embedding width nor the vocabulary (the overhead is then the flat figure).
+pub fn overhead_terms(embedding: Option<u64>, vocab: Option<u64>) -> Option<(u64, u64)> {
+    let (Some(embedding), Some(vocab)) = (embedding, vocab) else {
+        return None;
+    };
+    let logits = UBATCH_TOKENS.saturating_mul(vocab).saturating_mul(4);
+    Some((
+        BASE_OVERHEAD_BYTES.saturating_add(logits),
+        embedding.saturating_mul(CONTEXT_BUFFER_BYTES),
+    ))
+}
+
 /// Assumed when a header lacks what the KV estimate needs: a fifth of the weights.
 pub(crate) const UNKNOWN_KV_FRACTION: f64 = 0.2;
 /// Layers assumed for a model whose header has not been read (one not downloaded yet), so a
@@ -38,6 +77,78 @@ impl Budget {
             unified: hardware.unified_memory,
         }
     }
+
+    /// Memory `hardware` has in all, keeping `ram_headroom_bytes` of RAM for everything else:
+    /// what a model could use with nothing else loaded, for choosing what to download.
+    pub fn total(hardware: &Hardware, ram_headroom_bytes: u64) -> Self {
+        Budget {
+            vram_bytes: hardware.vram_total_bytes(),
+            ram_bytes: hardware.ram_total_bytes.saturating_sub(ram_headroom_bytes),
+            unified: hardware.unified_memory,
+        }
+    }
+}
+
+/// A mixture-of-experts model's expert tensors, and how many layers keep them in system RAM
+/// (llama.cpp's `--n-cpu-moe`, counted from the first layer). Experts are what is left of a
+/// layer that a token mostly does not use, so keeping them in RAM costs less speed than moving
+/// whole layers off the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Experts {
+    /// Expert bytes of one layer that has experts (their average over the layers).
+    pub per_layer_bytes: u64,
+    /// The first layer with experts (dense layers may come first).
+    pub first_layer: u32,
+    /// Layers with experts, from `first_layer` on.
+    pub layers: u32,
+    /// The setting: none, the fewest that fit (`auto`), or a number.
+    pub in_ram: CpuMoeLayers,
+}
+
+impl Experts {
+    /// The experts of a GGUF header's tensor table. A split model's first part lists only its
+    /// own tensors, so the layers it lists give the average and every layer from the first
+    /// with experts to the last is counted.
+    pub fn of_info(info: &crate::gguf::GgufInfo, in_ram: CpuMoeLayers) -> Self {
+        let with: Vec<(usize, u64)> = info
+            .expert_layer_bytes
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, bytes)| *bytes > 0)
+            .collect();
+        let Some(&(first, _)) = with.first() else {
+            return Experts::default();
+        };
+        let total = info
+            .block_count
+            .and_then(|layers| usize::try_from(layers).ok())
+            .unwrap_or(info.expert_layer_bytes.len())
+            .max(info.expert_layer_bytes.len());
+        let sum: u64 = with.iter().map(|(_, bytes)| bytes).sum();
+        Experts {
+            per_layer_bytes: sum / with.len() as u64,
+            first_layer: u32::try_from(first).unwrap_or(u32::MAX),
+            layers: u32::try_from(total.saturating_sub(first)).unwrap_or(u32::MAX),
+            in_ram,
+        }
+    }
+
+    /// Expert bytes of every layer.
+    pub fn total_bytes(&self) -> u64 {
+        self.per_layer_bytes.saturating_mul(u64::from(self.layers))
+    }
+
+    /// Expert bytes of the first `layers` layers, those `--n-cpu-moe <layers>` keeps in RAM.
+    pub fn bytes_in_first(&self, layers: u32) -> u64 {
+        let with = layers.saturating_sub(self.first_layer).min(self.layers);
+        self.per_layer_bytes.saturating_mul(u64::from(with))
+    }
+
+    /// The most layers it makes sense to count: through the last with experts.
+    pub fn last(&self) -> u32 {
+        self.first_layer.saturating_add(self.layers)
+    }
 }
 
 /// How a model would be loaded.
@@ -49,6 +160,8 @@ pub struct Placement {
     pub vram_bytes: u64,
     pub ram_bytes: u64,
     pub required_bytes: u64,
+    /// Layers whose experts stay in RAM (`--n-cpu-moe`); 0 for none.
+    pub cpu_moe_layers: u32,
 }
 
 /// The memory of a draft model loaded beside a model for speculative decoding. The planner does
@@ -75,6 +188,17 @@ pub struct Footprint {
     /// Compute buffers and runtime state beyond weights and KV cache: [`RUNTIME_OVERHEAD_BYTES`],
     /// moved by [`Footprint::calibrated`] when measured memory has shown the estimate off.
     pub overhead_bytes: u64,
+    /// Mixture-of-experts expert tensors and the setting that keeps some in RAM.
+    pub experts: Experts,
+}
+
+/// The size of the vision projector `model` launches with, 0 when it has none or it cannot be read.
+fn projector_bytes(model: &LocalModel) -> u64 {
+    model
+        .mmproj
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map_or(0, |meta| meta.len())
 }
 
 impl Footprint {
@@ -87,6 +211,7 @@ impl Footprint {
             // quantised file (`ncm_quant`) loads as it is stored. Never split by layer.
             let weights_factor = if shape.quant.is_some() { 1 } else { 2 };
             return Footprint {
+                experts: Experts::default(),
                 weights_bytes: model.size_bytes.saturating_mul(weights_factor),
                 kv_bytes: crate::ncm::cache_bytes(shape, u64::from(launch.pool_tokens), 4)
                     .unwrap_or(u64::MAX / 4),
@@ -115,7 +240,14 @@ impl Footprint {
                 .and_then(|layers| u32::try_from(layers).ok()),
             max_gpu_layers: launch.max_gpu_layers,
             draft: DraftMemory::default(),
-            overhead_bytes: RUNTIME_OVERHEAD_BYTES,
+            // The vision projector (`--mmproj`) loads beside the weights and is not in their size.
+            overhead_bytes: runtime_overhead(
+                u64::from(launch.pool_tokens),
+                model.info.embedding_length,
+                model.info.vocab_size,
+            )
+            .saturating_add(projector_bytes(model)),
+            experts: Experts::of_info(&model.info, launch.cpu_moe_layers),
         }
     }
 
@@ -128,6 +260,7 @@ impl Footprint {
     /// for a header without the model's shape, and an assumed layer count.
     pub fn estimate(weights_bytes: u64) -> Self {
         Footprint {
+            experts: Experts::default(),
             weights_bytes,
             kv_bytes: (weights_bytes as f64 * UNKNOWN_KV_FRACTION) as u64,
             layers: Some(ASSUMED_LAYERS),
@@ -192,6 +325,7 @@ pub fn place_on_gpu(footprint: Footprint, budget: Budget) -> Option<Placement> {
         budget.vram_bytes
     };
     (required <= room).then_some(Placement {
+        cpu_moe_layers: 0,
         gpu_layers: u32::MAX,
         all_layers_on_gpu: true,
         vram_bytes: if budget.unified { 0 } else { required },
@@ -206,6 +340,7 @@ pub fn place_on_gpu(footprint: Footprint, budget: Budget) -> Option<Placement> {
 pub fn place_on_cpu(footprint: Footprint, budget: Budget) -> Option<Placement> {
     let required = footprint.required_bytes();
     (required <= budget.ram_bytes).then_some(Placement {
+        cpu_moe_layers: 0,
         gpu_layers: 0,
         all_layers_on_gpu: false,
         vram_bytes: 0,
@@ -220,6 +355,7 @@ pub fn place(footprint: Footprint, budget: Budget) -> Option<Placement> {
     let required = footprint.required_bytes();
     if budget.unified || budget.vram_bytes == 0 {
         return (required <= budget.ram_bytes).then_some(Placement {
+            cpu_moe_layers: 0,
             gpu_layers: if budget.unified { u32::MAX } else { 0 },
             all_layers_on_gpu: budget.unified,
             vram_bytes: 0,
@@ -231,21 +367,39 @@ pub fn place(footprint: Footprint, budget: Budget) -> Option<Placement> {
         (Some(cap), Some(layers)) => cap < layers,
         _ => false,
     };
-    // A draft kept in RAM leaves the GPU's share of the requirement and takes RAM instead.
+    // A draft kept in RAM leaves the GPU's share of the requirement and takes RAM instead, and
+    // so do the experts of the layers `--n-cpu-moe` names.
     let draft_in_ram = footprint.draft.ram_bytes.min(footprint.draft.bytes);
-    let gpu_required = required - draft_in_ram;
-    if gpu_required <= budget.vram_bytes && draft_in_ram <= budget.ram_bytes && !capped {
+    let experts = footprint.experts;
+    let whole_fits = |moe: u32| {
+        let in_ram = draft_in_ram + experts.bytes_in_first(moe);
+        required - in_ram.min(required) <= budget.vram_bytes && in_ram <= budget.ram_bytes
+    };
+    let moe = match experts.in_ram {
+        _ if experts.layers == 0 => 0,
+        CpuMoeLayers::Off => 0,
+        CpuMoeLayers::Layers(layers) => layers.min(experts.last()),
+        // The fewest layers that let everything else fit the GPU; none when none does.
+        CpuMoeLayers::Auto => (0..=experts.last())
+            .find(|moe| whole_fits(*moe))
+            .unwrap_or(0),
+    };
+    let experts_in_ram = experts.bytes_in_first(moe);
+    let gpu_required = required - (draft_in_ram + experts_in_ram).min(required);
+    if whole_fits(moe) && !capped {
         return Some(Placement {
             gpu_layers: u32::MAX,
             all_layers_on_gpu: true,
             vram_bytes: gpu_required,
-            ram_bytes: draft_in_ram,
+            ram_bytes: draft_in_ram + experts_in_ram,
             required_bytes: required,
+            cpu_moe_layers: moe,
         });
     }
     // Partial offload needs a layer count to split by.
     let layers = footprint.layers?.max(1);
-    let per_layer = (footprint.weights_bytes + footprint.kv_bytes).div_ceil(u64::from(layers));
+    let per_layer = (footprint.weights_bytes.saturating_sub(experts_in_ram) + footprint.kv_bytes)
+        .div_ceil(u64::from(layers));
     // A draft on the GPU is not split: it comes off the room the main model's layers share.
     let draft_on_gpu = footprint.draft.bytes - draft_in_ram;
     let gpu_room = budget
@@ -266,13 +420,15 @@ pub fn place(footprint: Footprint, budget: Budget) -> Option<Placement> {
         } else {
             0
         }
-        + draft_in_ram;
+        + draft_in_ram
+        + experts_in_ram;
     (ram <= budget.ram_bytes && vram <= budget.vram_bytes).then_some(Placement {
         gpu_layers,
         all_layers_on_gpu: false,
         vram_bytes: vram,
         ram_bytes: ram,
         required_bytes: required,
+        cpu_moe_layers: moe,
     })
 }
 
@@ -354,6 +510,7 @@ mod tests {
         // Needs 5 GiB of VRAM and nothing else.
         let place = |left: Budget| {
             (left.vram_bytes >= 5 * GIB).then_some(Placement {
+                cpu_moe_layers: 0,
                 gpu_layers: u32::MAX,
                 all_layers_on_gpu: true,
                 vram_bytes: 5 * GIB,
@@ -397,6 +554,7 @@ mod tests {
     /// A 32-layer model with 4 GiB of weights and 1 GiB of KV cache.
     fn footprint() -> Footprint {
         Footprint {
+            experts: crate::planner::Experts::default(),
             weights_bytes: 4 * GIB,
             kv_bytes: GIB,
             layers: Some(32),
@@ -404,6 +562,172 @@ mod tests {
             draft: DraftMemory::default(),
             overhead_bytes: RUNTIME_OVERHEAD_BYTES,
         }
+    }
+
+    #[test]
+    fn the_runtime_overhead_grows_with_the_context_and_never_falls_below_the_flat_figure() {
+        // Without the embedding width or the vocabulary: the flat figure.
+        assert_eq!(
+            runtime_overhead(131_072, None, Some(1)),
+            RUNTIME_OVERHEAD_BYTES
+        );
+        assert_eq!(
+            runtime_overhead(131_072, Some(4096), None),
+            RUNTIME_OVERHEAD_BYTES
+        );
+        // A small context of a small model: the flat figure is the floor.
+        assert_eq!(
+            runtime_overhead(1024, Some(1024), Some(32_000)),
+            RUNTIME_OVERHEAD_BYTES
+        );
+        // An 8B model (4096 wide, 128K vocabulary): 256 MiB, 250 MiB of logits, and 8 bytes per
+        // token per width unit of context.
+        let at = |context| runtime_overhead(context, Some(4096), Some(128_256));
+        assert_eq!(
+            at(32_768),
+            BASE_OVERHEAD_BYTES + 512 * 128_256 * 4 + 32_768 * 4096 * 8
+        );
+        assert!(
+            at(131_072) > 4 * at(32_768) / 2,
+            "it grows with the context"
+        );
+        // And a model's footprint takes it at its pool.
+        let mut model = crate::scan::LocalModel {
+            id: "m".into(),
+            path: "m.gguf".into(),
+            parts: 1,
+            size_bytes: 4 * GIB,
+            info: crate::gguf::GgufInfo {
+                block_count: Some(32),
+                embedding_length: Some(4096),
+                head_count: Some(32),
+                head_count_kv: Some(8),
+                vocab_size: Some(128_256),
+                ..crate::gguf::GgufInfo::default()
+            },
+            mmproj: None,
+            repo: None,
+            format: crate::scan::Format::Gguf,
+        };
+        let launch = |pool_tokens| launch(1, pool_tokens, "f16", "f16");
+        assert_eq!(
+            Footprint::of(&model, &launch(32_768)).overhead_bytes,
+            at(32_768)
+        );
+        model.info.vocab_size = None;
+        assert_eq!(
+            Footprint::of(&model, &launch(32_768)).overhead_bytes,
+            RUNTIME_OVERHEAD_BYTES
+        );
+    }
+
+    #[test]
+    fn a_vision_projector_adds_its_size_to_the_footprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let projector = dir.path().join("mmproj-m-BF16.gguf");
+        std::fs::File::create(&projector)
+            .unwrap()
+            .set_len(900 << 20)
+            .unwrap();
+        let mut model = crate::scan::LocalModel {
+            id: "m".into(),
+            path: "m.gguf".into(),
+            parts: 1,
+            size_bytes: 4 * GIB,
+            info: crate::gguf::GgufInfo {
+                block_count: Some(32),
+                embedding_length: Some(4096),
+                head_count: Some(32),
+                head_count_kv: Some(8),
+                ..crate::gguf::GgufInfo::default()
+            },
+            mmproj: None,
+            repo: None,
+            format: crate::scan::Format::Gguf,
+        };
+        let launch = launch(1, 8192, "f16", "f16");
+        let plain = Footprint::of(&model, &launch);
+        model.mmproj = Some(projector);
+        let seeing = Footprint::of(&model, &launch);
+        assert_eq!(seeing.overhead_bytes, plain.overhead_bytes + (900 << 20));
+        assert_eq!(seeing.weights_bytes, plain.weights_bytes);
+        // One that is gone adds nothing.
+        model.mmproj = Some(dir.path().join("gone.gguf"));
+        assert_eq!(Footprint::of(&model, &launch), plain);
+    }
+
+    #[test]
+    fn the_overhead_terms_reproduce_the_runtime_overhead() {
+        let (embedding, vocab) = (Some(2048), Some(151_936));
+        let (base, per_token) = overhead_terms(embedding, vocab).unwrap();
+        for context in [4096, 65_536] {
+            assert_eq!(
+                (base + per_token * context).max(RUNTIME_OVERHEAD_BYTES),
+                runtime_overhead(context, embedding, vocab),
+                "{context}"
+            );
+        }
+        assert_eq!(overhead_terms(Some(2048), None), None);
+    }
+
+    #[test]
+    fn experts_kept_in_ram_free_the_gpu_for_the_rest() {
+        // 4 GiB of weights, 3 GiB of them experts over 32 layers (96 MiB a layer); a 4 GiB GPU
+        // cannot take 5.5 GiB whole.
+        let moe = |in_ram| Footprint {
+            experts: Experts {
+                per_layer_bytes: 3 * GIB / 32,
+                first_layer: 0,
+                layers: 32,
+                in_ram,
+            },
+            ..footprint()
+        };
+        let budget = Budget {
+            vram_bytes: 4 * GIB,
+            ram_bytes: 16 * GIB,
+            unified: false,
+        };
+        let off = place(moe(CpuMoeLayers::Off), budget).unwrap();
+        assert!(!off.all_layers_on_gpu);
+        assert_eq!(off.cpu_moe_layers, 0);
+        // Auto: the fewest layers whose experts leave 4 GiB for the rest. 5.5 GiB needs 1.5 GiB
+        // off the GPU: 16 layers of 96 MiB.
+        let auto = place(moe(CpuMoeLayers::Auto), budget).unwrap();
+        assert!(auto.all_layers_on_gpu);
+        assert_eq!(auto.cpu_moe_layers, 16);
+        assert_eq!(auto.ram_bytes, 16 * (3 * GIB / 32));
+        assert_eq!(auto.vram_bytes + auto.ram_bytes, auto.required_bytes);
+        // A number is taken as given, and capped to the layers there are.
+        let all = place(moe(CpuMoeLayers::Layers(99)), budget).unwrap();
+        assert_eq!(all.cpu_moe_layers, 32);
+        assert_eq!(all.ram_bytes, 3 * GIB);
+        // Too little RAM for the experts (or for layers): nothing fits.
+        let tight = Budget {
+            ram_bytes: GIB,
+            ..budget
+        };
+        assert_eq!(place(moe(CpuMoeLayers::Auto), tight), None);
+        // A dense model ignores the setting.
+        let dense = Footprint {
+            experts: Experts {
+                in_ram: CpuMoeLayers::Auto,
+                ..Experts::default()
+            },
+            ..footprint()
+        };
+        assert_eq!(place(dense, budget).unwrap().cpu_moe_layers, 0);
+        // Experts counted from the first layer: dense leading layers hold none.
+        let leading = Experts {
+            per_layer_bytes: 10,
+            first_layer: 3,
+            layers: 5,
+            in_ram: CpuMoeLayers::Off,
+        };
+        assert_eq!(leading.bytes_in_first(2), 0);
+        assert_eq!(leading.bytes_in_first(5), 20);
+        assert_eq!(leading.bytes_in_first(100), 50);
+        assert_eq!(leading.last(), 8);
     }
 
     #[test]
@@ -590,10 +914,13 @@ mod tests {
 
     fn launch(slots: u32, pool_tokens: u32, k: &str, v: &str) -> ModelLaunch {
         ModelLaunch {
+            cpu_moe_layers: Default::default(),
+            moe_context_policy: Default::default(),
             context: 4096,
             context_auto: false,
             pool_tokens,
             pool_fixed: true,
+            pool_start_auto: false,
             pool_clamped: false,
             pool_max: pool_tokens,
             slots,

@@ -1,0 +1,66 @@
+/* A stand-in for the glass tokens and `glass.css` of the UI plan (UIX/1 writes the real ones), so
+   `transparency.ts` is proven before the app has glass: translucent tints and a blur in glass
+   mode; opaque surfaces and no blur under `data-transparency="reduced"` and forced colours. */
+
+:root {
+  --surface: rgb(16 28 58);
+  --surface-raised: rgb(22 38 76);
+  --surface-overlay: rgb(28 46 90);
+  --glass-0: rgb(16 28 58 / 55%);
+  --glass-1: rgb(16 28 58 / 68%);
+  --glass-2: rgb(22 38 76 / 78%);
+  --glass-2-float: rgb(22 38 76 / 94%);
+  --glass-3: color-mix(in srgb, rgb(28 46 90) 82%, transparent);
+  --glass-blur-3: 36px;
+}
+
+:root[data-transparency="reduced"] {
+  --glass-0: var(--surface);
+  --glass-1: var(--surface);
+  --glass-2: var(--surface-raised);
+  --glass-2-float: var(--surface-raised);
+  --glass-3: var(--surface-overlay);
+  --glass-blur-3: 0px;
+}
+
+.fixture-pane {
+  background-color: var(--glass-1);
+}
+
+.fixture-card {
+  background-color: var(--glass-2);
+}
+
+.fixture-dialog {
+  background-color: var(--glass-3);
+  -webkit-backdrop-filter: blur(var(--glass-blur-3));
+  backdrop-filter: blur(var(--glass-blur-3));
+}
+
+.fixture-dialog::before {
+  content: "";
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+:root[data-transparency="reduced"] .fixture-dialog,
+:root[data-transparency="reduced"] .fixture-dialog::before {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+@media (forced-colors: active) {
+  :root {
+    --glass-0: var(--surface);
+    --glass-1: var(--surface);
+    --glass-2: var(--surface-raised);
+    --glass-2-float: var(--surface-raised);
+    --glass-3: var(--surface-overlay);
+  }
+
+  .fixture-dialog,
+  .fixture-dialog::before {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}

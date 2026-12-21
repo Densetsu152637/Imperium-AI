@@ -489,89 +489,103 @@ impl Default for SystemRunner {
 
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[String], on_line: &mut dyn FnMut(&str)) -> RunResult {
-        let Ok((mut reader, writer)) = std::io::pipe() else {
-            return RunResult::Failed("could not read the command's output".into());
-        };
-        let Ok(errors) = writer.try_clone() else {
-            return RunResult::Failed("could not read the command's output".into());
-        };
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(writer))
-            .stderr(Stdio::from(errors));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
+        run_piped(program, args, &|_| {}, self.timeout, on_line)
+    }
+}
+
+/// Runs `program` without a shell with its output (both streams, merged) handed to `on_line`,
+/// killing it after `timeout`. `configure` sets anything else on the command (an environment, a
+/// working folder) before it starts; the standard streams are set here.
+pub(crate) fn run_piped(
+    program: &str,
+    args: &[String],
+    configure: &dyn Fn(&mut Command),
+    timeout: Duration,
+    on_line: &mut dyn FnMut(&str),
+) -> RunResult {
+    let Ok((mut reader, writer)) = std::io::pipe() else {
+        return RunResult::Failed("could not read the command's output".into());
+    };
+    let Ok(errors) = writer.try_clone() else {
+        return RunResult::Failed("could not read the command's output".into());
+    };
+    let mut command = Command::new(program);
+    command.args(args);
+    configure(&mut command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(errors));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let spawned = command.spawn();
+    // The pipe's write ends live in `command`; the reader sees the end only when they close.
+    drop(command);
+    let child = match spawned {
+        Ok(child) => Arc::new(Mutex::new(child)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return RunResult::Missing;
         }
-        let spawned = command.spawn();
-        // The pipe's write ends live in `command`; the reader sees the end only when they close.
-        drop(command);
-        let child = match spawned {
-            Ok(child) => Arc::new(Mutex::new(child)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return RunResult::Missing;
-            }
-            Err(error) => return RunResult::Failed(format!("could not start: {error}")),
-        };
-        // A watchdog kills the command at the deadline, which also ends the output.
-        let done = Arc::new(AtomicBool::new(false));
-        let timed_out = Arc::new(AtomicBool::new(false));
-        {
-            let (child, done, timed_out) = (child.clone(), done.clone(), timed_out.clone());
-            let (started, timeout) = (Instant::now(), self.timeout);
-            std::thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    if started.elapsed() >= timeout {
-                        timed_out.store(true, Ordering::SeqCst);
-                        let _ = child.lock().unwrap_or_else(PoisonError::into_inner).kill();
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+        Err(error) => return RunResult::Failed(format!("could not start: {error}")),
+    };
+    // A watchdog kills the command at the deadline, which also ends the output.
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    {
+        let (child, done, timed_out) = (child.clone(), done.clone(), timed_out.clone());
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                if started.elapsed() >= timeout {
+                    timed_out.store(true, Ordering::SeqCst);
+                    let _ = child.lock().unwrap_or_else(PoisonError::into_inner).kill();
+                    return;
                 }
-            });
-        }
-        let mut pending = Vec::new();
-        let mut buffer = [0u8; 8192];
-        while let Ok(read) = reader.read(&mut buffer) {
-            if read == 0 {
-                break;
+                std::thread::sleep(Duration::from_millis(50));
             }
-            for &byte in &buffer[..read] {
-                // Progress bars redraw with a carriage return; each redraw is a line.
-                if byte == b'\n' || byte == b'\r' {
-                    emit(&mut pending, on_line);
-                } else if pending.len() < MAX_LINE * 4 {
-                    pending.push(byte);
-                }
+        });
+    }
+    let mut pending = Vec::new();
+    let mut buffer = [0u8; 8192];
+    while let Ok(read) = reader.read(&mut buffer) {
+        if read == 0 {
+            break;
+        }
+        for &byte in &buffer[..read] {
+            // Progress bars redraw with a carriage return; each redraw is a line.
+            if byte == b'\n' || byte == b'\r' {
+                emit(&mut pending, on_line);
+            } else if pending.len() < MAX_LINE * 4 {
+                pending.push(byte);
             }
         }
-        emit(&mut pending, on_line);
-        let status = loop {
-            let polled = child
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .try_wait();
-            match polled {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(error) => {
-                    done.store(true, Ordering::SeqCst);
-                    return RunResult::Failed(error.to_string());
-                }
+    }
+    emit(&mut pending, on_line);
+    let status = loop {
+        let polled = child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_wait();
+        match polled {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                done.store(true, Ordering::SeqCst);
+                return RunResult::Failed(error.to_string());
             }
-        };
-        done.store(true, Ordering::SeqCst);
-        if timed_out.load(Ordering::SeqCst) {
-            return RunResult::Failed(format!("timed out after {:?}", self.timeout));
         }
-        if status.success() {
-            RunResult::Ok
-        } else {
-            RunResult::Failed(format!("exited with {status}"))
-        }
+    };
+    done.store(true, Ordering::SeqCst);
+    if timed_out.load(Ordering::SeqCst) {
+        return RunResult::Failed(format!("timed out after {timeout:?}"));
+    }
+    if status.success() {
+        RunResult::Ok
+    } else {
+        RunResult::Failed(format!("exited with {status}"))
     }
 }
 

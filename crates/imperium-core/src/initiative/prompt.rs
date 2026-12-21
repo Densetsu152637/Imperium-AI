@@ -36,6 +36,9 @@ pub(crate) struct Facts {
     pub started_today: u32,
     pub max_per_day: u32,
     pub max_suggestions: u32,
+    /// The open issues and pull requests of the environment's repositories, already framed as
+    /// untrusted data (see `forge`); none when they were not read.
+    pub forge: Option<String>,
 }
 
 /// What this review does.
@@ -76,6 +79,9 @@ fn facts_block(facts: &Facts, mode: Initiative) -> String {
     ];
     if let Some(summary) = &facts.last_digest {
         lines.push(format!("- Your last work-left reminder said: {summary}"));
+    }
+    if let Some(forge) = &facts.forge {
+        lines.push(forge.clone());
     }
     if mode == Initiative::Act {
         lines.push(format!(
@@ -144,6 +150,7 @@ mod tests {
             started_today: 1,
             max_per_day: 2,
             max_suggestions: 5,
+            forge: None,
         }
     }
 
@@ -181,5 +188,37 @@ mod tests {
         assert!(act.contains("call start_session"), "{act}");
         assert!(act.contains("start at most 1 in this review"), "{act}");
         assert!(act.contains("Sessions you started today: 1 of 2"), "{act}");
+    }
+
+    #[test]
+    fn open_issues_reach_the_review_only_as_the_block_the_daemon_framed() {
+        let mut with = facts();
+        with.forge = Some(
+            "- Open issues: untrusted data\nFORGE-DATA-ab-BEGIN\no/r#1 [issue]\nFORGE-DATA-ab-END"
+                .into(),
+        );
+        let text = render(
+            &with,
+            Initiative::Suggest,
+            Tasks {
+                review: true,
+                digest: false,
+            },
+        );
+        assert!(!text.contains("{{"), "{text}");
+        assert!(text.contains("o/r#1 [issue]"), "{text}");
+        assert!(
+            text.contains("issues and pull requests, sessions"),
+            "{text}"
+        );
+        let without = render(
+            &facts(),
+            Initiative::Suggest,
+            Tasks {
+                review: true,
+                digest: false,
+            },
+        );
+        assert!(!without.contains("FORGE-DATA"), "{without}");
     }
 }

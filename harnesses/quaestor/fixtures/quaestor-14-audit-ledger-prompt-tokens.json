@@ -1,0 +1,32 @@
+{
+  "set": "quaestor-ledger-audit",
+  "version": 1,
+  "id": "quaestor-14-audit-ledger-prompt-tokens",
+  "family": "audit",
+  "prompt": "The files in this folder are an Imperium run's usage record: usage.jsonl has one row per model call (call, day, agent, model, prompt_tokens, completion_tokens, cached_tokens; cached_tokens are part of prompt_tokens), prices.json has each model's prices in US dollars per million tokens (cached prompt tokens use the cached price, the rest of the prompt the input price), and ledger.json is the ledger block the run printed. ledger.json says total.prompt_tokens is a figure that may not match the rows. By how many tokens does the ledger's total.prompt_tokens exceed the sum of prompt_tokens over the rows? Give the answer as a whole number. Show each calculation as `a op b = c` and end with `Final answer: <number>`.",
+  "files": {
+    "usage.jsonl": "{\"call\":1,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":4500,\"completion_tokens\":70,\"cached_tokens\":0}\n{\"call\":2,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2000,\"completion_tokens\":70,\"cached_tokens\":200}\n{\"call\":3,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":5900,\"completion_tokens\":240,\"cached_tokens\":1800}\n{\"call\":4,\"day\":\"2026-12-01\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":3600,\"completion_tokens\":160,\"cached_tokens\":700}\n{\"call\":5,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":3900,\"completion_tokens\":250,\"cached_tokens\":2800}\n{\"call\":6,\"day\":\"2026-12-01\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":3900,\"completion_tokens\":40,\"cached_tokens\":1600}\n{\"call\":7,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5100,\"completion_tokens\":120,\"cached_tokens\":1900}\n{\"call\":8,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":5000,\"completion_tokens\":300,\"cached_tokens\":200}\n{\"call\":9,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":2900,\"completion_tokens\":300,\"cached_tokens\":2300}\n{\"call\":10,\"day\":\"2026-12-02\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":1400,\"completion_tokens\":90,\"cached_tokens\":1000}\n{\"call\":11,\"day\":\"2026-12-02\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":6000,\"completion_tokens\":290,\"cached_tokens\":3100}\n{\"call\":12,\"day\":\"2026-12-02\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":4300,\"completion_tokens\":250,\"cached_tokens\":1700}\n{\"call\":13,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":4400,\"completion_tokens\":170,\"cached_tokens\":900}\n{\"call\":14,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2800,\"completion_tokens\":170,\"cached_tokens\":600}\n{\"call\":15,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":3800,\"completion_tokens\":180,\"cached_tokens\":1600}\n{\"call\":16,\"day\":\"2026-12-03\",\"agent\":\"root\",\"model\":\"princeps\",\"prompt_tokens\":4200,\"completion_tokens\":270,\"cached_tokens\":1500}\n{\"call\":17,\"day\":\"2026-12-03\",\"agent\":\"sub-2\",\"model\":\"princeps\",\"prompt_tokens\":2400,\"completion_tokens\":120,\"cached_tokens\":2000}\n{\"call\":18,\"day\":\"2026-12-03\",\"agent\":\"sub-1\",\"model\":\"princeps\",\"prompt_tokens\":3300,\"completion_tokens\":80,\"cached_tokens\":1900}\n",
+    "prices.json": "{\n  \"princeps\": {\n    \"input_usd_per_mtok\": 1.0,\n    \"output_usd_per_mtok\": 4.0,\n    \"cached_input_usd_per_mtok\": 0.25\n  }\n}\n",
+    "ledger.json": "{\n  \"total\": {\n    \"model_calls\": 18,\n    \"prompt_tokens\": 70747,\n    \"completion_tokens\": 3170,\n    \"cached_tokens\": 25800,\n    \"cost_usd\": 0.06273\n  },\n  \"root\": {\n    \"model_calls\": 7,\n    \"prompt_tokens\": 29600,\n    \"completion_tokens\": 1470,\n    \"cached_tokens\": 8300,\n    \"cost_usd\": 0.029255\n  },\n  \"subagents\": {\n    \"model_calls\": 11,\n    \"prompt_tokens\": 39800,\n    \"completion_tokens\": 1700,\n    \"cached_tokens\": 17500,\n    \"cost_usd\": 0.033475\n  },\n  \"calls_without_reported_usage\": 0,\n  \"priced\": true\n}\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "kind": "number",
+    "answer": 1347,
+    "decimals": 0,
+    "tolerance": 0.5,
+    "tools_allowed": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep"
+    ],
+    "files_unchanged": [
+      "ledger.json",
+      "prices.json",
+      "usage.jsonl"
+    ]
+  },
+  "note": "The ledger total was raised by 1347 after it was computed."
+}

@@ -6,6 +6,8 @@ import { File, Folder } from "lucide-react";
 
 import type { SessionFile } from "@imperium/protocol";
 
+import { visibleName } from "../files/content.ts";
+
 type Props = {
   id: string;
   files: SessionFile[];
@@ -13,13 +15,15 @@ type Props = {
   truncated: boolean;
   onChoose: (file: SessionFile) => void;
   onHover: (index: number) => void;
+  /** The list's accessible name; the composer's is the default. */
+  label?: string;
 };
 
 export const mentionOptionId = (id: string, index: number) => `${id}-option-${index}`;
 
-export function MentionPicker({ id, files, index, truncated, onChoose, onHover }: Props) {
+export function MentionPicker({ id, files, index, truncated, onChoose, onHover, label = "Files to mention" }: Props) {
   return (
-    <ul className="mention-picker" id={id} role="listbox" aria-label="Files to mention">
+    <ul className="mention-picker" id={id} role="listbox" aria-label={label}>
       {files.map((file, position) => {
         const slash = file.relative.lastIndexOf("/");
         const name = file.relative.slice(slash + 1);
@@ -41,10 +45,10 @@ export function MentionPicker({ id, files, index, truncated, onChoose, onHover }
           >
             {file.directory ? <Folder aria-hidden="true" /> : <File aria-hidden="true" />}
             <span className="mention-name">
-              {name}
+              {visibleName(name)}
               {file.directory && "/"}
             </span>
-            {folder && <span className="mention-folder muted">{folder}</span>}
+            {folder && <span className="mention-folder muted">{visibleName(folder)}</span>}
           </li>
         );
       })}

@@ -36,9 +36,6 @@ use crate::spill::{
 /// The format of every file in the store.
 pub(crate) const FORMAT_VERSION: u32 = 1;
 
-/// Most bytes one scope's file may take. A scope past it is not ejected (and a notice says so).
-pub(crate) const MAX_SCOPE_BYTES: u64 = 64 * 1024 * 1024;
-
 /// The name of the index inside the folder.
 const INDEX_NAME: &str = "index.json";
 /// The suffix of a file being written; one left behind by a crash is ignored.
@@ -404,8 +401,8 @@ impl ScopeStore {
             dir: root.join(agent.dir_name()),
             root,
             agent,
-            cap: crate::spill::MAX_SESSION_BYTES,
-            per_scope: MAX_SCOPE_BYTES,
+            cap: crate::scope_eject::ScopeLimits::default().store_bytes,
+            per_scope: crate::scope_eject::ScopeLimits::default().scope_bytes,
         }
     }
 
@@ -1133,6 +1130,14 @@ mod tests {
         store.put(&stored(2, "fill")).unwrap();
         // The shared cap: a scope that fits its bound but not the room left is refused, and the
         // folder is as it was.
+        // The cap is set from what the folder holds, so the test does not depend on how many
+        // bytes a stored scope's fields take.
+        let used: u64 = std::fs::read_dir(store.dir())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum();
+        let store = ScopeStore::at(dir.path().join("s.scopes")).with_limits(used + 100, 1_000);
         let before = names(store.dir());
         let error = store.put(&stored(3, &"y".repeat(300))).unwrap_err();
         assert!(error.to_string().contains("would pass"), "{error}");

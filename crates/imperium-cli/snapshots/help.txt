@@ -4,36 +4,40 @@ Command-line client for the Imperium daemon
 Usage: imperium [OPTIONS] <COMMAND>
 
 Commands:
-  ping        Check that imperium-core is running and measure a round trip
-  chat        Chat with an agent in an environment or a project folder
-  session     Manage sessions (also `sessions`)
-  config      Inspect configuration
-  mods        Install and update UI mods, asking you to approve the permissions they request
-  plugin      Plugin marketplaces and plugins: browse, install, update, and turn them on or off. Approving a plugin that runs code (hooks or servers) happens only in the desktop app
-  secret      Manage secrets in the OS keychain (an encrypted file where there is none)
-  models      Local models: the configured model folders, and downloads from Hugging Face
-  memory      Your global memories. (An environment's notes are its Memory.md.)
-  api         The OpenAI-compatible API other tools use your models through
-  phone       Paired phones
-  cloud       Imperium Cloud: one key and one prepaid balance for hosted models (optional)
-  remote      Remote hosts over SSH
-  daemon      The daemon itself
-  limits      Resource caps on every process Imperium starts
-  env         Environments: named sets of folders sessions work in
-  workspaces  Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
-  project     Project agents
-  approvals   Requests from unattended work (such as auto-fix pushes) waiting for a yes or no
-  pr          Pull requests bound to sessions: what the desktop's pull-request card shows
-  schedule    Scheduled tasks the daemon runs
-  workflow    Workflow packs and context retrieval
-  pack        Policy pack updates: fetch a pack from a source you added, read what changed in plain words, and accept or reject it. Nothing is applied until you accept
-  runtime     Inference runtimes
-  mcp-serve   Serve the Claude harness: an MCP server on standard input and output that lets an external agent such as Claude Code start sessions, follow them and answer their permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it serves Imperium's own tools instead (files, search, web, memory), each run in an Imperium session under the user's permission rules
-  mcp         Remote MCP servers that use OAuth: sign in and out
-  agents      Named agents: subagents defined by Markdown files that the root agent can delegate to
-  run         Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
-  resources   CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
-  help        Print this message or the help of the given subcommand(s)
+  ping         Check that imperium-core is running and measure a round trip
+  chat         Chat with an agent in an environment or a project folder
+  session      Manage sessions (also `sessions`)
+  config       Inspect configuration
+  mods         Install and update UI mods, asking you to approve the permissions they request
+  plugin       Plugin marketplaces and plugins: browse, install, update, and turn them on or off. Approving a plugin that runs code (hooks or servers) happens only in the desktop app
+  secret       Manage secrets in the OS keychain (an encrypted file where there is none)
+  models       Local models: the configured model folders, and downloads from Hugging Face
+  memory       Your global memories. (An environment's notes are its Memory.md.)
+  api          The OpenAI-compatible API other tools use your models through
+  phone        Paired phones
+  cloud        Imperium Cloud: one key and one prepaid balance for hosted models (optional)
+  remote       Remote hosts: over SSH, or a server's TLS listener
+  server       The server package: facts about this machine's server daemon
+  daemon       The daemon itself
+  limits       Resource caps on every process Imperium starts
+  permissions  What agents may do without asking: how saved permission rules convert to Claude Code's rule lists
+  sandbox      The throwaway sandbox: run one command in a disposable copy of a folder
+  env          Environments: named sets of folders sessions work in
+  workspaces   Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
+  project      Project agents
+  approvals    Requests from unattended work (such as auto-fix pushes) waiting for a yes or no
+  pr           Pull requests bound to sessions: what the desktop's pull-request card shows
+  schedule     Scheduled tasks the daemon runs
+  workflow     Workflow packs and context retrieval
+  pack         Policy pack updates: fetch a pack from a source you added, read what changed in plain words, and accept or reject it. Nothing is applied until you accept
+  runtime      Inference runtimes
+  mcp-serve    Serve the Claude harness: an MCP server on standard input and output that lets an external agent such as Claude Code start sessions, follow them and answer their permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it serves Imperium's own tools instead (files, search, web, memory), each run in an Imperium session under the user's permission rules
+  mcp          Remote MCP servers that use OAuth: sign in and out
+  agents       Named agents: subagents defined by Markdown files that the root agent can delegate to
+  harness      Ratio harnesses: list the packages and profiles a session can run, check one, or run its tests. Read-only: packages are files under your configuration's harnesses folder
+  run          Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
+  resources    CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
+  help         Print this message or the help of the given subcommand(s)
 
 Options:
       --remote <REMOTE>
@@ -495,9 +499,9 @@ Commands:
   marketplace  Marketplaces: catalogues of plugins (Anthropic's official one is built in)
   browse       List the plugins the marketplaces offer, optionally narrowed by words matched against name, description, keywords, tags and category
   inspect      Show what a plugin would run, where it comes from and its content hash, without installing it. Nothing in the plugin runs
-  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
   update       Update an installed plugin from the marketplace it came from. Prints what the new version would run and asks before replacing it. An update is withheld again until it is approved in the desktop app
-  enable       Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+  enable       Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
   disable      Turn a plugin off. Its approval is kept
   uninstall    Remove a plugin. Its folder is kept in the daemon's config-trash, and `imperium config undo` restores it
   list         List the installed plugins, whether each is on, and why a withheld one is withheld
@@ -667,7 +671,7 @@ Options:
           Print help
 
 ===== imperium plugin install =====
-Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
 
 Usage: imperium plugin install [OPTIONS] <ID>
 
@@ -714,7 +718,7 @@ Options:
           Print help
 
 ===== imperium plugin enable =====
-Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
 
 Usage: imperium plugin enable [OPTIONS] <NAME>
 
@@ -889,9 +893,9 @@ Commands:
   marketplace  Marketplaces: catalogues of plugins (Anthropic's official one is built in)
   browse       List the plugins the marketplaces offer, optionally narrowed by words matched against name, description, keywords, tags and category
   inspect      Show what a plugin would run, where it comes from and its content hash, without installing it. Nothing in the plugin runs
-  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
   update       Update an installed plugin from the marketplace it came from. Prints what the new version would run and asks before replacing it. An update is withheld again until it is approved in the desktop app
-  enable       Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+  enable       Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
   disable      Turn a plugin off. Its approval is kept
   uninstall    Remove a plugin. Its folder is kept in the daemon's config-trash, and `imperium config undo` restores it
   list         List the installed plugins, whether each is on, and why a withheld one is withheld
@@ -941,7 +945,7 @@ Show what a plugin would run, where it comes from and its content hash, without 
 Usage: imperium plugin help inspect
 
 ===== imperium plugin help install =====
-Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
 
 Usage: imperium plugin help install
 
@@ -951,7 +955,7 @@ Update an installed plugin from the marketplace it came from. Prints what the ne
 Usage: imperium plugin help update
 
 ===== imperium plugin help enable =====
-Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
 
 Usage: imperium plugin help enable
 
@@ -1742,6 +1746,9 @@ Show a one-time code for pairing a phone
 Usage: imperium phone pair [OPTIONS]
 
 Options:
+      --new-certificate
+          Make a new key and certificate for the phone listener first (phone.allow_lan): every paired phone must pair again
+
       --remote <REMOTE>
           Talk to a remote daemon connected with `imperium remote connect`
 
@@ -1924,12 +1931,15 @@ Print this message or the help of the given subcommand(s)
 Usage: imperium cloud help help
 
 ===== imperium remote =====
-Remote hosts over SSH
+Remote hosts: over SSH, or a server's TLS listener
 
 Usage: imperium remote [OPTIONS] <COMMAND>
 
 Commands:
   connect  Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
+  add      Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+  list     List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+  remove   Forget a TLS remote and its stored token
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1961,6 +1971,59 @@ Options:
       --socket
           Forward the daemon's local socket (needs `daemon.socket` on the host and a Unix machine here) instead of its TCP port
 
+      --server-dir <SERVER_DIR>
+          The host folder a server's socket is mounted in (an absolute path): reads its `endpoint.json` with `cat` and forwards its `daemon.sock`. Nothing is started on the host and `imperium` need not be installed there. Needs --socket
+
+  -h, --help
+          Print help
+
+===== imperium remote add =====
+Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+
+Usage: imperium remote add [OPTIONS] <NAME> <URL>
+
+Arguments:
+  <NAME>
+          Name used with --remote: lower case letters, digits, - and _
+
+  <URL>
+          The listener's address, `wss://host:port` (`imperium server info` on the server prints it). There is no plain-text remote
+
+Options:
+      --pin <PIN>
+          The server certificate's pin, `sha256/<base64>`, as `imperium server info` prints it. Required for a self-signed certificate (the default one): the connection is then trusted only if the server's key matches. Without it, the certificate must be one this machine's certificate roots trust. A pin is never learned on first use
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium remote list =====
+List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+
+Usage: imperium remote list [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium remote remove =====
+Forget a TLS remote and its stored token
+
+Usage: imperium remote remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          The remote's name
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
   -h, --help
           Print help
 
@@ -1971,6 +2034,9 @@ Usage: imperium remote help [COMMAND]
 
 Commands:
   connect  Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
+  add      Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+  list     List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+  remove   Forget a TLS remote and its stored token
   help     Print this message or the help of the given subcommand(s)
 
 ===== imperium remote help connect =====
@@ -1978,10 +2044,72 @@ Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl
 
 Usage: imperium remote help connect
 
+===== imperium remote help add =====
+Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+
+Usage: imperium remote help add
+
+===== imperium remote help list =====
+List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+
+Usage: imperium remote help list
+
+===== imperium remote help remove =====
+Forget a TLS remote and its stored token
+
+Usage: imperium remote help remove
+
 ===== imperium remote help help =====
 Print this message or the help of the given subcommand(s)
 
 Usage: imperium remote help help
+
+===== imperium server =====
+The server package: facts about this machine's server daemon
+
+Usage: imperium server [OPTIONS] <COMMAND>
+
+Commands:
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium server info =====
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+
+Usage: imperium server info [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium server help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium server help [COMMAND]
+
+Commands:
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+  help  Print this message or the help of the given subcommand(s)
+
+===== imperium server help info =====
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+
+Usage: imperium server help info
+
+===== imperium server help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium server help help
 
 ===== imperium daemon =====
 The daemon itself
@@ -2159,6 +2287,180 @@ Usage: imperium limits help status
 Print this message or the help of the given subcommand(s)
 
 Usage: imperium limits help help
+
+===== imperium permissions =====
+What agents may do without asking: how saved permission rules convert to Claude Code's rule lists
+
+Usage: imperium permissions [OPTIONS] <COMMAND>
+
+Commands:
+  migrate  Show how your saved permission rules convert to Claude Code's allow, ask and deny lists, which allow rules are held for review, what each repository's files add, and every change to what runs unasked. Reads your configuration and writes nothing
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium permissions migrate =====
+Show how your saved permission rules convert to Claude Code's allow, ask and deny lists, which allow rules are held for review, what each repository's files add, and every change to what runs unasked. Reads your configuration and writes nothing
+
+Usage: imperium permissions migrate [OPTIONS]
+
+Options:
+      --dry-run
+          Print the report without writing anything
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium permissions help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium permissions help [COMMAND]
+
+Commands:
+  migrate  Show how your saved permission rules convert to Claude Code's allow, ask and deny lists, which allow rules are held for review, what each repository's files add, and every change to what runs unasked. Reads your configuration and writes nothing
+  help     Print this message or the help of the given subcommand(s)
+
+===== imperium permissions help migrate =====
+Show how your saved permission rules convert to Claude Code's allow, ask and deny lists, which allow rules are held for review, what each repository's files add, and every change to what runs unasked. Reads your configuration and writes nothing
+
+Usage: imperium permissions help migrate
+
+===== imperium permissions help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium permissions help help
+
+===== imperium sandbox =====
+The throwaway sandbox: run one command in a disposable copy of a folder
+
+Usage: imperium sandbox [OPTIONS] <COMMAND>
+
+Commands:
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  status  Which sandbox backend this machine has, and why not when it has none
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium sandbox exec =====
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+
+Usage: imperium sandbox exec [OPTIONS] -- <COMMAND>...
+
+Arguments:
+  <COMMAND>...
+          The program and its arguments (no shell unless you write one)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --workspace <WORKSPACE>
+          The folder to copy into the sandbox (default: the current folder). The current folder must be inside it
+
+      --network <NETWORK>
+          Share the host's network whole (off by default). With it on, the host's abstract Unix sockets (an X11 display's, a D-Bus bus's) become reachable too, since they belong to the network namespace rather than to a file
+          
+          [default: off]
+          [possible values: off, on]
+
+      --read <READ>
+          A read-only grant for a tool chain (repeatable). Floored paths are refused
+
+      --env <ENV>
+          Pass one environment variable through (repeatable). Secret-shaped names are refused
+
+      --exclude <EXCLUDE>
+          Leave matching paths out of the copy (repeatable)
+
+      --include-secret <INCLUDE_SECRET>
+          Copy one file the secret patterns would leave out (repeatable; no globs)
+
+      --max-copy-mb <MAX_COPY_MB>
+          Refuse a larger workspace, in MiB
+          
+          [default: 2048]
+
+      --disk-mb <DISK_MB>
+          How far the run folder may grow past its size after the copy, in MiB. One file is held to it as it is written (`RLIMIT_FSIZE`); the folder's total is read every two seconds, counting at least 4 KiB for each file and folder, so a command can pass it by what it writes in between. A folder in the run the command made unreadable stops it as past the cap
+          
+          [default: 4096]
+
+      --memory-mb <MEMORY_MB>
+          Narrow the memory cap, in MiB (never raised past the user's `limits.commands`)
+
+      --processes <PROCESSES>
+          Narrow the process cap (never raised past the user's `limits.commands`)
+
+      --timeout-s <TIMEOUT_S>
+          The command's time limit, in seconds
+          
+          [default: 600]
+
+      --backend <BACKEND>
+          Which backend to use (only `bwrap` exists so far)
+          
+          [default: auto]
+          [possible values: auto, bwrap]
+
+      --apply
+          After the command, write the copy's changes back onto the workspace
+
+  -h, --help
+          Print help
+
+===== imperium sandbox status =====
+Which sandbox backend this machine has, and why not when it has none
+
+Usage: imperium sandbox status [OPTIONS]
+
+Options:
+      --json
+          Print JSON
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium sandbox help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium sandbox help [COMMAND]
+
+Commands:
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  status  Which sandbox backend this machine has, and why not when it has none
+  help    Print this message or the help of the given subcommand(s)
+
+===== imperium sandbox help exec =====
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+
+Usage: imperium sandbox help exec
+
+===== imperium sandbox help status =====
+Which sandbox backend this machine has, and why not when it has none
+
+Usage: imperium sandbox help status
+
+===== imperium sandbox help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium sandbox help help
 
 ===== imperium env =====
 Environments: named sets of folders sessions work in
@@ -3538,6 +3840,12 @@ Options:
       --yes
           Approve the download without asking
 
+      --rollback
+          Roll the machine-wide llama.cpp back to this (older) release for every user of the computer, after an administrator prompt. Without it, a release older than the machine-wide build in use is installed for you only
+
+      --tag <TAG>
+          Install this llama.cpp release instead of the latest: a build such as `b12900` or a version such as `v1.2.0` (read as the build it publishes). Old and new tags both work
+
   -h, --help
           Print help
 
@@ -3552,6 +3860,9 @@ Options:
 
       --yes
           Approve the download without asking
+
+      --tag <TAG>
+          Update to this llama.cpp release instead of the latest: a build such as `b12900` or a version such as `v1.2.0` (read as the build it publishes). It may be older than the build in use
 
   -h, --help
           Print help
@@ -3890,6 +4201,9 @@ Options:
           
           [default: 120]
 
+      --allow-models
+          Offer the model tools that spend bandwidth or disk (download_model, remove_model); without it they say how to turn them on. Not with --tools
+
   -h, --help
           Print help
 
@@ -4014,6 +4328,102 @@ Print this message or the help of the given subcommand(s)
 
 Usage: imperium agents help help
 
+===== imperium harness =====
+Ratio harnesses: list the packages and profiles a session can run, check one, or run its tests. Read-only: packages are files under your configuration's harnesses folder
+
+Usage: imperium harness [OPTIONS] <COMMAND>
+
+Commands:
+  list   The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+  check  Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+  test   Run a package's test blocks against Ratio's scripted testing host (no model is called)
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium harness list =====
+The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+
+Usage: imperium harness list [OPTIONS]
+
+Options:
+      --json
+          Print the daemon's answer as JSON
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium harness check =====
+Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+
+Usage: imperium harness check [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          A profile, a package (`consul`, `user:consul`, `std:default`) or a .ratio file
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium harness test =====
+Run a package's test blocks against Ratio's scripted testing host (no model is called)
+
+Usage: imperium harness test [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          A package or a .ratio file
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium harness help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium harness help [COMMAND]
+
+Commands:
+  list   The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+  check  Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+  test   Run a package's test blocks against Ratio's scripted testing host (no model is called)
+  help   Print this message or the help of the given subcommand(s)
+
+===== imperium harness help list =====
+The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+
+Usage: imperium harness help list
+
+===== imperium harness help check =====
+Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+
+Usage: imperium harness help check
+
+===== imperium harness help test =====
+Run a package's test blocks against Ratio's scripted testing host (no model is called)
+
+Usage: imperium harness help test
+
+===== imperium harness help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium harness help help
+
 ===== imperium run =====
 Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
 
@@ -4082,8 +4492,8 @@ Options:
       --subagent-replay <FILE>
           Answer subagents from this recordings file instead of running them (no model calls for subagents). A task file with a `subagent_replay` object is used when this is not given
 
-      --harness <PACKAGE|FILE>
-          Run this Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled = true` in your own configuration. A file under `<config>/harnesses/` has your trust, any other file a project's
+      --harness <PROFILE|PACKAGE|FILE>
+          Run this Ratio harness as the root agent's loop instead of the native one: a harness profile (`consul`, or one of your agents/ files with `harness: ratio:...`), a package (`user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled` (on by default) in your own configuration. A file under `<config>/harnesses/` has your trust, any other file a project's. With `--print-prompt`, prints the prompt as the harness's entry sees it, its pinned hashes and texts, without calling a model. `--profile` is the same flag
 
       --model-alias <NAME=TARGET>
           A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the root model) or `<name>=<base url>#<model id>` (another model at the same endpoint); repeatable. Never a model of your catalogue or another endpoint
@@ -4128,6 +4538,9 @@ Options:
       --journal <FILE>
           Write the session's events, one JSON object per line, to this file
 
+      --plugin-dir <DIR>
+          Give the run the skills of this plugin folder (a plugin, or a folder of plugins); only its skills, none of its hooks, commands, agents or servers. Repeatable. The task can invoke one by name, `/<plugin>:<skill> [arguments]`, as a user would
+
   -h, --help
           Print help
 
@@ -4152,36 +4565,40 @@ Print this message or the help of the given subcommand(s)
 Usage: imperium help [COMMAND]
 
 Commands:
-  ping        Check that imperium-core is running and measure a round trip
-  chat        Chat with an agent in an environment or a project folder
-  session     Manage sessions (also `sessions`)
-  config      Inspect configuration
-  mods        Install and update UI mods, asking you to approve the permissions they request
-  plugin      Plugin marketplaces and plugins: browse, install, update, and turn them on or off. Approving a plugin that runs code (hooks or servers) happens only in the desktop app
-  secret      Manage secrets in the OS keychain (an encrypted file where there is none)
-  models      Local models: the configured model folders, and downloads from Hugging Face
-  memory      Your global memories. (An environment's notes are its Memory.md.)
-  api         The OpenAI-compatible API other tools use your models through
-  phone       Paired phones
-  cloud       Imperium Cloud: one key and one prepaid balance for hosted models (optional)
-  remote      Remote hosts over SSH
-  daemon      The daemon itself
-  limits      Resource caps on every process Imperium starts
-  env         Environments: named sets of folders sessions work in
-  workspaces  Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
-  project     Project agents
-  approvals   Requests from unattended work (such as auto-fix pushes) waiting for a yes or no
-  pr          Pull requests bound to sessions: what the desktop's pull-request card shows
-  schedule    Scheduled tasks the daemon runs
-  workflow    Workflow packs and context retrieval
-  pack        Policy pack updates: fetch a pack from a source you added, read what changed in plain words, and accept or reject it. Nothing is applied until you accept
-  runtime     Inference runtimes
-  mcp-serve   Serve the Claude harness: an MCP server on standard input and output that lets an external agent such as Claude Code start sessions, follow them and answer their permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it serves Imperium's own tools instead (files, search, web, memory), each run in an Imperium session under the user's permission rules
-  mcp         Remote MCP servers that use OAuth: sign in and out
-  agents      Named agents: subagents defined by Markdown files that the root agent can delegate to
-  run         Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
-  resources   CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
-  help        Print this message or the help of the given subcommand(s)
+  ping         Check that imperium-core is running and measure a round trip
+  chat         Chat with an agent in an environment or a project folder
+  session      Manage sessions (also `sessions`)
+  config       Inspect configuration
+  mods         Install and update UI mods, asking you to approve the permissions they request
+  plugin       Plugin marketplaces and plugins: browse, install, update, and turn them on or off. Approving a plugin that runs code (hooks or servers) happens only in the desktop app
+  secret       Manage secrets in the OS keychain (an encrypted file where there is none)
+  models       Local models: the configured model folders, and downloads from Hugging Face
+  memory       Your global memories. (An environment's notes are its Memory.md.)
+  api          The OpenAI-compatible API other tools use your models through
+  phone        Paired phones
+  cloud        Imperium Cloud: one key and one prepaid balance for hosted models (optional)
+  remote       Remote hosts: over SSH, or a server's TLS listener
+  server       The server package: facts about this machine's server daemon
+  daemon       The daemon itself
+  limits       Resource caps on every process Imperium starts
+  permissions  What agents may do without asking: how saved permission rules convert to Claude Code's rule lists
+  sandbox      The throwaway sandbox: run one command in a disposable copy of a folder
+  env          Environments: named sets of folders sessions work in
+  workspaces   Environments' working folders: each one's `Memory.md` and its sessions' scratch folders
+  project      Project agents
+  approvals    Requests from unattended work (such as auto-fix pushes) waiting for a yes or no
+  pr           Pull requests bound to sessions: what the desktop's pull-request card shows
+  schedule     Scheduled tasks the daemon runs
+  workflow     Workflow packs and context retrieval
+  pack         Policy pack updates: fetch a pack from a source you added, read what changed in plain words, and accept or reject it. Nothing is applied until you accept
+  runtime      Inference runtimes
+  mcp-serve    Serve the Claude harness: an MCP server on standard input and output that lets an external agent such as Claude Code start sessions, follow them and answer their permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it serves Imperium's own tools instead (files, search, web, memory), each run in an Imperium session under the user's permission rules
+  mcp          Remote MCP servers that use OAuth: sign in and out
+  agents       Named agents: subagents defined by Markdown files that the root agent can delegate to
+  harness      Ratio harnesses: list the packages and profiles a session can run, check one, or run its tests. Read-only: packages are files under your configuration's harnesses folder
+  run          Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
+  resources    CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
+  help         Print this message or the help of the given subcommand(s)
 
 ===== imperium help ping =====
 Check that imperium-core is running and measure a round trip
@@ -4295,9 +4712,9 @@ Commands:
   marketplace  Marketplaces: catalogues of plugins (Anthropic's official one is built in)
   browse       List the plugins the marketplaces offer, optionally narrowed by words matched against name, description, keywords, tags and category
   inspect      Show what a plugin would run, where it comes from and its content hash, without installing it. Nothing in the plugin runs
-  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
   update       Update an installed plugin from the marketplace it came from. Prints what the new version would run and asks before replacing it. An update is withheld again until it is approved in the desktop app
-  enable       Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+  enable       Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
   disable      Turn a plugin off. Its approval is kept
   uninstall    Remove a plugin. Its folder is kept in the daemon's config-trash, and `imperium config undo` restores it
   list         List the installed plugins, whether each is on, and why a withheld one is withheld
@@ -4346,7 +4763,7 @@ Show what a plugin would run, where it comes from and its content hash, without 
 Usage: imperium help plugin inspect
 
 ===== imperium help plugin install =====
-Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
 
 Usage: imperium help plugin install
 
@@ -4356,7 +4773,7 @@ Update an installed plugin from the marketplace it came from. Prints what the ne
 Usage: imperium help plugin update
 
 ===== imperium help plugin enable =====
-Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
 
 Usage: imperium help plugin enable
 
@@ -4632,17 +5049,48 @@ Show what Imperium Cloud charged
 Usage: imperium help cloud usage
 
 ===== imperium help remote =====
-Remote hosts over SSH
+Remote hosts: over SSH, or a server's TLS listener
 
 Usage: imperium help remote [COMMAND]
 
 Commands:
   connect  Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
+  add      Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+  list     List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+  remove   Forget a TLS remote and its stored token
 
 ===== imperium help remote connect =====
 Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
 
 Usage: imperium help remote connect
+
+===== imperium help remote add =====
+Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+
+Usage: imperium help remote add
+
+===== imperium help remote list =====
+List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+
+Usage: imperium help remote list
+
+===== imperium help remote remove =====
+Forget a TLS remote and its stored token
+
+Usage: imperium help remote remove
+
+===== imperium help server =====
+The server package: facts about this machine's server daemon
+
+Usage: imperium help server [COMMAND]
+
+Commands:
+  info  Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+
+===== imperium help server info =====
+Show where this machine's server daemon listens: the socket folder, and whether its endpoint file is there. Reads this machine's files only (so not with --remote); starts nothing
+
+Usage: imperium help server info
 
 ===== imperium help daemon =====
 The daemon itself
@@ -4693,6 +5141,38 @@ Commands:
 How the caps are enforced here (`cgroup`, `rlimit + poll`, `job` or `poll`), the caps in force, and any cap that was raised since the last start
 
 Usage: imperium help limits status
+
+===== imperium help permissions =====
+What agents may do without asking: how saved permission rules convert to Claude Code's rule lists
+
+Usage: imperium help permissions [COMMAND]
+
+Commands:
+  migrate  Show how your saved permission rules convert to Claude Code's allow, ask and deny lists, which allow rules are held for review, what each repository's files add, and every change to what runs unasked. Reads your configuration and writes nothing
+
+===== imperium help permissions migrate =====
+Show how your saved permission rules convert to Claude Code's allow, ask and deny lists, which allow rules are held for review, what each repository's files add, and every change to what runs unasked. Reads your configuration and writes nothing
+
+Usage: imperium help permissions migrate
+
+===== imperium help sandbox =====
+The throwaway sandbox: run one command in a disposable copy of a folder
+
+Usage: imperium help sandbox [COMMAND]
+
+Commands:
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  status  Which sandbox backend this machine has, and why not when it has none
+
+===== imperium help sandbox exec =====
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+
+Usage: imperium help sandbox exec
+
+===== imperium help sandbox status =====
+Which sandbox backend this machine has, and why not when it has none
+
+Usage: imperium help sandbox status
 
 ===== imperium help env =====
 Environments: named sets of folders sessions work in
@@ -5113,6 +5593,31 @@ Commands:
 List the named agents from your agents folder and from plugins: name, source and what each is for. A project's own agent files load per session, for a trusted project only
 
 Usage: imperium help agents list
+
+===== imperium help harness =====
+Ratio harnesses: list the packages and profiles a session can run, check one, or run its tests. Read-only: packages are files under your configuration's harnesses folder
+
+Usage: imperium help harness [COMMAND]
+
+Commands:
+  list   The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+  check  Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+  test   Run a package's test blocks against Ratio's scripted testing host (no model is called)
+
+===== imperium help harness list =====
+The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+
+Usage: imperium help harness list
+
+===== imperium help harness check =====
+Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+
+Usage: imperium help harness check
+
+===== imperium help harness test =====
+Run a package's test blocks against Ratio's scripted testing host (no model is called)
+
+Usage: imperium help harness test
 
 ===== imperium help run =====
 Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine

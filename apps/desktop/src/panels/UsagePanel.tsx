@@ -7,12 +7,10 @@ import { Gauge } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { BudgetStatus, BudgetsResult, UsageAmount, UsageReport } from "@imperium/protocol";
 
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { describeUsage, formatShare, formatUsd } from "../models/budgets";
-import type { DaemonClient } from "../daemon/client";
-import { formatTokens } from "../sessions/sessions";
+import { type DaemonClient, formatTokens } from "@imperium/client";
 
 const DAYS = 30;
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -64,7 +62,7 @@ export function UsagePanel({ client }: { client: DaemonClient | null }) {
     };
   }, [client, scope]);
 
-  if (!client) return <EmptyState className="compact" title="Not connected" body="Usage appears once imperium-core is connected." />;
+  if (!client) return <EmptyState className="compact" title="Not connected" body="Usage appears once Imperium Core is connected." />;
   if (!report) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState label="Reading usage…" />;
   const statuses = budgets?.status ?? [];
   const picked = statuses.find((status) => status.budget.id === scope) ?? null;
@@ -80,7 +78,7 @@ export function UsagePanel({ client }: { client: DaemonClient | null }) {
           <Gauge aria-hidden={true} /> Budgets
         </h3>
         {statuses.length === 0 ? (
-          <EmptyState className="compact" title="No budgets" body="Add them in Settings → Budgets." />
+          <p className="muted usage-empty">No budgets yet. Add them in Settings → Budgets.</p>
         ) : (
           <ul className="budget-list">
             {statuses.map((status) => (

@@ -69,11 +69,17 @@ pub struct EnvironmentCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project_worktrees: Option<bool>,
-    /// Where this environment's sessions put their git worktrees, as `<folder>/<repo>/<branch>`
-    /// (an absolute path on this machine). Left out or empty: the global `sessions.worktree_dir`.
+    /// An override of where this environment's sessions put their git worktrees, as
+    /// `<folder>/<repo>/<branch>` (an absolute path on this machine; no `worktrees.custom_path`
+    /// templates). Left out or empty: the global `worktrees.*` (Settings → Worktrees) applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub worktree_dir: Option<String>,
+    /// Makes a temporary environment (`EnvironmentInfo.temporary`), deleted by the daemon when
+    /// its last session ends. Added in 0.110.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub temporary: Option<bool>,
 }
 
 /// `environments.update`: rename an environment, change its icon, its runtime, or turn its
@@ -128,11 +134,16 @@ pub struct EnvironmentUpdateParams {
     #[ts(optional)]
     pub project_worktrees: Option<bool>,
     /// Sets the folder this environment's sessions put their git worktrees in, for sessions
-    /// started afterwards; an empty path clears it, so the global `sessions.worktree_dir`
-    /// applies again.
+    /// started afterwards (an override of the global `worktrees.*`); an empty path clears it,
+    /// so `worktrees.*` (Settings → Worktrees) applies again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub worktree_dir: Option<String>,
+    /// `false` keeps a temporary environment for good (`EnvironmentInfo.temporary`); `true` is
+    /// refused, so no environment of the user's can be made deletable. Added in 0.110.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub temporary: Option<bool>,
 }
 
 /// `environments.test_runtime`: checks that an environment's runtime can be reached: Docker is
@@ -258,4 +269,12 @@ pub struct SessionSendParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<crate::session::Attachment>>", optional)]
     pub attachments: Vec<crate::session::Attachment>,
+    /// A person typed this text in one of their own clients (the chat, the desktop composer and
+    /// a headless run's task set it; a paired phone client may set it when a person typed the
+    /// text). Only such a message to the root agent has a
+    /// leading `/<skill>` or `/<command>` expanded; without it (the default) the text reaches
+    /// the model as written, as for a message another agent or tool wrote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub typed: bool,
 }

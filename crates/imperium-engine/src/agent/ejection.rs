@@ -21,7 +21,20 @@ impl Agent {
 
     /// This agent's part of the session's scope store.
     pub(super) fn scope_store(&self) -> ScopeStore {
-        ScopeStore::at(self.shared.scopes_dir.clone()).for_agent(self.scope_agent())
+        let limits = self.scope_limits();
+        ScopeStore::at(self.shared.scopes_dir.clone())
+            .with_limits(limits.store_bytes, limits.scope_bytes)
+            .for_agent(self.scope_agent())
+    }
+
+    /// Takes this agent out of task scopes for good (a knowledge agent: `auto` is off for it).
+    pub(super) fn leave_task_scopes(&mut self) {
+        self.scopes.disable();
+    }
+
+    /// The sizes that bound this agent's ejection (`harness.task_scope_*`).
+    fn scope_limits(&self) -> scope_eject::ScopeLimits {
+        scope_eject::ScopeLimits::from_settings(&self.shared.harness)
     }
 
     /// Whether a tool result is one this agent's ejection wrote (a stub or a summary block of a
@@ -33,13 +46,7 @@ impl Agent {
 
     /// `text` taken in from outside, made safe while task scopes are on ([`scope_eject::defang`]).
     pub(super) fn defang_incoming(&self, text: String) -> String {
-        if !self.scopes.enabled() {
-            return text;
-        }
-        match scope_eject::defang(&text) {
-            std::borrow::Cow::Borrowed(_) => text,
-            std::borrow::Cow::Owned(defanged) => defanged,
-        }
+        crate::turn_message::defang_text(self.scopes.enabled(), text)
     }
 
     /// Ejects every closed scope that may go now. A failed summary leaves its scope whole and is
@@ -47,6 +54,17 @@ impl Agent {
     /// one no available model may read, stays for good.
     pub(super) async fn eject_closed_scopes(&mut self) {
         if !self.scopes.enabled() || self.single_call || self.fork.is_some() {
+            return;
+        }
+        // An agent kept as knowledge keeps its own context on purpose, also when it became one
+        // after its scopes opened.
+        if self
+            .shared
+            .agents
+            .summary(&self.id)
+            .is_some_and(|summary| summary.knowledge.is_some())
+        {
+            self.scopes.disable();
             return;
         }
         let len = self.messages.len();
@@ -92,7 +110,12 @@ impl Agent {
         };
         // The summary is written by the agent's own model, when it may read the material.
         let own = self.model.clone();
-        let model = match scope_eject::decide(&material, &scope.title, &[&own]) {
+        let model = match scope_eject::decide(
+            &material,
+            &scope.title,
+            &[&own],
+            self.scope_limits().min_tokens,
+        ) {
             Verdict::Keep => {
                 self.scopes.hold(id, None);
                 return;
@@ -108,7 +131,7 @@ impl Agent {
         let request = scope_eject::summary_request(
             &scope.title,
             &material.parts,
-            scope_eject::SUMMARY_WORDS,
+            self.scope_limits().summary_words(),
             scope_eject::material_chars(model.context_window),
         );
         let failure = match self.complete_summary(&model, &request).await {
@@ -170,6 +193,7 @@ impl Agent {
             labels: &labels,
             untrusted: material.untrusted(),
             text: summary,
+            max_tokens: self.scope_limits().summary_tokens,
             files: &material.files,
             fingerprint: &record.fingerprint,
         });
@@ -185,7 +209,7 @@ impl Agent {
                 outcome,
                 &labels,
                 material.untrusted(),
-                &scope_eject::clean_summary(summary),
+                &scope_eject::clean_summary(summary, self.scope_limits().summary_tokens),
             )
             .with_fingerprint(&record.fingerprint),
         );

@@ -312,6 +312,7 @@ mod tests {
             tool: tool.into(),
             summary: String::new(),
             arguments: arguments.map(str::to_string),
+            parent_call_id: None,
         };
         let events = [
             started("read_file", Some("{}")),

@@ -21,11 +21,11 @@ import {
   sourceLabel,
   topicProblem,
   usd,
-} from "../sessions/knowledge";
-import { Badge, type BadgeTone } from "../components/Badge";
+  type SessionState,
+  type TaskState,
+} from "@imperium/client";
+import { Badge, type BadgeTone, Notice } from "@imperium/ui";
 import { Field } from "../components/Field";
-import { Notice } from "../components/Notice";
-import type { SessionState, TaskState } from "../sessions/sessions";
 
 type Props = {
   session: SessionState;

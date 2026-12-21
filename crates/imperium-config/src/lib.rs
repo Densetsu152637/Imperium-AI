@@ -26,6 +26,7 @@ mod permissions;
 mod registry;
 mod secret_owners;
 mod secrets;
+mod secrets_bounded;
 mod secrets_dir;
 mod secrets_file;
 mod settings;
@@ -36,15 +37,16 @@ pub use budgets::{
 };
 pub use cloud_endpoint::{
     IMPERIUM_ENDPOINT, IMPERIUM_KIND, endpoint_key_secret, is_imperium_kind,
-    remove_imperium_endpoint, save_imperium_endpoint,
+    remove_imperium_endpoint, save_catalog_entry, save_imperium_endpoint,
 };
 pub use endpoints::{save_endpoint, valid_endpoint_id};
 pub use environment::{
     ENVIRONMENT_CONFIG_FILES, EnvironmentConfig, EnvironmentSettings, RepoSuggestions,
-    SuggestedMarketplace, SuggestedPlugin,
+    RepositoryPermissions, RepositoryRule, SuggestedMarketplace, SuggestedPlugin,
 };
 pub use layers::{
-    Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
+    Config, ConfigError, Explained, Layer, Source, key_parts, load, load_layers, local_model_key,
+    replace_app_layer,
 };
 pub use limits::{
     Cap, ClassCaps, ClassLimits, Effective, EnvironmentLimits, GroupCaps, GroupLimits, LimitMode,
@@ -53,10 +55,10 @@ pub use limits::{
     status_file as limits_status_file,
 };
 pub use local_models::{
-    CACHE_TYPES, CPU_LANE_MAX_WAIT_S, CPU_LANE_SLOTS, ContextLimit, DEFAULT_SLOTS, DraftLaunch,
-    INITIAL_POOL_TOKENS, LaneRow, LocalModelSettings, MAX_ALIAS_CHARS, MAX_CARD_CHARS, MAX_SLOTS,
-    ModelLaunch, NO_CONTEXT_LIMIT, TableOverride, check_alias, check_card, check_launch,
-    check_local_model,
+    CACHE_TYPES, CPU_LANE_MAX_WAIT_S, CPU_LANE_SLOTS, ContextLimit, CpuMoeLayers, DEFAULT_SLOTS,
+    DraftLaunch, INITIAL_POOL_TOKENS, LaneRow, LocalModelSettings, MAX_ALIAS_CHARS, MAX_CARD_CHARS,
+    MAX_SLOTS, ModelLaunch, MoeContextPolicy, NO_CONTEXT_LIMIT, TableOverride, check_alias,
+    check_card, check_launch, check_local_model,
 };
 pub use marketplaces::{
     remove_marketplace, save_marketplace, set_marketplace_enabled, valid_marketplace_name,
@@ -64,11 +66,14 @@ pub use marketplaces::{
 pub use mcp_servers::{
     MAX_SERVER_NAME, remove_mcp_server, save_mcp_server, set_mcp_server_enabled, valid_server_name,
 };
-pub use paths::{Paths, PathsError};
-pub use permissions::{AutoPermissionSettings, PermissionSettings, save_permissions};
+pub use paths::{Paths, PathsError, SOCKET_DIR_ENDPOINT, SOCKET_FILE, system_machine_dir};
+pub use permissions::{
+    AutoPermissionSettings, PermissionSettings, save_permission_lists, save_permissions,
+};
 pub use registry::{
-    SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe, describe_key,
-    migrate_local_switch, set_user_setting, setting,
+    LegacyWorktreeDir, SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe,
+    describe_key, migrate_local_switch, move_legacy_worktree_dir, set_user_setting,
+    set_user_settings, setting,
 };
 pub use secret_owners::{
     CLOUD_KEY_SECRET, RESERVED_SECRET_PREFIX, SecretUser, cloud_secret, connector_owns,
@@ -76,30 +81,38 @@ pub use secret_owners::{
 };
 pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
-    SecretStore, Unguarded, delete_secret, load_secret, store_secret,
+    SecretStore, UnavailableSecrets, Unguarded, delete_secret, load_secret, store_secret,
 };
+pub use secrets_bounded::{BoundedSecrets, KEYCHAIN_CALL_TIMEOUT, KEYCHAIN_RETRY_AFTER};
 pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{
     AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,
     directory_backend_recorded, forget_directory_backend, record_directory_backend,
 };
 pub use settings::CONTAINER_TIER_ON_SERVER;
+pub use settings::{AFTERBURNER_DEFAULT_PATH, GPU_PROFILE_SLOTS, GpuBackend, GpuSettings};
 pub use settings::{
     ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
-    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EndpointSettings, Enforce,
-    ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings, HarnessMode, HarnessSettings,
-    HookSettings, ImageSettings, InitiativeSettings, IsolationSettings, KnowledgeSettings,
-    LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS, ListModelsScope, LlamaCppSettings, LoadSettings,
-    LocalModelsSettings, LocalWhisperSettings, Location, MarketplaceSettings, McpServerSettings,
-    McpSettings, MediaServiceSettings, MediaSettings, MemorySettings, MemoryWrite, ModelPlacement,
-    ModelSettings, NCM_DEFAULT_CONTEXT, NCM_ENDPOINT, NcmSettings, OFFICIAL_MARKETPLACE,
-    OFFICIAL_MARKETPLACE_SOURCE, OpenAiApiSettings, PetSettings, PhoneSettings, PluginSettings,
-    PolicySettings, Preference, ProjectSettings, RatioSettings, ResumeSettings, RoutingRule,
-    RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope,
+    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, ESCALATION_KINDS,
+    ESCALATION_MAX_THRESHOLD, EffectiveWorktreeLocation, EndpointSettings, Enforce,
+    EscalationSettings, ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings,
+    HarnessMode, HarnessSettings, HookSettings, ImageSettings, InitiativeSettings,
+    IsolationSettings, KnowledgeSettings, LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS, ListModelsScope,
+    LlamaCppSettings, LoadSettings, LocalModelsSettings, LocalWhisperSettings, Location,
+    MarketplaceSettings, McpServerSettings, McpSettings, MediaServiceSettings, MediaSettings,
+    MemorySettings, MemoryWrite, ModelPlacement, ModelSettings, NCM_DEFAULT_CONTEXT, NCM_ENDPOINT,
+    NcmSettings, OFFICIAL_MARKETPLACE, OFFICIAL_MARKETPLACE_SOURCE, OpenAiApiSettings, PetSettings,
+    PhoneSettings, PluginSettings, PolicySettings, Preference, ProjectSettings, RatioAuthored,
+    RatioContainedBudget, RatioLimits, RatioSecrets, RatioSettings, RatioTrust, ResumeSettings,
+    RoutingRule, RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope,
     SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings, VLLM_ENDPOINT,
     VllmSettings, VoiceSettings, VoiceTranscription, WebSettings, WorkflowSettings,
-    WorkspacesSettings, WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
+    WorkspacesSettings, WorktreeCleanup, WorktreeLocation, WorktreeMode, WorktreeSettings,
+    WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
 };
-pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};
-pub use settings::{SuggestionCandidate, default_suggestions, is_local_spec};
+pub use settings::{
+    GITHUB_TOKEN_SECRET, GithubTokenSource, REMOTE_TOKEN_SECRET, RemoteSettings, RemoteTlsInfo,
+    RemoteTlsSettings, SecretsSettings, SecretsStore,
+};
+pub use settings::{SuggestionCandidate, check_llama_server, default_suggestions, is_local_spec};

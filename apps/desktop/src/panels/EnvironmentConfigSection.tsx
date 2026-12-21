@@ -9,9 +9,9 @@ import { useEffect, useState } from "react";
 import type { EnvironmentConfigResult, EnvironmentInfo } from "@imperium/protocol";
 
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Row } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 
 type Props = {
   environment: EnvironmentInfo;

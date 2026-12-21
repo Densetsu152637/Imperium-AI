@@ -47,7 +47,9 @@ impl Method for SessionAgents {
 
 /// `session.agent_cancel`: ends a paused (or otherwise finished) subagent without resuming it.
 /// It emits `task_finished` (not ok, reported as cancelled) and is no longer listed as paused;
-/// its conversation is kept, so it can still be resumed later. Fails while it is running.
+/// its conversation is kept, so it can still be resumed later. Fails while it is running, except
+/// for a subagent on a Ratio harness (0.107): its running turn is cancelled, and it emits
+/// `task_finished` (not ok, reported as cancelled) when it stops.
 #[derive(Debug)]
 pub struct SessionAgentCancel;
 
@@ -443,6 +445,11 @@ pub struct SessionSummary {
     /// client makes it on the user's own connection. Absent from daemons that predate it.
     #[serde(default)]
     pub reaches_further: bool,
+    /// What the root agent runs: `{ name: "native" }` or the pinned package. Absent from
+    /// daemons before 0.103.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<super::HarnessInfo>,
 }
 
 /// Where a branched session came from.
@@ -474,6 +481,11 @@ pub struct SessionWorktree {
     pub branch: String,
     /// The repository it belongs to.
     pub repo: String,
+    /// The commit the branch was made from, so ahead and behind need no guess. Absent from
+    /// worktrees recorded before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base: Option<String>,
 }
 
 /// `session.delete`: stops a session and forgets it, so it does not continue after a restart.

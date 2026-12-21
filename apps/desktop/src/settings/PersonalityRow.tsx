@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import type { ConfigEntry, PersonalitiesListResult } from "@imperium/protocol";
 import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 
 /** The value of `policy.personality` that turns personalities off. */
 const NO_PERSONALITY = "none";

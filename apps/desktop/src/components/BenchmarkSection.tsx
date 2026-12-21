@@ -14,8 +14,8 @@ import type {
 } from "@imperium/protocol";
 
 import { activeRun, gibibytes, history, latestHere, mergeRun, millis, seconds, tokensPerSecond } from "../models/bench";
-import type { DaemonClient } from "../daemon/client";
-import { Notice } from "./Notice";
+import type { DaemonClient } from "@imperium/client";
+import { Notice } from "@imperium/ui";
 import { Select } from "./Select";
 import { Row, RowNote } from "./SettingsRow";
 

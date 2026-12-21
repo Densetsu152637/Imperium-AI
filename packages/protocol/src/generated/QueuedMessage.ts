@@ -17,4 +17,11 @@ steer: boolean,
 /**
  * Files attached to the message (`session.attach`).
  */
-attachments?: Array<Attachment>, };
+attachments?: Array<Attachment>, 
+/**
+ * A person typed it in one of their own clients (`session.send` with `typed`), so a
+ * leading `/<skill>` or `/<command>` is expanded when it starts a turn. False for text
+ * the daemon or an agent wrote (a brief for a session an agent starts, an initiative
+ * suggestion, a message to a persistent agent), which reaches the model as written.
+ */
+user_typed?: boolean, };

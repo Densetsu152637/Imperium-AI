@@ -216,6 +216,7 @@ fn start(dir: &std::path::Path, base_url: String, local: bool) -> Session {
         instructions: Some(INSTRUCTIONS.into()),
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

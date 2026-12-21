@@ -224,11 +224,152 @@ impl Drop for Run {
 }
 
 fn remove_folder(folder: &Path) -> io::Result<()> {
+    open_up(folder);
     match fs::remove_dir_all(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
 }
+
+/// How deep [`open_up`] goes: it holds one descriptor per level.
+#[cfg(unix)]
+const OPEN_UP_DEPTH: usize = 256;
+
+/// Gives the owner read, write and search permission on every folder under `folder` (and on
+/// `folder`), so that a command that ran `chmod 000` on a folder in its copy cannot keep the run
+/// folder from being removed. The walk holds a descriptor for each folder it is in and reaches
+/// every entry relative to it with `O_NOFOLLOW` and `O_DIRECTORY`, so a link is never followed
+/// and only a folder's own mode changes. Folders deeper than [`OPEN_UP_DEPTH`] are left as they
+/// are (their removal then fails, and the next sweep retries).
+#[cfg(unix)]
+fn open_up(folder: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(root) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return;
+    };
+    owner_rwx(rustix::fs::CWD, &root);
+    let Some(top) = open_folder(rustix::fs::CWD, &root) else {
+        return;
+    };
+    // Each level: the folder's descriptor and the folders in it not yet visited.
+    let mut stack = vec![(subfolders(&top), top)];
+    loop {
+        let depth = stack.len();
+        let Some((names, dir)) = stack.last_mut() else {
+            break;
+        };
+        let Some(name) = names.pop() else {
+            stack.pop();
+            continue;
+        };
+        owner_rwx(&*dir, &name);
+        let child = if depth < OPEN_UP_DEPTH {
+            open_folder(&*dir, &name)
+        } else {
+            None
+        };
+        if let Some(child) = child {
+            stack.push((subfolders(&child), child));
+        }
+    }
+}
+
+/// Opens the folder `name` in `dir` for reading, never through a link.
+#[cfg(unix)]
+fn open_folder(dir: impl rustix::fd::AsFd, name: &std::ffi::CStr) -> Option<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+}
+
+/// The names of the folders (not links) in `dir`.
+#[cfg(unix)]
+fn subfolders(dir: &rustix::fd::OwnedFd) -> Vec<std::ffi::CString> {
+    use rustix::fs::{AtFlags, FileType};
+    let Ok(entries) = rustix::fs::Dir::read_from(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_bytes();
+            name != b"." && name != b".."
+        })
+        .filter(|entry| match entry.file_type() {
+            FileType::Directory => true,
+            // A file system that does not say: ask, without following a link.
+            FileType::Unknown => {
+                rustix::fs::statat(dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+            }
+            _ => false,
+        })
+        .map(|entry| entry.file_name().to_owned())
+        .collect()
+}
+
+/// Adds read, write and search for the owner to the folder `name` in `dir`, if it is a folder.
+/// On Linux the folder is pinned with an `O_PATH` descriptor (opened with `O_NOFOLLOW`) and
+/// changed through `/proc/self/fd`, since `fchmodat` cannot refuse a link there.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+fn owner_rwx(dir: impl rustix::fd::AsFd, name: &std::ffi::CStr) {
+    use rustix::fd::AsRawFd as _;
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    let Ok(pinned) = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let Ok(stat) = rustix::fs::fstat(&pinned) else {
+        return;
+    };
+    let mode = (stat.st_mode as u32) & 0o7777;
+    if mode & 0o700 != 0o700 {
+        let path = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+        let _ = rustix::fs::chmodat(
+            rustix::fs::CWD,
+            path.as_str(),
+            Mode::from_raw_mode((mode | 0o700) as rustix::fs::RawMode),
+            AtFlags::empty(),
+        );
+    }
+}
+
+/// Adds read, write and search for the owner to the folder `name` in `dir`, if it is a folder,
+/// with `fchmodat(AT_SYMLINK_NOFOLLOW)`.
+#[cfg(all(unix, not(target_os = "linux")))]
+#[allow(clippy::unnecessary_cast)]
+fn owner_rwx(dir: impl rustix::fd::AsFd, name: &std::ffi::CStr) {
+    use rustix::fs::{AtFlags, FileType, Mode};
+    let dir = dir.as_fd();
+    let Ok(stat) = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+        return;
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return;
+    }
+    let mode = (stat.st_mode as u32) & 0o7777;
+    if mode & 0o700 != 0o700 {
+        let _ = rustix::fs::chmodat(
+            dir,
+            name,
+            Mode::from_raw_mode((mode | 0o700) as rustix::fs::RawMode),
+            AtFlags::SYMLINK_NOFOLLOW,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn open_up(_folder: &Path) {}
 
 /// What a sweep did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -14,6 +14,8 @@ and the record checked for `counted` and the marketplace's commit. It needs the 
 run by `presence-live.yml`, never by the gating `ci.yml`.
 """
 
+from __future__ import annotations
+
 import http.client
 import json
 import os
@@ -28,6 +30,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import gi
 
@@ -52,15 +55,19 @@ DRIVER = "http://127.0.0.1:4444"
 DIALOG_TITLE = "Approve plugin"
 
 
-def log(message):
+def log(message: str) -> None:
+    """Prints a message to stdout with flush."""
     print(message, flush=True)
 
 
 class Failed(Exception):
+    """Exception raised when a test scenario fails."""
+
     pass
 
 
-def check(condition, message):
+def check(condition: bool, message: str) -> None:
+    """Raises Failed exception if condition is False."""
     if not condition:
         raise Failed(message)
 
@@ -68,17 +75,19 @@ def check(condition, message):
 # ---- The scratch home and marketplace ----
 
 
-def write(path, text):
+def write(path: Path, text: str) -> None:
+    """Writes text to a file, creating parent directories if needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
 
 
-def hooks(commands):
+def hooks(commands: List[str]) -> str:
+    """Creates a hooks.json string with PreToolUse hooks for the given commands."""
     entries = [{"type": "command", "command": command} for command in commands]
     return json.dumps({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": entries}]}})
 
 
-def make_market():
+def make_market() -> None:
     """A folder marketplace: one-hook plugins for each scenario, and `big`, whose summary takes
     several dialog pages (about 90 hooks and one 300-character command)."""
     plugins = ["alpha", "gamma", "delta", "epsilon", "zeta", "uix"]
@@ -97,7 +106,7 @@ def make_market():
     write(MARKET / "big/hooks/hooks.json", hooks(commands))
 
 
-def set_uix(command):
+def set_uix(command: str) -> None:
     """The Plugins window scenario's plugin: one hook, whose command a scenario changes to make
     an update."""
     write(MARKET / "uix/hooks/hooks.json", hooks([command]))
@@ -106,13 +115,15 @@ def set_uix(command):
 # ---- The daemon and the command line ----
 
 
-def env():
+def env() -> Dict[str, str]:
+    """Returns the environment variables with IMPERIUM_HOME set to the home directory."""
     values = dict(os.environ)
     values["IMPERIUM_HOME"] = str(HOME)
     return values
 
 
-def cli(*args, timeout=180):
+def cli(*args: str, timeout: int = 180) -> str:
+    """Runs the imperium CLI command with the given arguments and returns its stdout."""
     done = subprocess.run(
         [str(CLI), *args], env=env(), capture_output=True, text=True, timeout=timeout
     )
@@ -123,7 +134,8 @@ def cli(*args, timeout=180):
     return done.stdout
 
 
-def start_daemon():
+def start_daemon() -> subprocess.Popen:
+    """Starts the imperium daemon and waits for it to write its endpoint file."""
     write(HOME / "config/config.toml", "[daemon]\nsocket = true\n")
     out = open(LOGS / "daemon.log", "w")
     daemon_env = env()
@@ -147,7 +159,7 @@ def start_daemon():
     raise Failed("the daemon wrote no endpoint with a local socket")
 
 
-def plugin_list(environment=None):
+def plugin_list(environment: Optional[str] = None) -> Dict[str, Tuple[str, Optional[str]]]:
     """`imperium plugin list` (for an environment, when given) as {name: (state, approval)}."""
     listed = {}
     current = None
@@ -170,7 +182,8 @@ class Agent:
     """pkttyagent registered for the daemon's process, in a terminal of its own, answering each
     password prompt with `password`."""
 
-    def __init__(self, pid, password, name):
+    def __init__(self, pid: int, password: str, name: str) -> None:
+        """Initializes the agent with the given process ID, password, and name."""
         self.password = password
         self.output = b""
         self.answered = 0
@@ -184,10 +197,13 @@ class Agent:
         time.sleep(2)
         check(self.alive(), f"pkttyagent exited at start: {self.text()}")
 
-    def alive(self):
+    def alive(self) -> bool:
+        """Checks if the pkttyagent process is still alive."""
         return os.waitpid(self.child, os.WNOHANG) == (0, 0)
 
-    def _read(self):
+    def _read(self) -> None:
+        """Reads the agent's terminal output, logging it and answering each
+        Password: prompt with the password."""
         while True:
             try:
                 data = os.read(self.fd, 4096)
@@ -203,10 +219,12 @@ class Agent:
                 time.sleep(0.3)
                 os.write(self.fd, self.password.encode() + b"\n")
 
-    def text(self):
+    def text(self) -> str:
+        """Returns the text output from the pkttyagent process."""
         return self.output.decode(errors="replace")
 
-    def stop(self):
+    def stop(self) -> None:
+        """Stops the pkttyagent process."""
         try:
             os.kill(self.child, signal.SIGTERM)
             os.waitpid(self.child, 0)
@@ -221,7 +239,8 @@ class Agent:
 # ---- The app, through WebDriver ----
 
 
-def webdriver(method, path, body=None, timeout=60):
+def webdriver(method: str, path: str, body: Optional[Any] = None, timeout: int = 60) -> Any:
+    """Makes a WebDriver request and returns the response value."""
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(
         DRIVER + path, data=data, method=method, headers={"Content-Type": "application/json"}
@@ -246,7 +265,7 @@ class Driver:
     """tauri-driver (and WebKitWebDriver under it), with `extra` added to its environment, which
     the app it launches inherits."""
 
-    def __init__(self, name, extra=None):
+    def __init__(self, name: str, extra: Optional[Dict[str, str]] = None) -> None:
         driver_env = env()
         driver_env.update(extra or {})
         self.log = open(LOGS / f"tauri-driver-{name}.log", "w")
@@ -290,7 +309,7 @@ class Driver:
             raise Failed("the app's window never exposed its command bridge")
         log(f"app session {self.session} is up ({name})")
 
-    def start_approve(self, name, action):
+    def start_approve(self, name: str, action: str) -> Any:
         """Calls `plugin_approve` from the main window in the background; `wait()` gives the
         answer."""
         # The app acts only for the daemon the window is attached to, named by its per-launch
@@ -303,7 +322,8 @@ class Driver:
         )
         result = {}
 
-        def call():
+        def call() -> None:
+            """Executes the plugin approval call in the background."""
             try:
                 result["value"] = webdriver(
                     "POST",
@@ -317,7 +337,8 @@ class Driver:
         thread = threading.Thread(target=call, daemon=True)
         thread.start()
 
-        def wait(limit=400):
+        def wait(limit: int = 400) -> Any:
+            """Waits for the plugin approval call to complete and returns its result."""
             thread.join(limit)
             check(not thread.is_alive(), f"plugin_approve({name}) did not answer")
             if "error" in result:
@@ -331,12 +352,13 @@ class Driver:
         wait.result = result
         return wait
 
-    def js(self, script, *args):
+    def js(self, script: str, *args: Any) -> Any:
+        """Executes a JavaScript script in the browser."""
         return webdriver(
             "POST", f"/session/{self.session}/execute/sync", {"script": script, "args": list(args)}
         )
 
-    def ui_click(self, selector, text=None, limit=30):
+    def ui_click(self, selector: str, text: Optional[str] = None, limit: int = 30) -> None:
         """Clicks the first visible element matching `selector` whose trimmed text is `text` (any
         text when None), waiting for it to appear."""
         script = (
@@ -354,13 +376,14 @@ class Driver:
         describe_screen(f"no-element-{int(time.time())}")
         raise Failed(f"no enabled element {selector!r} with text {text!r} to click: {self.page()}")
 
-    def ui_text(self, selector):
+    def ui_text(self, selector: str) -> Optional[str]:
+        """Gets the text content of an element matching the selector."""
         return self.js(
             "const el = document.querySelector(arguments[0]); return el ? el.textContent : null;",
             selector,
         )
 
-    def ui_wait(self, selector, text=None, limit=30):
+    def ui_wait(self, selector: str, text: Optional[str] = None, limit: int = 30) -> str:
         """Waits for an element matching `selector` whose text contains `text`; its text."""
         deadline = time.time() + limit
         while time.time() < deadline:
@@ -377,13 +400,14 @@ class Driver:
             time.sleep(0.5)
         raise Failed(f"no element {selector!r} containing {text!r}: {self.page()}")
 
-    def page(self):
+    def page(self) -> str:
         """The visible text of the Plugins window, for a failure message."""
         return self.js(
             "const d = document.querySelector('[role=dialog]'); return d ? d.innerText.slice(0, 1500) : document.body.innerText.slice(0, 500);"
         )
 
-    def close(self):
+    def close(self) -> None:
+        """Closes the WebDriver session and terminates the driver process."""
         try:
             webdriver("DELETE", f"/session/{self.session}", timeout=30)
         except (OSError, Failed) as error:
@@ -397,7 +421,8 @@ class Driver:
 # ---- The native dialog, through AT-SPI ----
 
 
-def walk(node, depth=0):
+def walk(node: Any, depth: int = 0) -> Any:
+    """Recursively walks through accessibility tree nodes."""
     yield node
     if depth >= 15:
         return
@@ -407,7 +432,7 @@ def walk(node, depth=0):
             yield from walk(child, depth + 1)
 
 
-def dialogs():
+def dialogs() -> List[Tuple[str, Any]]:
     """The app's open approval dialogs, as (title, node). GTK names a message dialog's accessible
     after its kind ("Warning"), so a dialog is an alert or dialog holding a label that starts with
     "Approve plugin": the primary text, which is the page's title."""
@@ -431,7 +456,7 @@ def dialogs():
     return found
 
 
-def describe_screen(name):
+def describe_screen(name: str) -> None:
     """What is on the display, for a failure: the accessibility tree's top levels, the X window
     tree and a screenshot."""
     lines = []
@@ -456,7 +481,7 @@ def describe_screen(name):
     subprocess.run(["import", "-window", "root", str(LOGS / f"screen-{name}.png")], check=False)
 
 
-def next_dialog(seen, call, limit=60):
+def next_dialog(seen: Set[str], call: Any, limit: int = 60) -> Tuple[str, str, Dict[str, Any]]:
     """Waits for a dialog whose title was not `seen` yet; its title, text and buttons. Fails at
     once when the `plugin_approve` call answered instead."""
     deadline = time.time() + limit
@@ -484,15 +509,17 @@ def next_dialog(seen, call, limit=60):
     raise Failed(f"no new approval dialog appeared (seen: {sorted(seen)})")
 
 
-def press(button):
+def press(button: Any) -> None:
+    """Clicks a button."""
     action = button.get_action_iface()
     check(action is not None, f"the {button.get_name()} button offers no action")
     action.do_action(0)
 
 
-def answer_pages(answers, call):
+def answer_pages(answers: List[str], call: Any) -> List[Tuple[str, str, List[str]]]:
     """Answers successive dialog pages with `answers` ("Next", "Approve" or "Cancel"); the pages'
-    titles and texts."""
+    titles and texts. Each result tuple also carries the dialog's button names (the third
+    element)."""
     seen = set()
     pages = []
     for answer in answers:
@@ -505,7 +532,8 @@ def answer_pages(answers, call):
     return pages
 
 
-def no_dialog_appears(seconds=5):
+def no_dialog_appears(seconds: int = 5) -> None:
+    """Checks that no dialog appears within the specified time."""
     deadline = time.time() + seconds
     while time.time() < deadline:
         check(not dialogs(), "a dialog appeared where none should")
@@ -515,7 +543,8 @@ def no_dialog_appears(seconds=5):
 # ---- Scenarios ----
 
 
-def set_action_file(installed):
+def set_action_file(installed: bool) -> None:
+    """Sets or removes the action file for polkit authentication."""
     if installed:
         subprocess.run(["sudo", "install", "-m", "0644", ACTION_FILE, INSTALLED_ACTION], check=True)
     else:
@@ -541,19 +570,22 @@ class Pending:
 
     class thread:
         @staticmethod
-        def is_alive():
+        def is_alive() -> bool:
+            """Always reports alive: this stand-in has no real thread."""
             return True
 
     result = {}
 
 
-def scenario(name, run):
+def scenario(name: str, run: Any) -> None:
+    """Runs a scenario and logs its completion."""
     log(f"--- scenario {name}")
     run()
     log(f"scenario {name}: passed")
 
 
 # ---- The live scenario: the real official marketplace ----
+
 
 OFFICIAL = "claude-plugins-official"
 OFFICIAL_URL = "https://github.com/anthropics/claude-plugins-official"
@@ -568,7 +600,8 @@ LIVE_CANDIDATES = [
 ]
 
 
-def git(*args, cwd=None):
+def git(*args: str, cwd: Optional[Path] = None) -> str:
+    """Runs a git command and returns its stdout."""
     done = subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300, check=False
     )
@@ -576,7 +609,7 @@ def git(*args, cwd=None):
     return done.stdout.strip()
 
 
-def installed_record(name):
+def installed_record(name: str) -> Tuple[str, List[str]]:
     """`imperium plugin list`'s lines for one plugin: its header line and the indented lines."""
     lines = cli("plugin", "list").splitlines()
     for index, line in enumerate(lines):
@@ -590,7 +623,7 @@ def installed_record(name):
     raise Failed(f"{name} is not in `imperium plugin list`:" + chr(10) + chr(10).join(lines))
 
 
-def live():
+def live() -> None:
     """Browse the real official marketplace, then inspect, install and approve one plugin."""
     daemon = start_daemon()
     agent = None
@@ -727,7 +760,8 @@ def live():
             daemon.kill()
 
 
-def main():
+def main() -> None:
+    """Main function that runs the presence end-to-end scenarios."""
     if os.environ.get("E2E_LIVE") == "1":
         live()
         return
@@ -739,7 +773,8 @@ def main():
         cli("plugin", "marketplace", "add", "--", str(MARKET))
         driver = Driver("main")
 
-        def approve_counted():
+        def approve_counted() -> None:
+            """Approves a plugin with counted approval."""
             nonlocal agent
             agent = Agent(daemon.pid, PASSWORD, "counted")
             wait = driver.start_approve(f"alpha@{MARKET_NAME}", "install")
@@ -763,7 +798,8 @@ def main():
             agent.stop()
             agent = None
 
-        def cancel_on_page_two():
+        def cancel_on_page_two() -> None:
+            """Cancels installation on the second page of a multi-page plugin."""
             wait = driver.start_approve(f"big@{MARKET_NAME}", "install")
             pages = answer_pages(["Next", "Cancel"], wait)
             first, second = pages[0][0], pages[1][0]
@@ -779,7 +815,8 @@ def main():
             check(not answer["approved"], f"{answer}")
             check("big" not in plugin_list(), "the cancelled plugin was installed")
 
-        def refused():
+        def refused() -> None:
+            """Tests refusal of approval due to wrong password."""
             nonlocal agent
             agent = Agent(daemon.pid, "not-the-password", "refused")
             wait = driver.start_approve(f"gamma@{MARKET_NAME}", "install")
@@ -793,7 +830,8 @@ def main():
             agent.stop()
             agent = None
 
-        def no_agent():
+        def no_agent() -> None:
+            """Tests installation without an authentication agent."""
             wait = driver.start_approve(f"delta@{MARKET_NAME}", "install")
             answer_pages(["Approve"], wait)
             answer = wait()
@@ -801,7 +839,8 @@ def main():
             listed = plugin_list()
             check(listed.get("delta") == ("on", "dialog-only"), f"plugin list: {listed}")
 
-        def no_action_file():
+        def no_action_file() -> None:
+            """Tests installation when action file is removed."""
             nonlocal agent
             set_action_file(False)
             # An agent is running and would answer: only the missing action file makes it
@@ -818,7 +857,7 @@ def main():
             agent = None
             set_action_file(True)
 
-        def plugins_window():
+        def plugins_window() -> None:
             """The Plugins window's trust UI, end to end: install, approve (polkit), enable and
             disable for one environment and for the user, update (withheld until approved
             again), uninstall and undo. Each step is checked through `imperium plugin list`."""
@@ -934,7 +973,8 @@ def main():
         driver.close()
         driver = None
 
-        def refused_variable():
+        def refused_variable() -> None:
+            """Tests refusal of approval due to LD_PRELOAD in app's environment."""
             preloaded = Driver("ld-preload", {"LD_PRELOAD": "x"})
             try:
                 wait = preloaded.start_approve(f"zeta@{MARKET_NAME}", "install")

@@ -17,7 +17,10 @@ pub enum Availability {
     /// Fits once loaded models nobody has a slot on are swapped out (their slots saved and
     /// restored when they come back). `seconds` is the expected wait for the swap, from the
     /// model's last measured load, so a caller can weigh it against a hosted model.
-    Swap { seconds: u32 },
+    Swap {
+        /// The expected wait for the swap, in seconds.
+        seconds: u32,
+    },
     /// Cannot run without evicting a model that is in use, swapping is paused because the
     /// swap limit was reached, or the model is unknown.
     Unavailable,
@@ -116,6 +119,7 @@ pub enum Priority {
 /// What one model call asks of a local model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalRequest {
+    /// How urgent the call is, which orders it against other calls waiting for the model.
     pub priority: Priority,
     /// The agent's estimate of the call's prompt, in tokens; the runtime reserves it plus the
     /// reply the model may generate. `None` reserves the whole context.
@@ -167,7 +171,9 @@ pub fn holder_session(holder: &str) -> &str {
     holder.split('/').next().unwrap_or(holder)
 }
 
+/// A pending lease on a local model; resolves to the lease, or why it could not be had.
 pub type AcquireFuture<'a> = Pin<Box<dyn Future<Output = Result<LocalLease, String>> + Send + 'a>>;
+/// A pending lease on a model already loaded; resolves to the lease, or the [`AcquireError`] that refused it.
 pub type LoadedFuture<'a> =
     Pin<Box<dyn Future<Output = Result<LocalLease, AcquireError>> + Send + 'a>>;
 
@@ -208,7 +214,9 @@ impl From<&str> for AcquireError {
         AcquireError::Failed(message.to_string())
     }
 }
+/// A pending suspension of a lease's model.
 pub type SuspendFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+/// A pending resumption of a suspended lease; resolves to an error message when the model cannot come back.
 pub type ResumeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 /// Local models the router may place work on.
@@ -226,6 +234,17 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn planned_context(&self, _model: &str) -> Option<u64> {
         None
     }
+    /// Tokens of reply a call on the model is reserved: its reply cap
+    /// (`runtime.llamacpp.max_output_tokens` or the model's own), or what an uncapped reply is
+    /// assumed to need; `None` when unknown. Mid-turn compaction leaves this much free.
+    fn reply_reserve(&self, _model: &str) -> Option<u64> {
+        None
+    }
+    /// How many calls the model serves at once (its `--parallel` slots), from its planned or
+    /// loaded launch settings, without loading it; `None` when unknown.
+    fn slots(&self, _model: &str) -> Option<u32> {
+        None
+    }
     /// Whether the model can reason (its chat template has a thinking switch, think tags or an
     /// effort variable, or its settings say so), so a session's effort is sent with its calls;
     /// `None` when the runtime cannot tell.
@@ -235,6 +254,12 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     /// Why `holder`'s call for a model waits, while it waits in [`LocalModels::acquire`];
     /// `None` when it does not wait or the runtime does not say.
     fn wait_reason(&self, _holder: &str) -> Option<LocalWait> {
+        None
+    }
+    /// How many of `model`'s slots calls hold now, so a call waiting for one can say how busy
+    /// they are ([`LocalWait::Slot`]); `None` when the model is not loaded or the runtime does
+    /// not say.
+    fn slots_in_use(&self, _model: &str) -> Option<u32> {
         None
     }
     /// Whether `holder`'s context was saved and its cells freed while it waited (see
@@ -334,6 +359,13 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     /// any call finished. Slow models, such as one pinned to the CPU, are judged by it.
     fn tokens_per_s(&self, _model: &str) -> Option<f64> {
         None
+    }
+    /// How long, in seconds, loading `model` would take now: its last measured load, else an
+    /// estimate from its size; `0` when it is already loaded, unknown, or the runtime cannot
+    /// tell. Routing weighs it in the cost score (`routing.cost_score`) and against a task's
+    /// deadline.
+    fn load_s(&self, _model: &str) -> u32 {
+        0
     }
     /// How long, in seconds, a call for `model` made now is expected to wait for a slot behind
     /// the calls already running and queued, not counting loading it; `0` when a slot is free,

@@ -4,7 +4,7 @@
 //! for the pull-request card and its auto-merge and review-comment work: GraphQL and REST to
 //! `https://api.github.com` with a token that cannot be printed.
 
-#![warn(unreachable_pub)]
+#![warn(unreachable_pub, missing_docs)]
 
 pub mod git;
 mod http;
@@ -15,7 +15,8 @@ mod types;
 pub use http::{API_BASE, HttpGitHub, split_repo};
 pub use secret::{GhAuthToken, Secret, StaticToken, TokenFuture, TokenSource, scrub};
 pub use types::{
-    AutoMerge, Check, MergeMethod, MergeSettings, Permission, PrStatus, ReviewComment, ReviewThread,
+    AutoMerge, Check, MergeMethod, MergeSettings, Permission, PrStatus, ReviewComment,
+    ReviewThread, WorkItem, WorkKind,
 };
 
 use std::fmt;
@@ -28,8 +29,11 @@ use serde_json::Value;
 /// A pull request whose latest commit has at least one failed check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailingPr {
+    /// The pull request's number.
     pub number: u64,
+    /// The pull request's head branch.
     pub branch: String,
+    /// The commit the failed checks ran on.
     pub head_sha: String,
     /// Names of the failed checks.
     pub checks: Vec<String>,
@@ -49,6 +53,7 @@ pub fn is_credential_error(error: &str) -> bool {
     .any(|marker| error.contains(marker))
 }
 
+/// A pending call on a GitHub source; resolves to the result, or the scrubbed error message.
 pub type GhFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
 const UNSUPPORTED: &str = "is not supported by this GitHub source";
@@ -120,6 +125,11 @@ pub trait GitHub: Send + Sync + fmt::Debug {
     fn pr_head_repo<'a>(&'a self, _repo: &'a str, _number: u64) -> GhFuture<'a, Option<String>> {
         unsupported("pr_head_repo")
     }
+    /// The repository's open issues and pull requests, most recently updated first, at most
+    /// `limit` (up to 100). Their text is written by other people and is untrusted.
+    fn open_work<'a>(&'a self, _repo: &'a str, _limit: u32) -> GhFuture<'a, Vec<WorkItem>> {
+        unsupported("open_work")
+    }
     /// The signed-in user's login.
     fn login(&self) -> GhFuture<'_, String> {
         unsupported("login")
@@ -160,11 +170,12 @@ pub trait GitHub: Send + Sync + fmt::Debug {
 pub struct GhCli;
 
 async fn gh(args: &[&str]) -> Result<String, String> {
-    let output = tokio::process::Command::new("gh")
-        .args(args)
-        .output()
-        .await
-        .map_err(|error| format!("could not run gh: {error}"))?;
+    let mut command = tokio::process::Command::new("gh");
+    command.args(args);
+    let output =
+        imperium_tools::internal::output(imperium_tools::CapClass::Internal, command, "gh")
+            .await
+            .map_err(|error| format!("could not run gh: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "gh {} failed: {}",
@@ -295,6 +306,10 @@ impl GitHub for DaemonGitHub {
 
     fn pr_head_repo<'a>(&'a self, repo: &'a str, number: u64) -> GhFuture<'a, Option<String>> {
         self.api.pr_head_repo(repo, number)
+    }
+
+    fn open_work<'a>(&'a self, repo: &'a str, limit: u32) -> GhFuture<'a, Vec<WorkItem>> {
+        self.api.open_work(repo, limit)
     }
 
     fn login(&self) -> GhFuture<'_, String> {

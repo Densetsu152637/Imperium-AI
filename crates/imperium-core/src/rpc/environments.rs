@@ -22,6 +22,20 @@ impl Connection {
                     }
                 })
             }
+            // A request to widen an environment is decided by the user's rules and, failing
+            // those, their answer; the caller (the MCP server) cannot answer it itself.
+            EnvironmentRequestFolder::NAME => {
+                call_later::<EnvironmentRequestFolder, _>(c.params.take(), c.later, |params| {
+                    let state = Arc::clone(&self.state);
+                    async move { crate::environment_access::request_folder(&state, params).await }
+                })
+            }
+            EnvironmentRequestMemory::NAME => {
+                call_later::<EnvironmentRequestMemory, _>(c.params.take(), c.later, |params| {
+                    let state = Arc::clone(&self.state);
+                    async move { crate::environment_access::request_memory(&state, params).await }
+                })
+            }
             method if method.starts_with("environments.") => {
                 self.environment_call(method, c.params.take())
             }
@@ -64,6 +78,11 @@ impl Connection {
                     if p.permissions.is_some() {
                         self.user_only_widening(false, "set an environment's permission rules")?;
                     }
+                    // Its worktree folder takes the place of `worktrees.location`, which is the
+                    // user's own setting: a folder anywhere the daemon may write.
+                    if p.worktree_dir.is_some() {
+                        self.user_only_widening(false, "set an environment's worktree folder")?;
+                    }
                     // The deprecated `persistent_agent` adds an agent, as `agent_create` does.
                     if p.persistent_agent == Some(true) {
                         self.user_only_widening(false, "add a persistent agent")?;
@@ -77,6 +96,9 @@ impl Connection {
                 call::<EnvironmentUpdate>(params, |p: EnvironmentUpdateParams| {
                     if p.permissions.is_some() {
                         self.user_only_widening(false, "change an environment's permission rules")?;
+                    }
+                    if p.worktree_dir.is_some() {
+                        self.user_only_widening(false, "change an environment's worktree folder")?;
                     }
                     if p.persistent_agent == Some(true) {
                         self.user_only_widening(false, "add a persistent agent")?;

@@ -31,15 +31,42 @@ pub struct Program {
     pub prepared: Arc<Prepared>,
     /// Every built-in that makes an effect, by name, over the whole program (imports included).
     pub effects: BTreeSet<String>,
+    /// The IR's `prompts` lines (`prompts "<builtin>" <sha256>`): the built-in prompt texts the
+    /// package uses, which its hash covers.
+    pub prompts: Vec<String>,
+    /// The package's fixed texts (`main.ratio::ROLE`, `main.ratio::greet.instruct[0]`) and
+    /// their text, from the IR, for `--print-prompt --harness`.
+    pub constants: Vec<(String, String)>,
     /// The `@turn` entry: its module path, its name and the origin its frame carries.
     turn: Option<(String, String)>,
+    /// The `@task` entry (a subagent's), as `turn` is found.
+    task: Option<(String, String)>,
+    /// Why the package's `@turn` entry cannot run, when it has one that cannot. None since
+    /// Ratio 0.7.0: an entry is found in the package's own modules (`Prepared::find_in`), so
+    /// an imported package's item of the same module path and name never stands in for it.
+    pub turn_problem: Option<String>,
 }
 
 impl Program {
     /// The `@turn` entry, as the evaluation starts it, and the origin its frame carries.
     pub fn turn_entry(&self) -> Option<(Entry, FrameOrigin)> {
-        let (path, name) = self.turn.as_ref()?;
-        let entry = self.prepared.find(path, name)?;
+        self.entry_of(self.turn.as_ref()?)
+    }
+
+    /// The `@task` entry, as a subagent starts it, and the origin its frame carries.
+    pub fn task_entry(&self) -> Option<(Entry, FrameOrigin)> {
+        self.entry_of(self.task.as_ref()?)
+    }
+
+    /// Whether the package has a `@task` entry.
+    pub fn has_task(&self) -> bool {
+        self.task.is_some()
+    }
+
+    fn entry_of(&self, (path, name): &(String, String)) -> Option<(Entry, FrameOrigin)> {
+        // In this package only: an import's `main.ratio::turn` (Emperor imports Consul) is
+        // never the entry.
+        let entry = self.prepared.find_in(&self.name, path, name)?;
         let key = format!("{path}::{name}");
         let origin = self
             .prepared
@@ -119,6 +146,24 @@ pub fn compile(registry: &dyn Registry, name: &str) -> Result<Program, ProgramEr
     }
     let program = ::ratio::lower(&loaded, &checked).map_err(|e| error(name, [e.to_string()]))?;
     let prepared = ::ratio::prepare(&program).map_err(|e| error(name, [e.to_string()]))?;
+    let index = program.packages.iter().position(|p| p.name == name);
+    let prompts = index
+        .and_then(|i| ::ratio::ir::canon::canonical_text(&program, i))
+        .map(|text| {
+            text.lines()
+                .filter(|line| line.starts_with("prompts "))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let constants = index
+        .map(|i| {
+            ::ratio::constant_texts(&program, i)
+                .into_iter()
+                .map(|t| (t.name(), t.text))
+                .collect()
+        })
+        .unwrap_or_default();
     let package = program
         .packages
         .iter()
@@ -134,24 +179,88 @@ pub fn compile(registry: &dyn Registry, name: &str) -> Result<Program, ProgramEr
         .and_then(|id| loaded.module(id))
         .and_then(|m| ::ratio::names::version_of(&m.ast))
         .map(|v| v.to_string());
-    let turn = program.signatures.iter().find_map(|sig| {
-        if sig.entry.as_deref() != Some("turn") {
-            return None;
-        }
-        let module = program.modules.get(sig.item.module as usize)?;
-        if module.package != name {
-            return None;
-        }
-        let item = module.items.get(sig.item.item as usize)?.as_ref()?;
-        Some((module.path.clone(), item.name.clone()))
-    });
+    let entry = |kind: &str| {
+        program.signatures.iter().find_map(|sig| {
+            if sig.entry.as_deref() != Some(kind) {
+                return None;
+            }
+            let module = program.modules.get(sig.item.module as usize)?;
+            if module.package != name {
+                return None;
+            }
+            let item = module.items.get(sig.item.item as usize)?.as_ref()?;
+            Some((module.path.clone(), item.name.clone()))
+        })
+    };
+    let turn = entry("turn");
+    let task = entry("task");
+    let turn_problem = None;
     Ok(Program {
         name: name.to_owned(),
         version,
         hash: package.hash_hex(),
         closure_hash: package.closure_hash_hex(),
         effects: effects_of(&program),
+        prompts,
+        constants,
         prepared,
         turn,
+        task,
+        turn_problem,
     })
+}
+
+/// How the `@turn` entry sets the main conversation's system prompt: `system` (replace) or
+/// `system_append` (append), with its rendered text, for `--print-prompt --harness`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainSystemText {
+    Replace(String),
+    Append(String),
+}
+
+impl Program {
+    /// The entry's main system prompt, found by opening the entry on Ratio's scripted host with
+    /// no script: the entry's frame is opened (where the prompt is rendered) and the first
+    /// effect after it fails, so no model is called and nothing outside the process is touched.
+    /// `None` when the entry sets neither or the package has no `@turn` entry.
+    pub fn main_system(&self) -> Option<MainSystemText> {
+        use ::ratio::frame::{Context, MainSystem, Scope};
+        let (entry, origin) = self.turn_entry()?;
+        let mut scope = Scope::session();
+        scope.context = Context::Main;
+        let host = Arc::new(::ratio::ScriptedHost::new("turn", scope));
+        host.load(&self.prepared);
+        host.start_entry(origin);
+        let session = host.session();
+        let turn = ::ratio::Value::record(vec![
+            ("message", ::ratio::Value::text("")),
+            ("payloads", ::ratio::Value::list(Vec::new()).ok()?),
+            ("attachments", ::ratio::Value::list(Vec::new()).ok()?),
+            ("index", ::ratio::Value::int(0)),
+            ("resumed", ::ratio::Value::bool(false)),
+        ])
+        .ok()?;
+        let limits = ::ratio::Limits {
+            steps: 200_000,
+            ..::ratio::Limits::default()
+        };
+        let evaluation = ::ratio::evaluate_with(
+            Arc::clone(&self.prepared),
+            entry,
+            vec![turn],
+            limits,
+            ::ratio::CancelToken::new(),
+            &session,
+            Arc::clone(&host) as Arc<dyn ::ratio::Host>,
+        )
+        .ok()?;
+        let _ = ::ratio::block_on(evaluation);
+        host.main_systems()
+            .into_iter()
+            .next()
+            .map(|system| match system {
+                MainSystem::Replace(text) => MainSystemText::Replace(text.to_string()),
+                MainSystem::Append(text) => MainSystemText::Append(text.to_string()),
+            })
+    }
 }

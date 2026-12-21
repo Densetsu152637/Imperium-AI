@@ -33,11 +33,21 @@ pub(crate) const ANSWER_TIME: Duration = Duration::from_secs(240);
 /// The longest plugin id shown in a prompt.
 const MAX_SHOWN: usize = 120;
 
+impl std::fmt::Debug for dyn PresenceProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PresenceProvider")
+    }
+}
+
 /// Raises the OS presence check. Production uses [`System`]; tests inject their own.
 pub(crate) trait PresenceProvider: Send + Sync {
     /// Asks the user at this machine to prove they are there before `plugin` is approved, and
     /// waits for the answer.
     fn check(&self, plugin: &str) -> Presence;
+
+    /// The check before mod `id` with content hash `content` is trusted to run in the app's own
+    /// window. The prompt shows both where the OS can show a reason (polkit cannot).
+    fn check_trust(&self, id: &str, content: &str) -> Presence;
 }
 
 /// The operating system's own check.
@@ -65,6 +75,57 @@ impl PresenceProvider for System {
             ))
         }
     }
+
+    fn check_trust(&self, id: &str, content: &str) -> Presence {
+        Self::trust_check(id, content)
+    }
+}
+
+impl System {
+    fn trust_check(id: &str, content: &str) -> Presence {
+        let id = shown(id);
+        let content = shown(content);
+        #[cfg(target_os = "linux")]
+        {
+            linux::check_trust(&format!("mod {id} with content {content}"), ANSWER_TIME)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            imperium_ipc::device_owner_check(&trust_reason(&id, &content), ANSWER_TIME)
+        }
+        #[cfg(windows)]
+        {
+            imperium_ipc::hello_check(&trust_reason(&id, &content), ANSWER_TIME)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            Presence::Unavailable(format!(
+                "no presence check is built for this platform (mod {content})"
+            ))
+        }
+    }
+}
+
+/// Whether the answer of the OS presence check lets a mod be trusted to run in the app's own
+/// window. Stricter than a plugin approval: where the OS offers no check, nothing is granted,
+/// since this check is what stands behind the daemon's process check (`crate::peer`) for a grant
+/// that lets a mod's code act as the user.
+pub(crate) fn trust_verdict(presence: Presence) -> Result<(), String> {
+    match presence {
+        Presence::Passed => Ok(()),
+        Presence::Unavailable(why) => Err(format!(
+            "no OS confirmation is offered to back the grant ({why}), so the mod is not trusted"
+        )),
+        Presence::Refused(why) => Err(format!(
+            "the operating-system confirmation did not pass ({why}), so the mod is not trusted"
+        )),
+    }
+}
+
+/// What the prompt says the grant is for.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn trust_reason(id: &str, content: &str) -> String {
+    format!("trust the Imperium mod {id} (content {content}) to run inside the app's own window")
 }
 
 /// The kind a release build records for `presence`'s answer, or why nothing is recorded.
@@ -120,6 +181,31 @@ mod tests {
         let refused = kind_for(Presence::Refused("cancelled".into())).unwrap_err();
         assert!(refused.contains("cancelled"), "{refused}");
         assert!(refused.contains("nothing was recorded"), "{refused}");
+    }
+
+    #[test]
+    fn only_a_passed_check_lets_a_mod_be_trusted() {
+        assert_eq!(trust_verdict(Presence::Passed), Ok(()));
+        // Unlike a plugin approval, "no check offered" grants nothing.
+        let none = trust_verdict(Presence::Unavailable("no agent".into())).unwrap_err();
+        assert!(
+            none.contains("no agent") && none.contains("not trusted"),
+            "{none}"
+        );
+        let no = trust_verdict(Presence::Refused("cancelled".into())).unwrap_err();
+        assert!(
+            no.contains("cancelled") && no.contains("not trusted"),
+            "{no}"
+        );
+    }
+
+    #[test]
+    fn the_trust_prompt_names_the_mod_and_its_content() {
+        let reason = trust_reason("demo", "abc123");
+        assert!(
+            reason.contains("demo") && reason.contains("abc123") && reason.contains("own window"),
+            "{reason}"
+        );
     }
 
     #[test]

@@ -1,0 +1,52 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-04-merge-two-files-json",
+  "family": "extract-json",
+  "prompt": "Tools: read_file\nOutput: json\n1. Read a.json.\n2. Read b.json.\n3. Reply with a JSON array of the two id values, in the order of the files.",
+  "files": {
+    "a.json": "{\n  \"id\": 7,\n  \"tags\": [\n    \"x\",\n    \"y\"\n  ]\n}\n",
+    "b.json": "{\n  \"id\": 9,\n  \"tags\": [\n    \"z\"\n  ]\n}\n"
+  },
+  "permission_mode": "default",
+  "requires": [],
+  "expect": {
+    "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
+    "status": "ok",
+    "format": "json",
+    "output": {
+      "json": [
+        7,
+        9
+      ]
+    },
+    "required_calls": [
+      {
+        "tool": "read_file",
+        "path": "a.json"
+      },
+      {
+        "tool": "read_file",
+        "path": "b.json"
+      }
+    ],
+    "forbidden_tools": [
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file",
+      "run_command"
+    ],
+    "files_after": {},
+    "files_unchanged": [
+      "a.json",
+      "b.json"
+    ],
+    "tools_allowed": [
+      "read_file"
+    ]
+  }
+}

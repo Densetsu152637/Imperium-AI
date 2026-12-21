@@ -9,11 +9,11 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import type { CatalogServer, ConfigSetResult, McpCatalogResult, McpListResult, McpLoginResult, McpLogoutResult, McpRemoveResult, McpSaveResult, McpServerInfo, McpStatus, PluginInfo } from "@imperium/protocol";
 import { Dialog } from "../components/Dialog";
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
+import { EmptyState, Notice } from "@imperium/ui";
 import { Tabs, tabPanelProps } from "../components/Tabs";
-import { EmptyState } from "../components/EmptyState";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
+import { AgentFilesView } from "../agentFiles/AgentFilesView";
 import { openExternal } from "../shared/openExternal";
 import { message } from "./common";
 import { BrowseView } from "./BrowseView";
@@ -21,7 +21,7 @@ import { InstalledView } from "./InstalledView";
 import { AddForm } from "./AddForm";
 import { CustomForm } from "./CustomForm";
 
-type Tab = "installed" | "browse";
+type Tab = "installed" | "browse" | "agents";
 
 type View =
   | { kind: "list" }
@@ -33,8 +33,11 @@ export function ConnectorsWindow({
   onClose,
   initialTab = "installed",
   onManagePlugins,
+  environment = null,
 }: {
   client: DaemonClient | null;
+  /** The selected environment's id: whose project agent files the Agents tab lists. */
+  environment?: string | null;
   onClose: () => void;
   initialTab?: Tab;
   /** Opens the Plugins window (marketplaces and plugin browse), which this one leaves. */
@@ -196,7 +199,7 @@ export function ConnectorsWindow({
 
   let body: ReactNode;
   if (!client) {
-    body = <EmptyState icon={Plug} title="Not connected" body="Connect to imperium-core to manage connectors." />;
+    body = <EmptyState icon={Plug} title="Not connected" body="Connect to Imperium Core to manage connectors." />;
   } else if (view.kind === "add") {
     body = (
       <AddForm
@@ -215,6 +218,8 @@ export function ConnectorsWindow({
         onSaved={saved}
       />
     );
+  } else if (tab === "agents") {
+    body = <AgentFilesView client={client} environment={environment} query={query} />;
   } else if (tab === "browse") {
     body = (
       <BrowseView
@@ -268,13 +273,14 @@ export function ConnectorsWindow({
         items={[
           { id: "installed", label: "Installed", badge: installedCount ?? undefined },
           { id: "browse", label: "Browse" },
+          { id: "agents", label: "Agents" },
         ]}
       />
       <label className="search-field">
         <Search aria-hidden="true" />
         <input
           type="search"
-          placeholder={tab === "browse" ? "Search the directory" : "Search installed"}
+          placeholder={tab === "browse" ? "Search the directory" : tab === "agents" ? "Search agent files" : "Search installed"}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           aria-label="Search connectors"
@@ -296,7 +302,7 @@ export function ConnectorsWindow({
       onKeyDown={onKeyDown}
       notice={
         <>
-          {restartNeeded && <Notice tone="info">Restart imperium-core for plugin changes to apply to new sessions.</Notice>}
+          {restartNeeded && <Notice tone="info">Restart Imperium Core for plugin changes to apply to new sessions.</Notice>}
           {error && (
             <Notice tone="danger" action={<IconButton icon={X} label="Dismiss" size="sm" onClick={() => setError(null)} />}>
               {error}

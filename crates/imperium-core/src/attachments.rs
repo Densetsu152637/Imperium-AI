@@ -17,7 +17,7 @@ use imperium_protocol::methods::{
     SessionAttachParams, SessionAttachResult, SessionFile, SessionFilesParams, SessionFilesResult,
     VoiceTranscribeParams, VoiceTranscribeResult,
 };
-use imperium_protocol::session::Attachment;
+use imperium_protocol::session::{Attachment, AttachmentKind};
 
 use crate::state::DaemonState;
 
@@ -54,6 +54,19 @@ fn session_vision(state: &DaemonState, session: &Session) -> bool {
     session
         .model()
         .is_some_and(|model| state.model_has_vision(&model))
+}
+
+/// What `session.attach` says about describing: `Some(true)` for an image the session's model
+/// cannot see when another model would describe it, else `None` (left off the wire). Only images
+/// are flagged: a PDF's pages are described only when it has no text layer and its pages are
+/// embedded JPEGs, which is known only by reading it, so the chip does not claim it.
+/// `describer` is asked last, and only when it matters.
+fn describe_flag(
+    kind: AttachmentKind,
+    vision: bool,
+    describer: impl FnOnce() -> bool,
+) -> Option<bool> {
+    (!vision && kind == AttachmentKind::Image && describer()).then_some(true)
 }
 
 fn invalid(error: AttachmentError) -> ErrorObject {
@@ -97,10 +110,14 @@ pub(crate) async fn attach(
     };
     let attachment = attachments::stage(&staging, &next_id(), &name, source).map_err(invalid)?;
     let image_data = attachments::image_data(&attachment);
+    let vision = session_vision(state, session);
+    // The session's own snapshot decides, as it does when the message is sent.
+    let describe = describe_flag(attachment.kind, vision, || session.describer_available());
     Ok(SessionAttachResult {
-        vision: session_vision(state, session),
+        vision,
         attachment,
         image_data,
+        describe,
     })
 }
 
@@ -239,4 +256,62 @@ pub(crate) async fn transcribe(
     Ok(VoiceTranscribeResult {
         text: text.trim().to_string(),
     })
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+    use imperium_protocol::methods::SessionAttachResult;
+
+    fn staged(kind: AttachmentKind) -> Attachment {
+        Attachment {
+            id: "a1".into(),
+            name: "f".into(),
+            kind,
+            mime: "application/octet-stream".into(),
+            size: 1,
+            path: "f".into(),
+            copied: false,
+            vision: false,
+            preview: None,
+        }
+    }
+
+    #[test]
+    fn only_an_image_a_model_cannot_see_is_flagged() {
+        let yes = || true;
+        assert_eq!(describe_flag(AttachmentKind::Image, false, yes), Some(true));
+        // A model that sees images needs no description, and the describer is not even asked.
+        assert_eq!(
+            describe_flag(AttachmentKind::Image, true, || panic!("asked")),
+            None
+        );
+        // Other kinds are never flagged, and the describer is not asked.
+        for kind in [
+            AttachmentKind::Pdf,
+            AttachmentKind::Text,
+            AttachmentKind::File,
+        ] {
+            assert_eq!(describe_flag(kind, false, || panic!("asked")), None);
+        }
+        // Nothing to describe with.
+        assert_eq!(describe_flag(AttachmentKind::Image, false, || false), None);
+    }
+
+    #[test]
+    fn the_flag_is_left_off_the_wire_unless_set() {
+        let result = |describe| SessionAttachResult {
+            attachment: staged(AttachmentKind::Image),
+            vision: false,
+            image_data: None,
+            describe,
+        };
+        let off = serde_json::to_value(result(None)).unwrap();
+        assert!(off.get("describe").is_none(), "{off}");
+        let on = serde_json::to_value(result(Some(true))).unwrap();
+        assert_eq!(on["describe"], true);
+        // An older daemon's answer has no flag.
+        let old: SessionAttachResult = serde_json::from_value(off).unwrap();
+        assert_eq!(old.describe, None);
+    }
 }

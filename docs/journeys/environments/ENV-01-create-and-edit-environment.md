@@ -1,0 +1,51 @@
+# ENV-01: Create and edit an environment (name, colour, icon, pet, folders)
+
+Persona: developer adding a project; mouse and keyboard.
+Goal: create an environment for a project folder, personalise it, edit it later, and have unsaved edits protected.
+Entry state: connected app, Home only (F-FRESH after ONB-02) or F-DEV without "Proj".
+Preconditions: an existing project folder on disk (a git repo for later journeys). Browser preview: the folder prompt is a text prompt for an absolute path.
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Start creating | Environments panel "New environment" (or Ctrl+K "New environment"; Ctrl+Shift+E opens the panel) | Window with nav group "New environment" and sections General, Folders & runtime, Agents (no Memory, Configuration file or Danger zone yet); footer buttons Cancel and Create (disabled while Name is empty) |
+| 2 | Name it | Field "Name" (placeholder "Environment name"; hint "Shown in the Environments panel and wherever the environment is picked.") | Create enables |
+| 3 | Pick colour and icon | Radio group "Colour" (tiles "Colour 1 (...)"), search box "Search icons", radio group "Icon" (glyph names) | Preview tile updates; the chosen colour/glyph is marked selected |
+| 4 | Choose a pet | Select "Pet": "Nursery default" or an installed pet | The Nursery shows it for this environment (when the Nursery mod is on) |
+| 5 | Add folders | Section "Folders & runtime" -> field "Folder path" (placeholder /home/me/project) -> add button, or the folder picker | List "Folders" shows the path; first line marked "working directory"; each has "Remove <path>" (tooltip "Remove folder (the folder itself is untouched)") |
+| 6 | Create | Click Create (or Ctrl+S / Enter) | Window closes; the environment appears in Environments and is selected; the New session view says "In **<name>**" |
+| 7 | Edit it | Row menu "More for <name>" -> Edit (or Ctrl+K "Edit environment <name>") | The same window now says Save, with all seven sections |
+| 8 | Reorder folders and save | Remove or add a folder, click Save | Saved; sessions started afterwards use the new first folder |
+| 9 | Discard protection | Change the name, press Esc or click the X | Notice "Discard changes?" with "Keep editing" (focused) and Discard; Esc only dismisses the question, a click on X or backdrop while asking discards |
+| 10 | Pin | Row menu -> Pin | Environment moves to the pinned area (aria "Pinned") |
+
+Success criteria
+
+- Environment listed with chosen name/colour/icon/folders after reload; sessions started there run in the first folder; discarding leaves the saved version intact.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 2 | Name only whitespace | Create stays disabled |
+| 2 | Duplicate name | Daemon refuses or allows (record); error notice in the window |
+| 5 | Path does not exist or is not absolute | Error notice; folder not added |
+| 5 | Same folder twice | Ignored or error |
+| 5 | Remote runtime chosen | Folder hint changes to "Paths inside the runtime" (ENV-02) |
+| 6 | Not connected | Create disabled (needs a client) |
+| 8 | Agent form has unsaved changes | Save is held, title "Save or cancel the agent you are editing first (Agents section)" |
+| 9 | Esc held down | Never discards (Esc only dismisses the question) |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 1 | Window is a dialog; Tab order nav then fields | Dialog labelled with the environment name; sections as nav items | disabled Create 3:1 not needed but state exposed | focus in the Name field |
+| 3 | Colour and icon tiles are radios: arrows move, Space selects | "Colour 3 (#...)" radio, checked state | glyph tile contrast over each colour 3:1 (glyph is white on every tile) | roving focus |
+| 9 | alertdialog | "Discard changes?" read | warn notice 4.5:1 | "Keep editing" focused |
+
+Variants
+
+- Window at 560px (nav collapses); light/dark; forced colours (selected tile visible by outline).
+
+What changed
+
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: with no environments the panel offers "Create an environment" (connected) or says where to reconnect (F-12, F-22). The one-time move to environments no longer adopts worktree folders or sessions that already have an environment (F-04).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: the move to environments now adopts only folders opened in this app before environments existed. It never adopts session folders: not data-dir session homes, not worktrees made outside Imperium, not sessions an agent or schedule started (F-04).

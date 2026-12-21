@@ -16,11 +16,13 @@ pub mod bridge;
 mod budget_gate;
 mod checkpoints;
 mod compact;
+pub mod escalation;
 mod harness;
 mod instructions;
 mod journal;
 mod knowledge;
 mod launcher;
+mod loop_guard;
 mod model;
 mod plan;
 mod queue;
@@ -30,6 +32,7 @@ pub mod ratio;
 mod read_gate;
 mod replay;
 mod review;
+mod runtime;
 mod sampling_summary;
 #[allow(
     dead_code,
@@ -48,11 +51,13 @@ mod scope_recall;
 )]
 mod scope_store;
 mod session;
+mod skill_invocation;
 mod spill;
 mod status;
 mod title;
 mod tool_edits;
 pub mod turn_changes;
+mod turn_message;
 
 pub use agents::agents_dir;
 pub use branch::{BranchPlan, mark_turn, plan_branch, plan_branch_at_end, turns_path};
@@ -64,6 +69,7 @@ pub use instructions::{INIT_FILE, init_prompt};
 pub use journal::{journalled_model, messages_path, read_events as journal_events};
 pub use knowledge::{KnowledgeAnswer, KnowledgeConfig, ModelAvailability};
 pub use launcher::{LaunchFuture, LaunchRequest, SessionLauncher};
+pub use loop_guard::LoopGuardConfig;
 pub use model::{
     CatalogModel, ModelError, ResolvedModel, Routed, TaskRequest, escalate, resolve_model, route,
     route_noted,
@@ -74,11 +80,13 @@ pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 pub use read_gate::ReadGate;
 pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
+pub use runtime::ModelRuntime;
 pub use scope_store::{inherit_scopes, scopes_dir};
 pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
     new_session_id,
 };
+pub use skill_invocation::BUILTIN_SLASH_COMMANDS;
 pub use spill::{RESULT_LIKE_DIRS, SAVED_TO, SPILL_MARKER, is_result_like, results_dir};
 pub use status::next_attempt;
 pub use title::task_title;

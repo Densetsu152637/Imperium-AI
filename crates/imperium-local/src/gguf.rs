@@ -26,6 +26,30 @@ pub struct GgufInfo {
     pub value_length: Option<u64>,
     /// Longest context the model was trained for.
     pub context_length: Option<u64>,
+    /// `attention.sliding_window`: the window of the layers with sliding-window attention.
+    pub sliding_window: Option<u64>,
+    /// `attention.sliding_window_pattern` as a number: every n-th layer has full attention.
+    pub sliding_window_period: Option<u64>,
+    /// `attention.sliding_window_pattern` as one flag per layer: the layers with a window.
+    pub sliding_window_layers: Option<Vec<bool>>,
+    /// `attention.kv_lora_rank`: multi-head latent attention (DeepSeek), whose cache holds the
+    /// compressed latent and the rotary part instead of keys and values per head.
+    pub kv_lora_rank: Option<u64>,
+    /// `rope.dimension_count`: the rotary part of a head.
+    pub rope_dimension_count: Option<u64>,
+    /// The architecture has state-space (`ssm.*`) layers beside attention: a hybrid model.
+    pub ssm: bool,
+    /// `full_attention_interval`: in a hybrid model with linear-attention or state-space layers
+    /// (Qwen3-Next, Qwen3.5), every n-th layer is full attention and holds a KV cache that
+    /// grows with the context; the others keep a small fixed state.
+    pub full_attention_interval: Option<u64>,
+    /// Bytes of mixture-of-experts expert tensors (`blk.<n>.ffn_*_exps.*`) per layer, indexed
+    /// by layer, in this file's tensor table; empty for a dense model, or when the table was
+    /// not read (it ends early, or a tensor type is unknown). A split model's parts each list
+    /// their own tensors.
+    pub expert_layer_bytes: Vec<u64>,
+    /// Bytes of every tensor this file's table lists (0 when it was not read).
+    pub tensor_bytes: u64,
     /// `general.file_type`: the dominant quantisation.
     pub file_type: Option<u32>,
     /// For split models: which part this is (0-based) and how many there are.
@@ -66,8 +90,19 @@ pub struct About {
 }
 
 impl GgufInfo {
+    /// The layers that hold a KV cache growing with the context: every layer, or only every
+    /// `full_attention_interval`-th one in a hybrid model whose other layers are linear
+    /// attention. `None` when the header gives no layer count.
+    pub fn kv_layers(&self) -> Option<u64> {
+        let layers = self.block_count?;
+        Some(match self.full_attention_interval {
+            Some(interval) if interval > 0 => layers / interval,
+            _ => layers,
+        })
+    }
+
     /// Bytes of KV cache per token of context at the given cache element size, when the
-    /// header has what it takes: layers × KV heads × (key + value head size) × element bytes.
+    /// header has what it takes: KV layers × KV heads × (key + value head size) × element bytes.
     pub fn kv_bytes_per_token(&self, cache_element_bytes: f64) -> Option<u64> {
         self.kv_bytes_per_token_kv(cache_element_bytes, cache_element_bytes)
     }
@@ -75,7 +110,7 @@ impl GgufInfo {
     /// Like [`GgufInfo::kv_bytes_per_token`], with separate element sizes for the key and the
     /// value cache.
     pub fn kv_bytes_per_token_kv(&self, key_bytes: f64, value_bytes: f64) -> Option<u64> {
-        let layers = self.block_count?;
+        let layers = self.kv_layers()?;
         let heads = self.head_count?;
         let kv_heads = self.head_count_kv.unwrap_or(heads);
         let head_dim = self.embedding_length? / heads.max(1);
@@ -155,7 +190,7 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
     if !(2..=3).contains(&version) {
         return Err(GgufError::Version(version));
     }
-    let _tensor_count = read_u64(reader)?;
+    let tensor_count = read_u64(reader)?;
     let kv_count = read_u64(reader)?;
     let mut info = GgufInfo {
         version,
@@ -172,6 +207,18 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
             let count = read_u64(reader)?;
             skip_array(reader, element, count)?;
             info.vocab_size = Some(count);
+            continue;
+        }
+        if key.ends_with(".attention.sliding_window_pattern") && kind == ARRAY {
+            let element = read_u32(reader)?;
+            let count = read_u64(reader)?;
+            if matches!(element, BOOL | UINT8 | INT8) && count <= MAX_PATTERN {
+                let mut flags = vec![0; usize::try_from(count).unwrap_or(0)];
+                reader.read_exact(&mut flags)?;
+                info.sliding_window_layers = Some(flags.iter().map(|flag| *flag != 0).collect());
+            } else {
+                skip_array(reader, element, count)?;
+            }
             continue;
         }
         let texts = matches!(key.as_str(), "general.tags" | "general.languages");
@@ -219,7 +266,16 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
                 continue;
             }
         };
+        if field.starts_with("ssm.") {
+            info.ssm = true;
+            continue;
+        }
         let slot = match field {
+            "full_attention_interval" => &mut info.full_attention_interval,
+            "attention.sliding_window" => &mut info.sliding_window,
+            "attention.sliding_window_pattern" => &mut info.sliding_window_period,
+            "attention.kv_lora_rank" => &mut info.kv_lora_rank,
+            "rope.dimension_count" => &mut info.rope_dimension_count,
             "block_count" => &mut info.block_count,
             "embedding_length" => &mut info.embedding_length,
             "attention.head_count" => &mut info.head_count,
@@ -231,7 +287,119 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
         };
         *slot = Some(number);
     }
+    read_tensors(reader, tensor_count, &mut info)?;
     Ok(info)
+}
+
+/// The most tensors a table is read for.
+const MAX_TENSORS: u64 = 1 << 20;
+
+/// Reads the tensor table after the metadata for the expert tensors' sizes. A table that ends
+/// early (a truncated file, or a read stopped at its cap) leaves them unknown; any other
+/// failure is the reader's and is returned.
+fn read_tensors(
+    reader: &mut (impl Read + Seek),
+    count: u64,
+    info: &mut GgufInfo,
+) -> Result<(), GgufError> {
+    if count == 0 || count > MAX_TENSORS {
+        return Ok(());
+    }
+    let mut experts: Vec<u64> = Vec::new();
+    let mut total = 0u64;
+    let mut known = true;
+    for _ in 0..count {
+        let entry = (|| -> Result<(Option<String>, Option<u64>), GgufError> {
+            let name = read_string(reader)?;
+            let dims = read_u32(reader)?;
+            if dims > 8 {
+                return Err(GgufError::Malformed("tensor with too many dimensions"));
+            }
+            let mut elements = 1u64;
+            for _ in 0..dims {
+                elements = elements.saturating_mul(read_u64(reader)?);
+            }
+            let kind = read_u32(reader)?;
+            let _offset = read_u64(reader)?;
+            Ok((name, tensor_size(kind, elements)))
+        })();
+        let (name, size) = match entry {
+            Ok(entry) => entry,
+            Err(GgufError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(size) = size else {
+            known = false;
+            continue;
+        };
+        total = total.saturating_add(size);
+        if let Some(layer) = name.as_deref().and_then(expert_layer) {
+            let index = usize::try_from(layer).unwrap_or(usize::MAX);
+            if index < 4096 {
+                if experts.len() <= index {
+                    experts.resize(index + 1, 0);
+                }
+                experts[index] = experts[index].saturating_add(size);
+            }
+        }
+    }
+    if known {
+        info.expert_layer_bytes = experts;
+        info.tensor_bytes = total;
+    }
+    Ok(())
+}
+
+/// The layer of an expert tensor (`blk.<n>.ffn_gate_exps.weight`, `..._up_exps`,
+/// `..._down_exps`, `..._gate_up_exps`, and their biases), or `None`.
+fn expert_layer(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("blk.")?;
+    let (layer, tensor) = rest.split_once('.')?;
+    let tensor = tensor.split('.').next()?;
+    (tensor.starts_with("ffn_") && tensor.ends_with("_exps"))
+        .then(|| layer.parse().ok())
+        .flatten()
+}
+
+/// Bytes of a tensor of `elements` values of ggml type `kind`: (block elements, block bytes)
+/// per type; `None` for a type not listed.
+fn tensor_size(kind: u32, elements: u64) -> Option<u64> {
+    let (block, bytes): (u64, u64) = match kind {
+        0 => (1, 4),
+        1 | 30 => (1, 2),
+        2 => (32, 18),
+        3 => (32, 20),
+        6 => (32, 22),
+        7 => (32, 24),
+        8 => (32, 34),
+        9 => (32, 36),
+        10 => (256, 84),
+        11 => (256, 110),
+        12 => (256, 144),
+        13 => (256, 176),
+        14 => (256, 210),
+        15 => (256, 292),
+        16 => (256, 66),
+        17 => (256, 74),
+        18 => (256, 98),
+        19 => (256, 50),
+        20 => (32, 18),
+        21 => (256, 110),
+        22 => (256, 82),
+        23 => (256, 136),
+        24 => (1, 1),
+        25 => (1, 2),
+        26 => (1, 4),
+        27 | 28 => (1, 8),
+        29 => (256, 56),
+        34 => (256, 54),
+        35 => (256, 66),
+        39 => (32, 17),
+        _ => return None,
+    };
+    Some(elements.div_ceil(block).saturating_mul(bytes))
 }
 
 enum Value {
@@ -244,6 +412,8 @@ enum Value {
 
 /// Most strings of an array kept as [`Value::Texts`]; longer arrays (the vocabulary) are skipped.
 const MAX_TEXTS: u64 = 64;
+/// Most per-layer flags of a sliding-window pattern read.
+const MAX_PATTERN: u64 = 4096;
 
 // GGUF value types.
 const UINT8: u32 = 0;
@@ -365,6 +535,27 @@ pub(crate) mod fixture {
         F32(f32),
         StrArray(&'a [&'a str]),
         I32Array(&'a [i32]),
+        BoolArray(&'a [bool]),
+    }
+
+    /// A header with `pairs` and a tensor table of `(name, dims, ggml type)`.
+    pub(crate) fn with_tensors(
+        pairs: &[(&str, V<'_>)],
+        tensors: &[(&str, &[u64], u32)],
+    ) -> Vec<u8> {
+        let mut out = header(pairs);
+        out[8..16].copy_from_slice(&(tensors.len() as u64).to_le_bytes());
+        for (name, dims, kind) in tensors {
+            out.extend((name.len() as u64).to_le_bytes());
+            out.extend(name.as_bytes());
+            out.extend((dims.len() as u32).to_le_bytes());
+            for dim in *dims {
+                out.extend(dim.to_le_bytes());
+            }
+            out.extend(kind.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
+        out
     }
 
     pub(crate) fn header(pairs: &[(&str, V<'_>)]) -> Vec<u8> {
@@ -410,6 +601,12 @@ pub(crate) mod fixture {
                     for item in *items {
                         out.extend(item.to_le_bytes());
                     }
+                }
+                V::BoolArray(items) => {
+                    out.extend(9u32.to_le_bytes());
+                    out.extend(7u32.to_le_bytes());
+                    out.extend((items.len() as u64).to_le_bytes());
+                    out.extend(items.iter().map(|item| u8::from(*item)));
                 }
             }
         }
@@ -594,6 +791,115 @@ mod tests {
         let _ = with_tokens(5, 1 << 40, &[]); // a seek past the end: parsed, not hung on
         // A complete one is read.
         assert_eq!(with_tokens(5, 0, &[]).unwrap().vocab_size, Some(0));
+    }
+
+    #[test]
+    fn attention_layout_fields_are_read() {
+        let bytes = header(&[
+            ("general.architecture", V::Str("gemma3n")),
+            ("gemma3n.block_count", V::U32(4)),
+            ("gemma3n.attention.sliding_window", V::U32(512)),
+            (
+                "gemma3n.attention.sliding_window_pattern",
+                V::BoolArray(&[true, true, false, true]),
+            ),
+            ("gemma3n.attention.kv_lora_rank", V::U32(64)),
+            ("gemma3n.rope.dimension_count", V::U32(16)),
+            ("gemma3n.ssm.state_size", V::U32(128)),
+        ]);
+        let info = read(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(info.sliding_window, Some(512));
+        assert_eq!(
+            info.sliding_window_layers,
+            Some(vec![true, true, false, true])
+        );
+        assert_eq!(
+            (info.kv_lora_rank, info.rope_dimension_count),
+            (Some(64), Some(16))
+        );
+        assert!(info.ssm);
+        let period = header(&[
+            ("general.architecture", V::Str("x")),
+            ("x.attention.sliding_window_pattern", V::U32(4)),
+        ]);
+        let info = read(&mut Cursor::new(period)).unwrap();
+        assert_eq!(info.sliding_window_period, Some(4));
+        assert!(!info.ssm);
+    }
+
+    #[test]
+    fn a_hybrid_model_counts_only_its_full_attention_layers() {
+        // Qwen3.5-9B: 32 layers, every 4th full attention, 4 KV heads of 256 + 256.
+        let hybrid = header(&[
+            ("general.architecture", V::Str("qwen35")),
+            ("qwen35.block_count", V::U32(32)),
+            ("qwen35.embedding_length", V::U32(4096)),
+            ("qwen35.attention.head_count", V::U32(16)),
+            ("qwen35.attention.head_count_kv", V::U32(4)),
+            ("qwen35.attention.key_length", V::U32(256)),
+            ("qwen35.attention.value_length", V::U32(256)),
+            ("qwen35.full_attention_interval", V::U32(4)),
+            ("qwen35.ssm.state_size", V::U32(128)),
+        ]);
+        let info = read(&mut Cursor::new(hybrid)).unwrap();
+        assert_eq!(info.full_attention_interval, Some(4));
+        assert_eq!(info.kv_layers(), Some(8));
+        // 8 layers x 4 heads x 512 x 2 bytes, not the 32 layers of a dense model.
+        assert_eq!(info.kv_bytes_per_token(2.0), Some(8 * 4 * 512 * 2));
+        let mut dense = info.clone();
+        dense.full_attention_interval = None;
+        assert_eq!(dense.kv_bytes_per_token(2.0), Some(32 * 4 * 512 * 2));
+    }
+
+    #[test]
+    fn the_cache_type_scales_the_estimate() {
+        let info = read(&mut Cursor::new(llama("Test 8B"))).unwrap();
+        let f16 = info.kv_bytes_per_token(2.0).unwrap();
+        let q8 = info.kv_bytes_per_token(1.0).unwrap();
+        assert_eq!(f16, 2 * q8);
+        // Separate key and value types add up.
+        assert_eq!(info.kv_bytes_per_token_kv(2.0, 1.0), Some(f16 / 2 * 3 / 2));
+    }
+
+    #[test]
+    fn expert_tensors_are_summed_per_layer() {
+        use super::fixture::with_tensors;
+        let pairs = [
+            ("general.architecture", V::Str("qwen3moe")),
+            ("qwen3moe.block_count", V::U32(2)),
+        ];
+        // Layer 0: gate and up as Q4_K (256 elements in 144 bytes), down as Q6_K (210 per 256);
+        // layer 1 the same; attention as F16 is not an expert.
+        let tensors: [(&str, &[u64], u32); 7] = [
+            ("blk.0.ffn_gate_exps.weight", &[512, 256, 4], 12),
+            ("blk.0.ffn_up_exps.weight", &[512, 256, 4], 12),
+            ("blk.0.ffn_down_exps.weight", &[256, 512, 4], 14),
+            ("blk.0.attn_q.weight", &[512, 512], 1),
+            ("blk.1.ffn_gate_exps.weight", &[512, 256, 4], 12),
+            ("blk.1.ffn_up_exps.weight", &[512, 256, 4], 12),
+            ("blk.1.ffn_down_exps.weight", &[256, 512, 4], 14),
+        ];
+        let info = read(&mut Cursor::new(with_tensors(&pairs, &tensors))).unwrap();
+        let per_layer = 2 * (512 * 256 * 4 / 256 * 144) + 512 * 256 * 4 / 256 * 210;
+        assert_eq!(info.expert_layer_bytes, vec![per_layer, per_layer]);
+        assert_eq!(info.tensor_bytes, 2 * per_layer + 512 * 512 * 2);
+        // A dense model has none.
+        let dense: [(&str, &[u64], u32); 2] = [
+            ("blk.0.ffn_gate.weight", &[512, 256], 12),
+            ("blk.0.attn_q.weight", &[512, 512], 1),
+        ];
+        let info = read(&mut Cursor::new(with_tensors(&pairs, &dense))).unwrap();
+        assert!(info.expert_layer_bytes.is_empty());
+        assert!(info.tensor_bytes > 0);
+        // A table cut short leaves the sizes unknown, not the header unread.
+        let mut cut = with_tensors(&pairs, &tensors);
+        cut.truncate(cut.len() - 10);
+        let info = read(&mut Cursor::new(cut)).unwrap();
+        assert_eq!(info.block_count, Some(2));
+        assert!(info.expert_layer_bytes.is_empty());
+        assert_eq!(expert_layer("blk.12.ffn_gate_up_exps.weight"), Some(12));
+        assert_eq!(expert_layer("blk.3.ffn_down_exps.bias"), Some(3));
+        assert_eq!(expert_layer("blk.3.ffn_down_shexp.weight"), None);
     }
 
     #[test]

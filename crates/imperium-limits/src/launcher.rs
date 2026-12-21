@@ -3,12 +3,15 @@
 //! so no extra process stays and nothing of the program runs outside the unit. It needs no
 //! `unsafe` (file writes, `setrlimit` and `CommandExt::exec`).
 //!
-//! Arguments: `[--class NAME] [--cgroup PATH] [--rlimit-data BYTES] [--oom-adj N] -- PROGRAM
-//! ARGS...`. Every child gets `RLIMIT_CORE = 0` and `IMPERIUM_LIMITS_UNIT=<class>` (a hint for
-//! a daemon started inside a unit, which grants nothing).
+//! Arguments: `[--class NAME] [--cgroup PATH] [--rlimit-data BYTES] [--oom-adj N] [--confine
+//! [--landlock-deny-tcp] [--landlock ACCESS PATH]...] -- PROGRAM ARGS...`. Every child gets
+//! `RLIMIT_CORE = 0` and `IMPERIUM_LIMITS_UNIT=<class>` (a hint for a daemon started inside a
+//! unit, which grants nothing). With `--confine` the launcher applies a Landlock ruleset
+//! ([`crate::confine`]) last, after the cgroup and the rlimits, so the program is both capped and
+//! confined.
 //!
-//! Exit codes: 125 when the unit could not be joined or set (`refused_start`), 127 when `exec`
-//! failed.
+//! Exit codes: 125 when the unit could not be joined or set (`refused_start`), 124 when the
+//! confinement could not be applied ([`crate::confine::NOT_CONFINED`]), 127 when `exec` failed.
 
 use std::{
     ffi::OsString,
@@ -17,6 +20,8 @@ use std::{
 };
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+use crate::confine::{Confinement, NOT_CONFINED};
 
 /// The exit code of a launch refused before the program ran.
 pub const REFUSED: i32 = 125;
@@ -27,6 +32,7 @@ struct Options {
     cgroup: Option<PathBuf>,
     rlimit_data: Option<u64>,
     oom_adj: Option<i32>,
+    confine: Option<Confinement>,
     program: Option<OsString>,
     args: Vec<OsString>,
 }
@@ -55,6 +61,23 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
             Some("--oom-adj") => {
                 options.oom_adj =
                     Some(i32::try_from(number(value()?)?).map_err(|err| err.to_string())?);
+            }
+            Some("--confine") => {
+                options.confine.get_or_insert_with(Confinement::default);
+            }
+            Some("--landlock-deny-tcp") => {
+                options
+                    .confine
+                    .get_or_insert_with(Confinement::default)
+                    .deny_tcp = true;
+            }
+            Some("--landlock") => {
+                let access = value()?;
+                let path = value()?;
+                options
+                    .confine
+                    .get_or_insert_with(Confinement::default)
+                    .push(&access, path)?;
             }
             Some("--") => {
                 options.program = args.next();
@@ -141,6 +164,13 @@ pub fn run(args: Vec<OsString>) -> i32 {
         eprintln!("imperium limit: refused to start: {err}");
         return REFUSED;
     }
+    // Last: a confined process could no longer join its cgroup or raise its OOM score.
+    if let Some(confinement) = &options.confine
+        && let Err(err) = confinement.restrict()
+    {
+        eprintln!("imperium limit: not confined, so not started: {err}");
+        return NOT_CONFINED;
+    }
     let Some(program) = options.program else {
         return REFUSED;
     };
@@ -185,6 +215,30 @@ mod tests {
         assert_eq!(options.oom_adj, Some(500));
         assert_eq!(options.program.unwrap(), "sh");
         assert_eq!(options.args, args(&["-c", "--cgroup"]));
+        assert!(options.confine.is_none());
+    }
+
+    #[test]
+    fn a_confinement_is_read_before_the_program() {
+        let options = parse(args(&[
+            "--confine",
+            "--landlock-deny-tcp",
+            "--landlock",
+            "rw",
+            "/work",
+            "--",
+            "sh",
+            "--landlock",
+        ]))
+        .unwrap();
+        let confine = options.confine.unwrap();
+        assert!(confine.deny_tcp);
+        assert_eq!(
+            confine.rules,
+            vec![(PathBuf::from("/work"), crate::confine::Access::ReadWrite)]
+        );
+        assert_eq!(options.args, args(&["--landlock"]));
+        assert!(parse(args(&["--landlock", "all", "/", "--", "sh"])).is_err());
     }
 
     #[test]

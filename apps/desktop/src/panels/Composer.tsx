@@ -8,7 +8,10 @@
 // cancels. Typing `@` opens a picker over the session's files (`session.files`): the chosen path goes
 // into the message and the file becomes a chip, staged like any attachment but refused by the daemon
 // when it is outside the session's folders. A slash command (`/init`, `/code-review`,
-// `/security-review`) is not sent as text but asks the daemon to run it (`onCommand`).
+// `/security-review`) is not sent as text but asks the daemon to run it (`onCommand`). Typing `/` at
+// the start opens a picker over those commands and the session's skills (`session.skills`); a skill
+// (`/<skill> [arguments]`) is sent as an ordinary message, which the daemon expands, and always
+// queued, since it starts a turn of its own.
 
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ArrowUp, ListPlus, Mic, Paperclip, X } from "lucide-react";
@@ -21,6 +24,8 @@ import type {
   SessionAttachResult,
   SessionFile,
   SessionFilesResult,
+  SessionSkill,
+  SessionSkillsResult,
   VoiceTranscribeResult,
 } from "@imperium/protocol";
 
@@ -28,7 +33,7 @@ import {
   addMention,
   addUploading,
   baseName,
-  canSend,
+  canSend as canSendAttachments,
   markFailed,
   markReady,
   pastedName,
@@ -39,13 +44,24 @@ import {
   type Chip,
 } from "../sessions/attachments";
 import { ComposerChips } from "../components/AttachmentChips";
+import { CommentList } from "../components/CommentList";
+import { composeWithComments, type ReviewComment } from "../sessions/comments";
 import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
+import { SlashPicker, slashOptionId } from "../components/SlashPicker";
 import { IconButton } from "../components/IconButton";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { insideTauri } from "../daemon/connection";
 import { useSettings } from "../settings/settings";
 import { activeMention, composeMessage, insertMention, mentionToken, syncMentions, withoutMention } from "../sessions/mentions";
-import { builtinOf, parseSlash } from "../sessions/slash";
+import {
+  activeSlash,
+  builtinOf,
+  insertSlash,
+  parseSlash,
+  skillInvocation,
+  slashOptions,
+  type SlashOption,
+} from "../sessions/slash";
 import {
   Recorder,
   formatElapsed,
@@ -54,9 +70,12 @@ import {
   isPttRelease,
   microphoneError,
   pttStep,
+  transcribeError,
   type PttEvent,
   type PttState,
 } from "../sessions/voice";
+import { canSend as canSendComposer, restoreAfterFailure, sendKeyLabel, shouldClearDraft } from "./composerSend";
+import { sequence } from "../shared/cell.ts";
 
 /** The most a browser uploads in one `session.attach` (the daemon connection takes about 16 MiB per message). */
 const UPLOAD_LIMIT = 12 * 1024 * 1024;
@@ -67,22 +86,43 @@ type Props = {
   hidden: boolean;
   client: DaemonClient | null;
   placeholder: string;
-  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void;
+  /** Sends the message; a promise settling `false` says it failed (pending comments then stay). */
+  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void | Promise<boolean | void>;
+  /** The session's pending comments on the assistant's replies, listed above the message box and sent with it. */
+  comments?: readonly ReviewComment[];
+  onRemoveComment?: (id: number) => void;
+  /** The comments a send carried went through: drop them. */
+  onCommentsSent?: (ids: number[]) => void;
   /** A slash command, with what followed it; without it (a subagent's view) it is an ordinary message. */
   onCommand?: (command: BuiltinCommand, args: string) => void;
   /** Text to put in the message box (a message branched from, to edit); `nonce` repeats it. */
   prefill?: { text: string; nonce: number } | null;
+  /** The daemon is unreachable: Send is disabled and says why. */
+  offline?: boolean;
 };
 
-let nextKey = 0;
-const chipKey = () => `chip-${++nextKey}`;
+const nextKey = sequence();
+const chipKey = () => `chip-${nextKey()}`;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** Matches the picker asks for at a time. */
 const MENTION_LIMIT = 8;
 
-export function Composer({ sessionId, busy, hidden, client, placeholder, onSend, onCommand, prefill = null }: Props) {
+export function Composer({
+  sessionId,
+  busy,
+  hidden,
+  client,
+  placeholder,
+  onSend,
+  comments = [],
+  onRemoveComment,
+  onCommentsSent,
+  onCommand,
+  prefill = null,
+  offline = false,
+}: Props) {
   const settings = useSettings();
   const [draft, setDraft] = useState("");
   const [chips, setChips] = useState<Chip[]>([]);
@@ -102,11 +142,22 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
   const root = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
 
+  // The session's skills, for `/`: fetched when a message first starts with `/`.
+  const [skills, setSkills] = useState<SessionSkill[] | null>(null);
+  const [slashPicked, setSlashPicked] = useState(0);
+  // Esc closed the `/` picker; it opens again once the message no longer starts with a name.
+  const [slashDismissed, setSlashDismissed] = useState(false);
+
+  // The session shown now, so a send that fails after a switch gives nothing back here.
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
+
   // A different session starts with an empty composer.
   useEffect(() => {
     setDraft("");
     setChips([]);
     setFound({ files: [], truncated: false });
+    setSkills(null);
   }, [sessionId]);
 
   // ---- @ mentions ----
@@ -136,6 +187,40 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
     };
   }, [client, sessionId, query]);
   const pickerOpen = mention !== null && dismissed !== mention.start && found.files.length > 0;
+
+  // ---- / commands and skills ----
+
+  const slashQuery = activeSlash(draft, caret);
+  const slashWanted = slashQuery !== null;
+  useEffect(() => {
+    if (!slashWanted) {
+      setSlashDismissed(false);
+      return;
+    }
+    if (skills !== null || !client) return;
+    let current = true;
+    client
+      .call<SessionSkillsResult>("session.skills", { session_id: sessionId })
+      .then((result) => current && setSkills(result.skills))
+      // An older daemon has no `session.skills`: only the built-in commands are offered.
+      .catch(() => current && setSkills([]));
+    return () => {
+      current = false;
+    };
+  }, [client, sessionId, slashWanted, skills]);
+  const slashChoices = slashQuery === null ? [] : slashOptions(slashQuery, skills ?? []);
+  const slashOpen = !pickerOpen && !slashDismissed && slashChoices.length > 0;
+  useEffect(() => setSlashPicked(0), [slashQuery]);
+
+  const chooseSlash = (option: SlashOption) => {
+    const next = insertSlash(draft, option);
+    setDraft(next.text);
+    setCaret(next.caret);
+    requestAnimationFrame(() => {
+      field.current?.focus();
+      field.current?.setSelectionRange(next.caret, next.caret);
+    });
+  };
 
   const chooseMention = (file: SessionFile) => {
     if (!mention) return;
@@ -286,7 +371,7 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
       });
       dispatch({ type: "done" });
     } catch (error) {
-      dispatch({ type: "failed", message: message(error) });
+      dispatch({ type: "failed", message: transcribeError(error) });
     }
     // `dispatch` (declared below) reads only refs, so this need not change with it.
   }, [client]);
@@ -358,17 +443,41 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
 
   // ---- Sending ----
 
-  const ready = canSend(draft, chips);
+  // Comments alone make a message, once nothing is still uploading.
+  const ready = canSendAttachments(draft, chips) || (comments.length > 0 && !chips.some((chip) => chip.state === "uploading"));
   // While the agent works the composer stays open and sending always queues the message for
   // after the turn; a queued message's Steer button moves it into the running turn. The one
   // shortcut that steers directly is Ctrl+Shift+Enter.
   const send = (mode: SendMode = "queue") => {
-    if (!canSend(draft, chips)) return;
-    const slash = chips.length === 0 ? parseSlash(draft) : null;
+    if (!canSendComposer(ready, offline)) return;
+    const slash = chips.length === 0 && comments.length === 0 ? parseSlash(draft) : null;
     if (slash && onCommand) {
       onCommand(builtinOf(slash.command), slash.rest);
     } else {
-      onSend(composeMessage(draft, chips), mode, readyAttachments(chips));
+      // A skill starts a turn of its own, so it is queued even when asked to steer.
+      const invokes = comments.length === 0 && skillInvocation(draft, skills ?? []) !== null;
+      const text = composeWithComments(comments, composeMessage(draft, chips));
+      const result = onSend(text, invokes ? "queue" : mode, readyAttachments(chips));
+      // The comments leave with the message once it went through; a failed send keeps them.
+      if (comments.length > 0) {
+        const ids = comments.map((comment) => comment.id);
+        void Promise.resolve(result).then((ok) => {
+          if (ok !== false) onCommentsSent?.(ids);
+        }, () => undefined);
+      }
+      // A send that failed gives the message back, unless something new was typed meanwhile:
+      // the message box never loses text silently (FIX-SEND).
+      const sentDraft = draft;
+      const sentChips = chips;
+      const sentTo = sessionId;
+      const restore = () => {
+        const here = sessionRef.current === sentTo;
+        setDraft((current) => restoreAfterFailure(current, sentDraft, here));
+        setChips((current) => restoreAfterFailure(current, sentChips, here));
+      };
+      void Promise.resolve(result).then((ok) => {
+        if (!shouldClearDraft(ok)) restore();
+      }, restore);
     }
     setDraft("");
     setChips([]);
@@ -412,6 +521,7 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
           )}
         </div>
       )}
+      <CommentList comments={comments} onRemove={(id) => onRemoveComment?.(id)} />
       <ComposerChips
         chips={chips}
         onRemove={(key) => {
@@ -444,6 +554,15 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
             event.target.value = "";
           }}
         />
+        {slashOpen && (
+          <SlashPicker
+            id={pickerId}
+            options={slashChoices}
+            index={Math.min(slashPicked, slashChoices.length - 1)}
+            onChoose={chooseSlash}
+            onHover={setSlashPicked}
+          />
+        )}
         {pickerOpen && (
           <MentionPicker
             id={pickerId}
@@ -459,10 +578,16 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
           value={draft}
           aria-label="Message"
           placeholder={placeholder}
-          role={pickerOpen ? "combobox" : undefined}
-          aria-expanded={pickerOpen || undefined}
-          aria-controls={pickerOpen ? pickerId : undefined}
-          aria-activedescendant={pickerOpen ? mentionOptionId(pickerId, picked) : undefined}
+          role={pickerOpen || slashOpen ? "combobox" : undefined}
+          aria-expanded={pickerOpen || slashOpen || undefined}
+          aria-controls={pickerOpen || slashOpen ? pickerId : undefined}
+          aria-activedescendant={
+            pickerOpen
+              ? mentionOptionId(pickerId, picked)
+              : slashOpen
+                ? slashOptionId(pickerId, Math.min(slashPicked, slashChoices.length - 1))
+                : undefined
+          }
           onChange={(event) => {
             setDraft(event.target.value);
             setCaret(event.target.selectionStart);
@@ -475,6 +600,27 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
             attachFiles(files);
           }}
           onKeyDown={(event) => {
+            if (slashOpen) {
+              const last = slashChoices.length - 1;
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                setSlashPicked((index) => (index + step < 0 ? last : index + step > last ? 0 : index + step));
+                return;
+              }
+              // Tab completes; Enter completes too unless the name is already whole, which sends it.
+              const chosen = slashChoices[Math.min(slashPicked, last)];
+              if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && chosen.name !== slashQuery)) {
+                event.preventDefault();
+                chooseSlash(chosen);
+                return;
+              }
+              if (event.key === "Escape") {
+                event.preventDefault();
+                setSlashDismissed(true);
+                return;
+              }
+            }
             if (pickerOpen && mention) {
               const last = found.files.length - 1;
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -539,10 +685,10 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
           type="submit"
           icon={busy ? ListPlus : ArrowUp}
           label={busy ? "Queue" : "Send"}
-          tooltip={busy ? "Queue for after this turn (Enter)" : "Send (Enter)"}
+          tooltip={offline ? "Imperium Core is not connected" : `${busy ? "Queue for after this turn" : "Send"} (${sendKeyLabel(settings.sendKey)})`}
           variant="primary"
           className="send"
-          disabled={!ready}
+          disabled={!ready || offline}
         />
       </form>
     </div>

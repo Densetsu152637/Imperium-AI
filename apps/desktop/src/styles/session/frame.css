@@ -1,0 +1,268 @@
+/* Disclosure rows: a chevron that turns as the section opens. */
+.plan > summary {
+  list-style: none;
+}
+
+.tool > summary::-webkit-details-marker,
+.plan > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool > summary::before,
+.plan > summary::before {
+  content: "›";
+  display: inline-block;
+  flex: none;
+  width: var(--icon-sm);
+  color: var(--text-subtle);
+  text-align: center;
+  transition: transform var(--dur-fast) var(--ease-standard);
+}
+
+.tool[open] > summary::before,
+.plan[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+/* Session: a header, the conversation, and the composer at the bottom. Everything stacked under the
+   transcript shares one gutter and one column, so the edges line up and no component touches the
+   prompt box's side padding. */
+.session {
+  --session-gutter: var(--session-gutter-wide);
+  /* The readable measure, resolved once here so every element in the column agrees whatever its own
+     font size (a bare `ch` would differ per element). */
+  --col-max: calc(var(--prose-max) * var(--prose-scale));
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+}
+
+.session > :is(.plan, .archived-note, .needs-model, .stopped-banner, .queue, .session-drawer, .composer-area, .session-footer, .composer, .new-session-intro, .new-session-error, .branch-note, .pr-card) {
+  flex: none;
+  width: calc(100% - 2 * var(--session-gutter));
+  max-width: var(--col-max);
+  margin-inline: auto;
+}
+
+/* The same gap under each, so stacked components never touch. */
+.session > :is(.archived-note, .needs-model, .stopped-banner, .queue, .session-drawer, .composer-area, .composer) {
+  margin-bottom: var(--sp-2);
+}
+
+.session-top {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-3) var(--session-gutter);
+  border-bottom: 1px solid var(--border);
+}
+
+/* Under the composer: the model at the left, cost, options, and the context meter at the right. */
+.session-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  /* Inside the well's own padding, so the footer's controls sit under the composer's contents. */
+  padding: 0 calc(var(--sp-2) + var(--px));
+  margin-bottom: var(--sp-3);
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+
+.session-footer-spacer {
+  flex: 1;
+}
+
+.session-footer button.select {
+  min-width: 0;
+  max-width: 18rem;
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-sm);
+  background: transparent;
+  border-color: transparent;
+}
+
+.session-footer button.select:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: transparent;
+}
+
+.session-footer button.select.open {
+  background: var(--surface-active);
+  border-color: transparent;
+}
+
+.model-select {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+/* Beside the model, for models that can reason: quieter than the model it qualifies. */
+.effort-select {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.session-footer .effort-select-button .select-value {
+  color: var(--text-muted);
+}
+
+/* A model that cannot reason: the control stays, greyed out, with a tooltip saying why. */
+.effort-select.unavailable {
+  opacity: var(--opacity-disabled);
+  cursor: not-allowed;
+}
+
+.effort-select.unavailable button.select {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+/* How actions are approved: as quiet as the effort beside it. */
+.mode-select {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.session-footer .mode-select-button .select-value {
+  color: var(--text-muted);
+}
+
+/* The Ratio profile a new session runs: a consequential choice, so in the text colour beside the
+   model; while it cannot be picked (loading, Ratio off) its placeholder is muted. */
+.session-footer .profile-select-button .select-value {
+  color: var(--text);
+}
+
+.session-footer .profile-select-button .select-value.placeholder {
+  color: var(--text-muted);
+}
+
+.session-footer .model-select-button .select-value {
+  color: var(--text);
+  font-weight: var(--fw-medium);
+}
+
+.session-footer .model-select-button .select-value.placeholder {
+  color: var(--accent-text);
+}
+
+.model-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: calc(360 * var(--px));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-status.error {
+  margin: 0;
+}
+
+.model-note {
+  color: var(--warn);
+}
+
+/* "No llama.cpp runtime yet" before a local model is chosen: wraps instead of being cut off. */
+.model-status.model-runtime-warning {
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  max-width: calc(510 * var(--px));
+  margin: 0;
+  color: var(--warn);
+  white-space: normal;
+}
+
+.session-footer button.icon-only {
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+}
+
+.session-footer .footer-button[aria-expanded="true"],
+.context-meter[aria-expanded="true"] {
+  background: var(--surface-active);
+  color: var(--text);
+}
+
+/* The context meter: a slim bar against the window and `used / window` tokens. */
+.context-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-meter-bar {
+  position: relative;
+  width: calc(56 * var(--px));
+  height: calc(5 * var(--px));
+  border-radius: var(--radius-full);
+  background: var(--surface-active);
+  overflow: hidden;
+}
+
+.context-meter-bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--accent-strong);
+  transition: width var(--dur-base) var(--ease-standard);
+}
+
+.context-meter.high .context-meter-bar > span {
+  background: var(--warn);
+}
+
+.context-meter.full .context-meter-bar > span {
+  background: var(--danger);
+}
+
+/* What the footer opened: above the composer, scrolling within a capped height. */
+.session-drawer {
+  position: relative;
+  max-height: 45vh;
+  overflow: auto;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  animation: rise-in var(--dur-base) var(--ease-enter);
+}
+
+.session-drawer-close {
+  position: absolute;
+  top: var(--sp-2);
+  right: var(--sp-2);
+  z-index: var(--z-raised);
+}
+
+.option-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  cursor: pointer;
+}
+
+.usage-mode {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}

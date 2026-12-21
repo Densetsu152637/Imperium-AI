@@ -5,11 +5,10 @@ import { useCallback, useEffect, useState } from "react";
 import type { ConfigChange, ConfigChangesResult, ConfigUndoResult } from "@imperium/protocol";
 import { formatAgo } from "../shared/ago";
 import { changeDetails, undoLabel } from "./configChanges";
-import { Badge } from "../components/Badge";
+import { Badge, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { Row } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 
 /** What agents changed in the app config (`config.changes`), newest first, each with Undo (`config.undo`). */

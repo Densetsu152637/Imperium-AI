@@ -8,7 +8,10 @@
 //!   a mod's page (loopback TCP), a plain token holder and an agent's command get `-32005`.
 //! - A `cloud.set_limits` that only lowers caps is answered to any local caller but a paired
 //!   phone: an agent may tighten its own leash, never loosen it.
-//! - `cloud.status` and `cloud.usage` are read-only, open to every authenticated client.
+//! - `cloud.add_model` writes a row to the model table, the one way a catalogue model becomes
+//!   routable, so it has the same gate: a paid model is reached only through a row the user made.
+//! - `cloud.status`, `cloud.usage` and `cloud.catalogue` are read-only, open to every
+//!   authenticated client.
 //! - On a server, sign-in and raising a cap are `-32010` (`cloud_sign_in`) before any caller is
 //!   looked at.
 //!
@@ -16,8 +19,9 @@
 //! them (it can read the keychain). The caps on the key, in the cloud, are the boundary (G4).
 
 use imperium_protocol::methods::{
-    CloudLimits, CloudOpenTopUp, CloudOpenTopUpParams, CloudSetLimits, CloudSetLimitsResult,
-    CloudSignInPoll, CloudSignInPollParams, CloudSignInStart, CloudSignInStartParams, CloudSignOut,
+    CloudAddModel, CloudAddModelParams, CloudCatalogue, CloudCatalogueParams, CloudLimits,
+    CloudOpenTopUp, CloudOpenTopUpParams, CloudSetLimits, CloudSetLimitsResult, CloudSignInPoll,
+    CloudSignInPollParams, CloudSignInStart, CloudSignInStartParams, CloudSignOut,
     CloudSignOutParams, CloudStatus, CloudStatusParams, CloudUsage, CloudUsageParams,
 };
 
@@ -47,6 +51,19 @@ impl Connection {
             CloudUsage::NAME => {
                 call_later::<CloudUsage, _>(c.params.take(), c.later, |params: CloudUsageParams| {
                     crate::cloud::usage(Arc::clone(&self.state), params)
+                })
+            }
+            CloudCatalogue::NAME => call_later::<CloudCatalogue, _>(
+                c.params.take(),
+                c.later,
+                |params: CloudCatalogueParams| {
+                    crate::cloud::catalogue(Arc::clone(&self.state), params)
+                },
+            ),
+            CloudAddModel::NAME => {
+                call::<CloudAddModel>(c.params.take(), |params: CloudAddModelParams| {
+                    self.account_gate("add an Imperium Cloud model to the model table")?;
+                    crate::cloud::add_model(&self.state, &params)
                 })
             }
             CloudSignInStart::NAME => match decode::<CloudSignInStart>(c.params.take()) {

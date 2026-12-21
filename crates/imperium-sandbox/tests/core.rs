@@ -9,11 +9,11 @@ use std::{
 };
 
 use imperium_sandbox::{
-    ApplyOptions, Backend, ChangeStatus, CopyOptions, DiskWatcher, EnvSpec, ExcludeReason,
-    ExtractOptions, FinishOptions, HostPaths, HostRules, Manifest, PrepareOptions, Prepared, Probe,
-    ProbeReason, RefusalReason, Run, RunRoot, SandboxError, SandboxSpec, build_environment,
-    check_final_path, check_read_grant, check_workspace, copy_workspace, diff, extract, prepare,
-    refuse_env_name, refuse_reason, sweep,
+    ApplyOptions, BLOCK_BYTES, Backend, ChangeStatus, CopyOptions, DiskWatcher, EnvSpec,
+    ExcludeReason, ExtractOptions, FinishOptions, FolderSize, HostPaths, HostRules, Manifest,
+    PrepareOptions, Prepared, Probe, ProbeReason, RefusalReason, Run, RunRoot, SandboxError,
+    SandboxSpec, build_environment, check_final_path, check_read_grant, check_workspace,
+    copy_workspace, diff, extract, prepare, refuse_env_name, refuse_reason, sweep,
 };
 
 struct World {
@@ -1298,9 +1298,10 @@ fn the_size_poll_reports_a_folder_grown_past_its_cap() {
     let folder = world.dir().join("watched");
     put(&folder, "small.txt", "0123456789");
     let (sender, receiver) = std::sync::mpsc::channel();
+    let cap = 3 * BLOCK_BYTES;
     let watcher = DiskWatcher::start(
         folder.clone(),
-        100,
+        cap,
         Duration::from_millis(20),
         move |limit| {
             sender.send(limit).unwrap();
@@ -1309,10 +1310,12 @@ fn the_size_poll_reports_a_folder_grown_past_its_cap() {
     std::thread::sleep(Duration::from_millis(120));
     assert!(watcher.exceeded().is_none(), "under the cap");
     put(&folder, "big/grown.bin", &"x".repeat(200));
+    put(&folder, "big/more.bin", "y");
     let limit = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(limit.limit, "disk");
-    assert_eq!(limit.value_bytes, 100);
-    assert!(limit.observed_bytes >= 200);
+    assert_eq!(limit.value_bytes, cap);
+    assert!(limit.observed_bytes > cap);
+    assert!(limit.unreadable.is_none());
     assert_eq!(watcher.exceeded(), Some(limit));
 }
 
@@ -1333,7 +1336,74 @@ fn a_watcher_that_is_dropped_stops_polling() {
     drop(watcher);
     put(&folder, "late.bin", &"x".repeat(100));
     assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
-    assert_eq!(imperium_sandbox::folder_size(&folder), 100);
+    assert_eq!(imperium_sandbox::folder_size(&folder).bytes, BLOCK_BYTES);
+}
+
+/// Every entry counts at least a block, so a flood of empty files or folders adds up, and a
+/// longer file counts whole blocks.
+#[test]
+fn the_size_counts_a_block_per_entry_at_least() {
+    let world = World::new();
+    let folder = world.dir().join("counted");
+    for index in 0..10 {
+        put(&folder, &format!("empty{index}"), "");
+    }
+    put(&folder, "nested/deeper/one.bin", &"z".repeat(5000));
+    let size = imperium_sandbox::folder_size(&folder);
+    assert!(size.unreadable.is_none());
+    // Ten empty files, two folders, one file of two blocks.
+    assert_eq!(size.bytes, (10 + 2 + 2) * BLOCK_BYTES);
+    assert_eq!(
+        imperium_sandbox::folder_size(&world.dir().join("absent")),
+        FolderSize::default()
+    );
+}
+
+/// A folder the poll cannot read counts as past any cap, and the run's cleanup still removes it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_folder_is_past_the_cap_and_still_removed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let root = RunRoot::new(world.dir().join("runs"));
+    let run = Run::create(&root).unwrap();
+    let folder = run.paths().folder.clone();
+    let hidden = run.paths().workspace.join("h");
+    put(&hidden, "deep/inner/f", "x");
+    fs::set_permissions(hidden.join("deep/inner"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(hidden.join("deep"), fs::Permissions::from_mode(0o300)).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o300)).unwrap();
+    if fs::read_dir(&hidden).is_ok() {
+        // A privileged user reads any folder: nothing to check here.
+        eprintln!("skipping: permissions do not hold for this user");
+        let _ = fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700));
+        return;
+    }
+    let size = imperium_sandbox::folder_size(&folder);
+    assert_eq!(size.unreadable.as_deref(), Some(hidden.as_path()));
+    assert!(size.exceeds(u64::MAX));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _watcher = DiskWatcher::start(
+        folder.clone(),
+        u64::MAX,
+        Duration::from_millis(10),
+        move |limit| {
+            let _ = sender.send(limit);
+        },
+    );
+    let limit = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(limit.unreadable.as_deref(), Some(hidden.as_path()));
+    run.discard().unwrap();
+    assert!(!folder.exists());
+
+    // A crashed run's folder with the same trap is swept whole.
+    let stale = root.path().join("0123456789abcdef0123456789abcdef");
+    put(&stale.join("workspace/h"), "f", "x");
+    fs::File::create(stale.join("lock")).unwrap();
+    fs::set_permissions(stale.join("workspace/h"), fs::Permissions::from_mode(0o000)).unwrap();
+    let swept = sweep(&root).unwrap();
+    assert!(swept.removed.contains(&stale), "{swept:?}");
+    assert!(!stale.exists());
 }
 
 // ---- The backend trait ------------------------------------------------------------------------------------

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-runtime-user-call"
+description = "Enables the runtime_user_call command without any pre-configured scope."
+commands.allow = ["runtime_user_call"]
+
+[[permission]]
+identifier = "deny-runtime-user-call"
+description = "Denies the runtime_user_call command without any pre-configured scope."
+commands.deny = ["runtime_user_call"]

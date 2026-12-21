@@ -16,12 +16,16 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use imperium_api::time::unix_ms;
-use imperium_config::{Effective, LimitsStatus, Paths};
+use imperium_config::{Effective, LimitMode, LimitsStatus, Paths};
 use imperium_limits::{
-    Mechanism,
+    Caps, Class, Config, Launcher, Limits, Mechanism,
     delegation::{Outcome, Via},
 };
+use imperium_protocol::jsonrpc::Notification;
+use imperium_protocol::limits::{RESOURCE_LIMITED, ResourceAction, ResourceLimited};
+use imperium_tools::{CapScope, LimitNotice, Plan};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 /// Most journal entries kept.
 const KEEP: usize = 500;
@@ -53,6 +57,9 @@ pub struct LimitsState {
     outcome: Outcome,
     started_unix_ms: u64,
     inner: Mutex<Inner>,
+    /// The units' host: every command starts in one of its cap units. `None` when it could not
+    /// be set up (then commands start with no unit, as before).
+    limits: Option<Arc<Limits>>,
 }
 
 struct Inner {
@@ -62,6 +69,79 @@ struct Inner {
 }
 
 static STATE: OnceLock<Arc<LimitsState>> = OnceLock::new();
+
+/// Where `resource.limited` goes: every connected client.
+static ANNOUNCE: OnceLock<broadcast::Sender<Notification>> = OnceLock::new();
+
+/// Connects the notices to the daemon's clients.
+pub(crate) fn connect(announcements: broadcast::Sender<Notification>) {
+    let _ = ANNOUNCE.set(announcements);
+}
+
+/// The caps a group (a session's aggregate, the total) carries: none in `warn` mode, which sets
+/// no enforced limit anywhere.
+fn enforced_group_caps(effective: &Effective, caps: &imperium_config::GroupCaps) -> Caps {
+    if effective.mode == LimitMode::Warn {
+        Caps::default()
+    } else {
+        group_caps(caps)
+    }
+}
+
+fn group_caps(caps: &imperium_config::GroupCaps) -> Caps {
+    Caps {
+        memory_bytes: Some(caps.memory_bytes),
+        processes: Some(caps.processes),
+        tasks: Some(caps.tasks),
+        cpu_percent: None,
+    }
+}
+
+/// The units' host for this daemon: the total's caps, the delegated subtree when there is one,
+/// and this executable's hidden `limit` subcommand as the Linux launcher. Also the outcome the
+/// units really run under: a subtree that was chosen but cannot be opened (a partial delegation)
+/// falls back to rlimits and the poll rather than leaving the daemon with no units.
+fn make_limits(outcome: &Outcome, effective: &Effective) -> (Option<Arc<Limits>>, Outcome) {
+    let launcher = std::env::current_exe().ok().map(|program| Launcher {
+        program,
+        args: vec![std::ffi::OsString::from("limit")],
+    });
+    let build = |cgroup_root: Option<PathBuf>| {
+        Limits::new(Config {
+            total: enforced_group_caps(effective, &effective.total),
+            cgroup_root,
+            launcher: launcher.clone(),
+        })
+    };
+    let root = match outcome.mechanism {
+        Mechanism::Cgroup => outcome.root.clone(),
+        _ => None,
+    };
+    match build(root.clone()) {
+        Ok(limits) => (Some(Arc::new(limits)), outcome.clone()),
+        Err(error) if root.is_some() => {
+            tracing::warn!(%error, "resource caps: the delegated cgroup could not be opened; commands use rlimits and the poll");
+            let mut fallback = outcome.clone();
+            fallback.mechanism = Mechanism::RlimitPoll;
+            fallback.root = None;
+            fallback.via = None;
+            fallback
+                .reasons
+                .push(format!("the delegated cgroup could not be opened: {error}"));
+            match build(None) {
+                Ok(limits) => (Some(Arc::new(limits)), fallback),
+                Err(error) => {
+                    tracing::warn!(%error, "resource caps: the units could not be set up; commands start without caps");
+                    (None, outcome.clone())
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "resource caps: the units could not be set up; commands start without caps");
+            (None, outcome.clone())
+        }
+    }
+}
 
 /// Whether this daemon honours `IMPERIUM_CGROUP_ROOT`: only one that was not started on demand
 /// (`--exit-when-idle`), because an on-demand start can inherit the environment of whatever
@@ -254,16 +334,34 @@ impl LimitsState {
     /// Records this start (the mechanism and root, and anything raised since the last one) and
     /// publishes the status. Returns the state, also reachable through [`state`].
     pub fn start(paths: &Paths, outcome: Outcome) -> Option<Arc<Self>> {
+        Self::start_with(paths, outcome, true)
+    }
+
+    /// [`LimitsState::start`] with no cap units, as a daemon whose units could not be set up.
+    /// For tests; there is no such switch in a release build.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn start_without_units(paths: &Paths, outcome: Outcome) -> Option<Arc<Self>> {
+        Self::start_with(paths, outcome, false)
+    }
+
+    fn start_with(paths: &Paths, outcome: Outcome, units: bool) -> Option<Arc<Self>> {
         let (effective, ram_bytes) = Self::load(paths)?;
+        let (limits, outcome) = if units {
+            make_limits(&outcome, &effective)
+        } else {
+            (None, outcome)
+        };
         let state = Arc::new(Self {
             paths: paths.clone(),
-            outcome,
+            outcome: outcome.clone(),
             started_unix_ms: unix_ms(),
             inner: Mutex::new(Inner {
                 effective: effective.clone(),
                 ram_bytes,
                 files: Self::file_stamps(paths),
             }),
+            limits,
         });
         let mechanism = state.outcome.mechanism.as_str().to_owned();
         let root = state
@@ -340,6 +438,9 @@ impl LimitsState {
             return;
         }
         let raised = effective.raised_over(&inner.effective);
+        let groups_changed = effective.mode != inner.effective.mode
+            || effective.session != inner.effective.session
+            || effective.total != inner.effective.total;
         inner.effective = effective.clone();
         inner.ram_bytes = ram_bytes;
         write_or_log(
@@ -351,14 +452,32 @@ impl LimitsState {
                     .root
                     .as_ref()
                     .map(|root| root.display().to_string()),
-                effective,
+                effective: effective.clone(),
             },
         );
         self.write_status(&inner);
         drop(inner);
+        if groups_changed {
+            self.apply_groups(&effective);
+        }
         if !raised.is_empty() {
             self.journal("raised", source, raised.join("; "));
         }
+    }
+
+    /// Sets the total and every session's aggregate again: `limits.mode` or their caps
+    /// changed. In `warn` mode they carry no cap; leaving it restores them.
+    fn apply_groups(&self, effective: &Effective) {
+        let Some(limits) = &self.limits else {
+            return;
+        };
+        if let Err(error) = limits.set_total(enforced_group_caps(effective, &effective.total)) {
+            tracing::warn!(%error, "resource caps: the total could not be set");
+        }
+        imperium_tools::cap_groups_changed(
+            effective.mode == LimitMode::Warn,
+            group_caps(&effective.session),
+        );
     }
 
     /// Whether `config.toml` or the app settings file changed since they were last read.
@@ -379,6 +498,10 @@ pub fn install(state: Arc<LimitsState>) {
     if STATE.set(Arc::clone(&state)).is_err() {
         return;
     }
+    // Commands start in cap units once the daemon has them.
+    if state.limits.is_some() {
+        imperium_tools::install_cap_source(Arc::clone(&state) as Arc<dyn imperium_tools::CapSource>);
+    }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(WATCH);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -395,10 +518,151 @@ pub fn install(state: Arc<LimitsState>) {
     });
 }
 
+impl LimitsState {
+    /// The unit a terminal's shell is adopted into (S2: the `terminal` class, no caps); `None`
+    /// when the daemon has no units.
+    #[must_use]
+    pub fn terminal_unit(&self, session: &str) -> Option<imperium_pty::UnitRequest> {
+        Some(imperium_pty::UnitRequest {
+            limits: Arc::clone(self.limits.as_ref()?),
+            session: Some(session.to_owned()),
+            label: "terminal".to_owned(),
+        })
+    }
+
+    /// Whether caps are enforced (`limits.mode = "enforce"`), the mode in which a terminal that
+    /// cannot be capped is refused (L13).
+    #[must_use]
+    pub fn enforcing(&self) -> bool {
+        self.effective().mode == LimitMode::Enforce
+    }
+
+    /// The `command` caps a terminal reached from outside the desktop gate runs under (L13);
+    /// `None` when caps are off or only warn.
+    #[must_use]
+    pub fn terminal_command_caps(&self) -> Option<Caps> {
+        let effective = self.effective();
+        if effective.mode != LimitMode::Enforce {
+            return None;
+        }
+        let caps = &effective.commands;
+        Some(Caps {
+            memory_bytes: Some(caps.memory_bytes),
+            processes: Some(caps.processes),
+            tasks: Some(caps.tasks),
+            cpu_percent: caps.cpu_percent,
+        })
+    }
+}
+
+impl imperium_tools::CapSource for LimitsState {
+    fn plan(&self, class: Class, scope: &CapScope) -> Option<Plan> {
+        let limits = self.limits.as_ref()?;
+        let effective = self.effective();
+        if effective.mode == LimitMode::Off {
+            return None;
+        }
+        let caps = match class {
+            Class::Command => scope
+                .environment
+                .as_ref()
+                .and_then(|environment| effective.environments.get(environment))
+                .unwrap_or(&effective.commands),
+            // A server's own caps are the user's setting for its name, wherever it is defined.
+            Class::Mcp => scope
+                .server
+                .as_ref()
+                .and_then(|server| effective.servers.get(server))
+                .unwrap_or(&effective.mcp),
+            Class::Hook => &effective.hooks,
+            Class::Browser => &effective.browser,
+            Class::Internal => &effective.internal,
+            // The other classes get their units in later stages.
+            _ => return None,
+        };
+        Some(Plan {
+            limits: Arc::clone(limits),
+            caps: Caps {
+                memory_bytes: Some(caps.memory_bytes),
+                processes: Some(caps.processes),
+                tasks: Some(caps.tasks),
+                cpu_percent: caps.cpu_percent,
+            },
+            warn: effective.mode == LimitMode::Warn,
+            // Applied (and lifted in warn mode) by the tools, which also take its containers'
+            // memory off it.
+            session: scope
+                .session
+                .as_ref()
+                .map(|_| group_caps(&effective.session)),
+        })
+    }
+
+    fn notice(&self, notice: LimitNotice) {
+        tracing::warn!(
+            class = notice.class,
+            limit = notice.limit,
+            action = notice.action,
+            unit = %notice.unit,
+            "resource caps: {}",
+            notice.message
+        );
+        let Some(announcements) = ANNOUNCE.get() else {
+            return;
+        };
+        let action = match notice.action {
+            "stopped" => ResourceAction::Stopped,
+            "refused_start" => ResourceAction::RefusedStart,
+            "near_limit" => ResourceAction::NearLimit,
+            _ => ResourceAction::Warned,
+        };
+        let params = ResourceLimited {
+            session_id: notice.session_id,
+            agent_id: notice.agent_id,
+            class: notice.class.to_owned(),
+            unit: notice.unit,
+            limit: notice.limit.to_owned(),
+            value: notice.value,
+            peak: notice.peak,
+            action,
+            setting: notice.setting,
+            message: notice.message,
+        };
+        if let Ok(params) = serde_json::to_value(params) {
+            // No receiver just means no client is connected.
+            let _ = announcements.send(Notification::new(RESOURCE_LIMITED, params));
+        }
+    }
+}
+
 /// The daemon's caps, once it has started them.
 #[must_use]
 pub fn state() -> Option<&'static Arc<LimitsState>> {
     STATE.get()
+}
+
+/// What a test installs in place of [`install`]'s global state.
+#[cfg(feature = "testing")]
+static OVERRIDE: Mutex<Option<Arc<LimitsState>>> = Mutex::new(None);
+
+/// Makes `state` the daemon's caps for terminals in this process, or `None` to go back to the
+/// installed ones. For tests; there is no such switch in a release build.
+#[cfg(feature = "testing")]
+pub fn set_state_for_tests(state: Option<Arc<LimitsState>>) {
+    *OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner) = state;
+}
+
+/// The caps in force for a new terminal: the installed state (or a test's).
+pub(crate) fn current() -> Option<Arc<LimitsState>> {
+    #[cfg(feature = "testing")]
+    if let Some(state) = OVERRIDE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return Some(state);
+    }
+    STATE.get().cloned()
 }
 
 /// A setting changed through `config.set` (`peer` is the caller's process id when known).
@@ -424,6 +688,44 @@ pub fn journal(paths: &Paths) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn start(outcome: Outcome) -> Arc<LimitsState> {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        LimitsState::start(&paths, outcome).expect("the daemon's caps")
+    }
+
+    #[test]
+    fn a_cgroup_that_cannot_be_opened_falls_back_to_rlimits_and_the_poll() {
+        let missing = tempfile::tempdir().unwrap().path().join("not-delegated");
+        let state = start(Outcome {
+            mechanism: Mechanism::Cgroup,
+            root: Some(missing),
+            via: None,
+            reasons: Vec::new(),
+        });
+        assert!(state.terminal_unit("s").is_some(), "units exist");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(state.outcome.mechanism, Mechanism::RlimitPoll);
+            assert!(state.outcome.root.is_none());
+            assert!(
+                state
+                    .outcome
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("could not be opened")),
+                "{:?}",
+                state.outcome.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn the_real_bootstrap_gives_units_on_any_host() {
+        let state = start(bootstrap(false));
+        assert!(state.terminal_unit("s").is_some());
+    }
 
     fn entry(n: u64) -> Entry {
         Entry {

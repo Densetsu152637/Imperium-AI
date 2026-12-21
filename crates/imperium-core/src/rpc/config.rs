@@ -21,6 +21,7 @@ pub(super) async fn local_user(
     .unwrap_or(false)
 }
 use imperium_protocol::jsonrpc::server_features;
+use imperium_protocol::methods::{ModLoadTrusted, ModLoadTrustedParams};
 
 /// Whether `key` is `terminal` or inside it.
 fn is_terminal_setting(key: &str) -> bool {
@@ -68,6 +69,19 @@ pub(super) fn terminal_setting_verdict(
 }
 
 impl Connection {
+    /// The gate of a setting only the user changes (`imperium_policy::settings::user_only`):
+    /// [`Self::user_only_widening`], refused with `USER_ONLY_SETTING` (`-32013`) so a client can
+    /// tell it from a missing scope. Also the gate of `workspaces.move` and of
+    /// `models.set_config`, which change such settings by other names. `what` finishes "only a
+    /// process of your own on the local socket may ...".
+    pub(super) fn user_only_setting_gate(&self, what: &str) -> Result<(), ErrorObject> {
+        self.user_only_widening(false, what)
+            .map_err(|refused| ErrorObject {
+                code: codes::USER_ONLY_SETTING,
+                ..refused
+            })
+    }
+
     /// Whether this connection may change the `terminal` settings (see
     /// [`terminal_setting_verdict`]).
     fn terminal_setting_admitted(&self) -> Result<(), ErrorObject> {
@@ -111,6 +125,10 @@ impl Connection {
             && let Err(refused) = require_object(c.params.as_ref(), ModInstall::NAME)
         {
             return Some(Err(refused));
+        } else if c.method == ModLoadTrusted::NAME
+            && let Err(refused) = require_object(c.params.as_ref(), ModLoadTrusted::NAME)
+        {
+            return Some(Err(refused));
         }
         Some(match c.method {
             ConfigDescribe::NAME => {
@@ -123,10 +141,14 @@ impl Connection {
                     Ok(self.state.workspaces_where())
                 })
             }
+            // Moving the working folders is `config.set` of `workspaces.root` by another name:
+            // the user's own call (see [`Connection::user_only_setting_gate`]).
             WorkspacesMove::NAME => {
+                let admitted = self.user_only_setting_gate("move the working folders");
                 call_later::<WorkspacesMove, _>(c.params.take(), c.later, |params| {
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         tokio::task::spawn_blocking(move || state.move_workspaces(&params.path))
                             .await
                             .map_err(|error| refused(error.to_string()))?
@@ -142,7 +164,8 @@ impl Connection {
             }),
             // Changing the working folders' place can move a lot of files: it runs off the
             // connection, so progress notifications go out while it works and other calls are
-            // answered meanwhile.
+            // answered meanwhile. It is a user-only setting like any other (an agent could point
+            // the folders at the configuration), so the gate is the same.
             ConfigSet::NAME
                 if c.params
                     .as_ref()
@@ -150,9 +173,14 @@ impl Connection {
                     .and_then(Value::as_str)
                     == Some(crate::state::WORKSPACES_ROOT_SETTING) =>
             {
+                let admitted = self.user_only_setting_gate(&format!(
+                    "change {}",
+                    crate::state::WORKSPACES_ROOT_SETTING
+                ));
                 call_later::<ConfigSet, _>(c.params.take(), c.later, |params| {
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         tokio::task::spawn_blocking(move || crate::config::set(&state, params))
                             .await
                             .map_err(|error| refused(error.to_string()))?
@@ -173,14 +201,14 @@ impl Connection {
             {
                 match self.peer {
                     None => call::<ConfigSet>(c.params.take(), |_: ConfigSetParams| {
-                        Err(ErrorObject::new(codes::INVALID_PARAMS, USER_ONLY))
+                        Err(ErrorObject::new(codes::USER_ONLY_SETTING, USER_ONLY))
                     }),
                     peer => call_later::<ConfigSet, _>(c.params.take(), c.later, |params| {
                         let state = Arc::clone(&self.state);
                         let daemon_pid = self.daemon_pid;
                         async move {
                             if !local_user(Arc::clone(&state), peer, daemon_pid).await {
-                                return Err(ErrorObject::new(codes::INVALID_PARAMS, USER_ONLY));
+                                return Err(ErrorObject::new(codes::USER_ONLY_SETTING, USER_ONLY));
                             }
                             tokio::task::spawn_blocking(move || crate::config::set(&state, params))
                                 .await
@@ -199,8 +227,30 @@ impl Connection {
                 if super::access::user_only_setting(&params.key) {
                     self.user_only(&format!("change {}", params.key))?;
                 }
+                // The opt-in permission settings are `user_only` settings first.
+                if super::access::opt_in_setting(&params.key) {
+                    self.user_only_setting_gate(&format!("change {}", params.key))?;
+                }
                 if super::access::widening_setting(&params.key) {
                     self.user_only_widening(false, &format!("change {}", params.key))?;
+                }
+                // Every other setting an agent may not change (`imperium_policy::settings`: a key
+                // is the user's unless it is named as one an agent may set, so a new key fails
+                // closed): refused with its own error code, for a client to tell it from a
+                // missing scope.
+                // The terminal settings were admitted above by their own user's-process gate,
+                // which makes the same may-grant check this one would repeat.
+                // The task-scope settings are the user's too, except that an agent may narrow
+                // them (`HarnessSettings::narrows`: turn task scopes down, never up).
+                if imperium_policy::settings::user_only(&params.key)
+                    && !is_terminal_setting(&params.key)
+                    && !self
+                        .state
+                        .settings()
+                        .harness
+                        .narrows(&params.key, &params.value)
+                {
+                    self.user_only_setting_gate(&format!("change {}", params.key))?;
                 }
                 let key = params.key.clone();
                 let done = crate::config::set(&self.state, params)?;
@@ -294,6 +344,30 @@ impl Connection {
                             .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
                         done.notes.extend(notes);
                         Ok(done)
+                    }
+                },
+            ),
+            // The desktop app's alone, and never on a server, where no trust is granted: refused
+            // before any caller is looked at, then for every caller that is not the installed
+            // app (an agent's command, a mod's page, a phone, a plain token holder).
+            ModLoadTrusted::NAME => call_later::<ModLoadTrusted, _>(
+                c.params.take(),
+                c.later,
+                |params: ModLoadTrustedParams| {
+                    let state = Arc::clone(&self.state);
+                    let gate = self
+                        .refuse_on_server(server_features::TERMINAL_GRANT)
+                        .and_then(|()| {
+                            self.require_desktop_app_for(
+                                "load a mod into the app's window",
+                                "load a mod into its own window",
+                            )
+                        });
+                    async move {
+                        gate?;
+                        crate::mod_install::load_trusted(&state, params)
+                            .await
+                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
                     }
                 },
             ),
@@ -534,6 +608,33 @@ impl Connection {
 mod tests {
     use super::*;
 
+    /// `workspaces.root` has one route: `config.set` of it moves the folders through the same
+    /// `move_workspaces` that `workspaces.move` calls, so a refused place is refused with the
+    /// same message both ways.
+    #[test]
+    fn the_working_folders_place_is_checked_the_same_through_both_routes() {
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::DaemonState::new(
+            imperium_config::Paths::under(home.path()),
+            imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
+                .settings()
+                .unwrap(),
+            None,
+        );
+        for place in ["relative/folder", "."] {
+            let through_move = state.move_workspaces(place).unwrap_err();
+            let through_set = crate::config::set(
+                &state,
+                ConfigSetParams {
+                    key: crate::state::WORKSPACES_ROOT_SETTING.into(),
+                    value: Value::String(place.into()),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(through_set.message, through_move, "{place}");
+        }
+    }
+
     #[test]
     fn the_terminal_setting_gate_is_the_grant_check_and_nothing_else() {
         let verdict =
@@ -559,5 +660,47 @@ mod tests {
         }
         assert!(is_terminal_setting("terminal") && is_terminal_setting("terminal.shell"));
         assert!(!is_terminal_setting("terminals") && !is_terminal_setting("pets.fidget"));
+    }
+
+    /// Every key of the settings table is classified on purpose: a user-only root, one of the
+    /// two groups (`limits`, `hardware`) the floor only asks about, or named as one an agent may set, never none. So a
+    /// setting added later that nobody classified is caught here (and is the user's until then),
+    /// and a name in the agents' list that is no setting any more is dropped.
+    #[test]
+    fn every_setting_is_user_only_or_named_as_the_agents() {
+        use imperium_policy::settings::{
+            AGENT_SETTABLE, agent_settable, user_only, user_only_class,
+        };
+        for def in imperium_config::SETTINGS {
+            let key = def.key;
+            let asked_about = key.starts_with("limits.")
+                || key.starts_with("hardware.")
+                || key.starts_with("escalation.");
+            assert!(
+                user_only_class(key) || asked_about || AGENT_SETTABLE.contains(&key),
+                "{key} is in neither list: classify it in imperium-policy's settings.rs"
+            );
+            assert_eq!(user_only(key), !agent_settable(key), "{key}");
+        }
+        for key in AGENT_SETTABLE {
+            assert!(
+                imperium_config::SETTINGS.iter().any(|def| def.key == *key),
+                "{key} is no setting"
+            );
+        }
+        // What the other gates already kept to the user stays the user's.
+        for group in super::access::ACCESS_SETTINGS
+            .iter()
+            .chain(super::access::WIDENING_SETTINGS)
+        {
+            assert!(user_only(group), "{group}");
+        }
+        for def in imperium_config::SETTINGS {
+            let held_back = super::access::user_only_setting(def.key)
+                || super::access::widening_setting(def.key)
+                || imperium_policy::permissions::user_only_setting(def.key)
+                || is_terminal_setting(def.key);
+            assert!(!held_back || user_only(def.key), "{}", def.key);
+        }
     }
 }

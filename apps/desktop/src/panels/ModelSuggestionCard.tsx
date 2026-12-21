@@ -8,9 +8,8 @@ import { useEffect, useState } from "react";
 import type { DownloadJob, SessionControlResult, SuggestionRespondResult } from "@imperium/protocol";
 
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
-import type { DaemonClient } from "../daemon/client";
-import type { SuggestionEntry } from "../sessions/sessions";
+import { Notice } from "@imperium/ui";
+import type { DaemonClient, SuggestionEntry } from "@imperium/client";
 
 const GIB = 1024 * 1024 * 1024;
 const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;

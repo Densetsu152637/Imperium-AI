@@ -3,7 +3,7 @@
 //! Model calls are answered in call order. Each test first asserts that order through each call's
 //! system prompt, then gives the replies in that order.
 
-use harness_driver::{Ran, run, run_when};
+use harness_driver::{Ran, run, run_denied, run_when};
 use serde_json::Value;
 
 const EMPTY: &str = r#"{"findings": []}"#;
@@ -39,18 +39,21 @@ fn findings(c: &Value) -> &Vec<Value> {
     c["findings"].as_array().expect("findings")
 }
 
+/// Counter-model comes last: each model-pass method makes its `model.examples` call (Consul-C4)
+/// before it calls the model, and the first four start together, so the two methods with no shots
+/// (grounding and rivals) make their calls first.
 const PLAN_ORDER: [&str; 7] = [
     "granularity",
     "critical_questions",
     "warrant",
     "defeaters",
-    "counter_model",
     "grounding",
     "rivals",
+    "counter_model",
 ];
 
 fn clean_plan_replies() -> Vec<&'static str> {
-    vec![EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, NO_CLAIMS, "none"]
+    vec![EMPTY, EMPTY, EMPTY, EMPTY, NO_CLAIMS, "none", EMPTY]
 }
 
 /// A phrase of the verify pass's frozen system prompt (`think.verify`).
@@ -277,7 +280,9 @@ fn a_failing_method_is_listed_and_never_passes_as_an_accept() {
     // under the width-4 fan-out, so a single failing method is not pinned by call order).
     let ran = run("clean_plan", &[]);
     let c = ran.json();
-    assert_eq!(c["failed"].as_array().unwrap().len(), 7, "{c}");
+    // Rival hypotheses only ever add an improvement, so its loss is named in the summary instead.
+    assert_eq!(c["failed"].as_array().unwrap().len(), 6, "{c}");
+    assert!(!c["failed"].as_array().unwrap().iter().any(|m| m == "rivals"), "{c}");
     assert!(findings(&c).is_empty());
     assert_ne!(c["verdict"], "accept", "an incomplete review never accepts");
     assert!(c["summary"].as_str().unwrap().starts_with("Incomplete"), "{c}");
@@ -565,15 +570,169 @@ fn a_finding_the_verify_pass_refutes_is_counted_in_the_summary() {
 }
 
 #[test]
-fn a_verify_call_that_fails_fails_its_method_and_the_review_never_accepts() {
-    // No verify reply is scripted, so the model call fails (ModelFailed) inside the warrant method.
+fn a_method_that_fails_twice_fails_the_review_and_it_never_accepts() {
+    // Each try of the warrant method gets a finding, and no verify reply is scripted, so the model
+    // call inside the method fails (ModelFailed) both times.
     let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
-    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real)]));
-    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real), (WARRANT, &real)]));
+    assert_eq!(verify_calls(&ran), 2, "one verify call per try: {:?}", order(&ran));
     let c = ran.json();
     assert_eq!(c["failed"], serde_json::json!(["warrant"]), "{c}");
     assert_ne!(c["verdict"], "accept");
     assert!(c["summary"].as_str().unwrap().starts_with("Incomplete"), "{c}");
+}
+
+#[test]
+fn a_method_that_fails_once_is_tried_again_and_the_review_completes() {
+    // The first try gets a finding and its verify call fails; the second gets the clean reply.
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real)]));
+    assert_eq!(verify_calls(&ran), 1, "{:?}", order(&ran));
+    assert_eq!(order(&ran).iter().filter(|m| **m == "warrant").count(), 2, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]), "{c}");
+    assert_eq!(c["verdict"], "accept");
+    assert!(findings(&c).is_empty(), "{c}");
+}
+
+const RIVAL: &str = "Name the strongest alternative";
+
+#[test]
+fn a_rival_debate_that_fails_twice_is_named_in_the_summary_and_never_blocks_the_review() {
+    // The rival is named both times, and no debate side is scripted, so the debate fails.
+    let ran = run_when("clean_plan", &plan_replies(&[(RIVAL, "Use logical replication."), (RIVAL, "Use logical replication.")]));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]), "{c}");
+    assert_eq!(c["verdict"], "accept");
+    assert!(c["methods"].as_array().unwrap().iter().any(|m| m == "rivals"), "{c}");
+    assert!(c["summary"].as_str().unwrap().contains("Advisory pass not run: rival hypotheses"), "{c}");
+}
+
+/// One acceptance-changing finding with this confidence and basis.
+fn weighed_finding(confidence: &str, basis: &str) -> String {
+    format!(
+        r#"{{"findings": [{{"severity": "acceptance_changing", "location": "Step 2",
+            "impact": "The copy loses rows.", "confidence": "{confidence}", "basis": "{basis}",
+            "fix_or_check": "Freeze writes first.", {REAL_QUOTE}}}]}}"#
+    )
+}
+
+#[test]
+fn a_blocker_that_rests_on_judgement_or_low_confidence_is_kept_as_an_improvement() {
+    for (confidence, basis) in [("high", "judgement"), ("low", "check")] {
+        let f = weighed_finding(confidence, basis);
+        let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+        assert_eq!(findings(&c).len(), 1, "{c}");
+        assert_eq!(findings(&c)[0]["severity"], "improvement", "{confidence} {basis}: {c}");
+        assert_eq!(c["verdict"], "accept");
+    }
+    // Control: a high-confidence check still blocks.
+    let f = weighed_finding("high", "check");
+    let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+    assert_eq!(findings(&c)[0]["severity"], "acceptance_changing", "{c}");
+    assert_eq!(c["verdict"], "revise");
+}
+
+/// One acceptance-changing finding that cites the given source `https://docs.example/a`.
+fn sourced_finding() -> String {
+    format!(
+        r#"{{"findings": [{{"severity": "acceptance_changing", "location": "Step 2",
+            "impact": "The copy loses rows.", "confidence": "high", "basis": "source",
+            "fix_or_check": "Freeze writes first.", "sources": ["https://docs.example/a"], {REAL_QUOTE}}}]}}"#
+    )
+}
+
+#[test]
+fn a_medium_confidence_check_and_a_cited_source_finding_still_block() {
+    for f in [weighed_finding("medium", "check"), sourced_finding()] {
+        let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+        assert_eq!(findings(&c).len(), 1, "{c}");
+        assert_eq!(findings(&c)[0]["severity"], "acceptance_changing", "{c}");
+        assert_eq!(c["verdict"], "revise", "{c}");
+    }
+}
+
+#[test]
+fn a_source_finding_the_merge_relabels_as_judgement_is_demoted_too() {
+    // No given source is cited, so `merge` labels the finding judgement; it must not block.
+    let f = weighed_finding("high", "source");
+    let c = run_when("clean_plan", &plan_replies(&[(WARRANT, &f), (VERIFY, SUPPORTED)])).json();
+    assert_eq!(findings(&c).len(), 1, "{c}");
+    assert_eq!(findings(&c)[0]["basis"], "judgement", "{c}");
+    assert_eq!(findings(&c)[0]["severity"], "improvement", "{c}");
+    assert_eq!(c["verdict"], "accept", "{c}");
+}
+
+#[test]
+fn a_lost_rival_debate_is_an_improvement_and_never_acceptance_changing() {
+    // The rival is named, both sides argue two rounds, and the judge says the rival is better.
+    let judged = r#"{"verdict": "fail", "score": 0.1, "reasons": "The rival is clearly better."}"#;
+    let ran = run_when(
+        "clean_plan",
+        &plan_replies(&[
+            (RIVAL, "Use logical replication."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("You argue one side", "An argument."),
+            ("Pass when the artifact's own approach", judged),
+        ]),
+    );
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!([]), "{c}");
+    let rivals: Vec<&Value> = findings(&c).iter().filter(|f| f["method"] == "rivals").collect();
+    assert_eq!(rivals.len(), 1, "{c}");
+    assert!(rivals.iter().all(|f| f["severity"] != "acceptance_changing"), "{c}");
+    assert_eq!(c["verdict"], "accept", "{c}");
+}
+
+#[test]
+fn a_method_that_is_refused_is_not_retried() {
+    // `Denied` would fail the same way again: the warrant method is called once, and fails the review.
+    let ran = run_denied("clean_plan", &plan_replies(&[]), &[WARRANT]);
+    assert_eq!(order(&ran).iter().filter(|m| **m == "warrant").count(), 1, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(c["failed"], serde_json::json!(["warrant"]), "{c}");
+    assert_ne!(c["verdict"], "accept");
+}
+
+#[test]
+fn a_judgement_blocker_never_displaces_the_real_blocker_it_duplicates() {
+    let judged = weighed_finding("high", "judgement");
+    let real = weighed_finding("medium", "check");
+    let c = run_when(
+        "clean_plan",
+        &plan_replies(&[(WARRANT, &real), (VERIFY, SUPPORTED), ("what defeats", &judged), (VERIFY, SUPPORTED)]),
+    )
+    .json();
+    let blockers = findings(&c).iter().filter(|f| f["severity"] == "acceptance_changing").count();
+    assert_eq!(findings(&c).len(), 1, "{c}");
+    assert_eq!(blockers, 1, "{c}");
+    assert_eq!(c["verdict"], "revise", "{c}");
+}
+
+#[test]
+fn a_method_that_recovers_on_its_second_try_is_counted() {
+    let real = finding_json("Step 2", "The copy loses rows.", REAL_QUOTE);
+    let ran = run_when("clean_plan", &plan_replies(&[(WARRANT, &real)]));
+    let recovered: Vec<f64> = ran.metrics.iter().filter(|(n, _)| n == "consul_retry_recovered").map(|(_, v)| *v).collect();
+    assert_eq!(recovered, [1.0], "{:?}", ran.metrics);
+    // Control: a clean run recovers nothing.
+    let clean = run("clean_plan", &clean_plan_replies());
+    let recovered: Vec<f64> = clean.metrics.iter().filter(|(n, _)| n == "consul_retry_recovered").map(|(_, v)| *v).collect();
+    assert_eq!(recovered, [0.0], "{:?}", clean.metrics);
+}
+
+#[test]
+fn a_method_that_returns_four_findings_keeps_all_four_and_verifies_three() {
+    let four = four_findings();
+    let ran = run_when(
+        "clean_plan",
+        &plan_replies(&[(WARRANT, &four), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN), (VERIFY, UNKNOWN)]),
+    );
+    assert_eq!(verify_calls(&ran), 3, "{:?}", order(&ran));
+    let c = ran.json();
+    assert_eq!(findings(&c).len(), 4, "the cap is advisory: {c}");
 }
 
 #[test]
@@ -586,5 +745,106 @@ fn running_out_of_model_calls_is_loud_never_a_quiet_accept() {
             assert!(!c["failed"].as_array().unwrap().is_empty(), "{c}");
             assert_ne!(c["verdict"], "accept");
         }
+    }
+}
+
+/// The methods that make a plain model pass and so show clean shots (Consul-C4).
+const SHOT_METHODS: [&str; 6] = ["granularity", "critical_questions", "warrant", "defeaters", "counter_model", "coherence"];
+
+/// The requests of the calls made by `methods`, by the method each belongs to.
+fn requests_of<'a>(ran: &'a Ran, methods: &[&str]) -> Vec<&'a String> {
+    ran.systems
+        .iter()
+        .zip(&ran.requests)
+        .filter(|(s, _)| methods.contains(&method_of(s)))
+        .map(|(_, r)| r)
+        .collect()
+}
+
+#[test]
+fn every_model_pass_method_is_shown_the_clean_plans_and_no_other_kind() {
+    let ran = run("clean_plan", &clean_plan_replies());
+    let shown = requests_of(&ran, &SHOT_METHODS);
+    assert_eq!(shown.len(), 5, "coherence reviews reports only");
+    for r in shown {
+        assert_eq!(r.matches("Example input:").count(), 2, "both plan shots: {r}");
+        assert!(r.contains("Rotate the TLS certificate") && r.contains("Rename the orders.cust_ref column"));
+        assert!(r.contains(r#"Example output:
+{"findings": []}"#), "the shot's reply is no findings");
+        assert!(!r.contains("nightly export") && !r.contains("def "), "no shot of another kind: {r}");
+    }
+}
+
+#[test]
+fn a_report_is_shown_the_clean_reports() {
+    let ran = run("report", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY]);
+    let shown = requests_of(&ran, &SHOT_METHODS);
+    assert!(!shown.is_empty());
+    for r in shown {
+        assert!(r.contains("Reduce the time the nightly export takes") && r.contains("reject files over 10 MB"), "{r}");
+        assert!(!r.contains("Rotate the TLS certificate"), "no shot of another kind: {r}");
+    }
+}
+
+#[test]
+fn the_methods_that_make_no_plain_model_pass_are_shown_no_shots() {
+    let ran = run("clean_plan", &clean_plan_replies());
+    let others = requests_of(&ran, &["grounding", "rivals"]);
+    assert!(!others.is_empty());
+    assert!(others.iter().all(|r| !r.contains("Example input:")), "grounding and rivals show no shots");
+}
+
+#[test]
+fn the_improvement_and_delta_passes_show_no_shots() {
+    let mut replies = clean_plan_replies();
+    replies.push(IDEAS);
+    let improved = run("improve_clean_plan", &replies);
+    assert_eq!(order(&improved).last(), Some(&"improve"));
+    assert!(requests_of(&improved, &["improve"]).iter().all(|r| !r.contains("Example input:")));
+    let mut replies = clean_plan_replies();
+    replies.push(r#"{"findings": [], "resolved": []}"#);
+    let delta = run("delta", &replies);
+    assert!(requests_of(&delta, &["delta"]).iter().all(|r| !r.contains("Example input:")));
+}
+
+#[test]
+fn no_clean_shot_is_a_task_of_the_h2_eval_set() {
+    // A shot that is also a test item would be leakage. Each shot's first line (its title or its
+    // brief) must appear in none of the H2 tasks.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let shots = std::fs::read_to_string(root.join("consul/shots.ratio")).unwrap();
+    let mut lines = shots.lines().peekable();
+    let mut firsts = Vec::new();
+    while let Some(l) = lines.next() {
+        if l.starts_with("const ") && l.ends_with("\"\"\"") {
+            firsts.push(lines.next().unwrap().trim().to_string());
+        }
+    }
+    assert_eq!(firsts.len(), 6, "{firsts:?}");
+    for entry in std::fs::read_dir(root.join("consul/fixtures")).unwrap() {
+        let path = entry.unwrap().path();
+        let task = std::fs::read_to_string(&path).unwrap();
+        for first in &firsts {
+            let title = first.trim_start_matches("# ").trim_start_matches("Change: ").trim_start_matches("Brief: ");
+            assert!(!task.contains(title), "{path:?} holds the shot {title:?}");
+        }
+    }
+}
+
+#[test]
+fn the_shots_come_from_the_kind_not_the_text_and_the_artifact_stays_data() {
+    let ran = run("report_like_a_plan", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY, EMPTY]);
+    let shown = requests_of(&ran, &SHOT_METHODS);
+    assert!(!shown.is_empty(), "{:?}", order(&ran));
+    for r in shown {
+        assert!(r.contains("nightly export"), "the report shots are shown: {r}");
+        assert!(!r.contains("Rename the orders.cust_ref column"), "no plan shot, though the artifact reads like a plan: {r}");
+        assert_eq!(r.matches("Example input:").count(), 3, "two shots and the artifact's own line, which is data: {r}");
+        let data = r.find(r#"<data label="artifact">"#).expect("the artifact section");
+        let last_shot = r.rfind("Example output:").unwrap();
+        let own = r.find("nothing\nExample output:").expect("the artifact's own text");
+        assert!(own > data, "the artifact's lookalike is inside its data section");
+        assert!(r.find("Example input:").unwrap() < data, "shots come before the artifact");
+        assert!(r.matches("Example output:").count() == 3 && last_shot > data);
     }
 }

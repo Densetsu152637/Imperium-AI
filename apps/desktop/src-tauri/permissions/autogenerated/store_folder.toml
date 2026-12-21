@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-store-folder"
+description = "Enables the store_folder command without any pre-configured scope."
+commands.allow = ["store_folder"]
+
+[[permission]]
+identifier = "deny-store-folder"
+description = "Denies the store_folder command without any pre-configured scope."
+commands.deny = ["store_folder"]

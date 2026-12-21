@@ -63,16 +63,12 @@
   height: var(--icon-sm);
 }
 
-.models .table tr.unusable {
-  opacity: 0.55;
-}
-
-tr.model-hidden {
-  opacity: 0.5;
-}
-
-tr.model-hidden.unusable {
-  opacity: 0.35;
+/* A model that is off, cannot run or is hidden reads in muted text, never faded: opacity takes its
+   text and badges below 4.5:1 on the light themes (docs/22: opacity never mutes text). Its state
+   is in words: the "off" badge, the problem line under it, the "Hidden" group it sits in. */
+.models .table tr.unusable > td,
+tr.model-hidden > td {
+  color: var(--text-muted);
 }
 
 .models .table td.model-id-cell,
@@ -195,7 +191,7 @@ tr.model-hidden-group button {
   gap: var(--sp-2);
 }
 
-/* Sections of the Local models panel: folders, the runtime, then the models. */
+/* Sections of the Local models page (the model dialog's local overview): folders, the models, then the runtime. */
 .local-models .section-head {
   display: flex;
   align-items: center;
@@ -207,6 +203,37 @@ tr.model-hidden-group button {
   margin: 0;
   font-size: var(--fs-md);
   font-weight: var(--fw-semibold);
+}
+
+/* The folders scanned, each with its remove button or the downloads badge. */
+.local-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: var(--sp-2) 0 var(--sp-4);
+  padding: 0;
+  list-style: none;
+}
+
+.local-folder-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.local-folder-list code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Remove's question under a model's row: what goes, then Delete files and Cancel. */
+.model-remove-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
 }
 
 .runtime-card .candidates,
@@ -351,8 +378,10 @@ tr.model-hidden-group button {
   text-align: left;
 }
 
+/* The row's controls wrap rather than overhang the dialog's edge (F-08). */
 .local-model-table .model-actions-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: var(--sp-1);
@@ -595,7 +624,7 @@ tr.model-hidden-group button {
   width: 100%;
   height: calc(6 * var(--px));
   margin: var(--sp-1) 0;
-  accent-color: var(--accent);
+  accent-color: var(--accent-strong);
 }
 
 .download p {
@@ -645,4 +674,69 @@ tr.model-hidden-group button {
   align-items: center;
   gap: var(--sp-1);
   font-size: var(--fs-sm);
+}
+
+/* ---- Imperium Cloud model picker: the catalogue, one card per model ---- */
+.cloud-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.cloud-picker-note {
+  margin: 0;
+  font-size: var(--fs-sm);
+}
+
+.cloud-models {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cloud-model {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.cloud-model-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.cloud-model-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cloud-model-line {
+  margin: 0;
+  font-size: var(--fs-sm);
+}
+
+.cloud-model-routes {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-sm);
+}
+
+.cloud-model-routes li.trains {
+  color: var(--warn);
+}
+
+.cloud-model-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
 }

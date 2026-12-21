@@ -328,6 +328,21 @@ mod linux {
             path
         }
 
+        /// Runs `scope`, retrying while the fresh script is "Text file busy": another test
+        /// thread may fork while the script's write handle is still open, and the forked
+        /// child holds it until it execs.
+        fn scope_settled(options: &Options, pid: u32) -> Result<(String, PathBuf), String> {
+            for _ in 0..40 {
+                match scope(options, pid) {
+                    Err(err) if err.contains("Text file busy") => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    other => return other,
+                }
+            }
+            scope(options, pid)
+        }
+
         #[test]
         fn a_slow_busctl_is_stopped_inside_the_budget() {
             let dir = tempfile::tempdir().unwrap();
@@ -338,7 +353,7 @@ mod linux {
                 ..Options::default()
             };
             let started = Instant::now();
-            let err = scope(&options, std::process::id()).unwrap_err();
+            let err = scope_settled(&options, std::process::id()).unwrap_err();
             assert!(err.contains("did not answer in time"), "{err}");
             assert!(
                 started.elapsed() < Duration::from_secs(2),
@@ -356,14 +371,17 @@ mod linux {
                 ..Options::default()
             };
             assert!(
-                scope(&options, 1).unwrap_err().contains("no bus"),
+                scope_settled(&options, 1).unwrap_err().contains("no bus"),
                 "the manager's message is kept"
             );
             let options = Options {
                 busctl: vec![dir.path().join("absent")],
                 ..Options::default()
             };
-            assert_eq!(scope(&options, 1).unwrap_err(), "busctl was not found");
+            assert_eq!(
+                scope_settled(&options, 1).unwrap_err(),
+                "busctl was not found"
+            );
         }
 
         #[test]
@@ -376,7 +394,7 @@ mod linux {
                 ..Options::default()
             };
             assert!(
-                scope(&options, std::process::id())
+                scope_settled(&options, std::process::id())
                     .unwrap_err()
                     .contains("did not move the daemon in time")
             );

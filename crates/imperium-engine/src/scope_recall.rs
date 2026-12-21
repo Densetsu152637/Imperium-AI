@@ -602,7 +602,9 @@ mod tests {
     use super::*;
     use crate::plan::PlanIds;
     use crate::scope::{Scope, ScopeKind, default_policies};
-    use crate::scope_eject::{IndexLine, Lookup, SUMMARY_CLOSE, Summary, summary_block};
+    use crate::scope_eject::{
+        IndexLine, Lookup, SUMMARY_CLOSE, ScopeLimits, Summary, summary_block,
+    };
     use crate::scope_store::SUMMARY_OPEN;
 
     static SEVEN: ScopeRef = ScopeRef {
@@ -1009,6 +1011,7 @@ mod tests {
             labels: &labels,
             untrusted: stored.untrusted,
             text: "notes on it",
+            max_tokens: ScopeLimits::default().summary_tokens,
             files: &[],
             fingerprint: &stored.fingerprint,
         })

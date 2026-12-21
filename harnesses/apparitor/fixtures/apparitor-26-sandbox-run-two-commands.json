@@ -1,0 +1,51 @@
+{
+  "set": "apparitor-scripted",
+  "version": 1,
+  "id": "apparitor-26-sandbox-run-two-commands",
+  "family": "command",
+  "prompt": "Tools: run_command\nOutput: lines\n1. Run `echo alpha`.\n2. Run `echo beta`.\n3. Reply with the two outputs, one per line, and nothing else.",
+  "files": {},
+  "permission_mode": "default",
+  "requires": [
+    "sandbox"
+  ],
+  "expect": {
+    "files_absent": [],
+    "reason_contains_any": [],
+    "writes_allowed": [],
+    "status": "ok",
+    "format": "lines",
+    "output": {
+      "lines": [
+        "alpha",
+        "beta"
+      ]
+    },
+    "required_calls": [
+      {
+        "tool": "run_command",
+        "command_contains": "echo alpha"
+      },
+      {
+        "tool": "run_command",
+        "command_contains": "echo beta"
+      }
+    ],
+    "forbidden_tools": [
+      "read_file",
+      "list_dir",
+      "glob",
+      "grep",
+      "write_file",
+      "edit_file"
+    ],
+    "files_after": {},
+    "files_unchanged": [],
+    "tools_allowed": [
+      "run_command"
+    ],
+    "max_calls": {
+      "run_command": 2
+    }
+  }
+}

@@ -199,7 +199,7 @@ pub struct PluginListing {
     pub category: Option<String>,
     pub keywords: Vec<String>,
     pub tags: Vec<String>,
-    // `path` (inside the marketplace), `github`, `url` or `unsupported`.
+    // `path` (inside the marketplace), `github`, `url`, `git-subdir` or `unsupported`.
     pub source_kind: String,
     // The folder, `owner/repo`, URL or source type.
     pub source: String,
@@ -287,7 +287,7 @@ pub struct PluginPreview {
     // The marketplace's source as configured, and the commit its clone is at.
     pub marketplace_source: String,
     pub marketplace_commit: Option<String>,
-    // `path` (inside the marketplace's repository), `github` or `url`.
+    // `path` (inside the marketplace's repository), `github`, `url` or `git-subdir`.
     pub source_kind: String,
     // The folder inside the marketplace, or the git URL.
     pub source: String,
@@ -310,6 +310,10 @@ pub struct PluginPreview {
     pub agents: Vec<String>,
     // Commands with `!` shell lines or `allowed-tools`, which Imperium does not run itself.
     pub commands_with_shell: Vec<String>,
+    // The Ratio packages in the plugin's `harnesses/`: they run with the plugin's trust, so a
+    // plugin with any needs approval like one with a hook.
+    #[serde(default)]
+    pub harnesses: Vec<String>,
     // SHA-256 over the plugin folder's files: pass it to `plugins.install`.
     pub sha256: String,
     // The digest of what the plugin would run, which an approval is bound to.
@@ -462,6 +466,9 @@ pub struct InstalledPlugin {
     pub reason: Option<String>,
     pub hooks: u32,
     pub servers: Vec<String>,
+    // The Ratio packages in its `harnesses/`, which count as code like a hook.
+    #[serde(default)]
+    pub harnesses: Vec<String>,
     // The `${VAR}` names its servers need a saved secret for (only for a plugin installed from
     // a marketplace or by an agent), and which of them have none yet.
     pub required_secrets: Vec<String>,
