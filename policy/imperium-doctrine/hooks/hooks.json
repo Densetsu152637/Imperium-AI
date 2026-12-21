@@ -10,7 +10,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent|Task|SendMessage|mcp__imperium__start_session",
+        "matcher": "Agent|Task|SendMessage|mcp__imperium__start_session|mcp__imperium__send_message",
         "hooks": [
           { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/writer-cap.mjs"], "timeout": 10 }
         ]
@@ -54,7 +54,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "mcp__imperium__start_session|mcp__imperium__stop_session",
+        "matcher": "mcp__imperium__start_session|mcp__imperium__send_message",
         "hooks": [
           { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/writer-cap.mjs"], "timeout": 10 }
         ]
@@ -84,17 +84,9 @@
         ]
       }
     ],
-    "PostToolUseFailure": [
-      {
-        "matcher": "Agent|Task|mcp__imperium__start_session",
-        "hooks": [
-          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/writer-cap.mjs"], "timeout": 10 }
-        ]
-      }
-    ],
     "PermissionDenied": [
       {
-        "matcher": "Agent|Task|mcp__imperium__start_session",
+        "matcher": "Agent|Task|SendMessage|mcp__imperium__start_session|mcp__imperium__send_message",
         "hooks": [
           { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/writer-cap.mjs"], "timeout": 10 }
         ]

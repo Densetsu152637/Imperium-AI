@@ -35,7 +35,7 @@ Burden of proof: every dispatch above Economy states in one line of the brief or
 
 Cost tiering: Economy (for example Haiku) is where every assignment starts (an agent's `tier:` floors an omitted model only, never a reason to start higher); Specialist (for example Sonnet) only when Economy demonstrably or visibly cannot meet the acceptance checks; Frontier (for example Opus) only on a named closed-list trigger; a design-specialist tier only for design-heavy UI.
 
-Below Economy, a local model may take read-only, low-risk text work when a harness and an approved model exist. Use the host entry for local-model eligibility and dispatch controls.
+Below Economy, a local model may take read-only, low-risk text work when a harness and an approved model exist. The only local editing route is the [mechanical fixer](pool.md#local-mechanical-fixer). Use the host entry for dispatch controls.
 
 ### Escalation and reporting
 

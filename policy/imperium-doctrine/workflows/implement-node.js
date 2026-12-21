@@ -24,7 +24,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  *   brief       string     the node's goal and scope (what to build, owned paths, interfaces)
  *   acceptance  [string]   boolean acceptance checks, each verifiable by a named command or observation
  *   repo        string     optional absolute path of the main checkout (default: the session's repository)
- *   repoKey     string     stable repo identifier used by the optional owner writer cap
+ *   repoKey     string     optional stable owner/repository identifier for writer-cap enforcement
  *   base        string     optional base ref (default "origin/main")
  *   branch      string     branch to create, e.g. "feat/swarm-workflows"
  *   worktree    string     optional absolute path of an existing worktree to work in (else a fresh one is made)

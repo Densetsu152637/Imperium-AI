@@ -24,6 +24,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  * args (object; a string is read as the plan path):
  *   plan        string     absolute path of the plan document with the node table (optional when `nodes` is given)
  *   nodes       [{ id, title, repo, root, status, deps, gated, acceptance, brief }]   optional: skip the Plan read
+ *   repoKeys    { name: stable owner/repository identifier } optional when the owner caps writers
  *   repos       { name: absolute checkout path }    optional map from the table's repo names to checkouts
  *   writers     { name: n, default: n }             optional writers per repo (Doctrine default 1 each; the owner may set more)
  *   maxWriters  number     optional writers at once across repos (Doctrine pool default 4)
@@ -118,6 +119,7 @@ const runNode = async (n, from) => {
   const input = {
     id: n.id, brief: n.brief, acceptance: n.acceptance, base: from,
     branch: `node/${n.id.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    ...(a.repoKeys?.[n.repo] ? { repoKey: a.repoKeys[n.repo] } : {}),
     ...(a.repos?.[n.repo] ? { repo: a.repos[n.repo] } : n.root ? { repo: n.root } : {}),
     noBuilds: !!a.noBuilds, tier: TIER,
     ...(a.model ? { model: a.model } : {}), ...(a.criticModel ? { criticModel: a.criticModel } : {}),

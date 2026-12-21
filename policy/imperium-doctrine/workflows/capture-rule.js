@@ -30,6 +30,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  * args (object):
  *   rule          string     the owner's words, verbatim
  *   memoryIndex   string     optional absolute path of the memory index (MEMORY.md) to check for a duplicate or contradiction (read only)
+ *   repoKey       string     optional stable repository identifier for the writer cap
  *   repo          string     absolute path of the Doctrine checkout
  *   base          string     optional base ref (default "origin/main")
  *   ceiling       string     optional capability ceiling: light, balanced or heavy (default heavy)
@@ -170,7 +171,7 @@ const acceptance = [
   'node scripts/check-docs.mjs exits 0 and the per-directory test suites pass.',
 ]
 const childArgs = {
-  id: 'capture-rule', brief, acceptance, repo: a.repo, base, branch, tier: TIER, ceiling,
+  id: 'capture-rule', brief, acceptance, repo: a.repo, ...(a.repoKey ? { repoKey: a.repoKey } : {}), base, branch, tier: TIER, ceiling,
   ...(a.worktree ? { worktree: a.worktree } : {}),
   ...(TIER <= 1 ? { agentBudget: 3 - spent } : {}),
 }

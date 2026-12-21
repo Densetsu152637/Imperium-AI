@@ -38,4 +38,4 @@ Write in the leaf’s designated session Scratch area when the host names it and
 
 ## Edit lane
 
-Dispatch local models for read-only work within the approved Economy scope. The local edit lane requires an owner decision.
+Use the read-only Economy scope for local work. For code edits, only a mechanical fixer under the agent pool’s Local mechanical fixer rule is eligible. An Aedile leaf needs manifest support, an eligible model and an envelope applied directly to its own session. Use the hosted implementer when any prerequisite is missing.

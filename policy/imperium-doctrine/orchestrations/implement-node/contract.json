@@ -18,6 +18,7 @@
       "brief": { "type": "string", "description": "the node's goal and scope" },
       "acceptance": { "type": "array", "items": { "type": "string" }, "description": "boolean acceptance checks" },
       "repo": { "type": "string", "description": "absolute path of the main checkout" },
+      "repoKey": { "type": "string", "description": "stable owner/repository identifier for writer-cap enforcement in writer briefs" },
       "base": { "type": "string", "description": "base ref, default origin/main" },
       "branch": { "type": "string", "description": "branch to create" },
       "worktree": { "type": "string", "description": "absolute path of an existing worktree" },

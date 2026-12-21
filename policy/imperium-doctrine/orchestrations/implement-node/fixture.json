@@ -3,6 +3,7 @@
     "id": "EX-NODE/1",
     "brief": "Add a worked example of the trace harness to the example module.",
     "acceptance": ["the example check passes", "the example module has no unused export"],
+    "repoKey": "example/example-project",
     "branch": "node/example-1",
     "base": "origin/main",
     "checks": ["the example focused check"],

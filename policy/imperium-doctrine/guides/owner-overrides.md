@@ -15,4 +15,4 @@ implementers_per_repo: 1
 
 Claude Code resolves this file under the configured workflow directory, or the Doctrine plugin directory by default. On other hosts use the Doctrine installation directory. Keep the file owner-managed and gitignored.
 
-Pass the stable repository identifier as `repoKey` to the implement-node and fix-round workflows when the writer cap is enabled. For other writer routes, include the identifier in the brief itself.
+Pass the stable repository identifier as `repoKey` to the implement-node and fix-round workflows when the writer cap is enabled. Review-fix and swarm-roadmap accept a repoKeys mapping from their repository names to stable identifiers. Capture-rule and land-chain accept repoKey for their single repository. For other writer routes, include the identifier in the brief itself.
