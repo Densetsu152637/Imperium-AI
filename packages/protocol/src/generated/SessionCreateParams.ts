@@ -60,6 +60,11 @@ caller_key?: boolean,
  */
 permission_envelope?: PermissionEnvelope, 
 /**
+ * A single-use approval ID from `session.prepare_envelope`, bound to `project_dir`.
+ * Requires the local user and cannot be combined with `permission_envelope`.
+ */
+permission_envelope_ref?: string, 
+/**
  * With `project_dir`: an environment made for the folder (none had it as its working
  * directory) is temporary (`EnvironmentInfo.temporary`). An environment that already
  * had the folder is used as it is and stays the user's. Added in 0.110.
