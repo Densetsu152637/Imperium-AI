@@ -22,10 +22,10 @@ use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
     EVAL_HARNESS_PROTOCOL, EVAL_PLUGIN_DIRS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL,
-    EvalModel, EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxMode,
-    EvalTapeMode, EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams,
-    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
-    SessionPromptPreview, SessionSend, SessionSendParams,
+    EVAL_WORKFLOW_PACK_PROTOCOL, EvalModel, EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply,
+    EvalResult, EvalSandboxMode, EvalTapeMode, EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete,
+    SessionDeleteParams, SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult,
+    SessionEvalResultParams, SessionPromptPreview, SessionSend, SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -308,6 +308,9 @@ pub struct RunArgs {
     /// invoke one by name, `/<plugin>:<skill> [arguments]`, as a user would.
     #[arg(long = "plugin-dir", value_name = "DIR")]
     pub plugin_dirs: Vec<PathBuf>,
+    /// Use one trusted local workflow pack for this evaluation.
+    #[arg(long, value_name = "PATH")]
+    pub workflow_pack_dir: Option<PathBuf>,
 }
 
 /// What a run came to: the JSON to print and the process exit code.
@@ -330,6 +333,15 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         );
     }
     let setup = Setup::new(&args)?;
+    let protocol = client.daemon().protocol;
+    if setup.options.workflow_pack_dir.is_some()
+        && !imperium_protocol::methods::reads_eval_workflow_pack_dir(protocol)
+    {
+        bail!(
+            "the daemon speaks protocol {protocol}, but --workflow-pack-dir needs \
+             {EVAL_WORKFLOW_PACK_PROTOCOL} or later: restart or upgrade the daemon"
+        );
+    }
     let project_dir = match &args.workspace {
         Some(dir) => {
             let dir = std::path::absolute(dir)
@@ -348,7 +360,6 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     };
     if printing {
         let wants_harness = setup.options.harness.is_some();
-        let protocol = client.daemon().protocol;
         // An older daemon drops `harness` from a preview unread and prints the native prompt.
         if wants_harness && !imperium_protocol::methods::selects_harnesses(protocol) {
             bail!(
@@ -386,7 +397,6 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     let started = std::time::Instant::now();
     // A daemon older than the sandbox drops `sandbox` unread and would run the commands on the
     // host: refused before anything is asked of it.
-    let protocol = client.daemon().protocol;
     if !imperium_protocol::methods::keeps_eval_commands_off_the_host(protocol) {
         let reason = format!(
             "the daemon speaks protocol {}.{}, older than {}.{}, and would run the agent's \
@@ -879,6 +889,22 @@ impl Task {
     }
 }
 
+fn workflow_pack_dir(dir: &Path) -> anyhow::Result<String> {
+    let absolute = std::path::absolute(dir)
+        .with_context(|| format!("the workflow pack folder {}", dir.display()))?;
+    let name = absolute.display();
+    let metadata = absolute
+        .metadata()
+        .with_context(|| format!("the workflow pack folder {name}"))?;
+    if !metadata.is_dir() {
+        bail!("the workflow pack path {name} is not a folder");
+    }
+    Ok(absolute
+        .to_str()
+        .with_context(|| format!("the workflow pack path {name} is not valid UTF-8"))?
+        .to_owned())
+}
+
 /// `--plugin-dir` folders as absolute paths; each must be a folder.
 fn plugin_dirs(dirs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
     dirs.iter()
@@ -1021,6 +1047,11 @@ impl Setup {
                     }),
                 },
                 plugin_dirs: plugin_dirs(&args.plugin_dirs)?,
+                workflow_pack_dir: args
+                    .workflow_pack_dir
+                    .as_deref()
+                    .map(workflow_pack_dir)
+                    .transpose()?,
             },
         })
     }
