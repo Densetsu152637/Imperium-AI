@@ -10,6 +10,7 @@ pub(crate) struct Link {
     pub lead: String,
     pub text: String,
     pub target: String,
+    target_range: std::ops::Range<usize>,
 }
 
 /// Inline `[text](target)` links in `line`. Images and links without a target are skipped.
@@ -17,6 +18,7 @@ pub(crate) fn links(line: &str) -> Vec<Link> {
     let mut found = Vec::new();
     let mut rest = line;
     let mut lead_start = 0;
+    let code = code_spans(line);
     let mut consumed = 0;
     while let Some(open) = rest.find('[') {
         let after = &rest[open + 1..];
@@ -27,11 +29,13 @@ pub(crate) fn links(line: &str) -> Vec<Link> {
         };
         let is_image = open > 0 && rest.as_bytes()[open - 1] == b'!';
         let absolute_open = consumed + open;
-        if !is_image {
+        let target_start = absolute_open + 1 + close + 2;
+        if !is_image && !code.iter().any(|span| span.contains(&absolute_open)) {
             found.push(Link {
                 lead: line[lead_start..absolute_open].to_string(),
                 text: after[..close].to_string(),
                 target: target_part[..end].trim().to_string(),
+                target_range: target_start..target_start + end,
             });
         }
         let advance = open + 1 + close + 2 + end + 1;
@@ -405,6 +409,40 @@ pub(crate) fn resolve_link(base: &str, file: &str, target: &str) -> Option<Strin
     } else {
         format!("{path}#{anchor}")
     })
+}
+
+/// Rewrites inline destinations and keeps code fences and external URLs verbatim.
+pub(crate) fn rewrite_links(document: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(document.len());
+    let mut fence = None;
+    for line in document.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
+        if let Some(marker) = marker
+            && trimmed.chars().take_while(|&c| c == marker).count() >= 3
+        {
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+            out.push_str(line);
+            continue;
+        }
+        let mut start = 0;
+        if fence.is_none() {
+            for link in links(line) {
+                let Some(replacement) = resolve(&link.target) else {
+                    continue;
+                };
+                out.push_str(&line[start..link.target_range.start]);
+                out.push_str(&replacement);
+                start = link.target_range.end;
+            }
+        }
+        out.push_str(&line[start..]);
+    }
+    out
 }
 
 const STOPWORDS: [&str; 30] = [

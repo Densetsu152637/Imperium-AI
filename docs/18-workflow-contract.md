@@ -398,6 +398,11 @@ read only up to the 16 KiB limit (plus one byte, to know they are cut), so a hug
 never read whole; their content must be valid UTF-8, otherwise they are reported as not
 readable.
 
+Relative Markdown links in pack instructions resolve from the source file, including imported
+files, skill files, and named agent definitions. Imperium renders them as `<pack>:<path>` or, for
+a path in a published skill, `skill:<name>[/<file>]`. Section anchors carry through. Relative
+links that leave the pack retain their target and carry a note.
+
 For a pack, the entry index (`entry`, `AGENTS.md` by default) and a `CLAUDE.md` beside it are
 both required manifest items (`<pack>:CLAUDE.md`, "entry file"), and `context_load` returns each
 with its imports.

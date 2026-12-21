@@ -117,7 +117,9 @@ pub(super) fn with_pack_agents(
         }
         Err(last)
     };
-    extensions.add_pack_agents(&folders, &load);
+    extensions.add_filtered_pack_agents(&folders, &load, &|path, text| {
+        index.serve_pack_agent(path, text)
+    });
 }
 
 impl DaemonState {
