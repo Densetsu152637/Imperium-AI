@@ -426,7 +426,8 @@ with its imports.
 
 Imperium withholds workflow pack files marked `Lane: claude` in their metadata and sections
 whose heading ends in `(Claude lane)`, including their subsections. This applies to every
-role and to imports, pack skills, and pack agent definitions. Project `CLAUDE.md` instructions
+role and to imports, pack skills, and pack agent definitions. An entry designated solely for
+Claude in `[hosts]` is also withheld. Project `CLAUDE.md` instructions
 still load, with a note when an imported workflow instruction is withheld. For a mixed pack
 file, use `context_load` to read the available sections.
 
