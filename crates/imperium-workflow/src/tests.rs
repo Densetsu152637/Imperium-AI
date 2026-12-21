@@ -1047,6 +1047,90 @@ fn lane_classification_follows_registered_files_through_project_references() {
     }
 }
 
+#[test]
+fn nested_pack_owns_its_files_through_every_reference() {
+    let project = project();
+    let outer = project.path().join("outer");
+    let inner = outer.join("nested");
+    write(&outer, "imperium-workflow.toml", "name = 'outer'\n");
+    write(&outer, "AGENTS.md", "# Outer\n@nested/CLAUDE.md\n");
+    write(&outer, "guide.md", "# Outer guide\n");
+    write(
+        &inner,
+        "imperium-workflow.toml",
+        "name = 'inner'\n[hosts]\nimperium = 'IMPERIUM.md'\nclaude-code = 'CLAUDE.md'\n",
+    );
+    write(&inner, "AGENTS.md", "# Inner\n");
+    write(&inner, "IMPERIUM.md", "# Inner host\n@guide.md\n");
+    write(&inner, "CLAUDE.md", "# Hidden host\n\n## Details\nsecret rules\n");
+    write(&inner, "guide.md", "# Inner guide\n");
+    write(&inner, "private.md", "# Private\n\nRole: root\n");
+
+    let outer = Pack::load(&outer).unwrap();
+    let inner = Pack::load(&inner).unwrap();
+    for packs in [
+        vec![outer.clone(), inner.clone()],
+        vec![inner.clone(), outer.clone()],
+    ] {
+        let index = ContextIndex::new(packs, project.path());
+        for role in ["root", "leaf", "critic"] {
+            for prefix in ["inner:", "outer:nested/", "project:outer/nested/"] {
+                for host in ["CLAUDE.md", "CLAUDE.md#details"] {
+                    assert!(matches!(
+                        index.load_as(role, &format!("{prefix}{host}")),
+                        Err(LoadError::ClaudeOnly(_))
+                    ));
+                }
+                let served = index
+                    .load_as(role, &format!("{prefix}IMPERIUM.md"))
+                    .unwrap();
+                assert!(served.contains("Inner guide"), "{served}");
+                let private = index.load_as(role, &format!("{prefix}private.md"));
+                if role == "root" {
+                    assert!(private.unwrap().contains("# Private"));
+                } else {
+                    assert!(matches!(private, Err(LoadError::RootOnly(..))));
+                }
+            }
+            assert!(
+                index
+                    .load_as(role, "outer:guide.md")
+                    .unwrap()
+                    .contains("Outer guide")
+            );
+            let served = index.load_as(role, "outer:AGENTS.md").unwrap();
+            assert!(!served.contains("secret rules"), "{served}");
+            assert!(served.contains("Claude lane"), "{served}");
+        }
+    }
+
+    let mut conflicting = inner.clone().trusted();
+    conflicting.name = "conflicting".into();
+    for packs in [
+        vec![outer.clone(), inner.clone(), conflicting.clone()],
+        vec![conflicting, inner, outer],
+    ] {
+        let index = ContextIndex::new(packs, project.path());
+        for reference in [
+            "inner:IMPERIUM.md",
+            "conflicting:IMPERIUM.md",
+            "outer:nested/IMPERIUM.md",
+            "project:outer/nested/IMPERIUM.md",
+        ] {
+            assert!(matches!(
+                index.load(reference),
+                Err(LoadError::AmbiguousPack(_))
+            ));
+        }
+        assert!(
+            index
+                .load("outer:guide.md")
+                .unwrap()
+                .contains("Outer guide")
+        );
+    }
+}
+
 fn slashed_absolute(path: &Path) -> String {
     let shown = imports::display_path(path).replace('\\', "/");
     shown.replace(' ', "\\ ")
