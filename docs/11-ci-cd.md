@@ -693,7 +693,7 @@ other pull requests do not pay for it. Four jobs, none signed:
 - `ios-sim-build` generates the Xcode project (macOS only, so it is not committed yet) and builds
   the simulator app.
 - `ios-sim-smoke` installs it on the newest iPhone simulator and waits for the same line in the
-  app's console.
+  simulator's unified log (Tauri on iOS sends the app's stderr there).
 
 The Android project is committed under `apps/phone/src-tauri/gen/android`; its manifest turns
 backup off and excludes all app data from cloud backup and device transfer

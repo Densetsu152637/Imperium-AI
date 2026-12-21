@@ -3,7 +3,8 @@
 //! `build.rs`; the core will own the daemon connection and the device token (plan D2), so the
 //! page's CSP allows no network origin.
 
-/// The line the smoke jobs wait for in logcat (Android) and in the simulator console (iOS).
+/// The line the smoke jobs wait for in logcat (Android) and in the simulator's unified log (iOS,
+/// where Tauri redirects stderr to os_log).
 pub const READY_LINE: &str = "IMPERIUM_PHONE_READY";
 
 /// Written once the page has rendered and called `app_ready`.

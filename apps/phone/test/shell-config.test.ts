@@ -51,3 +51,11 @@ test("no fs, shell, http or dialog plugin is used", () => {
   const pkg = readFileSync(new URL("../package.json", import.meta.url), "utf8");
   assert.doesNotMatch(pkg, forbidden);
 });
+
+test("the iOS smoke script waits for the ready line in the app's unified log", () => {
+  // Tauri on iOS redirects stderr to os_log under the bundle id, so simctl's output files miss it.
+  const smoke = readFileSync(new URL("ci/ios-smoke.sh", import.meta.url), "utf8");
+  assert.ok(smoke.includes(`app_id=${conf.identifier}`));
+  assert.match(smoke, /log show [\s\S]*?--predicate "subsystem == \\"\$app_id\\""/);
+  assert.match(smoke, /grep -q "\$ready" "\$out\/ios-oslog\.txt"/);
+});
