@@ -446,14 +446,27 @@ pub(crate) fn rewrite_links(document: &str, resolve: impl Fn(&str) -> Option<Str
     let mut fence = None;
     for line in document.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
-        if let Some(marker) = marker
-            && trimmed.chars().take_while(|&c| c == marker).count() >= 3
+        let marker = trimmed
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '`' | '~'))
+            .map(|marker| {
+                let length = trimmed.chars().take_while(|&c| c == marker).count();
+                (marker, length)
+            });
+        if let Some((marker, length)) = marker
+            && length >= 3
         {
-            if fence == Some(marker) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
+            match fence {
+                None => fence = Some((marker, length)),
+                Some((opening_marker, opening_length))
+                    if marker == opening_marker
+                        && length >= opening_length
+                        && trimmed[length..].trim().is_empty() =>
+                {
+                    fence = None;
+                }
+                Some(_) => {}
             }
             out.push_str(line);
             continue;
@@ -522,6 +535,23 @@ mod tests {
         assert_eq!(found[1].lead, "; parallel writes: ");
         assert_eq!(found[1].target, "guides/git-worktrees.md#parallel-work");
         assert!(links("![logo](a.png) plain").is_empty());
+    }
+
+    #[test]
+    fn rewrite_links_preserves_fenced_examples_and_resumes_after_closing() {
+        let examples = [
+            "````markdown\n```\n[Example](example.md)\n````\n",
+            "~~~~text\r\n````\r\n~~~\r\n[Example](example.md)\r\n~~~~~ \t\r\n",
+            "```text\n```` still inside\n[Example](example.md)\n```\n",
+        ];
+        for example in examples {
+            let input = format!("[Before](example.md)\n{example}[After](example.md)");
+            let expected = format!("[Before](pack:example.md)\n{example}[After](pack:example.md)");
+            let rewritten = rewrite_links(&input, |target| {
+                (target == "example.md").then(|| "pack:example.md".to_string())
+            });
+            assert_eq!(rewritten, expected);
+        }
     }
 
     #[test]

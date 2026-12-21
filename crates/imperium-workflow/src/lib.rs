@@ -184,6 +184,8 @@ pub enum LoadError {
     BadReference(String),
     #[error("no workflow pack named {0}")]
     UnknownPack(String),
+    #[error("{0} has ambiguous workflow pack ownership")]
+    AmbiguousPack(String),
     #[error("{0} must stay inside its folder")]
     Outside(String),
     #[error("{0} has no section #{1}")]
@@ -514,12 +516,40 @@ impl ContextIndex {
         path: &Path,
         text: &str,
     ) -> Result<String, String> {
-        for pack in &self.packs {
-            if let Some(relative) = pack_relative(&pack.root, path) {
-                return serve_instruction(pack, role, &relative, text);
-            }
+        if let Ok(file) = std::fs::canonicalize(path)
+            && let Some((pack, relative)) =
+                self.registered_owner(&file).map_err(|err| err.to_string())?
+        {
+            return serve_instruction(pack, role, &relative, text);
         }
         Ok(text.to_string())
+    }
+
+    /// Finds the innermost registered pack containing a canonical file.
+    fn registered_owner(&self, file: &Path) -> Result<Option<(&Pack, String)>, LoadError> {
+        let mut owner = None;
+        let mut ambiguous = false;
+        for pack in &self.packs {
+            let Ok(root) = std::fs::canonicalize(&pack.root) else {
+                continue;
+            };
+            let Ok(relative) = file.strip_prefix(&root) else {
+                continue;
+            };
+            let depth = root.components().count();
+            match owner {
+                Some((_, _, current)) if current > depth => {}
+                Some((_, _, current)) if current == depth => ambiguous = true,
+                _ => {
+                    owner = Some((pack, slashed(relative), depth));
+                    ambiguous = false;
+                }
+            }
+        }
+        if ambiguous {
+            return Err(LoadError::AmbiguousPack(file.display().to_string()));
+        }
+        Ok(owner.map(|(pack, relative, _)| (pack, relative)))
     }
 
     /// The folder instruction files are read in when the agent explores: the project's.
@@ -541,6 +571,8 @@ impl ContextIndex {
     /// - a pack file or section whose only content is `Moved to skill ...` is served as that
     ///   skill, or as its section with the same heading;
     /// - `${CLAUDE_PLUGIN_ROOT}/` in pack text becomes `<pack>:`, so its links are references;
+    /// - a registered file follows its innermost pack's lane and role rules, whether reached
+    ///   through the project or a named pack; equally specific registrations are refused;
     /// - a role other than `root` is refused what is for the root agent only (a file whose role
     ///   line says root, the root's role file, a section marked root only, or a reference only
     ///   the root's index lists), and is served whole files without their root-only sections.
@@ -554,21 +586,19 @@ impl ContextIndex {
         if source == SKILL {
             return self.load_skill(role, reference, rest);
         }
-        let (root, trusted, entry, pack) = if source == PROJECT {
-            (&self.project_dir, false, None, None)
+        let source_pack = if source == PROJECT {
+            None
         } else {
-            let pack = self
-                .packs
-                .iter()
-                .find(|pack| pack.name == source)
+            let mut matching = self.packs.iter().filter(|pack| pack.name == source);
+            let pack = matching
+                .next()
                 .ok_or_else(|| LoadError::UnknownPack(source.into()))?;
-            (
-                &pack.root,
-                pack.trusted,
-                Some(pack.entry.as_str()),
-                Some(pack),
-            )
+            if matching.next().is_some() {
+                return Err(LoadError::AmbiguousPack(reference.into()));
+            }
+            Some(pack)
         };
+        let source_root = source_pack.map_or(&self.project_dir, |pack| &pack.root);
         let (path, anchor) = rest.split_once('#').unwrap_or((rest, ""));
         let relative = Path::new(path);
         if path.is_empty()
@@ -578,14 +608,29 @@ impl ContextIndex {
         {
             return Err(LoadError::Outside(reference.into()));
         }
-        let file = root.join(relative);
-        // A pack file is judged by its path as the pack's index spells it: `/`-separated, and
-        // named as the folder names it when it is there (another case or a short name reads
-        // the same file).
-        let path = match pack {
-            Some(_) => pack_relative(root, &file).unwrap_or_else(|| slashed(relative)),
-            None => path.to_string(),
+        let file = source_root.join(relative);
+        let canonical = std::fs::canonicalize(&file).ok();
+        // A named or project reference must stay under its source root unless explicitly trusted.
+        if !source_pack.is_some_and(|pack| pack.trusted)
+            && let Some(file) = canonical.as_ref()
+            && let Ok(root) = std::fs::canonicalize(source_root)
+            && !file.starts_with(root)
+        {
+            return Err(LoadError::Outside(reference.into()));
+        }
+        let registered = match canonical.as_ref() {
+            Some(file) => self.registered_owner(file)?,
+            None => None,
         };
+        let (pack, path) = match registered {
+            Some((pack, path)) => (Some(pack), path),
+            None if source_pack.is_some() => (source_pack, slashed(relative)),
+            None => (None, path.to_string()),
+        };
+        let root = pack.map_or(source_root, |pack| &pack.root);
+        let entry = pack.map(|pack| pack.entry.as_str());
+        let trusted = pack.is_some_and(|pack| pack.trusted);
+        let file = canonical.unwrap_or(file);
         let path = path.as_str();
         if pack.is_some_and(|pack| pack.claude_entry(path)) {
             return Err(LoadError::ClaudeOnly(reference.into()));
@@ -633,20 +678,20 @@ impl ContextIndex {
                 .filter(|name| *name != path)
                 .map(|name| root.join(name))
                 .collect();
-            let filter = |imported: &Path, text: &str| match pack {
-                Some(pack) => match pack_relative(&pack.root, imported) {
-                    Some(base) => serve_instruction(pack, role, &base, text),
-                    None if role != ROOT && text::root_file(text) => {
+            let filter = |imported: &Path, text: &str| {
+                match self
+                    .registered_owner(imported)
+                    .map_err(|err| err.to_string())?
+                {
+                    Some((owner, base)) => serve_instruction(owner, role, &base, text),
+                    None if pack.is_some() && role != ROOT && text::root_file(text) => {
                         Err("it is for the root agent only".into())
                     }
-                    None if role != ROOT => self.filter_instruction(
-                        role,
-                        imported,
-                        &text::redact(text, text::root_section),
-                    ),
-                    None => self.filter_instruction(role, imported, text),
-                },
-                None => self.filter_instruction(role, imported, text),
+                    None if pack.is_some() && role != ROOT => {
+                        Ok(text::redact(text, text::root_section))
+                    }
+                    None => Ok(text.to_string()),
+                }
             };
             let mut allowed = vec![root.clone()];
             if pack.is_none() {
@@ -680,16 +725,6 @@ impl ContextIndex {
                 .map(|expanded| expanded.text)
                 .map_err(|error| LoadError::Io(reference.into(), error))?;
             return Ok(text);
-        }
-        // A symbolic link must not lead a source that is not trusted out of its folder.
-        if !trusted {
-            let inside = match (std::fs::canonicalize(&file), std::fs::canonicalize(root)) {
-                (Ok(file), Ok(root)) => file.starts_with(root),
-                _ => true,
-            };
-            if !inside {
-                return Err(LoadError::Outside(reference.into()));
-            }
         }
         let text = std::fs::read_to_string(&file)
             .map_err(|error| LoadError::Io(reference.into(), error))?;
