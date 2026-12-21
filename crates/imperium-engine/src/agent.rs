@@ -254,8 +254,10 @@ pub(crate) struct Agent {
     /// The notice that mid-turn compaction was skipped as not worth it has been given.
     compact_skip_noticed: bool,
     /// The context size a local server refused a request for (its `n_ctx`), with the model id it
-    /// belongs to: the window this agent plans with from then on, when smaller than the planned one.
-    learned_window: Option<(String, u64)>,
+    /// belongs to, and the window the runtime planned for it then: this agent plans with the
+    /// limit from then on, when smaller than the planned one, until the runtime plans a
+    /// different window (the model was restarted with a new pool).
+    learned_window: Option<(String, u64, Option<u64>)>,
     /// The instruction files the conversation holds; read from it on first use.
     instructions: Option<instructions::Tracker>,
     /// Whether the latest tool call succeeded (only successful file calls load instruction

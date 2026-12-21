@@ -96,9 +96,15 @@ impl ModelError {
     /// so sending it again smaller, or without the output cap, is worth trying.
     pub fn is_context_overflow(&self) -> bool {
         let text = self.to_string();
-        text.contains("Context size has been exceeded")
-            || text.contains("exceed_context_size_error")
-            || (text.contains("exceeds the available context size"))
+        text.contains("Context size has been exceeded") || self.is_prompt_too_large()
+    }
+
+    /// Whether llama.cpp refused the prompt alone as larger than its context, so only a smaller
+    /// prompt helps: dropping the output cap and sending it again would fail the same way.
+    pub fn is_prompt_too_large(&self) -> bool {
+        let text = self.to_string();
+        text.contains("exceed_context_size_error")
+            || text.contains("exceeds the available context size")
     }
 
     /// The context size (`n_ctx`, in tokens) the server reported in a context-overflow refusal,
@@ -110,10 +116,19 @@ impl ModelError {
         if !self.is_context_overflow() {
             return None;
         }
-        let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
-        let error = json.get("error").unwrap_or(&json);
-        let limit = error.get("n_ctx")?.as_u64()?;
-        (limit > 0).then_some(limit)
+        let from_json = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|json| {
+                let error = json.get("error").unwrap_or(&json);
+                error.get("n_ctx")?.as_u64()
+            });
+        // A plain-text refusal: "... exceeds the available context size (13056 tokens) ...".
+        let from_text = || {
+            let tail = body.split("context size (").nth(1)?;
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        };
+        from_json.or_else(from_text).filter(|limit| *limit > 0)
     }
 
     /// What the gateway charged for a call that failed anyway (a charged `409`, a stream that

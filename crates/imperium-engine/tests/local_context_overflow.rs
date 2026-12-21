@@ -22,8 +22,11 @@ const SERVER_CONTEXT: u64 = 20_736;
 /// A request this long (in serialised characters) is more than the server holds.
 const REFUSED_ABOVE_CHARS: usize = 70_000;
 
+/// Leases carry a `max_tokens` reservation when `capped`, as the real runtime's do.
 #[derive(Debug, Default)]
-struct Runtime;
+struct Runtime {
+    capped: bool,
+}
 
 impl LocalModels for Runtime {
     fn availability(&self, _model: &str) -> Availability {
@@ -48,7 +51,15 @@ impl LocalModels for Runtime {
         _holder: &'a str,
         _request: LocalRequest,
     ) -> AcquireFuture<'a> {
-        Box::pin(async move { Ok(LocalLease::new("http://fake/v1".into(), Some(0), None, ())) })
+        let max_tokens = self.capped.then_some(512);
+        Box::pin(async move {
+            Ok(LocalLease::new(
+                "http://fake/v1".into(),
+                Some(0),
+                max_tokens,
+                (),
+            ))
+        })
     }
 }
 
@@ -201,7 +212,7 @@ async fn run_turn(
 
 #[tokio::test]
 async fn a_context_overflow_refusal_compacts_to_the_servers_window_and_sends_again() {
-    let (runtime, script) = (Arc::new(Runtime), Arc::new(Script::default()));
+    let (runtime, script) = (Arc::new(Runtime::default()), Arc::new(Script::default()));
     let dir = tempfile::tempdir().unwrap();
     let session = start(&runtime, &script, dir.path());
     let mut events = session.subscribe();
@@ -245,4 +256,42 @@ async fn a_context_overflow_refusal_compacts_to_the_servers_window_and_sends_aga
         event,
         SessionEvent::Notice { message } if message.contains("20736 tokens")
     )));
+}
+
+#[tokio::test]
+async fn a_capped_request_refused_as_too_large_compacts_without_an_uncapped_resend() {
+    let runtime = Arc::new(Runtime { capped: true });
+    let script = Arc::new(Script::default());
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&runtime, &script, dir.path());
+    let mut events = session.subscribe();
+
+    for round in 0..2 {
+        run_turn(
+            &session,
+            &mut events,
+            format!("{round} {}", "word ".repeat(7_000)),
+        )
+        .await;
+    }
+    let seen = run_turn(
+        &session,
+        &mut events,
+        format!("2 {}", "word ".repeat(7_000)),
+    )
+    .await;
+
+    assert!(
+        matches!(seen.last(), Some(SessionEvent::TurnCompleted { .. })),
+        "the turn recovers: {seen:?}"
+    );
+    assert_eq!(script.refusals.load(Ordering::SeqCst), 1, "refused once");
+    assert_eq!(script.summaries.load(Ordering::SeqCst), 1, "then compacted");
+    assert!(
+        !seen.iter().any(|event| matches!(
+            event,
+            SessionEvent::Notice { message } if message.contains("KV pool was full")
+        )),
+        "no uncapped resend: {seen:?}"
+    );
 }

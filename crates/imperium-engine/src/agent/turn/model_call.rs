@@ -222,7 +222,9 @@ impl Agent {
         if self.model.local && !retries.uncapped && capped {
             let cut = match &result {
                 Ok(completion) => completion.finish_reason.as_deref() == Some("length"),
-                Err(error) => error.is_context_overflow(),
+                // A prompt the server refused as too large fails the same way uncapped; it
+                // goes to the compaction below instead.
+                Err(error) => error.is_context_overflow() && !error.is_prompt_too_large(),
             };
             if cut {
                 retries.uncapped = true;
@@ -281,7 +283,11 @@ impl Agent {
         if let Some(limit) = error.context_limit() {
             let current = self.learned_for(&self.model);
             if current.is_none_or(|current| limit < current) {
-                self.learned_window = Some((self.model.model.clone(), limit));
+                self.learned_window = Some((
+                    self.model.model.clone(),
+                    limit,
+                    self.planned_for(&self.model),
+                ));
             }
         }
         let before = self.context_tokens(&run.tool_texts);
