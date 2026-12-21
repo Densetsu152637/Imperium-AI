@@ -1215,6 +1215,7 @@ impl DaemonState {
             imperium_engine::SessionOptions {
                 replay: eval.as_ref().and_then(|eval| eval.subagent_replay.clone()),
                 report_inbox,
+                permission_envelope: options.permission_envelope,
                 root_agent,
                 tool_edits: eval
                     .as_ref()

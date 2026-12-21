@@ -686,6 +686,7 @@ impl Connection {
                 worktrees: summary.worktrees,
                 warnings: Vec::new(),
                 caller_key: None,
+                permission_envelope_id: None,
             },
             events,
         ))
@@ -710,6 +711,9 @@ impl Connection {
         {
             self.user_only("select a session's harness")?;
         }
+        if params.permission_envelope.is_some() {
+            self.user_only("grant a session permission envelope")?;
+        }
         let target = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.environments().get(env),
             (None, Some(dir)) => self
@@ -728,6 +732,16 @@ impl Connection {
                 false,
                 "start a session in an environment whose own permissions allow more",
             )?;
+        }
+        if let Some(envelope) = &params.permission_envelope {
+            if target.as_ref().is_some_and(|env| env.runtime.is_remote()) {
+                return Err(ErrorObject::new(
+                    codes::INVALID_PARAMS,
+                    "permission envelopes require a local workspace",
+                ));
+            }
+            imperium_engine::validate_permission_envelope(envelope)
+                .map_err(|why| ErrorObject::new(codes::INVALID_PARAMS, why))?;
         }
         let model = params.model.as_deref();
         // A model picked for the session is checked without loading it; its first turn loads it.
@@ -756,6 +770,7 @@ impl Connection {
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),
             harness: params.harness.clone(),
+            permission_envelope: params.permission_envelope.clone(),
             ..SessionOptions::default()
         };
         let created = match (&params.environment_id, &params.project_dir) {
@@ -844,6 +859,9 @@ impl Connection {
                 worktrees: summary.worktrees,
                 warnings,
                 caller_key,
+                permission_envelope_id: session
+                    .has_permission_envelope()
+                    .then(|| format!("{}:envelope", session.id())),
             },
             events,
         ))

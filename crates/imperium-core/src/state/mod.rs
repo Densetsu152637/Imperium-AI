@@ -102,6 +102,8 @@ pub struct SessionOptions {
     pub harness: Option<String>,
     /// Tools that run without asking.
     pub pre_approved: Vec<String>,
+    /// Explicitly granted by a local session's creator; never read from resumed state.
+    pub permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
     pub launcher: Option<Arc<dyn imperium_engine::SessionLauncher>>,
     pub instructions: Option<String>,
     /// Started by a schedule or a project agent: it gives way to the user's own sessions.

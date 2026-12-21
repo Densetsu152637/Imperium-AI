@@ -149,6 +149,8 @@ pub struct SessionOptions {
     pub replay: Option<Arc<dyn crate::SubagentReplay>>,
     /// Optional host-owned storage for Doctrine result pointers.
     pub report_inbox: Option<Arc<dyn crate::ReportInbox>>,
+    /// A local creator's scoped approval, held in memory for this session.
+    pub permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
     /// Runs this agent file as the root agent instead of the standard one.
     pub root_agent: Option<imperium_extensions::AgentDef>,
     /// A harness variant's edits of the root agent's tools (drops, renames, descriptions and
@@ -246,6 +248,7 @@ pub struct Session {
     effort: SessionEffort,
     project_dir: String,
     isolation: String,
+    envelope_expiry: Option<u64>,
     /// The folders, grants, and sandbox the session's tools work in.
     workspace: Workspace,
     controls: Arc<Controls>,

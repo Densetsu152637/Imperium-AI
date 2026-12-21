@@ -24,6 +24,7 @@ mod knowledge;
 mod launcher;
 mod loop_guard;
 mod model;
+mod permission_envelope;
 mod plan;
 mod queue;
 mod quiet;
@@ -74,6 +75,7 @@ pub use model::{
     CatalogModel, ModelError, ResolvedModel, Routed, TaskRequest, escalate, resolve_model, route,
     route_noted,
 };
+pub use permission_envelope::validate_permission_envelope;
 pub use queue::QueueError;
 pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 #[cfg(feature = "testing")]

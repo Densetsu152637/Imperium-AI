@@ -100,6 +100,20 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | `set_default_model` | Makes a model the default for new sessions (`models.use`). |
 | `runtime_status` | Whether llama.cpp and vLLM can run here, and the command to install what is missing. |
 
+A trusted local creator can pass an explicitly user-approved `permission_envelope` to the
+daemon's `session.create` RPC. The MCP harness does not accept grants through `start_session`.
+An envelope includes `expires_at_ms` (Unix milliseconds), optional `paths`, exact `commands`,
+and explicit `git_actions`. Paths are relative to the new session's working folder. A trailing
+slash grants that subtree for file reads and edits. Commands require an offline sandbox with
+only that working folder and no extra writable grants beyond session scratch. A Git command
+needs both its exact line in `commands` and its verb in `git_actions`.
+
+The daemon returns a `permission_envelope_id` and journals each approval with that ID.
+An envelope expires at the requested time and applies only to the creating session's root
+agent. Bridged calls, delegated agents, child sessions, and resumed sessions use their ordinary
+permissions. Denials, the safety floor, ask-every-time rules, plan mode, and workspace limits
+still take precedence. Out-of-scope actions follow the session's ordinary permission policy.
+
 A **cursor** is a position in a session's event history. `send_message` and `start_session`
 return the position from before the message, so `wait_for_turn` with that `since` looks only at
 the turn the message starts; a turn that was already ending when the message was sent is not

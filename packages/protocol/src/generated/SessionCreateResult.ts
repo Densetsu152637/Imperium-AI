@@ -27,4 +27,8 @@ warnings: Array<string>,
  * The caller key `caller_key: true` asked for, when it was given: a secret the creator
  * keeps and never shows, and presents as `SessionRespondParams.caller_key`. Added in 0.109.
  */
-caller_key?: string, };
+caller_key?: string, 
+/**
+ * Audit identifier for the envelope when the daemon bound it to this session.
+ */
+permission_envelope_id?: string, };

@@ -375,3 +375,33 @@ async fn a_branch_does_not_accept_the_parents_key() {
     assert!(again.caller_key_matches(&id, &key));
     assert!(!again.caller_key_matches(&branch, &key));
 }
+
+
+#[tokio::test]
+async fn a_permission_envelope_requires_a_trusted_creator_and_stays_with_one_session() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let mut loopback = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    let request_with_envelope = request(
+        8,
+        SessionCreate::NAME,
+        json!({
+            "project_dir": folder.path(),
+            "permission_envelope": {
+                "paths": ["release-notes.md"],
+                "expires_at_ms": imperium_api::time::unix_ms() + 60_000
+            }
+        }),
+    );
+    assert!(refused(&loopback.handle_text(&request_with_envelope)).contains("local socket"));
+    let created = outcome(&creator.handle_text(&request_with_envelope)).unwrap();
+    let id = created["session_id"].as_str().unwrap();
+    assert_eq!(created["permission_envelope_id"], format!("{id}:envelope"));
+    assert!(daemon.state.session(id).unwrap().has_permission_envelope());
+
+    let separate = create(&mut creator, folder.path());
+    let id = separate["session_id"].as_str().unwrap();
+    assert!(!daemon.state.session(id).unwrap().has_permission_envelope());
+}
