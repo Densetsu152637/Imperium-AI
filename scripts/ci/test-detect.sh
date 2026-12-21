@@ -4,7 +4,8 @@
 # must not. Run by ci.yml's detect job, and runnable locally.
 set -euo pipefail
 
-detect="$(cd "$(dirname "$0")" && pwd)/detect.sh"
+here="$(cd "$(dirname "$0")" && pwd)"
+detect="$here/detect.sh"
 repo="$(mktemp -d)"
 stub="$(mktemp -d)"
 trap 'rm -rf "$repo" "$stub"' EXIT
@@ -397,3 +398,19 @@ expect "a CI script edit runs python-cas (detect.sh and ci.yml are the listed CI
 change scripts/ci/detect.sh x
 expect "an edit of detect.sh runs python-cas" true "$(pr_output python_cas "$before" pull_request experimental '[]')"
 expect "an edit of detect.sh runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+
+train_output() {
+  DIFF_BASE="$2" BASE_REF="$3" HEAD_REF="$4" SECURITY_LABEL="$5" bash "$here/detect-train.sh" |
+    sed -n "s/^$1=//p"
+}
+expect "CI edits require security checks in a train node" true "$(train_output security "$before" release/0.2.545 node false)"
+expect "CI edits require security checks on departure" true "$(train_output security "$before" experimental release/0.2.545 false)"
+expect "a direct experimental node keeps its existing coverage" false "$(train_output security "$before" experimental node false)"
+expect "missing diff requires security checks" true "$(train_output security "" release/0.2.545 node false)"
+change apps/desktop/src/App.tsx y
+expect "a normal web edit uses the light gate" true "$(train_output light "$before" release/0.2.545 node false)"
+expect "the security label upgrades a normal edit" false "$(train_output light "$before" release/0.2.545 node true)"
+before="$(git rev-parse HEAD)"
+git mv crates/imperium-limits/src/lib.rs docs/old-limits.md
+git commit -qm "move a security path"
+expect "moving a security path still requires full CI" true "$(train_output security "$before" release/0.2.545 node false)"

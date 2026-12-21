@@ -36,7 +36,7 @@ needs() {
 expect() {
   local what="$1" want="$2" got
   shift 2
-  if OS_FAMILIES="${OS_FAMILIES:-}" INFORMATIONAL="${INFORMATIONAL:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
+  if TRAIN_NODE="${TRAIN_NODE:-false}" SECURITY_LABEL="${SECURITY_LABEL:-false}" OS_FAMILIES="${OS_FAMILIES:-}" INFORMATIONAL="${INFORMATIONAL:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: got $got, expected $want" >&2
     exit 1
@@ -99,6 +99,23 @@ OS_FAMILIES="$fam" expect "experimental PR, docs failed" fail true false false s
 OS_FAMILIES="$fam" expect "experimental PR, fast path" pass false true true skipped
 expect "main PR, an OS family job failed" fail true false false success limits=failure
 
+# Release node checks have their own verdict and require the light jobs to actually run.
+TRAIN_NODE=true expect "ordinary release node" pass true false false skipped \
+  output:heavy=false output:train_light=true output:train_security=false web=success
+TRAIN_NODE=true expect "ordinary release node skipped its web check" fail true false false skipped \
+  output:heavy=false output:train_light=true output:train_security=false
+TRAIN_NODE=true expect "ordinary release node skipped its Rust lint" fail true false false skipped \
+  output:heavy=false output:train_light=true output:train_security=false web=success lint=skipped
+TRAIN_NODE=true expect "release node has no coverage classification" fail true false false success
+TRAIN_NODE=true expect "sensitive release node requires a security label" fail true false false success \
+  output:train_light=false output:train_security=true
+TRAIN_NODE=true SECURITY_LABEL=true expect "labelled release node passed full CI" pass true false false success \
+  output:train_light=false output:train_security=true
+TRAIN_NODE=true SECURITY_LABEL=true expect "labelled release node skipped a security job" fail true false false success \
+  output:train_light=false output:train_security=false limits-dbus=skipped
+expect "departing train with sensitive changes requires a security label" fail true false false success \
+  output:train_light=false output:train_security=true
+
 # The same pull request's informational jobs (supply chain, limits and sandbox jobs, the end-to-end
 # journeys, the relay fuzz, the server image) report but do not gate; the standardised tests, lint,
 # docs and the workflow check still do.
@@ -127,7 +144,7 @@ from_ci="$(awk '
     while (match(line, /needs\.detect\.outputs\.[a-z_]+ == .true./)) {
       name = substr(line, RSTART + 21, RLENGTH - 21)
       sub(/ == .true.$/, "", name)
-      if (name != "code" && name != "heavy") outputs = outputs (outputs == "" ? "" : ",") name
+      if (name != "code" && name != "heavy" && name != "train_light") outputs = outputs (outputs == "" ? "" : ",") name
       line = substr(line, RSTART + RLENGTH)
     }
     print job ":" outputs

@@ -8,7 +8,7 @@ updates.
 
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
-| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main` and `experimental`, merge queue | Required checks; single gate job `CI gate` (`CI gate (experimental)` on a pull request into `experimental`) |
+| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main` and `experimental`, merge queue | Required checks; `CI gate`, `CI gate (experimental)` or `CI gate (release train)`, depending on the base branch |
 | `build.yml`         | Called by release workflows and `bundle-check.yml` only | Builds desktop bundles and CLI archives (all OSes, or the ones its `os` input names; `arch: x64` limits it to the x86-64 bundles) |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
 | `experimental.yml`  | CI finishing a push to `experimental` (`workflow_run`; docs-only commits build nothing), manual run on it | Experimental-channel GitHub pre-release, each OS built and published on its own after CI passed it; per-OS result report |
@@ -22,8 +22,8 @@ updates.
 
 ### Checks (`ci.yml`)
 
-Jobs run only when the code they check exists (detected by `scripts/ci/detect.sh`), and the
-always-running `CI gate` job fails if any job failed, so it can be the single required check.
+Jobs run when their input code exists (detected by `scripts/ci/detect.sh`). Each base branch gets
+one CI gate that waits for the checks its merge rule requires.
 
 **Documentation-only changes on a green base skip the build and test jobs.** `detect.sh` lists
 the paths a pull request or merge group changes against its base with their status (the same
@@ -44,8 +44,8 @@ commit on `experimental` is a pull request merged after its gate passed. No fini
 none, one still running, or only cancelled ones. Pushes to `experimental` do not cancel a running
 CI (`cancel-in-progress` is false), but a queued run is cancelled when a newer push supersedes it,
 and a gate that was only cancelled never reached a verdict, so the pull request's gate decides.
-Only `CI gate` counts, so an informational check such as `github live check` cannot force a full
-run. A gate with any run not yet completed counts as pending (no verdict). A gate that failed or
+Only `CI gate` and `CI gate (experimental)` count. `CI gate (release train)` covers node checks and
+cannot establish that a commit passed the integration suite. A gate with any run not yet completed counts as pending (no verdict). A gate that failed or
 timed out (even beside a passed one), a pull request gate that was cancelled or still runs, no single matching pull request and any API error give
 `base_green=false`. The job reads these with the default token and `checks: read` and
 `pull-requests: read`. Only `docs_only=true` with `base_green=true` sets `code=false`; any other
@@ -91,11 +91,12 @@ into `experimental` only some of them gate (below); on every other event all of 
 **macOS legs run only for main, the main merge queue and tags; experimental needs Linux or Windows.**
 
 `needs:` waits for every leg of a matrix job, so a stuck macOS runner would hold a gate that needs
-`rust`. Two gate jobs therefore exist, exclusive by their `if:`, and **they have different names**:
+`rust`. The gate jobs have distinct names, with the full gate using a separate name on release-node PRs:
 
 | Event | `CI gate` (`gate`) | `CI gate (experimental)` (`gate-any-os`) |
 | ----- | ------------------ | ---------------------------------------- |
 | Pull request into `experimental` | skipped | runs |
+| Pull request into `release/<version>` | runs as `CI gate (release train)` | skipped |
 | Everything else (pull request into `main`, push, merge queue) | runs: needs every job, every leg (`scripts/ci/gate.sh`) | skipped |
 
 The names differ on purpose. Branch protection on `main` requires `CI gate`; GitHub counts a skipped
@@ -116,6 +117,21 @@ legs (the same test on different OSes) form a family: `rust`, `script-worker`, `
 and the presence headless probes. The Linux-only presence end-to-end test (`presence e2e (linux)`, 120
 minutes) is not a leg of that family but a required job that must succeed. `scripts/ci/test-gate-any-os.sh`
 (no network, no `jq`) and the `OS_FAMILIES` cases of `test-gate.sh` check both halves.
+
+### Node PRs into a release train
+
+A PR targeting `release/<version>` uses `CI gate (release train)`. Ordinary nodes run change
+detection, Markdown and workflow checks, Rust format and clippy, web lint and typechecking, and
+the dependency-pin checks, as applicable. The Ratio rule still requires the released tag to agree
+with the workspace lock and harness pin. Build, test, bundle, and optional live suites run on the
+outgoing PR to the integration branch under its usual rules. Manual bundle runs remain available.
+
+A node with the `security` label or touching a path in the base branch's `scripts/ci/detect-train.sh` runs the full
+applicable CI suite when ready for review, with Linux and Windows both required. Sensitive paths
+require the `security` label on the node and on a train PR into `experimental`. Maintainers merge
+security PRs by hand after the OS checks and critic review pass. Recheck the verdict after a
+label change, which reruns CI. The bundle check also runs for security-labelled nodes when its
+existing path filters match.
 
 ### Merge rule on a pull request into `experimental`
 
@@ -153,8 +169,8 @@ green Linux leg (any `ubuntu` leg) **and** a green Windows leg of `rust`, `scrip
 request's labels live (`pull-requests: read`) and fails closed when it cannot: a label added after the run started
 makes the gate fail until CI re-runs on it. `test-gate-any-os.sh` has the cases.
 
-**Draft pull requests** run `detect`, `lint`, `docs`, `workflows` and `source branch` only (detect's `draft`
-output; `heavy` is `code` and not a draft, and every build and test job asks for it). The gate passes a draft
+**Draft pull requests** run `detect`, `lint`, `docs`, `workflows` and `source branch`. Ordinary
+release nodes also run the web lint/typecheck and pin checks, as applicable. The gate passes a draft
 on those, since a draft cannot merge; marking it ready for review (`ready_for_review`) starts the full run, which
 replaces the draft's. The bundle check does not run on drafts either.
 
