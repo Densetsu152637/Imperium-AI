@@ -97,12 +97,14 @@ fn answer(body: &Value) -> String {
             "fixed doctrine-result/1" if asked => block("blocked"),
             "fixed doctrine-result/1" => block("accepted"),
             "invalid doctrine-ref/1" => "INVALID RESULT t1".to_string(),
-            "invalid after repair doctrine-ref/1" if asked => {
-                format!("INVALID RESULT t1\n\n{}", block("ready for review"))
+            "invalid after repair doctrine-ref/1" => {
+                if asked {
+                    format!("INVALID RESULT t1\n\n{}", block("ready for review"))
+                } else {
+                    block("accepted")
+                }
             }
-            "invalid after repair doctrine-ref/1" | "bad plain" | "erroring doctrine-result/1" => {
-                block("accepted")
-            }
+            "bad plain" | "erroring doctrine-result/1" => block("accepted"),
             _ => "Done, no block.".to_string(),
         });
     }
@@ -311,10 +313,13 @@ async fn an_explicitly_invalid_reference_ends_settlement() {
             .find(|(role, said)| role == "tool" && said.starts_with("## t1"))
             .expect("the report reached the root");
         assert!(report.contains(", failed)\nINVALID RESULT t1"), "{report}");
-        assert!(
-            !report.contains("unverified, written by the subagent"),
-            "{report}"
-        );
+        let result_label = "unverified, written by the subagent";
+        assert!(!report.contains(result_label), "{report}");
+        let failures = notices(&events)
+            .into_iter()
+            .filter(|msg| msg.ends_with("marked its report reference invalid"))
+            .count();
+        assert_eq!(failures, 1, "{brief}");
     }
 }
 
