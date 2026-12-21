@@ -313,7 +313,7 @@ async fn an_explicitly_invalid_reference_ends_settlement() {
             .find(|(role, said)| role == "tool" && said.starts_with("## t1"))
             .expect("the report reached the root");
         assert!(report.contains(", failed)\nINVALID RESULT t1"), "{report}");
-        let result_label = "result (doctrine-result/1, unverified, written by the subagent";
+        let result_label = "unverified, written by the subagent";
         assert!(!report.contains(result_label), "{report}");
         let failures = notices(&events)
             .into_iter()
