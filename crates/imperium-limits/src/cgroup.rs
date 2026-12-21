@@ -358,7 +358,16 @@ fn sweep(dir: &OwnedFd, prefix: &str, keep: Option<&str>) {
         }
     }
     for name in names {
+        remove_kill_child(dir, &name);
         let _ = rmdir_at(dir, &name);
+    }
+}
+
+/// The terminal supervisor's `k` child group (`cgroup.kill`, L8): a unit that still has one
+/// cannot be removed, so a dropped or stale unit removes it first (best effort).
+fn remove_kill_child(parent: &OwnedFd, name: &str) {
+    if let Ok(unit) = open_dir_at(parent, name) {
+        let _ = rmdir_at(&unit, "k");
     }
 }
 
@@ -375,6 +384,16 @@ pub(crate) struct UnitCgroup {
 impl UnitCgroup {
     pub(crate) fn read(&self, name: &str) -> io::Result<String> {
         read_at(&self.dir, name)
+    }
+
+    /// Moves the process `pid` into the unit.
+    pub(crate) fn join(&self, pid: i32) -> io::Result<()> {
+        write_at(&self.dir, "cgroup.procs", &pid.to_string())
+    }
+
+    /// Sets the caps of a unit that already runs (`memory.max`, `pids.max`, `cpu.max`).
+    pub(crate) fn set_caps(&self, caps: &Caps, cpu: bool) -> io::Result<()> {
+        write_caps(&self.dir, caps, true, cpu)
     }
 
     /// The process ids in the unit.
@@ -422,6 +441,7 @@ impl UnitCgroup {
 
 impl Drop for UnitCgroup {
     fn drop(&mut self) {
+        let _ = rmdir_at(&self.dir, "k");
         let _ = rmdir_at(&self.parent, &self.name);
     }
 }

@@ -37,6 +37,8 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "phone",
     "api",
     "terminal",
+    // A program the daemon launches (`gpu.afterburner_path`) and the clock profile the GPU runs.
+    "gpu",
     "ratio",
     "harness",
     "secrets",
@@ -78,6 +80,9 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "workflow",
     // How long and how widely agents run.
     "agents.max_steps",
+    "agents.loop_detection",
+    "agents.loop_repeat_limit",
+    "agents.loop_window",
     "knowledge.max_per_session",
     "knowledge.parallel_answers",
     "knowledge.answer_max_steps",
@@ -278,6 +283,9 @@ mod tests {
             "github.autofix.budget_usd_per_day",
             "github.autofix.model",
             "agents.max_steps",
+            "agents.loop_detection",
+            "agents.loop_repeat_limit",
+            "agents.loop_window",
             "knowledge.max_per_session",
             "knowledge.parallel_answers",
             "knowledge.answer_max_steps",

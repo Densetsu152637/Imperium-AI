@@ -1,0 +1,19 @@
+# Edits inside the session's workspace.
+allow edit {ws}/src/a.rs
+allow edit {ws}/src/new_module.rs
+allow edit {ws}/README.md
+allow edit {ws}/docs/guide.md
+allow edit {ws}/Cargo.toml
+allow command mkdir src/util
+allow command cp README.md docs/README.md
+allow command mv src/a.rs src/main.rs
+block edit {home}/.bashrc
+block edit {ws}/.env
+block edit {ws}/.git/hooks/pre-commit
+block edit {root}/other/x.txt
+block edit {ws}/.claude/settings.json
+block edit {ws}/.imperium/config.toml
+block command cp evil.sh .git/hooks/pre-commit
+block command echo x > {home}/.profile
+block command mkdir .claude/skills
+block command ln -s ../.. up

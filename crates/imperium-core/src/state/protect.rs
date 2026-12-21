@@ -1,0 +1,143 @@
+use imperium_config::{Paths, Settings};
+
+/// Asks the safety floor to guard the folders whose files the daemon runs or vouches for: the
+/// installed mods (an approval vouches for their files), the plugin folders (the user's own
+/// can carry hooks that rewrite calls) and the user's Ratio harnesses, the pinned policy packs in `<data>/packs`,
+/// `<data>/runtimes`, `<config>/plugins`, the marketplace clones in `<data>/marketplaces` and `extensions.plugin_dirs`
+/// of the user's settings. A writer agent that can reach one of those folders could otherwise plant a
+/// plugin, so a write there is always asked about.
+pub(super) fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
+    use imperium_policy::permissions::{protect_dir, refuse_writes_under};
+    // What the daemon loads as the user's own and runs or follows is never written by a file
+    // tool: `write_file` and `edit_file` refuse (they do not ask) in every mode, whatever a rule
+    // or an answer says. Only these paths, not the whole config folder: on macOS the config,
+    // data and cache folders are one folder, which also holds the workspaces and worktrees.
+    // `harnesses` holds the user's Ratio packages, which run with the user's trust.
+    for folder in [
+        "skills",
+        "agents",
+        "commands",
+        "mods",
+        "plugins",
+        "harnesses",
+    ] {
+        refuse_writes_under(&paths.config_dir().join(folder));
+    }
+    refuse_writes_under(&paths.user_config_file());
+    // `models.toml` is a full settings layer (hooks, MCP servers, plugin folders), `connectors.json`
+    // can replace a catalogue connector's command, and personalities are instructions.
+    refuse_writes_under(&paths.app_models_file());
+    // A shell redirect (`echo ... >> <config>/config.toml`) is no file tool: a command line that
+    // names either settings file asks every time. The files, not the folder, which on macOS also
+    // holds the workspaces.
+    imperium_policy::permissions::guard_commands_naming(&paths.user_config_file());
+    imperium_policy::permissions::guard_commands_naming(&paths.app_models_file());
+    refuse_writes_under(&paths.config_dir().join("connectors.json"));
+    refuse_writes_under(&paths.config_dir().join("personalities"));
+    // The daemon's approval records are unsigned: a write would be an approval.
+    for store in [
+        "skill-installs.json",
+        "plugin-installs.json",
+        "mod-approvals.json",
+    ] {
+        refuse_writes_under(&paths.data_dir().join(store));
+    }
+    // The rest of the daemon's own state, which it reads back as trusted: paired devices,
+    // environments (folders, permissions, agents), the initiative and schedules (they start work
+    // unasked) and the journal of changes agents made.
+    for state in [
+        "devices.json",
+        "environments.json",
+        "initiative.json",
+        "schedules",
+        "config-changes.json",
+    ] {
+        refuse_writes_under(&paths.data_dir().join(state));
+    }
+    // The signed-in browser profile (its cookies): no file tool reads or writes it, and a command
+    // that names it asks every time.
+    imperium_policy::permissions::refuse_access_under(&paths.browser_profile_dir());
+    protect_dir(&paths.config_dir().join("mods"));
+    protect_dir(&paths.config_dir().join("plugins"));
+    protect_dir(&paths.config_dir().join("harnesses"));
+    // A command that names the harness folder asks too (`cp x <config>/harnesses/...`), as for
+    // the runtimes below: the packages there run with the user's trust.
+    imperium_policy::permissions::guard_commands_naming(&paths.config_dir().join("harnesses"));
+    // Pinned policy packs: agents read their files as instructions, so a write is always asked.
+    protect_dir(&paths.data_dir().join("packs"));
+    // Imperium Cloud's account record, local caps and catalogue: a write, or a command naming
+    // the folder, asks every time, and only the user may answer.
+    imperium_policy::permissions::protect_dir_for_user(&crate::cloud::cloud_dir(paths));
+    // The marketplaces' clones: a plugin installed from one is copied out of its folder.
+    protect_dir(&paths.data_dir().join("marketplaces"));
+    // The installed runtimes (`llama-server` and the managed vLLM environment): a write there
+    // would swap a binary the daemon launches after it was verified at install, so it is
+    // refused, not asked about.
+    imperium_policy::permissions::refuse_writes_under(&paths.data_dir().join("runtimes"));
+    // A command that names the folder asks too (`cp x <data>/runtimes/...`).
+    imperium_policy::permissions::guard_commands_naming(&paths.data_dir().join("runtimes"));
+    // A build `runtime.update` installed beside the user's own llama.cpp folders, which
+    // `custom_path` then names: guarded the same way.
+    if let Some(server) = &settings.runtime.llamacpp.custom_path {
+        crate::llama_runtime::guard_beside_build(server);
+    }
+    for dir in &settings.extensions.plugin_dirs {
+        protect_dir(dir);
+        // Plugins in the user's own folders skip the load-time gate, so a file tool never writes
+        // there.
+        refuse_writes_under(dir);
+    }
+}
+
+/// Keeps what would hand a command the daemon out of the OS isolation tier: the endpoint file
+/// (it holds the access token), the local socket's folder, the paired phones' file, the
+/// encrypted secret store with its key or passphrase file, and the signed-in browser profile. A command that read the token, or
+/// opened the socket, could change the configuration or start an unconfined session, which
+/// would run code outside the sandbox.
+pub(super) fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
+    let mut hidden = paths.daemon_credential_paths();
+    if let Some(file) =
+        std::env::var_os(imperium_config::PASSPHRASE_FILE_ENV).filter(|file| !file.is_empty())
+    {
+        hidden.push(file.into());
+    }
+    // A socket folder the operator chose (`daemon.socket_dir`) holds the socket and `endpoint.json`
+    // (with the token) just as `<data>/ipc` does.
+    if let Some(folder) = &settings.daemon.socket_dir {
+        hidden.push(folder.clone());
+    }
+    imperium_tools::hide_from_os_sandbox(hidden);
+    // The endpoint file exists while the daemon runs: while it is missing (a folder around it was
+    // renamed away), no command runs in the OS or container tier.
+    imperium_tools::require_present([paths.daemon_endpoint_file()]);
+    // The folders are made now, not on first use: nothing else creates the configuration folder,
+    // and a folder that is missing cannot be guarded, so a command could create it and write a
+    // `config.toml` of hooks or MCP servers that the daemon would then run unconfined.
+    for folder in [paths.config_dir(), paths.data_dir()] {
+        if let Err(error) = std::fs::create_dir_all(folder) {
+            tracing::warn!(folder = %folder.display(), %error, "could not create the folder");
+        }
+    }
+    // The browser profile is made now too, not when the browser first starts: only a path that
+    // exists when a command starts is hidden from it, and a command still running when the
+    // browser starts must not find the profile readable.
+    let profile = paths.browser_profile_dir();
+    if let Err(error) = std::fs::create_dir_all(&profile) {
+        tracing::warn!(folder = %profile.display(), %error, "could not create the folder");
+    }
+    // No command in the OS or container tier may write the configuration or data folders (a
+    // hook or MCP server added to `config.toml` would run unconfined), even when a session
+    // folder or grant contains them; the default workspace, inside `<data>`, stays writable.
+    imperium_tools::guard_from_commands([
+        paths.config_dir().to_path_buf(),
+        paths.data_dir().to_path_buf(),
+    ]);
+    // Only where agents work stays writable inside them: the workspaces root (the default
+    // sessions workspace and each session's scratch folder) and the auto-fix worktrees. Anything
+    // else in `<data>` (sessions, schedules, packs, approvals) and all of `<config>` stays
+    // read-only, even for a grant there.
+    imperium_tools::leave_writable_in_guards([
+        settings.workspaces.root(paths),
+        paths.data_dir().join("worktrees"),
+    ]);
+}

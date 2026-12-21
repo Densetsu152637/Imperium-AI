@@ -769,3 +769,20 @@ async fn a_resumed_session_keeps_its_group_when_the_old_one_is_removed() {
     new.processes().stop(&id).await.expect("stopped");
     source.set_session(None);
 }
+
+/// A quick command that leaves nothing running is not reported as leaving processes behind
+/// (the pilot saw "1 process(es) it started are still running: ?" after `git status`: the job's
+/// count of active processes still held the main process a moment after it exited).
+#[tokio::test]
+async fn a_quick_command_that_leaves_nothing_running_reports_no_leftovers() {
+    let _serial = SERIAL.lock().await;
+    let Some(source) = source() else { return };
+    source.set(memory_caps(512 * MIB));
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = workspace(&dir, "s-quick");
+    for _ in 0..40 {
+        let result = run(&workspace, "git --version").await;
+        assert!(result.starts_with("exit code 0"), "{result}");
+        assert!(!result.contains("still running"), "{result}");
+    }
+}

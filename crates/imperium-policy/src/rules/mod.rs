@@ -21,6 +21,7 @@ pub mod bash;
 pub mod domain;
 pub mod paths;
 pub mod reader;
+pub mod resolved;
 pub mod syntax;
 
 pub use paths::{PathContext, normalise_path, normalise_path_for};

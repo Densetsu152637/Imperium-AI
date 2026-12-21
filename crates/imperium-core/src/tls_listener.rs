@@ -122,6 +122,7 @@ struct Current {
     acceptor: TlsAcceptor,
     fingerprint: String,
     spki_sha256: String,
+    spki_pin: String,
 }
 
 impl std::fmt::Debug for TlsServer {
@@ -202,6 +203,12 @@ impl TlsServer {
         self.current().spki_sha256
     }
 
+    /// The same SubjectPublicKeyInfo hash written as a pin, `sha256/<base64>`
+    /// ([`spki_pin_of_certificate`]): what the remote listener's clients are given.
+    pub fn spki_pin(&self) -> String {
+        self.current().spki_pin
+    }
+
     /// Replaces the key and the certificate with new ones; connections accepted from now on use
     /// them, and the old fingerprint and SPKI hash stop being valid, so every client that pinned
     /// the old key must pin the new one. Returns the new fingerprint.
@@ -238,6 +245,38 @@ fn fingerprint_of(der: &[u8]) -> String {
 /// the bytes are not a certificate.
 pub fn spki_sha256_of_certificate(der: &[u8]) -> Option<String> {
     spki_of(der).map(fingerprint_of)
+}
+
+/// The pin of a DER certificate's key, `sha256/<base64 of the SHA-256 of its
+/// SubjectPublicKeyInfo>`, or `None` when the bytes are not a certificate. It survives a
+/// certificate made again with the same key.
+pub fn spki_pin_of_certificate(der: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    let digest = Sha256::digest(spki_of(der)?);
+    Some(format!(
+        "sha256/{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    ))
+}
+
+/// An acceptor for an operator's PEM certificate chain (leaf first) and PEM private key, with
+/// the same TLS 1.3-only, HTTP/1.1 configuration as a [`TlsServer`], and the leaf's
+/// [`spki_pin_of_certificate`]. A key that does not belong to the leaf is refused. Errors name
+/// what was wrong, never the key's bytes.
+pub fn acceptor_from_pem(
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(TlsAcceptor, String), TlsError> {
+    let chain = CertificateDer::pem_slice_iter(certificate_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| rustls::Error::General("the certificate is not PEM".into()))?;
+    if chain.is_empty() {
+        return Err(rustls::Error::General("the certificate holds no certificate".into()).into());
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|_| rustls::Error::General("the private key is not a PEM key".into()))?;
+    let current = acceptor_for_chain(chain, key)?;
+    Ok((current.acceptor, current.spki_pin))
 }
 
 /// The whole DER element (tag, length and content) of the SubjectPublicKeyInfo of an X.509
@@ -305,22 +344,34 @@ fn acceptor_for(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Current, TlsError> {
-    let fingerprint = fingerprint_of(cert.as_ref());
-    let spki_sha256 = spki_sha256_of_certificate(cert.as_ref()).ok_or_else(|| {
-        rustls::Error::General("the certificate has no readable public key".into())
-    })?;
+    acceptor_for_chain(vec![cert], key)
+}
+
+/// [`acceptor_for`] with a chain, leaf first.
+fn acceptor_for_chain(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Current, TlsError> {
+    let leaf = chain
+        .first()
+        .ok_or_else(|| rustls::Error::General("no certificate".into()))?;
+    let fingerprint = fingerprint_of(leaf.as_ref());
+    let unreadable = || rustls::Error::General("the certificate has no readable public key".into());
+    let spki_sha256 = spki_sha256_of_certificate(leaf.as_ref()).ok_or_else(unreadable)?;
+    let spki_pin = spki_pin_of_certificate(leaf.as_ref()).ok_or_else(unreadable)?;
     // TLS 1.3 only: every phone browser this serves speaks it, and it leaves out the older
     // handshakes and cipher suites.
     let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(vec![cert], key)?;
+        .with_single_cert(chain, key)?;
     // WebSocket upgrades are an HTTP/1.1 feature.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Current {
         acceptor: TlsAcceptor::from(Arc::new(config)),
         fingerprint,
         spki_sha256,
+        spki_pin,
     })
 }
 
@@ -552,13 +603,45 @@ pub fn pinned_client_config_for(
     fingerprint: &str,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<rustls::ClientConfig> {
+    client_config_pinning(
+        Pin::Fingerprint(normalise_fingerprint(fingerprint)),
+        versions,
+    )
+}
+
+/// A client configuration that trusts exactly the certificates whose key has the pin
+/// `sha256/<base64>` ([`spki_pin_of_certificate`]), offering only `versions`: what a remote
+/// client given the pin does. For tests of a listener.
+#[cfg(any(test, feature = "testing"))]
+pub fn spki_pinned_client_config(
+    pin: &str,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<rustls::ClientConfig> {
+    client_config_pinning(Pin::Spki(pin.to_string()), versions)
+}
+
+/// What a test client compares a server's certificate with.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug)]
+enum Pin {
+    /// The certificate's fingerprint, normalised.
+    Fingerprint(String),
+    /// The pin of its key, `sha256/<base64>`.
+    Spki(String),
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn client_config_pinning(
+    pin: Pin,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<rustls::ClientConfig> {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
     use rustls::pki_types::{ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
 
     #[derive(Debug)]
     struct Pinned {
-        fingerprint: String,
+        pin: Pin,
         provider: Arc<rustls::crypto::CryptoProvider>,
     }
 
@@ -571,7 +654,15 @@ pub fn pinned_client_config_for(
             _ocsp: &[u8],
             _now: UnixTime,
         ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            if normalise_fingerprint(&fingerprint_of(end_entity.as_ref())) == self.fingerprint {
+            let matches = match &self.pin {
+                Pin::Fingerprint(fingerprint) => {
+                    normalise_fingerprint(&fingerprint_of(end_entity.as_ref())) == *fingerprint
+                }
+                Pin::Spki(pin) => {
+                    spki_pin_of_certificate(end_entity.as_ref()).as_deref() == Some(pin.as_str())
+                }
+            };
+            if matches {
                 Ok(rustls::client::danger::ServerCertVerified::assertion())
             } else {
                 Err(rustls::Error::General(
@@ -620,10 +711,7 @@ pub fn pinned_client_config_for(
         .with_protocol_versions(versions)
         .expect("protocol versions the provider supports")
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned {
-            fingerprint: normalise_fingerprint(fingerprint),
-            provider,
-        }))
+        .with_custom_certificate_verifier(Arc::new(Pinned { pin, provider }))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)

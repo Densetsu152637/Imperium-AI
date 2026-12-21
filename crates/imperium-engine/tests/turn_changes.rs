@@ -266,6 +266,7 @@ fn start(url: &str, dir: &Path, journal: &Path, rules: Vec<PermissionRule>) -> S
         instructions: None,
         personality: None,
         max_steps: 12,
+        loop_guard: Default::default(),
         auto_compact: false,
         auto_compact_at: None,
         attended: true,

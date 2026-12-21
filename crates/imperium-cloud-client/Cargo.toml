@@ -1,0 +1,20 @@
+[package]
+name = "imperium-cloud-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Public wire types and key format for the Imperium Cloud gateway API, the subset the app and its fake gateway need; the full API contract and its contract-test suite live in the private Imperium-Cloud repository (C1-MOVE)"
+publish = false
+
+[dependencies]
+base64 = "0.23.1"
+getrandom = "0.4.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+
+[lints]
+workspace = true

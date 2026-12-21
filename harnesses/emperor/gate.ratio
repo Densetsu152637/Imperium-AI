@@ -1,0 +1,168 @@
+// Emperor's gates: the state of one Consul-gated review loop (the plan gate or the final-diff
+// gate) and the pure rules that move it. Nothing here calls a model or a tool.
+
+import user:consul {
+  CriticFinding, Review, repeats, settled
+}
+
+/// Review rounds one gate may spend in a turn, improvement rounds included. A safety budget, not
+/// the stop rule: a gate stops when its reviews converge or stop making progress (the user's
+/// workflow, triage stops a and b), and only a runaway gate reaches this (stop c).
+pub const GATE_ROUND_BUDGET = 8
+
+/// Every this many rounds a gate logs its progress: rounds, findings, and what is still open.
+pub const PROGRESS_EVERY = 3
+
+/// Where a gate stands: still reviewing (findings open, or no review yet); converged (the latest
+/// review holds no acceptance-changing finding, and a later change is reviewed again); or stopped
+/// for the turn, on no progress or at the budget (workflow triage stops a, b and c).
+pub enum GateStop { reviewing, converged, no_progress, budget }
+
+/// The state of one gate in a turn, the plan gate or the final-diff gate. `open` is true while the
+/// latest review left acceptance-changing findings open, failed or was incomplete. `raised` counts
+/// the findings raised so far, `fixed` holds those a revision resolved (to spot one coming back),
+/// `improved` says whether the improvement round has run, and `complete` whether the latest review
+/// ran all its methods (true before any review: none is missing).
+pub type Gate = {
+  rounds: Int,
+  prior: Review?,
+  open: Bool,
+  stop: GateStop,
+  raised: Int,
+  fixed: [CriticFinding],
+  improved: Bool,
+  complete: Bool,
+}
+
+/// A gate before its first review: nothing raised, nothing open, no stop.
+pub fn new_gate() -> Gate {
+  { rounds: 0, prior: none, open: false, stop: GateStop.reviewing, raised: 0, fixed: [], improved: false, complete: true }
+}
+
+/// A gate holds calls and reviews changes until it stops for the turn. A converged gate still
+/// reviews the next change; after a stop nothing is held, since no critique would follow.
+pub fn gate_holds(g: Gate) -> Bool {
+  (g.stop is reviewing or g.stop is converged) and g.rounds < GATE_ROUND_BUDGET
+}
+
+/// The gate after a complete review `c`. It converges when `c` holds no acceptance-changing
+/// finding; it stops on no progress when a delta round resolves nothing and adds no new
+/// acceptance-changing finding, or only brings back findings an earlier revision resolved; it stops
+/// at the budget; otherwise it keeps reviewing.
+pub fn gate_after(g: Gate, c: Review) -> Gate {
+  let rounds = g.rounds + 1
+  let earlier: [CriticFinding] = if let p = g.prior { p.findings } else { [] }
+  let added = [x for x in c.findings if not list.any(earlier, _.id == x.id)]
+  let fixed = list.concat(g.fixed, [x for x in earlier if list.contains(c.resolved, x.id)])
+  let stop = if settled(c) {
+    GateStop.converged
+  } else if g.prior != none and stalled(added, c.resolved, g.fixed) {
+    GateStop.no_progress
+  } else if rounds >= GATE_ROUND_BUDGET {
+    GateStop.budget
+  } else {
+    GateStop.reviewing
+  }
+  {
+    ..g,
+    rounds: rounds,
+    prior: c,
+    open: not settled(c),
+    stop: stop,
+    raised: g.raised + list.len(added),
+    fixed: fixed,
+    complete: true,
+  }
+}
+
+/// No progress (workflow triage stop b). Consul's delta review already drops a new finding that
+/// repeats a standing one, so what is left to catch is a round that resolves nothing and adds
+/// nothing that blocks, and findings that oscillate: every new blocking finding is one an earlier
+/// revision resolved.
+fn stalled(added: [CriticFinding], resolved: [Untrusted<Str>], fixed: [CriticFinding]) -> Bool {
+  let blocking = [x for x in added if x.severity is acceptance_changing]
+  if list.is_empty(blocking) {
+    list.is_empty(resolved)
+  } else {
+    list.all(blocking, |x| list.any(fixed, repeats(x, _)))
+  }
+}
+
+/// The gate after a review that failed (`c` is none) or was incomplete: it stays open, and no
+/// progress can be read from it.
+pub fn gate_unreviewed(g: Gate, c: Review?) -> Gate {
+  let rounds = g.rounds + 1
+  let prior: Review? = if c != none { c } else { g.prior }
+  {
+    ..g,
+    rounds: rounds,
+    prior: prior,
+    open: true,
+    stop: if rounds >= GATE_ROUND_BUDGET { GateStop.budget } else { GateStop.reviewing },
+    complete: false,
+  }
+}
+
+/// The improvement round runs once per turn, only after the gate converged, never after no
+/// progress or at the budget (workflow: improvement pass), and only while a round is left after it
+/// to review the revision that adopts the improvements.
+pub fn improves_now(g: Gate) -> Bool {
+  g.stop is converged and not g.improved and g.rounds < GATE_ROUND_BUDGET - 1
+}
+
+/// A converged gate whose rounds are spent: a later change cannot be reviewed.
+pub fn exhausted(g: Gate) -> Bool {
+  g.stop is converged and g.rounds >= GATE_ROUND_BUDGET
+}
+
+/// The gate when a change arrives after its rounds are spent: open, stopped at the budget, so the
+/// change is reported as unreviewed instead of passing silently.
+pub fn out_of_rounds(g: Gate) -> Gate {
+  { ..g, open: true, stop: GateStop.budget }
+}
+
+/// The gate after its improvement round, which counts as a round.
+pub fn after_improvement(g: Gate) -> Gate {
+  { ..g, rounds: g.rounds + 1, improved: true }
+}
+
+/// The acceptance-changing findings a gate leaves open: those of its latest review.
+pub fn open_findings(g: Gate) -> [CriticFinding] {
+  if not g.open {
+    []
+  } else if let p = g.prior {
+    [x for x in p.findings if x.severity is acceptance_changing]
+  } else {
+    []
+  }
+}
+
+/// Whether this round is one on which the gate logs its progress.
+pub fn progress_due(g: Gate) -> Bool {
+  g.rounds > 0 and g.rounds % PROGRESS_EVERY == 0
+}
+
+/// Every third round: the rounds, the findings raised and resolved, and where those still open are.
+pub fn progress(g: Gate, name: Str) -> Gate {
+  if progress_due(g) {
+    let open = open_findings(g)
+    log.info("emperor {name} gate: {g.rounds} rounds, {g.raised} findings raised, {list.len(g.fixed)} resolved, {list.len(open)} open", data: json.stringify([x.location for x in open]))
+    eval.metric("emperor_gate_progress", math.to_float(g.rounds), tags: { gate: name })
+  }
+  g
+}
+
+/// The notice that tells the model why a gate stopped reviewing.
+pub fn stopped(s: GateStop) -> Str {
+  match s {
+    no_progress => "Consul's reviews of the plan have stopped making progress: the last revision resolved nothing and raised nothing new, or brought back a finding an earlier one resolved.",
+    budget => "Consul has reviewed the plan {GATE_ROUND_BUDGET} times this turn, its budget.",
+    _ => "Consul's review of the plan has stopped.",
+  }
+}
+
+test "the gate stops holding at its budget" {
+  assert(gate_holds(new_gate()), "the first review holds")
+  assert(not gate_holds({ ..new_gate(), rounds: GATE_ROUND_BUDGET, open: true }), "at the budget nothing is held")
+  assert(not gate_holds({ ..new_gate(), rounds: 1, open: true, stop: GateStop.no_progress }), "after no progress nothing is held")
+}

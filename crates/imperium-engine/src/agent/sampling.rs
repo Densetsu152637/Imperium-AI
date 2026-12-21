@@ -75,20 +75,20 @@ impl Agent {
             ));
         }
         let holder = self.holder();
-        let (client, lease) = self.client_for(&self.model, &holder, None, false).await?;
+        let ticket = self.client_for(&self.model, &holder, None, false).await?;
         let mut ignore = |_: &str| {};
         let started = Instant::now();
-        let completion = client
+        let completion = ticket
+            .client
             .stream(
                 ChatRequest {
                     model: &self.model.model,
                     messages: &messages,
                     tools: &[],
-                    slot: lease.as_ref().and_then(|lease| lease.slot),
+                    slot: ticket.slot(),
                     max_tokens: Some(
-                        lease
-                            .as_ref()
-                            .and_then(|lease| lease.max_tokens)
+                        ticket
+                            .max_tokens()
                             .map_or(request.max_tokens, |cap| cap.min(request.max_tokens)),
                     ),
                     effort: None,
@@ -96,7 +96,7 @@ impl Agent {
                 &mut ignore,
             )
             .await;
-        drop(lease);
+        drop(ticket);
         if let Err(error) = &completion {
             self.book_failed_call(error, &self.model.spec);
         }

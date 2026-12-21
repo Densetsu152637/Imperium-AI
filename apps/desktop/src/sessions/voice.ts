@@ -110,7 +110,23 @@ export function microphoneError(error: unknown): string {
     return "Microphone access was refused. Allow Imperium to use the microphone in your system's privacy settings.";
   }
   if (name === "NotFoundError") return "No microphone was found.";
+  if (name === "NotSupportedError" || name === "NotReadableError") {
+    return "This window cannot use a microphone. Check that one is connected and free, or type the message instead.";
+  }
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * What a failed transcription says: the daemon's "not set up" refusal (imperium-core
+ * `attachments.rs`) becomes where to turn speech-to-text on, without its configuration keys;
+ * anything else keeps its own words.
+ */
+export function transcribeError(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  if (/speech-to-text is not set up/i.test(text)) {
+    return "Speech-to-text is not set up. Turn it on in Settings → Media and voice, then hold the microphone again.";
+  }
+  return text;
 }
 
 /** One recording from the default microphone. */

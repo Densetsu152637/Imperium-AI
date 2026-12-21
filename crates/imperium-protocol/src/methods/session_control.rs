@@ -201,9 +201,11 @@ pub struct SessionControlParams {
     /// `resume` (continue a stopped session; not to be confused with `resume_now`, which ends
     /// a usage-limit wait), or `set_harness` (with `harness`: `native`, a profile, a package or
     /// a `.ratio` file; takes effect at the next turn, refused while a turn runs with `-32006`,
-    /// the user's own call; added in 0.103).
+    /// the user's own call; added in 0.103), or `release_on_idle` (the calling connection takes
+    /// the session over as its task, as `session.create` `release_on_idle` does: for a client
+    /// that connected again; added in 0.110).
     #[ts(
-        type = "\"set_resume_policy\" | \"resume_now\" | \"watch\" | \"unwatch\" | \"set_model\" | \"set_effort\" | \"set_permission_mode\" | \"compact\" | \"set_pinned\" | \"rename\" | \"archive\" | \"unarchive\" | \"stop\" | \"resume\" | \"set_harness\""
+        type = "\"set_resume_policy\" | \"resume_now\" | \"watch\" | \"unwatch\" | \"set_model\" | \"set_effort\" | \"set_permission_mode\" | \"compact\" | \"set_pinned\" | \"rename\" | \"archive\" | \"unarchive\" | \"stop\" | \"resume\" | \"set_harness\" | \"release_on_idle\""
     )]
     pub action: String,
     #[serde(default)]

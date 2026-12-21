@@ -114,6 +114,7 @@ fn start(
         instructions: None,
         personality: None,
         max_steps: 14,
+        loop_guard: Default::default(),
         auto_compact: false,
         auto_compact_at,
         attended: true,

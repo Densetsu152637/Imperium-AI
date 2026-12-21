@@ -81,6 +81,11 @@ pub struct FilesListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub path: Option<String>,
+    /// List the entries the folder's `.gitignore` files hide (and `.git`), marked `ignored`;
+    /// hidden by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub show_ignored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -117,6 +122,45 @@ pub struct FileEntry {
     /// When it was last changed, in Unix milliseconds (0 when unknown).
     #[ts(type = "number")]
     pub modified_ms: u64,
+    /// A `.gitignore` file hides it (only listed when `show_ignored` is set).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub ignored: bool,
+    /// A link whose target is outside the root (or cannot be resolved inside it). The target is
+    /// never listed or read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub link_outside: bool,
+}
+
+/// `files.locate`: maps an absolute path, or one relative to the session's working folder, to
+/// the `{root, path}` pair the other `files.*` methods take. Links are resolved first, so a path
+/// that leads outside the session's roots (another session's worktree included) is refused with
+/// the reason. The path need not exist.
+#[derive(Debug)]
+pub struct FilesLocate;
+
+impl Method for FilesLocate {
+    const NAME: &'static str = "files.locate";
+    type Params = FilesLocateParams;
+    type Result = FilesLocateResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesLocateParams {
+    pub session_id: String,
+    /// Absolute, or relative to the session's working folder (its first folder).
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesLocateResult {
+    /// An index from `files.roots`.
+    pub root: u32,
+    /// Relative to the root, with `/` between folders; empty for the root itself.
+    pub path: String,
 }
 
 /// `files.read`: a file inside one of the session's roots, as text, an image or a note that it
@@ -196,6 +240,56 @@ pub struct FileContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub image: Option<FileImage>,
+    /// SHA-256 of exactly the bytes this response stands for, in lower-case hex. Present only on
+    /// the whole-file read of editable text (a read with neither `offset` nor `length`, of a
+    /// text file of at most 4 MiB encoded): the text, with the byte order mark the file has and
+    /// the encoding reported, encodes back to the bytes that were hashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hash: Option<String>,
+    /// The file's identity from the handle the read used (device and inode, or volume serial
+    /// number and file index); on every read, so a client can tell that a file was replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_id: Option<String>,
+    /// Whether the file starts with a byte order mark (editable text only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bom: Option<bool>,
+    /// The line endings found: `lf`, `crlf`, `mixed` (any lone CR counts as mixed) or `none`
+    /// (editable text only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub eol: Option<String>,
+    /// For `mixed`, the ending most lines have (`lf` or `crlf`), the one a save would use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub eol_majority: Option<String>,
+    /// Whether `files.write` would accept this file as it is now; absent means not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub writable: bool,
+    /// Why not, when `writable` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub write_refusal: Option<String>,
+    /// The confirmation a save of this file needs: `secret` (a file that holds secrets) or
+    /// `harness` (a file that changes what agents in the project run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub needs: Option<FileNeeds>,
+}
+
+/// What a save of a guarded file asks the user to confirm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum FileNeeds {
+    /// The file holds secrets (`.env`, keys); agents ask before writing it.
+    Secret,
+    /// The file changes what agents in the project run (`.imperium/`, `.claude/`, `.mcp.json`,
+    /// `.claude-plugin/`).
+    Harness,
 }
 
 /// An image file's bytes.
@@ -206,4 +300,127 @@ pub struct FileImage {
     pub mime: String,
     /// The file, base64.
     pub data: String,
+}
+
+/// Most files one `files.stat` names.
+pub const FILES_STAT_MAX: usize = 50;
+
+/// `files.stat`: whether files exist and what identifies them now, for the editor's check that
+/// a file it holds changed on disk. Opened the same way as the editable read, so what is
+/// reported is what a save would find.
+#[derive(Debug)]
+pub struct FilesStat;
+
+impl Method for FilesStat {
+    const NAME: &'static str = "files.stat";
+    type Params = FilesStatParams;
+    type Result = FilesStatResult;
+}
+
+/// One file named to `files.stat` or `files.baseline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FileRef {
+    /// An index from `files.roots`.
+    pub root: u32,
+    /// Relative to the root, with `/` between folders (the spelling rules of `files.read`).
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesStatParams {
+    pub session_id: String,
+    /// At most 50.
+    pub files: Vec<FileRef>,
+    /// Also hash the files (those of at most 4 MiB; larger ones get no `hash`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub with_hash: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesStatResult {
+    /// One per file asked, in order.
+    pub files: Vec<FileStat>,
+}
+
+/// What `files.stat` found for one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FileStat {
+    pub root: u32,
+    pub path: String,
+    /// False for a file that is not there (or whose folder is not).
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub modified_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_id: Option<String>,
+    /// SHA-256 of the file's bytes, with `with_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hash: Option<String>,
+    /// The path is a folder (it exists; it has no size or identity here).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub folder: bool,
+    /// Why the file was not opened (a mount point, a reparse point, a file that cannot be
+    /// opened): it is there, and nothing else is known. An entry with no `file_id` and no
+    /// `hash` means unknown, never unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refusal: Option<String>,
+}
+
+/// `files.baseline`: the file as it was at the session's last checkpoint (or at `HEAD` when it
+/// has none), for the dialog that asks before a harness file is saved. Applies the root
+/// confinement and the opening of `files.read`.
+#[derive(Debug)]
+pub struct FilesBaseline;
+
+impl Method for FilesBaseline {
+    const NAME: &'static str = "files.baseline";
+    type Params = FilesBaselineParams;
+    type Result = FilesBaselineResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesBaselineParams {
+    pub session_id: String,
+    /// An index from `files.roots`.
+    pub root: u32,
+    pub path: String,
+}
+
+/// Where a baseline came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BaselineSource {
+    /// The session's last checkpoint.
+    Checkpoint,
+    /// `HEAD` of the file's repository (the session has no checkpoint of it).
+    Head,
+    /// The file is new: neither has it.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesBaselineResult {
+    pub source: BaselineSource,
+    /// The file's text then; absent for `none` and for a file that was not text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub text: Option<String>,
+    /// An agent of this session changed the file in a turn that has ended.
+    pub agent_changed_this_session: bool,
 }

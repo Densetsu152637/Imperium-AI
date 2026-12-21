@@ -38,12 +38,6 @@ export type KnownViolation = {
  */
 export const KNOWN_VIOLATIONS: KnownViolation[] = [
   {
-    rule: "scrollable-region-focusable",
-    targets: [/^#panel-body-(agents|review|telemetry|resources|preview|browser)$/],
-    stage: "UIX/3",
-    what: "the scrolling bodies of the side panels (Agents, Review, Telemetry, Resources, Preview, Browser) cannot be focused, so the keyboard cannot scroll them",
-  },
-  {
     rule: "label-content-name-mismatch",
     targets: [/^\.jump-latest$/],
     stage: "UIX/4",
@@ -58,8 +52,22 @@ export const KNOWN_VIOLATIONS: KnownViolation[] = [
   },
 ];
 
+/**
+ * Finishes every running finite animation (such as the drawer's `rise-in`, which fades from opacity 0)
+ * so axe measures resting colours: a frame caught mid-fade blends the text into its background and
+ * reports a contrast failure the settled page does not have. Endless ones (pulse, spin) are left alone.
+ */
+async function settleAnimations(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    for (const animation of document.getAnimations()) {
+      if (animation.effect?.getComputedTiming().iterations !== Infinity) animation.finish();
+    }
+  });
+}
+
 /** The serious and critical violations on the page now. */
 export async function seriousViolations(page: Page): Promise<Violation[]> {
+  await settleAnimations(page);
   const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
   return results.violations
     .filter((violation) => violation.impact === "serious" || violation.impact === "critical")

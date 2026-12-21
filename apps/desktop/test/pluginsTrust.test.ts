@@ -55,6 +55,7 @@ const preview = (over: Partial<PluginPreview> = {}): PluginPreview => ({
   commands: ["fmt"],
   agents: [],
   commands_with_shell: [],
+  harnesses: [],
   sha256: "h1",
   runs_digest: "d1",
   installed: null,
@@ -81,6 +82,8 @@ test("text from a plugin loses hidden and direction-changing characters", () => 
 test("a plugin with no hook or server needs no approval", () => {
   assert.ok(needsApproval(preview()));
   assert.ok(!needsApproval(preview({ hooks: [], servers: [] })));
+  // A plugin whose only code is a Ratio harness is approved like one with a hook.
+  assert.ok(needsApproval(preview({ hooks: [], servers: [], harnesses: ["review"] })));
 });
 
 test("an update shows what changed in what runs, by digest first and then by line", () => {
@@ -157,6 +160,7 @@ const row = (over: Partial<InstalledPlugin> = {}): InstalledPlugin => ({
   hooks: 1,
   servers: [],
   required_secrets: [],
+  harnesses: [],
   missing_secrets: [],
   ...over,
 });
@@ -176,6 +180,7 @@ test("Approve is offered for a withheld folder that runs code, whether or not it
   // Not withheld, no code, or a platform that cannot approve.
   assert.ok(!offersApprove(row({ withheld: false }), null));
   assert.ok(!offersApprove(row({ hooks: 0 }), null));
+  assert.ok(offersApprove(row({ hooks: 0, harnesses: ["review"] }), null));
   assert.ok(!offersApprove(row(), "Approvals do not count on Windows."));
 });
 
@@ -272,9 +277,9 @@ test("answers: approved kinds, a cancel, a refusal, an install left withheld, an
 });
 
 test("an agent's plugin or skill is approved whether or not it runs code, and a marketplace one without code is not", async () => {
-  assert.ok(offersApprove({ withheld: true, hooks: 0, servers: [], origin: "agent" }, null));
-  assert.ok(!offersApprove({ withheld: true, hooks: 0, servers: [], origin: "marketplace" }, null));
-  assert.ok(!offersApprove({ withheld: false, hooks: 0, servers: [], origin: "agent" }, null));
+  assert.ok(offersApprove({ withheld: true, hooks: 0, servers: [], harnesses: [], origin: "agent" }, null));
+  assert.ok(!offersApprove({ withheld: true, hooks: 0, servers: [], harnesses: [], origin: "marketplace" }, null));
+  assert.ok(!offersApprove({ withheld: false, hooks: 0, servers: [], harnesses: [], origin: "agent" }, null));
   assert.ok(needsApproval(preview({ hooks: [], servers: [], source_kind: "skill" })));
   assert.ok(needsApproval(preview({ hooks: [], servers: [], source_kind: "folder" })));
   assert.ok(!needsApproval(preview({ hooks: [], servers: [], source_kind: "github" })));

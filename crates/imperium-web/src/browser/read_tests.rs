@@ -106,7 +106,7 @@ const SECRETS: [&str; 9] = [
 ];
 
 /// Serves pages, each at its path; the address they are served from.
-async fn serve(pages: Vec<(&'static str, String)>) -> String {
+pub(super) async fn serve(pages: Vec<(&'static str, String)>) -> String {
     let mut app = Router::new();
     for (path, html) in pages {
         let html = Arc::new(html);
@@ -125,7 +125,7 @@ async fn serve(pages: Vec<(&'static str, String)>) -> String {
 }
 
 /// The port `site` (one [`serve`] returned) is served on.
-fn port_of(site: &str) -> u16 {
+pub(super) fn port_of(site: &str) -> u16 {
     site.rsplit(':').next().unwrap().parse().unwrap()
 }
 
@@ -149,7 +149,7 @@ async fn browser_in(
 
 /// The browser tools of an `off` session in a service of its own, which may reach `site` while
 /// the grant is held (a shared profile's process admits no preview port).
-fn tools_in(
+pub(super) fn tools_in(
     program: &Path,
     root: &Path,
     site: &str,
@@ -176,7 +176,26 @@ fn tools_in(
     (tools, grant)
 }
 
-async fn call(tools: &BrowserTools, name: &str, arguments: Value) -> Result<String, String> {
+/// Browser tools that never start a browser: for checks that only read a call's arguments.
+pub(super) fn tools_without_browser() -> BrowserTools {
+    let service = BrowserService::new(BrowserConfig::new(
+        std::path::PathBuf::from("imperium-no-such-browser"),
+        std::path::PathBuf::from("imperium-no-such-folder"),
+        true,
+    ));
+    BrowserTools {
+        web: Web::new(None),
+        allow_domains: Vec::new(),
+        setup: service.session("none", ProfileMode::Off),
+        downloads: None,
+    }
+}
+
+pub(super) async fn call(
+    tools: &BrowserTools,
+    name: &str,
+    arguments: Value,
+) -> Result<String, String> {
     let emit = |_: ToolEvent| {};
     let context = ToolContext {
         root: Path::new("."),
@@ -614,35 +633,50 @@ async fn what_a_page_throws_at_the_browsers_scripts_never_reaches_the_agent() {
     // The page replaces readyState, click, focus, querySelector and JSON.stringify with ones
     // that throw instructions; the browser's own scripts do not see them, so every tool works,
     // and nothing the page threw comes back.
-    let mut outputs = Vec::new();
+    let url = format!("{site}/errors");
+    let mut outputs = vec![(
+        "browser_open",
+        call(&tools, "browser_open", json!({"url": url})).await,
+    )];
+    let press = super::input_tests::ref_of(&tools, "Press").await;
+    let field = super::input_tests::ref_of(&tools, "Field").await;
     for (name, arguments) in [
-        ("browser_open", json!({"url": format!("{site}/errors")})),
-        ("browser_click", json!({"selector": "#press"})),
+        ("browser_click", json!({"ref": press})),
+        ("browser_type", json!({"ref": field, "text": "hello"})),
         (
-            "browser_type",
-            json!({"selector": "#field", "text": "hello"}),
+            "browser_form_input",
+            json!({"ref": field, "value": "again"}),
         ),
         ("browser_get_text", json!({})),
-        ("browser_click", json!({"selector": "#missing"})),
+        ("browser_click", json!({"ref": "ref_999"})),
     ] {
         let output = call(&tools, name, arguments).await;
         let text = match &output {
             Ok(text) | Err(text) => text.clone(),
         };
-        assert!(!text.contains("INJECT-7731"), "{name}:\n{text}");
-        assert!(!text.contains("evil.example"), "{name}:\n{text}");
+        assert!(
+            !text.contains("INJECT-7731"),
+            "{name}:
+{text}"
+        );
+        assert!(
+            !text.contains("evil.example"),
+            "{name}:
+{text}"
+        );
         outputs.push((name, output));
     }
     assert!(outputs[0].1.is_ok(), "{:?}", outputs[0]);
     assert!(outputs[1].1.is_ok(), "{:?}", outputs[1]);
     assert!(outputs[2].1.is_ok(), "{:?}", outputs[2]);
+    assert!(outputs[3].1.is_ok(), "{:?}", outputs[3]);
     // The click and the typing happened.
-    let text = outputs[3].1.as_ref().unwrap();
+    let text = outputs[4].1.as_ref().unwrap();
     assert!(
         text.contains("pressed") && !text.contains("not pressed"),
         "{text}"
     );
-    assert!(outputs[4].1.is_err(), "{:?}", outputs[4]);
+    assert!(outputs[5].1.is_err(), "{:?}", outputs[5]);
 }
 
 /// Text whose parent has no box of its own (a `<slot>`, or `display: contents`): the browser

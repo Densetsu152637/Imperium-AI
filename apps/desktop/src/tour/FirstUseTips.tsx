@@ -2,7 +2,7 @@
 // feature is on screen. It never takes focus or blocks input, is announced politely to screen
 // readers, can be dismissed with its button or Esc (when focus is in the tip or on nothing), and
 // is shown once per feature: it is recorded as seen as soon as it appears. It steps aside while a
-// dialog is open, and the tour hides tips while it runs (App.tsx mounts this only when it is not).
+// dialog is open, and the tour hides tips while it runs (app/view/Dialogs.tsx mounts this only when it is not).
 
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";

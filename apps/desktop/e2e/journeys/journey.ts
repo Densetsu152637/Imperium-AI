@@ -52,20 +52,10 @@ export type Gap = { id: string; stage: string; what: string };
  * so the list cannot go stale.
  */
 export const KNOWN_GAPS = {
-  decisionShown: {
-    id: "J5-decision-shown",
-    stage: "UIX/4",
-    what: "an answered permission request says \"Answered\", not which decision was made",
-  },
   paletteFocus: {
     id: "J14-focus-after-palette",
     stage: "UIX/3",
     what: "after the command palette runs a command, focus is on the page body (and returns there when Settings closes), so nothing shows where it is",
-  },
-  transparencySetting: {
-    id: "J10-transparency-setting",
-    stage: "UIX/1",
-    what: "Settings → Appearance has no Transparency setting (system, glass, reduced)",
   },
   subagentScroll: {
     id: "J16-scroll-kept",

@@ -12,7 +12,9 @@ impl DaemonState {
     /// The workspace for a session in `project_dir` (plus `folders`) under `runtime`, with the
     /// path grants and permission rules of `environment_id` and the global ones. A remote
     /// runtime gets only the environment's grants, since the global ones are paths on this
-    /// machine.
+    /// machine. `fixed_rules` and `repository_rules` are the environment configuration's ask and
+    /// deny rules, in the older shape and as the repository's lists.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn workspace(
         &self,
         project_dir: &str,
@@ -21,8 +23,10 @@ impl DaemonState {
         environment_id: Option<&str>,
         isolation: &IsolationSettings,
         fixed_rules: Vec<imperium_api::PermissionRule>,
+        repository_rules: imperium_policy::rules::RuleSet,
     ) -> Result<Workspace, CreateError> {
         let env = environment_id.and_then(|id| self.environments.get(id));
+        let settings = self.settings();
         let permissions = self
             .permissions
             .for_session(
@@ -30,7 +34,13 @@ impl DaemonState {
                     .map(|env| (env.id.as_str(), env.permissions.rules.as_slice())),
             )
             .with_fixed_rules(fixed_rules)
-            .with_subagent_push(self.settings().permissions.subagent_push);
+            .with_repository_rules(repository_rules)
+            .with_opt_ins(imperium_policy::permissions::OptIns {
+                read_only_commands: settings.permissions.read_only_commands,
+                check_redirect_targets: settings.permissions.check_redirect_targets,
+            })
+            .with_config_dir(&self.paths.config_dir().to_string_lossy())
+            .with_subagent_push(settings.permissions.subagent_push);
         let mut grants: Vec<imperium_api::PathGrant> = env
             .iter()
             .flat_map(|env| &env.permissions.grants)
@@ -462,7 +472,12 @@ impl DaemonState {
         let early_harness = if options.eval.is_some() {
             None
         } else {
-            self.early_harness(&options, settings)?
+            self.early_harness(
+                &options,
+                settings,
+                Some(Path::new(project_dir)),
+                options.environment_id.as_deref(),
+            )?
         };
         let profile_agent = early_harness
             .as_ref()
@@ -495,6 +510,26 @@ impl DaemonState {
                 )),
             }
         }
+        // The repository's ask and deny lists (`.imperium/config.toml`, `.claude/settings.json`)
+        // apply from the first call; its allow rules wait for the trust step and are not given.
+        let repository = &env_config.repository_permissions;
+        let ask: Vec<String> = repository
+            .ask
+            .iter()
+            .map(|rule| rule.rule.clone())
+            .collect();
+        let deny: Vec<String> = repository
+            .deny
+            .iter()
+            .map(|rule| rule.rule.clone())
+            .collect();
+        let (repository_rules, skipped) =
+            imperium_policy::permissions::parse_lists(&[], &ask, &deny);
+        for line in skipped {
+            notices.push(format!(
+                "The repository's configuration has a permission rule that was ignored: {line}"
+            ));
+        }
         if !env_config.refused.is_empty() {
             notices.push(format!(
                 "The environment's own configuration was only partly applied (it can only \
@@ -513,6 +548,7 @@ impl DaemonState {
             options.environment_id.as_deref(),
             &settings.isolation,
             fixed_rules,
+            repository_rules,
         )?;
         // An evaluation session (a headless run) never starts a process on this machine, in any
         // permission mode and any tier: its commands run only in a throwaway sandbox, and none
@@ -751,6 +787,9 @@ impl DaemonState {
                 self.personality(&settings.policy.personality, &mut notices),
             )
         };
+        if let Some(index) = &context {
+            super::extensions::with_pack_agents(&mut extensions, index);
+        }
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {
@@ -962,7 +1001,13 @@ impl DaemonState {
         let ratio_harness = match eval.as_ref() {
             Some(eval) => match &eval.harness {
                 Some(spec) => {
-                    let (harness, agent) = self.ratio_harness(eval, spec, settings)?;
+                    let (harness, agent) = self.ratio_harness(
+                        eval,
+                        spec,
+                        settings,
+                        Path::new(project_dir),
+                        options.environment_id.as_deref(),
+                    )?;
                     // A run's model is its `--model`: a profile's own is not applied, and the
                     // run says so.
                     if let Some(agent) = &agent
@@ -987,6 +1032,12 @@ impl DaemonState {
                             &self.harness_profiles(),
                             &settings.harness.settings,
                             self.paths.config_dir(),
+                            &self.harness_sources(
+                                Some(Path::new(project_dir)),
+                                settings,
+                                options.environment_id.as_deref(),
+                            ),
+                            &self.settings().harness.offered,
                         )
                         .map_err(|error| {
                             CreateError::Harness(format!("--harness {spec}: {error}"))
@@ -1107,6 +1158,17 @@ impl DaemonState {
                 max_steps: eval_flags
                     .as_ref()
                     .map_or(self.settings().agents.max_steps, |flags| flags.max_steps),
+                // Evaluations run bounded and unchanged: no loop guard.
+                loop_guard: if eval_flags.is_some() {
+                    imperium_engine::LoopGuardConfig::off()
+                } else {
+                    let agents = &self.settings().agents;
+                    imperium_engine::LoopGuardConfig {
+                        enabled: agents.loop_detection,
+                        repeat_limit: agents.loop_repeat_limit,
+                        window: agents.loop_window,
+                    }
+                },
                 auto_compact: eval_flags
                     .as_ref()
                     .map_or(options.auto_compact, |flags| flags.auto_compact),
@@ -1162,7 +1224,31 @@ impl DaemonState {
                     .map(|eval| eval.run.tool_edits())
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
+                // An evaluation answers every permission request with a deny (nobody is there).
+                headless: eval.is_some(),
                 ratio_harness,
+                // Escalation, bound only by the user's own config (nothing by default); an
+                // evaluation run is unbound.
+                escalation: match &eval {
+                    Some(_) => None,
+                    None => crate::harnesses::escalation(
+                        &self.settings().escalation,
+                        self.paths.config_dir(),
+                    ),
+                },
+                // The harnesses subagents may run (RatioHost stage 6): `ratio.enabled` and
+                // `harness.offered` as the session has them, the user's own harness settings.
+                subagent_harnesses: Some(Arc::new(crate::harnesses::SubagentRegistry {
+                    config_dir: self.paths.config_dir().to_path_buf(),
+                    enabled: settings.ratio.enabled,
+                    offered: settings.harness.offered.clone(),
+                    settings: self.settings().harness.settings.clone(),
+                    base: eval.as_ref().map_or_else(
+                        || crate::harnesses::HarnessBase::interactive(settings),
+                        |eval| eval.subagent_base(settings),
+                    ),
+                })
+                    as Arc<dyn imperium_engine::ratio::SubagentHarnesses>),
                 // An evaluation session is given no runner (code mode there waits for the
                 // throwaway sandbox); for the rest, a runner exists only when code mode is on or
                 // `auto` and the worker is installed beside the daemon.
@@ -1240,6 +1326,7 @@ impl DaemonState {
                 titles::watch(&me, id.clone(), session.subscribe());
             }
             crate::resources::watch_session(&me, id.clone(), session.subscribe());
+            me.watch_release(id.clone(), session.subscribe());
             crate::budgets::watch_session(
                 &me,
                 id.clone(),
@@ -1284,6 +1371,18 @@ impl DaemonState {
         model: Option<&str>,
         options: SessionOptions,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+        // For a temporary environment the lookup and the session's registration are one step
+        // against its sweep ([`Self::sweep_temporary_environment`]). The hold covers only this
+        // synchronous start, never a wait on a model.
+        let _temporary_guard = self
+            .environments
+            .get(environment_id)
+            .is_some_and(|env| env.temporary)
+            .then(|| {
+                self.temporary_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
         let env = self
             .environments
             .get(environment_id)
@@ -1293,7 +1392,8 @@ impl DaemonState {
         // so a refused selection leaves nothing behind.
         if options.eval.is_none() && options.harness.is_some() {
             let narrowed = self.environment_settings(Some(&env.id)).settings;
-            self.early_harness(&options, &narrowed)?;
+            let project = env.folders.first().map(Path::new);
+            self.early_harness(&options, &narrowed, project, Some(&env.id))?;
         }
         if options.subfolder.is_some() && env.folders.is_empty() {
             return Err(EnvironmentError::Invalid(format!(
@@ -1421,6 +1521,12 @@ impl DaemonState {
             let layout = self.worktree_layout_for(Some(&env.id), &id);
             let (used, made) = crate::worktrees::create(&folders, branch.trim(), &layout)
                 .map_err(CreateError::Worktree)?;
+            if options.worktree_required && made.is_empty() {
+                return Err(CreateError::Worktree(format!(
+                    "a worktree was asked for but no folder of the environment is in a git repository ({}), so there is nothing to make one of",
+                    folders.join(", ")
+                )));
+            }
             folders = used;
             options.worktrees = made;
             options.id = Some(id);
@@ -1451,6 +1557,8 @@ impl DaemonState {
         &self,
         options: &SessionOptions,
         settings: &imperium_config::Settings,
+        project: Option<&Path>,
+        environment_id: Option<&str>,
     ) -> Result<Option<EarlyHarness>, CreateError> {
         let recorded = options.resume_id.as_ref().and_then(|id| {
             let text = std::fs::read_to_string(self.meta_path(id)).ok()?;
@@ -1471,7 +1579,7 @@ impl DaemonState {
             },
             (None, None) => return Ok(None),
         };
-        let choice = self.select_harness(&spec, settings);
+        let choice = self.select_harness(&spec, settings, project, environment_id);
         if options.harness.is_some()
             && let Err(error) = &choice
         {
@@ -1539,7 +1647,7 @@ impl DaemonState {
                 }
                 notices.extend(selection.notices.iter().cloned());
                 let harness = self
-                    .session_harness(id, journal, &selection, settings, local)
+                    .session_harness(notices, id, journal, &selection, settings, local)
                     .map_err(CreateError::Harness)?;
                 Ok(Some((
                     Some(Arc::new(harness)),
@@ -1559,6 +1667,8 @@ impl DaemonState {
         eval: &crate::eval::Prepared,
         spec: &str,
         settings: &imperium_config::Settings,
+        project: &Path,
+        environment_id: Option<&str>,
     ) -> Result<
         (
             Option<Arc<imperium_engine::ratio::Harness>>,
@@ -1571,6 +1681,8 @@ impl DaemonState {
             &self.harness_profiles(),
             &settings.harness.settings,
             self.paths.config_dir(),
+            &self.harness_sources(Some(project), settings, environment_id),
+            &self.settings().harness.offered,
         )
         .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
         if matches!(choice, crate::harnesses::Choice::Ratio(_)) && !settings.ratio.enabled {

@@ -11,6 +11,14 @@ use imperium_protocol::jsonrpc::{Outcome, Response};
 use serde_json::{Value, json};
 
 fn daemon(home: &Path, extra: &str) -> Arc<DaemonState> {
+    daemon_with_secrets(home, extra, Arc::new(imperium_config::MemorySecrets::new()))
+}
+
+fn daemon_with_secrets(
+    home: &Path,
+    extra: &str,
+    secrets: Arc<dyn imperium_config::SecretStore>,
+) -> Arc<DaemonState> {
     let config = format!(
         "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"http://127.0.0.1:9/v1\"\n\
          [workflow]\nenabled = false\n[memory]\nenabled = false\n{extra}"
@@ -21,12 +29,7 @@ fn daemon(home: &Path, extra: &str) -> Arc<DaemonState> {
     let loaded =
         imperium_config::load(&paths, None, std::iter::empty::<(String, String)>()).unwrap();
     // An in-memory secret store: the real OS keychain blocks on a headless macOS runner.
-    let state = DaemonState::with_secrets(
-        paths,
-        loaded.settings().unwrap(),
-        None,
-        Arc::new(imperium_config::MemorySecrets::new()),
-    );
+    let state = DaemonState::with_secrets(paths, loaded.settings().unwrap(), None, secrets);
     state.remember_config(&loaded);
     state
 }
@@ -73,12 +76,19 @@ fn user_consul(config: &Path, mark: &str) {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harnesses/consul");
     let folder = config.join("harnesses/consul");
     std::fs::create_dir_all(&folder).unwrap();
-    for name in ["main.ratio", "methods.ratio", "review.ratio"] {
-        let mut text = std::fs::read_to_string(shipped.join(name)).unwrap();
+    // Every `.ratio` file of the shipped package, so a file added to Consul is copied too.
+    let mut names: Vec<String> = std::fs::read_dir(&shipped)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".ratio"))
+        .collect();
+    names.sort();
+    for name in names {
+        let mut text = std::fs::read_to_string(shipped.join(&name)).unwrap();
         if name == "main.ratio" {
             text.push_str(&format!("\nconst RH4_MARK = \"{mark}\"\n"));
         }
-        std::fs::write(folder.join(name), text).unwrap();
+        std::fs::write(folder.join(&name), text).unwrap();
     }
 }
 
@@ -158,7 +168,7 @@ async fn a_session_pins_its_harness_until_the_user_selects_again() {
 #[tokio::test]
 async fn a_harness_session_needs_ratio_enabled() {
     let home = tempfile::tempdir().unwrap();
-    let state = daemon(home.path(), "");
+    let state = daemon(home.path(), "[ratio]\nenabled = false");
     let project = tempfile::tempdir().unwrap();
     let mut user = connect(&state);
     let refused = rpc(
@@ -362,7 +372,7 @@ async fn a_plain_agent_named_like_a_harness_profile_does_not_shadow_it() {
 async fn a_refused_harness_leaves_no_worktree_branch_or_session_behind() {
     let home = tempfile::tempdir().unwrap();
     // `ratio.enabled` is off, so `consul` is refused.
-    let state = daemon(home.path(), "");
+    let state = daemon(home.path(), "[ratio]\nenabled = false");
     let repo = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
@@ -548,7 +558,7 @@ async fn a_resume_whose_profile_no_longer_selects_keeps_its_narrowing() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     touch_journal(home.path(), &id);
     // `ratio.enabled` is now off: `careful` no longer selects.
-    let restarted = daemon_at(home.path(), &url, "");
+    let restarted = daemon_at(home.path(), &url, "[ratio]\nenabled = false");
     assert_eq!(restarted.resume_sessions(), 1);
     let tools = offered_tools(&restarted, &id, &requests).await;
     assert_eq!(tools, ["read_file"], "the narrowing is kept");
@@ -586,7 +596,7 @@ async fn a_resume_that_cannot_know_its_profiles_narrowing_is_refused() {
     assert!(meta["root_profile"].is_object(), "{meta:#}");
     meta.as_object_mut().unwrap().remove("root_profile");
     std::fs::write(&meta_path, meta.to_string()).unwrap();
-    let restarted = daemon_at(home.path(), &url, "");
+    let restarted = daemon_at(home.path(), &url, "[ratio]\nenabled = false");
     assert_eq!(restarted.resume_sessions(), 0, "refused");
     assert!(restarted.session(&id).is_none());
 }
@@ -651,4 +661,80 @@ async fn a_harness_turn_reports_each_model_call() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].0, "fake:m");
     assert!(calls[0].1.prompt_tokens > 0, "{calls:?}");
+}
+
+/// The session's notices that say its Ratio state or tapes are kept in memory only.
+///
+/// The notices are emitted by the session's own task, so one turn runs first (it may fail: the
+/// endpoint is unreachable) and the history is read after it ends.
+async fn memory_notices(state: &Arc<DaemonState>, id: &str) -> Vec<String> {
+    use imperium_protocol::session::SessionEvent;
+    let session = state.session(id).unwrap();
+    let mut events = session.subscribe();
+    session.send("hi".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.agent_id == "root"
+                && matches!(
+                    event.event,
+                    SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+                )
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the turn ends");
+    let (history, _) = session.subscribe_with_history();
+    history
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::Notice { message } if message.contains("kept in memory only") => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_harness_session_without_a_secret_store_says_it_cannot_be_resumed() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon_with_secrets(
+        home.path(),
+        "[ratio]\nenabled = true",
+        Arc::new(imperium_config::UnavailableSecrets),
+    );
+    let project = tempfile::tempdir().unwrap();
+    let mut user = connect(&state);
+    let created = rpc(
+        &mut user,
+        "session.create",
+        json!({"project_dir": project.path().to_string_lossy(), "harness": "consul"}),
+    )
+    .await
+    .expect("a missing store never fails a start");
+    let id = created["session_id"].as_str().unwrap().to_owned();
+    let notices = memory_notices(&state, &id).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("cannot be resumed"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn a_harness_session_with_a_secret_store_has_no_memory_only_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "[ratio]\nenabled = true");
+    let project = tempfile::tempdir().unwrap();
+    let mut user = connect(&state);
+    let created = rpc(
+        &mut user,
+        "session.create",
+        json!({"project_dir": project.path().to_string_lossy(), "harness": "consul"}),
+    )
+    .await
+    .unwrap();
+    let id = created["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(memory_notices(&state, &id).await, Vec::<String>::new());
 }

@@ -38,7 +38,25 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "limits",
     // The memory every `auto` cap is a share of: a larger value raises them all.
     "hardware.ram_mb",
+    // The binding of a takeover of a subagent task that keeps being rejected: whether it
+    // happens and which profile takes over is the user's own choice.
+    "escalation",
 ];
+
+/// The permission changes that are off until the user turns them on (the read-only command set,
+/// redirect targets, `accept_edits` commands): `user_only` settings, so `config.set` of one from
+/// anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
+/// refused with `USER_ONLY_SETTING` (`-32013`), before the older widening gate looks at it.
+pub(super) const OPT_IN_SETTINGS: &[&str] = &[
+    "permissions.read_only_commands",
+    "permissions.check_redirect_targets",
+    "permissions.accept_edits_commands",
+];
+
+/// Whether `key` is one of [`OPT_IN_SETTINGS`].
+pub(super) fn opt_in_setting(key: &str) -> bool {
+    OPT_IN_SETTINGS.contains(&key)
+}
 
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
 /// registry, so a prefix test covers every spelling the daemon would write.
@@ -193,6 +211,93 @@ impl Connection {
             return Ok(());
         }
         self.user_or_phone(phone_may, what)
+    }
+
+    /// Whether this connection may be given the caller key of a session it creates
+    /// (`session.create` `caller_key`, see `crate::state::caller_keys`): never on a server, and
+    /// otherwise only when it passes the person check of [`Self::user_only`] (a process of the
+    /// user's own on the local socket, not a paired device, not loopback TCP, not one an agent
+    /// ran). `Err` says why not, for the creation's warning.
+    pub(super) fn caller_key_grantable(&self) -> Result<(), ErrorObject> {
+        if self.on_server() {
+            return Err(forbidden(
+                "no caller key is given on a daemon in server mode, where nobody makes grants",
+            ));
+        }
+        self.user_or_phone(false, "be given a session's caller key")
+    }
+
+    /// The gate of `session.respond` allowing request `request_id` of `session` (id
+    /// `session_id`) with caller key `key`, in place of [`Self::user_only_widening`].
+    ///
+    /// **On a server** nothing changes: the call is judged exactly as one without a key. Off one,
+    /// a paired device is refused, and so is a process an agent ran wherever the daemon can tell
+    /// (a local-socket peer that fails [`crate::peer::may_grant`] as not a person): a key it got
+    /// hold of answers nothing. Over loopback TCP the daemon cannot see the process, and the key
+    /// alone stands for the creator: it was minted only for a creating connection that passed the
+    /// person check, it is a 256-bit secret the creator never shows, and it answers only this
+    /// session. The key must be this session's, and the request one this session raised that is
+    /// not the user's alone (an extension write the daemon marked `user_only`, an MCP server's
+    /// sampling request, a bridged call's request): those stay the user's own call.
+    pub(super) fn caller_key_gate(
+        &self,
+        session: &Session,
+        session_id: &str,
+        request_id: u64,
+        key: &str,
+    ) -> Result<(), ErrorObject> {
+        const WHAT: &str = "allow a permission request";
+        if self.on_server() {
+            return self.user_only_widening(false, WHAT);
+        }
+        if self.allowed.is_some() {
+            return Err(forbidden(format!("a paired device cannot {WHAT}")));
+        }
+        if let Some((pid, accepted_at)) = self.peer
+            && crate::peer::may_grant(&self.state, pid, accepted_at)
+                == Err(crate::peer::Refused::NotAPerson)
+        {
+            return Err(forbidden(format!(
+                "only the process that created this session, or one of your own, may {WHAT}, \
+                 not one an agent ran (a command, a hook, an MCP server) or one over SSH, even \
+                 with the session's caller key: {USE_YOUR_OWN}"
+            )));
+        }
+        if !self.state.caller_key_matches(session_id, key) {
+            return Err(forbidden(format!(
+                "this caller key is not session {session_id}'s: a caller key answers only the \
+                 session it was given for, to the connection that created it; allowing any other \
+                 request is the user's own call: {USE_YOUR_OWN}"
+            )));
+        }
+        let (history, _) = session.subscribe_with_history();
+        let asked = history.iter().rev().find_map(|event| match &event.event {
+            imperium_protocol::session::SessionEvent::PermissionRequested {
+                request_id: id,
+                tool,
+                summary,
+                user_only,
+                ..
+            } if *id == request_id => Some((tool, summary, *user_only)),
+            _ => None,
+        });
+        let Some((tool, summary, user_only)) = asked else {
+            return Err(forbidden(format!(
+                "session {session_id} raised no permission request {request_id}, so its caller \
+                 key cannot allow it"
+            )));
+        };
+        if user_only == Some(true)
+            || tool == "mcp_sampling"
+            || summary.starts_with(imperium_engine::bridge::SUMMARY_PREFIX)
+        {
+            return Err(forbidden(format!(
+                "request {request_id} is one only the user may answer (an extension write, an \
+                 MCP server's sampling request or a bridged call), with or without a caller \
+                 key: {USE_YOUR_OWN}"
+            )));
+        }
+        Ok(())
     }
 
     /// [`Self::user_only`], except that a paired phone is let in too when `phone_may` (it has

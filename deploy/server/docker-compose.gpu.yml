@@ -1,0 +1,14 @@
+# Opt-in: give the daemon's own container a GPU, for runtimes the daemon starts itself (the
+# residency controller). Off by default. llama.cpp's Linux release builds the installer picks are
+# CPU and Vulkan builds, and Vulkan through the NVIDIA Container Toolkit is not verified in CI, so
+# prefer docker-compose.llamacpp.yml or docker-compose.vllm.yml for a GPU model. CI renders this
+# file and runs check-compose.py on it; it does not run it.
+services:
+  imperium:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${GPU_COUNT:-1}
+              capabilities: [gpu]

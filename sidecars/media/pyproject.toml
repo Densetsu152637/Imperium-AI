@@ -1,0 +1,69 @@
+[project]
+name = "imperium-media"
+version = "0.1.0"
+description = "Imperium's media sidecar: image and speech pipelines behind a JSON-RPC stdio protocol."
+requires-python = ">=3.12,<3.13"
+# The default group has no PyTorch: the `fake` pipeline and every test need the standard library only.
+dependencies = []
+
+[project.optional-dependencies]
+# Declared for P9/M3 and unused until then. Each extra pulls PyTorch from its own index
+# (`[tool.uv.sources]` below); the daemon's setup picks one from the hardware probe.
+torch-cpu = ["torch>=2.9,<3"]
+torch-cuda = ["torch>=2.9,<3"]
+# ROCm wheels exist for Linux only; torch needs the Triton build from the same index.
+torch-rocm = [
+    "torch>=2.9,<3 ; sys_platform == 'linux'",
+    "pytorch-triton-rocm ; sys_platform == 'linux'",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.6",
+]
+
+[tool.uv]
+# The lock holds dependencies only: no build backend runs.
+package = false
+# One PyTorch build per environment: the three extras must never be installed together.
+conflicts = [[{ extra = "torch-cpu" }, { extra = "torch-cuda" }, { extra = "torch-rocm" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "torch-cpu" },
+    { index = "pytorch-cuda", extra = "torch-cuda" },
+    { index = "pytorch-rocm", extra = "torch-rocm" },
+]
+pytorch-triton-rocm = [{ index = "pytorch-rocm", extra = "torch-rocm" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-rocm"
+url = "https://download.pytorch.org/whl/rocm6.4"
+explicit = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S603"]

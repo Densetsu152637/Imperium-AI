@@ -33,6 +33,31 @@ pub struct SeamSupport {
     pub raw: bool,
     /// Whether it sends a temperature (never to a reasoning model, see [`takes_temperature`]).
     pub temperature: bool,
+    /// Which of the sampling fields beyond the temperature it sends (never to a reasoning
+    /// model either).
+    pub sampling: SamplingFields,
+}
+
+/// The sampling fields beyond the temperature: as a client's support, which it sends; as a
+/// request's [`Applied`], which it wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SamplingFields {
+    pub top_p: bool,
+    pub top_k: bool,
+    pub seed: bool,
+    pub min_p: bool,
+    pub frequency_penalty: bool,
+}
+
+impl SamplingFields {
+    /// Every field.
+    pub const ALL: SamplingFields = SamplingFields {
+        top_p: true,
+        top_k: true,
+        seed: true,
+        min_p: true,
+        frequency_penalty: true,
+    };
 }
 
 /// Whether `model` takes a temperature other than its default: OpenAI's reasoning models (the
@@ -56,6 +81,7 @@ pub struct Applied {
     pub schema: Option<Enforced>,
     pub logprobs: bool,
     pub temperature: bool,
+    pub sampling: SamplingFields,
 }
 
 /// Which tool the model may or must call.
@@ -95,6 +121,16 @@ pub struct RequestSeam {
     pub logprobs: Option<u8>,
     /// The sampling temperature.
     pub temperature: Option<f64>,
+    /// Nucleus sampling: the probability mass kept, 0 to 1.
+    pub top_p: Option<f64>,
+    /// Only the this-many most likely tokens are sampled from (0 turns it off).
+    pub top_k: Option<u32>,
+    /// The seed, for a repeatable sample where the server honours one.
+    pub seed: Option<i64>,
+    /// The least probability a token may have, relative to the most likely one, 0 to 1.
+    pub min_p: Option<f64>,
+    /// The penalty on a token by how often it has appeared, -2 to 2.
+    pub frequency_penalty: Option<f64>,
     /// The most tokens the model may spend thinking. Reserved for a later Ratio slice: it is
     /// carried and never sent, whatever the endpoint.
     pub thinking_cap: Option<u32>,
@@ -104,6 +140,53 @@ impl RequestSeam {
     /// Whether no field is set.
     pub fn is_empty(&self) -> bool {
         *self == RequestSeam::default()
+    }
+
+    /// Writes the sampling fields beyond the temperature that the endpoint sends and the model
+    /// takes (a reasoning model takes none, see [`takes_temperature`]); returns which it wrote.
+    /// The completions route takes the same names as the chat route.
+    pub(crate) fn apply_sampling(
+        &self,
+        body: &mut Value,
+        support: SeamSupport,
+        model: &str,
+    ) -> SamplingFields {
+        let mut written = SamplingFields::default();
+        if !takes_temperature(model) {
+            return written;
+        }
+        let on = support.sampling;
+        if on.top_p
+            && let Some(v) = self.top_p
+        {
+            body["top_p"] = json!(v);
+            written.top_p = true;
+        }
+        if on.top_k
+            && let Some(v) = self.top_k
+        {
+            body["top_k"] = json!(v);
+            written.top_k = true;
+        }
+        if on.seed
+            && let Some(v) = self.seed
+        {
+            body["seed"] = json!(v);
+            written.seed = true;
+        }
+        if on.min_p
+            && let Some(v) = self.min_p
+        {
+            body["min_p"] = json!(v);
+            written.min_p = true;
+        }
+        if on.frequency_penalty
+            && let Some(v) = self.frequency_penalty
+        {
+            body["frequency_penalty"] = json!(v);
+            written.frequency_penalty = true;
+        }
+        written
     }
 
     /// Adds the fields this seam sets to a request body for `model`, in the forms `support`
@@ -155,6 +238,7 @@ impl RequestSeam {
             body["temperature"] = json!(temperature);
             applied.temperature = true;
         }
+        applied.sampling = self.apply_sampling(body, support, model);
         // `thinking_cap` is reserved: nothing is sent for it.
         applied
     }
@@ -190,12 +274,14 @@ mod tests {
             logprobs: Some(2),
             temperature: Some(0.5),
             thinking_cap: Some(2000),
+            ..RequestSeam::default()
         };
         let all = |schema| SeamSupport {
             schema,
             logprobs: true,
             raw: false,
             temperature: true,
+            sampling: SamplingFields::default(),
         };
         let mut native = json!({});
         let applied = seam.apply(&mut native, all(Some(Enforced::Native)), "gpt-4.1", true);
@@ -205,6 +291,7 @@ mod tests {
                 schema: Some(Enforced::Native),
                 logprobs: true,
                 temperature: true,
+                sampling: SamplingFields::default(),
             }
         );
         assert_eq!(native["response_format"]["type"], "json_schema");
@@ -304,5 +391,51 @@ mod tests {
         assert_eq!(ToolChoice::Auto.to_wire(), json!("auto"));
         assert_eq!(ToolChoice::None.to_wire(), json!("none"));
         assert_eq!(ToolChoice::Required.to_wire(), json!("required"));
+    }
+
+    #[test]
+    fn sampling_fields_are_written_only_where_the_endpoint_and_model_take_them() {
+        let seam = RequestSeam {
+            top_p: Some(0.9),
+            top_k: Some(40),
+            seed: Some(7),
+            min_p: Some(0.05),
+            frequency_penalty: Some(0.5),
+            ..RequestSeam::default()
+        };
+        assert!(!seam.is_empty());
+        let support = |sampling| SeamSupport {
+            sampling,
+            ..SeamSupport::default()
+        };
+        let mut body = json!({});
+        let applied = seam.apply(&mut body, support(SamplingFields::ALL), "qwen3-4b", false);
+        assert_eq!(applied.sampling, SamplingFields::ALL);
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["top_k"], 40);
+        assert_eq!(body["seed"], 7);
+        assert_eq!(body["min_p"], 0.05);
+        assert_eq!(body["frequency_penalty"], 0.5);
+
+        // An endpoint with only the standard fields is sent no `top_k` or `min_p`.
+        let standard = SamplingFields {
+            top_k: false,
+            min_p: false,
+            ..SamplingFields::ALL
+        };
+        let mut body = json!({});
+        let applied = seam.apply(&mut body, support(standard), "gpt-4.1", false);
+        assert_eq!(applied.sampling, standard);
+        assert!(body.get("top_k").is_none() && body.get("min_p").is_none());
+        assert_eq!(body["seed"], 7);
+
+        // A reasoning model, and an endpoint that sends none, are sent none.
+        let mut body = json!({});
+        let applied = seam.apply(&mut body, support(SamplingFields::ALL), "o3-mini", false);
+        assert_eq!(applied.sampling, SamplingFields::default());
+        assert_eq!(body, json!({}));
+        let applied = seam.apply(&mut body, SeamSupport::default(), "gpt-4.1", false);
+        assert_eq!(applied.sampling, SamplingFields::default());
+        assert_eq!(body, json!({}));
     }
 }

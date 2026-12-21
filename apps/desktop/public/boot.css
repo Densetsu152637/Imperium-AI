@@ -1,14 +1,22 @@
 /* The loading screen (index.html): a linked file, not an inline <style>, because Tauri adds a
    nonce for inline styles to the release CSP, which turns off 'unsafe-inline' for every other
-   inline style. The colours repeat --bg and --accent of packages/ui styles/tokens.css; test/boot.test.ts checks
-   they agree with it, shared/boot.ts, main.rs, and tauri.conf.json. The operating system's theme
-   applies until boot.js sets the remembered one. */
-:root { --boot-bg: #0b0c0e; --boot-accent: #1fb2c8; color-scheme: dark; }
+   inline style. The colours repeat --bg and --accent of each palette in packages/ui styles/tokens.css;
+   test/boot.test.ts checks they agree with it, settings/palettes.ts, main.rs, and
+   tauri.conf.json. The operating system's theme and the default palettes apply until boot.js
+   sets the remembered ones (data-theme, data-dark, data-light). The dark rules come first, so a
+   light rule of equal weight wins when the theme is light. */
+:root { --boot-bg: #040813; --boot-accent: #ffffff; color-scheme: dark; }
+:root[data-dark="aubergine"] { --boot-bg: #0a0514; }
+:root[data-dark="teal"] { --boot-bg: #030c0d; }
+:root[data-dark="ember"] { --boot-bg: #0e0806; }
 @media (prefers-color-scheme: light) {
-  :root:not([data-theme]) { --boot-bg: #f4f5f7; --boot-accent: #0a7186; color-scheme: light; }
+  :root:not([data-theme]) { --boot-bg: #f1edfa; --boot-accent: #2a1a66; color-scheme: light; }
+  :root:not([data-theme])[data-light="peach"] { --boot-bg: #f8ede4; --boot-accent: #4a2410; }
+  :root:not([data-theme])[data-light="mint"] { --boot-bg: #e9f6f0; --boot-accent: #0c3b2e; }
 }
-:root[data-theme="light"] { --boot-bg: #f4f5f7; --boot-accent: #0a7186; color-scheme: light; }
-:root[data-theme="dark"] { --boot-bg: #0b0c0e; --boot-accent: #1fb2c8; color-scheme: dark; }
+:root[data-theme="light"] { --boot-bg: #f1edfa; --boot-accent: #2a1a66; color-scheme: light; }
+:root[data-theme="light"][data-light="peach"] { --boot-bg: #f8ede4; --boot-accent: #4a2410; }
+:root[data-theme="light"][data-light="mint"] { --boot-bg: #e9f6f0; --boot-accent: #0c3b2e; }
 html { background: var(--boot-bg); }
 body { margin: 0; }
 #boot { position: fixed; inset: 0; z-index: 2147483647; display: grid; place-items: center; background: var(--boot-bg); transition: opacity 180ms ease-out; }

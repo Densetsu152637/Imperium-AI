@@ -286,7 +286,9 @@ fn class_caps(
     };
     ClassCaps {
         memory_bytes: match memory {
-            Cap::Auto => default_memory,
+            // Derived from the machine's memory, which is not a whole MiB: round down so the
+            // cap is one the kernel keeps unchanged (it rounds to a page, and reads back that).
+            Cap::Auto => default_memory / MIB * MIB,
             Cap::Value(value) => mib(value),
         },
         processes: narrow_u32(processes),
@@ -909,6 +911,21 @@ mod tests {
     }
 
     #[test]
+    fn derived_memory_caps_are_whole_mib_whatever_the_machine_s_memory() {
+        // 9 710 MiB and 4 099 bytes, as a runner reports it: not a whole MiB, so the kernel
+        // would round a cap derived from it to a page and read back a different number.
+        let effective = LimitsSettings::default().effective(9_710 * MIB + 4_099);
+        for bytes in [
+            effective.commands.memory_bytes,
+            effective.session.memory_bytes,
+            effective.total.memory_bytes,
+        ] {
+            assert_eq!(bytes % MIB, 0, "{bytes} is not a whole MiB");
+        }
+        assert!(effective.total.memory_bytes > 0);
+    }
+
+    #[test]
     fn defaults_follow_the_machine_s_memory() {
         let big = LimitsSettings::default().effective(RAM_64);
         assert_eq!(big.commands.memory_bytes, 16 * GIB);
@@ -923,7 +940,10 @@ mod tests {
         assert_eq!(big.session.tasks, 32_768);
         // 8% of 64 GiB, and 75% of RAM less that.
         assert_eq!(big.reserve_bytes, 64 * GIB / 100 * 8);
-        assert_eq!(big.total.memory_bytes, 48 * GIB - big.reserve_bytes);
+        assert_eq!(
+            big.total.memory_bytes,
+            (48 * GIB - big.reserve_bytes) / MIB * MIB
+        );
         assert_eq!(big.mode, LimitMode::Enforce);
         assert_eq!(big.models_mode, LimitMode::Warn);
         assert!(big.watchdog_enabled);

@@ -1,0 +1,60 @@
+/* Attachment chips, in the composer and on sent messages */
+.attachment-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.message .attachment-chips.sent {
+  margin-bottom: var(--sp-2);
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  max-width: 18rem;
+  min-height: var(--control-h);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-2);
+  font-size: var(--fs-sm);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.attachment-chip.sent,
+.attachment-chips.sent .attachment-chip {
+  padding-right: var(--sp-2);
+}
+
+.attachment-chip.failed {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.attachment-chip img {
+  width: calc(32 * var(--px));
+  height: calc(32 * var(--px));
+  object-fit: cover;
+  border-radius: var(--radius-xs);
+}
+
+.attachment-chip svg {
+  flex: none;
+  width: var(--icon);
+  height: var(--icon);
+}
+
+.attachment-chip .attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chip .attachment-size {
+  flex: none;
+  font-size: var(--fs-xs);
+}

@@ -4,7 +4,7 @@
 // models are off, and the model card kept as untrusted text. The daemon calls are mocked.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -50,7 +50,16 @@ import {
   overheadOf,
 } from "../src/models/browser/browserModel.ts";
 
+import { appSource } from "./appSource.ts";
+
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
+/** The browser's components and hooks as one text: the sheet is split across files by responsibility (not the tested rules in browserModel.ts). */
+const browserSource = () =>
+  readdirSync(new URL("../src/models/browser/", import.meta.url))
+    .filter((name) => /\.tsx?$/.test(name) && name !== "browserModel.ts")
+    .sort()
+    .map((name) => src(`models/browser/${name}`))
+    .join("\n");
 
 const GIB = 1024 ** 3;
 
@@ -313,7 +322,7 @@ test("failed and finished downloads can be dismissed; running ones always show",
   assert.deepEqual(ids(shownJobs(jobs, new Set(["f", "d", "r"]))), ["r", "c"]);
   assert.deepEqual(ids(shownJobs(jobs, new Set(), false)), ["r", "f"], "the browser shows running and failed ones");
   assert.deepEqual(ids(shownJobs(jobs, new Set(["f"]), false)), ["r"]);
-  assert.ok(src("models/browser/ModelBrowser.tsx").includes("onClick={() => onDismiss(status.job.job_id)}>Dismiss"), "a failed download of the chosen quantisation can be dismissed");
+  assert.ok(browserSource().includes("onClick={() => onDismiss(status.job.job_id)}>Dismiss"), "a failed download of the chosen quantisation can be dismissed");
   assert.match(src("models/local/HfDownload.tsx"), /onDismiss=\{\(\) => setDismissed/);
 });
 
@@ -321,7 +330,7 @@ test("while local models are off the browser says why nothing downloads and offe
   assert.match(downloadBlock({ local_enabled: false }) ?? "", /Local models are off/);
   assert.equal(downloadBlock({ local_enabled: true }), null);
   assert.equal(downloadBlock(null), null);
-  const browser = src("models/browser/ModelBrowser.tsx");
+  const browser = browserSource();
   assert.match(browser, /setLocalEnabled\(/, "the enable action writes models.local.enabled");
   assert.match(browser, /callAsUser\(client, method, params\)/, "through the app's own connection");
   assert.match(browser, /Turn on local models/);
@@ -331,7 +340,7 @@ test("while local models are off the browser says why nothing downloads and offe
 test("the model card is untrusted text: front matter left out, no HTML, no images fetched, no live links", () => {
   assert.equal(cardBody("---\nlicense: mit\ntags: [a]\n---\n# Title\n\nBody"), "# Title\n\nBody");
   assert.equal(cardBody("# No front matter"), "# No front matter");
-  const browser = src("models/browser/ModelBrowser.tsx");
+  const browser = browserSource();
   assert.match(browser, /<Markdown[^>]*\bskipHtml\b/);
   assert.match(browser, /img: \(\{ alt \}\)/);
   assert.match(browser, /a: \(\{ children, href \}\) => \(\s*<span/);
@@ -350,7 +359,7 @@ test("numbers and dates read briefly", () => {
 });
 
 test("the titlebar's tool group has the Model browser button, which opens the modal", () => {
-  const app = src("App.tsx");
+  const app = appSource();
   const tools = app.slice(app.indexOf('<div className="titlebar-tools">'));
   const group = tools.slice(0, tools.indexOf("</div>"));
   assert.match(group, /label="Model browser"/);
@@ -421,7 +430,7 @@ test("result cards: two compact lines, the name, then owner · parameters · dow
   assert.equal(updatedShort("2026-11-01T00:00:00Z", now), "1 mo");
   assert.equal(updatedShort("2026-12-12T20:00:00Z", now), "today");
   assert.equal(updatedShort("2024-12-01T00:00:00Z", now), "2 y");
-  const browser = src("models/browser/ModelBrowser.tsx");
+  const browser = browserSource();
   assert.match(browser, /aria-label=\{cardLabel\(item\)\}/);
   assert.match(browser, /<span className="model-result-head" aria-hidden="true">/);
   assert.match(browser, /<span className="model-result-meta" aria-hidden="true">/);
@@ -449,7 +458,7 @@ test("up and down move the list's selection and stop at the ends; Enter opens it
   assert.equal(moveIndex(1, 1, 3), 2);
   assert.equal(moveIndex(2, 1, 3), 2);
   assert.equal(moveIndex(0, 1, 0), -1);
-  const browser = src("models/browser/ModelBrowser.tsx");
+  const browser = browserSource();
   assert.match(browser, /role="listbox"\s+tabIndex=\{0\}\s+aria-labelledby=/);
   assert.match(browser, /aria-activedescendant=\{active >= 0/);
   assert.match(browser, /event\.key === "Enter"\) \{\s*event\.preventDefault\(\);\s*open\(active\);/);
@@ -486,7 +495,7 @@ test("the memory strip names weights, KV cache at the context and type, runtime 
 });
 
 test("the Download options menu lists every quantisation with its size and fit, the recommended marked, keyboard and focus handled", () => {
-  const browser = src("models/browser/ModelBrowser.tsx");
+  const browser = browserSource();
   assert.match(browser, /aria-label="Download options"\s+aria-haspopup="listbox"\s+aria-expanded=\{open\}/);
   assert.match(browser, /role="listbox"\s+tabIndex=\{0\}\s+aria-label="Quantizations"/);
   assert.match(browser, /<Compatibility estimate=\{estimateOf\(variant\)\} \/>/);
@@ -512,8 +521,9 @@ test("a quantisation's download: progress with Cancel while running, Downloaded 
   assert.equal(variantStatus([job("f", "failed")], new Set(), [], "org/m-GGUF", v).kind, "failed");
   assert.equal(variantStatus([job("f", "failed")], new Set(["f"]), [], "org/m-GGUF", v).kind, "idle");
   assert.equal(variantStatus([job("a", "running", "Q8_0")], new Set(), [], "org/m-GGUF", v).kind, "idle");
-  const browser = src("models/browser/ModelBrowser.tsx");
-  assert.match(browser, /if \(status\.kind === "running"\) \{[\s\S]*?<progress[\s\S]*?Cancel/);
+  const browser = browserSource();
+  assert.match(browser, /<progress[\s\S]*?Cancel/);
+  assert.match(browser, /if \(status\.kind === "running"\) return <DownloadProgress/);
   assert.match(browser, /Downloaded \{current\.name\}[\s\S]*?Open Local models/);
 });
 
@@ -533,7 +543,7 @@ test("the slider opens at the recommendation's context for a recommended reposit
   const steps = contextSteps(files([variant({ context_trained: 32768 })]));
   const found = steps.findIndex((step) => step >= 65536);
   assert.equal(steps[found < 0 ? steps.length - 1 : found], 32768);
-  const browser = src("models/browser/ModelBrowser.tsx");
+  const browser = browserSource();
   assert.match(browser, /openContext=\{startContext\(selected, recommended\)\}/);
   assert.match(browser, /useState\(openContext\)/);
   assert.match(browser, /if \(!contextChosen\) setContext\(openContext\);/);

@@ -252,7 +252,7 @@ pub struct RunArgs {
     pub subagent_replay: Option<PathBuf>,
     /// Run this Ratio harness as the root agent's loop instead of the native one: a harness
     /// profile (`consul`, or one of your agents/ files with `harness: ratio:...`), a package
-    /// (`user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled = true` in your
+    /// (`user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled` (on by default) in your
     /// own configuration. A file under `<config>/harnesses/` has your trust, any other file a
     /// project's. With `--print-prompt`, prints the prompt as the harness's entry sees it, its
     /// pinned hashes and texts, without calling a model. `--profile` is the same flag.

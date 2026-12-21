@@ -1,0 +1,160 @@
+use super::*;
+
+/// A model chosen for a session: where to call it, its id, and its prices.
+#[derive(Debug, Clone)]
+pub struct ResolvedModel {
+    /// The `<endpoint>:<model>` spec it was resolved from.
+    pub spec: String,
+    pub endpoint: Endpoint,
+    pub model: String,
+    pub pricing: Option<Pricing>,
+    /// Served by the supervised llama.cpp runtime: `model` is the local model id, and the
+    /// endpoint is filled in when the agent takes a slot on it.
+    pub local: bool,
+    /// Tokens the model reads per request, from the model table's `context_window`. A local
+    /// model's server reports its own, which takes precedence.
+    pub context_window: Option<u64>,
+    /// The endpoint's `kind`, naming the client that calls it (see
+    /// [`ChatClients`](imperium_models::ChatClients)).
+    pub kind: String,
+    /// Whether the model can reason, so calls carry the session's effort: the model table row's
+    /// `reasoning` setting or tags, else (hosted models) whether its name is a known reasoning
+    /// model. `None` for a local model nothing configured: its runtime decides from the chat
+    /// template (see [`ResolvedModel::reasons`]).
+    pub reasoning: Option<bool>,
+}
+
+impl ResolvedModel {
+    /// Whether the model can reason: [`ResolvedModel::reasoning`], else the local runtime's
+    /// answer from the model's chat template, else its name.
+    pub fn reasons(&self, local: Option<&dyn LocalModels>) -> bool {
+        self.reasoning
+            .or_else(|| {
+                self.local
+                    .then_some(local)
+                    .flatten()
+                    .and_then(|local| local.reasons(&self.model))
+            })
+            .unwrap_or_else(|| imperium_api::reasoning_by_name(&self.model))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    #[error("no model given and models.default is not set")]
+    NoDefault,
+    #[error("model {0:?} must be written as <endpoint>:<model>")]
+    BadSpec(String),
+    #[error(
+        "{0} is turned off (\"Use this model\" in Settings → Models); turn it on or pick another model"
+    )]
+    Disabled(String),
+    #[error("endpoint {0:?} is not configured under [endpoints]")]
+    UnknownEndpoint(String),
+    #[error("secret {0:?} for endpoint {1:?} is not in the keychain; run: imperium secret set {0}")]
+    MissingSecret(String, String),
+    /// The `imperium` endpoint has no key yet: its key comes from signing in to Imperium Cloud,
+    /// never from `imperium secret set`.
+    #[error("not signed in to Imperium Cloud, so imperium: models cannot be called; sign in first")]
+    NotSignedIn,
+    /// The endpoint may not hold the key it names, or its `base_url` is not the host that key
+    /// belongs to (see `imperium_config::endpoint_key_secret`); nothing is sent.
+    #[error("{0}")]
+    EndpointRefused(String),
+    #[error(transparent)]
+    Secret(#[from] SecretError),
+}
+
+/// A model that runs on this machine (a `llamacpp`, `vllm` or `ncm` spec), which needs no
+/// endpoint entry or key. The runtime reads an unset reasoning from the model's chat template.
+pub(crate) fn local_model(
+    spec: &str,
+    context_window: Option<u64>,
+    reasoning: Option<bool>,
+) -> ResolvedModel {
+    let (endpoint_id, model) = spec.split_once(':').unwrap_or((spec, ""));
+    ResolvedModel {
+        spec: spec.to_string(),
+        endpoint: Endpoint {
+            base_url: String::new(),
+            api_key: None,
+        },
+        model: model.to_string(),
+        pricing: None,
+        local: true,
+        context_window,
+        reasoning,
+        // llama.cpp offers its tokenizer; vLLM is reached as any OpenAI-compatible server.
+        kind: if endpoint_id == LLAMACPP_ENDPOINT {
+            "llamacpp"
+        } else {
+            imperium_models::DEFAULT_KIND
+        }
+        .into(),
+    }
+}
+
+/// Resolves a `<endpoint>:<model>` spec (or `models.default`) against the configured
+/// endpoints, loading the endpoint's API key with `load_secret`.
+pub fn resolve_model(
+    settings: &Settings,
+    requested: Option<&str>,
+    load_secret: impl Fn(&SecretName) -> Result<Option<String>, SecretError>,
+) -> Result<ResolvedModel, ModelError> {
+    let spec = requested
+        .or(settings.models.default.as_deref())
+        .ok_or(ModelError::NoDefault)?;
+    let (endpoint_id, model) = spec
+        .split_once(':')
+        .filter(|(endpoint, model)| !endpoint.is_empty() && !model.is_empty())
+        .ok_or_else(|| ModelError::BadSpec(spec.to_string()))?;
+    let row = settings
+        .models
+        .catalog
+        .iter()
+        .find(|entry| entry.spec == spec);
+    let context_window = row.and_then(|entry| entry.context_window).map(u64::from);
+    let reasoning = row.and_then(imperium_config::CatalogEntry::reasoning_setting);
+    if imperium_config::is_local_endpoint(endpoint_id) {
+        return Ok(local_model(spec, context_window, reasoning));
+    }
+    let endpoint = settings
+        .endpoints
+        .get(endpoint_id)
+        .ok_or_else(|| ModelError::UnknownEndpoint(endpoint_id.to_string()))?;
+    // The one check every consumer of `[endpoints]` makes before it loads a key: an endpoint
+    // never holds another's key, and the Imperium Cloud key only goes to the Imperium host.
+    let key_secret = imperium_config::endpoint_key_secret(endpoint_id, endpoint)
+        .map_err(ModelError::EndpointRefused)?;
+    let imperium = imperium_config::is_imperium_kind(endpoint);
+    let api_key = match &key_secret {
+        Some(name) => Some(load_secret(name)?.ok_or_else(|| {
+            if imperium {
+                ModelError::NotSignedIn
+            } else {
+                ModelError::MissingSecret(name.to_string(), endpoint_id.to_string())
+            }
+        })?),
+        None => None,
+    };
+    let base_url = if imperium && endpoint.base_url.trim().is_empty() {
+        imperium_api::cloud_host::default_base_url()
+    } else {
+        endpoint.base_url.clone()
+    };
+    Ok(ResolvedModel {
+        spec: spec.to_string(),
+        endpoint: Endpoint { base_url, api_key },
+        model: model.to_string(),
+        // The gateway's charge is the cost: a local price for an `imperium` row is ignored.
+        pricing: if imperium {
+            None
+        } else {
+            endpoint.pricing.get(model).copied()
+        },
+        local: false,
+        context_window,
+        kind: endpoint.kind.clone(),
+        reasoning: Some(reasoning.unwrap_or_else(|| imperium_api::reasoning_by_name(model))),
+    })
+}

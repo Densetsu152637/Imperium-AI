@@ -4,12 +4,20 @@
 // the two stylesheets (styleTokens.test.ts holds every stylesheet to zero literals).
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
 
+const CONFIG_FILES = readdirSync(new URL("../src/models/config/", import.meta.url)).map((name) => `models/config/${name}`);
+
+/** The model browser's components and hooks: the sheet is split across files. */
+const BROWSER_FILES = readdirSync(new URL("../src/models/browser/", import.meta.url))
+  .filter((name) => /\.tsx?$/.test(name) && name !== "browserModel.ts")
+  .map((name) => `models/browser/${name}`);
+
 const SOURCES = [
+  ...CONFIG_FILES,
   "models/ConfigParts.tsx",
   "models/LocalForm.tsx",
   "models/ModelConfigDialog.tsx",
@@ -17,7 +25,7 @@ const SOURCES = [
   "models/local/HfDownload.tsx",
   "models/local/LocalOverview.tsx",
   "models/local/RuntimeCard.tsx",
-  "models/browser/ModelBrowser.tsx",
+  ...BROWSER_FILES,
   "panels/ModelMarks.tsx",
   "panels/ModelSelect.tsx",
   "panels/ModelSetup.tsx",

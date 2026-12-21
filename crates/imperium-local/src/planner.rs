@@ -192,6 +192,15 @@ pub struct Footprint {
     pub experts: Experts,
 }
 
+/// The size of the vision projector `model` launches with, 0 when it has none or it cannot be read.
+fn projector_bytes(model: &LocalModel) -> u64 {
+    model
+        .mmproj
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map_or(0, |meta| meta.len())
+}
+
 impl Footprint {
     /// What `model` needs started with `launch`: the KV cache is one pool of `pool_tokens`,
     /// whatever the slots.
@@ -231,11 +240,13 @@ impl Footprint {
                 .and_then(|layers| u32::try_from(layers).ok()),
             max_gpu_layers: launch.max_gpu_layers,
             draft: DraftMemory::default(),
+            // The vision projector (`--mmproj`) loads beside the weights and is not in their size.
             overhead_bytes: runtime_overhead(
                 u64::from(launch.pool_tokens),
                 model.info.embedding_length,
                 model.info.vocab_size,
-            ),
+            )
+            .saturating_add(projector_bytes(model)),
             experts: Experts::of_info(&model.info, launch.cpu_moe_layers),
         }
     }
@@ -611,6 +622,41 @@ mod tests {
     }
 
     #[test]
+    fn a_vision_projector_adds_its_size_to_the_footprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let projector = dir.path().join("mmproj-m-BF16.gguf");
+        std::fs::File::create(&projector)
+            .unwrap()
+            .set_len(900 << 20)
+            .unwrap();
+        let mut model = crate::scan::LocalModel {
+            id: "m".into(),
+            path: "m.gguf".into(),
+            parts: 1,
+            size_bytes: 4 * GIB,
+            info: crate::gguf::GgufInfo {
+                block_count: Some(32),
+                embedding_length: Some(4096),
+                head_count: Some(32),
+                head_count_kv: Some(8),
+                ..crate::gguf::GgufInfo::default()
+            },
+            mmproj: None,
+            repo: None,
+            format: crate::scan::Format::Gguf,
+        };
+        let launch = launch(1, 8192, "f16", "f16");
+        let plain = Footprint::of(&model, &launch);
+        model.mmproj = Some(projector);
+        let seeing = Footprint::of(&model, &launch);
+        assert_eq!(seeing.overhead_bytes, plain.overhead_bytes + (900 << 20));
+        assert_eq!(seeing.weights_bytes, plain.weights_bytes);
+        // One that is gone adds nothing.
+        model.mmproj = Some(dir.path().join("gone.gguf"));
+        assert_eq!(Footprint::of(&model, &launch), plain);
+    }
+
+    #[test]
     fn the_overhead_terms_reproduce_the_runtime_overhead() {
         let (embedding, vocab) = (Some(2048), Some(151_936));
         let (base, per_token) = overhead_terms(embedding, vocab).unwrap();
@@ -869,10 +915,12 @@ mod tests {
     fn launch(slots: u32, pool_tokens: u32, k: &str, v: &str) -> ModelLaunch {
         ModelLaunch {
             cpu_moe_layers: Default::default(),
+            moe_context_policy: Default::default(),
             context: 4096,
             context_auto: false,
             pool_tokens,
             pool_fixed: true,
+            pool_start_auto: false,
             pool_clamped: false,
             pool_max: pool_tokens,
             slots,

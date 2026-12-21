@@ -6,7 +6,7 @@
 //! `prompt.submit` hook may be a security check, so every hook is active from the start (they
 //! cost no context and run nothing until their event).
 
-#![warn(unreachable_pub)]
+#![warn(unreachable_pub, missing_docs)]
 
 pub mod activation;
 pub mod agents;
@@ -16,7 +16,7 @@ pub mod marketplace;
 pub mod plugins;
 pub mod skills;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ pub use skills::{Skill, SkillSource};
 pub struct Sources {
     /// The user's configuration folder: `skills/`, `commands/`, and `plugins/` inside it.
     pub config_dir: PathBuf,
+    /// The project folder.
     pub project_dir: PathBuf,
     /// More plugin folders (each a plugin, or a folder of plugins). These may include folders an
     /// environment's configuration added, so a plugin found only here is not the user's own.
@@ -46,6 +47,7 @@ pub struct Sources {
     pub disabled_plugins: Vec<String>,
     /// `[[hooks]]` from the user's configuration.
     pub hooks: Vec<ConfiguredHook>,
+    /// How long a plugin's MCP server may take to answer a request.
     pub server_timeout: Duration,
     /// Load skills and plugins on first use; off, everything loads up front.
     pub lazy: bool,
@@ -83,8 +85,11 @@ pub struct SkillGate {
 /// Everything extensions contribute to a session.
 #[derive(Debug, Clone, Default)]
 pub struct Extensions {
+    /// The skills found, after precedence.
     pub skills: Vec<Skill>,
+    /// The hooks to run, from the user's configuration and from plugins.
     pub hooks: Hooks,
+    /// The slash commands found.
     pub commands: Vec<SlashCommand>,
     /// Named subagents, by name, after precedence (see [`agents`]).
     pub agents: Vec<AgentDef>,
@@ -92,6 +97,22 @@ pub struct Extensions {
     pub plugins: Arc<PluginTools>,
     /// Problems worth telling the user about.
     pub notices: Vec<String>,
+}
+
+/// One line of the index for a plugin loaded on use: its name, description and servers.
+fn plugin_index_line(plugin: &LazyPlugin) -> String {
+    let servers = plugin
+        .servers
+        .iter()
+        .map(|server| server.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let description = if plugin.description.is_empty() {
+        "no description"
+    } else {
+        &plugin.description
+    };
+    format!("- {}: {description} (servers: {servers})\n", plugin.name)
 }
 
 impl Extensions {
@@ -108,41 +129,29 @@ impl Extensions {
         if skills.is_empty() && plugins.is_empty() {
             return None;
         }
-        let mut text = String::new();
-        if !skills.is_empty() {
-            text.push_str(
+        let skills_part = (!skills.is_empty()).then(|| {
+            format!(
                 "Skills are packaged instructions for particular tasks; only their names and \
                  descriptions are listed here. When a task matches a skill, call load_skill \
-                 with its name before starting, and follow it.\n",
-            );
-            text.push_str(&skills);
-        }
-        if !plugins.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(
+                 with its name before starting, and follow it.\n{skills}"
+            )
+        });
+        let plugins_part = (!plugins.is_empty()).then(|| {
+            let lines: String = plugins
+                .iter()
+                .map(|plugin| plugin_index_line(plugin))
+                .collect();
+            format!(
                 "Plugins with tools that are not loaded yet. When a task needs one, call \
-                 activate_plugin with its name; its tools are offered from then on.\n",
-            );
-            for plugin in plugins {
-                let servers: Vec<&str> = plugin
-                    .servers
-                    .iter()
-                    .map(|server| server.name.as_str())
-                    .collect();
-                let description = if plugin.description.is_empty() {
-                    "no description"
-                } else {
-                    &plugin.description
-                };
-                text.push_str(&format!(
-                    "- {}: {description} (servers: {})\n",
-                    plugin.name,
-                    servers.join(", ")
-                ));
-            }
-        }
+                 activate_plugin with its name; its tools are offered from then on.\n{lines}"
+            )
+        });
+        // A blank line between the two parts.
+        let text = [skills_part, plugins_part]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
         Some(text)
     }
 
@@ -160,9 +169,38 @@ impl Extensions {
         ))
     }
 
-    /// The named subagent called `name`.
+    /// The named subagent called `name`: a full name (`doctrine:critic`) or a bare name that no
+    /// other agent shares in full; a user's `critic` therefore wins the bare name and leaves
+    /// `doctrine:critic` reachable by its full name (see [`agents::find`]).
     pub fn agent(&self, name: &str) -> Option<&AgentDef> {
-        self.agents.iter().find(|agent| agent.name == name)
+        agents::find(&self.agents, name)
+    }
+
+    /// Adds the agents of `folders` (workflow packs' `agents/`, namespaced by each pack's
+    /// prefix) at the lowest precedence: an agent the user, a plugin or a project defines under
+    /// the same full name replaces one of a pack. Problems go to `notices`.
+    /// Each pack agent starts with the skills its file lists, loaded with `load_skill` (the
+    /// pack's skill loader).
+    pub fn add_pack_agents(
+        &mut self,
+        folders: &[AgentFolder],
+        load_skill: &dyn Fn(&str) -> Result<String, String>,
+    ) {
+        let (found, mut notices) = agents::discover(folders);
+        self.notices.append(&mut notices);
+        let mut merged = found;
+        for agent in &mut merged {
+            self.notices.append(&mut agent.preload_skills(load_skill));
+        }
+        // A pack's agent yields to an existing one of the same full name.
+        let existing = std::mem::take(&mut self.agents);
+        merged.retain(|pack| {
+            let full = pack.full_name();
+            !existing.iter().any(|agent| agent.full_name() == full)
+        });
+        merged.extend(existing);
+        merged.sort_by_key(AgentDef::full_name);
+        self.agents = merged;
     }
 
     /// The skills of the plugin folders in `dirs` (each a plugin, or a folder of plugins) and
@@ -221,119 +259,12 @@ pub fn load_with_secrets(
     project_trusted: bool,
     secrets: Option<&plugins::PluginSecrets>,
 ) -> Extensions {
-    let mut plugin_dirs = vec![sources.config_dir.join("plugins")];
-    plugin_dirs.extend(sources.plugin_dirs.iter().cloned());
-    let (mut plugins, mut notices) = plugins::discover_with(
-        &plugin_dirs,
-        sources.server_timeout,
-        &sources.downloaded,
-        sources
-            .allowed
-            .as_deref()
-            .map(|allowed| (sources.config_dir.join("plugins"), allowed)),
-        secrets,
-    );
-    plugins.retain(|plugin| !sources.disabled_plugins.contains(&plugin.name));
-    // A repository can add plugin folders to an environment's configuration, and a plugin there
-    // runs commands once trusted; it still must not rewrite what the user or the model asked.
-    let user_roots: Vec<PathBuf> = std::iter::once(sources.config_dir.join("plugins"))
-        .chain(sources.user_plugin_dirs.iter().cloned())
-        .filter_map(|dir| dir.canonicalize().ok())
-        .collect();
-    for plugin in &mut plugins {
-        let mine = plugin
-            .root
-            .canonicalize()
-            .is_ok_and(|root| user_roots.iter().any(|dir| root.starts_with(dir)));
-        if !mine {
-            for hook in &mut plugin.hooks {
-                hook.may_rewrite = false;
-            }
-        }
-    }
-    // Plugins under `<config>/plugins` run their hooks and stdio servers with an allowlisted
-    // environment, not the daemon's. User-configured hooks and servers, and plugins from
-    // `plugin_dirs`, keep the daemon's.
-    if let Ok(confined) = sources.config_dir.join("plugins").canonicalize() {
-        for plugin in &mut plugins {
-            let inside = plugin
-                .root
-                .canonicalize()
-                .is_ok_and(|root| root.starts_with(&confined));
-            if !inside {
-                continue;
-            }
-            for hook in &mut plugin.hooks {
-                hook.plugin_env_root = Some(plugin.root.clone());
-            }
-            let project = sources.project_dir.display().to_string();
-            for spec in &mut plugin.servers {
-                if let imperium_mcp::Launch::Stdio { env, .. } = &mut spec.launch {
-                    // The definition's own variables come last, so they win.
-                    let mut base = vec![
-                        (
-                            imperium_mcp::servers::CLEAN_ENV.to_string(),
-                            "1".to_string(),
-                        ),
-                        (
-                            "CLAUDE_PLUGIN_ROOT".to_string(),
-                            plugin.root.display().to_string(),
-                        ),
-                        ("CLAUDE_PROJECT_DIR".to_string(), project.clone()),
-                        ("IMPERIUM_PROJECT_DIR".to_string(), project.clone()),
-                    ];
-                    base.append(env);
-                    *env = base;
-                }
-            }
-        }
-    }
+    let (plugins, mut notices) = load_plugins(sources, secrets);
     let eager = |name: &str| !sources.lazy || sources.eager.iter().any(|eager| eager == name);
 
     let project = &sources.project_dir;
-    // A repository can point a skills or commands folder anywhere on the machine, and a write by a
-    // file tool is judged by where the link leads, not by the name it was written under: so a
-    // project's folder reached through a link is not loaded, as for its agent files.
-    let mut project_folder = |shown: &str| -> Option<PathBuf> {
-        let dir = project.join(shown);
-        if agents::is_linked_below(&dir, project) {
-            if dir.exists() {
-                notices.push(format!(
-                    "{shown} is reached through a symbolic link, so its files were skipped"
-                ));
-            }
-            return None;
-        }
-        Some(dir)
-    };
-    let mut skill_dirs = vec![skills::SkillSource::new(
-        sources.config_dir.join("skills"),
-        "user".to_string(),
-    )];
-    skill_dirs.extend(
-        [".imperium/skills", ".claude/skills"]
-            .into_iter()
-            .filter_map(&mut project_folder)
-            .map(|dir| skills::SkillSource::new(dir, "project".to_string())),
-    );
-    let mut command_dirs = vec![(
-        sources.config_dir.join("commands"),
-        "user".to_string(),
-        None,
-    )];
-    command_dirs.extend(
-        [".imperium/commands", ".claude/commands"]
-            .into_iter()
-            .filter_map(&mut project_folder)
-            .map(|dir| (dir, "project".to_string(), None)),
-    );
-    let mut hooks = Vec::new();
-    for hook in sources.hooks.iter().cloned() {
-        match hook.into_hook("user config") {
-            Ok(hook) => hooks.push(hook),
-            Err(error) => notices.push(format!("[[hooks]]: {error}")),
-        }
-    }
+    let (mut skill_dirs, mut command_dirs) = user_and_project_dirs(sources, &mut notices);
+    let mut hooks = configured_hooks(sources, &mut notices);
     // Lowest precedence first: plugins (added below), the user's, the project's.
     let mut agent_folders = Vec::new();
     let mut lazy_plugins = Vec::new();
@@ -369,8 +300,102 @@ pub fn load_with_secrets(
         &sources.skill_gate.withheld,
         &sources.skill_gate.agent,
     );
-    // A namespaced skill matches by its full name, or by its bare name only while no other
-    // skill has it, so an eager name never pulls in a same-named skill of another plugin.
+    mark_eager(&mut skills, eager);
+    notices.append(&mut skill_problems);
+    agent_folders.push(AgentFolder::new(sources.config_dir.join("agents"), "user"));
+    let (project_agent_folders, agent_folder_notices) =
+        project_agent_folders(project, project_trusted);
+    agent_folders.extend(project_agent_folders);
+    notices.extend(agent_folder_notices);
+    let (agents, mut agent_notices) = agents::discover(&agent_folders);
+    notices.append(&mut agent_notices);
+    Extensions {
+        skills,
+        agents,
+        hooks: Hooks::new(hooks),
+        commands: commands::discover(&command_dirs),
+        plugins: Arc::new(PluginTools::new(lazy_plugins)),
+        notices,
+    }
+}
+
+/// A `commands/` folder to read, where it came from, and the namespace of its commands.
+type CommandDir = (PathBuf, String, Option<String>);
+
+/// The plugins found in the plugin folders that are not disabled, with their hooks and
+/// environments set to what their folder allows, and what to tell the user about them.
+fn load_plugins(
+    sources: &Sources,
+    secrets: Option<&plugins::PluginSecrets>,
+) -> (Vec<plugins::Plugin>, Vec<String>) {
+    let mut plugin_dirs = vec![sources.config_dir.join("plugins")];
+    plugin_dirs.extend(sources.plugin_dirs.iter().cloned());
+    let (mut plugins, notices) = plugins::discover_with(
+        &plugin_dirs,
+        sources.server_timeout,
+        &sources.downloaded,
+        sources
+            .allowed
+            .as_deref()
+            .map(|allowed| (sources.config_dir.join("plugins"), allowed)),
+        secrets,
+    );
+    plugins.retain(|plugin| !sources.disabled_plugins.contains(&plugin.name));
+    restrict_foreign_hooks(&mut plugins, sources);
+    confine_plugin_environments(&mut plugins, sources);
+    (plugins, notices)
+}
+
+/// The user's skill and command folders, then the project's.
+fn user_and_project_dirs(
+    sources: &Sources,
+    notices: &mut Vec<String>,
+) -> (Vec<skills::SkillSource>, Vec<CommandDir>) {
+    let project = &sources.project_dir;
+    let (project_skill_dirs, skill_folder_notices) =
+        project_folders(project, [".imperium/skills", ".claude/skills"]);
+    notices.extend(skill_folder_notices);
+    let mut skill_dirs = vec![skills::SkillSource::new(
+        sources.config_dir.join("skills"),
+        "user".to_string(),
+    )];
+    skill_dirs.extend(
+        project_skill_dirs
+            .into_iter()
+            .map(|dir| skills::SkillSource::new(dir, "project".to_string())),
+    );
+    let (project_command_dirs, command_folder_notices) =
+        project_folders(project, [".imperium/commands", ".claude/commands"]);
+    notices.extend(command_folder_notices);
+    let mut command_dirs = vec![(
+        sources.config_dir.join("commands"),
+        "user".to_string(),
+        None,
+    )];
+    command_dirs.extend(
+        project_command_dirs
+            .into_iter()
+            .map(|dir| (dir, "project".to_string(), None)),
+    );
+    (skill_dirs, command_dirs)
+}
+
+/// The hooks of the user's configuration; one that is not valid is reported and left out.
+fn configured_hooks(sources: &Sources, notices: &mut Vec<String>) -> Vec<Hook> {
+    let mut hooks = Vec::new();
+    for hook in sources.hooks.iter().cloned() {
+        match hook.into_hook("user config") {
+            Ok(hook) => hooks.push(hook),
+            Err(error) => notices.push(format!("[[hooks]]: {error}")),
+        }
+    }
+    hooks
+}
+
+/// Marks the skills that load up front. A namespaced skill matches by its full name, or by its
+/// bare name only while no other skill has it, so an eager name never pulls in a same-named
+/// skill of another plugin.
+fn mark_eager(skills: &mut [Skill], eager: impl Fn(&str) -> bool) {
     let bare_counts: Vec<usize> = skills
         .iter()
         .map(|skill| {
@@ -384,41 +409,113 @@ pub fn load_with_secrets(
         skill.eager = eager(&skill.full_name())
             || (eager(&skill.name) && (skill.prefix.is_none() || count == 1));
     }
-    notices.append(&mut skill_problems);
-    agent_folders.push(AgentFolder::new(sources.config_dir.join("agents"), "user"));
-    let project_agents = [
+}
+
+/// A project's skills or commands folders named by `shown`, with a notice for each that is
+/// reached through a symbolic link and so is not loaded. A repository can point such a folder
+/// anywhere on the machine, and a write by a file tool is judged by where the link leads, not by
+/// the name it was written under.
+fn project_folders(project: &Path, shown: [&str; 2]) -> (Vec<PathBuf>, Vec<String>) {
+    shown.into_iter().fold(
+        (Vec::new(), Vec::new()),
+        |(mut dirs, mut notices), shown| {
+            let dir = project.join(shown);
+            if !agents::is_linked_below(&dir, project) {
+                dirs.push(dir);
+            } else if dir.exists() {
+                notices.push(format!(
+                    "{shown} is reached through a symbolic link, so its files were skipped"
+                ));
+            }
+            (dirs, notices)
+        },
+    )
+}
+
+/// The project's agent folders to read, and what to tell the user about the rest: a folder
+/// reached through a link is skipped, and an untrusted project's are counted, not loaded.
+fn project_agent_folders(project: &Path, project_trusted: bool) -> (Vec<AgentFolder>, Vec<String>) {
+    let candidates = [
         (project.join(".claude/agents"), ".claude/agents"),
         (project.join(".imperium/agents"), ".imperium/agents"),
     ];
-    for (dir, shown) in project_agents {
-        if agents::is_linked_below(&dir, project) {
-            if dir.exists() {
-                notices.push(format!(
-                    "{shown} is reached through a symbolic link, so its agent files were skipped"
-                ));
+    candidates
+        .into_iter()
+        .fold((Vec::new(), Vec::new()), |(mut folders, mut notices), (dir, shown)| {
+            if agents::is_linked_below(&dir, project) {
+                if dir.exists() {
+                    notices.push(format!(
+                        "{shown} is reached through a symbolic link, so its agent files were skipped"
+                    ));
+                }
+            } else if project_trusted {
+                folders.push(AgentFolder::new(dir, "project"));
+            } else {
+                let found = agents::count_files(&dir);
+                if found > 0 {
+                    notices.push(format!(
+                        "{shown} holds {found} agent file(s) that were not loaded: a repository's \
+                         agents shape what a subagent is told and may use, so add this project to \
+                         mcp.trusted_projects in your own config to use them"
+                    ));
+                }
             }
-        } else if project_trusted {
-            agent_folders.push(AgentFolder::new(dir, "project"));
-        } else {
-            let found = agents::count_files(&dir);
-            if found > 0 {
-                notices.push(format!(
-                    "{shown} holds {found} agent file(s) that were not loaded: a repository's \
-                     agents shape what a subagent is told and may use, so add this project to \
-                     mcp.trusted_projects in your own config to use them"
-                ));
+            (folders, notices)
+        })
+}
+
+/// Stops the hooks of every plugin outside the user's own folders from rewriting. A repository can
+/// add plugin folders to an environment's configuration, and a plugin there runs commands once
+/// trusted; it still must not rewrite what the user or the model asked.
+fn restrict_foreign_hooks(plugins: &mut [plugins::Plugin], sources: &Sources) {
+    let user_roots: Vec<PathBuf> = std::iter::once(sources.config_dir.join("plugins"))
+        .chain(sources.user_plugin_dirs.iter().cloned())
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+    plugins
+        .iter_mut()
+        .filter(|plugin| {
+            !plugin
+                .root
+                .canonicalize()
+                .is_ok_and(|root| user_roots.iter().any(|dir| root.starts_with(dir)))
+        })
+        .flat_map(|plugin| plugin.hooks.iter_mut())
+        .for_each(|hook| hook.may_rewrite = false);
+}
+
+/// Plugins under `<config>/plugins` run their hooks and stdio servers with an allowlisted
+/// environment, not the daemon's. User-configured hooks and servers, and plugins from
+/// `plugin_dirs`, keep the daemon's.
+fn confine_plugin_environments(plugins: &mut [plugins::Plugin], sources: &Sources) {
+    let Ok(confined) = sources.config_dir.join("plugins").canonicalize() else {
+        return;
+    };
+    let project = sources.project_dir.display().to_string();
+    for plugin in plugins.iter_mut().filter(|plugin| {
+        plugin
+            .root
+            .canonicalize()
+            .is_ok_and(|root| root.starts_with(&confined))
+    }) {
+        for hook in &mut plugin.hooks {
+            hook.plugin_env_root = Some(plugin.root.clone());
+        }
+        let root = plugin.root.display().to_string();
+        for spec in &mut plugin.servers {
+            if let imperium_mcp::Launch::Stdio { env, .. } = &mut spec.launch {
+                // The definition's own variables come last, so they win.
+                let base = [
+                    (imperium_mcp::servers::CLEAN_ENV, "1"),
+                    ("CLAUDE_PLUGIN_ROOT", root.as_str()),
+                    ("CLAUDE_PROJECT_DIR", project.as_str()),
+                    ("IMPERIUM_PROJECT_DIR", project.as_str()),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()));
+                *env = base.chain(std::mem::take(env)).collect();
             }
         }
-    }
-    let (agents, mut agent_notices) = agents::discover(&agent_folders);
-    notices.append(&mut agent_notices);
-    Extensions {
-        skills,
-        agents,
-        hooks: Hooks::new(hooks),
-        commands: commands::discover(&command_dirs),
-        plugins: Arc::new(PluginTools::new(lazy_plugins)),
-        notices,
     }
 }
 

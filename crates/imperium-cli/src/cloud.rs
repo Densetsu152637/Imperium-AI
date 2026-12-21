@@ -16,7 +16,7 @@ use imperium_protocol::methods::{
     CloudStatusParams, CloudUsage, CloudUsageParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// How often the sign-in is polled.
 const POLL: Duration = Duration::from_secs(1);

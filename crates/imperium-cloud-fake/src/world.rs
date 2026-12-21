@@ -6,11 +6,11 @@ use std::time::Instant;
 
 use axum::http::HeaderMap;
 use axum::response::Response;
-use imperium_cloud_api::account::{Notice, NoticeKind};
-use imperium_cloud_api::currency::Currency;
-use imperium_cloud_api::error::{Charge, ErrorBody, ErrorCode};
-use imperium_cloud_api::key::{ApiKey, BODY_LEN, KeyKind};
-use imperium_cloud_api::scenario::{Scenario, TEST_SCENARIO_HEADER};
+use imperium_cloud_client::account::{Notice, NoticeKind};
+use imperium_cloud_client::currency::Currency;
+use imperium_cloud_client::error::{Charge, ErrorBody, ErrorCode};
+use imperium_cloud_client::key::{ApiKey, BODY_LEN, KeyKind};
+use imperium_cloud_client::scenario::{Scenario, TEST_SCENARIO_HEADER};
 use serde::de::DeserializeOwned;
 
 use crate::FakeConfig;

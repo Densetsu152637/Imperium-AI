@@ -42,6 +42,7 @@ const SUPPORTED_FIELDS: &[&str] = &[
     "version",
 ];
 
+/// A skill: instructions an agent loads by name when its task calls for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
     /// The name in the skill's front matter (or its folder name): the bare name.
@@ -49,6 +50,7 @@ pub struct Skill {
     /// The plugin or pack namespace: a skill with one is named `<prefix>:<name>` in the index
     /// and for `load_skill`, where the bare name also works while it is unique.
     pub prefix: Option<String>,
+    /// What the skill is for, as its front matter says.
     pub description: String,
     /// The folder holding `SKILL.md` and its resources.
     pub dir: PathBuf,
@@ -79,6 +81,7 @@ pub struct Skill {
 /// wildcards), and what is in its parentheses (`Bash(git diff *)`), if anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedTool {
+    /// The tool's name.
     pub tool: String,
     /// A command pattern or a path pattern; `None` for the whole tool (`Bash`, `Bash()`,
     /// `Bash(*)`).
@@ -160,7 +163,9 @@ impl Skill {
 /// A folder of skills, where it came from, and the namespace and root its skills have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSource {
+    /// The folder holding the skills.
     pub folder: PathBuf,
+    /// Where the folder came from, such as `user`, `project` or `plugin:<name>`.
     pub origin: String,
     /// Namespace of its skills (`<prefix>:<skill>`).
     pub prefix: Option<String>,
@@ -332,6 +337,76 @@ fn refuse_links(dir: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A true/false front matter field: its value (`default` when it is absent, empty or neither
+/// `true` nor `false`) and, for the last case, the problem to report.
+fn read_flag(
+    fields: &std::collections::BTreeMap<String, String>,
+    key: &str,
+    default: bool,
+    file: &Path,
+) -> (bool, Option<String>) {
+    match fields.get(key).map(|v| v.trim()) {
+        None | Some("") => (default, None),
+        Some(value) if value.eq_ignore_ascii_case("true") => (true, None),
+        Some(value) if value.eq_ignore_ascii_case("false") => (false, None),
+        Some(value) => (
+            default,
+            Some(format!(
+                "{}: {key} is {value:?}, not true or false; {default} is used",
+                file.display()
+            )),
+        ),
+    }
+}
+
+/// The problem to report when `skill` is not loaded because its name is taken: the skill that
+/// shadows it. The same folder reached through two sources is not a clash, so it reports nothing.
+fn shadow_problem(
+    skills: &[Skill],
+    skill: &Skill,
+    yields_to_bare: bool,
+    file: &Path,
+) -> Option<String> {
+    let winner = skills
+        .iter()
+        .find(|other| other.full_name() == skill.full_name())
+        .or_else(|| {
+            skills
+                .iter()
+                .find(|other| yields_to_bare && other.name == skill.name)
+        });
+    winner
+        .filter(|first| !same_folder(&first.dir, &skill.dir))
+        .map(|first| {
+            format!(
+                "{}: the skill {} is shadowed by {} ({}) and is not loaded",
+                file.display(),
+                skill.full_name(),
+                first.dir.display(),
+                first.origin
+            )
+        })
+}
+
+/// The problem to report for front matter fields that are not supported and so ignored.
+fn unsupported_fields_problem(
+    fields: &std::collections::BTreeMap<String, String>,
+    file: &Path,
+) -> Option<String> {
+    let unsupported: Vec<&str> = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !SUPPORTED_FIELDS.contains(key))
+        .collect();
+    (!unsupported.is_empty()).then(|| {
+        format!(
+            "{}: front matter field(s) {} are not supported and ignored",
+            file.display(),
+            unsupported.join(", ")
+        )
+    })
+}
+
 /// Reads the skill in `dir` into `skills`, unless its name is taken.
 fn read_skill(
     dir: PathBuf,
@@ -371,21 +446,13 @@ fn read_skill(
         return;
     }
     // Reported only for a skill that is loaded, after the name check below.
-    let mut flag_problems = Vec::new();
-    let mut flag = |key: &str, default: bool| match fields.get(key).map(|v| v.trim()) {
-        None | Some("") => default,
-        Some(value) if value.eq_ignore_ascii_case("true") => true,
-        Some(value) if value.eq_ignore_ascii_case("false") => false,
-        Some(value) => {
-            flag_problems.push(format!(
-                "{}: {key} is {value:?}, not true or false; {default} is used",
-                file.display()
-            ));
-            default
-        }
-    };
-    let model_invocable = !flag("disable-model-invocation", false);
-    let user_invocable = flag("user-invocable", true);
+    let (disabled, disabled_problem) = read_flag(&fields, "disable-model-invocation", false, &file);
+    let (user_invocable, invocable_problem) = read_flag(&fields, "user-invocable", true, &file);
+    let model_invocable = !disabled;
+    let flag_problems: Vec<String> = [disabled_problem, invocable_problem]
+        .into_iter()
+        .flatten()
+        .collect();
     let allowed_tools = fields
         .get("allowed-tools")
         .map(String::as_str)
@@ -416,39 +483,11 @@ fn read_skill(
         other.full_name() == skill.full_name() || (yields_to_bare && other.name == skill.name)
     });
     if taken {
-        let winner = skills
-            .iter()
-            .find(|other| other.full_name() == skill.full_name())
-            .or_else(|| {
-                skills
-                    .iter()
-                    .find(|other| yields_to_bare && other.name == skill.name)
-            });
-        // The same folder reached through two sources is not a clash.
-        if let Some(first) = winner.filter(|first| !same_folder(&first.dir, &skill.dir)) {
-            problems.push(format!(
-                "{}: the skill {} is shadowed by {} ({}) and is not loaded",
-                file.display(),
-                skill.full_name(),
-                first.dir.display(),
-                first.origin
-            ));
-        }
+        problems.extend(shadow_problem(skills, &skill, yields_to_bare, &file));
         return;
     }
-    problems.append(&mut flag_problems);
-    let unsupported: Vec<&str> = fields
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !SUPPORTED_FIELDS.contains(key))
-        .collect();
-    if !unsupported.is_empty() {
-        problems.push(format!(
-            "{}: front matter field(s) {} are not supported and ignored",
-            file.display(),
-            unsupported.join(", ")
-        ));
-    }
+    problems.extend(flag_problems);
+    problems.extend(unsupported_fields_problem(&fields, &file));
     skills.push(skill);
 }
 
@@ -487,18 +526,18 @@ fn expand(skill: &Skill, text: &str) -> String {
 /// only the user may invoke (`disable-model-invocation`) is left out, as Claude Code keeps its
 /// description out of the model's context.
 pub(crate) fn index_lines(skills: &[Skill]) -> String {
-    let mut text = String::new();
-    for skill in skills
+    skills
         .iter()
         .filter(|skill| !skill.eager && skill.model_invocable)
-    {
-        text.push_str(&format!("- {}: {}", skill.full_name(), skill.description));
-        if let Some(hint) = &skill.hint {
-            text.push_str(&format!(" (use when: {hint})"));
-        }
-        text.push('\n');
-    }
-    text
+        .map(|skill| {
+            let hint = skill
+                .hint
+                .as_ref()
+                .map(|hint| format!(" (use when: {hint})"))
+                .unwrap_or_default();
+            format!("- {}: {}{hint}\n", skill.full_name(), skill.description)
+        })
+        .collect()
 }
 
 /// The eager skills' instructions, for the prompt; `None` when no skill is eager. A skill only
@@ -1164,5 +1203,29 @@ description: Second",
         std::os::unix::fs::symlink(outside.path().join("id_rsa"), skill.dir.join("SKILL.md"))
             .unwrap();
         assert!(load(&skill, None).is_err());
+    }
+
+    #[test]
+    fn a_flag_reads_true_and_false_and_reports_anything_else() {
+        let fields = |value: &str| {
+            std::collections::BTreeMap::from([("flag".to_string(), value.to_string())])
+        };
+        let file = Path::new("SKILL.md");
+        assert_eq!(
+            read_flag(&fields("TRUE"), "flag", false, file),
+            (true, None)
+        );
+        assert_eq!(
+            read_flag(&fields(" false "), "flag", true, file),
+            (false, None)
+        );
+        assert_eq!(read_flag(&fields(""), "flag", true, file), (true, None));
+        assert_eq!(read_flag(&fields("x"), "other", true, file), (true, None));
+        let (value, problem) = read_flag(&fields("maybe"), "flag", true, file);
+        assert!(value);
+        assert_eq!(
+            problem.as_deref(),
+            Some("SKILL.md: flag is \"maybe\", not true or false; true is used")
+        );
     }
 }

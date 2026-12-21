@@ -15,6 +15,7 @@ base64 = "0.23.1"
 # for the no-follow directory open the walk needs.
 cap-primitives = "4.0.3"
 cap-std = "4.0.3"
+ignore = "0.4.23"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 constant_time_eq = "0.6.1"
 futures-util = "0.3.34"
@@ -25,7 +26,7 @@ getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 imperium-automation = { version = "0.2.0", path = "../imperium-automation" }
 # The Imperium Cloud wire types: sign-in, the account routes and the key format.
-imperium-cloud-api = { path = "../imperium-cloud-api" }
+imperium-cloud-client = { path = "../imperium-cloud-client" }
 imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-engine = { version = "0.2.0", path = "../imperium-engine" }
 imperium-extensions = { version = "0.2.0", path = "../imperium-extensions" }
@@ -97,10 +98,6 @@ nix = { version = "0.31.3", default-features = false, features = ["socket"] }
 security-framework = { version = "3.7.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-# Check 7 of plugin approvals: the per-machine Program Files folder from
-# SHGetKnownFolderPath(FOLDERID_ProgramFiles) through dirs-sys's safe wrapper.
-dirs-sys = "0.5.0"
-windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell"] }
 # The daemon puts itself in a kill-on-close job, so its children end with it however it dies.
 win32job = "2.1.0"
 # The `pwsh.exe` that PowerShell's installer registered under App Paths (`terminal/shell.rs`).
@@ -109,6 +106,8 @@ winreg = "0.56.0"
 [features]
 # Hooks for the crate's integration tests (fault injection); never enabled in a release build.
 testing = []
+# The barriers the file tools and the judged open park at in tests (`imperium_tools::file_locks::hooks`).
+test-hooks = ["imperium-tools/test-hooks"]
 
 [lints]
 workspace = true
@@ -124,10 +123,10 @@ imperium-api = { path = "../imperium-api", features = ["cloud-test-origins"] }
 imperium-client = { path = "../imperium-client" }
 imperium-cloud-fake = { path = "../imperium-cloud-fake" }
 imperium-config = { path = "../imperium-config" }
-imperium-core = { path = ".", features = ["testing"] }
+imperium-core = { path = ".", features = ["testing", "test-hooks"] }
 imperium-github = { path = "../imperium-github", features = ["test-host"] }
 imperium-github-fake = { path = "../imperium-github-fake" }
-imperium-tools = { path = "../imperium-tools", features = ["test-support"] }
+imperium-tools = { path = "../imperium-tools", features = ["test-support", "test-hooks"] }
 imperium-web = { path = "../imperium-web", features = ["test-support"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "test-util"] }

@@ -28,6 +28,13 @@ use serde::Deserialize;
 
 use crate::text::{self, links, terms};
 
+mod skills;
+mod table;
+
+use skills::{plugin_name, qualify, read_skills};
+pub(crate) use table::Row;
+use table::{noted_root_sections, table_rows};
+
 /// The manifest file a pack may carry.
 const MANIFEST: &str = "imperium-workflow.toml";
 /// The source name of skill references: `skill:<prefix>:<name>[/<file>][#anchor]`.
@@ -41,6 +48,7 @@ pub struct Candidate {
     pub reference: String,
     /// What the index says it is for.
     pub label: String,
+    /// The words the candidate is matched on.
     pub terms: BTreeSet<String>,
     /// Offered to the root agent only.
     pub root_only: bool,
@@ -60,14 +68,18 @@ pub struct PackSkill {
     pub files: Vec<String>,
 }
 
+/// A policy pack, read from its folder or from a snapshot of it.
 #[derive(Debug, Clone)]
 pub struct Pack {
+    /// The pack's name.
     pub name: String,
+    /// The pack's folder.
     pub root: PathBuf,
     /// The entry index, always loaded.
     pub entry: String,
     /// Files every agent in a role must load.
     pub roles: BTreeMap<String, Vec<String>>,
+    /// The files and sections the index offers beyond what each role must load.
     pub candidates: Vec<Candidate>,
     /// Whether the user configured this folder (`workflow.packs`): its `@` imports may then
     /// reach outside the pack. A bundled pack is not trusted.
@@ -99,10 +111,13 @@ struct Manifest {
     skills_prefix: Option<String>,
 }
 
+/// Why a folder is not a loadable pack.
 #[derive(Debug, thiserror::Error)]
 pub enum PackError {
+    /// The pack has no entry file; holds the pack's name and the entry file's name.
     #[error("{0} has no {1}")]
     NoEntry(String, String),
+    /// The manifest could not be read or is invalid; holds the pack's name and the reason.
     #[error("{0}: {1}")]
     Manifest(String, String),
 }
@@ -612,197 +627,6 @@ fn holds(set: &BTreeSet<String>, key: &str) -> bool {
 /// The folder of a `/`-separated path, `""` at the pack root.
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
-}
-
-/// The `name` in `.claude-plugin/plugin.json`.
-fn plugin_name(tree: &dyn Tree) -> Option<String> {
-    let text = tree.read(".claude-plugin/plugin.json")?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-}
-
-/// The skills in `skills/`: every folder with a `SKILL.md`, by front matter name.
-fn read_skills(tree: &dyn Tree) -> Vec<PackSkill> {
-    let mut skills: Vec<PackSkill> = Vec::new();
-    for folder in tree.children("skills") {
-        let dir = format!("skills/{folder}");
-        let Some(text) = tree.read(&format!("{dir}/SKILL.md")) else {
-            continue;
-        };
-        let (fields, _) = imperium_api::markdown::front_matter(&text);
-        let name = fields
-            .get("name")
-            .filter(|name| !name.is_empty())
-            .cloned()
-            .unwrap_or_else(|| folder.clone());
-        if skills.iter().any(|skill| skill.name == name) {
-            continue;
-        }
-        let mut files = Vec::new();
-        for child in tree.children(&dir) {
-            if child == "SKILL.md" {
-                continue;
-            }
-            let path = format!("{dir}/{child}");
-            if tree.is_file(&path) {
-                files.push(child);
-            } else {
-                files.extend(
-                    tree.children(&path)
-                        .into_iter()
-                        .filter(|grandchild| tree.is_file(&format!("{path}/{grandchild}")))
-                        .map(|grandchild| format!("{child}/{grandchild}")),
-                );
-            }
-        }
-        skills.push(PackSkill {
-            name,
-            dir,
-            text,
-            files,
-        });
-    }
-    skills
-}
-
-/// What a parenthesised qualifier after a skill name picks: sections by heading (exactly, or
-/// a heading the words start with: `Parallel CI with parallel workers` is `Parallel CI`), or a
-/// supporting file by name (`dispatch`, `paper documentation`). Pieces are separated by `;` or
-/// `,`; with none that match, the whole skill. Each pick is `(file, anchor)`.
-fn qualify(skill: &PackSkill, qualifier: Option<&str>) -> Vec<(Option<String>, Option<String>)> {
-    let whole = vec![(None, None)];
-    let Some(qualifier) = qualifier else {
-        return whole;
-    };
-    let sections = text::sections(&skill.text);
-    let mut picks: Vec<(Option<String>, Option<String>)> = Vec::new();
-    for piece in qualifier.split([';', ',']).map(str::trim) {
-        if piece.is_empty() {
-            continue;
-        }
-        let wanted = text::anchor(piece);
-        let section = sections
-            .iter()
-            .filter(|section| section.level >= 2)
-            .find(|section| section.anchor == wanted)
-            .or_else(|| {
-                sections
-                    .iter()
-                    .filter(|section| {
-                        section.level >= 2 && wanted.starts_with(&format!("{}-", section.anchor))
-                    })
-                    .max_by_key(|section| section.anchor.len())
-            });
-        let pick = if let Some(section) = section {
-            (None, Some(section.anchor.clone()))
-        } else {
-            let first = piece
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_lowercase();
-            let Some(file) = skill.files.iter().find(|file| {
-                Path::new(file.as_str())
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| {
-                        let stem = stem.to_lowercase();
-                        stem == wanted || stem == first
-                    })
-            }) else {
-                continue;
-            };
-            (Some(file.clone()), None)
-        };
-        if !picks.contains(&pick) {
-            picks.push(pick);
-        }
-    }
-    if picks.is_empty() { whole } else { picks }
-}
-
-/// What a cell says is root only: for each `<words> section is root only` (or `sections are`),
-/// the words naming the section.
-fn noted_root_sections(cell: &str) -> Vec<BTreeSet<String>> {
-    let low = cell.to_lowercase();
-    let mut found = Vec::new();
-    for phrase in ["section is root only", "sections are root only"] {
-        for (at, _) in low.match_indices(phrase) {
-            let clause = low[..at]
-                .rsplit([',', ';', '.', '(', ':'])
-                .next()
-                .unwrap_or_default();
-            let mut words = terms(clause);
-            words.retain(|word| !matches!(word.as_str(), "their" | "each" | "every"));
-            if !words.is_empty() {
-                found.push(words);
-            }
-        }
-    }
-    found
-}
-
-/// One row of a trigger table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub trigger: String,
-    pub load: String,
-    /// The row's other cells.
-    pub notes: Vec<String>,
-}
-
-/// The rows of every table in `text` whose header has a `Load` column. Tables in fenced code
-/// are not read.
-pub(crate) fn table_rows(text: &str) -> Vec<Row> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut rows = Vec::new();
-    let mut in_fence = false;
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index];
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            index += 1;
-            continue;
-        }
-        let header = if in_fence { None } else { text::cells(line) };
-        let next = lines.get(index + 1).and_then(|line| text::cells(line));
-        let (Some(header), Some(rule)) = (header, next) else {
-            index += 1;
-            continue;
-        };
-        if !text::separator(&rule) {
-            index += 1;
-            continue;
-        }
-        index += 2;
-        let load = header
-            .iter()
-            .position(|cell| cell.eq_ignore_ascii_case("load"));
-        while let Some(cells) = lines.get(index).and_then(|line| text::cells(line)) {
-            index += 1;
-            let Some(load) = load else { continue };
-            if load == 0 || cells.len() <= load || cells[0].is_empty() {
-                continue;
-            }
-            rows.push(Row {
-                trigger: cells[0].clone(),
-                load: cells[load].clone(),
-                notes: cells
-                    .iter()
-                    .enumerate()
-                    .filter(|(at, _)| *at != 0 && *at != load)
-                    .map(|(_, cell)| cell.clone())
-                    .collect(),
-            });
-        }
-    }
-    rows
 }
 
 /// The folder of the Imperium adapter pack, bundled beside the default pack.

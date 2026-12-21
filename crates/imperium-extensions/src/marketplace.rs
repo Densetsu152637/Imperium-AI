@@ -45,20 +45,27 @@ pub const MARKETPLACE_FILE: &str = ".claude-plugin/marketplace.json";
 /// Most of a marketplace file that is read.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// A plugin marketplace: a catalogue of plugins and where each one comes from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Marketplace {
+    /// The marketplace's name.
     pub name: String,
+    /// Who owns the marketplace.
     pub owner: Option<Author>,
+    /// What the marketplace is.
     pub description: Option<String>,
+    /// The marketplace's version.
     pub version: Option<String>,
     /// `metadata.pluginRoot`, normalised; `None` when unset or the repository root.
     pub plugin_root: Option<String>,
+    /// The plugins the marketplace lists.
     pub plugins: Vec<Entry>,
     /// Entries that were left out, and why.
     pub problems: Vec<String>,
 }
 
 impl Marketplace {
+    /// The entry named `name`, if any.
     pub fn plugin(&self, name: &str) -> Option<&Entry> {
         self.plugins.iter().find(|entry| entry.name == name)
     }
@@ -67,11 +74,15 @@ impl Marketplace {
 /// One plugin a marketplace lists.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
+    /// The plugin's name.
     pub name: String,
+    /// Where the plugin's files come from.
     pub source: Source,
     /// The manifest-like fields (description, version, author, ... and the component paths).
     pub fields: Fields,
+    /// The entry's category.
     pub category: Option<String>,
+    /// The entry's tags.
     pub tags: Vec<String>,
     /// `false` means the entry is the plugin's manifest and the plugin needs no `plugin.json`.
     pub strict: bool,
@@ -90,15 +101,22 @@ impl Entry {
 pub enum Source {
     /// A folder inside the marketplace's own repository, normalised, relative to its root.
     Path(String),
+    /// A repository on GitHub.
     Github {
         /// `owner/name`.
         repo: String,
+        /// The branch or tag to clone; the default branch when unset.
         git_ref: Option<String>,
+        /// The commit the entry pins, if any.
         sha: Option<String>,
     },
+    /// A Git repository at a URL.
     Url {
+        /// The `https://` Git URL to clone.
         url: String,
+        /// The branch or tag to clone; the default branch when unset.
         git_ref: Option<String>,
+        /// The commit the entry pins, if any.
         sha: Option<String>,
     },
     /// One folder of another Git repository (`git-subdir`).
@@ -107,7 +125,9 @@ pub enum Source {
         url: String,
         /// The folder inside the clone, normalised, never empty.
         path: String,
+        /// The branch or tag to clone; the default branch when unset.
         git_ref: Option<String>,
+        /// The commit the entry pins, if any.
         sha: Option<String>,
     },
     /// A source type this version does not install (`npm`, `command`, ...).

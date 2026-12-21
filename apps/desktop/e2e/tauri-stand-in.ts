@@ -100,6 +100,8 @@ export function installTauri(options: StandIn): void {
           const answer = ask ? await ask(command, args) : { handled: false };
           if (answer.handled) return answer.value ?? null;
         }
+        // A browser has no native window effect: the window stays solid unless a test says otherwise.
+        if (command === "window_glass") return false;
         unhandled.push(command);
         throw new Error(`the harness does not answer the command ${command}`);
     }

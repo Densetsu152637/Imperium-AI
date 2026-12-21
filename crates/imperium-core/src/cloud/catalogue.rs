@@ -23,9 +23,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use imperium_cloud_api::catalogue::{ModelEntry, ModelList};
-use imperium_cloud_api::key::ApiKey;
-use imperium_cloud_api::routes;
+use imperium_cloud_client::catalogue::{ModelEntry, ModelList};
+use imperium_cloud_client::key::ApiKey;
+use imperium_cloud_client::routes;
 use imperium_config::{CatalogEntry, Tier};
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{

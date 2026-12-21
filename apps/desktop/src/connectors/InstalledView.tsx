@@ -286,8 +286,8 @@ export function InstalledView({
         </div>
         {installed.plugins.length === 0 ? (
           <p className="connectors-note">
-            No plugins. Put Claude Code–style plugin folders in your config folder's <code>plugins</code>, or add folders under
-            Settings → Extensions.
+            No plugins. Put Claude Code–style plugin folders in your config folder's <code>plugins</code>, or add folders in
+            Settings → Connectors → Plugin folders.
           </p>
         ) : (
           <ul className="connector-rows">

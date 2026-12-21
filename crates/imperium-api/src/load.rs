@@ -17,6 +17,7 @@ pub enum Load {
 }
 
 impl Load {
+    /// The level's lowercase name.
     pub fn label(self) -> &'static str {
         match self {
             Load::Quiet => "quiet",
@@ -29,5 +30,6 @@ impl Load {
 /// The daemon's current load level. Implemented by the daemon's load monitor; tests supply
 /// their own.
 pub trait LoadView: Send + Sync + fmt::Debug {
+    /// The current level.
     fn level(&self) -> Load;
 }

@@ -160,7 +160,7 @@ export function MainContextPanel({ modId, panelId, load }: { modId: string; pane
     if (load.state !== "running" || !target.current) return;
     return panelHosts.mount(modId, panelId, target.current);
   }, [modId, panelId, load.state]);
-  if (load.state === "loading") return <p className="mod-main-status">Checking this mod with imperium-core…</p>;
+  if (load.state === "loading") return <p className="mod-main-status">Checking this mod with Imperium Core…</p>;
   if (load.state === "refused") return <p className="mod-main-status">This trusted mod was not loaded: {load.reason}</p>;
   return <div ref={target} className="mod-main" />;
 }

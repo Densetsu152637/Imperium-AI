@@ -229,9 +229,13 @@ fn check_preview(action: Action, preview: &PluginPreview) -> Result<(), String> 
     // no code loads without approval, so there is nothing to approve.
     let folder =
         action == Action::Approve && matches!(preview.source_kind.as_str(), "folder" | "skill");
-    if preview.hooks.is_empty() && preview.servers.is_empty() && !folder {
+    if preview.hooks.is_empty()
+        && preview.servers.is_empty()
+        && preview.harnesses.is_empty()
+        && !folder
+    {
         return Err(format!(
-            "{} runs no hook or server, so there is nothing to approve",
+            "{} runs no hook, server or harness, so there is nothing to approve",
             preview.id
         ));
     }
@@ -287,7 +291,7 @@ pub(crate) fn show(value: &str) -> String {
 /// from, every hook and server command line with launchers flagged, and what the servers use.
 fn summary(preview: &PluginPreview) -> String {
     let mut text = String::new();
-    if preview.hooks.is_empty() && preview.servers.is_empty() {
+    if preview.hooks.is_empty() && preview.servers.is_empty() && preview.harnesses.is_empty() {
         text.push_str(&format!(
             "Approving lets this {} add the agents, skills and commands listed below to every \
              later session, which follow what they say. It runs no hook or server.\n\n",
@@ -327,6 +331,15 @@ fn summary(preview: &PluginPreview) -> String {
                 what,
                 if hook.launcher { "  (LAUNCHER)" } else { "" }
             ));
+        }
+    }
+    if !preview.harnesses.is_empty() {
+        text.push_str(&format!(
+            "\nRatio harnesses ({}), which run with the plugin's trust:\n",
+            preview.harnesses.len()
+        ));
+        for harness in &preview.harnesses {
+            text.push_str(&format!("  {}\n", show(harness)));
         }
     }
     if !preview.servers.is_empty() {
@@ -863,6 +876,7 @@ mod tests {
             commands: vec![],
             agents: vec![],
             commands_with_shell: vec![],
+            harnesses: vec![],
             sha256: "c".repeat(64),
             runs_digest: "d".repeat(64),
             installed: None,
@@ -970,6 +984,7 @@ mod tests {
             reason: None,
             hooks: 1,
             servers: vec![],
+            harnesses: vec![],
             required_secrets: vec![],
             missing_secrets: vec![],
         }
@@ -1474,6 +1489,7 @@ mod agent_target_tests {
             reason: None,
             hooks: 0,
             servers: vec![],
+            harnesses: vec![],
             required_secrets: vec![],
             missing_secrets: vec![],
         };

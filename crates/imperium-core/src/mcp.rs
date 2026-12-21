@@ -41,6 +41,12 @@ pub(crate) fn session_servers(
         ));
         return (specs, notices);
     }
+    for name in mcp_json::servers_with_limits(&text) {
+        notices.push(format!(
+            "MCP server {name} in .mcp.json: its `limits` field is ignored; only your own config \
+                sets a server's caps (limits.mcp.servers.\"{name}\")"
+        ));
+    }
     match mcp_json::parse(&text, project_dir, DEFAULT_TIMEOUT, |name| {
         std::env::var(name).ok()
     }) {

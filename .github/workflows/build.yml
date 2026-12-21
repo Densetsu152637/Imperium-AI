@@ -16,42 +16,52 @@ on:
         type: string
         required: false
         default: ""
+      os:
+        description: >-
+          Which bundles to build: all, or a comma-separated list of linux, windows and macos (the
+          experimental workflow builds each OS separately so each publishes as soon as it is ready)
+        type: string
+        required: false
+        default: all
+      macos_target:
+        description: universal (Apple silicon and Intel Macs) or arm64 (Apple silicon only)
+        type: string
+        required: false
+        default: universal
+      arch:
+        description: all, or x64 for the x86-64 Linux and Windows bundles only (the bundle check of a pull request into experimental)
+        type: string
+        required: false
+        default: all
 
 permissions:
   contents: read
 
 jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+          sparse-checkout: scripts/ci
+      - id: matrix
+        env:
+          OS: ${{ inputs.os }}
+          MACOS_TARGET: ${{ inputs.macos_target }}
+          ARCH: ${{ inputs.arch }}
+        run: bash scripts/ci/build-matrix.sh "$OS" "$MACOS_TARGET" "$ARCH"
+
   bundle:
     name: bundle (${{ matrix.id }})
+    needs: matrix
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - id: linux-x64
-            runner: ubuntu-22.04
-            rust_targets: x86_64-unknown-linux-gnu
-            tauri_target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb,rpm
-          - id: linux-arm64
-            runner: ubuntu-22.04-arm
-            rust_targets: aarch64-unknown-linux-gnu
-            tauri_target: aarch64-unknown-linux-gnu
-            bundles: appimage,deb,rpm
-          - id: windows-x64
-            runner: windows-latest
-            rust_targets: x86_64-pc-windows-msvc
-            tauri_target: x86_64-pc-windows-msvc
-            bundles: msi,nsis
-          - id: windows-arm64
-            runner: windows-11-arm
-            rust_targets: aarch64-pc-windows-msvc
-            tauri_target: aarch64-pc-windows-msvc
-            bundles: nsis
-          - id: macos-universal
-            runner: macos-latest
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            tauri_target: universal-apple-darwin
-            bundles: app,dmg
+      matrix: ${{ fromJSON(needs.matrix.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -69,6 +79,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The caller's commit (the experimental workflow runs from CI's workflow_run, where the
+          # workflow's own commit is the branch tip, not the commit CI tested); empty: the caller's.
+          ref: ${{ inputs.commit }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.99.1
@@ -78,6 +91,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.id }}
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

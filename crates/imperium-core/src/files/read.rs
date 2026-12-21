@@ -24,7 +24,25 @@ const SNIFF: usize = 8 * 1024;
 /// How much of the start goes into the etag (and is read first).
 const ETAG_HEAD: usize = 64 * 1024;
 
-/// Reads `names` (checked spellings) below `dir`.
+/// The most encoded bytes of a file the editor holds whole.
+pub const MAX_EDITABLE: u64 = 4 * 1024 * 1024;
+
+/// Milliseconds since the Unix epoch of a file's modification time (0 when unknown).
+pub(super) fn modified_ms(metadata: &cap_std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .map(cap_std::time::SystemTime::into_std)
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Why a paged read is never writable.
+const PAGED: &str = "a paged read is not an editable one; read the whole file to edit it";
+
+/// Reads `names` (checked spellings) below `dir`, a page of it.
 pub(super) fn read(
     dir: &Dir,
     names: &[&str],
@@ -44,22 +62,27 @@ pub(super) fn read(
         // file, and the file is checked below before anything is read.
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
-    let mut file = dir
+    let file = dir
         .open_with(&relative, &options)
         .map_err(|error| open_error(dir, &relative, &error))?;
+    page(file, offset, length, Some(PAGED))
+}
+
+/// A page of an open file. `refusal` says why a save of it would be refused; the reason of a file
+/// that is not text, or not editable text, is found here.
+fn page(
+    mut file: cap_std::fs::File,
+    offset: u64,
+    length: u64,
+    refusal: Option<&str>,
+) -> Result<FileContent, FilesError> {
     let metadata = file.metadata().map_err(FilesError::Io)?;
     if !metadata.is_file() {
         return Err(FilesError::NotAFile);
     }
     let size = metadata.len();
-    let modified_ms = metadata
-        .modified()
-        .ok()
-        .map(cap_std::time::SystemTime::into_std)
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
+    let modified_ms = modified_ms(&metadata);
+    let file_id = super::open::identity_of(&metadata).ok();
     let head = read_up_to(&mut file, ETAG_HEAD)?;
     let etag = etag(size, modified_ms, &head);
     let whole = |kind, note: Option<String>| FileContent {
@@ -73,6 +96,18 @@ pub(super) fn read(
         next_offset: None,
         note,
         image: None,
+        hash: None,
+        file_id: file_id.clone(),
+        bom: None,
+        eol: None,
+        eol_majority: None,
+        writable: false,
+        write_refusal: Some(
+            refusal
+                .unwrap_or("this file is not text the editor can save")
+                .to_owned(),
+        ),
+        needs: None,
     };
 
     if let Some(mime) = image_mime(&head) {
@@ -93,6 +128,7 @@ pub(super) fn read(
             ));
         };
         let mut content = whole(FileKind::Image, None);
+        content.write_refusal = Some("an image is not edited here".to_owned());
         content.image = Some(FileImage {
             mime: mime.to_owned(),
             data: base64::engine::general_purpose::STANDARD.encode(&bytes),
@@ -102,7 +138,9 @@ pub(super) fn read(
 
     let encoding = Encoding::of(&head);
     if !encoding.wide() && head[..head.len().min(SNIFF)].contains(&0) {
-        return Ok(whole(FileKind::Binary, Some("a binary file".to_owned())));
+        let mut content = whole(FileKind::Binary, Some("a binary file".to_owned()));
+        content.write_refusal = Some("a binary file is not edited here".to_owned());
+        return Ok(content);
     }
     let length = length.clamp(MIN_TEXT, MAX_TEXT);
     let bom = encoding.bom_len();
@@ -128,6 +166,131 @@ pub(super) fn read(
     Ok(content)
 }
 
+/// The editable read: a text file of at most [`MAX_EDITABLE`] encoded bytes, read whole from
+/// the one open handle, with the SHA-256 of exactly the bytes read. Anything else is served as
+/// the first page, with the reason it cannot be saved.
+pub(super) fn read_whole(
+    mut opened: super::judge::Opened,
+    verdict: &super::judge::Verdict,
+) -> Result<FileContent, FilesError> {
+    let mut file = opened.file.take().ok_or(FilesError::Missing)?;
+    let bytes = read_up_to(
+        &mut file,
+        usize::try_from(MAX_EDITABLE + 1).unwrap_or(usize::MAX),
+    )?;
+    let metadata = file.metadata().map_err(FilesError::Io)?;
+    let head = &bytes[..bytes.len().min(ETAG_HEAD)];
+    let encoding = Encoding::of(head);
+    let editable_shape = bytes.len() as u64 <= MAX_EDITABLE
+        && image_mime(head).is_none()
+        && (encoding.wide() || !head[..head.len().min(SNIFF)].contains(&0));
+    if !editable_shape {
+        // Too large, or not text: the first page, whose own checks give the kind.
+        file.seek(SeekFrom::Start(0)).map_err(FilesError::Io)?;
+        let reason = if bytes.len() as u64 > MAX_EDITABLE {
+            "the file is over 4 MiB; larger files are shown read-only"
+        } else {
+            "this file is not text the editor can save"
+        };
+        let mut content = page(file, 0, MAX_TEXT, Some(reason))?;
+        if content.kind == FileKind::Text {
+            content.write_refusal = Some(reason.to_owned());
+        }
+        return Ok(content);
+    }
+    let bom = encoding.bom_len() as usize;
+    let decoded = encoding.decode(&bytes[bom.min(bytes.len())..], false, true);
+    let size = metadata.len();
+    let modified = modified_ms(&metadata);
+    let mut hash = Sha256::new();
+    hash.update(&bytes);
+    let hash = hex(&hash.finalize());
+    let (eol, majority) = line_endings(&decoded.text);
+    let (writable, refusal) = match (&verdict.refusal, decoded.invalid) {
+        (Some(why), _) => (false, Some(why.clone())),
+        (None, true) => (
+            false,
+            Some(format!(
+                "the file is not valid {}; it is shown read-only so a save cannot change its bytes",
+                if encoding.wide() { "UTF-16" } else { "UTF-8" }
+            )),
+        ),
+        (None, false) => (true, None),
+    };
+    Ok(FileContent {
+        kind: FileKind::Text,
+        size,
+        modified_ms: modified,
+        etag: etag(size, modified, head),
+        encoding: Some(encoding.name().to_owned()),
+        text: Some(decoded.text),
+        offset: 0,
+        next_offset: None,
+        note: decoded.invalid.then(|| encoding.invalid_note()),
+        image: None,
+        hash: Some(hash),
+        file_id: super::open::identity_of(&metadata).ok(),
+        bom: Some(bom > 0),
+        eol: Some(eol.to_owned()),
+        eol_majority: majority.map(str::to_owned),
+        writable,
+        write_refusal: refusal,
+        needs: verdict.needs,
+    })
+}
+
+/// The SHA-256 of a whole file read from the start, for `files.stat`; `None` when it is over
+/// [`MAX_EDITABLE`] bytes.
+pub(super) fn hash_of(file: &mut cap_std::fs::File) -> Result<Option<String>, FilesError> {
+    let bytes = read_up_to(
+        file,
+        usize::try_from(MAX_EDITABLE + 1).unwrap_or(usize::MAX),
+    )?;
+    if bytes.len() as u64 > MAX_EDITABLE {
+        return Ok(None);
+    }
+    let mut hash = Sha256::new();
+    hash.update(&bytes);
+    Ok(Some(hex(&hash.finalize())))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+}
+
+/// The line endings of a text: `lf`, `crlf`, `mixed` (any lone CR is mixed) or `none`, and for
+/// `mixed` the ending most lines have.
+fn line_endings(text: &str) -> (&'static str, Option<&'static str>) {
+    let (mut lf, mut crlf, mut lone_cr) = (0usize, 0usize, 0usize);
+    let mut chars = text.chars().peekable();
+    while let Some(letter) = chars.next() {
+        match letter {
+            '\n' => lf += 1,
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    crlf += 1;
+                } else {
+                    lone_cr += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    match (lf, crlf, lone_cr) {
+        (0, 0, 0) => ("none", None),
+        (_, 0, 0) => ("lf", None),
+        (0, _, 0) => ("crlf", None),
+        _ => ("mixed", Some(if crlf > lf { "crlf" } else { "lf" })),
+    }
+}
+
 /// The rest of an image after its `head`, or `None` when it is over [`MAX_IMAGE`] bytes in all.
 fn read_image(file: &mut impl Read, head: Vec<u8>) -> Result<Option<Vec<u8>>, FilesError> {
     let mut bytes = head;
@@ -139,7 +302,7 @@ fn read_image(file: &mut impl Read, head: Vec<u8>) -> Result<Option<Vec<u8>>, Fi
 }
 
 /// The words for a failed open.
-fn open_error(dir: &Dir, relative: &std::path::Path, error: &io::Error) -> FilesError {
+pub(super) fn open_error(dir: &Dir, relative: &std::path::Path, error: &io::Error) -> FilesError {
     match error.kind() {
         io::ErrorKind::NotFound => FilesError::Missing,
         // cap-std's answer to a link that leaves the folder.

@@ -11,8 +11,8 @@ use imperium_config::{
 };
 use imperium_protocol::methods::{
     CpuMoeLayers, CpuMoeMode, LocalLaunchEffective, LocalLaunchSettings, LocalModelConfig,
-    ModelConfigResult, ModelSetConfigParams, TableModelConfig, TableModelEffective,
-    TableModelSettings,
+    ModelConfigResult, ModelSetConfigParams, MoeContextPolicy, TableModelConfig,
+    TableModelEffective, TableModelSettings,
 };
 use toml::{Table, Value};
 
@@ -146,6 +146,12 @@ fn save_and_apply(
     candidate: &Settings,
 ) -> Result<(), String> {
     write_app_file(file, saved)?;
+    apply(state, current, candidate);
+    Ok(())
+}
+
+/// Makes `candidate`'s model settings (built from the app file) live.
+fn apply(state: &DaemonState, current: &Settings, candidate: &Settings) {
     let mut next = current.clone();
     next.models = candidate.models.clone();
     next.runtime.llamacpp.models = candidate.runtime.llamacpp.models.clone();
@@ -159,7 +165,135 @@ fn save_and_apply(
     if let Some(local) = state.local_runtime() {
         local.apply_model_settings(&applied);
     }
-    Ok(())
+}
+
+/// How often the app file is checked for an edit made behind the daemon's back.
+const APP_FILE_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a read of the app file should be applied now. An empty read (the file missing, or
+/// caught between an editor truncating it and writing it) is never applied, and a changed read
+/// is applied only once the next poll reads it the same: the last good settings stay in effect
+/// meanwhile, and a half-written file is retried. `pending` holds the changed read awaiting
+/// that second look.
+fn settled(seen: &Option<Table>, pending: &mut Option<Table>, now: &Option<Table>) -> bool {
+    let Some(now) = now.as_ref().filter(|table| !table.is_empty()) else {
+        *pending = None;
+        return false;
+    };
+    if seen.as_ref() == Some(now) {
+        *pending = None;
+        return false;
+    }
+    if pending.as_ref() == Some(now) {
+        *pending = None;
+        return true;
+    }
+    *pending = Some(now.clone());
+    false
+}
+
+/// Checks the app file every few seconds for a change made behind the daemon's back (a hand
+/// edit of `models.toml`) and applies it as a save from the app would be, for the daemon's
+/// life. A change is applied once two polls read it the same, and an empty file is not applied
+/// at all (see [`settled`]). `config.toml` edits still wait for a restart.
+pub fn watch_app_file(state: std::sync::Arc<DaemonState>) {
+    tokio::spawn(async move {
+        // Nothing seen yet: the first non-empty read is compared with the live settings by
+        // `reload_app_file`, so an edit made as the daemon starts is not missed.
+        let mut seen: Option<Table> = None;
+        let mut pending = None;
+        let mut tick = tokio::time::interval(APP_FILE_POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let file = state.paths().app_models_file();
+            let now = tokio::task::spawn_blocking(move || read_app_file(&file).ok())
+                .await
+                .unwrap_or(None);
+            if !settled(&seen, &mut pending, &now) {
+                continue;
+            }
+            let applying = std::sync::Arc::clone(&state);
+            let applied = tokio::task::spawn_blocking(move || reload_app_file(&applying)).await;
+            match applied {
+                Ok(Ok(_)) => seen = now,
+                Ok(Err(error)) => {
+                    tracing::warn!("models.toml was edited but not applied: {error}");
+                    seen = now;
+                }
+                Err(_) => {}
+            }
+        }
+    });
+}
+
+/// Reads the app file again and makes the model settings it holds live, as a save through
+/// `models.set_config` would. Returns whether anything changed. A file that is not valid TOML,
+/// or whose settings do not load, changes nothing and is reported.
+pub fn reload_app_file(state: &DaemonState) -> Result<bool, String> {
+    let _saving = state
+        .config_saves
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let file = state.paths().app_models_file();
+    let saved = read_app_file(&file)?;
+    let current = state.settings();
+    let candidate = candidate(state, &file, &saved)?;
+    if candidate.models == current.models
+        && candidate.runtime.llamacpp.models == current.runtime.llamacpp.models
+    {
+        return Ok(false);
+    }
+    tracing::info!(file = %file.display(), "models.toml changed; applying its model settings");
+    apply(state, &current, &candidate);
+    Ok(true)
+}
+
+/// Sets one setting of local model `id` in the app file (or removes it, for a null `value`)
+/// and applies it at once, as the model dialog does: `config.set` on
+/// `runtime.llamacpp.models."<id>".<setting>`. Returns the saved value (null once removed).
+pub(crate) fn set_local_key(
+    state: &DaemonState,
+    id: &str,
+    setting: &str,
+    value: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let _saving = state
+        .config_saves
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let file = state.paths().app_models_file();
+    let mut saved = read_app_file(&file)?;
+    let path = CardKind::Local.path();
+    let mut entry: Table = saved_entry(&saved, path, id).unwrap_or_default();
+    let written = if value.is_null() {
+        entry.remove(setting);
+        None
+    } else {
+        let toml = Value::try_from(value).map_err(|error| format!("{id}.{setting}: {error}"))?;
+        entry.insert(setting.to_string(), toml.clone());
+        Some(toml)
+    };
+    // A setting a local model does not have would be kept and never read: refused.
+    if written.is_some() {
+        let known: LocalModelSettings = Value::Table(entry.clone())
+            .try_into()
+            .map_err(|error| format!("local model {id}: {error}"))?;
+        let known = Table::try_from(known).map_err(|error| error.to_string())?;
+        if !known.contains_key(setting) {
+            return Err(format!("local model {id} has no setting {setting:?}"));
+        }
+    }
+    set_entry(&mut saved, path, id, entry);
+    let current = state.settings();
+    let candidate = candidate(state, &file, &saved)?;
+    if let Some(settings) = candidate.runtime.llamacpp.models.get(id) {
+        check_local_model(settings).map_err(|reason| format!("local model {id}: {reason}"))?;
+    }
+    save_and_apply(state, &file, &saved, &current, &candidate)?;
+    Ok(written.map_or(serde_json::Value::Null, |toml| {
+        serde_json::to_value(toml).unwrap_or(serde_json::Value::Null)
+    }))
 }
 
 /// Where a model's card is saved in the app file.
@@ -450,6 +584,12 @@ fn local_table(settings: &LocalLaunchSettings) -> Table {
             }),
     );
     put(
+        "moe_context_policy",
+        settings
+            .moe_context_policy
+            .map(|policy| Value::String(policy_from_wire(policy).to_string())),
+    );
+    put(
         "max_wait_s",
         settings
             .max_wait_s
@@ -507,6 +647,7 @@ fn to_local(settings: &LocalLaunchSettings) -> LocalModelSettings {
         flash_attn: settings.flash_attn.clone(),
         max_gpu_layers: settings.max_gpu_layers,
         cpu_moe_layers: settings.cpu_moe_layers.map(from_wire),
+        moe_context_policy: settings.moe_context_policy.map(policy_from_wire),
         max_wait_s: settings.max_wait_s,
         max_output_tokens: settings.max_output_tokens,
         extra_args: settings.extra_args.clone(),
@@ -532,6 +673,7 @@ fn from_local(settings: LocalModelSettings) -> LocalLaunchSettings {
         flash_attn: settings.flash_attn,
         max_gpu_layers: settings.max_gpu_layers,
         cpu_moe_layers: settings.cpu_moe_layers.map(to_wire),
+        moe_context_policy: settings.moe_context_policy.map(policy_to_wire),
         max_wait_s: settings.max_wait_s,
         max_output_tokens: settings.max_output_tokens,
         extra_args: settings.extra_args,
@@ -560,6 +702,20 @@ fn from_wire(layers: CpuMoeLayers) -> imperium_config::CpuMoeLayers {
     }
 }
 
+fn policy_from_wire(policy: MoeContextPolicy) -> imperium_config::MoeContextPolicy {
+    match policy {
+        MoeContextPolicy::Speed => imperium_config::MoeContextPolicy::Speed,
+        MoeContextPolicy::Context => imperium_config::MoeContextPolicy::Context,
+    }
+}
+
+fn policy_to_wire(policy: imperium_config::MoeContextPolicy) -> MoeContextPolicy {
+    match policy {
+        imperium_config::MoeContextPolicy::Speed => MoeContextPolicy::Speed,
+        imperium_config::MoeContextPolicy::Context => MoeContextPolicy::Context,
+    }
+}
+
 fn effective(launch: &ModelLaunch) -> LocalLaunchEffective {
     LocalLaunchEffective {
         // Unsized `auto` (the defaults) has no number of its own.
@@ -572,6 +728,7 @@ fn effective(launch: &ModelLaunch) -> LocalLaunchEffective {
         pool_tokens: launch.pool_tokens,
         pool_max: launch.pool_max.max(launch.pool_tokens),
         pool_fixed: launch.pool_fixed,
+        pool_start_auto: launch.pool_start_auto,
         pool_clamped: launch.pool_clamped,
         slots: launch.slots,
         cache_type_k: launch.cache_type_k.clone(),
@@ -579,6 +736,7 @@ fn effective(launch: &ModelLaunch) -> LocalLaunchEffective {
         flash_attn: launch.flash_attn.clone(),
         max_gpu_layers: launch.max_gpu_layers,
         cpu_moe_layers: Some(to_wire(launch.cpu_moe_layers)),
+        moe_context_policy: Some(policy_to_wire(launch.moe_context_policy)),
         max_wait_s: launch.max_wait_s,
         max_output_tokens: launch.max_output_tokens,
         extra_args: launch.extra_args.clone(),
@@ -745,10 +903,12 @@ mod tests {
     fn launch(pool_tokens: u32, pool_max: u32, pool_fixed: bool) -> ModelLaunch {
         ModelLaunch {
             cpu_moe_layers: Default::default(),
+            moe_context_policy: Default::default(),
             context: 32_768,
             context_auto: false,
             pool_tokens,
             pool_fixed,
+            pool_start_auto: false,
             pool_clamped: false,
             pool_max,
             slots: 4,
@@ -773,6 +933,25 @@ mod tests {
     #[test]
     fn a_fixed_pool_is_its_own_ceiling() {
         assert_eq!(effective(&launch(65_536, 65_536, true)).pool_max, 65_536);
+    }
+
+    #[test]
+    fn a_read_of_the_app_file_is_applied_only_when_non_empty_and_read_twice() {
+        let table = |text: &str| Some(text.parse::<Table>().unwrap());
+        let (good, edited) = (table("a = 1"), table("a = 2"));
+        let mut pending = None;
+        // Empty or missing: never applied, and it forgets a pending edit.
+        assert!(!settled(&good, &mut pending, &Some(Table::new())));
+        assert!(!settled(&good, &mut pending, &None));
+        // A change waits for a second identical read.
+        assert!(!settled(&good, &mut pending, &edited));
+        assert!(settled(&good, &mut pending, &edited));
+        // A change that differs between polls (half written) restarts the wait.
+        assert!(!settled(&good, &mut pending, &edited));
+        assert!(!settled(&good, &mut pending, &table("a = 3")));
+        assert!(settled(&good, &mut pending, &table("a = 3")));
+        // Unchanged: nothing to apply.
+        assert!(!settled(&good, &mut pending, &good));
     }
 
     #[test]

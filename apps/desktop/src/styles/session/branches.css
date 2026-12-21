@@ -1,0 +1,198 @@
+/* Branching and comparison. The branch action sits quietly beside a message and shows
+   on hover or focus; branches are indented, one-line rows under their source; a comparison is columns. */
+.message {
+  position: relative;
+}
+
+.message-action {
+  position: absolute;
+  top: 0;
+  opacity: 0;
+  color: var(--text-muted);
+}
+
+.message.assistant .message-action {
+  right: 0;
+}
+
+.message.user .message-action {
+  left: calc(-1 * (var(--control-h-sm) + var(--sp-1)));
+}
+
+.message:hover .message-action,
+.message:focus-within .message-action {
+  opacity: var(--opacity-rest);
+}
+
+.message .message-action:hover,
+.message .message-action:focus-visible {
+  opacity: 1;
+}
+
+.branch-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-block: var(--sp-2) 0;
+  font-size: var(--fs-sm);
+}
+
+.branch-note .lucide {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  flex: none;
+}
+
+.compare-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-4);
+}
+
+.compare-form h3,
+.compare-form p {
+  margin: 0;
+}
+
+.compare-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.compare-models label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-full);
+  cursor: pointer;
+}
+
+.compare-models label.on {
+  border-color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.compare-form textarea.field {
+  resize: vertical;
+  font-family: var(--font-ui);
+  font-size: var(--fs-md);
+  line-height: var(--lh-ui);
+}
+
+.compare-form-actions {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.compare {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: var(--sp-2);
+}
+
+.compare-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4) 0;
+}
+
+.compare-message {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compare-columns {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-4) var(--sp-4);
+  overflow: auto;
+}
+
+.compare-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+}
+
+.compare-column.archived {
+  opacity: var(--opacity-disabled);
+}
+
+.compare-column > header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-3) var(--sp-4);
+}
+
+.compare-column > footer {
+  display: flex;
+  padding: var(--sp-3) var(--sp-4);
+  flex-direction: row;
+  align-items: center;
+  gap: var(--sp-2);
+  border-top: 1px solid var(--border);
+}
+
+.compare-column h3 {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+}
+
+.compare-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-3);
+  margin: 0;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.compare-stats > div {
+  display: flex;
+  gap: var(--sp-1);
+}
+
+.compare-stats dt {
+  color: var(--text-muted);
+}
+
+.compare-stats dd {
+  margin: 0;
+}
+
+.compare-stats dd.standout {
+  color: var(--accent-text);
+}
+
+.compare-reply {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0 var(--sp-4);
+  overflow: auto;
+}

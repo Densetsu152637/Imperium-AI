@@ -81,3 +81,48 @@ size = 4687304
 
 [pack.release]
 state = "pending"
+
+# ------------------------------------------------------------------------------------------------
+# HELD (node 69/L3): the share-alike packs `mdn` and `wiktionary-en` are not listed yet.
+#
+# `lookup-packs check-lock` refuses a share-alike entry without `licence_cleared = true`, and the
+# clearance is the owner's and counsel's (LIC-69), so the entry below is kept as a comment: its
+# pin and measured values are real, and listing it is two edits once LIC-69 closes (remove the
+# leading "# ", set `licence_cleared = true`).
+#
+# mdn, measured 2026-12-14 from the archive below with the builder at commit 8c90dfc332423e4170fcb2f91a6df3c921378655 (the full 40-character string: the
+# manifest records the string as given, so a short form builds a different pack), built
+# twice with identical bytes: pack.db 43,106,304 bytes (41.1 MiB), 11,365 entries, SHA-256
+# 3c2ab01f3d0d579622350f2120eb91a60abbc49fe290026d7c17b9104d6a3a99; LICENSE 23,775 bytes, SHA-256
+# 97a45d9a5c27c90ad7f058b20a870f11a24717f0eb4585f141948d25b74c4d89. The pack hash changes with
+# the builder commit (the manifest records it), so refresh it with the commit that publishes.
+# The archive is the GitHub archive of a commit: GitHub does not promise byte-stable archives, so
+# a hash mismatch on a later download means re-pin, not tampering, once the commit is confirmed.
+#
+# [[pack]]
+# name = "mdn"
+# version = "7e96a92b"
+# kind = "api"
+# tier = "core"
+# licence = "CC-BY-SA-2.5"
+# licence_url = "https://creativecommons.org/licenses/by-sa/2.5/"
+# attribution = "MDN Web Docs content, (c) Mozilla and individual contributors, CC-BY-SA 2.5 (code examples CC0 or MIT as stated), https://github.com/mdn/content/blob/7e96a92b2cc0e21df7df4e8b76d2fcffed9f98bf/LICENSE.md; this pack is an adaptation (plain text, trimmed, re-indexed)."
+# share_alike = true
+# licence_cleared = false
+# licence_file = "LICENSE"
+# upstream_note = "https://github.com/mdn/content commit 7e96a92b2cc0e21df7df4e8b76d2fcffed9f98bf (GitHub archive)"
+# built_at = "2026-12-14T00:00:00Z"
+#
+# [[pack.upstream]]
+# name = "mdn-content-7e96a92b.tar.gz"
+# url = "https://codeload.github.com/mdn/content/tar.gz/7e96a92b2cc0e21df7df4e8b76d2fcffed9f98bf"
+# sha256 = "e51ec75a04104fec72d2ceb6d545ae133f3819c9c0b2e8d2bbf8c0902da8bd1a"
+# size = 59977240
+#
+# [pack.release]
+# state = "pending"
+#
+# TODO wiktionary-en (owner decision pending, no entry): its only wiktextract source is the
+# kaikki.org raw-wiktextract-data.jsonl.gz, which is mutable and has no dated copy, so it cannot
+# be pinned by hash. The owner chooses between pinning that file once, mirroring a dated copy,
+# and building from the Wikimedia dumps with wiktextract. Until then no Wiktionary entry exists.

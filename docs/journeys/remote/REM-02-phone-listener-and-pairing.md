@@ -1,0 +1,52 @@
+# REM-02: Phone listener settings and pairing a phone
+
+Persona: user who wants to approve and follow sessions from a phone on their own network or tailnet.
+Goal: enable the phone listener safely, pair a phone with a one-time code, see paired devices, and revoke one.
+Entry state: default (phone listener off: `phone.bind` unset); a phone or a second browser on the same network.
+Preconditions: F-DEV; a terminal for `imperium phone` commands (pairing needs a local session on the computer; there is no pairing button in the desktop app, gap G-3).
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Open the pane | Settings -> "Phone" | Rows "Phone listener address" (`phone.bind`, e.g. 127.0.0.1:7681) and "Allow the phone listener on the network" (`phone.allow_lan`); no pair button, no device list |
+| 2 | Set the address | Type `127.0.0.1:7681`, Tab | Saved; warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
+| 3 | Restart | "Restart now" | Daemon restarts; the app reconnects |
+| 4 | Pair | Terminal: `imperium phone pair` | Prints an eight-digit code valid two minutes (and a pairing URI and the TLS fingerprint when the network listener is on) |
+| 5 | On the phone | Open the phone page at `/`, enter the code | Phone shows approvals, activity and running sessions; a one-time code is spent |
+| 6 | Approve from the phone | Trigger a permission request on the desktop (SES-04) | The phone shows Approve and Decline; answering resolves it on the desktop too |
+| 7 | List and revoke | `imperium phone devices`, `imperium phone revoke <id>` | The device disappears; its token can no longer connect |
+| 8 | Network listener | Turn on "Allow the phone listener on the network" and use a non-loopback address | Restart; the listener serves HTTPS/WSS with a self-signed certificate; pairing prints the fingerprint to compare on the phone |
+| 9 | Refuse risky values | Set a non-loopback `phone.bind` with the network switch off | Save refuses with the daemon message (loopback only unless allowed) |
+
+Settings in this journey
+
+| Key | Row label | Control | Values | Who may set |
+| --- | --- | --- | --- | --- |
+| `phone.bind` | Phone listener address | text | Address and port to serve paired phones on, such as 127.0.0.1:7681; empty is off. Only loopback addresses are accepted unless the next setting allows more: reach it from a phone through an encrypting proxy such as tailscale serve. | user only |
+| `phone.allow_lan` | Allow the phone listener on the network | toggle | Lets the phone address be one that other computers can reach, and makes the listener serve HTTPS with a self-signed certificate. Risky on a shared network: the phone must accept the certificate warning, so compare the fingerprint imperium phone pair prints before you do. | user only |
+
+Success criteria
+
+- A paired phone can approve and decline but not read files or run terminals (scoped); revocation is immediate; after daemon restart paired devices persist.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 4 | Code expired / wrong 5 times | Pairing refused; run `imperium phone pair` again |
+| 4 | `--remote` over SSH | Refused: pairing needs a local session |
+| 5 | Host header is a name not an IP | Error 421 from the listener |
+| 8 | Certificate regenerated (`--new-certificate`) | All paired phones must re-pair |
+| 2 | Setting made from the browser preview | Fails (user-only; S-01) |
+| 1 | Daemon not connected | "Connect to imperium-core to change these settings." |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 1-3 | Settings row protocol (README SRP) | as SRP | as SRP | as SRP |
+| 5 | The phone page is a separate client; its own a11y is out of this desktop walk (record a pointer) | n/a | n/a | n/a |
+
+Variants
+
+- 560px for the Settings page; light/dark.
+
+What changed
+
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Gap G-3 recorded (no pairing or device list in the desktop UI).
