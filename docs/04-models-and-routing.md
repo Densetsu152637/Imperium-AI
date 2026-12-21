@@ -2127,7 +2127,11 @@ permissions as before.
   row would have won without the deadline and the hosted row has a price above zero; otherwise
   it says "the deadline passed over local models; this task runs on hosted model <m>". An agent file's
   `model:` (and `inherit`) is the user's choice, so it is kept when it would miss the deadline,
-  with a notice; only a model named in the call is exempt without one. The weights
+  with a notice; only a model named in the call is exempt without one. An agent file's `tier:`
+  (economy, specialist, frontier), or with no `tier:` a Claude alias `model:` (haiku, sonnet,
+  opus), is a tier floor, not a model: routing picks the best available model of that tier, the
+  deadline applies as for any task, and when none fits the task is routed normally with a
+  notice. The weights
   `routing.score_mtok` and `routing.wait_usd_per_min` must be zero or more; a negative or
   non-finite value is refused when the settings load.
 

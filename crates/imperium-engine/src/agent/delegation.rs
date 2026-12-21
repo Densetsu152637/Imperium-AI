@@ -235,8 +235,44 @@ impl Agent {
             (None, Some(model)) => Some(model),
             _ => None,
         };
+        // The file's `tier` (economy, specialist, frontier) wins over its `model`; a call's model
+        // overrides both. A tier this build does not know is told, and the model is used.
+        let mut file_notes = Vec::new();
+        let file_tier = match (
+            &args.model,
+            named_def.as_ref().and_then(|def| def.tier.as_deref()),
+        ) {
+            (None, Some(text)) => match parse_file_tier(text) {
+                Some(tier) => Some(tier),
+                None => {
+                    file_notes.push(format!(
+                        "the agent {} has the tier {text:?}, which is not economy, specialist or \
+                         frontier, so its model (if any) was used",
+                        named_def.as_ref().map_or("", |def| def.name.as_str())
+                    ));
+                    None
+                }
+            },
+            _ => None,
+        };
+        let file_model = file_model.filter(|_| file_tier.is_none());
         let inherit_model = file_model == Some("inherit");
         let file_model = file_model.filter(|_| !inherit_model);
+        // A Claude tier alias (`haiku`, `sonnet`, `opus`, or a `claude-` id of one) in a file with
+        // no `tier` names a tier of Imperium's own, not a model, unless the model table has a row
+        // of exactly that name.
+        let alias_tier = file_tier.or_else(|| {
+            file_model
+                .filter(|wanted| {
+                    !self
+                        .shared
+                        .catalog
+                        .iter()
+                        .any(|row| row.id == *wanted || row.model.spec == *wanted)
+                })
+                .and_then(claude_alias_tier)
+        });
+        let file_model = file_model.filter(|_| alias_tier.is_none());
         let session_id = self.shared.session_id.clone();
         let request_by = |named, deadline_s| {
             task_request(
@@ -278,7 +314,6 @@ impl Agent {
         } else {
             Tier::Basic
         };
-        let mut file_notes = Vec::new();
         // The agent file's model (or the session's, for `inherit`) is kept when it would miss
         // the deadline, since the user chose it; the delegator is told.
         let deadline_note = |spec: &str, agent: &str, notes: &mut Vec<String>| {
@@ -319,6 +354,27 @@ impl Agent {
                          this task requires (its tier, location or capabilities), so the task \
                          was routed normally",
                         def.name
+                    ));
+                }
+            } else if let Some(alias) = alias_tier {
+                // The alias is a preference for a tier: the best model of at least that tier that
+                // the task's call and rules allow, else normal routing (already in `routed`).
+                let tiered = crate::model::route_noted_floor(
+                    &self.shared.catalog,
+                    &self.shared.routing,
+                    &self.model,
+                    request(None),
+                    floor.max(alias),
+                    self.shared.local.as_deref(),
+                );
+                if !tiered.fell_back && location_ok(tiered.model.local) {
+                    routed = tiered;
+                } else {
+                    file_notes.push(format!(
+                        "the agent {} asks for the {} tier, and no model of it is available that meets what \
+                         this task requires, so the task was routed normally",
+                        def.name,
+                        alias.as_str()
                     ));
                 }
             } else if let Some(wanted) = file_model {
@@ -1501,6 +1557,35 @@ pub(super) struct Retry {
     pub(super) labelled: u32,
 }
 
+/// The tier a file's `tier` field names: `economy`, `specialist` or `frontier` (any case).
+fn parse_file_tier(text: &str) -> Option<Tier> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "economy" => Some(Tier::Basic),
+        "specialist" => Some(Tier::Standard),
+        "frontier" => Some(Tier::Frontier),
+        _ => None,
+    }
+}
+
+/// The tier of Imperium's own that a Claude model alias stands for: `haiku`, `sonnet` and `opus`
+/// or a `claude-` id with one of them in its name, current or legacy (any case). `None` for any
+/// other name.
+fn claude_alias_tier(name: &str) -> Option<Tier> {
+    let lower = name.trim().to_ascii_lowercase();
+    let family = |word: &str| match word {
+        "haiku" => Some(Tier::Basic),
+        "sonnet" => Some(Tier::Standard),
+        "opus" => Some(Tier::Frontier),
+        _ => None,
+    };
+    match lower.strip_prefix("claude-") {
+        None => family(&lower),
+        // `claude-sonnet-4-5`, and the older `claude-3-5-sonnet-20241022`: the first segment
+        // that names a family decides.
+        Some(rest) => rest.split(['-', '@', '[']).find_map(family),
+    }
+}
+
 /// What a delegating call asks routing for.
 fn task_request<'a>(
     named: Option<&'a str>,
@@ -2408,5 +2493,38 @@ mod label_tests {
         // A hosted model (nothing planned) keeps its table value.
         assert_eq!(local_first_window(Some(200_000), None), Some(200_000));
         assert_eq!(local_first_window(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn claude_aliases_map_to_tiers_in_any_case() {
+        assert_eq!(claude_alias_tier("haiku"), Some(Tier::Basic));
+        assert_eq!(claude_alias_tier("Sonnet"), Some(Tier::Standard));
+        assert_eq!(claude_alias_tier("OPUS"), Some(Tier::Frontier));
+        assert_eq!(claude_alias_tier("claude-haiku-4-5"), Some(Tier::Basic));
+        assert_eq!(claude_alias_tier("Claude-Sonnet-4-5"), Some(Tier::Standard));
+        assert_eq!(claude_alias_tier("claude-opus"), Some(Tier::Frontier));
+        assert_eq!(
+            claude_alias_tier("claude-3-haiku-20240307"),
+            Some(Tier::Basic)
+        );
+        assert_eq!(
+            claude_alias_tier("Claude-3-5-Sonnet-20241022"),
+            Some(Tier::Standard)
+        );
+        assert_eq!(
+            claude_alias_tier("claude-3-opus-latest"),
+            Some(Tier::Frontier)
+        );
+        assert_eq!(claude_alias_tier("claude-3-sonnetish"), None);
+        assert_eq!(claude_alias_tier("claude-instant-1"), None);
+        assert_eq!(claude_alias_tier("sonnet-4-5"), None);
+        assert_eq!(claude_alias_tier("sonnetish"), None);
+        assert_eq!(claude_alias_tier("inherit"), None);
+        assert_eq!(claude_alias_tier("qwen:7b"), None);
     }
 }
