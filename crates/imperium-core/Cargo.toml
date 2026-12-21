@@ -72,7 +72,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(unix)'.dependencies]
 # The account's shell for terminals (`terminal/shell.rs`), through nix's safe `getpwuid`.
-nix = { version = "0.32.0", default-features = false, features = ["user"] }
+nix = { version = "0.31.3", default-features = false, features = ["user"] }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # `O_NOFOLLOW` for the plugin content hash (`plugin_records.rs`) on the other Unix targets.
