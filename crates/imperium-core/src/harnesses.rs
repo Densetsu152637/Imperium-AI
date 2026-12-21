@@ -1407,6 +1407,7 @@ impl HarnessBase {
                 local: false,
                 structured: imperium_engine::ratio::lang::frame::Structured::None,
                 logprobs: false,
+                thinking_cap: false,
             },
             limits: limits(&settings.ratio.limits),
         }

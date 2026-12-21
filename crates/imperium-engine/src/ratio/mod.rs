@@ -27,12 +27,15 @@
 //! (`model.chat` offers the agent's tools and returns the model's calls; `tools.dispatch`,
 //! `tools.dispatch_all` and `tools.refuse` answer them, each result paired with its call).
 //!
+//! Host API 8 keeps backend thinking caps advisory and declines Ratio-defined tools.
+//! Imperium's harnesses grant no commitment keys until the host has a commitment store.
+//!
 //! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
 //! every asynchronous call runs as a task on Imperium's runtime and the returned future only
 //! awaits it.
 
 // The host this module is written for (Ratio chapter 10, "Versions").
-const _: () = assert!(::ratio::HOST_API_VERSION == 5);
+const _: () = assert!(::ratio::HOST_API_VERSION == 8);
 
 mod approvals;
 mod call;

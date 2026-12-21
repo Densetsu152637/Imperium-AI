@@ -194,6 +194,7 @@ fn harness(program: Program) -> Arc<Harness> {
             local: false,
             structured: ratio::host::Structured::None,
             logprobs: false,
+            thinking_cap: false,
         },
         watch: None,
         keys: Keys::derive(&[7; 32]),

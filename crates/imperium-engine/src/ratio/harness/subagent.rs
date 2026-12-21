@@ -1,5 +1,7 @@
 //! Starting a subagent's harness: who names it, and the authority it may have.
 
+use ::ratio::interp::commitments::{CommitmentCaps, KeySet};
+
 use super::*;
 
 /// Who names a subagent's harness, which decides what it may name.
@@ -74,6 +76,10 @@ pub fn scope_meet(a: &Scope, b: &Scope) -> Scope {
         (Some(x), Some(y)) => Some(x.min(y)),
         (x, y) => x.or(y),
     };
+    let keys_in_both = |a: &KeySet, b: &KeySet| match (a, b) {
+        (KeySet::All, keys) | (keys, KeySet::All) => keys.clone(),
+        (KeySet::Keys(a), KeySet::Keys(b)) => KeySet::of(a.intersection(b).cloned()),
+    };
     Scope {
         tools: a.tools.meet(&b.tools),
         mode: a.mode.meet(b.mode),
@@ -89,6 +95,10 @@ pub fn scope_meet(a: &Scope, b: &Scope) -> Scope {
         attended: a.attended && b.attended,
         memory_writes: a.memory_writes && b.memory_writes,
         context: a.context,
+        commitments: CommitmentCaps {
+            reads: keys_in_both(&a.commitments.reads, &b.commitments.reads),
+            writes: keys_in_both(&a.commitments.writes, &b.commitments.writes),
+        },
     }
 }
 

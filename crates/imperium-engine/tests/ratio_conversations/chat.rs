@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn unnegotiated_ratio_tools_are_refused_before_the_model_is_called() {
+    let rt = runtime();
+    let client = endpoint(SeamSupport::default());
+    let host = new_host(
+        &rt,
+        vec![entry(
+            "eval:m",
+            client.clone(),
+            Location::Local,
+            card(Structured::None, false, true),
+        )],
+    );
+    assert!(!host.offers_ratio_tools());
+    append_turn(&host, "Use a tool.");
+    let mut request = chat_request();
+    request.ratio_tools.push(ratio::host::RatioTool {
+        name: Arc::from("ratio__example__inspect"),
+        description: Arc::from("Inspect the example"),
+        parameters: Arc::from(r#"{"type":"object","additionalProperties":false}"#),
+    });
+    assert!(matches!(
+        chat(&host, "turn", 1, request),
+        Err(HostError::Unsupported { .. })
+    ));
+    assert!(client.calls().is_empty());
+}
+
+#[test]
 fn chat_sends_the_engines_prompt_and_the_conversation_and_appends_the_reply() {
     let rt = runtime();
     let client = endpoint(SeamSupport::default());
