@@ -119,7 +119,9 @@ fn a_child_widened_in_any_dimension_fails_the_check() {
         (Dimension::Location, |s| s.location = Location::Any),
         (Dimension::Sees, |s| s.sees = Sees::ALL),
         (Dimension::Sees, |s| s.commitments.reads = KeySet::All),
-        (Dimension::Commitments, |s| s.commitments.writes = KeySet::All),
+        (Dimension::Commitments, |s| {
+            s.commitments.writes = KeySet::All
+        }),
         (Dimension::Depth, |s| s.depth -= 1),
         (Dimension::Width, |s| s.width += 1),
         (Dimension::Heap, |s| s.heap = None),
