@@ -22,6 +22,15 @@
   background-image: var(--backdrop);
 }
 
+/* The desktop draws the gradients once into a picture and paints that instead, as an inline
+   background-image over this rule (apps/desktop src/app/backdrop): WebKit repaints every layer
+   of a gradient stack on the processor whenever a pane scrolls over it. The picture fills the
+   box as the gradients do, and is stretched for the moment a resize takes to settle. */
+.app {
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+}
+
 /* Native glass (data-native="on": the window itself is Acrylic, Mica or vibrancy): nothing opaque
    is painted under the backdrop, whose ground is thinned by --backing-alpha (tokens.css), so the
    blurred desktop shows through it, then through the lights and the panes. The ground is never
