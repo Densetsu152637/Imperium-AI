@@ -114,13 +114,44 @@ pub(crate) fn sections(document: &str) -> Vec<Section> {
         .collect()
 }
 
+/// Whether the heading is in a selected section, including a descendant of it.
+pub(crate) fn section_within(
+    document: &str,
+    requested: &str,
+    select: impl Fn(&str) -> bool,
+) -> bool {
+    let lines: Vec<&str> = document.lines().collect();
+    let sections = spans(&lines);
+    let Some((start, ..)) = sections
+        .iter()
+        .find(|(.., heading)| anchor(heading) == requested)
+    else {
+        return false;
+    };
+    sections
+        .iter()
+        .any(|(lower, upper, _, heading)| lower <= start && start < upper && select(heading))
+}
+
 /// `document` without the sections `drop` picks (below the title), each replaced by a line
 /// saying it was left out. A dropped section takes its subsections with it.
 pub(crate) fn redact(document: &str, drop: impl Fn(&Section) -> bool) -> String {
+    redact_sections(document, 2, drop, |heading| {
+        format!("(The section \"{heading}\" is for the root agent only and is left out.)")
+    })
+}
+
+/// Removes the selected sections, along with all descendants, and records why.
+pub(crate) fn redact_sections(
+    document: &str,
+    minimum_level: usize,
+    drop: impl Fn(&Section) -> bool,
+    note: impl Fn(&str) -> String,
+) -> String {
     let lines: Vec<&str> = document.lines().collect();
     let mut cut: Vec<(usize, usize, String)> = Vec::new();
     for (start, end, level, heading) in spans(&lines) {
-        if level < 2 || cut.iter().any(|(s, e, _)| *s <= start && start < *e) {
+        if level < minimum_level || cut.iter().any(|(s, e, _)| *s <= start && start < *e) {
             continue;
         }
         let section = Section {
@@ -140,9 +171,7 @@ pub(crate) fn redact(document: &str, drop: impl Fn(&Section) -> bool) -> String 
     let mut index = 0;
     while index < lines.len() {
         if let Some((_, end, heading)) = cut.iter().find(|(start, _, _)| *start == index) {
-            out.push(format!(
-                "(The section \"{heading}\" is for the root agent only and is left out.)"
-            ));
+            out.push(note(heading));
             out.push(String::new());
             index = *end;
         } else {

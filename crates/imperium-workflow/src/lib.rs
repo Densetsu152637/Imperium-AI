@@ -7,6 +7,7 @@
 
 mod docs;
 pub mod imports;
+mod lane;
 pub mod pack;
 pub mod personality;
 mod text;
@@ -189,6 +190,8 @@ pub enum LoadError {
     Io(String, std::io::Error),
     #[error("{0} is for the root agent only ({1}), so it is not served to this role")]
     RootOnly(String, &'static str),
+    #[error("{0} is for the Claude lane only, so it is withheld in Imperium")]
+    ClaudeOnly(String),
     #[error("no workflow pack has a skill named {0}")]
     UnknownSkill(String),
     #[error("{0} is a skill, and this session has no skill loader for workflow packs")]
@@ -270,13 +273,9 @@ impl ContextIndex {
         })
     }
 
-    /// Why a file tool does not read the file at `path` for an agent in `role`: a workflow pack
-    /// holds it, and all or part of it is for the root agent only, which `context_load` would
-    /// withhold. `None` for the root, and for a file outside every pack.
+    /// Why a file tool refuses a workflow pack file in whole or in part for this role.
+    /// The host lane applies to every role.
     pub fn withheld_file(&self, role: &str, path: &Path) -> Option<String> {
-        if role == ROOT {
-            return None;
-        }
         let file = std::fs::canonicalize(path).ok()?;
         for pack in &self.packs {
             let Ok(root) = std::fs::canonicalize(&pack.root) else {
@@ -287,6 +286,18 @@ impl ContextIndex {
             };
             let relative = slashed(inside);
             let text = std::fs::read_to_string(&file).ok();
+            if text
+                .as_deref()
+                .is_some_and(|text| lane::claude_file(text) || lane::redact(text) != text)
+            {
+                return Some(format!(
+                    "{} contains workflow instructions for the Claude lane only; use context_load to read the available sections",
+                    imports::display_path(path)
+                ));
+            }
+            if role == ROOT {
+                continue;
+            }
             let why = pack
                 .root_only(&relative, text.as_deref())
                 .map(str::to_string)
@@ -366,11 +377,15 @@ impl ContextIndex {
             return;
         }
         // A reference that does not load (a stale index entry) is never required.
-        let Some(text) = self.estimate(&reference) else {
-            if !manifest.skipped.contains(&reference) {
-                manifest.skipped.push(reference);
+        let text = match self.estimate(&manifest.role, &reference) {
+            Ok(text) => text,
+            Err(LoadError::ClaudeOnly(_) | LoadError::RootOnly(..)) => return,
+            Err(_) => {
+                if !manifest.skipped.contains(&reference) {
+                    manifest.skipped.push(reference);
+                }
+                return;
             }
-            return;
         };
         let tokens = text::tokens(&text);
         manifest.items.push(Item {
@@ -459,10 +474,29 @@ impl ContextIndex {
     pub fn serve_pack_agent(&self, path: &Path, definition: &str) -> Result<String, String> {
         for pack in &self.packs {
             if let Some(relative) = pack_relative(&pack.root, path) {
-                return Ok(pack.serve_links(&relative, definition));
+                if lane::claude_file(definition) {
+                    return Err(lane::CLAUDE_ONLY.into());
+                }
+                return Ok(serve(pack, "leaf", &relative, definition));
             }
         }
         Err("agent definition is outside its workflow pack".into())
+    }
+
+    /// Filters an instruction file when it belongs to a registered workflow pack.
+    /// Project instructions are returned verbatim.
+    pub fn filter_instruction(
+        &self,
+        role: &str,
+        path: &Path,
+        text: &str,
+    ) -> Result<String, String> {
+        for pack in &self.packs {
+            if let Some(relative) = pack_relative(&pack.root, path) {
+                return serve_instruction(pack, role, &relative, text);
+            }
+        }
+        Ok(text.to_string())
     }
 
     /// The folder instruction files are read in when the agent explores: the project's.
@@ -559,26 +593,29 @@ impl ContextIndex {
                 .map(|name| root.join(name))
                 .collect();
             let filter = |imported: &Path, text: &str| match pack {
-                Some(pack) => {
-                    let text = if role == ROOT {
-                        text.to_string()
-                    } else {
-                        withhold(pack, imported, text)?
-                    };
-                    Ok(match pack_relative(&pack.root, imported) {
-                        Some(base) => pack.serve_links(&base, &text),
-                        None => text,
-                    })
-                }
-                None => Ok(text.to_string()),
+                Some(pack) => match pack_relative(&pack.root, imported) {
+                    Some(base) => serve_instruction(pack, role, &base, text),
+                    None if role != ROOT && text::root_file(text) => {
+                        Err("it is for the root agent only".into())
+                    }
+                    None if role != ROOT => self.filter_instruction(
+                        role,
+                        imported,
+                        &text::redact(text, text::root_section),
+                    ),
+                    None => self.filter_instruction(role, imported, text),
+                },
+                None => self.filter_instruction(role, imported, text),
             };
+            let mut allowed = vec![root.clone()];
+            if pack.is_none() {
+                allowed.extend(self.packs.iter().map(|pack| pack.root.clone()));
+            }
             let policy = imports::Policy {
-                allowed: vec![root.clone()],
+                allowed,
                 trusted,
                 skip: served,
-                // Another role than the root is not served, through an import, what it would be
-                // refused by name.
-                filter: pack.is_some().then_some(imports::Filter(&filter)),
+                filter: Some(imports::Filter(&filter)),
                 ..imports::Policy::default()
             };
             if let Some(pack) = pack
@@ -587,6 +624,11 @@ impl ContextIndex {
                 && let Some(why) = pack.root_only(path, Some(&text))
             {
                 return Err(LoadError::RootOnly(reference.into(), why));
+            }
+            if let Some(pack_text) = pack.and_then(|pack| pack.read_target(path))
+                && lane::claude_file(&pack_text)
+            {
+                return Err(LoadError::ClaudeOnly(reference.into()));
             }
             let text = imports::expand(&file, &policy)
                 .map(|expanded| expanded.text)
@@ -606,6 +648,9 @@ impl ContextIndex {
         let text = std::fs::read_to_string(&file)
             .map_err(|error| LoadError::Io(reference.into(), error))?;
         if let Some(pack) = pack {
+            if lane::denied(&text, anchor) {
+                return Err(LoadError::ClaudeOnly(reference.into()));
+            }
             if role != ROOT
                 && let Some(why) = pack.root_only(&judged, Some(&text))
             {
@@ -651,17 +696,26 @@ impl ContextIndex {
             .find(|pack| pack.skill_named(name).is_some())
             .ok_or_else(|| LoadError::UnknownSkill(name.into()))?;
         let key = format!("{SKILL}:{base}");
-        if role != ROOT {
-            let text = pack.read_target(&key);
-            if let Some(why) = pack.root_only(&format!("{SKILL}:{rest}"), text.as_deref()) {
-                return Err(LoadError::RootOnly(reference.into(), why));
-            }
+        let original = pack.read_target(&key);
+        if original
+            .as_deref()
+            .is_some_and(|text| lane::denied(text, anchor))
+        {
+            return Err(LoadError::ClaudeOnly(reference.into()));
+        }
+        if role != ROOT
+            && let Some(why) = pack.root_only(&format!("{SKILL}:{rest}"), original.as_deref())
+        {
+            return Err(LoadError::RootOnly(reference.into(), why));
         }
         let loader = self
             .skills
             .as_ref()
             .ok_or_else(|| LoadError::NoSkills(reference.into()))?;
         let text = loader(name, file).map_err(|error| LoadError::Skill(reference.into(), error))?;
+        if lane::denied(&text, anchor) {
+            return Err(LoadError::ClaudeOnly(reference.into()));
+        }
         let text = if anchor.is_empty() {
             text
         } else {
@@ -676,27 +730,34 @@ impl ContextIndex {
 
     /// The text of a reference for estimating its size: as [`Self::load`] serves it, or, for a
     /// skill with no loader to serve it, the pack's own copy.
-    fn estimate(&self, reference: &str) -> Option<String> {
-        let skill = match self.load(reference) {
-            Ok(text) => return Some(text),
-            Err(LoadError::NoSkills(skill)) => skill,
-            Err(_) => return None,
+    fn estimate(&self, role: &str, reference: &str) -> Result<String, LoadError> {
+        let error = match self.load_as(role, reference) {
+            Ok(text) => return Ok(text),
+            Err(error @ LoadError::NoSkills(_)) => error,
+            Err(error) => return Err(error),
         };
-        let rest = skill.strip_prefix("skill:")?;
+        self.estimate_pack_skill(role, reference).ok_or(error)
+    }
+
+    fn estimate_pack_skill(&self, role: &str, reference: &str) -> Option<String> {
+        let rest = reference.strip_prefix("skill:")?;
         let (base, anchor) = rest.split_once('#').unwrap_or((rest, ""));
         let name = base.split('/').next().unwrap_or_default();
         let pack = self
             .packs
             .iter()
             .find(|pack| pack.skill_named(name).is_some())?;
-        let text = pack.read_target(&format!("{SKILL}:{base}"))?;
-        if anchor.is_empty() {
-            return Some(text);
-        }
-        text::sections(&text)
-            .into_iter()
-            .find(|section| section.anchor == anchor)
-            .map(|section| section.text)
+        let key = format!("{SKILL}:{base}");
+        let text = pack.read_target(&key)?;
+        let text = if anchor.is_empty() {
+            text
+        } else {
+            text::sections(&text)
+                .into_iter()
+                .find(|section| section.anchor == anchor)?
+                .text
+        };
+        Some(serve(pack, role, &key, &text))
     }
 }
 
@@ -719,35 +780,26 @@ fn slashed(path: &Path) -> String {
         .join("/")
 }
 
-/// What of `file` (canonical), imported by a pack's entry index or its `CLAUDE.md`, a role other
-/// than the root is served: nothing when it is for the root agent only (judged as a reference
-/// to it would be), else its text without its root-only sections.
-fn withhold(pack: &Pack, file: &Path, text: &str) -> Result<String, String> {
-    let inside = std::fs::canonicalize(&pack.root)
-        .ok()
-        .and_then(|root| file.strip_prefix(root).ok().map(slashed));
-    match inside {
-        Some(path) => match pack.root_only(&path, Some(text)) {
-            Some(why) => Err(format!("it is for the root agent only: {why}")),
-            None => Ok(text::redact(text, |section| {
-                pack.root_section_of(&path, section)
-            })),
-        },
-        None if text::root_file(text) => Err("it is for the root agent only".into()),
-        None => Ok(text::redact(text, text::root_section)),
+fn serve_instruction(pack: &Pack, role: &str, path: &str, text: &str) -> Result<String, String> {
+    if lane::claude_file(text) {
+        return Err(format!("it is {}", lane::CLAUDE_ONLY));
     }
+    if role != ROOT
+        && let Some(why) = pack.root_only(path, Some(text))
+    {
+        return Err(format!("it is for the root agent only: {why}"));
+    }
+    Ok(serve(pack, role, path, text))
 }
 
-/// Pack text as `role` is served it: `${CLAUDE_PLUGIN_ROOT}/` (and the pack folder a skill
-/// loader expanded it to) becomes `<pack>:`, so links in it are references; another role than
-/// the root gets it without the sections that are for the root only. `base` is the reference
-/// the text came from, without anchor.
 fn serve(pack: &Pack, role: &str, base: &str, text: &str) -> String {
-    let text = pack.serve_links(base, text);
-    if role == ROOT {
-        return text;
-    }
-    text::redact(&text, |section| pack.root_section_of(base, section))
+    let text = lane::redact(text);
+    let text = if role == ROOT {
+        text
+    } else {
+        text::redact(&text, |section| pack.root_section_of(base, section))
+    };
+    pack.serve_links(base, &text)
 }
 
 #[cfg(test)]

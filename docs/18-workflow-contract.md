@@ -422,6 +422,12 @@ items. It lists all packs' entries before role files and task matches, so a cont
 budget cut preserves the startup instructions first. `context_load` serves each entry
 with its imports.
 
+Imperium withholds workflow pack files marked `Lane: claude` in their metadata and sections
+whose heading ends in `(Claude lane)`, including their subsections. This applies to every
+role and to imports, pack skills, and pack agent definitions. Project `CLAUDE.md` instructions
+still load, with a note when an imported workflow instruction is withheld. For a mixed pack
+file, use `context_load` to read the available sections.
+
 ### Audit
 
 Every manifest and every load is journaled (`context_manifest` and `context_loaded` events),

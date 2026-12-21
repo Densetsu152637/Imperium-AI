@@ -855,3 +855,126 @@ fn an_explicit_host_entry_replaces_the_legacy_companion_and_precedes_role_files(
         }
     }
 }
+
+#[test]
+fn claude_lane_is_withheld_from_every_role_and_import_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = project();
+    let mixed = "# Mixed\n\n## Shared\nvisible rules\n\n## Hidden (Claude lane)\nhidden rules\n\n### Descendant\nhidden nested rules\n\n## Last\nstill visible\n";
+    for (file, contents) in [
+        (
+            "imperium-workflow.toml",
+            "iwc = '1.2'\nname = 'sample'\nskills_prefix = 'test'\n[hosts]\nimperium = 'IMPERIUM.md'\n",
+        ),
+        (
+            "AGENTS.md",
+            "# Core\n\n- [Claude-only trigger](CLAUDE.md)\n- [Secret nested trigger](mixed.md#descendant)\n- [Shared trigger](mixed.md#shared)\n- [Skill trigger](skills/demo/SKILL.md)\n- [Hidden skill](skills/private/SKILL.md)\n",
+        ),
+        ("IMPERIUM.md", "# Host\n@CLAUDE.md\n@mixed.md\n"),
+        (
+            "CLAUDE.md",
+            "# Claude\n\nRole: shared. Lane: claude. Load when: testing.\n\nhidden host rules\n",
+        ),
+        ("mixed.md", mixed),
+        ("agents/demo.md", mixed),
+        (
+            "agents/private.md",
+            "# Private\n\nLane: claude\n\nhidden agent rules",
+        ),
+        ("skills/demo/SKILL.md", mixed),
+        (
+            "skills/private/SKILL.md",
+            "---\nname: private\ndescription: Private\nlane: claude\n---\nhidden skill rules",
+        ),
+    ] {
+        write(root, file, contents);
+    }
+    let original = std::fs::canonicalize(root.join("CLAUDE.md")).unwrap();
+    write(
+        project.path(),
+        "CLAUDE.md",
+        &format!(
+            "# Project\n\nproject rules\n@{}\n",
+            slashed_absolute(&original)
+        ),
+    );
+    let loader_root = root.to_path_buf();
+    let index = ContextIndex::new(vec![Pack::load(root).unwrap()], project.path()).with_skills(
+        Arc::new(move |name, file| {
+            let name = name.strip_prefix("test:").unwrap();
+            std::fs::read_to_string(
+                loader_root
+                    .join("skills")
+                    .join(name)
+                    .join(file.unwrap_or("SKILL.md")),
+            )
+            .map_err(|err| err.to_string())
+        }),
+    );
+    for role in ["root", "leaf", "critic"] {
+        let manifest = index.resolve(role, "Claude-only secret nested shared skill trigger");
+        let refs = references(&manifest);
+        assert!(refs.contains(&"sample:IMPERIUM.md"), "{role}: {refs:?}");
+        assert!(refs.contains(&"project:CLAUDE.md"), "{role}: {refs:?}");
+        assert!(refs.contains(&"sample:mixed.md#shared"), "{role}: {refs:?}");
+        assert!(refs.contains(&"skill:test:demo"), "{role}: {refs:?}");
+        for reference in [
+            "sample:CLAUDE.md",
+            "sample:mixed.md#descendant",
+            "skill:test:private",
+        ] {
+            assert!(!refs.contains(&reference), "{role}: {refs:?}");
+            assert!(!manifest.skipped.iter().any(|item| item == reference));
+            assert!(
+                matches!(
+                    index.load_as(role, reference),
+                    Err(LoadError::ClaudeOnly(_))
+                ),
+                "{role}: {reference}"
+            );
+        }
+        assert!(matches!(
+            index.load_as(role, "skill:test:demo#descendant"),
+            Err(LoadError::ClaudeOnly(_))
+        ));
+        for file in [
+            "CLAUDE.md",
+            "mixed.md",
+            "skills/demo/SKILL.md",
+            "agents/demo.md",
+        ] {
+            let why = index.withheld_file(role, &root.join(file)).unwrap();
+            assert!(why.contains("Claude lane"), "{role}: {why}");
+        }
+        for reference in [
+            "sample:IMPERIUM.md",
+            "sample:mixed.md",
+            "skill:test:demo",
+            "project:CLAUDE.md",
+        ] {
+            let served = index.load_as(role, reference).unwrap();
+            assert!(
+                !served.contains("hidden host rules") && !served.contains("hidden nested rules"),
+                "{role}: {served}"
+            );
+            assert!(served.contains("Claude lane"), "{role}: {served}");
+        }
+    }
+    let body = index
+        .serve_pack_agent(&root.join("agents/demo.md"), mixed)
+        .unwrap();
+    assert!(body.contains("visible rules"));
+    assert!(!body.contains("hidden nested rules"));
+    let file = root.join("agents/private.md");
+    assert!(
+        index
+            .serve_pack_agent(&file, &std::fs::read_to_string(&file).unwrap())
+            .is_err()
+    );
+}
+
+fn slashed_absolute(path: &Path) -> String {
+    let shown = imports::display_path(path).replace('\\', "/");
+    shown.replace(' ', "\\ ")
+}

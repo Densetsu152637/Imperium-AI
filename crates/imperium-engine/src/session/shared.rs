@@ -372,7 +372,15 @@ impl Shared {
         // A skill the user invokes by name (`/<skill>`) comes before an MCP server's prompt
         // (`/mcp__<server>__<prompt>`), and both before a command file of the same name, as in
         // Claude Code.
-        let invoked = match crate::skill_invocation::invoked(&self.extensions.skills, &text) {
+        let load = |skill: &imperium_extensions::Skill| {
+            crate::skill_invocation::load(
+                self.context.as_deref(),
+                imperium_workflow::ROOT,
+                skill,
+                None,
+            )
+        };
+        let invoked = match crate::skill_invocation::invoked(&self.extensions.skills, &text, load) {
             Some(Ok(invoked)) => Some(invoked),
             Some(Err(error)) => {
                 notice(error);
