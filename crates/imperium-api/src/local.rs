@@ -234,6 +234,17 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn planned_context(&self, _model: &str) -> Option<u64> {
         None
     }
+    /// Tokens of reply a call on the model is reserved: its reply cap
+    /// (`runtime.llamacpp.max_output_tokens` or the model's own), or what an uncapped reply is
+    /// assumed to need; `None` when unknown. Mid-turn compaction leaves this much free.
+    fn reply_reserve(&self, _model: &str) -> Option<u64> {
+        None
+    }
+    /// How many calls the model serves at once (its `--parallel` slots), from its planned or
+    /// loaded launch settings, without loading it; `None` when unknown.
+    fn slots(&self, _model: &str) -> Option<u32> {
+        None
+    }
     /// Whether the model can reason (its chat template has a thinking switch, think tags or an
     /// effort variable, or its settings say so), so a session's effort is sent with its calls;
     /// `None` when the runtime cannot tell.

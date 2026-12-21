@@ -95,8 +95,8 @@ export const J4: Journey = {
 
 /**
  * J5. Permissions: Allow once, Always this command, Deny; then answer one from the Approvals
- * panel. End: each request shows its decision. Today a request shows "Answered" once decided,
- * not the decision (a known gap), and an approval leaves its list.
+ * panel. End: each request shows its decision (Allowed, Allowed for this session, Denied), and an
+ * approval leaves its list.
  */
 export const J5: Journey = {
   id: "J5",
@@ -117,16 +117,16 @@ export const J5: Journey = {
     const request = (summary: string) => session.getByRole("group", { name: "Permission request" }).filter({ hasText: summary });
     live.ask(1, "run_command", "cargo test");
     await request("cargo test").getByRole("button", { name: "Allow", exact: true }).click();
-    await expect(request("cargo test").getByText("Answered")).toBeVisible();
+    await expect(request("cargo test").getByText("Allowed", { exact: true })).toBeVisible();
 
     live.ask(2, "run_command", "cargo fmt");
     await request("cargo fmt").getByRole("button", { name: "More ways to allow" }).click();
     await page.getByRole("menuitem", { name: "Always this command, this session" }).click();
-    await expect(request("cargo fmt").getByText("Answered")).toBeVisible();
+    await expect(request("cargo fmt").getByText("Allowed for this session", { exact: true })).toBeVisible();
 
     live.ask(3, "run_command", "rm -rf target");
     await request("rm -rf target").getByRole("button", { name: "Deny" }).click();
-    await expect(request("rm -rf target").getByText("Answered")).toBeVisible();
+    await expect(request("rm -rf target").getByText("Denied", { exact: true })).toBeVisible();
     await expect.poll(() => [...live.decisions]).toEqual([
       [1, "allow"],
       [2, "allow_for_session"],
@@ -140,8 +140,10 @@ export const J5: Journey = {
     await approvals.getByRole("button", { name: "Allow", exact: true }).click();
     await expect.poll(() => answered).toEqual([{ id: 9, approve: true }]);
     await expect(approvals.getByText("Push fix/parser to origin")).toHaveCount(0);
-    await expect(session.getByRole("group", { name: "Permission request" }).getByText("Answered")).toHaveCount(3);
-    await knownGap(KNOWN_GAPS.decisionShown, () => expect(request("rm -rf target")).toContainText(/Denied/i, { timeout: 1_000 }));
+    // Each answered request keeps its own decision; none offers its buttons again.
+    await expect(session.getByRole("group", { name: "Permission request" }).getByRole("button", { name: "Allow", exact: true })).toHaveCount(0);
+    await expect(request("rm -rf target")).toContainText("Denied");
+    await expect(request("cargo test")).not.toContainText("Answered");
   },
 };
 

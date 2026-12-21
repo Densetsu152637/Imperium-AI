@@ -46,8 +46,8 @@ reviews, are in [22, UI design principles](22-ui-design-principles.md).
 - Display settings: UI scale, prose and code text scale, density, and line length. They are
   stored per viewer in local storage for now and move into the daemon's configuration with
   the settings UI.
-- Light and dark themes follow the system: navy glass panes over the app's own backdrop (dark,
-  Imperium Navy) and white panes over an ice one (light, Imperium Ice), quiet hairline borders and
+- Light and dark themes follow the system: glass panes over the app's own backdrop, in a
+  palette chosen per theme (dark: Navy by default; light: Lilac by default), quiet hairline borders and
   one accent (white by default), with the chrome finish kept to the wordmark.
   Side columns are plain panels; the conversation is a centred column with the user's turns
   as pills on the right.
@@ -503,7 +503,14 @@ panel headers, sheets, the panel editor, the connect screen), `sidebar.css`, `pa
 buttons, fields, the select trigger, switches, checkboxes, tabs, badges, chips, notices, empty and
 loading states, status dots) and `forced-colors.css`. The order matters: rules of equal specificity
 are decided by it, so `primitives.css` and `forced-colors.css` stay last, and a rule that must
-beat or lose to one in another file is placed to keep that order. Only `tokens.css` sets custom
+beat or lose to one in another file is placed to keep that order. Three of these are only ordered lists of their parts, so that no stylesheet is long and a rule has
+one obvious home: `tokens.css` (`packages/ui/src/styles/tokens/`: `base`, `palettes-dark`,
+`palettes-light`, `transparency`, `accents-dark`, `accents-light`), `shell.css` (`styles/shell/`:
+`titlebar`, `columns`, `connection`, `panel-window`, `editor`, `sheets`) and `session.css`
+(`styles/session/`: `frame`, `transcript`, `tools`, `waiting`, `composer`, `drawer`, `agents`,
+`header`, `prose`, `push-to-talk`, `attachments`, `mentions`, `branches`, `comments`). The order
+inside each list is the cascade order and is kept; a new rule goes in the part it belongs to.
+Only `tokens.css` (with its parts) sets custom
 properties on the root; a rule may still set its own local ones (`--tile` on a project icon,
 `--ctx-color` on a context segment, `--switch-pad` on a switch). `models/modelConfig.css` belongs to
 the model configuration dialog, which imports it before `styles/index.css` loads.
@@ -944,13 +951,33 @@ Appearance → UI scale zooms everything. Spacing, row and control heights also 
 
 `--panel`, `--fg`, `--muted`, `--space` and `--radius` are the names UI mods read
 ([06](06-extensibility.md#ui-mods)); they keep their meaning for good. No other alias remains.
-The title-bar wordmark is the one gradient on a component (`--wordmark`). `--bg` is `#070d1c`
-(dark) and `#edf1f8` (light); the loading screen, `shared/boot.ts`, `main.rs` and
-`tauri.conf.json` repeat it (`test/boot.test.ts`). The surface tokens (`--bg`, `--surface`,
+The title-bar wordmark is the one gradient on a component (`--wordmark`). `--bg` is `#040813`
+(dark, Navy) and `#f1edfa` (light, Lilac), and each other palette has its own (`settings/palettes.ts`);
+the loading screen (`boot.css`), `main.rs` and, for the default dark one, `tauri.conf.json` repeat
+them (`test/boot.test.ts`). The surface tokens (`--bg`, `--surface`,
 `--surface-raised`, `--surface-sunken`, `--surface-overlay`, `--code-bg`) are opaque, because mod
 frames, the native window and every `color-mix` read them.
 
-**Colours and state (implemented):** dark is *Imperium Navy* and light is *Imperium Ice*. A row
+**Palettes (implemented):** each theme has several palettes, chosen in Settings → Appearance
+(*Dark palette*, *Light palette*; one picker a theme, because *System* may show either). Dark:
+Navy (the default), Aubergine, Deep teal and Ember. Light: Lilac (the default), Peach and Mint; no
+light palette is blue, so light is not dark turned pale. A palette is one token set in `tokens.css`:
+the opaque surfaces, the backdrop with its glows, the glass tints, the link, the wordmark and, in
+light, the text, borders, state layers and the ink the white accent inverts to. The default of each
+theme is the theme's own block; the others are `:root:where([data-dark="…"])` and
+`:root[data-theme="light"]:where([data-light="…"])`, so they weigh what the theme does and reduced
+transparency and the coloured accents still win. `settings.ts` sets `data-dark` and `data-light`
+on the root (both, always) from the settings `darkPalette` and `lightPalette`; a document without
+them, or naming a palette this version does not have, gets the defaults (`palettesOf`). The choice
+applies at once. For the next start it is remembered beside the theme (`imperium.palette.dark` and
+`imperium.palette.light` in local storage): `boot.js` sets the two attributes before the first
+paint, `boot.css` has each palette's `--bg`, and `main.rs` reads the saved palette for the native
+window's background, so no other colour shows first. The picker's swatches are pictures of each
+palette's glow over its ground (`palettePreview`). The names, labels and `--bg` values are in
+`settings/palettes.ts`; `test/tokenContrast.test.ts` runs every contrast check on every palette, and
+`test/boot.test.ts` holds the copies together.
+
+**Colours and state (implemented):** A row
 under the pointer, with keyboard focus, or pressed paints a state layer, `--state-hover`,
 `--state-focus` or `--state-press` (8, 10 and 12 % of white in dark; 6, 8 and 10 % of navy in
 light); `--surface-hover` and `--surface-active` are the hover and press layers under their old
@@ -981,6 +1008,78 @@ a gradient, every stop between `--backdrop-lo` and `--backdrop-hi`), and its chr
 it. `packages/ui/src/styles/glass.css` is the whole list of what is glass, in four tiers; a
 surface it does not name stays on its opaque token.
 
+**The backdrop is painted as one picture.** WebKit, the engine on macOS and Linux, draws every
+layer of a gradient stack again on the processor whenever a translucent pane over it repaints.
+With the nine layers of a palette that took 59 to 65 ms a frame at two device pixels per pixel
+while a Markdown preview scrolled and loaded its images, against 17 ms with a flat backdrop. So
+the desktop (`apps/desktop/src/app/backdrop`) draws the same stack once and gives `.app` the
+result as a single inline `background-image`. Chromium takes 17 ms either way.
+
+- **What is drawn.** The computed `background-image: var(--backdrop)`, so the theme, the palette
+  and the thinned ground of native glass are all in it. A picture is a PNG `data:` URL: the
+  content security policy allows no `blob:` image.
+- **Two pictures.** First a small one: the window's shape, at most 640 × 360 pixels, stretched
+  by `background-size: 100% 100%`. It is drawn on the window's own thread, where WebKit also
+  encodes and decodes it: about 26 ms, where a picture of the window's own size stalled the
+  window for 110 ms (1440 × 900) to 265 ms (2560 × 1440). Then the full one: a pixel for every
+  device pixel of the window, whatever its size and the screen's density, with no cap. A worker
+  draws and encodes it on an `OffscreenCanvas` and it replaces the small one when it is ready.
+- **Where there is no full picture.** An engine without `OffscreenCanvas` in a worker keeps the
+  small picture; Playwright's WebKit on Windows is one, so there the full picture is not tested
+  and WebKit's figures are the small picture's. A size the canvas refuses also keeps it.
+- **Cost of the full picture** (Chromium, Windows). It is drawn, encoded and decoded off the
+  window's thread, so the time to the swap is a wait with the small picture up. The swap itself
+  is on the window's thread: the frame that first paints a large picture is long, as the last
+  column shows. Only the latest request is drawn: a newer one ends the worker drawing an older
+  one, so repeated resizes do not queue pictures.
+
+  | Window, device pixels | Time to swap | `data:` URL | Longest frame at the swap |
+  | --- | --- | --- | --- |
+  | 1440 × 900 | 57 to 76 ms | 1.8 MB | 17 ms |
+  | 2560 × 1440 | 150 to 200 ms | 4.9 MB | 33 to 67 ms |
+  | 2880 × 1800 (1440 × 900 at 2) | 200 to 270 ms | 6.7 MB | 33 to 50 ms |
+  | 3840 × 2160 | 320 to 420 ms | 10.3 MB | 50 ms |
+  | 5120 × 2880 (2560 × 1440 at 2) | 560 to 740 ms | 17.5 MB | 120 to 220 ms, where a frame of that page took 83 ms |
+  | 7680 × 4320 (3840 × 2160 at 2) | 1.4 to 1.8 s | 36 MB | 180 to 220 ms, where a frame took 183 ms |
+
+  Chromium's PNG encoder is fast and loose: WebKit's makes a 2560 × 1440 picture 0.85 MB.
+  Lossless WebP (`convertToBlob({ type: "image/webp", quality: 1 })`) was measured as well: 2.5
+  times smaller (13.8 MB at 7680 × 4320) and 2.3 times slower, identical when opaque, but over
+  native glass its mean step rose from 0.73 to 1.23, so the picture stays a PNG.
+- **When.** 150 ms after the stack and the window's size last changed. A change of the stack
+  (theme, palette, window transparency) drops the picture at once, so the stylesheet's gradients
+  show the new look until the next picture is ready; a resize keeps the picture, stretched, until
+  the size settles. A move to a screen of another density draws the full picture again
+  (a `resolution` media query, asked again after each change). `.app` has `data-backdrop="small"`
+  or `"full"` while that picture alone is what it paints, and each picture leaves a
+  `performance.measure` entry (`backdrop-picture`, `backdrop-picture-full`) with its size.
+- **The swap.** Over an opaque backdrop a new picture is painted over what was there (the old
+  picture, else the gradients) for two frames before it is painted alone, so no frame is without
+  a backdrop. Over native glass it is never layered: two see-through layers are denser than one
+  (a ground of 0.5 becomes 0.75), which would itself be a flash. It is set alone, already decoded.
+- **The gradients stay the rule.** They paint until the first picture is ready, with a flat
+  backdrop (reduced transparency, forced colours: there is no picture), in the preview in
+  Settings → Appearance, and for any stack the reader refuses or the canvas fails to draw (tried
+  again when the look or the size changes). The reader takes what the palettes use: an ellipse
+  sized in percentages or `closest-side` and placed in percentages, a line at an angle in
+  degrees, and stops in percentages whose neighbours a canvas mixes as CSS does.
+  `test/backdropPicture.test.ts` holds every palette's stack to that.
+- **Parity.** `e2e/backdrop.spec.ts` compares the window painted both ways in every palette of
+  both themes at 1, 1.5 and 2 device pixels per pixel, and over native glass with the ground
+  thinned by half and wholly, for each picture. Per pixel it takes the largest step of any
+  colour channel, of 255, and holds the largest of all pixels and their mean.
+
+  | Picture | Allowed, opaque | Measured, opaque | Allowed, native glass | Measured, native glass |
+  | --- | --- | --- | --- | --- |
+  | Full (Chromium) | 6, mean 0.75 | 4, mean 0.35 | 6, mean 1.5 | 4, mean 0.73 |
+  | Small (Chromium) | 8, mean 1.25 | 5, mean 0.94 | 8, mean 1.75 | 6, mean 1.21 |
+  | Small (WebKit) | 8, mean 1.25 | 4, mean 0.51 | 8, mean 1.75 | 5, mean 1.05 |
+
+  Neither the gradients nor a picture is dithered, and the stretch only softens the bands.
+- **Frames while a preview scrolls** (WebKit, the small picture, at two device pixels per
+  pixel): 19 ms, against 59 to 65 ms with the gradients and 17 ms flat; at one device pixel per
+  pixel 14 ms, as flat.
+
 | Tier | Token | Used by | May sit over | Blur |
 | --- | --- | --- | --- | --- |
 | 0 | `--glass-0` | the reading surface: the session column | the backdrop only | none |
@@ -988,8 +1087,17 @@ surface it does not name stays on its opaque token.
 | 2 | `--glass-2` | raised: cards, the plan, the queue, permission and question cards, the session drawer, the docked composer | a pane; it scrolls with its content and nothing scrolls under it | none |
 | 3 | `--glass-3` | floating: menus, select lists, tooltips, dialogs, sheets, toasts, pickers, tips, *Jump to latest* | anything | `--glass-blur-3` (36 px) |
 
+The backdrop is five lights and three soft shapes (two rings and a beam, in the lights' colours)
+over a near-black (dark) or near-white (light) ground, placed so that every pane has both a light
+and ground behind it: the top-left and bottom-left of the left rail, the upper middle of the
+session column, and the top-right and bottom-right of the right rail. The pane tints are thin (by
+default, dark: 52 % for tier 0, 49 % for tier 1, 60 % for tier 2; light: 56, 54 and 63 %; the
+glass slider moves them), so the lights are seen through every pane, the session column included. A raised surface
+is lighter than the pane under it wherever the backdrop is (the test asserts it at both ends). How
+thin a tint may be is set by the contrast table: in light the status colours and the coloured
+accents' text were darkened by about 8 % to make room for the deeper lights.
 Tiers 0 to 2 are plain tints, because only a pane or the fixed backdrop is ever behind them; tier
-3 may have anything behind it, so it is near-opaque (95 % dark, 94 % light) and the only tier with
+3 may have anything behind it, so it is near-opaque (92 % by default, never under 90 %) and the only tier with
 a `backdrop-filter`. The composer is docked (the transcript ends at its top edge), so nothing is
 blurred at rest and there is no floating tier 2. `--glass-edge` and `--glass-shine` are the edge
 and the top highlight of a glass sheet, and `--pane-gap` the gutter between panes (the shell
@@ -1006,6 +1114,48 @@ so it holds before any script runs). Reduced gives every glass token its opaque 
 `--surface-overlay`), makes the backdrop flat (`--bg`) and turns `backdrop-filter` off everywhere,
 so no component branches on the mode and the layout does not move.
 
+**Native glass and the two sliders (implemented):** Settings → Appearance has *Window
+transparency* and *Glass transparency*, each 0 to 100 %, saved as the fractions
+`windowTransparency` and `glassTransparency` (defaults 0.1 and 0.8; `settings/glass.ts` is the
+pure part). `settings.ts` writes the fractions in effect on the root as `--window-t` and
+`--glass-t`, and `tokens.css` computes from them the ground's opacity (`--backing-alpha`, which is
+1 less the window fraction) and each tier's alpha. The glass slider's factors are its clamps: at
+100 % tiers 0 to 3 keep 40, 36, 50 and 90 % (dark) or 45, 43, 54 and 90 % (light). A small
+picture of the window under the glass slider (`GlassPreview`) is painted with the same tokens and
+follows both.
+
+The window slider has a safe limit, 15 % (`WINDOW_SAFE_LIMIT`), marked by a tick on its track. Up
+to it every text keeps its contrast over any desktop and the two sliders do not touch each other.
+Past it, by the owner's decision ([22](22-ui-design-principles.md#surfaces-and-elevation)), the
+slider goes on to 100 %, where no ground is left; Settings then shows the warning *Above 15%, some
+text may be hard to read over bright or busy desktops.* (a `warn` `Notice`), and `--glass-floor`
+holds tiers 0 to 2 at no less than twice the amount past the limit, up to 70 %, which keeps body
+text at 4.5:1 and secondary text at 3:1 over a white or a black desktop. Past the limit nothing
+else is checked.
+
+- *Window transparency* above 0 asks the shell for the native effect: the command `window_glass`
+  (`src-tauri/src/window_glass.rs`) applies Acrylic on Windows 11 from build 22523 (where it is
+  drawn through the system backdrop, without the resize and drag lag of the older call), Mica on
+  builds 22000 to 22522, and vibrancy (`UnderWindowBackground`) on macOS; it clears the window's
+  and the webview's background, and answers whether the effect is on. Only then does `settings.ts` set
+  `data-native="on"`, which makes the page's own base transparent (`glass.css`) and lets
+  `--backing-alpha` thin the backdrop's ground, so the blurred desktop shows through the ground,
+  then the lights, then the panes. On Linux, an older Windows, in a browser, in a detached panel's
+  window, or after any failure, the answer is no and the window stays solid; at 0 the effect is
+  turned off and the window is painted solid again. macOS needs Tauri's `macos-private-api` for a
+  transparent window (`tauri.conf.json`, `Cargo.toml`).
+- Reduced transparency (the setting, or the operating system's under *System*, or forced colours)
+  makes both sliders 0, turns the native effect off and follows changes while the app is open.
+- For the next start the main window's `settings.ts` remembers what was in effect
+  (`imperium.glass`, `imperium.window`, `imperium.native`); `boot.js` sets the two properties and
+  `data-native` before the first paint, accepting only plain fractions. A detached panel's window
+  shares that storage and is always solid, so it does not write them.
+- The shell answers later than it is asked. `settings.ts` keeps what it knows in one record (the
+  shell's last answer, what it was last asked, what is wanted now) and applies each answer to
+  what is wanted when it arrives, so a slider moved meanwhile keeps its new value.
+- Not verified here: how Acrylic looks over a real desktop (the machine's screen could not be
+  captured), and macOS at all.
+
 **Contrast (implemented):** `test/tokenContrast.test.ts` computes, for both themes, all thirteen
 accents and both transparency modes, every opaque surface and the worst case of every glass tier
 where it may sit: tiers 0 and 1 over the brightest (dark) or darkest (light) stop it parses from
@@ -1018,9 +1168,15 @@ a backdrop stop is outside the two bounds, if a glass token is not its opaque pa
 mode, and if a token a mod frame is built with is translucent or reads a glass token. In dark the
 context breakdown's data colours stand 3:1 off every surface. `--danger`, `--ok` and `--warn` also
 reach 4.5:1 as text on their own soft fills (`--danger-soft`, `--ok-soft`, `--warn-soft`) over every
-row. With the white accent the lowest ratio of a text colour is 4.97 in both themes (subtle text on
-a selected, pressed row); the lowest of all is accent-coloured text on a selected layer, which the
-coloured accents were tuned to just clear: 4.58 in dark (orange) and 4.60 in light (lime).
+row. The same checks run at the corners and midpoints of both sliders, the window slider up to its
+safe limit, with a pure white and a pure black desktop behind the ground, in every palette. Past
+the limit a separate test asserts only what is kept: over ten settings up to 100 %, body text is
+never under 6.28:1, and muted and subtle text never under 4.13 and 3.64 (it also fails if subtle
+text ever reaches 4.5:1 there, which would mean the limit can rise). Within the safe range, with the white accent the
+lowest ratio of a text colour (subtle text on a selected, pressed row) is 4.64 (Mint, the window slider at its safe limit and the glass slider
+at 100 %, a black desktop); the lowest of all is accent-coloured text on a selected layer, which
+the coloured accents just clear: 4.51 (blue, Navy with solid panes) and 4.54 in light (teal,
+Peach).
 
 **Defined, not yet applied:** this stage sets the tokens and the glass tiers; the shapes follow
 with the components and panels. No stylesheet reads `--selected-hover`, `--selected-press`,
@@ -1113,10 +1269,26 @@ a render test in `packages/ui/test/components.test.ts`.
 when they open downward (one that opens above its trigger only fades); tooltips and scrims fade
 over `--dur-fast`; sheets slide in over `--dur-base` and dialogs rise in over `--dur-slow`; folding
 a panel and the chevron that turns with it use `--dur-base`; hover and press colour changes use
-`--dur-fast` with `--ease-standard`; dialogs, toasts and info tips enter with `--ease-enter`.
-Things appear with an animation and leave without one: the shared components unmount when they
-close, and docs/22 does not keep a component mounted just to animate out, so exit transitions
-await an owner decision (a presence mechanism, or dropping them). With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
+`--dur-fast` with `--ease-standard`; dialogs, sheets, toasts and info tips enter with `--ease-enter`.
+A queued message rises in, as a transcript entry does. An environment or session row fades in only
+when it joins a list that is already showing (`shared/joined.ts`, the `joined` class); the rows a
+list starts with, and those of a list that mounts again, appear at once.
+
+A change of view is a view transition: `viewTransition` (`@imperium/ui`, `motion.ts`) runs the
+state change inside `document.startViewTransition`, and the old picture of the page fades into the
+new one over `--dur-base` (`base.css`, `::view-transition-old(root)` and `-new(root)`). It is used
+for choosing a session or the new-session view, a dialog's navigation (Settings, the model and
+environment windows), `Tabs`, and a dialog or sheet closed with Esc, its close button or its
+scrim, which is how those leave without staying mounted. It is only for swaps that keep their
+layout: folding a panel moves the panels below it, and a cross-fade would show them twice, so the
+fold happens at once and a body the user just unfolded fades in over `--dur-base`
+(`.panel.unfolded`). A transition overtaken by a newer one is skipped by the browser, and its
+rejected `ready` promise is handled. Only opacity moves; the
+state change waits one frame for the browser to take the old picture, the new view is live from
+its first frame, and the pictures never take the pointer. Where the web view has no View
+Transitions API, the page is hidden or motion is reduced, the change simply happens. Anything
+else that unmounts (a menu, a tooltip, a toast, a dialog closed by its own footer button) still
+leaves at once. With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
 motion, which sets `.reduce-motion` on the root; a mod frame gets the same class on its root,
 so the nursery stops roaming for either; the class is applied when the frame is built, like the tokens) `base.css` turns off every animation and
 transition and smooth scrolling, so nothing moves and elements settle in their final state at
@@ -1137,12 +1309,27 @@ takes a moment) nothing shows white:
   `localStorage` (`imperium.theme`); the linked `public/boot.js` sets `data-theme` from it
   before first paint. When the webview has nothing remembered (first launch after an upgrade,
   cleared data), `main.rs` seeds that key from the saved `settings.json` with an initialization
-  script. With "System", `prefers-color-scheme` decides. The loading screen uses the theme's
-  accent (`#ffffff` dark, `#12245a` light).
-- **Native window:** the configuration gives the main window the dark `--bg` as its
-  `backgroundColor`. `main.rs` creates it hidden, reads the saved theme from `settings.json`
-  (the window's system theme under "System"), sets the matching native and webview background,
-  then shows it, so the operating system's white never appears. Detached panel windows pass the
+  script, with both palettes (only names this version knows) and, where nothing is remembered, the
+  two transparency sliders (`seed_script`). With "System", `prefers-color-scheme` decides. The
+  loading screen uses the palette's accent (`#ffffff` dark; light `#2a1a66` Lilac, `#4a2410` Peach,
+  `#0c3b2e` Mint).
+- **Native window:** the configuration makes the main window `transparent`, so it can become
+  glass later, and gives it no `backgroundColor`: the shell (tauri-runtime-wry) repaints a
+  transparent window's surface with its build-time colour on every redraw, under the page, and a
+  run-time change never reaches that, so a colour there would tint the glass of every palette.
+  The start-up sequence is:
+  1. `main.rs` builds the window hidden, with the script that seeds the first-paint keys.
+  2. `paint_background` reads the saved theme and palette from `settings.json` (the window's
+     system theme under "System") and sets the window's erase colour and an opaque webview
+     background to that palette's `--bg`. The window is then shown: the first frame is solid.
+  3. `boot.css` and `boot.js` paint the loading screen in the same colour; `boot.js` may already
+     set `data-native="on"`, but the webview behind the page is still opaque, so nothing shows.
+  4. When the settings have loaded, `settings.ts` asks the shell for native glass
+     (`window_glass`, below) if the window slider is above 0 and transparency is not reduced.
+  5. The shell applies the material, stops filling the window's background and makes the
+     webview's clear, and answers; only then does the page thin its ground.
+  Turning glass off runs step 2 again. Neither the operating system's white nor the bare desktop
+  appears at any step. Detached panel windows pass the
   current theme's background when created and show the same loading screen, since they load the
   same page. Settings, Connectors, and environments are dialogs inside the main window; mod
   panels are frames that inherit the theme tokens.
@@ -1512,7 +1699,7 @@ every setting:
   one pane. A key keeps its name and registry section (its first segment); the window maps
   sections to panes, many to one (`SECTION_PANES` in `src/settings/sections.ts`, with per-key
   overrides), and the sidebar, each pane and search all go through that map: Agents (`agents`,
-  `harness`, `context`, `limits`), Personality, Models (`models`, `routing`, `runtime`,
+  `harness`, `ratio`, `context`, `limits`), Personality, Models (`models`, `routing`, `runtime`,
   `hardware`), Knowledge (`knowledge`, and `routing.knowledge_model`), Memory, Workflow, Web and
   browser, Media and voice (`media`, `voice`), Isolation, GitHub, Pets, Phone, Sessions
   (`sessions`, `resume`, `attachments`, `terminal`) and Worktrees. `daemon.*` shows under
@@ -1521,9 +1708,34 @@ every setting:
   a key's label, description, key and the label of the pane it shows in. The deprecated
   `sessions.worktree_dir` shows in no pane (Settings → Worktrees offers to move it; see
   [worktrees](14-projects-and-automation.md#worktrees)). *Personality* is a select of the personalities `personalities.list`
-  returns, by name, with the default marked, local ones labelled, and None.
-  Changes go to the user config file through `config.set` and apply when the daemon restarts
-  (the window offers the restart), except Personality, which applies to new sessions at once.
+  returns, by name, with the default marked, local ones labelled, and None. *Default profile*
+  (`harness.select`) is a select of the Ratio profiles that can run a session, as the new-session
+  picker lists them.
+  Long panes group their rows under sub-headings by key prefix (`src/settings/configGroups.ts`:
+  Agents has *Agent loop*, *Context*, *Ratio profiles*, *Small-model aids*, *Escalation* and
+  *Resource limits*; Models has *Models*, *Routing*, *llama.cpp*, *vLLM*, *Princeps runtime*,
+  *Hardware* and *GPU profile*; Media and voice, GitHub, Sessions and Permissions likewise); a
+  pane of one group has none. A row shows its label and description, never its key (search still
+  finds it by key); enum values read as words (*Ask*, *CPU*, *On request*) and an unset select
+  reads *Default: value*. `permissions.accept_edits_commands` shows in no pane: nothing reads it
+  yet. Changes go to the user config file through `config.set`. A row whose key needs a restart
+  (`ConfigEntry.restart`) carries a *Needs restart* badge; after such a change the notice
+  *Restart to apply* offers **Restart now** where this app runs imperium-core, and otherwise says
+  to restart it from the desktop app or where it runs. A text, number or list field saves on
+  Enter, on blur, and when Esc closes Settings.
+- **Unsaved drafts:** Permissions, Budgets and the API port and address are drafts with *Save*
+  (or *Apply*). A pane with a draft stays mounted when another pane is chosen, so the draft
+  survives, and its sidebar entry shows an *Unsaved* badge. Every way of closing then asks
+  **Save changes?** in the notice area, naming the panes: Esc, the ×, a click outside, the
+  Settings shortcut and the title-bar gear (through `settings/closeGuard.ts`), and the panes'
+  buttons that open another window (Open connectors, Open plugins, Configure models, Take the
+  tour), which go on to that window once answered. Its buttons: *Keep editing* (focused; Esc does
+  the same), *Discard* (closes), and *Save and close*, which saves each draft and closes, or, if a
+  save fails, stays open on that pane with its error. A second click on × closes, as the
+  environment window does (`src/settings/unsavedEdits.tsx`, `pendingEdits.ts`). Dismissing the
+  question puts focus back where it was. The draft panes keep the connection they loaded with
+  while they hold drafts, so a disconnect or a restart does not lose them (a *Not connected*
+  notice says they are kept), and **Restart now** asks *Save changes before restarting?* first.
 - **Permissions** (under Agent and daemon): the global path grants and permission rules; see
   [permissions](#permissions-implemented).
 - **API** (under Agent and daemon): the OpenAI-compatible local API; see
@@ -1538,7 +1750,12 @@ every setting:
   checked, or sandboxed because it was not trusted), why a trusted mod was not loaded, and
   behaviour faults and load problems. **Install a mod…** opens the install dialog
   ([below](#installing-a-mod-implemented)).
-- **Data and storage** shows where everything is kept and resets app settings or the layout.
+- **Data and storage** shows where everything is kept (the app's folder and imperium-core's
+  *Config file*) and resets app settings or the layout. *Reset…* asks first in an app dialog that
+  counts and names the changed settings (up to three, then a count) and says what is kept: a reset
+  does not touch mods' on/off choices, favourite and hidden models, the tour or the tips
+  (`src/settings/resetScope.ts`). Once confirmed, a notice offers **Undo**, which restores them
+  until another setting changes.
 
 App settings, the layout (panel sizes, closed panels, the selected environment and session),
 and the last-known sessions are files in `desktop/` inside Imperium's config folder, beside the
@@ -1597,8 +1814,12 @@ parts, styled like the environment's folder list:
   `run_command`, `write_file`, `*`; wildcards like `mcp__github__*` work), and pattern, whose
   placeholder says what it matches for that tool; *Add rule* and *×*.
 
-Settings saves with *Save* (and *Revert* drops the draft). Rules reach running sessions at their
-next tool call; paths reach sessions started afterwards.
+Settings saves with *Save* (and *Revert* drops the draft); a draft survives a change of pane and
+closing asks first (see [settings and persistence](#settings-and-persistence-implemented)). Rules
+reach running sessions at their next tool call; paths reach sessions started afterwards. The
+*Permission mode* row (the mode new sessions start in) lists the same names, order and
+descriptions as the session footer's picker, from one list (`src/settings/permissionModes.ts`):
+Plan only, Ask every time, Ask by rules (the default), Auto, Accept edits, Full access.
 
 A permission prompt in a session offers **Always allow** beside *Always this session* when the
 daemon suggests a rule (the event's `suggested_rule`: the command and its subcommand, such as
@@ -1818,14 +2039,42 @@ session's options under it, in the same footer row an open session uses: the *En
 (the selected one, else the first, pinned ones leading), the *Model* (the model table and local
 models, as in the [session footer](#environments-and-sessions-implemented); it starts on
 `models.default`, read with `config.describe`, and offers *No model* when none is configured),
-and *Start in a new worktree* (it creates a new git worktree and branch for this session; `worktrees.mode` in Settings → Worktrees is the default for new sessions), shown only for a local environment with a folder inside a git
+the *Profile* (the Ratio profile the session runs, described below), and *Start in a new worktree* (it creates a new git worktree and branch for this session; `worktrees.mode` in Settings → Worktrees is the default for new sessions), shown only for a local environment with a folder inside a git
 repository (`environments.list` and `environments.changed` name those in `git`). Sending (Enter,
 or Ctrl+Enter, as set in Settings) creates the session with `session.create` (`environment_id`,
-`model`, `worktree`) and sends the message to it; the send button alone starts it without one.
+`model`, `worktree`, `harness`) and sends the message to it; the send button alone starts it without one.
 An environment with no folders, or none at all, disables sending with the reason beside the
 options, and a refused `session.create` shows the daemon's explanation above the box. A
 session started without a model keeps its message queued until one is picked
 ([worktrees](14-projects-and-automation.md#worktrees)).
+
+**Ratio profile picker (implemented, PROFILE-PICK).** The new-session footer's *Profile* select
+lists *Native* (Imperium's own agent loop, no Ratio profile) and every package `harnesses.list`
+reports with an `@turn` entry, `active` and no diagnostics, by name (*Consul*, *Emperor*, a user's
+own), each with its profile's description; `harness.offered` is not a filter, and Aedile,
+Apparitor and Quaestor (no `@turn`) never appear. Nothing is hard-coded: the list is the daemon's.
+It starts on `harness.select` (marked *Your default*; one that cannot run a session falls back to
+*Native* with a note saying so), and a pick is for that session only: the setting is not changed.
+Once the user picks, the session is created with `session.create` `harness` set to that profile.
+An untouched picker sends no `harness`: the daemon applies `harness.select` itself, so where it
+cannot run (an environment's file turned Ratio off, a profile that no longer resolves) the session
+still starts, on the native loop with the daemon's notice, instead of being refused. A profile other
+than native is the user's own choice, so the desktop sends that create on the app's own connection
+(`runtime_user_call`) and the webview subscribes afterwards. When the choice is refused because the
+connection is not the user's own on the local socket (the daemon's `-32005`, or the window is
+attached to another daemon), the session is created on *Native*, named explicitly, and a toast
+titled *<Profile> was not used* gives the daemon's words; it never runs another profile. Any other
+refusal shows the daemon's error above the message box and creates nothing. With `ratio.enabled`
+off (the user's own setting, which `harnesses.list` reports) the select stays in place, disabled,
+showing *Native*, with *Off in your settings: Settings → Agents → Ratio profiles.* and an *Open
+Settings* button (Settings on the Agents pane) beside it, and no `harness` is sent; a daemon without `harnesses.list` (before protocol 0.103) shows no
+select. The shown profile is in the text colour, as the model is: it decides how the session runs.
+An open session's footer shows *<Profile> profile* beside the model, read from
+`SessionSummary.harness` (so it survives reopening and restarts); the native loop shows nothing.
+Settings → Agents edits the two settings: *Ratio profiles* (`ratio.enabled`) and *Default profile*
+(`harness.select`, a select of the same list; *Native* removes the key). Both apply to new sessions
+at once. Code: `src/sessions/profiles.ts`, `src/sessions/createWithProfile.ts`,
+`src/panels/ProfileSelect.tsx`, `src/settings/DefaultProfileRow.tsx`.
 
 The Sessions panel lists every session across environments, one line each as in Claude's
 app: a status dot (working pulses, needs attention is red, paused or waiting for a model is a

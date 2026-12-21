@@ -12,7 +12,7 @@ t=$'\t'
 expect() {
   local what="$1" want="$2" families="$3" got=0
   cat > "$file"
-  REQUIRED_JOBS="${REQUIRED_JOBS:-}" FAMILIES="$families" JOBS_FILE="$file" bash "$script" > /dev/null 2>&1 || got=$?
+  REQUIRED_JOBS="${REQUIRED_JOBS:-}" SECURITY="${SECURITY:-}" BOTH_OS_FAMILIES="${BOTH_OS_FAMILIES:-}" FAMILIES="$families" JOBS_FILE="$file" bash "$script" > /dev/null 2>&1 || got=$?
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: exit $got, expected $want" >&2
     exit 1
@@ -73,3 +73,56 @@ ${H} (macos-latest)${t}completed${t}failure
 EOF2
 REQUIRED_JOBS="$L" expect "the required job is missing: waits" 2 "" < /dev/null
 expect "no families wanted" 0 "" < /dev/null
+
+# A security-labelled pull request: the families in BOTH_OS_FAMILIES need a green Linux leg and a
+# green Windows leg, not one of the two.
+export BOTH_OS_FAMILIES="rust;limits;script-worker"
+SECURITY=true expect "security: Linux and Windows green" 0 "rust" <<EOF2
+rust (ubuntu-22.04)${t}completed${t}success
+rust (windows-latest)${t}completed${t}success
+EOF2
+SECURITY=true expect "security: Windows failed, Linux green" 1 "rust" <<EOF2
+rust (ubuntu-22.04)${t}completed${t}success
+rust (windows-latest)${t}completed${t}failure
+EOF2
+SECURITY=true expect "security: Linux failed, Windows green" 1 "rust" <<EOF2
+rust (ubuntu-22.04)${t}completed${t}failure
+rust (windows-latest)${t}completed${t}success
+EOF2
+SECURITY=true expect "security: Windows still running, Linux green waits" 2 "rust" <<EOF2
+rust (ubuntu-22.04)${t}completed${t}success
+rust (windows-latest)${t}in_progress${t}
+EOF2
+SECURITY=true expect "security: the Windows leg never ran" 1 "rust" <<EOF2
+rust (ubuntu-22.04)${t}completed${t}success
+EOF2
+SECURITY=true expect "security: the Linux leg never ran" 1 "rust" <<EOF2
+rust (windows-latest)${t}completed${t}success
+EOF2
+SECURITY=true expect "security: the Linux leg still queued, Windows green waits" 2 "rust" <<EOF2
+rust (ubuntu-22.04)${t}queued${t}
+rust (windows-latest)${t}completed${t}success
+EOF2
+SECURITY=true expect "security: an arm Linux leg counts as Linux" 0 "script-worker" <<EOF2
+script-worker (ubuntu-24.04-arm)${t}completed${t}success
+script-worker (windows-latest)${t}completed${t}success
+script-worker (ubuntu-22.04)${t}completed${t}failure
+EOF2
+SECURITY=true expect "security: one family fails, the other passes" 1 "rust;limits" <<EOF2
+rust (ubuntu-22.04)${t}completed${t}success
+rust (windows-latest)${t}completed${t}success
+limits (ubuntu-22.04)${t}completed${t}success
+limits (windows-latest)${t}completed${t}failure
+EOF2
+SECURITY=true expect "security: a family not in the list still needs one leg" 0 "python-cas" <<EOF2
+python-cas (ubuntu-latest)${t}completed${t}success
+python-cas (windows-latest)${t}completed${t}failure
+EOF2
+SECURITY=false expect "no security label: Windows failing is informational" 0 "rust" <<EOF2
+rust (ubuntu-22.04)${t}completed${t}success
+rust (windows-latest)${t}completed${t}failure
+EOF2
+SECURITY= expect "no label set at all: one OS is enough" 0 "rust" <<EOF2
+rust (ubuntu-22.04)${t}completed${t}success
+EOF2
+unset BOTH_OS_FAMILIES

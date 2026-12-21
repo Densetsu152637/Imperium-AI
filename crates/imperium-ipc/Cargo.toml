@@ -49,6 +49,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -76,7 +77,8 @@ imperium-ipc = { path = ".", features = ["test-support"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["net", "io-util", "time", "rt", "macros"] }
 
-# The Windows named-pipe ACL, the process handle, the DLL search, Windows Hello and Reveal in folder need Win32 and
+# The Windows named-pipe ACL, the process handle, the DLL search, Windows Hello, Reveal in folder and the elevated
+# run (`windows/elevate.rs`, a UAC prompt for the machine-wide runtime install) need Win32 and
 # WinRT calls, and the macOS sandbox and presence checks need C and Objective-C calls, all unsafe.
 # Only those modules opt in (`#[allow(unsafe_code)]`); the rest of the workspace still forbids it.
 [lints.rust]

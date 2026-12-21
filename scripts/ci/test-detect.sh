@@ -201,7 +201,12 @@ expect "a relay protocol edit" true "$(remote_proto "$before")"
 before="$(git rev-parse HEAD)"
 printf 'y\n' >> Cargo.lock
 git commit -qam "lock again"
-expect "a lockfile edit" true "$(remote_proto "$before")"
+expect "a lockfile edit alone does not run the fuzz job (nightly.yml covers it)" false "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+printf 'z
+' >> crates/imperium-remote-proto/fuzz/Cargo.toml
+git commit -qam "fuzz target edit"
+expect "a fuzz target edit" true "$(remote_proto "$before")"
 expect "an unreadable base runs the fuzz job" true "$(remote_proto deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
 
 # The sidecar outputs: each job runs only when its own sidecar exists.
@@ -326,3 +331,69 @@ chmod +x docs/guides/deep/c.md
 git update-index --chmod=+x docs/guides/deep/c.md
 git commit -qm "mode change"
 expect "a doc made executable (modified)" false "$(code "$before" pull_request)"
+
+# The path filters of a pull request: the CAS sidecar, the web job and the Windows legs. Anything but
+# a pull request (a push, a merge group) keeps everything that exists, and so does an unreadable
+# base; a pull request into experimental drops Windows unless OS-specific code or the `security`
+# label is involved. pr_output <key> <base> <event> <base_ref> <labels json>
+pr_output() {
+  local out
+  out="$(mktemp)"
+  EVENT_NAME="$3" DIFF_BASE="$2" BASE_REF="$4" PR_LABELS="$5" GITHUB_OUTPUT="$out" bash "$detect"
+  sed -n "s/^$1=//p" "$out"
+  rm -f "$out"
+}
+mkdir -p apps/desktop/src-tauri packages/protocol sidecars/cas crates/imperium-limits/src
+printf '{}
+' > package.json
+git add -A
+git commit -qm "web and cas files"
+# A change that touches only the Rust core.
+before="$(git rev-parse HEAD)"
+printf 'pub fn core() {}
+' >> crates/imperium-core/src/moved.rs
+git commit -qam "core only"
+expect "a core-only pull request skips python-cas" false "$(pr_output python_cas "$before" pull_request experimental '[]')"
+expect "a core-only pull request skips the web job" false "$(pr_output web "$before" pull_request experimental '[]')"
+expect "a core-only pull request into experimental skips Windows" false "$(pr_output windows "$before" pull_request experimental '[]')"
+expect "a core-only pull request into main runs Windows" true "$(pr_output windows "$before" pull_request main '[]')"
+expect "a core-only pull request into main keeps python-cas" true "$(pr_output python_cas "$before" pull_request main '[]')"
+expect "a core-only pull request into main keeps the web job" true "$(pr_output web "$before" pull_request main '[]')"
+expect "a core-only push keeps python-cas" true "$(pr_output python_cas "$before" push experimental '[]')"
+expect "a core-only push keeps the web job" true "$(pr_output web "$before" push experimental '[]')"
+expect "a core-only push keeps Windows" true "$(pr_output windows "$before" push experimental '[]')"
+expect "a core-only merge group keeps python-cas" true "$(pr_output python_cas "$before" merge_group main '[]')"
+expect "an unreadable base keeps python-cas" true "$(pr_output python_cas deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request experimental '[]')"
+expect "an unreadable base keeps Windows" true "$(pr_output windows deadbeefdeadbeefdeadbeefdeadbeefdeadbeef pull_request experimental '[]')"
+expect "the security label brings Windows back" true "$(pr_output windows "$before" pull_request experimental '["docs","security"]')"
+expect "another label does not" false "$(pr_output windows "$before" pull_request experimental '["security-review"]')"
+# Each filtered family on its own paths.
+change() { # change <path> <content>: commit one file on top of the current head, print the base
+  before="$(git rev-parse HEAD)"
+  mkdir -p "$(dirname "$1")"
+  printf '%s
+' "$2" >> "$1"
+  git add -A
+  git commit -qm "edit $1"
+}
+change sidecars/cas/src.py x
+expect "a CAS sidecar edit runs python-cas" true "$(pr_output python_cas "$before" pull_request experimental '[]')"
+change scripts/limited.sh x
+expect "an edit of a script the CAS checks run through runs python-cas" true "$(pr_output python_cas "$before" pull_request experimental '[]')"
+change apps/desktop/src/App.tsx x
+expect "an interface edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+expect "an interface edit alone skips python-cas" false "$(pr_output python_cas "$before" pull_request experimental '[]')"
+change packages/protocol/index.ts x
+expect "a shared package edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+change pnpm-lock.yaml x
+expect "a pnpm lock edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+change crates/imperium-limits/src/lib.rs x
+expect "a limits crate edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+change apps/desktop/src-tauri/tauri.conf.json x
+expect "a desktop shell edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+change scripts/ci/gate.sh x
+expect "a CI script edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+expect "a CI script edit runs python-cas (detect.sh and ci.yml are the listed CI paths only)" false "$(pr_output python_cas "$before" pull_request experimental '[]')"
+change scripts/ci/detect.sh x
+expect "an edit of detect.sh runs python-cas" true "$(pr_output python_cas "$before" pull_request experimental '[]')"
+expect "an edit of detect.sh runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"

@@ -62,7 +62,7 @@
   width: 100%;
   max-width: var(--col-max);
   margin-inline: auto;
-  animation: rise-in var(--dur-base) var(--ease-standard);
+  animation: rise-in var(--dur-base) var(--ease-enter);
 }
 
 /* Jump to latest: floats over the bottom of a transcript the reader has scrolled up in. The
@@ -93,7 +93,7 @@
   font-size: var(--fs-sm);
   white-space: nowrap;
   box-shadow: var(--elev-2);
-  animation: rise-in var(--dur-base) var(--ease-standard);
+  animation: rise-in var(--dur-base) var(--ease-enter);
 }
 
 .jump-latest:hover,
@@ -118,7 +118,7 @@
   width: calc(7 * var(--px));
   height: calc(7 * var(--px));
   border-radius: var(--radius-full);
-  background: var(--accent);
+  background: var(--accent-strong);
 }
 
 /* The user's turn: a soft bubble at the right edge of the reading column */

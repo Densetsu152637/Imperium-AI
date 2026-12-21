@@ -80,8 +80,8 @@ use imperium_protocol::methods::{
 use imperium_protocol::methods::{
     EnvironmentAddFolder, EnvironmentConfigGet, EnvironmentCreate, EnvironmentCreateParams,
     EnvironmentDelete, EnvironmentFolderParams, EnvironmentList, EnvironmentListParams,
-    EnvironmentRef, EnvironmentRemoveFolder, EnvironmentTestRuntime, EnvironmentUpdate,
-    EnvironmentUpdateParams,
+    EnvironmentRef, EnvironmentRemoveFolder, EnvironmentRequestFolder, EnvironmentRequestMemory,
+    EnvironmentTestRuntime, EnvironmentUpdate, EnvironmentUpdateParams,
 };
 use imperium_protocol::methods::{
     HfCard, HfFiles, HfSearch, ModelDownload, ModelDownloadCancel, ModelDownloadCancelParams,
@@ -141,6 +141,8 @@ use imperium_protocol::workspaces::{
 
 mod access;
 mod agent_files;
+#[cfg(test)]
+mod caller_key_tests;
 mod cloud;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
@@ -272,6 +274,9 @@ pub struct Connection {
     /// The Imperium Cloud sign-ins this connection started: only it may answer them, and they
     /// are declined (any key revoked) when it ends.
     cloud_owned: Arc<std::sync::Mutex<cloud::OwnedSignIns>>,
+    /// Names this connection to the sessions that are released when it ends
+    /// (`session.create` `release_on_idle`).
+    release_id: u64,
 }
 
 impl Connection {
@@ -300,6 +305,7 @@ impl Connection {
             lease: None,
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
+            release_id: next_release_id(),
         }
     }
 
@@ -378,6 +384,7 @@ impl Connection {
             lease: None,
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
+            release_id: next_release_id(),
         }
     }
 
@@ -601,12 +608,20 @@ impl Connection {
     }
 }
 
+/// A number for each connection, in the order they were made.
+fn next_release_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Drop for Connection {
     /// The evaluation sessions this connection made go with it, so a client that vanishes
     /// leaves no session running (or the model's key held); and it is detached from every
     /// terminal, so a terminal nothing else watches ends after the hour unattached.
     fn drop(&mut self) {
         self.eval_sessions.close(&self.state);
+        // The sessions it started for a task are released once idle, as it ended.
+        self.state.connection_ended(self.release_id);
         self.terminal.close(&self.state);
         // Closing the connection closes its sign-in dialog: declined, any key revoked.
         let owned = cloud::close_owned(&self.cloud_owned);

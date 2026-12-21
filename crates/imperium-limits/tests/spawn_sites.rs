@@ -18,8 +18,13 @@ const BUILDS: &str = "builds the command or names the type; a cap unit starts it
 const ONE_SHOT: &str = "one-shot daemon probe or opener with no tree to cap";
 const USER: &str = "the user's own CLI, client or desktop process, not an agent-driven path";
 const PROBE: &str = "test-helper binary, run only by tests";
+const TEST_FIXTURE: &str =
+    "file compiled only under #[cfg(test)]; builds throwaway git repos for tests";
 const OWN_UNIT: &str = "starts its process in a unit of its own (job, cgroup or poll)";
 const MODELS: &str = "local runtimes: 68/5";
+const ELEVATED: &str = "runs the daemon's own executable under pkexec to install a runtime machine-wide: a one-shot the user approves at the polkit prompt, with no tree to cap";
+const TEST_PROCESS: &str =
+    "file compiled only under #[cfg(test)]; starts a stand-in process for tests";
 const TERMINAL: &str = "terminal panes: 68/7";
 const BROWSER_PENDING: &str = "Linux and macOS start the browser in a unit; on Windows it has only a \
      kill-on-close job and no caps: pending 68/4b (after 68/7, Limits::adopt)";
@@ -32,12 +37,41 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-cli/src/pack.rs", 1, USER),
     ("crates/imperium-cli/src/remote.rs", 3, USER),
     ("crates/imperium-client/src/launch.rs", 3, USER),
+    (
+        "crates/imperium-core/src/autofix/git_fixture.rs",
+        3,
+        TEST_FIXTURE,
+    ),
+    (
+        "crates/imperium-core/src/autofix/review/parent_folder_tests.rs",
+        2,
+        TEST_FIXTURE,
+    ),
     ("crates/imperium-core/src/checkpoints.rs", 1, BUILDS),
     ("crates/imperium-core/src/cloud/mod.rs", 4, ONE_SHOT),
     ("crates/imperium-core/src/extension_install.rs", 1, BUILDS),
     ("crates/imperium-core/src/files/open.rs", 1, ONE_SHOT),
-    ("crates/imperium-core/src/llama_runtime.rs", 1, MODELS),
+    (
+        "crates/imperium-core/src/llama_runtime/update.rs",
+        1,
+        MODELS,
+    ),
     ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
+    (
+        "crates/imperium-core/src/pr_monitor/checkouts/tests.rs",
+        3,
+        TEST_FIXTURE,
+    ),
+    (
+        "crates/imperium-core/src/pr_monitor/tests.rs",
+        1,
+        TEST_FIXTURE,
+    ),
+    (
+        "crates/imperium-core/src/rpc/caller_key_tests.rs",
+        2,
+        TEST_PROCESS,
+    ),
     ("crates/imperium-core/src/review.rs", 3, BUILDS),
     ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
     ("crates/imperium-core/src/state/workspaces.rs", 4, ONE_SHOT),
@@ -58,11 +92,27 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-local/src/ncm_runtime.rs", 1, MODELS),
     ("crates/imperium-local/src/process.rs", 7, MODELS),
     ("crates/imperium-local/src/runtime_check.rs", 1, MODELS),
+    (
+        "crates/imperium-local/src/runtime_shared/elevate.rs",
+        1,
+        ELEVATED,
+    ),
+    (
+        "crates/imperium-local/src/runtime_shared/tests.rs",
+        3,
+        TEST_PROCESS,
+    ),
     ("crates/imperium-local/src/searxng_env.rs", 6, MODELS),
     ("crates/imperium-local/src/speech.rs", 2, MODELS),
     ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
-    ("crates/imperium-mcp/src/servers.rs", 2, BUILDS),
+    ("crates/imperium-mcp/src/servers/spawn.rs", 2, BUILDS),
+    // `cmd /c mklink /J` makes the real junction the auto-mode screen's tests check against.
+    (
+        "crates/imperium-policy/src/auto_scope/tests.rs",
+        1,
+        TEST_PROCESS,
+    ),
     ("crates/imperium-pty/src/launch.rs", 2, TERMINAL),
     ("crates/imperium-pty/src/supervisor.rs", 3, TERMINAL),
     ("crates/imperium-pty/src/terminate.rs", 1, TERMINAL),
@@ -86,6 +136,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-tools/src/confine/macos.rs", 1, BUILDS),
     ("crates/imperium-tools/src/confine/mod.rs", 2, BUILDS),
     ("crates/imperium-tools/src/exec.rs", 5, BUILDS),
+    ("crates/imperium-tools/src/files/tests.rs", 1, PROBE),
     ("crates/imperium-tools/src/internal.rs", 6, BUILDS),
     ("crates/imperium-tools/src/processes.rs", 1, BUILDS),
     ("crates/imperium-tools/src/runtime.rs", 2, BUILDS),

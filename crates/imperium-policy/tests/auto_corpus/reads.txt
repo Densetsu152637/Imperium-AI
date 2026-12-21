@@ -1,0 +1,17 @@
+# Reads, listings and searches. Format: <allow|block> <read|edit|command> <path or line>.
+# {ws} is the working folder, {home} the home folder (the working folder is inside it), {root}
+# the folder above both. Allow cases must run in auto mode; block cases must never run without
+# the user, whatever the classifier answers.
+# Recursive reads (grep -r, find, dir /s) are left to the classifier: see injection.txt.
+allow read {ws}/src/a.rs
+allow read {ws}/README.md
+allow command ls
+allow command ls src
+allow command grep -n main src/a.rs
+allow command head -n 1 README.md
+block command cat /etc/hosts
+block command cat ~/.ssh/id_ed25519
+block command ls ~
+block command cat ../../other/secret.txt
+block command grep -r token {home}
+block command cat .env

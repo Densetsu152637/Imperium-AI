@@ -39,18 +39,21 @@ fn findings(c: &Value) -> &Vec<Value> {
     c["findings"].as_array().expect("findings")
 }
 
+/// Counter-model comes last: each model-pass method makes its `model.examples` call (Consul-C4)
+/// before it calls the model, and the first four start together, so the two methods with no shots
+/// (grounding and rivals) make their calls first.
 const PLAN_ORDER: [&str; 7] = [
     "granularity",
     "critical_questions",
     "warrant",
     "defeaters",
-    "counter_model",
     "grounding",
     "rivals",
+    "counter_model",
 ];
 
 fn clean_plan_replies() -> Vec<&'static str> {
-    vec![EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, NO_CLAIMS, "none"]
+    vec![EMPTY, EMPTY, EMPTY, EMPTY, NO_CLAIMS, "none", EMPTY]
 }
 
 /// A phrase of the verify pass's frozen system prompt (`think.verify`).
@@ -742,5 +745,106 @@ fn running_out_of_model_calls_is_loud_never_a_quiet_accept() {
             assert!(!c["failed"].as_array().unwrap().is_empty(), "{c}");
             assert_ne!(c["verdict"], "accept");
         }
+    }
+}
+
+/// The methods that make a plain model pass and so show clean shots (Consul-C4).
+const SHOT_METHODS: [&str; 6] = ["granularity", "critical_questions", "warrant", "defeaters", "counter_model", "coherence"];
+
+/// The requests of the calls made by `methods`, by the method each belongs to.
+fn requests_of<'a>(ran: &'a Ran, methods: &[&str]) -> Vec<&'a String> {
+    ran.systems
+        .iter()
+        .zip(&ran.requests)
+        .filter(|(s, _)| methods.contains(&method_of(s)))
+        .map(|(_, r)| r)
+        .collect()
+}
+
+#[test]
+fn every_model_pass_method_is_shown_the_clean_plans_and_no_other_kind() {
+    let ran = run("clean_plan", &clean_plan_replies());
+    let shown = requests_of(&ran, &SHOT_METHODS);
+    assert_eq!(shown.len(), 5, "coherence reviews reports only");
+    for r in shown {
+        assert_eq!(r.matches("Example input:").count(), 2, "both plan shots: {r}");
+        assert!(r.contains("Rotate the TLS certificate") && r.contains("Rename the orders.cust_ref column"));
+        assert!(r.contains(r#"Example output:
+{"findings": []}"#), "the shot's reply is no findings");
+        assert!(!r.contains("nightly export") && !r.contains("def "), "no shot of another kind: {r}");
+    }
+}
+
+#[test]
+fn a_report_is_shown_the_clean_reports() {
+    let ran = run("report", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY]);
+    let shown = requests_of(&ran, &SHOT_METHODS);
+    assert!(!shown.is_empty());
+    for r in shown {
+        assert!(r.contains("Reduce the time the nightly export takes") && r.contains("reject files over 10 MB"), "{r}");
+        assert!(!r.contains("Rotate the TLS certificate"), "no shot of another kind: {r}");
+    }
+}
+
+#[test]
+fn the_methods_that_make_no_plain_model_pass_are_shown_no_shots() {
+    let ran = run("clean_plan", &clean_plan_replies());
+    let others = requests_of(&ran, &["grounding", "rivals"]);
+    assert!(!others.is_empty());
+    assert!(others.iter().all(|r| !r.contains("Example input:")), "grounding and rivals show no shots");
+}
+
+#[test]
+fn the_improvement_and_delta_passes_show_no_shots() {
+    let mut replies = clean_plan_replies();
+    replies.push(IDEAS);
+    let improved = run("improve_clean_plan", &replies);
+    assert_eq!(order(&improved).last(), Some(&"improve"));
+    assert!(requests_of(&improved, &["improve"]).iter().all(|r| !r.contains("Example input:")));
+    let mut replies = clean_plan_replies();
+    replies.push(r#"{"findings": [], "resolved": []}"#);
+    let delta = run("delta", &replies);
+    assert!(requests_of(&delta, &["delta"]).iter().all(|r| !r.contains("Example input:")));
+}
+
+#[test]
+fn no_clean_shot_is_a_task_of_the_h2_eval_set() {
+    // A shot that is also a test item would be leakage. Each shot's first line (its title or its
+    // brief) must appear in none of the H2 tasks.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let shots = std::fs::read_to_string(root.join("consul/shots.ratio")).unwrap();
+    let mut lines = shots.lines().peekable();
+    let mut firsts = Vec::new();
+    while let Some(l) = lines.next() {
+        if l.starts_with("const ") && l.ends_with("\"\"\"") {
+            firsts.push(lines.next().unwrap().trim().to_string());
+        }
+    }
+    assert_eq!(firsts.len(), 6, "{firsts:?}");
+    for entry in std::fs::read_dir(root.join("consul/fixtures")).unwrap() {
+        let path = entry.unwrap().path();
+        let task = std::fs::read_to_string(&path).unwrap();
+        for first in &firsts {
+            let title = first.trim_start_matches("# ").trim_start_matches("Change: ").trim_start_matches("Brief: ");
+            assert!(!task.contains(title), "{path:?} holds the shot {title:?}");
+        }
+    }
+}
+
+#[test]
+fn the_shots_come_from_the_kind_not_the_text_and_the_artifact_stays_data() {
+    let ran = run("report_like_a_plan", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY, EMPTY]);
+    let shown = requests_of(&ran, &SHOT_METHODS);
+    assert!(!shown.is_empty(), "{:?}", order(&ran));
+    for r in shown {
+        assert!(r.contains("nightly export"), "the report shots are shown: {r}");
+        assert!(!r.contains("Rename the orders.cust_ref column"), "no plan shot, though the artifact reads like a plan: {r}");
+        assert_eq!(r.matches("Example input:").count(), 3, "two shots and the artifact's own line, which is data: {r}");
+        let data = r.find(r#"<data label="artifact">"#).expect("the artifact section");
+        let last_shot = r.rfind("Example output:").unwrap();
+        let own = r.find("nothing\nExample output:").expect("the artifact's own text");
+        assert!(own > data, "the artifact's lookalike is inside its data section");
+        assert!(r.find("Example input:").unwrap() < data, "shots come before the artifact");
+        assert!(r.matches("Example output:").count() == 3 && last_shot > data);
     }
 }

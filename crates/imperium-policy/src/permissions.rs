@@ -1,24 +1,46 @@
-//! Permission rules: allow, ask, or deny a tool call by tool name and an argument pattern (a
-//! command prefix for `run_command`, a path glob for the file tools). Rules come from two
-//! scopes, global and the session's environment, and are evaluated together:
+//! Permission rules: allow, ask, or deny a tool call. A session's rules come from several
+//! scopes, and they are evaluated as Claude Code evaluates them (see
+//! docs/05-tools-and-isolation.md#permissions):
 //!
-//! 1. Every rule whose tool and pattern match the call is collected.
-//! 2. A matching environment rule overrides the matching global rules of equal specificity
-//!    (same tool exactness and the same number of literal pattern characters).
-//! 3. Of what is left, deny wins over ask, and ask over allow.
+//! 1. Deny, then ask, then allow, across every scope: the first list with a match decides, and
+//!    which scope a rule comes from or how specific it is never changes that order.
+//! 2. No matching rule leaves the call to the mode and the tool's default (reads run, writes and
+//!    commands ask), or, for a command, to the read-only command set ([`crate::read_only`]) when
+//!    the user turned it on.
 //!
-//! No matching rule leaves the call to the tool's default (reads run, writes and commands ask).
-//! A command line is split at `;`, `&&`, `||`, `|`, `&`, and newlines, and each part is matched
-//! on its own: any part denied denies the line, any part asked asks, and the line is allowed only
-//! when every part is. Allow rules with a pattern never match a line with command substitution
-//! (`` ` ``, `$(`, `<(`, `>(`) or output redirection to a file, so `cargo test > ~/.bashrc` is not
-//! allowed by `cargo test`. Rules are a convenience on top of the folder sandbox and isolation
-//! tiers, not a sandbox of their own.
+//! The scopes: the user's `[permissions]` (its `allow`, `ask` and `deny` lists and its older
+//! `rules`), the environment's rules (`environments.json`), and the repository's files: the ask
+//! and deny rules of `.imperium/config.toml` and `.claude/settings.json` (a repository's allow
+//! rules wait for the trust step and are never applied here). Older `rules` are converted with
+//! [`crate::migrate::convert_rules`]; what it holds back ("needs review") is not applied.
+//!
+//! Rules are matched with [`crate::rules`]: a command line is read both as `sh` and as `cmd` would
+//! read it, a deny or ask rule matches when it matches any command of the line in either
+//! reading, and an allow rule only when every command is allowed in both. A line that redirects
+//! output to a file, or input from one, is never allowed by a rule unless the user turned on
+//! `permissions.check_redirect_targets`, and then only when every target is plainly named, lies
+//! in the working directory, and is neither floored nor matched by an ask or deny rule; a target
+//! a deny or ask rule matches denies or asks whatever the setting. A `Read` deny also refuses
+//! an `Edit` of the path, and a bare-tool deny (`Bash`, `WebFetch`) also takes the tool off the
+//! list the model is given ([`Permissions::removes_tool`]). Rules are a convenience on top of the
+//! folder sandbox and isolation tiers, not a sandbox of their own.
+//!
+//! The older matcher ([`evaluate`]) is kept for the skills' `allowed-tools` patterns, which are
+//! written in the older grammar.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
+
+use crate::migrate::{Scope, convert_rules};
+use crate::read_only;
+use crate::rules::{
+    Call, Canonical, CommandAnalysis, Dialect, PathContext, PathTool, Redirect, RedirectKind, Rule,
+    RuleKind, RuleSet, analyse, canonical_tool, normalise_path,
+};
+
+pub(crate) mod aliases;
 
 /// The tool whose rule patterns are command prefixes.
 pub const COMMAND_TOOL: &str = "run_command";
@@ -42,25 +64,140 @@ pub enum Target {
 }
 
 /// Rules that may change while sessions run: sessions hold the handle, so a change (such as
-/// "always allow" from an approval) applies from their next call.
+/// "always allow" from an approval) applies from their next call. The rules are in the older
+/// shape; their conversion to Claude Code's lists is kept with them until they change.
 #[derive(Debug, Clone, Default)]
-pub struct SharedRules(Arc<RwLock<Vec<PermissionRule>>>);
+pub struct SharedRules(Arc<RwLock<RulesInner>>);
+
+#[derive(Debug, Default)]
+struct RulesInner {
+    rules: Vec<PermissionRule>,
+    /// The converted rules, by scope (user, environment), made on first use.
+    converted: [Option<Arc<RuleSet>>; 2],
+}
 
 impl SharedRules {
     pub fn new(rules: Vec<PermissionRule>) -> Self {
-        SharedRules(Arc::new(RwLock::new(rules)))
+        SharedRules(Arc::new(RwLock::new(RulesInner {
+            rules,
+            converted: [None, None],
+        })))
     }
 
     pub fn get(&self) -> Vec<PermissionRule> {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .rules
             .clone()
     }
 
     pub fn set(&self, rules: Vec<PermissionRule>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = rules;
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = RulesInner {
+            rules,
+            converted: [None, None],
+        };
     }
+
+    /// The rules as Claude Code's lists, for `scope` (which decides what a relative path
+    /// means). Allow rules the conversion holds for review are left out.
+    fn converted(&self, scope: Scope) -> Arc<RuleSet> {
+        let slot = usize::from(scope == Scope::Environment);
+        if let Some(done) = &self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .converted[slot]
+        {
+            return Arc::clone(done);
+        }
+        let mut inner = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let made = Arc::new(converted_set(&inner.rules, scope, true));
+        inner.converted[slot] = Some(Arc::clone(&made));
+        made
+    }
+}
+
+/// Older rules converted to one set; without `allows`, only their ask and deny rules.
+fn converted_set(rules: &[PermissionRule], scope: Scope, allows: bool) -> RuleSet {
+    let conversion = convert_rules(rules, scope);
+    let mut parsed = Vec::new();
+    let lists = [
+        (RuleKind::Allow, &conversion.allow),
+        (RuleKind::Ask, &conversion.ask),
+        (RuleKind::Deny, &conversion.deny),
+    ];
+    for (kind, list) in lists {
+        if kind == RuleKind::Allow && !allows {
+            continue;
+        }
+        parsed.extend(list.iter().filter_map(|text| Rule::parse(text, kind).ok()));
+    }
+    RuleSet::new(parsed)
+}
+
+/// Claude Code's `allow`, `ask` and `deny` lists, parsed: one rule set, and a line for each
+/// entry that could not be used (malformed, or inert such as an unanchored allow glob).
+#[must_use]
+pub fn parse_lists(allow: &[String], ask: &[String], deny: &[String]) -> (RuleSet, Vec<String>) {
+    let mut rules = Vec::new();
+    let mut skipped = Vec::new();
+    for (kind, list) in [
+        (RuleKind::Allow, allow),
+        (RuleKind::Ask, ask),
+        (RuleKind::Deny, deny),
+    ] {
+        for text in list {
+            match Rule::parse(text, kind) {
+                Ok(rule) => rules.push(rule),
+                Err(error) => skipped.push(format!("`{text}`: {error}")),
+            }
+        }
+    }
+    (RuleSet::new(rules), skipped)
+}
+
+/// The user's own `allow`, `ask` and `deny` lists, parsed, shared like [`SharedRules`] so a saved
+/// change applies to running sessions from their next call.
+#[derive(Debug, Clone, Default)]
+pub struct SharedLists(Arc<RwLock<Arc<RuleSet>>>);
+
+impl SharedLists {
+    pub fn new(rules: RuleSet) -> Self {
+        SharedLists(Arc::new(RwLock::new(Arc::new(rules))))
+    }
+
+    pub fn get(&self) -> Arc<RuleSet> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn set(&self, rules: RuleSet) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(rules);
+    }
+}
+
+/// What the user turned on of the permission changes that are off by default
+/// (`permissions.read_only_commands`, `permissions.check_redirect_targets`). Only the user sets
+/// them: both keys are `user_only` ([`crate::settings`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OptIns {
+    /// The read-only command set runs without a rule ([`crate::read_only`]).
+    pub read_only_commands: bool,
+    /// A command with a redirect may match an allow rule once every target passes the check.
+    pub check_redirect_targets: bool,
+}
+
+/// Where a session's calls are resolved: its working directory as rules see it (the first
+/// folder; a writer's worktree as the delegator's folder it stands in for), the folder its
+/// commands run in and whether that is on this machine, the home folder and the user's
+/// configuration folder (the `/` anchor of the user's rules).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Folders {
+    working_dir: Option<String>,
+    run_dir: Option<String>,
+    local: bool,
+    home: Option<String>,
+    config_dir: Option<String>,
 }
 
 /// A session's permission mode, shared by its agents so a change applies from their next call.
@@ -127,15 +264,26 @@ impl SharedMode {
     }
 }
 
-/// A session's rules: the global ones and its environment's, and its permission mode.
+/// A session's rules: the user's, its environment's and its repository's, its permission mode
+/// and what the user turned on.
 #[derive(Debug, Clone, Default)]
 pub struct Permissions {
+    /// The user's older `rules`.
     pub global: SharedRules,
+    /// The user's `allow`, `ask` and `deny` lists.
+    pub global_lists: SharedLists,
+    /// The environment's rules (`environments.json`).
     pub environment: SharedRules,
     pub mode: SharedMode,
-    /// Rules fixed for the session when it started, counted with its environment's: the ask
-    /// and deny rules of the environment's own configuration file.
+    /// Rules fixed for the session when it started: the ask and deny rules of the environment's
+    /// own configuration file, in the older shape, as given.
     fixed: Vec<PermissionRule>,
+    /// [`Self::fixed`] converted, ask and deny only.
+    fixed_set: Arc<RuleSet>,
+    /// The repository's `ask` and `deny` lists (`.imperium/config.toml`, `.claude/settings.json`).
+    repository: Arc<RuleSet>,
+    opt_ins: OptIns,
+    folders: Folders,
     /// What a subagent's `git push` does (`permissions.subagent_push`), for the session.
     subagent_push: SubagentPush,
 }
@@ -143,23 +291,39 @@ pub struct Permissions {
 impl PartialEq for Permissions {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.global.0, &other.global.0)
+            && Arc::ptr_eq(&self.global_lists.0, &other.global_lists.0)
             && Arc::ptr_eq(&self.environment.0, &other.environment.0)
             && Arc::ptr_eq(&self.mode.0, &other.mode.0)
             && self.fixed == other.fixed
+            && self.repository == other.repository
+            && self.opt_ins == other.opt_ins
+            && self.folders == other.folders
             && self.subagent_push == other.subagent_push
     }
 }
 
 impl Eq for Permissions {}
 
+/// One scope's rules, with the folder its `/` patterns are relative to.
+struct ScopeRules {
+    rules: Arc<RuleSet>,
+    anchor: String,
+}
+
 impl Permissions {
     pub fn new(global: SharedRules, environment: SharedRules) -> Self {
         Permissions {
             global,
             environment,
-            mode: SharedMode::default(),
-            fixed: Vec::new(),
-            subagent_push: SubagentPush::default(),
+            ..Permissions::default()
+        }
+    }
+
+    /// The same rules with the user's own `allow`, `ask` and `deny` lists.
+    pub fn with_user_lists(self, global_lists: SharedLists) -> Self {
+        Permissions {
+            global_lists,
+            ..self
         }
     }
 
@@ -182,12 +346,96 @@ impl Permissions {
         }
     }
 
-    /// The same rules with `rules` added for this session. They are evaluated apart from the
-    /// global and environment rules and the stronger action wins, so a fixed `ask` never
-    /// weakens a `deny`.
+    /// The same rules with `rules` added for this session: the ask and deny rules of the
+    /// environment's own configuration file, in the older shape. An allow among them is not
+    /// applied.
     pub fn with_fixed_rules(self, rules: Vec<PermissionRule>) -> Self {
+        let fixed_set = Arc::new(converted_set(&rules, Scope::Environment, false));
         Permissions {
             fixed: rules,
+            fixed_set,
+            ..self
+        }
+    }
+
+    /// The same rules with the repository's ask and deny lists (from `.imperium/config.toml`,
+    /// `config.local.toml` and `.claude/settings.json`). A repository's allow rules wait for the
+    /// trust step and are never given here; an allow in `rules` is dropped all the same.
+    pub fn with_repository_rules(self, rules: RuleSet) -> Self {
+        let kept = rules
+            .rules()
+            .iter()
+            .filter(|rule| rule.kind() != RuleKind::Allow)
+            .cloned()
+            .collect();
+        Permissions {
+            repository: Arc::new(RuleSet::new(kept)),
+            ..self
+        }
+    }
+
+    /// The same rules with the user's opt-in settings.
+    pub fn with_opt_ins(self, opt_ins: OptIns) -> Self {
+        Permissions { opt_ins, ..self }
+    }
+
+    /// What the user turned on.
+    pub fn opt_ins(&self) -> OptIns {
+        self.opt_ins
+    }
+
+    /// The same rules for a session whose working directory (first folder) is `dir`; `local`
+    /// says it is on this machine, so the read-only command set can resolve the paths a command
+    /// names (a remote folder's cannot be, so its commands are never in the set).
+    pub fn with_working_dir(self, dir: &str, local: bool) -> Self {
+        Permissions {
+            folders: Folders {
+                working_dir: Some(dir.to_string()),
+                run_dir: Some(dir.to_string()),
+                local,
+                ..self.folders
+            },
+            ..self
+        }
+    }
+
+    /// The same rules with the working directory as rules see it set to `dir`, commands still
+    /// running where [`Self::with_working_dir`] said: a writer's worktree, whose paths rules see
+    /// as the delegator's.
+    pub fn with_rules_dir(self, dir: &str) -> Self {
+        Permissions {
+            folders: Folders {
+                working_dir: Some(dir.to_string()),
+                ..self.folders
+            },
+            ..self
+        }
+    }
+
+    /// Whether a working directory was given ([`Self::with_working_dir`]).
+    pub fn has_working_dir(&self) -> bool {
+        self.folders.working_dir.is_some()
+    }
+
+    /// The same rules with the home folder set (otherwise `HOME` or `USERPROFILE`).
+    pub fn with_home(self, home: &str) -> Self {
+        Permissions {
+            folders: Folders {
+                home: Some(home.to_string()),
+                ..self.folders
+            },
+            ..self
+        }
+    }
+
+    /// The same rules with the user's configuration folder, the `/` anchor of the user's rules
+    /// (otherwise the home folder).
+    pub fn with_config_dir(self, dir: &str) -> Self {
+        Permissions {
+            folders: Folders {
+                config_dir: Some(dir.to_string()),
+                ..self.folders
+            },
             ..self
         }
     }
@@ -200,27 +448,371 @@ impl Permissions {
         }
     }
 
+    fn home(&self) -> Option<String> {
+        self.folders.home.clone().or_else(home_dir)
+    }
+
+    /// The working directory, normalised: the one given, else what a path call's absolute and
+    /// relative forms say it is, else the filesystem root.
+    fn cwd_for(&self, target: &Target) -> String {
+        if let Some(dir) = &self.folders.working_dir {
+            return normalise_path(dir);
+        }
+        if let Target::Path {
+            absolute,
+            relative: Some(relative),
+        } = target
+        {
+            let absolute = normalise_path(absolute);
+            let relative = normalise_path(relative);
+            if relative.is_empty() {
+                return absolute;
+            }
+            if let Some(dir) = absolute.strip_suffix(&format!("/{relative}")) {
+                return if dir.is_empty() {
+                    "/".into()
+                } else {
+                    dir.into()
+                };
+            }
+        }
+        "/".into()
+    }
+
+    /// Every scope's rules: the user's lists and older rules (anchored at the configuration
+    /// folder), the environment's, the fixed ones and the repository's (at the working
+    /// directory).
+    fn scopes(&self, cwd: &str) -> Vec<ScopeRules> {
+        let user_anchor = self
+            .folders
+            .config_dir
+            .clone()
+            .or_else(|| self.home())
+            .map_or_else(|| cwd.to_string(), |dir| normalise_path(&dir));
+        vec![
+            ScopeRules {
+                rules: self.global_lists.get(),
+                anchor: user_anchor.clone(),
+            },
+            ScopeRules {
+                rules: self.global.converted(Scope::User),
+                anchor: user_anchor,
+            },
+            ScopeRules {
+                rules: self.environment.converted(Scope::Environment),
+                anchor: cwd.to_string(),
+            },
+            ScopeRules {
+                rules: Arc::clone(&self.fixed_set),
+                anchor: cwd.to_string(),
+            },
+            ScopeRules {
+                rules: Arc::clone(&self.repository),
+                anchor: cwd.to_string(),
+            },
+        ]
+    }
+
+    fn context(&self, cwd: &str, anchor: &str) -> PathContext {
+        PathContext {
+            cwd: cwd.to_string(),
+            home: self
+                .home()
+                .map_or_else(|| "/".to_string(), |home| normalise_path(&home)),
+            anchor: anchor.to_string(),
+        }
+    }
+
+    /// Whether any scope's rules of `kind` match `call`.
+    fn any_matches(
+        &self,
+        scopes: &[ScopeRules],
+        cwd: &str,
+        kind: RuleKind,
+        call: &Call<'_>,
+    ) -> bool {
+        scopes.iter().any(|scope| {
+            scope
+                .rules
+                .matches(kind, call, &self.context(cwd, &scope.anchor))
+        })
+    }
+
     /// What the rules say about a call to `tool` on `target`; `None` when no rule matches.
     pub fn evaluate(&self, tool: &str, target: &Target) -> Option<RuleAction> {
-        let own = evaluate(&self.global.get(), &self.environment.get(), tool, target);
-        if self.fixed.is_empty() {
-            return own;
+        self.evaluation(tool, target).0
+    }
+
+    /// [`Self::evaluate`], and for a command what the read-only set makes of it.
+    fn evaluation(
+        &self,
+        tool: &str,
+        target: &Target,
+    ) -> (Option<RuleAction>, Option<read_only::Verdict>) {
+        let cwd = self.cwd_for(target);
+        let scopes = self.scopes(&cwd);
+        match target {
+            Target::Command(line) => self.evaluate_line(&scopes, &cwd, line),
+            Target::Path { absolute, .. } => {
+                let path = normalise_path(absolute);
+                let call = match canonical_tool(tool) {
+                    Some(Canonical::Read) => Call::Path {
+                        tool: PathTool::Read,
+                        path: &path,
+                    },
+                    Some(Canonical::Edit) => Call::Path {
+                        tool: PathTool::Edit,
+                        path: &path,
+                    },
+                    _ => Call::Tool {
+                        name: tool,
+                        argument: None,
+                    },
+                };
+                (self.decide(&scopes, &cwd, &call), None)
+            }
+            Target::Other => (
+                self.decide(
+                    &scopes,
+                    &cwd,
+                    &Call::Tool {
+                        name: tool,
+                        argument: None,
+                    },
+                ),
+                None,
+            ),
         }
-        // The fixed rules are not subject to "an environment rule overrides a global one of equal
-        // specificity": they only add to what the user's rules say, so they can make a call
-        // ask or deny but never undo the user's deny.
-        own.max(evaluate(&[], &self.fixed, tool, target))
+    }
+
+    /// Deny, then ask, then allow, across every scope.
+    fn decide(&self, scopes: &[ScopeRules], cwd: &str, call: &Call<'_>) -> Option<RuleAction> {
+        [
+            (RuleKind::Deny, RuleAction::Deny),
+            (RuleKind::Ask, RuleAction::Ask),
+            (RuleKind::Allow, RuleAction::Allow),
+        ]
+        .into_iter()
+        .find(|(kind, _)| self.any_matches(scopes, cwd, *kind, call))
+        .map(|(_, action)| action)
+    }
+
+    /// A command line: read as `sh` and as `cmd` would read it. Deny and ask rules (and those on
+    /// the files it redirects, and on the paths a command of the read-only set reads) match in
+    /// either reading; allow rules must cover every command in both, with the redirects checked.
+    fn evaluate_line(
+        &self,
+        scopes: &[ScopeRules],
+        cwd: &str,
+        line: &str,
+    ) -> (Option<RuleAction>, Option<read_only::Verdict>) {
+        let analyses = [analyse(line, Dialect::Posix), analyse(line, Dialect::Cmd)];
+        let read_only = self.read_only_verdict(scopes, cwd, line);
+        let read_rule = read_only.and_then(|verdict| verdict.rule);
+        for (kind, action) in [
+            (RuleKind::Deny, RuleAction::Deny),
+            (RuleKind::Ask, RuleAction::Ask),
+        ] {
+            let redirected = analyses.iter().flat_map(|a| &a.redirects).any(|redirect| {
+                self.redirect_path(cwd, redirect).is_some_and(|path| {
+                    let call = Call::Path {
+                        tool: match redirect.kind {
+                            RedirectKind::Output => PathTool::Edit,
+                            RedirectKind::Input => PathTool::Read,
+                        },
+                        path: &path,
+                    };
+                    self.any_matches(scopes, cwd, kind, &call)
+                })
+            });
+            let by_path = match kind {
+                RuleKind::Deny => read_rule == Some(read_only::ReadRule::Deny),
+                _ => read_rule.is_some(),
+            };
+            if by_path
+                || redirected
+                || analyses
+                    .iter()
+                    .any(|analysis| self.any_matches(scopes, cwd, kind, &Call::Command(analysis)))
+            {
+                return (Some(action), read_only);
+            }
+        }
+        let allow_rules: Vec<Rule> = scopes
+            .iter()
+            .flat_map(|scope| scope.rules.rules().iter())
+            .filter(|rule| rule.kind() == RuleKind::Allow)
+            .cloned()
+            .collect();
+        let allow = RuleSet::new(allow_rules);
+        let context = self.context(cwd, cwd);
+        let allowed = analyses.iter().all(|analysis| {
+            allow.matches(RuleKind::Allow, &Call::Command(analysis), &context)
+                && self.redirects_pass(scopes, cwd, analysis)
+        });
+        (allowed.then_some(RuleAction::Allow), read_only)
+    }
+
+    /// A redirect's target as a normalised absolute path, when it can be read from the text.
+    fn redirect_path(&self, cwd: &str, redirect: &Redirect) -> Option<String> {
+        if redirect.uncertain {
+            return None;
+        }
+        let target = normalise_path(&redirect.target);
+        Some(if target.starts_with('/') {
+            target
+        } else {
+            normalise_path(&format!("{cwd}/{target}"))
+        })
+    }
+
+    /// Whether a line's redirects let an allow rule match it: none, or, with
+    /// `permissions.check_redirect_targets` on, every target plainly named, in the working
+    /// directory once resolved, not floored, and matched by no ask rule (deny and ask rules on
+    /// a target are applied before allow rules are looked at).
+    fn redirects_pass(&self, scopes: &[ScopeRules], cwd: &str, analysis: &CommandAnalysis) -> bool {
+        if analysis.redirects.is_empty() {
+            return true;
+        }
+        if !self.opt_ins.check_redirect_targets {
+            return false;
+        }
+        analysis.redirects.iter().all(|redirect| {
+            let Some(path) = self.redirect_path(cwd, redirect) else {
+                return false;
+            };
+            // On this machine the target is resolved on disk, so a link out of the working
+            // directory does not pass; a remote folder's is read from the text.
+            let (normal, native, root) = match (&self.folders.run_dir, self.folders.local) {
+                (Some(dir), true) => {
+                    let dir = std::path::Path::new(dir);
+                    let (Some(real), Some(root)) = (
+                        resolved_form(&dir.join(&redirect.target)),
+                        resolved_form(dir),
+                    ) else {
+                        return false;
+                    };
+                    let native = real.to_string_lossy().replace('\\', "/");
+                    (
+                        normalise_path(&native),
+                        native,
+                        normalise_path(&root.to_string_lossy()),
+                    )
+                }
+                _ => (path.clone(), path, cwd.to_string()),
+            };
+            if !path_under(&normal, &root) {
+                return false;
+            }
+            let (tool, kind) = match redirect.kind {
+                RedirectKind::Output => (PathTool::Edit, CallKind::Edit),
+                RedirectKind::Input => (PathTool::Read, CallKind::Read),
+            };
+            let floored = safety_floor(
+                kind,
+                &Target::Path {
+                    absolute: native,
+                    relative: None,
+                },
+            );
+            !floored
+                && !self.any_matches(
+                    scopes,
+                    cwd,
+                    RuleKind::Ask,
+                    &Call::Path {
+                        tool,
+                        path: &normal,
+                    },
+                )
+        })
+    }
+
+    /// What the read-only set makes of a line, when its paths can be resolved on this machine:
+    /// the `Read` rules its path arguments meet, and whether it is in the set.
+    fn read_only_verdict(
+        &self,
+        scopes: &[ScopeRules],
+        cwd: &str,
+        line: &str,
+    ) -> Option<read_only::Verdict> {
+        let dir = self
+            .folders
+            .run_dir
+            .as_ref()
+            .filter(|_| self.folders.local)?;
+        // With the set off, only `Read` deny and ask rules on the paths matter.
+        let read_rules = scopes.iter().any(|scope| {
+            scope
+                .rules
+                .rules()
+                .iter()
+                .any(|rule| rule.kind() != RuleKind::Allow && rule.tool().names("read_file"))
+        });
+        if !(self.opt_ins.read_only_commands || read_rules) {
+            return None;
+        }
+        // Paths are checked as they resolve, so a rule relative to the working directory is
+        // also tried against the directory's real path (a link or 8.3 name in it).
+        let real = resolved_form(std::path::Path::new(dir))
+            .map(|real| normalise_path(&real.to_string_lossy()))
+            .filter(|real| real != cwd);
+        let real_scopes = real.as_deref().map(|real| self.scopes(real));
+        let read_rule = |path: &str| -> Option<read_only::ReadRule> {
+            let call = Call::Path {
+                tool: PathTool::Read,
+                path,
+            };
+            let mut forms = vec![(scopes, cwd)];
+            if let (Some(real), Some(real_scopes)) = (real.as_deref(), real_scopes.as_deref()) {
+                forms.push((real_scopes, real));
+            }
+            if forms
+                .iter()
+                .any(|(scopes, cwd)| self.any_matches(scopes, cwd, RuleKind::Deny, &call))
+            {
+                Some(read_only::ReadRule::Deny)
+            } else if forms
+                .iter()
+                .any(|(scopes, cwd)| self.any_matches(scopes, cwd, RuleKind::Ask, &call))
+            {
+                Some(read_only::ReadRule::Ask)
+            } else {
+                None
+            }
+        };
+        let checker = read_only::Checker {
+            cwd: std::path::PathBuf::from(dir),
+            home: self.home().map(std::path::PathBuf::from),
+            walk: self.opt_ins.read_only_commands,
+            read_rule: &read_rule,
+        };
+        let running = if cfg!(windows) {
+            Dialect::Cmd
+        } else {
+            Dialect::Posix
+        };
+        Some(read_only::classify(line, running, &checker))
+    }
+
+    /// Whether a bare-tool deny in any scope (`Bash`, `WebFetch`, `mcp__*`) takes the tool
+    /// called `name` off the list the model is given. Its calls are refused all the same.
+    pub fn removes_tool(&self, name: &str) -> bool {
+        self.scopes("/")
+            .iter()
+            .any(|scope| scope.rules.removes_tool(name))
     }
 
     /// Whether any rule could ask about or deny something, so callers can skip per-file checks
     /// without.
     pub fn has_ask_or_deny_rules(&self) -> bool {
-        self.global
-            .get()
-            .iter()
-            .chain(self.environment.get().iter())
-            .chain(self.fixed.iter())
-            .any(|rule| rule.action != RuleAction::Allow)
+        self.scopes("/").iter().any(|scope| {
+            scope
+                .rules
+                .rules()
+                .iter()
+                .any(|rule| rule.kind() != RuleKind::Allow)
+        })
     }
 
     /// The session's permission mode now.
@@ -239,6 +831,11 @@ impl Permissions {
     /// relaxed it (`permissions.subagent_push = "ask"`); only the root agent publishes. A push
     /// only guessed from the words of a line that could not be read asks, floored, in every
     /// mode. Neither a rule nor an answer to an earlier question lifts either.
+    ///
+    /// The order is the pipeline of docs/05-tools-and-isolation.md#the-decision-pipeline: the
+    /// configuration and command refusals, deny rules, plan mode, the floor (with `always_asks`
+    /// tools and a subagent's push), a capped turn and ask rules all decide before an allow
+    /// rule, the read-only command set or the mode can let a call run.
     pub fn judge(
         &self,
         caller: Caller,
@@ -247,7 +844,7 @@ impl Permissions {
         kind: CallKind,
         floor_override: Option<bool>,
     ) -> Judgement {
-        let rule = self.evaluate(tool, target);
+        let (rule, read_only) = self.evaluation(tool, target);
         // Writing the user's own configuration is refused before anyone is asked.
         if kind == CallKind::Edit
             && let Target::Path { absolute, .. } = target
@@ -282,7 +879,20 @@ impl Permissions {
             // A push read with the setting relaxed, or one only guessed: asked every time.
             floored |= git.push || git.may_push;
         }
-        let mut decision = decide_call(self.mode(), kind, rule, floored);
+        let mode = self.mode();
+        let mut decision = decide_call(mode, kind, rule, floored);
+        // The read-only command set, with the allow rules: only a call nothing above decided
+        // (no rule matched, the floor does not cover it) and outside `ask` mode, which asks for
+        // every command. In `plan` it runs like a read.
+        if kind == CallKind::Execute
+            && rule.is_none()
+            && !floored
+            && mode != PermissionMode::Ask
+            && self.opt_ins.read_only_commands
+            && read_only.is_some_and(|verdict| verdict.read_only)
+        {
+            decision = decide_call(mode, CallKind::Read, None, false);
+        }
         // A capped turn asks for everything but a read, whatever the tool's default is (web
         // search and fetch, browser, MCP and extension tools on an allow list, ...) and
         // whatever rules, session approvals or pre-approval say. Deny rules and plan mode
@@ -623,6 +1233,28 @@ pub fn user_only_call(kind: CallKind, target: &Target) -> bool {
     }
 }
 
+/// Whether `absolute` is under a folder of [`protect_dir_for_user`].
+pub(crate) fn user_only_dir(absolute: &str) -> bool {
+    under_any(&USER_ONLY_DIRS, absolute)
+}
+
+/// Whether the normalised `path` is `dir` or under it (case folded on Windows and macOS).
+fn path_under(path: &str, dir: &str) -> bool {
+    let fold = |text: &str| {
+        if cfg!(any(windows, target_os = "macos")) {
+            text.to_lowercase()
+        } else {
+            text.to_string()
+        }
+    };
+    let (path, dir) = (fold(path), fold(dir.trim_end_matches('/')));
+    dir.is_empty()
+        || path == dir
+        || path
+            .strip_prefix(&dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Whether `line` names a folder of `list` (as [`command_names_guarded_dir`] reads a line).
 fn line_names_any(list: &std::sync::Mutex<Vec<String>>, line: &str) -> bool {
     let flat = normalise_dir(&line.replace(['"', '\''], ""));
@@ -813,10 +1445,16 @@ pub fn project_extension_file(absolute: &str) -> bool {
 pub const REFUSED_WRITE_ADVICE: &str = "this path holds what Imperium loads as the user's own configuration (skills, plugins, mods, agents, commands, config.toml), so file tools never write there, in any permission mode. To add a skill, plugin or mod use install_extension, which asks the user and then needs their approval in the Imperium desktop app; to change the configuration, ask the user to do it in the app";
 
 /// `path` with its nearest existing ancestor canonicalised and the missing rest appended.
-fn resolved_form(path: &std::path::Path) -> Option<std::path::PathBuf> {
+/// `None` when a missing part is a dangling symbolic link (or another reparse point whose
+/// target does not exist): what it names cannot be read from the path, and writing through it
+/// creates its target wherever that is.
+pub(crate) fn resolved_form(path: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut existing = path;
     let mut missing = Vec::new();
     while !existing.exists() {
+        if std::fs::symlink_metadata(existing).is_ok() {
+            return None;
+        }
         missing.push(existing.file_name()?.to_owned());
         existing = existing.parent()?;
     }
@@ -837,7 +1475,7 @@ fn in_protected_dir(absolute: &str) -> bool {
 }
 
 /// Built-in ask rules for writing files that hold secrets.
-const FLOOR_PATHS: &[&str] = &[
+pub(crate) const FLOOR_PATHS: &[&str] = &[
     ".env",
     ".env.*",
     "*.pem",
@@ -976,7 +1614,7 @@ fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
     }
     match target {
         Target::Path { absolute, relative } => {
-            path_matches(&rule.pattern, absolute, relative.as_deref())
+            aliases::rule_path_matches(rule, absolute, relative.as_deref())
         }
         Target::Command(line) => prefix_matches(&rule.pattern, &command_words(line)),
         Target::Other => false,
@@ -1179,7 +1817,8 @@ fn is_absolute_pattern(pattern: &str) -> bool {
 /// at any depth (`.env`, `*.pem`); an absolute pattern (or one starting with `~`) matches the
 /// absolute path; any other pattern matches the path relative to the working directory. `*` and
 /// `?` stay within one path segment, `**` crosses segments, and `dir/**` also matches `dir`.
-/// Matching ignores case on Windows.
+/// Matching ignores case on Windows. The pattern is compared as written; a rule's pattern goes
+/// through [`aliases::rule_path_matches`], which also compares its resolved spelling.
 fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
     let pattern = expand_home(pattern).replace('\\', "/");
     let pattern = pattern.trim().trim_start_matches("./");

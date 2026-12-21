@@ -328,6 +328,9 @@ export function RuntimeCard({ client, onChanged }: { client: DaemonClient; onCha
           )}
         </div>
       )}
+      {install?.state === "done" && install.message && (
+        <p className="muted" role="status">{`Installed ${install.pack}: ${install.message}`}</p>
+      )}
       {update && (
         <div className="runtime-install">
           {update.state === "failed" ? (

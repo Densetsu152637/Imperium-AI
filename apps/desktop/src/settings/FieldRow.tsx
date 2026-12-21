@@ -1,11 +1,15 @@
 // One settings field: its label, description and control.
 
 import type { CSSProperties } from "react";
+
+import { Notice } from "@imperium/ui";
+
 import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
 import { Switch as Toggle } from "../components/Switch";
 import { DEFAULT_SETTINGS, type AppSettings } from "./settings";
 import type { Field } from "./fields";
+import { GlassPreview } from "./GlassPreview";
 
 export function FieldRow({
   field,
@@ -19,8 +23,8 @@ export function FieldRow({
   const { control } = field;
   const changed = value !== DEFAULT_SETTINGS[field.key];
   const badge = changed ? (
-    <button className="ghost reset-link" onClick={() => onChange(field.key, DEFAULT_SETTINGS[field.key])} title="Back to the default">
-      reset
+    <button className="ghost reset-link" onClick={() => onChange(field.key, DEFAULT_SETTINGS[field.key])} aria-label={`Reset ${field.label} to its default`}>
+      Reset
     </button>
   ) : null;
   return (
@@ -47,14 +51,16 @@ export function FieldRow({
               aria-label={option.label}
               title={option.label}
               className={`swatch${value === option.value ? " selected" : ""}`}
-              style={{ "--swatch": option.color } as CSSProperties}
+              style={{ "--swatch": option.color, ...(option.fill ? { "--swatch-fill": option.fill } : {}) } as CSSProperties}
               onClick={() => onChange(field.key, option.value as never)}
             />
           ))}
         </div>
       )}
       {control.type === "slider" && (
-        <label className="slider">
+        <label className="slider" style={control.safeMax === undefined ? undefined : ({ "--slider-safe": (control.safeMax - control.min) / (control.max - control.min) } as CSSProperties)}>
+          {/* The mark at the readable limit: the track goes on past it. */}
+          {control.safeMax !== undefined && <span className="slider-safe-mark" aria-hidden="true" />}
           <input
             type="range"
             min={control.min}
@@ -67,6 +73,12 @@ export function FieldRow({
           <output>{control.format(Number(value))}</output>
         </label>
       )}
+      {control.type === "slider" && control.warning && control.safeMax !== undefined && Number(value) > control.safeMax + 1e-9 && (
+        <Notice tone="warn" className="slider-warning">
+          {control.warning}
+        </Notice>
+      )}
+      {control.type === "slider" && control.preview && <GlassPreview />}
     </Row>
   );
 }

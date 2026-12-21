@@ -235,8 +235,44 @@ impl Agent {
             (None, Some(model)) => Some(model),
             _ => None,
         };
+        // The file's `tier` (economy, specialist, frontier) wins over its `model`; a call's model
+        // overrides both. A tier this build does not know is told, and the model is used.
+        let mut file_notes = Vec::new();
+        let file_tier = match (
+            &args.model,
+            named_def.as_ref().and_then(|def| def.tier.as_deref()),
+        ) {
+            (None, Some(text)) => match parse_file_tier(text) {
+                Some(tier) => Some(tier),
+                None => {
+                    file_notes.push(format!(
+                        "the agent {} has the tier {text:?}, which is not economy, specialist or \
+                         frontier, so its model (if any) was used",
+                        named_def.as_ref().map_or("", |def| def.name.as_str())
+                    ));
+                    None
+                }
+            },
+            _ => None,
+        };
+        let file_model = file_model.filter(|_| file_tier.is_none());
         let inherit_model = file_model == Some("inherit");
         let file_model = file_model.filter(|_| !inherit_model);
+        // A Claude tier alias (`haiku`, `sonnet`, `opus`, or a `claude-` id of one) in a file with
+        // no `tier` names a tier of Imperium's own, not a model, unless the model table has a row
+        // of exactly that name.
+        let alias_tier = file_tier.or_else(|| {
+            file_model
+                .filter(|wanted| {
+                    !self
+                        .shared
+                        .catalog
+                        .iter()
+                        .any(|row| row.id == *wanted || row.model.spec == *wanted)
+                })
+                .and_then(claude_alias_tier)
+        });
+        let file_model = file_model.filter(|_| alias_tier.is_none());
         let session_id = self.shared.session_id.clone();
         let request_by = |named, deadline_s| {
             task_request(
@@ -278,7 +314,6 @@ impl Agent {
         } else {
             Tier::Basic
         };
-        let mut file_notes = Vec::new();
         // The agent file's model (or the session's, for `inherit`) is kept when it would miss
         // the deadline, since the user chose it; the delegator is told.
         let deadline_note = |spec: &str, agent: &str, notes: &mut Vec<String>| {
@@ -319,6 +354,27 @@ impl Agent {
                          this task requires (its tier, location or capabilities), so the task \
                          was routed normally",
                         def.name
+                    ));
+                }
+            } else if let Some(alias) = alias_tier {
+                // The alias is a preference for a tier: the best model of at least that tier that
+                // the task's call and rules allow, else normal routing (already in `routed`).
+                let tiered = crate::model::route_noted_floor(
+                    &self.shared.catalog,
+                    &self.shared.routing,
+                    &self.model,
+                    request(None),
+                    floor.max(alias),
+                    self.shared.local.as_deref(),
+                );
+                if !tiered.fell_back && location_ok(tiered.model.local) {
+                    routed = tiered;
+                } else {
+                    file_notes.push(format!(
+                        "the agent {} asks for the {} tier, and no model of it is available that meets what \
+                         this task requires, so the task was routed normally",
+                        def.name,
+                        alias.as_str()
                     ));
                 }
             } else if let Some(wanted) = file_model {
@@ -773,39 +829,49 @@ impl Agent {
         Ok(())
     }
 
-    /// `model`'s context window without loading it: the table's, or for a local model the
-    /// one its launch settings plan.
+    /// `model`'s context window without loading it: a hosted model's table value; for a local
+    /// model the one it is served or planned with, or the table's when that is smaller (a table
+    /// value larger than what the server holds would put compaction past the real limit).
     pub(super) fn known_window(&self, model: &ResolvedModel) -> Option<u64> {
-        model.context_window.or_else(|| {
-            self.shared
-                .local
-                .as_deref()
-                .filter(|_| model.local)
-                .and_then(|local| local.planned_context(&model.model))
-        })
+        let planned = self
+            .shared
+            .local
+            .as_deref()
+            .filter(|_| model.local)
+            .and_then(|local| local.planned_context(&model.model));
+        crate::runtime::local_first_window(model.context_window, planned)
+    }
+
+    /// Tokens of reply a mid-turn compaction leaves free on this agent's model: a local model's
+    /// reply reserve (its configurable reply cap), or [`compact::REPLY_HEADROOM_TOKENS`] when the
+    /// runtime cannot tell; none for a hosted model, whose window is the provider's to manage
+    /// (its trigger stays the configured share).
+    pub(super) fn reply_headroom(&self) -> u64 {
+        if !self.model.local {
+            return 0;
+        }
+        self.shared
+            .local
+            .as_deref()
+            .and_then(|local| local.reply_reserve(&self.model.model))
+            .unwrap_or(compact::REPLY_HEADROOM_TOKENS)
     }
 
     /// The window of this agent's current model to guard against: the table's for a hosted
     /// model; for a local one the window its launch settings plan (no slot is taken and nothing
     /// is loaded); a hosted model without a table value is asked; else a conservative default.
     pub(super) async fn window(&self) -> u64 {
-        let table = self.model.context_window;
-        let reported = if self.model.local {
-            self.local_models()
-                .and_then(|local| local.planned_context(&self.model.model))
-        } else if table.is_none() {
-            // A hosted endpoint holds no lease, so asking it takes nothing from a call.
-            match self
-                .client_for(&self.model, &self.holder(), None, false)
-                .await
-            {
-                Ok((client, _)) => self.shared.tokens.server_window(client.as_ref()).await,
+        let runtime = &self.shared.runtime;
+        // A hosted endpoint holds no lease, so asking it takes nothing from a call.
+        let hosted = if !self.model.local && self.model.context_window.is_none() {
+            match runtime.endpoint_client(&self.model) {
+                Ok(client) => self.shared.tokens.server_window(client.as_ref()).await,
                 Err(_) => None,
             }
         } else {
             None
         };
-        effective_window(table, self.model.local, reported)
+        runtime.window(&self.model, hosted)
     }
 
     /// Keeps an input that would fill the window out of the conversation: past the threshold
@@ -1437,6 +1503,42 @@ fn steer_refusal(labelled: u32, model: Option<&ResolvedModel>, id: &str) -> Opti
     })
 }
 
+/// How many times an unfinished subagent is continued before its parent is told.
+const MAX_CONTINUATIONS: u32 = 3;
+/// The follow-up an unfinished subagent is continued with.
+const CONTINUE_TEXT: &str = "You stopped before the task was done. Your conversation is kept: carry on from where you left off and finish it. If you were repeating the same step, take a different approach.";
+/// The most characters of a transcript digest.
+const TRANSCRIPT_CHARS: usize = 3_000;
+
+/// What an agent did, for a fresh agent that takes its task over after a hard failure: each
+/// tool call (name and the start of its arguments) and its latest words, newest last, clipped
+/// to the end that matters.
+fn transcript_digest(messages: &[ChatMessage]) -> String {
+    let mut lines = Vec::new();
+    for message in messages {
+        if let ChatMessage::Assistant {
+            content,
+            tool_calls,
+        } = message
+        {
+            for call in tool_calls {
+                let ran = effective_call(call);
+                lines.push(format!(
+                    "- called {} {}",
+                    ran.function.name,
+                    truncate(&ran.function.arguments, 120)
+                ));
+            }
+            if let Some(text) = content.as_deref().filter(|text| !text.trim().is_empty()) {
+                lines.push(format!("- said: {}", truncate(text.trim(), 300)));
+            }
+        }
+    }
+    let text = lines.join("\n");
+    let skip = text.chars().count().saturating_sub(TRANSCRIPT_CHARS);
+    text.chars().skip(skip).collect()
+}
+
 /// What a subagent needs to be retried on a stronger route when it fails.
 pub(super) struct Retry {
     pub(super) tier: Tier,
@@ -1453,6 +1555,35 @@ pub(super) struct Retry {
     /// The labels the task's conversation holds (its delegator's): a retry never goes to a
     /// hosted model while it holds any.
     pub(super) labelled: u32,
+}
+
+/// The tier a file's `tier` field names: `economy`, `specialist` or `frontier` (any case).
+fn parse_file_tier(text: &str) -> Option<Tier> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "economy" => Some(Tier::Basic),
+        "specialist" => Some(Tier::Standard),
+        "frontier" => Some(Tier::Frontier),
+        _ => None,
+    }
+}
+
+/// The tier of Imperium's own that a Claude model alias stands for: `haiku`, `sonnet` and `opus`
+/// or a `claude-` id with one of them in its name, current or legacy (any case). `None` for any
+/// other name.
+fn claude_alias_tier(name: &str) -> Option<Tier> {
+    let lower = name.trim().to_ascii_lowercase();
+    let family = |word: &str| match word {
+        "haiku" => Some(Tier::Basic),
+        "sonnet" => Some(Tier::Standard),
+        "opus" => Some(Tier::Frontier),
+        _ => None,
+    };
+    match lower.strip_prefix("claude-") {
+        None => family(&lower),
+        // `claude-sonnet-4-5`, and the older `claude-3-5-sonnet-20241022`: the first segment
+        // that names a family decides.
+        Some(rest) => rest.split(['-', '@', '[']).find_map(family),
+    }
 }
 
 /// What a delegating call asks routing for.
@@ -1517,6 +1648,180 @@ pub(super) fn named_agent(
     (named, notes)
 }
 
+/// Where a failed or unsure subagent is retried, and the labels its fresh agent carries; the
+/// refusal (empty when there is nothing to say) when it must not be retried: the daemon chooses
+/// the models, a budget waits for approval or is used up, no stronger route exists, or the task
+/// holds secrets a hosted route must not see.
+#[allow(clippy::too_many_arguments)]
+fn route_retry(
+    shared: &Arc<Shared>,
+    id: &str,
+    retry: &Retry,
+    session_model: &ResolvedModel,
+    failed_spec: &str,
+    failed_local: bool,
+    unsure: bool,
+    attempt: u32,
+) -> Result<(crate::model::Routed, u32), String> {
+    // On an initiative turn the daemon chooses the models, not the agent: no escalation.
+    if shared
+        .launcher
+        .as_ref()
+        .is_some_and(|launcher| launcher.model_choice_ignored())
+    {
+        return Err(String::new());
+    }
+    // A budget the user has not approved, or declined, at the model that just ran: stop
+    // rather than spend on a stronger one.
+    if let Some(gate) = &shared.budget_gate
+        && let crate::BudgetVerdict::Ask { .. } = gate.check(failed_spec)
+    {
+        return Err(format!(
+            "{id} on {failed_spec} needs a stronger route but its budget is waiting for approval, so it is not retried"
+        ));
+    }
+    let request = TaskRequest {
+        named: None,
+        tier: retry.tier,
+        location: retry.location,
+        tags: &retry.tags,
+        session: Some(&shared.session_id),
+        needs_tools: !retry.single_call,
+        deadline_s: retry.deadline_s,
+    };
+    let Some(routed) = escalate(
+        &shared.catalog,
+        &shared.routing,
+        session_model,
+        request,
+        failed_spec,
+        attempt,
+        shared.local.as_deref(),
+    ) else {
+        return Err(format!(
+            "{id} on {failed_spec} needs a stronger route and none is available, so it is not retried"
+        ));
+    };
+    let spec = routed.model.spec.clone();
+    // Labelled at spawn, or since (a steered message from a labelled conversation).
+    let labelled = retry.labelled | shared.labels_of(id);
+    if labelled != 0 && !routed.model.local {
+        return Err(format!(
+            "{id} on {failed_spec} needs a stronger route, but {spec} is hosted and the task \
+             holds labelled (secret) data, so it is not retried"
+        ));
+    }
+    // An unsure answer from a local model never sends the task off the machine.
+    if unsure && failed_local && !routed.model.local {
+        return Err(format!(
+            "{id} on {failed_spec} was unsure, but the stronger route {spec} is hosted, so it is not retried"
+        ));
+    }
+    if let Some(gate) = &shared.budget_gate
+        && let crate::BudgetVerdict::Blocked(message) = gate.check(&spec)
+    {
+        return Err(format!(
+            "{id} on {failed_spec} needs a stronger route but was not retried on {spec}: {message}"
+        ));
+    }
+    Ok((routed, labelled))
+}
+
+/// Continues a native subagent that stopped before it was done (a step cap the user set, the
+/// loop guard), in its own conversation, never as a fresh agent that starts over. The loop
+/// guard still ends a turn that goes round in circles, and the rounds are bounded
+/// ([`MAX_CONTINUATIONS`]) so a stop that keeps coming back reaches its parent, who can steer
+/// the subagent with `resume_agent`. Returns the last report.
+async fn continue_unfinished(shared: &Arc<Shared>, id: &str, mut report: TaskReport) -> TaskReport {
+    let mut round = 0;
+    while report.unfinished && round < MAX_CONTINUATIONS {
+        round += 1;
+        shared.emitter.emit(
+            id,
+            SessionEvent::Notice {
+                message: format!(
+                    "{id} stopped before it finished; continuing it in the same conversation ({round} of {MAX_CONTINUATIONS})"
+                ),
+            },
+        );
+        let Ok((handle, _)) = resume_subagent(shared, id, CONTINUE_TEXT.to_string(), None, None)
+        else {
+            break;
+        };
+        match handle.await {
+            Ok(next) => report = next,
+            Err(error) => {
+                // The claim made for the follow-up is let go, or the subagent would stay
+                // "running" and could not be resumed.
+                shared.agents.release(id, AgentStatus::Failed);
+                report.report = format!(
+                    "{}
+
+its continuation crashed: {error}",
+                    report.report
+                );
+                break;
+            }
+        }
+    }
+    report
+}
+
+/// What a fresh agent that takes a hard-failed task over is told: the brief, the first agent's
+/// report, and what it had done before it stopped.
+fn takeover_brief(brief: &str, failed_spec: &str, report: &TaskReport) -> String {
+    let done = if report.transcript.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "
+
+What it had done before it stopped (do not repeat what it found):
+{}",
+            report.transcript
+        )
+    };
+    format!(
+        "{brief}
+
+An earlier attempt at this task, by {failed_spec}, did not succeed or was not confident. Its report:
+{}{done}",
+        truncate(&report.report, REPORT_CHARS)
+    )
+}
+
+/// The fresh agent for a retry on `model` and the text it starts from.
+#[allow(clippy::too_many_arguments)]
+fn fresh_attempt(
+    shared: &Arc<Shared>,
+    id: &str,
+    retry: &Retry,
+    model: ResolvedModel,
+    labelled: u32,
+    brief: &str,
+    failed_spec: &str,
+    report: &TaskReport,
+) -> (Agent, String) {
+    let mut next = Agent::new_in(
+        id.to_string(),
+        Arc::clone(shared),
+        model,
+        false,
+        retry.role.clone(),
+        retry.workspace.clone(),
+        None,
+    )
+    .with_effort(retry.effort);
+    next.labelled = labelled;
+    if let Some(named) = &retry.named {
+        next = next.with_named(named.clone());
+    }
+    if retry.single_call {
+        next = next.single_call();
+    }
+    (next, takeover_brief(brief, failed_spec, report))
+}
+
 /// Runs a subagent and, when it fails, runs the task again on a stronger route: up to
 /// `routing.escalation_attempts` times, each on the model [`escalate`] picks (a rule's
 /// `escalate` list, else the tier above the failed model's), never the model that just failed.
@@ -1539,10 +1844,23 @@ pub(super) async fn run_escalating(
         .unwrap_or_else(|| agent.model.clone());
     let mut failed_spec = agent.model.spec.clone();
     let mut failed_local = agent.model.local;
+    // Only a native subagent is continued here: a harness one needs its frame.
+    let native = agent.ratio.is_none();
     let mut report = run_subagent(agent, brief.clone(), Some(spawned), false).await;
+    // A subagent that stopped before it was done (a step cap the user set, the loop guard) is
+    // continued in its own conversation, never replaced by a fresh agent that starts over. The
+    // loop guard still ends a turn that goes round in circles, and the rounds are bounded so a
+    // stop that keeps coming back reaches its parent, who can steer it with `resume_agent`.
+    if native {
+        report = continue_unfinished(&shared, &id, report).await;
+    }
     let Some(retry) = retry else {
         return report;
     };
+    // An unfinished subagent is the parent's to continue, never replaced by a fresh one.
+    if report.unfinished {
+        return report;
+    }
     let max = shared.routing.escalation_attempts;
     let mut attempt = 0;
     while needs_escalation(&report) && attempt < max {
@@ -1550,100 +1868,40 @@ pub(super) async fn run_escalating(
         let notice = |message: String| {
             shared.emitter.emit(&id, SessionEvent::Notice { message });
         };
-        // On an initiative turn the daemon chooses the models, not the agent: no escalation.
-        if shared
-            .launcher
-            .as_ref()
-            .is_some_and(|launcher| launcher.model_choice_ignored())
-        {
-            break;
-        }
-        // A budget the user has not approved, or declined, at the model that just ran: stop
-        // rather than spend on a stronger one.
-        if let Some(gate) = &shared.budget_gate
-            && let crate::BudgetVerdict::Ask { .. } = gate.check(&failed_spec)
-        {
-            notice(format!(
-                "{id} on {failed_spec} needs a stronger route but its budget is waiting for approval, so it is not retried"
-            ));
-            break;
-        }
-        // The subagent answered but said it is unsure, as opposed to failing.
-        let unsure = report.ok;
-        let request = TaskRequest {
-            named: None,
-            tier: retry.tier,
-            location: retry.location,
-            tags: &retry.tags,
-            session: Some(&shared.session_id),
-            needs_tools: !retry.single_call,
-            deadline_s: retry.deadline_s,
-        };
-        let Some(routed) = escalate(
-            &shared.catalog,
-            &shared.routing,
+        let (routed, labelled) = match route_retry(
+            &shared,
+            &id,
+            &retry,
             &session_model,
-            request,
             &failed_spec,
+            failed_local,
+            report.ok,
             attempt,
-            shared.local.as_deref(),
-        ) else {
-            notice(format!(
-                "{id} on {failed_spec} needs a stronger route and none is available, so it is not retried"
-            ));
-            break;
+        ) {
+            Ok(found) => found,
+            Err(refusal) => {
+                if !refusal.is_empty() {
+                    notice(refusal);
+                }
+                break;
+            }
         };
         let spec = routed.model.spec.clone();
-        // Labelled at spawn, or since (a steered message from a labelled conversation).
-        let labelled = retry.labelled | shared.labels_of(&id);
-        if labelled != 0 && !routed.model.local {
-            notice(format!(
-                "{id} on {failed_spec} needs a stronger route, but {spec} is hosted and the task \
-                 holds labelled (secret) data, so it is not retried"
-            ));
-            break;
-        }
-        // An unsure answer from a local model never sends the task off the machine.
-        if unsure && failed_local && !routed.model.local {
-            notice(format!(
-                "{id} on {failed_spec} was unsure, but the stronger route {spec} is hosted, so it is not retried"
-            ));
-            break;
-        }
-        if let Some(gate) = &shared.budget_gate
-            && let crate::BudgetVerdict::Blocked(message) = gate.check(&spec)
-        {
-            notice(format!(
-                "{id} on {failed_spec} needs a stronger route but was not retried on {spec}: {message}"
-            ));
-            break;
-        }
         notice(format!(
             "{id} did not succeed on {failed_spec}; retrying on {spec} (escalation {attempt} of {max})"
         ));
         for note in routed.notes {
             notice(format!("{id}: {note}"));
         }
-        let mut next = Agent::new_in(
-            id.clone(),
-            Arc::clone(&shared),
+        let (next, text) = fresh_attempt(
+            &shared,
+            &id,
+            &retry,
             routed.model,
-            false,
-            retry.role.clone(),
-            retry.workspace.clone(),
-            None,
-        )
-        .with_effort(retry.effort);
-        next.labelled = labelled;
-        if let Some(named) = &retry.named {
-            next = next.with_named(named.clone());
-        }
-        if retry.single_call {
-            next = next.single_call();
-        }
-        let text = format!(
-            "{brief}\n\nAn earlier attempt at this task, by {failed_spec}, did not succeed or was not confident. Its report:\n{}",
-            truncate(&report.report, REPORT_CHARS)
+            labelled,
+            &brief,
+            &failed_spec,
+            &report,
         );
         failed_spec = spec;
         failed_local = next.model.local;
@@ -1691,6 +1949,8 @@ pub(super) async fn run_subagent(
             ok: answer.ok,
             paused: false,
             report: truncate(&answer.report, REPORT_CHARS),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
     }
@@ -1748,6 +2008,7 @@ pub(super) async fn run_subagent(
             text: next.text,
             ok: next.ok,
             paused: next.paused,
+            unfinished: next.unfinished,
             usage: add_usage(&outcome.usage, &next.usage),
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
@@ -1765,6 +2026,7 @@ pub(super) async fn run_subagent(
             text: next.text,
             ok: next.ok,
             paused: next.paused,
+            unfinished: next.unfinished,
             usage: add_usage(&outcome.usage, &next.usage),
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
@@ -1813,6 +2075,8 @@ pub(super) async fn run_subagent(
             ok: false,
             paused: true,
             report: truncate(&outcome.text, REPORT_CHARS),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
     }
@@ -1879,6 +2143,8 @@ pub(super) async fn run_subagent(
         ok: outcome.ok,
         paused: false,
         report: super::result::with_result(truncate(&outcome.text, REPORT_CHARS), result.as_ref()),
+        unfinished: outcome.unfinished && !outcome.ok,
+        transcript: transcript_digest(agent.messages()),
         budget_stopped: agent.budget_stopped,
     }
 }
@@ -2144,6 +2410,33 @@ mod label_tests {
         }
     }
 
+    /// A fresh agent that takes a hard-failed task over is told what the first one did.
+    #[test]
+    fn the_transcript_digest_lists_calls_and_latest_words() {
+        let messages = vec![
+            ChatMessage::Assistant {
+                content: Some("looking at the parser".into()),
+                tool_calls: vec![imperium_api::ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: imperium_api::FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    },
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c1".into(),
+                content: "fn main() {}".into(),
+            },
+        ];
+        let digest = transcript_digest(&messages);
+        assert!(digest.contains("called read_file"), "{digest}");
+        assert!(digest.contains("a.rs"), "{digest}");
+        assert!(digest.contains("said: looking at the parser"), "{digest}");
+        assert!(transcript_digest(&[]).is_empty());
+    }
+
     /// A message from a labelled conversation reaches a local subagent only: never a hosted
     /// one, nor one whose model is unknown; an unlabelled one goes anywhere.
     #[test]
@@ -2167,6 +2460,7 @@ mod label_tests {
             text: "done".into(),
             ok: true,
             paused: false,
+            unfinished: false,
             usage: Usage::default(),
             cost_usd: Some(0.5),
         };
@@ -2180,5 +2474,57 @@ mod label_tests {
         assert!(stopped_on_cancel(done(), Some("user:worker"), true, false).ok);
         assert!(stopped_on_cancel(done(), None, true, true).ok);
         assert!(stopped_on_cancel(done(), Some("user:worker"), false, false).ok);
+    }
+
+    #[test]
+    fn a_local_window_is_never_larger_than_what_the_server_holds() {
+        use crate::runtime::local_first_window;
+        // A table value larger than the planned context is not believed for a local model.
+        assert_eq!(
+            local_first_window(Some(262_144), Some(188_370)),
+            Some(188_370)
+        );
+        // A smaller table value is the user's own limit and stays.
+        assert_eq!(
+            local_first_window(Some(32_768), Some(188_370)),
+            Some(32_768)
+        );
+        assert_eq!(local_first_window(None, Some(65_536)), Some(65_536));
+        // A hosted model (nothing planned) keeps its table value.
+        assert_eq!(local_first_window(Some(200_000), None), Some(200_000));
+        assert_eq!(local_first_window(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn claude_aliases_map_to_tiers_in_any_case() {
+        assert_eq!(claude_alias_tier("haiku"), Some(Tier::Basic));
+        assert_eq!(claude_alias_tier("Sonnet"), Some(Tier::Standard));
+        assert_eq!(claude_alias_tier("OPUS"), Some(Tier::Frontier));
+        assert_eq!(claude_alias_tier("claude-haiku-4-5"), Some(Tier::Basic));
+        assert_eq!(claude_alias_tier("Claude-Sonnet-4-5"), Some(Tier::Standard));
+        assert_eq!(claude_alias_tier("claude-opus"), Some(Tier::Frontier));
+        assert_eq!(
+            claude_alias_tier("claude-3-haiku-20240307"),
+            Some(Tier::Basic)
+        );
+        assert_eq!(
+            claude_alias_tier("Claude-3-5-Sonnet-20241022"),
+            Some(Tier::Standard)
+        );
+        assert_eq!(
+            claude_alias_tier("claude-3-opus-latest"),
+            Some(Tier::Frontier)
+        );
+        assert_eq!(claude_alias_tier("claude-3-sonnetish"), None);
+        assert_eq!(claude_alias_tier("claude-instant-1"), None);
+        assert_eq!(claude_alias_tier("sonnet-4-5"), None);
+        assert_eq!(claude_alias_tier("sonnetish"), None);
+        assert_eq!(claude_alias_tier("inherit"), None);
+        assert_eq!(claude_alias_tier("qwen:7b"), None);
     }
 }

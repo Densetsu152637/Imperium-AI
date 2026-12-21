@@ -287,6 +287,9 @@ pub struct DispatchCall {
     /// The frame's tool set is narrower than the session's: a tool that runs other tools
     /// (`run_script`, a subagent) would run them past the frame's set, so it is refused.
     pub tools_narrowed: bool,
+    /// The turn's message is in the main conversation (`context.append_turn` or
+    /// `context.append_task` ran): what the engine put in it is in view (RATIO-CTX-GATE).
+    pub turn_appended: bool,
 }
 
 /// The future a dispatcher returns.
@@ -577,6 +580,7 @@ impl super::RatioHost {
             gate: Arc::new(CallGate::default()),
             desk: Arc::clone(&self.desk),
             tools_narrowed,
+            turn_appended: *super::lock(&self.turn_appended),
         }))
     }
 
@@ -685,6 +689,7 @@ impl super::RatioHost {
                     gate: Arc::new(CallGate::default()),
                     desk: Arc::clone(&self.desk),
                     tools_narrowed: scope.tools != self.scope.tools,
+                    turn_appended: *super::lock(&self.turn_appended),
                 };
                 Step::Run(c, dispatch)
             })

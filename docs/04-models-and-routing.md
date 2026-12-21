@@ -86,9 +86,9 @@ read again, so such a save never brings an old value back.
 | `runtime.set_server` `{path}` | `imperium runtime use [<path>]` | Sets (or with null clears) `runtime.llamacpp.custom_path`; models loaded from then on use it. Answered only to a process of the user's own on the local socket ([who may call it](#llamacpp-updates)) |
 | (CLI only) | `imperium runtime use --build <bNNNNN>` | Rolls back (or forward) to an installed llama.cpp build, such as the one kept before an update; nothing is downloaded |
 | (CLI only) | `imperium runtime vllm setup\|status\|remove` | The managed vLLM environment ([backends](#runtimes)); runs on this machine, not through the daemon |
-| `runtime.install` `{release}` | `imperium runtime install [--yes]` | Installs the llama.cpp release the user approved (`release`, such as `b12900`: the latest as `runtime.check_update` showed it, or the pinned one) for this machine in the background with `runtime.install_progress` notifications, falling back to the next build when one does not run ([runtimes](#runtimes)). It is refused when the latest has changed since the approval. The CLI shows the source, size and SHA-256 digests and asks first, installs exactly the release it showed, and when that has no build that runs here shows the pinned release and asks again. Answered only to a process of the user's own on the local socket; new loads use it unless a custom server is set |
+| `runtime.install` `{release, exact?}` | `imperium runtime install [--yes] [--tag <release>]` | Installs the llama.cpp release the user approved (`release`, such as `b12900`: the latest as `runtime.check_update` showed it, or the pinned one) for this machine in the background with `runtime.install_progress` notifications, falling back to the next build when one does not run ([runtimes](#runtimes)). It is refused when the latest has changed since the approval, unless `exact` (`--tag`) says the user chose that build. The CLI shows the source, size and SHA-256 digests and asks first, installs exactly the release it showed, and when that has no build that runs here shows the pinned release and asks again. Answered only to a process of the user's own on the local socket; new loads use it unless a custom server is set |
 | `runtime.check_update` `{force?}` | (`imperium runtime status` and `update`) | Looks for a newer llama.cpp release (`ggml-org/llama.cpp`'s latest, not the pinned one), at most once a day unless `force`, and says what updating would download, how much, and where it would go ([updates](#llamacpp-updates)); downloads nothing |
-| `runtime.update` `{release}` | `imperium runtime update [--yes]` | Installs the release the user approved (`release`: the latest as `runtime.check_update` showed it) beside the build in use, smoke-tests it, and switches to it with `runtime.install_progress` notifications; for a `custom_path` outside Imperium's folders it goes in a sibling folder instead ([updates](#llamacpp-updates)). Refused when the latest has changed since the approval. The call is the user's yes, and is answered only to a process of the user's own on the local socket |
+| `runtime.update` `{release, exact?}` | `imperium runtime update [--yes] [--tag <release>]` | Installs the release the user approved (`release`: the latest as `runtime.check_update` showed it) beside the build in use, smoke-tests it, and switches to it with `runtime.install_progress` notifications; for a `custom_path` outside Imperium's folders it goes in a sibling folder instead ([updates](#llamacpp-updates)). Refused when the latest has changed since the approval, unless `exact` (`--tag`) says the user chose that build, which may be older than the one in use. The call is the user's yes, and is answered only to a process of the user's own on the local socket |
 | `runtime.update_external` | — | Runs the package manager's upgrade of the `llama-server` in use (winget, scoop, Chocolatey, Homebrew; the llama.cpp package only) in the background with `runtime.update_progress` notifications; refused while a model is loaded from it ([updates](#llamacpp-updates)) |
 
 `models.default`, `models.folders`, and `runtime.llamacpp.custom_path` set with `config.set`
@@ -364,9 +364,28 @@ before it downloads:
   `github.com/.../releases/download` links have returned 504 for hours at a time). Only
   `https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/<id>` addresses are used
   (checked again for each asset just before it is fetched, whatever planned the install), and
-  a release tag must be a plain `b<digits>` build (it names a folder). Every asset is checked
+  an installed release is always a plain `b<digits>` build (it names a folder; see *Release tags* below). Every asset is checked
   against the SHA-256 `digest` GitHub publishes for it; an asset without one, or with a
   different hash, is refused and nothing is replaced.
+- **Release tags.** llama.cpp has named its releases in two ways, and Imperium reads both.
+  Build tags (`b12900`) carry the binaries. Stable releases are now semantic versions
+  (`v1.2.0`, optionally with a pre-release such as `-rc.1`), and a semver release carries no
+  binaries, only a tiny `nightly-tag.txt` asset whose text is the build tag the binaries are
+  published under (`v1.2.0` names `b13368`). So the latest release is read as the build it
+  names: the marker asset is fetched from an official address and checked against its SHA-256
+  like every other file, and the build's own release is read for the assets. Folders, the
+  active build, rollback, and the packs' asset names (`llama-<tag>-bin-win-cuda-13.5-x64.zip`
+  and the rest, which the new release names exactly as before) all use the build tag, so
+  builds installed before the change keep working. Ordering is by build number: `newer` is
+  true only when the release's build number exceeds the one in use, whichever tag form named
+  it; a semver release against a build tag is ordered by the build it names, two semver tags
+  by semantic-version precedence, and a release whose build cannot be found is neither
+  installed nor called newer. The running build is read from `llama-server --version` in
+  either form: `version: 12823 (3ab3851)` or `version: 1.1.0-dev (build 12823, commit
+  3ab385146)`. `--tag <release>` on `imperium runtime install` and `imperium runtime update`
+  takes either form (`b12900` or `v1.2.0`) to choose a release instead of the latest; the
+  pinned release (`runtimes/llama-cpp.env`) stays a build tag and the fallback when the latest
+  cannot be installed (not for a release chosen with `--tag`).
 - **Unpacking.** Each archive (`.zip` or `.tar.gz`) is unpacked into a staging folder, writing
   only regular files, folders and links beneath it. A zip entry with an absolute path, a `..`
   component, a drive prefix or a NUL is refused, as is a zip symlink or any non-regular zip
@@ -385,10 +404,129 @@ before it downloads:
 - **Fallback.** After unpacking, the build is checked as in [runtime readiness](#runtime-readiness).
   A build that does not start is removed and the next one tried; one that starts but does not
   see the GPU is kept only if no later build does better. A failed download stops the install.
-- **Where.** `<data>/runtimes/llama.cpp/<ref>/imperium-runtime-llama.cpp-<build>/bin/`, with an
-  `imperium-runtime.json` recording the assets and digests. `<data>/runtimes/llama.cpp/active.json`
-  names the release new loads use and the one kept before it; the first installed build of the
-  list above, in that release, is used.
+- **Where.** Machine-wide when it can be, so every user of the machine and other tools share
+  one copy, else in the user's data folder; see [machine-wide install](#machine-wide-llamacpp-install).
+  Either way the layout is `runtimes/llama.cpp/<ref>/imperium-runtime-llama.cpp-<build>/bin/`,
+  with an `imperium-runtime.json` recording the assets and digests, and
+  `runtimes/llama.cpp/active.json` names the release new loads use and the one kept before it;
+  the first installed build of the list above, in that release, is used.
+
+### Machine-wide llama.cpp install
+
+Imperium installs llama.cpp once per machine, in a folder only administrators write and
+everyone reads, instead of one private copy per user:
+
+| OS | Machine-wide folder (`<machine>`) | Builds |
+| -- | -- | -- |
+| Windows | `Program Files\Imperium` (the `FOLDERID_ProgramFiles` known folder, never the `ProgramFiles` variable) | `<machine>\runtimes\llama.cpp\<ref>\imperium-runtime-llama.cpp-<build>\bin\llama-server.exe` |
+| Linux | `/opt/imperium` | `/opt/imperium/runtimes/llama.cpp/<ref>/imperium-runtime-llama.cpp-<build>/bin/llama-server` |
+| macOS | `/Library/Application Support/Imperium` | same layout; no elevated install yet (see below) |
+
+- **Approval.** Before anything is downloaded, `imperium runtime install`, `imperium runtime
+  update` and the app's *Download and install* step say where the build goes: machine-wide in
+  `<machine>/runtimes/llama.cpp/<ref>` for every user, with an administrator prompt to follow
+  that names the release and that folder (`runtime.check_update`'s `target` is `machine`), or
+  for this user only and why.
+- **Rollback only when asked.** A release older than the machine-wide build in use (the pinned
+  release an older Imperium installs, say) goes machine-wide only when the user asked to roll
+  that build back for every user: `imperium runtime install --rollback` (`runtime.install` with
+  `rollback: true`), whose approval says *rolls the machine-wide llama.cpp back from (newer) to
+  (release) ... for every user* and whose administrator prompt shows `--rollback`. Without it
+  the build is installed for this user only, no administrator is asked, and the message says
+  *the machine-wide build (newer) is newer*; the approval says so before anything is downloaded.
+  The same rule holds when the daemon may write the machine-wide folder itself, and the elevated
+  run refuses an older release without `--rollback` (exit 3). `runtime.update` and the app only
+  ever install a newer release.
+- **Install and update.** `runtime.install` and `runtime.update` (Imperium's own build) download,
+  verify and smoke-test the build as the user, exactly as above, in
+  `<data>/runtimes/machine-staging`, keeping the verified release archives. The build then goes
+  machine-wide: directly when the daemon may write the machine-wide folder (it runs as an
+  administrator or root), otherwise through **one** elevated run of its own executable,
+  `imperium-core runtime-promote --release <ref> --pack <build> --to <machine> --archives
+  <folder> [--rollback]` (the UAC prompt on Windows, whose details show that command line;
+  `pkexec` on Linux). No shell runs: on Windows the program is started with `ShellExecuteExW`
+  (`runas`) and each argument quoted for `CommandLineToArgvW`, from the executable's path with
+  every link resolved, the exact path the check below passed for.
+- **Only an administrators-only program is elevated.** Before the prompt, the daemon checks that
+  its executable, the folder it is in and every folder above it can be changed only by the
+  system, Administrators or TrustedInstaller (Windows: owner and allow entries; Unix: owned by
+  root and writable by no one else), so no other account can replace it or plant a DLL beside it.
+  Imperium installed for one user fails this (the Windows installer's default per-user mode puts
+  it in `%LOCALAPPDATA%\Programs`, which the user owns): it never elevates, keeps the build for
+  this user and says *machine-wide runtimes need Imperium installed for all users
+  (per-machine)*. Installing Imperium per-machine (under Program Files) is what enables the
+  machine-wide runtime; the installer's mode is not changed by this.
+- **What the elevated run trusts: nothing from the user's side.** Its command line names only
+  the release (`b<digits>`), the build (`<os>-<arch>-<backend>`), the machine-wide folder, which
+  must be exactly the one it works out itself (never the `ProgramFiles` variable), and the folder
+  the archives were downloaded to, plus `--rollback` when the user asked to roll the machine-wide
+  build back to this older release: without it such a release is refused (exit 3), so an older
+  build with a known flaw is never put in place for every account without the user asking and
+  the prompt saying so (the daemon adds the flag, and logs a warning, only for a rollback the
+  user asked for, never because the release happens to be older). It
+  reads the release's asset list and SHA-256 digests from GitHub's API itself, over TLS with a
+  client that takes nothing from the user's settings, which a program of the same account could
+  change: no proxy (neither the `*_PROXY` variables nor the system setting), only the certificate
+  authorities built into Imperium (never the user's or the system's certificate stores), `https`
+  only, redirects only to `api.github.com` (at most three), and time limits. So behind a proxy
+  that blocks direct connections, or offline, the elevated run cannot read the release (exit 6)
+  and nothing goes machine-wide: the install says *the elevated install could not read
+  llama.cpp's release from GitHub (it contacts api.github.com directly and ignores proxies...)*
+  and keeps the build for this user only. It picks the build's
+  assets from that list, copies each archive (opened without following a link at its name, and checked to be that file once open) into an
+  administrators-only staging folder beside the releases while hashing it, refuses any whose
+  digest differs from the release's, and unpacks the build there from those copies itself, with
+  the same guarded unpacking as any install. Links in the folders above an archive only change
+  which bytes are read, and those must match the release. The finished build is renamed into
+  place: a build of the same release already there is kept when identical; otherwise it is
+  renamed aside first, the new one renamed in, and the old one removed only then (renamed back if
+  that fails), so a build whose files are in use stays whole and in use. Then `active.json` is
+  switched (a temporary file renamed, so a reader sees the old or the new build) and the build
+  used before is kept for rollback, at most two. It reports only an exit code (3: request
+  refused, 4: an archive does not match the release, 5: could not write, 6: the release could not
+  be read from GitHub, 7: the machine-wide folder is not administrators-only) and writes nothing
+  into the user's folders. Back as the user, the daemon checks that the build in place holds
+  exactly the files of the build it verified and smoke-tested, and that `active.json` names it.
+- **Permissions.** The elevated run gives `<machine>/runtimes` a protected list on Windows
+  (system and Administrators full control, Users read and run, inherited by everything below)
+  and checks it and every folder above it are administrators-only before writing; on Unix
+  folders are `0755`, files `0755` or `0644` and `active.json` `0644`, owned by root. Readers use
+  the machine-wide builds only while `runtimes/llama.cpp` and every folder above it pass the same
+  check: a machine-wide folder another account could have written is never run from.
+- **Without elevation the build stays the user's.** When the prompt is declined, the user has no
+  administrator rights, no prompt can be shown (no desktop, no polkit agent), Imperium is
+  installed per-user, or the OS has no elevated install (macOS for now), the verified build moves
+  to `<data>/runtimes/llama.cpp/` and is switched to there, and the install's message says
+  *installed for this user only, not machine-wide: (reason)*. `imperium runtime install` prints
+  it, and the app's runtime card shows it once the install is done. With `IMPERIUM_HOME` set (a
+  self-contained home, every test) there is no machine-wide folder: nothing is read from or
+  written to it.
+- **Which build is used.** In each folder the build is chosen as below ([which
+  `llama-server`](#runtimes)); between the two, a machine-wide build installed in an
+  administrators-only folder wins over every build of the user's own, whatever its release, so
+  one shared install serves every account. The user's builds are used when there is none, or
+  first when the user turns on `runtime.llamacpp.prefer_user_build`. So after updating Imperium,
+  the first run reads a machine-wide build as soon as one is installed and verified, and stops
+  using the user's earlier copy. That copy is **not** deleted by Imperium: remove
+  `<data>/runtimes/llama.cpp/` yourself once the machine-wide build works (on Windows
+  `%LOCALAPPDATA%\Imperium\data\runtimes\llama.cpp`, on Linux
+  `~/.local/share/imperium/runtimes/llama.cpp`, on macOS
+  `~/Library/Application Support/Imperium/runtimes/llama.cpp`). An update the user installs for
+  themselves after declining elevation is used only with `prefer_user_build` on (the install's
+  message says so). `imperium runtime use --build` switches only the user's own builds and is
+  refused while a machine-wide build is in use, unless `prefer_user_build` is on.
+- **Other tools.** Any tool that accepts a path to `llama-server` or `llama-cli` can use the
+  machine-wide build: read the release from `<machine>/runtimes/llama.cpp/active.json` (or the
+  server path `imperium runtime status` prints) and point the tool at
+  `<machine>/runtimes/llama.cpp/<release>/imperium-runtime-llama.cpp-<build>/bin/`. The path
+  names the release, so after an update re-point the tool; the build before stays installed
+  until the next update. LM Studio does not use external llama.cpp installs (it bundles its own
+  runtimes), so it is not wired to this folder.
+- **vLLM is not installed machine-wide.** On Linux the managed vLLM environment stays a per-user
+  `uv` environment in `<data>/runtimes` (a Python environment is not relocatable, and installing
+  it elevated would run package build steps as an administrator). vLLM has no native Windows
+  build: on Windows it keeps running inside WSL2 ([vLLM in WSL2](#vllm-in-wsl2-windows-implemented))
+  or a container, as before.
 
 **Which `llama-server` is used**, in order: `runtime.llamacpp.custom_path`; an installed build
 (of the release `active.json` names, else of the pinned release, else of the newest earlier
@@ -452,7 +590,8 @@ llama.cpp has no updater of its own, so Imperium updates it, only when the user 
   `runtime.update`) shows the source, the build for this machine (CUDA 13, CUDA 12, Vulkan,
   then CPU: the same order as an install, but never trading a GPU build for the CPU's), its
   size and where it goes, and asks (`--yes` approves it). It installs the latest release side
-  by side under `<data>/runtimes/llama.cpp/<bNNNNN>/` through the same download, SHA-256
+  by side under `runtimes/llama.cpp/<bNNNNN>/` (machine-wide after one administrator prompt, else
+  in the user's data folder; see [machine-wide install](#machine-wide-llamacpp-install)) through the same download, SHA-256
   verification and guarded unpacking as an install (a mismatch or a missing digest refuses it
   and changes nothing), runs `llama-server --version`, `--help` (every flag Imperium passes)
   and `--list-devices`, and only then switches `active.json` to it. A build that does not start,
@@ -576,9 +715,12 @@ reuses the same `llama-server`. What changed is how long a slot is held:
   the same request. A prompt larger than its estimate is logged as a warning, so how often the
   pool is overcommitted is visible. vLLM manages its own paged KV cache, so a vLLM lease reserves no
   tokens and carries no `max_tokens`.
-- **A queue.** Calls that find every slot busy, or too few tokens left in the pool, wait
-  first-come, first-served, for at most `max_wait_s` (stage 2d; default 600 s), after which the
-  call fails. A call is never rejected for lack of slots or pool: it queues in Imperium, per
+- **A queue.** Calls that find every slot busy, or too few tokens left in the pool, wait for at
+  most `max_wait_s` (stage 2d; default 600 s), after which the call fails. Slots go first-come,
+  first-served; tokens go to the first waiting call that finds all it needs free, and a call
+  that does not fit yet holds none of them, so a smaller call that fits beside the running ones
+  starts at once (a root's call waiting on its subagent never starves that subagent of the
+  tokens it needs). A large call may wait while smaller ones keep fitting, up to `max_wait_s`. A call is never rejected for lack of slots or pool: it queues in Imperium, per
   model. `models.local`,
   `imperium models local`, and the desktop's Local models page show each loaded model's slots in
   use and `queued` (calls waiting), and each `model_call_completed` event carries `queue_wait_ms`,
@@ -748,13 +890,24 @@ model and the machine allow (`imperium-local/src/context.rs`):
   `"auto"` (the default: no limit of their own) or a number of tokens. A model whose header does
   not say what it was trained for gets an `auto` ceiling of 32,768 tokens. The ceiling never
   drops below a working context of 8,192 tokens (or the configured context, if smaller).
-- **The pool** starts at 16,384 tokens (with a fixed context, `context × parallel` if that is
-  smaller; never more than fits), or at what the call that loads the model needs: its prompt estimate plus
+- **The pool** starts at the ceiling by default (`runtime.llamacpp.initial_pool = "auto"`): one
+  agent never makes it grow, so a long conversation never restarts the model (a pool cut to fit
+  beside other loaded models is the exception until it is next loaded). With a numeric
+  `initial_pool` it starts there (with a fixed context, `context × parallel` if that is smaller;
+  never more than fits), or at what the call that loads the model needs: its prompt estimate plus
   `max_output_tokens`. One agent may use all of it, up to the ceiling: `--kv-unified-per-slot` is
-  only passed when the ceiling is below the pool. When a call's prompt and reply no longer fit,
-  the model is marked to grow: no new call takes a slot on it, and as soon as the calls running on
-  it are done it restarts (swap reason `grow`) with the pool doubled until the call fits, rounded
-  up to 1,024 tokens and capped at the ceiling. Unlike a `config` restart this does not wait for
+  only passed when the ceiling is below the pool. When a call's prompt and reply no longer fit (or
+  several agents together fill the pool, which may grow past one ceiling to what fits), the model
+  is marked to grow: no new call takes a slot on it, and as soon as the calls running on it are
+  done it restarts (swap reason `grow`) with the pool doubled until the calls fit, rounded up to
+  1,024 tokens and capped at the ceiling (one agent) or at what fits (several agents). The
+  restart always starts the grown pool, with an `auto` start too, and a growth that would
+  restart the model with the pool it already has is never flagged. The calls running on it get
+  30 seconds to finish: a call may take any time (a slow reply, or one whose agent waits on a
+  call the growth holds back), so past that the growth is called off, the model keeps its pool
+  and takes calls again (a call that does not fit waits for tokens like any other), no new
+  growth is flagged on that server for 5 minutes, and the residency log records a failed
+  `resize_pool` saying so (a `ResizePool` the controller asked for included). Unlike a `config` restart this does not wait for
   agents to finish their turns, since the agent that needs the room is mid-turn itself: the slots
   of agents that can come back are saved and restored into the larger pool (the slot key leaves
   out a pool that grows), and a slot that cannot be restored is read again. A model that is
@@ -774,6 +927,7 @@ model and the machine allow (`imperium-local/src/context.rs`):
   RAM as before; `max_gpu_layers` and a CPU-lane pin are respected (the pool then fits what
   those placements leave). The Local models page shows the layers on the GPU (*36/36 layers on
   GPU*) and says when the rest run on the CPU.
+- **Mixture-of-experts: experts first, then context (MOE-PERF/S1a, `moe_context_policy`).** The rule above holds for a dense model, whose layers all stay on the GPU. For a MoE model "every layer on the GPU" is true even when `--n-cpu-moe N` leaves the experts of the first `N` layers in RAM, and every expert layer left there is CPU work on each token. Growing the pool therefore costs experts, not layers: on the owner's card the logged loads of Qwen3-Coder-30B-A3B (`loading local model`, 15-16 December) show `cpu_moe_layers=48` (every expert in RAM) at pools of 102k to 111k tokens and about 16 tokens per second decoding. Each expert layer is worth about 3,600 tokens of KV on that model. The per-model setting `moe_context_policy` chooses: `context` (the default, today's behaviour) lets the ceiling grow as far as all layers stay on the GPU, spilling experts to make room; `speed` stops the ceiling where the next token of context would move another expert layer to RAM beyond the split at 65,536 tokens (`moe_fit::MOE_MIN_CONTEXT`, capped by the model's own context). On a card where 65,536 tokens do not fit with the layers whole, `speed` holds nothing back and gives what `context` gives. The context is one pool shared by every slot (agents share it), so the floor is the pool, not each agent's share. An explicit `context` or a fixed `pool_tokens` always wins over the policy and is never clamped by it. Computed from planner fixtures (15 GiB free VRAM, 40 GB RAM): Qwen3-Coder-30B-A3B Q4_K_M ceiling 150,964 tokens with 48 expert layers in RAM under `context`, against 68,344 with 25 under `speed`; Qwen4-35B-A3B Q3_K_M 262,144 with 19, against 79,564 with 9 (see the `moe_fit` tests). The fixture is optimistic: the owner's logged Qwen3-Coder loads put all 48 layers' experts in RAM at 106k, where the fixture says 37. Measured on the owner's RTX 5080 (llama-bench b12180, `-ngl 99`, 64 generated tokens, empty context, 2 runs, high variance): Qwen3-Coder-30B-A3B Q4_K_XL decodes 30.5 +- 7.2 tokens per second with `--n-cpu-moe 48` (what the planner chose at a 106k pool) and 54.7 +- 13.5 with 25 (the `speed` split at 68k). This measures the expert split only, not the daemon with a loaded context; GPU and CPU utilisation and the end-to-end run under the daemon are not recorded yet, so the default stays `context` until they show `speed` better. The desktop model settings dialog has no row for it yet (set it in the config file or through `models.config`).
 - **Slots are not reservations.** With `--kv-unified` every sequence takes cells from the one
   pool as it needs them, so `--parallel` itself costs almost nothing (a little per-slot state).
   Models start with a high slot ceiling (`slots`, also written `max_slots`, default the larger of
@@ -925,7 +1079,7 @@ again).
 
 **Implemented:** `imperium-core` owns every decision about which local models
 and KV caches are in memory; the `imperium-local` supervisor carries them out and decides
-nothing on its own. The controller (`crates/imperium-core/src/residency.rs`) is a plan → actions
+nothing on its own. The controller (`crates/imperium-core/src/residency/mod.rs`) is a plan → actions
 loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`, `save_slot`,
 `restore_slot`, `resize_pool` and `set_budget`, each with a reason.
 
@@ -938,6 +1092,20 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   the elastic pools item under the one KV pool. The supervisor executes each action (`Supervisor::execute`) and refuses one that would
   move a model or slot in use, or an idle unload of a model used again since it was planned. The
   supervisor no longer runs an idle-unload timer or a settings-restart task of its own.
+- **Hardware-Lock knows what stays resident.** While a model is loaded the daemon keeps one
+  *external holder* record for its server in the Hardware-Lock folder
+  (`~/.claude/hardware-lock/v2/external/imperium-<pid>.json`, or under
+  `IMPERIUM_HARDWARE_LOCK_ROOT` when Hardware-Lock has its `lockRoot` option set), labelled
+  `imperium runtime: <model> resident`, with the model's VRAM and, when it is offloaded to the CPU,
+  its RAM, in MiB (`crates/imperium-core/src/runtime_lock.rs`). The record is keyed to the server's
+  process id: Hardware-Lock counts it as a lease while that process runs and deletes it once the
+  process is gone, so a crash never strands VRAM, and the daemon removes it on unload. It is rewritten
+  when the model's memory changes and is best effort: with no Hardware-Lock folder nothing is
+  written, and a failure never fails a load. **An agent task on an already-resident model asks the
+  lock for `gpu` compute only** (for example `amounts: { gpu: 50 }`), not `vram`: the memory is
+  already granted to the runtime, and asking for it again counts it twice and queues the task behind
+  its own idle model. Ask for `vram` only for memory the task adds itself, such as a model the
+  runtime does not hold.
 - **Calls ask it.** A call whose model is not loaded asks the installed `ResidencyPolicy` what to
   swap out. The controller installs `CorePolicy`: the arbiter's rules above (never a model in
   use, the GPU rule and the critic exception, `min_residency_s`, the swaps per minute,
@@ -1538,6 +1706,7 @@ scheduler decides it as part of its plan:
   `expert_first_layer`); `models.hf_files` and `models.recommend` give the fit
   `gpu_experts_in_ram` with `cpu_moe_layers` when the model fits only that way, ranked between
   `gpu` and `partial`.
+- **Setting `moe_context_policy`.** Per model, beside `cpu_moe_layers` (`"context"`, the default, or `"speed"`; `LocalLaunchSettings.moe_context_policy` in `models.set_config`, reported in effect by `models.config`): what gives way when the KV pool and the experts compete for VRAM; see "Mixture-of-experts: experts first, then context" above.
 
 ### Memory estimate calibration (implemented)
 
@@ -1622,7 +1791,7 @@ fits     = required ≤ free_vram (full offload)  or  partial offload within RAM
 ```
 
 In the implementation, the KV cache is one pool of `pool_tokens` shared by every slot (it
-starts small and grows on demand, see above), so llama.cpp is started with `--ctx-size pool_tokens
+starts at the ceiling, or with a numeric `initial_pool` grows on demand, see above), so llama.cpp is started with `--ctx-size pool_tokens
 --kv-unified`; the key and value caches may have different types, each counted at its size.
 `max_gpu_layers` caps the layers offloaded, with the memory split recomputed for the capped
 count. When a model does not fit on the GPU, as many whole layers as
@@ -1958,7 +2127,11 @@ permissions as before.
   row would have won without the deadline and the hosted row has a price above zero; otherwise
   it says "the deadline passed over local models; this task runs on hosted model <m>". An agent file's
   `model:` (and `inherit`) is the user's choice, so it is kept when it would miss the deadline,
-  with a notice; only a model named in the call is exempt without one. The weights
+  with a notice; only a model named in the call is exempt without one. An agent file's `tier:`
+  (economy, specialist, frontier), or with no `tier:` a Claude alias `model:` (haiku, sonnet,
+  opus), is a tier floor, not a model: routing picks the best available model of that tier, the
+  deadline applies as for any task, and when none fits the task is routed normally with a
+  notice. The weights
   `routing.score_mtok` and `routing.wait_usd_per_min` must be zero or more; a negative or
   non-finite value is refused when the settings load.
 

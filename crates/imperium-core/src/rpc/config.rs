@@ -227,6 +227,10 @@ impl Connection {
                 if super::access::user_only_setting(&params.key) {
                     self.user_only(&format!("change {}", params.key))?;
                 }
+                // The opt-in permission settings are `user_only` settings first.
+                if super::access::opt_in_setting(&params.key) {
+                    self.user_only_setting_gate(&format!("change {}", params.key))?;
+                }
                 if super::access::widening_setting(&params.key) {
                     self.user_only_widening(false, &format!("change {}", params.key))?;
                 }

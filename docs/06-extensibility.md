@@ -489,6 +489,7 @@ name: code-reviewer
 description: Reviews a diff for bugs and missing tests. Use after a change is written.
 tools: Read, Grep           # or a YAML list; left out: the delegator's tools
 model: inherit              # or a model id or <endpoint>:<model>; left out: normal routing
+tier: economy              # or specialist, frontier; wins over model for routing
 ---
 You review code. Report only problems you can point to ...
 ```
@@ -529,7 +530,8 @@ You review code. Report only problems you can point to ...
 
 - **Fields.** `name` (required, kebab-case) and `description` (required: when to use it) must be
   set, and the body must not be empty, or the file is skipped with a notice. `tools` is a comma
-  list or a YAML list; `model` is a model id or spec, or `inherit`; `skills` is a comma list or a
+  list or a YAML list; `model` is a model id or spec, or `inherit`; `tier` is `economy`,
+  `specialist` or `frontier` (see below); `skills` is a comma list or a
   YAML list of skill names, each loaded through the skill loader when the agent starts (see
   below). Any other key (`color`, `hooks`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
   these files use (plain, quoted and block scalars, block and inline lists); malformed YAML skips
@@ -573,6 +575,16 @@ You review code. Report only problems you can point to ...
   floor, plan mode, the agent's permission profile and MCP and plugin allowlists are applied to
   every call of a named agent exactly as to any subagent's: the file's tool list is only a
   further filter in front of them.
+- **`tier`.** The capability tier the agent wants: `economy`, `specialist` or `frontier` (any
+  case; they are the routing tiers basic, standard and frontier). The task is routed to the best
+  available model of at least that tier, on top of the call's own tier, location and rules. It
+  wins over `model` in the same file. Like `model` it is a preference: when no model of the tier
+  is available, or the value is not one of the three, the task is routed normally and a notice
+  says why; the spawn never fails. A `model` on the call overrides both.
+- **Claude aliases.** For agent files written for Claude Code, with no `tier`, a `model` of
+  `haiku`, `sonnet` or `opus` (or a `claude-` id with one of them in its name, such as
+  `claude-sonnet-4-5` or the older `claude-3-5-sonnet-20241022`; any case) stands for the economy, specialist or frontier tier. A model table row with exactly
+  that id still routes by name.
 - **`model`.** A preference, never an override. `inherit` is the delegating agent's model; a model
   id or spec goes through the same routing as `spawn_agent`'s `model`. The file's choice applies
   only when it satisfies the location the task is confined to (the call's `location`, else a

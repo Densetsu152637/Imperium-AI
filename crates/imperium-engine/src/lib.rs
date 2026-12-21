@@ -32,6 +32,7 @@ pub mod ratio;
 mod read_gate;
 mod replay;
 mod review;
+mod runtime;
 mod sampling_summary;
 #[allow(
     dead_code,
@@ -55,6 +56,7 @@ mod status;
 mod title;
 mod tool_edits;
 pub mod turn_changes;
+mod turn_message;
 
 pub use agents::agents_dir;
 pub use branch::{BranchPlan, mark_turn, plan_branch, plan_branch_at_end, turns_path};
@@ -77,6 +79,7 @@ pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 pub use read_gate::ReadGate;
 pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
+pub use runtime::ModelRuntime;
 pub use scope_store::{inherit_scopes, scopes_dir};
 pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,

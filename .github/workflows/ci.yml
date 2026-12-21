@@ -2,6 +2,9 @@ name: CI
 
 on:
   pull_request:
+    # ready_for_review starts the full run of a draft (a draft runs detect, lint and docs only); a
+    # label change re-runs it, so the `security` label (Windows and Linux both required) takes effect.
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   push:
     branches: [main, experimental]
   merge_group:
@@ -36,6 +39,12 @@ jobs:
       base_green: ${{ steps.detect.outputs.base_green }}
       # false only for a docs-only change whose base passed CI; the build and test jobs gate on it.
       code: ${{ steps.detect.outputs.code }}
+      # Whether the Windows legs of rust, limits and script-worker run: always, except on a pull
+      # request into experimental that touches no OS-specific code and has no `security` label.
+      windows: ${{ steps.detect.outputs.windows }}
+      draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+      # code, and not a draft pull request: the build and test jobs gate on this too.
+      heavy: ${{ github.event.pull_request.draft != true && steps.detect.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,6 +59,8 @@ jobs:
           bash scripts/ci/test-gate-any-os.sh
           bash scripts/ci/test-stable-markers.sh
           bash scripts/ci/test-check-nsis-hooks.sh
+          bash scripts/ci/test-failed-jobs.sh
+          bash scripts/ci/test-build-matrix.sh
       - id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -57,6 +68,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           GH_TOKEN: ${{ github.token }}
         # On a pull request or merge group the change's own detect.sh reports what exists and the
         # presence answer, and the base commit's detect.sh and base-green.sh decide code, docs_only
@@ -89,13 +101,43 @@ jobs:
         with:
           args: -color
 
-  rust:
+  # The fast-fail stage of a pull request: formatting and clippy of the workspace on Linux, a few
+  # minutes, before the long test legs start. A lint failure used to be found after the 30 minute
+  # Windows leg; now those legs are skipped and the gate fails here. Draft pull requests run it too.
+  lint:
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: github.event_name == 'pull_request' && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: bash scripts/ci/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
+      - run: bash scripts/check-rust.sh lint
+
+  rust:
+    needs: [detect, lint]
+    if: ${{ !cancelled() && needs.detect.result == 'success' && (needs.lint.result == 'success' || needs.lint.result == 'skipped') && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        # macOS only for main and tags (owner, 2026-12-16). Windows on a pull request into experimental
+        # only when detect says so (OS-specific paths or the `security` label, scripts/ci/detect.sh).
+        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
@@ -116,6 +158,10 @@ jobs:
       - if: runner.os == 'Linux'
         run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       # The server image confines commands with Landlock inside a container: Docker's default
       # seccomp profile must let its calls through (see scripts/ci/landlock-docker-probe.sh).
       - if: runner.os == 'Linux'
@@ -134,9 +180,36 @@ jobs:
           IMPERIUM_REQUIRE_BROWSER: '1'
         run: bash scripts/check-rust.sh
 
+  # Lint, typecheck, unit tests and the build. The end-to-end journeys are web-e2e below: a standardised
+  # test of a pull request into experimental is this job, the journeys run beside it and report.
+  # Runs when the interface, the shared packages or the workspace's package files change (a pull
+  # request; a push runs it always).
   web:
     needs: detect
-    if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: bash scripts/check-web.sh
+        env:
+          SKIP_E2E: '1'
+
+  # The interface's end-to-end journeys in Chromium AND WebKit (WebKit is the engine Tauri uses on
+  # Linux and macOS, so both browsers stay on every pull request that touches the interface). On a
+  # pull request into experimental it is informational (the owner's merge rule: e2e after the merge);
+  # on a push, a merge group and a pull request into main the `CI gate` requires it.
+  web-e2e:
+    needs: detect
+    if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -164,7 +237,7 @@ jobs:
         run: pnpm --filter @imperium/desktop exec playwright install --with-deps chromium webkit
       - if: steps.browsers.outputs.cache-hit == 'true'
         run: pnpm --filter @imperium/desktop exec playwright install-deps chromium webkit
-      - run: bash scripts/check-web.sh
+      - run: bash scripts/check-web.sh e2e
       # The journeys' end states in every theme and window size (apps/desktop/e2e/matrix.ts), for a
       # person and for browser verification; kept whether the checks passed or not.
       - if: ${{ !cancelled() }}
@@ -186,7 +259,7 @@ jobs:
 
   python:
     needs: detect
-    if: needs.detect.outputs.python == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.python == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -199,11 +272,12 @@ jobs:
   # The CAS sidecar's limits and sandbox are per OS, so its checks run on all three.
   python-cas:
     needs: detect
-    if: needs.detect.outputs.python_cas == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.python_cas == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS only for main and tags (owner, 2026-12-16): PRs into experimental need Linux or Windows.
+        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -220,7 +294,7 @@ jobs:
   server:
     name: server image (${{ matrix.arch }})
     needs: detect
-    if: needs.detect.outputs.server == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.server == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -260,6 +334,10 @@ jobs:
           targets: ${{ matrix.rust_target }}
       - run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       # The release archive, as the release builds it: the image copies its binaries and resources.
       - name: Build the release archive
         env:
@@ -298,14 +376,14 @@ jobs:
   # Plugin approval end to end with the OS presence check, only when the change touches it.
   presence-e2e:
     needs: detect
-    if: needs.detect.outputs.presence == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.presence == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     uses: ./.github/workflows/presence-e2e.yml
 
   # Supply chain: advisories, licences and sources by cargo-deny, the
   # Monty pin agreeing across runtimes/monty.env, the manifests and Cargo.lock, and the Ratio pin.
   deny:
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -342,7 +420,7 @@ jobs:
   # R0), on a change that touches the crate, the lockfile, the script or this workflow (detect.sh).
   remote-proto-fuzz:
     needs: detect
-    if: needs.detect.outputs.remote_proto == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.remote_proto == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -355,6 +433,9 @@ jobs:
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
           workspaces: crates/imperium-remote-proto/fuzz -> target
       - name: Install cargo-fuzz
         timeout-minutes: 10
@@ -374,14 +455,16 @@ jobs:
 
   # The script worker and its driver on every OS CI has, including Linux on aarch64 (the seccomp
   # allowlist differs per architecture). The `rust` job runs the same tests with the workspace; this
-  # job names them, adds the arm runner, and records the cold start and size measurements.
+  # job names them and adds the arm runner. The cold start and size measurements run nightly
+  # (nightly.yml).
   script-worker:
-    needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    needs: [detect, lint]
+    if: ${{ !cancelled() && needs.detect.result == 'success' && (needs.lint.result == 'success' || needs.lint.result == 'skipped') && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+        # macOS only for main and tags (owner, 2026-12-16). Windows as for `rust` above.
+        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","ubuntu-24.04-arm","macos-latest","windows-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-22.04","ubuntu-24.04-arm"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -393,28 +476,28 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: cargo clippy --locked --all-targets -p imperium-script -p imperium-script-worker --features imperium-script-worker/test-support,imperium-script/test-support -- -D warnings
       - name: Tests
         run: cargo test --locked -p imperium-script -p imperium-script-worker --features imperium-script-worker/test-support,imperium-script/test-support -- --nocapture --test-threads=2
-      - name: Measurements (release build)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked --release -p imperium-script-worker --features test-support --test measure -- --nocapture 2>&1 | tee measure.log
-          grep MEASURE measure.log >> "$GITHUB_STEP_SUMMARY" || true
 
   # Resource caps: the cap probes on every OS, on Linux in
-  # a delegated cgroup v2 subtree that sudo creates (with a hard ceiling of its own), and the
-  # measurements (a workspace build and a headless Chromium session) as MEASURE lines in the
-  # step summary. The `rust` job runs the same tests without the subtree (the Linux fallback).
+  # a delegated cgroup v2 subtree that sudo creates (with a hard ceiling of its own). The `rust` job
+  # runs the same tests without the subtree (the Linux fallback). The measurements (a workspace build
+  # and a headless Chromium session) run nightly (nightly.yml).
   limits:
-    needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    needs: [detect, lint]
+    if: ${{ !cancelled() && needs.detect.result == 'success' && (needs.lint.result == 'success' || needs.lint.result == 'skipped') && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        # macOS only for main and tags (owner, 2026-12-16). Windows on a pull request into experimental
+        # only when detect says so (OS-specific paths or the `security` label, scripts/ci/detect.sh).
+        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -427,6 +510,10 @@ jobs:
       - if: runner.os == 'Linux'
         run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       - name: Cap tests (delegated cgroup)
         if: runner.os == 'Linux'
         shell: bash
@@ -460,14 +547,6 @@ jobs:
         if: runner.os != 'Linux'
         shell: bash
         run: cargo test --locked -p imperium-limits -- --nocapture --test-threads=1 2>&1 | tee limits.log
-      - name: Measurements (workspace build, headless Chromium)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: bash scripts/ci/limits-measure.sh 2>&1 | tee -a limits.log
-      - name: Summary
-        if: always()
-        shell: bash
-        run: grep MEASURE limits.log | tee -a "$GITHUB_STEP_SUMMARY" || true
 
   # The CAS confinement profile on a second Linux kernel and userland. Ubuntu 24.04 restricts
   # unprivileged user namespaces through AppArmor, so bubblewrap may not run there: the test then
@@ -476,7 +555,7 @@ jobs:
   confine-24:
     name: confine (ubuntu-24.04)
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -487,6 +566,10 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       - name: Install bubblewrap
         run: sudo timeout 300 apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap
       - name: Confinement tests
@@ -498,7 +581,7 @@ jobs:
   # --unshare-user), where the `rust` job's 22.04 has 0.6. The suite must run here, not skip.
   sandbox-noble:
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -510,6 +593,10 @@ jobs:
           toolchain: stable
       - run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       - name: Host facts
         shell: bash
         run: |
@@ -536,7 +623,7 @@ jobs:
   # bus at all (the fallback, which still starts once).
   limits-dbus:
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
@@ -548,6 +635,10 @@ jobs:
           toolchain: stable
       - run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       - run: cargo build --locked -p imperium-core
       - run: bash scripts/ci/limits-dbus.sh
 
@@ -573,7 +664,7 @@ jobs:
   # scripted-host driver tests, at the Ratio commit pinned in harnesses/RATIO_REV.
   harnesses:
     needs: detect
-    if: needs.detect.outputs.harnesses == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.harnesses == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -585,6 +676,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only experimental and main write the cache; a pull request restores it (the repository's
+          # cache quota is shared, and a pull request's own caches evict the ones every run reads).
+          save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
           workspaces: harnesses/driver
       # The ratio binary depends only on the pinned commit, so it is cached by RATIO_REV.
       - id: ratio-cache
@@ -624,7 +718,7 @@ jobs:
   gate:
     name: CI gate
     if: ${{ always() && !(github.event_name == 'pull_request' && github.base_ref == 'experimental') }}
-    needs: [detect, docs, workflows, rust, deny, remote-proto-fuzz, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, server, source]
+    needs: [detect, docs, workflows, lint, rust, deny, remote-proto-fuzz, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, web-e2e, python, python-cas, presence-e2e, harnesses, server, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -638,42 +732,54 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: bash scripts/ci/gate.sh
 
-  # The `CI gate` of a pull request into `experimental` (experimental PRs iterate faster): an
-  # OS-independent job (docs, web, deny, lint, ...) must pass as in `gate`, but each family of OS
-  # legs (rust, limits, script-worker, python-cas, the presence headless probes) needs only ONE green leg, and the
-  # gate does not wait for the others once it has one, so a stuck macOS runner cannot hold it. The
-  # families are therefore not in `needs` (that waits for every leg): scripts/ci/gate-any-os.sh reads
-  # this run's job list through the API (actions: read) until each family has a green leg, or has
-  # finished with none. The other legs still run and report. Merging experimental into main, pushes
-  # and merge groups use `gate`, which needs every leg of every family.
+  # The `CI gate` of a pull request into `experimental`, by the owner's merge rule (2026-12-20): a
+  # pull request merges once the STANDARDISED TESTS pass on one OS (normally Linux): lint, format,
+  # the unit and integration suites (rust, script-worker, the media and CAS sidecars, the web unit
+  # tests, the harness tests), docs and workflows. Everything else (the supply-chain checks, the
+  # limits, sandbox and D-Bus jobs, the end-to-end journeys, the relay fuzz, the server image and the
+  # bundle check) still runs and reports, but does not gate, and the gate does not wait for it.
+  # Each OS family of the standardised tests (rust, script-worker, python-cas) needs one green leg;
+  # they are not in `needs` (that waits for every leg): scripts/ci/gate-any-os.sh reads this run's
+  # job list through the API (actions: read) until each family has a green leg or has finished with
+  # none. A pull request labelled `security` (a security boundary) needs more: Windows AND Linux green
+  # for every family, plus limits, the Ubuntu 24.04 sandbox and confinement jobs, the D-Bus job and the
+  # Linux presence test. Merging experimental into main, pushes and merge groups use `gate`, which
+  # needs every job and every leg, macOS included.
   gate-any-os:
     name: CI gate (experimental)
     if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'experimental' }}
-    needs: [detect, docs, workflows, deny, remote-proto-fuzz, limits-dbus, confine-24, sandbox-noble, web, python, harnesses, server, source]
+    needs: [detect, lint, docs, workflows, web, python, harnesses, source]
     runs-on: ubuntu-latest
     timeout-minutes: 130
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fail if an OS-independent check failed or was skipped without a reason
+      - name: Fail if a required check failed or was skipped without a reason
         env:
           NEEDS: ${{ toJSON(needs) }}
           OS_FAMILIES: rust script-worker limits python-cas presence-e2e
+          # Informational on a pull request into experimental: not in `needs`, not waited for.
+          INFORMATIONAL: deny remote-proto-fuzz limits-dbus confine-24 sandbox-noble web-e2e server
         run: bash scripts/ci/gate.sh
-      - name: Wait for one green OS leg per family
+      - name: Wait for the OS families of the standardised tests
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-          # The families whose code exists and that detect did not skip (the documentation fast path).
-          FAMILIES: ${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.rust == 'true' && 'rust;script-worker;limits;' || '' }}${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.python_cas == 'true' && 'python-cas;' || '' }}${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.presence == 'true' && 'presence-e2e / presence check on a headless runner;' || '' }}
-          # The presence end-to-end test runs on Linux only (120 minutes) and the headless probes are a
-          # different, short test per OS: a green probe must not stand in for the end-to-end test.
-          REQUIRED_JOBS: ${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.presence == 'true' && 'presence-e2e / presence e2e (linux)' || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # The `security` label: Windows and Linux both required (also read live by the script).
+          SECURITY: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
+          BOTH_OS_FAMILIES: rust;script-worker;limits;python-cas
+          # The families whose code exists and that detect did not skip (the documentation fast path,
+          # a draft); limits only for a security pull request.
+          FAMILIES: ${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && 'rust;script-worker;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.python_cas == 'true' && 'python-cas;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'limits;' || '' }}
+          # A security pull request also needs the Linux sandbox, confinement, D-Bus and presence tests.
+          REQUIRED_JOBS: ${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'confine (ubuntu-24.04);sandbox-noble;limits-dbus;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.presence == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'presence-e2e / presence e2e (linux);' || '' }}
         run: bash scripts/ci/gate-any-os.sh
 
   # Per-platform stability markers (scripts/ci/stable-markers.sh): after a push to experimental
@@ -705,3 +811,15 @@ jobs:
           SHA: ${{ github.sha }}
           SELF: stable-markers
         run: bash scripts/ci/stable-markers.sh
+      # Which job of this push run failed, on which OS and commit: the run summary and an error
+      # annotation per failure, for the post-merge catch (docs/11-ci-cd.md, "Post-merge checks").
+      - name: Name the failed jobs
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          SELF: stable-markers
+          WORKFLOW: CI
+        run: bash scripts/ci/failed-jobs.sh

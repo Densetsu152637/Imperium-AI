@@ -4,6 +4,11 @@
 #![warn(unreachable_pub)]
 
 pub mod launch;
+mod route;
+mod tls;
+
+pub use route::Route;
+pub use tls::{PinError, SpkiPin, TlsFailure};
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -25,6 +30,7 @@ use imperium_protocol::methods::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
+use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -37,6 +43,14 @@ pub enum ClientError {
     Connect(Box<tungstenite::Error>),
     #[error("imperium-core returned error {}: {}", .0.code, .0.message)]
     Rpc(ErrorObject),
+    /// A `wss://` server was refused by the TLS handshake (a pin that does not match, a certificate
+    /// the platform does not trust). Never retried and never answered with a weaker connection.
+    #[error(transparent)]
+    Tls(#[from] TlsFailure),
+    /// The daemon answers at its loopback URL, but its local socket refused a client that may
+    /// use only the socket ([`Route::Socket`]): no new daemon would fix that.
+    #[error("{0}")]
+    LocalSocket(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     /// The daemon could not be started, or did not start listening in time.
@@ -48,6 +62,8 @@ pub enum ClientError {
 #[derive(Debug)]
 enum Transport {
     Tcp(MaybeTlsStream<TcpStream>),
+    /// A verified TLS 1.3 connection to a `wss://` remote.
+    Tls(Box<TlsStream<TcpStream>>),
     Local(imperium_ipc::Stream),
 }
 
@@ -59,6 +75,7 @@ impl AsyncRead for Transport {
     ) -> Poll<std::io::Result<()>> {
         match &mut *self {
             Transport::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            Transport::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
             Transport::Local(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
@@ -72,6 +89,7 @@ impl AsyncWrite for Transport {
     ) -> Poll<std::io::Result<usize>> {
         match &mut *self {
             Transport::Tcp(stream) => Pin::new(stream).poll_write(cx, data),
+            Transport::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, data),
             Transport::Local(stream) => Pin::new(stream).poll_write(cx, data),
         }
     }
@@ -79,6 +97,7 @@ impl AsyncWrite for Transport {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut *self {
             Transport::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            Transport::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
             Transport::Local(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
@@ -86,6 +105,7 @@ impl AsyncWrite for Transport {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut *self {
             Transport::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            Transport::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
             Transport::Local(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
@@ -102,10 +122,35 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connects with the endpoint's token and performs `system.handshake`. When the endpoint
-    /// names a local socket, that is tried first (and used alone when there is no URL, as for a
-    /// socket forwarded over SSH); otherwise, or when it cannot be reached, the loopback URL is.
+    /// Connects with the endpoint's token and performs `system.handshake`, as
+    /// [`Client::connect_pinned`] with no pin: a `wss://` URL is then verified by the platform's
+    /// certificate roots.
     pub async fn connect(endpoint: &DaemonEndpoint, client: Peer) -> Result<Self, ClientError> {
+        Self::connect_pinned(endpoint, None, client).await
+    }
+
+    /// Connects with the endpoint's token and performs `system.handshake`.
+    ///
+    /// A `wss://` URL is a remote TLS listener: it is reached over verified TLS 1.3 only (see
+    /// [`Client::connect_tls`]; `pin` decides who is trusted), never through a
+    /// local socket and never over a plain connection, and without a token it is not tried.
+    /// Otherwise, when the endpoint names a local socket, that is tried first (and used alone
+    /// when there is no URL, as for a socket forwarded over SSH); then the loopback URL is. A
+    /// `ws://` URL that is not on this machine is refused, so a token is never sent in the clear
+    /// to another host, and a pin on a `ws://` URL is an error, not something to ignore.
+    pub async fn connect_pinned(
+        endpoint: &DaemonEndpoint,
+        pin: Option<SpkiPin>,
+        client: Peer,
+    ) -> Result<Self, ClientError> {
+        if is_wss(&endpoint.url) {
+            return Self::connect_tls(&endpoint.url, pin, &endpoint.token, client).await;
+        }
+        if pin.is_some() {
+            return Err(ClientError::Protocol(
+                "a pin applies to a wss:// address, and this endpoint's is not one".into(),
+            ));
+        }
         if let Some(address) = &endpoint.socket {
             match Self::connect_socket(address, &endpoint.token, Some(endpoint.pid), client.clone())
                 .await
@@ -120,15 +165,22 @@ impl Client {
             .as_str()
             .into_client_request()
             .map_err(|error| ClientError::Connect(Box::new(error)))?;
-        request
-            .headers_mut()
-            .insert("Authorization", authorization(&endpoint.token)?);
         let uri = request.uri();
         let host = uri
             .host()
             .ok_or_else(|| ClientError::Protocol(format!("endpoint URL {uri} has no host")))?;
+        if !is_this_machine(host) {
+            return Err(ClientError::Protocol(format!(
+                "refusing to send the token in the clear to {host}: use a wss:// address with \
+                 `imperium remote add`, or an SSH forward"
+            )));
+        }
         let port = uri.port_u16().unwrap_or(80);
-        let tcp = TcpStream::connect((host, port))
+        let host = host.to_string();
+        request
+            .headers_mut()
+            .insert("Authorization", authorization(&endpoint.token)?);
+        let tcp = TcpStream::connect((host.as_str(), port))
             .await
             .map_err(|error| ClientError::Connect(Box::new(tungstenite::Error::Io(error))))?;
         let (socket, _) = tokio_tungstenite::client_async_with_config(
@@ -139,6 +191,69 @@ impl Client {
         .await
         .map_err(|error| ClientError::Connect(Box::new(error)))?;
         Self::handshake(socket, client).await
+    }
+
+    /// Connects to a `wss://` remote and performs `system.handshake`, presenting `token` as a
+    /// bearer token on the upgrade.
+    ///
+    /// The server is verified before anything else is sent: with a `pin`, only a certificate
+    /// whose key hashes to it is accepted (a self-signed listener's way in); without one, the
+    /// platform's certificate verifier decides, host name included. TLS 1.3 only. A server that
+    /// fails verification is [`ClientError::Tls`], which no caller should retry as a different
+    /// kind of connection: there is no plaintext, unpinned or unauthenticated fallback. An empty
+    /// token is refused here, so no request is ever made without credentials.
+    pub async fn connect_tls(
+        url: &str,
+        pin: Option<SpkiPin>,
+        token: &str,
+        client: Peer,
+    ) -> Result<Self, ClientError> {
+        if token.is_empty() {
+            return Err(ClientError::Protocol(
+                "this remote has no token: store one with `imperium remote add`".into(),
+            ));
+        }
+        let mut request = url
+            .into_client_request()
+            .map_err(|error| ClientError::Connect(Box::new(error)))?;
+        let uri = request.uri();
+        let authority = uri.authority().map(|authority| authority.as_str());
+        if uri.scheme_str() != Some("wss") || authority.is_none_or(|text| text.contains('@')) {
+            return Err(ClientError::Protocol(
+                "a remote address is wss://host[:port][/rpc], with no user name".into(),
+            ));
+        }
+        let host = uri
+            .host()
+            .ok_or_else(|| ClientError::Protocol("the remote address has no host".into()))?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = uri.port_u16().unwrap_or(443);
+        request
+            .headers_mut()
+            .insert("Authorization", authorization(token)?);
+        // One bound over everything before the first frame, so a blackholed host cannot hang a
+        // command.
+        let upgraded = tokio::time::timeout(TLS_CONNECT_TIMEOUT, async {
+            let stream = tls::connect(&host, port, pin)
+                .await
+                .map_err(|error| ClientError::Connect(Box::new(tungstenite::Error::Io(error))))??;
+            tokio_tungstenite::client_async_with_config(
+                request,
+                Transport::Tls(Box::new(stream)),
+                Some(websocket_config()),
+            )
+            .await
+            .map_err(|error| ClientError::Connect(Box::new(error)))
+        })
+        .await
+        .map_err(|_| {
+            ClientError::Connect(Box::new(tungstenite::Error::Io(
+                std::io::ErrorKind::TimedOut.into(),
+            )))
+        })??;
+        Self::handshake(upgraded.0, client).await
     }
 
     /// Connects over the daemon's local socket (a Unix socket's path or a Windows named pipe's
@@ -548,10 +663,31 @@ fn websocket_config() -> tungstenite::protocol::WebSocketConfig {
         .max_frame_size(Some(MAX_MESSAGE_BYTES))
 }
 
+/// How long a TLS remote may take to connect, verify and upgrade.
+const TLS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn is_wss(url: &str) -> bool {
+    url.get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss://"))
+}
+
+/// Whether `host` (as a URL gives it) is this machine: `localhost` or a loopback address.
+fn is_this_machine(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// The `Authorization` header value; marked sensitive, so no `Debug` output of a request shows
+/// the token. The error never includes it.
 fn authorization(token: &str) -> Result<tungstenite::http::HeaderValue, ClientError> {
-    format!("Bearer {token}")
+    let mut value: tungstenite::http::HeaderValue = format!("Bearer {token}")
         .parse()
-        .map_err(|_| ClientError::Protocol("endpoint token is not a valid header".into()))
+        .map_err(|_| ClientError::Protocol("endpoint token is not a valid header".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 fn protocol_error(error: serde_json::Error) -> ClientError {

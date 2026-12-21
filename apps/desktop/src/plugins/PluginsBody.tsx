@@ -117,7 +117,7 @@ function InstalledBody({ s, a, environmentName }: { s: PluginsState; a: BodyActi
 /** What the open tab shows (the trust view and a connection-less notice come first). */
 export function PluginsBody({ s, a, connected, environmentName }: { s: PluginsState; a: BodyActions; connected: boolean; environmentName: string | null }) {
   const { trust, tab, busy, marketplaces, draft } = s;
-  if (!connected) return <EmptyState icon={Puzzle} title="Not connected" body="Connect to imperium-core to manage plugins." />;
+  if (!connected) return <EmptyState icon={Puzzle} title="Not connected" body="Connect to Imperium Core to manage plugins." />;
   if (trust) return <TrustBody s={s} a={a} trust={trust} />;
   if (tab === "browse") return <BrowseBody s={s} a={a} />;
   if (tab === "marketplaces") {

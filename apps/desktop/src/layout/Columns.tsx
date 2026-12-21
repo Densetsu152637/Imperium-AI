@@ -28,6 +28,7 @@ import { Menu, type MenuItem } from "../components/Menu";
 import type { DropTarget } from "./arrangement";
 import { classifyColumns, dragShares } from "./fold";
 import { SheetBar } from "./Sheet";
+import { scrollStopProps, useScrollStop } from "./scrollStop";
 import { panelMenuEntries } from "./panelMenu";
 import { getLayout, updateLayout } from "./state";
 
@@ -238,13 +239,23 @@ function PanelMenu({ panel, fold, collapsed }: { panel: PanelSpec; fold?: Fold; 
 function Panel({ panel, fold, edit }: { panel: PanelSpec; fold?: Fold; edit?: Edit }) {
   const bodyId = `panel-body-${panel.id}`;
   const collapsed = fold?.collapsed ?? false;
+  // A body that clips its content is a Tab stop named by the panel's title, so the keyboard can scroll it.
+  const body = useRef<HTMLDivElement>(null);
+  const scrollStop = useScrollStop(body, !collapsed && !edit);
+  // Folding moves the panels below, so it is not a cross-fade of the window (that shows them
+  // twice): the panels move at once and a body the user just unfolded fades in.
+  const [unfolded, setUnfolded] = useState(false);
+  const toggle = () => {
+    setUnfolded(collapsed);
+    fold?.onToggle();
+  };
   // A double-click on the header's empty space or title folds the panel, as in many docks.
   const onDoubleClick = (event: MouseEvent<HTMLElement>) => {
     if (edit || !fold || (event.target as HTMLElement).closest("button, input, select, textarea, a, [role='combobox']")) return;
     window.getSelection()?.removeAllRanges();
-    fold.onToggle();
+    toggle();
   };
-  const classes = ["panel", collapsed && "collapsed", edit?.dropBefore && "drop-before", edit?.dropInto && "drop-into", edit?.dragging && "drag-source"];
+  const classes = ["panel", collapsed && "collapsed", unfolded && !collapsed && "unfolded", edit?.dropBefore && "drop-before", edit?.dropInto && "drop-into", edit?.dragging && "drag-source"];
   const hosted = panel.hosted ?? [];
   return (
     <section
@@ -260,7 +271,7 @@ function Panel({ panel, fold, edit }: { panel: PanelSpec; fold?: Fold; edit?: Ed
             icon={ChevronDown}
             size="sm"
             className="panel-fold"
-            onClick={fold.onToggle}
+            onClick={toggle}
             aria-expanded={!collapsed}
             aria-controls={bodyId}
             label={`${collapsed ? "Expand" : "Collapse"} ${panel.title}`}
@@ -283,7 +294,14 @@ function Panel({ panel, fold, edit }: { panel: PanelSpec; fold?: Fold; edit?: Ed
       )}
       {/* Folded bodies stay mounted (mod frames keep their state), just out of view and reach.
           In the editor they are inert, so a drag over a mod's frame or a text field still lands. */}
-      <div className="panel-body" id={bodyId} hidden={collapsed} inert={edit ? true : undefined}>
+      <div
+        ref={body}
+        className="panel-body"
+        id={bodyId}
+        hidden={collapsed}
+        inert={edit ? true : undefined}
+        {...scrollStopProps(scrollStop, `panel-${panel.id}`)}
+      >
         {panel.body}
         {hosted.map((module) => (
           <section key={module.id} className="panel-module" data-module={module.id} aria-labelledby={`panel-${module.id}`}>

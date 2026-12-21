@@ -1,0 +1,176 @@
+//! A session's Ratio harness: the package its root agent's turns run instead of the native loop,
+//! and the driver that runs one turn of it on a [`RatioHost`]
+//! built from the agent's effective authority at that moment.
+//!
+//! Stage 1b runs the root agent of an evaluation session (`imperium run --headless --harness`):
+//! one model, the run's own endpoint, which the names a program uses (`princeps`, `default`)
+//! resolve to through the run's aliases. Stage 3 gives it the agent's tools: its calls, and
+//! its model's, are dispatched through the agent's own path.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ::ratio::frame::{
+    Amounts, BudgetKind, Caps, Card, Context, Ledgers, Location, Mode, NodeId, Reservation, Scope,
+    Structured, ToolPat, ToolSet,
+};
+use ::ratio::host::Usage as RatioUsage;
+use ::ratio::{CancelToken, Limits};
+use imperium_api::Priority;
+use imperium_api::{PermissionMode, Usage};
+use imperium_protocol::session::SessionEvent;
+
+use super::{
+    AgentStore, ConvMessage, EntryInput, HostConfig, Keys, ModelEntry, Observer, Program,
+    RatioHost, Reply, RunRecord, StoreJournal, TapeMode, TextSink, TurnExtras, TurnInput,
+    UsageSink,
+};
+use crate::BudgetGate;
+
+/// The name the run's own model has in a harness session; `default` (a frame that names no
+/// model) is always an alias of it.
+pub const ROOT_MODEL: &str = "root";
+
+/// What a session runs as its root agent's loop.
+#[derive(Debug, Clone)]
+pub struct Harness {
+    pub program: Program,
+    /// Where the package came from, as runs report it (`std`, `user (shipped)`, `user`,
+    /// `project`).
+    pub source: String,
+    /// Model names the program uses, each to the run's own model (`None`) or to another model id
+    /// at the run's own endpoint (`--model-alias <name>=root` or `=<base url>#<id>`).
+    pub aliases: BTreeMap<String, Option<String>>,
+    /// `[harness.settings."<package>"]` of the user's configuration (`meta.setting`).
+    pub settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// Whether the session is a headless run (`eval.is_headless`).
+    pub headless: bool,
+    /// The run's cost cap, in micro-units of money (Ratio refuses an unpriced hosted model under
+    /// it); its budgets are checked by the session's budget gate on every call besides.
+    pub cost_cap: Option<u64>,
+    /// The run's token cap.
+    pub token_cap: Option<u64>,
+    /// The card of the run's own model (its window and prices).
+    pub card: Card,
+    /// Told how every turn ended.
+    pub watch: Option<Arc<dyn HarnessWatch>>,
+    /// The session's purpose keys (from its secret key).
+    pub keys: Keys,
+    /// Where the root agent's store is journalled and its head kept.
+    pub journal: Arc<dyn StoreJournal>,
+    /// A tape to record each turn on, or to replay the first turn from.
+    pub tape: Option<HarnessTape>,
+    /// The root agent's store, opened (and restored) on its first turn.
+    pub store: Arc<Mutex<Option<AgentStore>>>,
+    /// The interpreter's limits for a turn (`ratio.limits`).
+    pub limits: Limits,
+}
+
+/// A run's tape (`imperium run --ratio-tape`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessTape {
+    Record,
+    /// The tape's text, as recorded.
+    Replay(String),
+}
+
+/// The agent a session's harness runs as.
+pub(crate) const ROOT: &str = "root";
+
+mod cancel;
+mod carve;
+mod run;
+mod scope;
+mod subagent;
+
+pub(crate) use cancel::{CancelEntry, RunEntries};
+pub use carve::{Carve, FrameLedger, RunFrame};
+pub(crate) use run::run;
+pub(crate) use scope::authority;
+pub use subagent::{
+    HarnessNamer, SubagentHarness, SubagentHarnesses, scope_meet, subagent_scope, within_caller,
+};
+#[cfg(test)]
+mod tests;
+
+/// How a harness turn ended, for whoever runs the session (an evaluation's result).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HarnessTurn {
+    /// The entry's reply, or the raised error's kind and message.
+    pub reply: Result<Reply, (String, String)>,
+    pub notices: Vec<String>,
+    /// What the program recorded through `eval.label` and `eval.metric`.
+    pub record: RunRecord,
+    /// The turn's tape, when it was recorded.
+    pub tape: Option<String>,
+    /// The labels the conversation holds after the turn: the reply's (its value's and the main
+    /// conversation's), or the main conversation's when the turn raised.
+    pub labels: ::ratio::Labels,
+}
+
+/// Told how each turn of a session's harness ended.
+pub trait HarnessWatch: std::fmt::Debug + Send + Sync {
+    fn turn(&self, turn: &HarnessTurn);
+}
+
+/// What a harness turn needs of its agent.
+pub(crate) struct AgentSide {
+    pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) spec: String,
+    /// The run's own model, and the runtime every model call of the turn goes through.
+    pub(crate) model: crate::ResolvedModel,
+    pub(crate) model_runtime: Arc<crate::runtime::ModelRuntime>,
+    /// How the turn's model calls are made: the agent's holder to a local model, its queue
+    /// priority, and where the runtime's events go.
+    pub(crate) holder: String,
+    pub(crate) priority: Priority,
+    pub(crate) emit: Arc<dyn Fn(SessionEvent) + Send + Sync>,
+    /// The models the program's alias ids resolve to (through the session's model table), by
+    /// id. An id not in it stays at the run's own endpoint.
+    pub(crate) alias_models: BTreeMap<String, crate::ResolvedModel>,
+    pub(crate) local: bool,
+    pub(crate) mode: PermissionMode,
+    pub(crate) attended: bool,
+    pub(crate) gate: Option<Arc<dyn BudgetGate>>,
+    /// The turn's change set, for `turn.changes`.
+    pub(crate) changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
+    /// The engine's assembled system prompt for this agent (`context.system_default`).
+    pub(crate) system: String,
+    /// The user and assistant messages earlier turns left in the conversation.
+    pub(crate) history: Vec<ConvMessage>,
+    /// The main conversation's reply text, as it streams, and the harness agents' calls.
+    pub(crate) text: Option<Arc<dyn TextSink>>,
+    pub(crate) observer: Option<Arc<dyn Observer>>,
+    /// The tools the agent may call now (its universe after its profile and the variant's
+    /// edits): the session frame's tool set, and what a `model.chat` offers.
+    pub(crate) tools: Vec<imperium_api::ToolSpec>,
+    /// What `session.info` answers.
+    pub(crate) info: super::SessionFacts,
+    /// The agent's latest plan (`session.plan`).
+    pub(crate) plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
+    /// Runs the program's tool calls through the agent's own path.
+    pub(crate) dispatcher: Option<Arc<dyn super::Dispatcher>>,
+    /// The agent's id, under which its store is kept (`root` for the session's harness).
+    pub(crate) agent: String,
+    /// For a subagent: the authority of whoever started it (the frame its `spawn_agent` call
+    /// ran in, or the delegating agent's own). The subagent's session scope is the meet of its
+    /// own and this, never wider.
+    pub(crate) parent: Option<Arc<Scope>>,
+    /// For a subagent whose package has a `@task` entry: the task it is started with.
+    pub(crate) task: Option<super::TaskStart>,
+    /// Cancels the turn's evaluation (a cancelled subagent).
+    pub(crate) cancel: CancelToken,
+    /// For a harness subagent: its budget, and the frame its turn is charged to.
+    pub(crate) carve: Option<TurnCarve>,
+    /// What goes before the turn's message in the main conversation, built by the agent as
+    /// for a native turn (RATIO-CTX-GATE).
+    pub(crate) preamble: crate::turn_message::TurnPreamble,
+    /// What waits for the next safe point before a model call on the main conversation.
+    pub(crate) safe_points: Option<Arc<dyn super::SafePoints>>,
+}
+
+/// A harness subagent's budget for one turn: its own carve, and the frame of its run.
+pub(crate) struct TurnCarve {
+    pub(crate) carve: Arc<Carve>,
+    pub(crate) frame: Option<RunFrame>,
+}

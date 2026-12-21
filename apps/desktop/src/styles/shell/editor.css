@@ -63,7 +63,7 @@
   right: var(--sp-2);
   height: calc(2 * var(--px));
   border-radius: var(--radius-full);
-  background: var(--accent);
+  background: var(--accent-strong);
   z-index: var(--z-drop);
   pointer-events: none;
   top: 0;
@@ -76,7 +76,7 @@
   right: var(--sp-2);
   height: calc(2 * var(--px));
   border-radius: var(--radius-full);
-  background: var(--accent);
+  background: var(--accent-strong);
   z-index: var(--z-drop);
   pointer-events: none;
   bottom: calc(2 * var(--px));
@@ -106,7 +106,7 @@
   left: 50%;
   width: calc(3 * var(--px));
   border-radius: var(--radius-full);
-  background: var(--accent);
+  background: var(--accent-strong);
   transform: translateX(-50%);
   opacity: 0;
   transition: opacity var(--dur-fast) var(--ease-standard);
@@ -148,7 +148,7 @@
   font-weight: var(--fw-semibold);
   color: var(--text);
   background: var(--surface-overlay);
-  border: 1px solid var(--accent);
+  border: 1px solid var(--accent-strong);
   border-radius: var(--radius);
   box-shadow: var(--elev-2);
   transform: translate(12px, 12px);
@@ -197,7 +197,7 @@
 
 .layout-window-zone.active {
   color: var(--text);
-  border-color: var(--accent);
+  border-color: var(--accent-strong);
   background: var(--accent-soft);
 }
 

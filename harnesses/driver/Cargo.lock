@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "ratio-check"
 version = "0.7.0"
-source = "git+https://github.com/Densetsu152637/Ratio?rev=df01b4f11ffcaea589ad97bd30c70cf0d5b5c973#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
+source = "git+https://github.com/Densetsu152637/Ratio?rev=5582a5d9f3e43cc294e5007257d8c07a2170b645#5582a5d9f3e43cc294e5007257d8c07a2170b645"
 dependencies = [
  "ratio-names",
  "ratio-syntax",
@@ -52,7 +52,7 @@ dependencies = [
 [[package]]
 name = "ratio-eval"
 version = "0.7.0"
-source = "git+https://github.com/Densetsu152637/Ratio?rev=df01b4f11ffcaea589ad97bd30c70cf0d5b5c973#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
+source = "git+https://github.com/Densetsu152637/Ratio?rev=5582a5d9f3e43cc294e5007257d8c07a2170b645#5582a5d9f3e43cc294e5007257d8c07a2170b645"
 dependencies = [
  "ratio-check",
  "ratio-ir",
@@ -61,7 +61,7 @@ dependencies = [
 [[package]]
 name = "ratio-ir"
 version = "0.7.0"
-source = "git+https://github.com/Densetsu152637/Ratio?rev=df01b4f11ffcaea589ad97bd30c70cf0d5b5c973#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
+source = "git+https://github.com/Densetsu152637/Ratio?rev=5582a5d9f3e43cc294e5007257d8c07a2170b645#5582a5d9f3e43cc294e5007257d8c07a2170b645"
 dependencies = [
  "ratio-check",
  "ratio-names",
@@ -71,7 +71,7 @@ dependencies = [
 [[package]]
 name = "ratio-lang"
 version = "0.7.0"
-source = "git+https://github.com/Densetsu152637/Ratio?rev=df01b4f11ffcaea589ad97bd30c70cf0d5b5c973#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
+source = "git+https://github.com/Densetsu152637/Ratio?rev=5582a5d9f3e43cc294e5007257d8c07a2170b645#5582a5d9f3e43cc294e5007257d8c07a2170b645"
 dependencies = [
  "ratio-check",
  "ratio-eval",
@@ -84,7 +84,7 @@ dependencies = [
 [[package]]
 name = "ratio-lint"
 version = "0.7.0"
-source = "git+https://github.com/Densetsu152637/Ratio?rev=df01b4f11ffcaea589ad97bd30c70cf0d5b5c973#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
+source = "git+https://github.com/Densetsu152637/Ratio?rev=5582a5d9f3e43cc294e5007257d8c07a2170b645#5582a5d9f3e43cc294e5007257d8c07a2170b645"
 dependencies = [
  "ratio-check",
  "ratio-names",
@@ -94,7 +94,7 @@ dependencies = [
 [[package]]
 name = "ratio-names"
 version = "0.7.0"
-source = "git+https://github.com/Densetsu152637/Ratio?rev=df01b4f11ffcaea589ad97bd30c70cf0d5b5c973#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
+source = "git+https://github.com/Densetsu152637/Ratio?rev=5582a5d9f3e43cc294e5007257d8c07a2170b645#5582a5d9f3e43cc294e5007257d8c07a2170b645"
 dependencies = [
  "ratio-syntax",
 ]
@@ -102,7 +102,7 @@ dependencies = [
 [[package]]
 name = "ratio-syntax"
 version = "0.7.0"
-source = "git+https://github.com/Densetsu152637/Ratio?rev=df01b4f11ffcaea589ad97bd30c70cf0d5b5c973#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
+source = "git+https://github.com/Densetsu152637/Ratio?rev=5582a5d9f3e43cc294e5007257d8c07a2170b645#5582a5d9f3e43cc294e5007257d8c07a2170b645"
 
 [[package]]
 name = "serde"

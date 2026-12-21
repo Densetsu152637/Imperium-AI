@@ -8,6 +8,7 @@ import { projectName, sameFolder, type ProjectIcons } from "../environments/proj
 import { getLayout, updateLayout } from "../layout/state";
 import { modelAliases, modelName } from "../models/modelNames";
 import { cleanName } from "../sessions/agents";
+import { foldersFromBefore } from "./foldersFromBefore";
 
 /** What the shared session logic takes from the app: models are named by their aliases (modelNames.ts). */
 export const sessionOptions: SessionOptions = { modelName: (model) => modelName(modelAliases(), model) };
@@ -36,17 +37,18 @@ async function adoptFolder(client: DaemonClient, envs: EnvironmentInfo[], folder
 }
 
 /**
- * Lists the environments. The first time, each project folder known from before environments
- * (opened here, or used by a session) becomes an environment of its own, keeping its icon.
+ * Lists the environments. The first time, each project folder opened here before environments
+ * becomes an environment of its own, keeping its icon.
  */
-export function migrateProjects(client: DaemonClient, sessionFolders: string[], icons: ProjectIcons, migrationRef: MigrationRef): Promise<EnvironmentInfo[]> {
+export function migrateProjects(client: DaemonClient, icons: ProjectIcons, migrationRef: MigrationRef): Promise<EnvironmentInfo[]> {
   const list = async () => (await client.call<EnvironmentListResult>("environments.list")).environments;
   if (getLayout().environmentsMigrated) return list();
   // React's development double-mount connects twice; migrate once.
   migrationRef.current ??= (async () => {
     const listed = await list();
     const layout = getLayout();
-    const folders = [...layout.folders, ...(layout.project ? [layout.project] : []), ...sessionFolders];
+    // Only folders the user opened here before environments; never session folders (foldersFromBefore.ts).
+    const folders = foldersFromBefore(layout);
     // One folder at a time, in order: a folder listed twice becomes one environment.
     const envs = await folders.reduce<Promise<EnvironmentInfo[]>>(
       async (soFar, folder) => adoptFolder(client, await soFar, folder, icons),

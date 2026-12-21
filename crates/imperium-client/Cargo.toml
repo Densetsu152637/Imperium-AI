@@ -8,16 +8,24 @@ repository.workspace = true
 description = "A client for the Imperium daemon protocol"
 
 [dependencies]
+base64 = "0.23.1"
 futures-util = "0.3.34"
 imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
 imperium-protocol = { version = "0.2.0", path = "../imperium-protocol" }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-platform-verifier = "0.7.1"
 serde_json = "1.0.154"
+sha2 = "0.11.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tokio-tungstenite = "0.30.0"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+# `tls12`, to stand up a server that only speaks TLS 1.2.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
 
 [lints]
 workspace = true

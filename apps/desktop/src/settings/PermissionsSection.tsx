@@ -8,6 +8,7 @@ import { Notice } from "@imperium/ui";
 import { Row } from "../components/SettingsRow";
 import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
+import { useUnsavedEdit } from "./unsavedEdits";
 
 /** Global path grants and permission rules (`permissions.get` / `permissions.set`), saved to the config file. */
 export function PermissionsSection({ client }: { client: DaemonClient }) {
@@ -32,10 +33,9 @@ export function PermissionsSection({ client }: { client: DaemonClient }) {
     };
   }, [client]);
 
-  if (!saved) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState />;
-  const changed = !samePermissions(draft, saved.global);
+  const changed = saved !== null && !samePermissions(draft, saved.global);
 
-  const save = async () => {
+  const save = async (): Promise<boolean> => {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -47,12 +47,17 @@ export function PermissionsSection({ client }: { client: DaemonClient }) {
       setSaved(result);
       setDraft(result.global);
       setNotice("Saved. Rules apply to running sessions from their next tool call; paths apply to sessions started from now on.");
+      return true;
     } catch (failure) {
       setError(String(failure instanceof Error ? failure.message : failure));
+      return false;
     } finally {
       setBusy(false);
     }
   };
+
+  useUnsavedEdit("permissions", "Permissions", changed, save);
+  if (!saved) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState />;
 
   return (
     <>

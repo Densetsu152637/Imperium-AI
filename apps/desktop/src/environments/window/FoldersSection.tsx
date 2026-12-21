@@ -94,7 +94,7 @@ export function FoldersSection({ w, a }: { w: WindowState; a: WindowActions }) {
         fixedLocal={builtin}
         testBlocked={creating ? "Create the environment first" : runtimeChanged ? "Save the runtime first" : null}
         onTest={() => {
-          if (!client || !environment) return Promise.reject(new Error("Not connected to imperium-core."));
+          if (!client || !environment) return Promise.reject(new Error("Imperium Core is not connected."));
           return client.call<RuntimeTestResult>("environments.test_runtime", { id: environment.id });
         }}
       />

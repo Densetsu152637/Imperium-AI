@@ -128,7 +128,7 @@
     "stage": "UIX/5"
   },
   "apps/desktop/src/panels/NavigationPanels.tsx": {
-    "count": 3,
+    "count": 2,
     "stage": "UIX/3"
   },
   "apps/desktop/src/panels/NewSessionPanel.tsx": {
@@ -143,9 +143,25 @@
     "count": 10,
     "stage": "UIX/5"
   },
-  "apps/desktop/src/panels/SessionPanel.tsx": {
-    "count": 16,
+  "apps/desktop/src/panels/QueueView.tsx": {
+    "count": 3,
     "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/ResumeControls.tsx": {
+    "count": 1,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/SessionEntries.tsx": {
+    "count": 2,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/SessionPanel.tsx": {
+    "count": 10,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/SessionRow.tsx": {
+    "count": 1,
+    "stage": "UIX/3"
   },
   "apps/desktop/src/panels/TelemetryPanel.tsx": {
     "count": 1,
@@ -171,12 +187,8 @@
     "count": 1,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/settings/ConfigRow.tsx": {
-    "count": 1,
-    "stage": "UIX/6"
-  },
   "apps/desktop/src/settings/FieldRow.tsx": {
-    "count": 2,
+    "count": 1,
     "stage": "UIX/6"
   },
   "apps/desktop/src/settings/PersonalityRow.tsx": {

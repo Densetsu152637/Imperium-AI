@@ -2,12 +2,18 @@
 //! address being the connected one, the invariants, the bounds, and (where a browser is
 //! installed) a real page that tries to reach the network behind the proxy.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::{Instant, timeout};
 
 use super::*;
 use crate::browser::{

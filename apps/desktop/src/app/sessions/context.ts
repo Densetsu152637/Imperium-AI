@@ -50,7 +50,7 @@ export type SessionCtx = {
 };
 
 /** The rejection every action that needs the daemon gives while it is away. */
-export const notConnected = () => new Error("Not connected to imperium-core.");
+export const notConnected = () => new Error("Imperium Core is not connected.");
 
 /**
  * The connection a turn in `sessionId` is started or steered on (`turnCallerFor`): the app's own

@@ -23,12 +23,12 @@ pub(crate) fn run(command: SecretCommand) -> anyhow::Result<()> {
     }
 }
 
-fn open_secrets() -> anyhow::Result<imperium_config::AutoSecrets> {
+pub(crate) fn open_secrets() -> anyhow::Result<imperium_config::AutoSecrets> {
     Ok(imperium_config::AutoSecrets::open(&Paths::from_env()?)?)
 }
 
 /// Says so when secrets went to the encrypted file because the OS has no keychain.
-fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
+pub(crate) fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
     if let Some(notice) = secrets.notice() {
         eprintln!("warning: {notice}");
     }
@@ -41,7 +41,7 @@ fn warn_if_weaker(secrets: &imperium_config::AutoSecrets) {
 /// (`secrets.store = "directory"`, or the daemon's record says so): `imperium secret` follows the
 /// daemon's store, which nothing writes, and never falls back to the keychain or the encrypted
 /// file.
-fn refuse_on_read_only_store(name: &SecretName) -> anyhow::Result<()> {
+pub(crate) fn refuse_on_read_only_store(name: &SecretName) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let configured = imperium_config::load(&paths, None, std::env::vars())
         .ok()

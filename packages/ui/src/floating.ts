@@ -43,6 +43,19 @@ export function placeList(anchor: Box, viewport: Viewport, options: { needed: nu
   };
 }
 
+/** The edges of a box a tooltip's anchor can be clipped by: the window, or a scrolling ancestor. */
+export type Clip = Pick<Box, "left" | "top" | "right" | "bottom">;
+
+/**
+ * Whether any part of `anchor` is still on screen: inside the window and inside every clipping
+ * ancestor (a panel body, a preview pane), so a tooltip never outlives an element scrolled out of
+ * its panel while the panel itself is still in the window.
+ */
+export function anchorVisible(anchor: Clip, clips: readonly Clip[], viewport: Viewport): boolean {
+  const all: Clip[] = [{ left: 0, top: 0, right: viewport.width, bottom: viewport.height }, ...clips];
+  return all.every((clip) => anchor.bottom > clip.top && anchor.top < clip.bottom && anchor.right > clip.left && anchor.left < clip.right);
+}
+
 export type TooltipPlacement = { left: number; top: number; above: boolean };
 
 /** A tooltip centred on its anchor, over it when it fits and under it otherwise, kept inside the window. */
