@@ -2,7 +2,7 @@
 use super::activate::{remove, status, use_commit};
 use super::env::{ENV_ALLOW, dropped_variables, install_env};
 use super::fetch::{Fetch, GITHUB_API, download_host_ok, sha256_text};
-use super::install::{Tools, build, install, refresh_launcher, text};
+use super::install::{Tools, install, refresh_launcher, text};
 use super::layout::{
     Active, Managed, Serve, installed, launcher_path, managed, read_active, root, run_dir, src_dir,
     venv_dir, venv_python, version_dir,

@@ -10,12 +10,11 @@ use super::plan::{
 use super::record::{Managed, managed, root, state_path, venv_dir, venv_program, write_managed};
 use super::resolve::{Launch, resolve};
 use super::runner::{MAX_LINE, RunResult, Runner, SystemRunner, redact};
-use super::setup::{Event, check_existing, setup, step};
+use super::setup::{Event, check_existing, setup};
 use super::status::{remove, status};
 use imperium_config::VllmSettings;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
 use std::time::Instant;
 

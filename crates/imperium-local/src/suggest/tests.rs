@@ -1,8 +1,8 @@
 #![cfg_attr(not(unix), allow(unused_imports))]
-use super::fit::{ExpertShare, Fit, fit, fit_moe, fit_with_kv};
+use super::fit::{ExpertShare, Fit, fit_moe, fit_with_kv};
 use super::need::{LocalCapability, Need, Signals, detect, mentions_image};
 use super::pick::{candidates_for, pick};
-use super::recommend::{Ranked, Source, known_publisher, recommend};
+use super::recommend::{Ranked, Source, recommend};
 use crate::hf::RepoFile;
 use crate::hf::Weights;
 use crate::planner::Budget;
