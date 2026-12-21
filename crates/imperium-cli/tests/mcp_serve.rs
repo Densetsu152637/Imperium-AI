@@ -2,6 +2,9 @@
 //! daemon whose model is a fake HTTP endpoint: orchestrating a task, smoke-testing a tool,
 //! answering a permission request, and keeping the daemon's token out of every reply.
 
+#[path = "mcp_serve/envelope.rs"]
+mod envelope;
+
 use std::sync::Arc;
 use std::time::Duration;
 
