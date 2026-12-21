@@ -1,0 +1,248 @@
+//! A local server that refuses a prompt as larger than its context ("request (N tokens) exceeds
+//! the available context size (M tokens)", HTTP 400) does not fail the turn: the engine takes
+//! the `n_ctx` the refusal reports as the model's window, compacts the conversation against it,
+//! and sends the call again. The local runtime and the model are fakes.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use imperium_api::Usage;
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest};
+use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
+use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, ModelError};
+use imperium_protocol::session::{AgentEvent, SessionEvent};
+use imperium_tools::Workspace;
+use tokio::sync::broadcast::Receiver;
+
+/// The context the fake runtime plans its model with: the engine believes this until a refusal.
+const PLANNED_CONTEXT: u64 = 65_536;
+/// The context the fake server really has, as its refusal reports it.
+const SERVER_CONTEXT: u64 = 20_736;
+/// A request this long (in serialised characters) is more than the server holds.
+const REFUSED_ABOVE_CHARS: usize = 70_000;
+
+#[derive(Debug, Default)]
+struct Runtime;
+
+impl LocalModels for Runtime {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Fits
+    }
+
+    fn has_model(&self, model: &str) -> bool {
+        model == "m"
+    }
+
+    fn planned_context(&self, model: &str) -> Option<u64> {
+        (model == "m").then_some(PLANNED_CONTEXT)
+    }
+
+    fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
+        self.acquire_with(model, holder, LocalRequest::default())
+    }
+
+    fn acquire_with<'a>(
+        &'a self,
+        _model: &'a str,
+        _holder: &'a str,
+        _request: LocalRequest,
+    ) -> AcquireFuture<'a> {
+        Box::pin(async move { Ok(LocalLease::new("http://fake/v1".into(), Some(0), None, ())) })
+    }
+}
+
+/// Refuses a long conversation the way llama.cpp does, summarises when asked to, and answers
+/// everything else with "done".
+#[derive(Debug, Default)]
+struct Script {
+    refusals: AtomicUsize,
+    summaries: AtomicUsize,
+    answered: AtomicUsize,
+    seen: Mutex<Vec<usize>>,
+}
+
+impl ChatClient for Script {
+    fn stream<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(async move {
+            let text = serde_json::to_string(request.messages).unwrap_or_default();
+            let summarising = text.contains("You summarise");
+            self.seen.lock().unwrap().push(text.len());
+            let reply = if summarising {
+                self.summaries.fetch_add(1, Ordering::SeqCst);
+                "Summary: the user pasted long notes."
+            } else if text.len() > REFUSED_ABOVE_CHARS {
+                self.refusals.fetch_add(1, Ordering::SeqCst);
+                return Err(ModelError::Status {
+                    status: 400,
+                    body: format!(
+                        "{{\"error\":{{\"code\":400,\"message\":\"request (25491 tokens) exceeds the available context size ({SERVER_CONTEXT} tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":25491,\"n_ctx\":{SERVER_CONTEXT}}}}}"
+                    ),
+                    retry_after_s: None,
+                });
+            } else {
+                self.answered.fetch_add(1, Ordering::SeqCst);
+                "done"
+            };
+            on_text(reply);
+            Ok(Completion {
+                text: reply.into(),
+                usage: Some(Usage {
+                    prompt_tokens: 100,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    charged: None,
+                    cost_unknown: false,
+                }),
+                finish_reason: Some("stop".into()),
+                ..Completion::default()
+            })
+        })
+    }
+}
+
+fn local() -> ResolvedModel {
+    ResolvedModel {
+        spec: "llamacpp:m".into(),
+        endpoint: Endpoint {
+            base_url: String::new(),
+            api_key: None,
+        },
+        model: "m".into(),
+        pricing: None,
+        local: true,
+        context_window: None,
+        kind: "scripted".into(),
+        reasoning: None,
+    }
+}
+
+fn start(runtime: &Arc<Runtime>, script: &Arc<Script>, dir: &std::path::Path) -> Session {
+    let model = local();
+    let mut clients = ChatClients::default();
+    let shared = Arc::clone(script);
+    clients.register("scripted", move |_http, _endpoint| {
+        Arc::clone(&shared) as Arc<dyn ChatClient>
+    });
+    let local: Arc<dyn LocalModels> = runtime.clone();
+    Session::spawn(SessionConfig {
+        id: "overflow".into(),
+        workspace: Workspace::new(dir).unwrap(),
+        model: Some(model),
+        catalog: Vec::new(),
+        clients,
+        routing: imperium_config::RoutingSettings::default(),
+        local: Some(local),
+        tools: Vec::new(),
+        notices: Vec::new(),
+        extensions: Default::default(),
+        memory: None,
+        context: None,
+        enforce: imperium_config::Enforce::Warn,
+        pre_approved: Vec::new(),
+        launcher: None,
+        resume: false,
+        resume_policy: imperium_engine::default_resume_policy(),
+        instructions: None,
+        personality: None,
+        max_steps: 8,
+        loop_guard: Default::default(),
+        background: None,
+        checkpoints: None,
+        budget_gate: None,
+        auto_compact: false,
+        auto_compact_at: Some(0.85),
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: imperium_config::HarnessSettings {
+            dereference: imperium_config::HarnessMode::Off,
+            state: imperium_config::HarnessMode::Off,
+            hints: imperium_config::HarnessMode::Off,
+            clarify: imperium_config::HarnessMode::Off,
+            ..Default::default()
+        },
+        keep_agent_state: true,
+        effort: Default::default(),
+        knowledge: Default::default(),
+        journal_path: dir.join("journal.jsonl"),
+    })
+    .unwrap()
+}
+
+/// Sends `text` and returns every event up to the end of the turn.
+async fn run_turn(
+    session: &Session,
+    events: &mut Receiver<AgentEvent>,
+    text: String,
+) -> Vec<SessionEvent> {
+    session.send(text).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event within 10 s")
+            .unwrap()
+            .event;
+        let done = matches!(
+            event,
+            SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+        );
+        seen.push(event);
+        if done {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_context_overflow_refusal_compacts_to_the_servers_window_and_sends_again() {
+    let (runtime, script) = (Arc::new(Runtime), Arc::new(Script::default()));
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&runtime, &script, dir.path());
+    let mut events = session.subscribe();
+
+    // Two turns that fit; the third grows the conversation past the server's context.
+    for round in 0..2 {
+        let seen = run_turn(
+            &session,
+            &mut events,
+            format!("{round} {}", "word ".repeat(7_000)),
+        )
+        .await;
+        assert!(matches!(
+            seen.last(),
+            Some(SessionEvent::TurnCompleted { .. })
+        ));
+    }
+    assert_eq!(script.refusals.load(Ordering::SeqCst), 0);
+    let seen = run_turn(
+        &session,
+        &mut events,
+        format!("2 {}", "word ".repeat(7_000)),
+    )
+    .await;
+
+    assert!(
+        matches!(seen.last(), Some(SessionEvent::TurnCompleted { .. })),
+        "the turn recovers: {seen:?}"
+    );
+    assert_eq!(script.refusals.load(Ordering::SeqCst), 1, "refused once");
+    assert_eq!(script.summaries.load(Ordering::SeqCst), 1, "then compacted");
+    assert_eq!(script.answered.load(Ordering::SeqCst), 3, "then sent again");
+    // The window the compaction planned with is the server's, not the planned 65536.
+    let budget = seen.iter().find_map(|event| match event {
+        SessionEvent::ContextCompacted { budget, .. } => Some(*budget),
+        _ => None,
+    });
+    let budget = budget.expect("the conversation was compacted");
+    assert!(budget < SERVER_CONTEXT, "budget {budget} follows n_ctx");
+    assert!(seen.iter().any(|event| matches!(
+        event,
+        SessionEvent::Notice { message } if message.contains("20736 tokens")
+    )));
+}

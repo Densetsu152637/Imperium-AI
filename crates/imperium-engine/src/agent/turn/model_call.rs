@@ -38,6 +38,8 @@ struct Retries {
     charged_retried: bool,
     /// A reply cut short by its reservation is retried once without a cap.
     uncapped: bool,
+    /// A local server's context-overflow refusal is answered by compaction once per call.
+    compacted: bool,
 }
 
 /// A request that got an answer.
@@ -234,6 +236,15 @@ impl Agent {
         let Err(error) = &result else {
             return Some((called, result));
         };
+        // The server refused the prompt as larger than its context: learn the size it
+        // reports, compact the conversation to it, and send the call again once.
+        if self.model.local && !retries.compacted && error.is_context_overflow() {
+            retries.compacted = true;
+            if self.shrink_to_server(run, error).await {
+                return None;
+            }
+            return Some((called, result));
+        }
         // The gateway had already run and charged this call and its result was lost:
         // the charge is booked, the budgets are checked again at the top of this loop
         // (a used-up one stops the turn there), and the call is made once more, as a
@@ -260,6 +271,43 @@ impl Agent {
         self.wait_out_usage_limit(error, until, &run.holder, retries)
             .await;
         None
+    }
+
+    /// Answers a local server's context-overflow refusal: takes the `n_ctx` it reported as this
+    /// model's window (when it is smaller than what was planned), then compacts or trims the
+    /// conversation against it. True when the conversation got smaller, so the call is worth
+    /// sending again.
+    async fn shrink_to_server(&mut self, run: &TurnRun, error: &ModelError) -> bool {
+        if let Some(limit) = error.context_limit() {
+            let current = self.learned_for(&self.model);
+            if current.is_none_or(|current| limit < current) {
+                self.learned_window = Some((self.model.model.clone(), limit));
+            }
+        }
+        let before = self.context_tokens(&run.tool_texts);
+        // The refusal is new information: compaction may be tried again.
+        self.compact_mark = None;
+        self.compact_stalled = false;
+        self.compact_near_limit(&run.tool_texts).await;
+        let mut after = self.context_tokens(&run.tool_texts);
+        if after >= before
+            && let Some(window) = self.known_window(&self.model)
+        {
+            self.trim_to(after, window * 80 / 100);
+            after = self.context_tokens(&run.tool_texts);
+        }
+        let smaller = after < before;
+        if smaller {
+            self.emit(SessionEvent::Notice {
+                message: format!(
+                    "the local server refused the request as larger than its context{}; the conversation was shrunk from about {before} to about {after} tokens and the call starts again",
+                    error
+                        .context_limit()
+                        .map_or(String::new(), |limit| format!(" ({limit} tokens)")),
+                ),
+            });
+        }
+        smaller
     }
 
     /// Books a call whose result was lost to a conflict after the gateway charged it.

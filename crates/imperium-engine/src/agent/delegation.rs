@@ -839,7 +839,19 @@ impl Agent {
             .as_deref()
             .filter(|_| model.local)
             .and_then(|local| local.planned_context(&model.model));
+        let planned = match (planned, self.learned_for(model)) {
+            (Some(planned), Some(learned)) => Some(planned.min(learned)),
+            (planned, learned) => learned.or(planned),
+        };
         crate::runtime::local_first_window(model.context_window, planned)
+    }
+
+    /// The window a local server's own refusal reported for `model`, if this agent has had one.
+    pub(super) fn learned_for(&self, model: &ResolvedModel) -> Option<u64> {
+        self.learned_window
+            .as_ref()
+            .filter(|(id, _)| model.local && *id == model.model)
+            .map(|(_, window)| *window)
     }
 
     /// Tokens of reply a mid-turn compaction leaves free on this agent's model: a local model's

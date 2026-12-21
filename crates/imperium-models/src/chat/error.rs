@@ -90,10 +90,30 @@ impl ModelError {
         )
     }
 
-    /// Whether llama.cpp refused because the request does not fit its KV pool ("Context size
-    /// has been exceeded"), so sending it again without the output cap is worth trying.
+    /// Whether llama.cpp refused because the request does not fit its context ("Context size
+    /// has been exceeded" while generating; "request (N tokens) exceeds the available context
+    /// size (M tokens)", typed `exceed_context_size_error`, when the prompt alone is too large),
+    /// so sending it again smaller, or without the output cap, is worth trying.
     pub fn is_context_overflow(&self) -> bool {
-        self.to_string().contains("Context size has been exceeded")
+        let text = self.to_string();
+        text.contains("Context size has been exceeded")
+            || text.contains("exceed_context_size_error")
+            || (text.contains("exceeds the available context size"))
+    }
+
+    /// The context size (`n_ctx`, in tokens) the server reported in a context-overflow refusal,
+    /// which is the window it really has; `None` for any other error or a body without it.
+    pub fn context_limit(&self) -> Option<u64> {
+        let ModelError::Status { body, .. } = self else {
+            return None;
+        };
+        if !self.is_context_overflow() {
+            return None;
+        }
+        let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
+        let error = json.get("error").unwrap_or(&json);
+        let limit = error.get("n_ctx")?.as_u64()?;
+        (limit > 0).then_some(limit)
     }
 
     /// What the gateway charged for a call that failed anyway (a charged `409`, a stream that

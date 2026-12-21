@@ -9,6 +9,21 @@ fn llama_cpp_context_overflow_is_told_from_other_refusals() {
     };
     assert!(status(400, "Context size has been exceeded.").is_context_overflow());
     assert!(status(500, "{\"error\":\"Context size has been exceeded\"}").is_context_overflow());
+    let prompt = r#"{"error":{"code":400,"message":"request (25491 tokens) exceeds the available context size (20736 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":25491,"n_ctx":20736}}"#;
+    assert!(status(400, prompt).is_context_overflow());
+    assert_eq!(status(400, prompt).context_limit(), Some(20_736));
+    assert!(
+        status(
+            400,
+            "request (24065 tokens) exceeds the available context size (13056 tokens)"
+        )
+        .is_context_overflow()
+    );
+    assert_eq!(
+        status(400, "Context size has been exceeded.").context_limit(),
+        None
+    );
+    assert_eq!(status(400, "invalid request").context_limit(), None);
     assert!(!status(400, "invalid request").is_context_overflow());
     assert!(!status(429, "slow down").is_context_overflow());
     assert!(!ModelError::Decode("bad frame".into()).is_context_overflow());
