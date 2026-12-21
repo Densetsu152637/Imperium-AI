@@ -7,89 +7,14 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod default_tier_support;
+
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
-use axum::Router;
-use axum::routing::post;
+use default_tier_support::{call, fake_model, run_turn};
 use imperium_core::{Connection, DaemonState};
-use imperium_protocol::jsonrpc::{Outcome, Response};
-use imperium_protocol::session::{PermissionDecision, SessionEvent};
-use serde_json::{Value, json};
-use tokio::net::TcpListener;
-
-fn sse(chunk: Value) -> String {
-    format!("data: {chunk}\n\ndata: [DONE]\n\n")
-}
-
-/// A model that makes one `run_command` call per request, in order, then replies.
-async fn fake_model(commands: Vec<String>) -> String {
-    let commands = Arc::new(commands);
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(move |axum::Json(body): axum::Json<Value>| {
-            let commands = Arc::clone(&commands);
-            async move {
-                let done = body["messages"].as_array().map_or(0, |messages| {
-                    messages.iter().filter(|m| m["role"] == "tool").count()
-                });
-                let body = match commands.get(done) {
-                    Some(command) => sse(json!({"choices":[{"delta":{"tool_calls":[{
-                        "index": 0, "id": format!("c{done}"),
-                        "function": {"name": "run_command",
-                                     "arguments": json!({"command": command}).to_string()}
-                    }]}}]})),
-                    None => sse(json!({"choices":[{"delta":{"content":"Done."}}]})),
-                };
-                ([("content-type", "text/event-stream")], body)
-            }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await });
-    url
-}
-
-fn call(connection: &mut Connection, method: &str, params: Value) -> Value {
-    let frame = json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params});
-    let handled = connection.handle_text(&frame.to_string());
-    let Some(Response { outcome, .. }) = handled.response else {
-        panic!("no immediate reply to {method}");
-    };
-    match outcome {
-        Outcome::Result(value) => value,
-        Outcome::Error(error) => panic!("{method}: {error:?}"),
-    }
-}
-
-/// Runs one turn, approving every request (the user saying yes), and returns what each command
-/// answered, `(ok, output)`.
-async fn run_turn(state: &Arc<DaemonState>, session_id: &str) -> Vec<(bool, String)> {
-    let session = state.session(session_id).unwrap();
-    let mut events = session.subscribe();
-    session.send("go".into()).unwrap();
-    let mut results = Vec::new();
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            match events.recv().await.unwrap().event {
-                SessionEvent::PermissionRequested { request_id, .. } => {
-                    session
-                        .respond(request_id, PermissionDecision::Allow)
-                        .unwrap();
-                }
-                SessionEvent::ToolFinished { ok, output, .. } => results.push((ok, output)),
-                SessionEvent::TurnCompleted { .. } => break,
-                SessionEvent::TurnFailed { message } => panic!("{message}"),
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("the turn ends");
-    results
-}
+use serde_json::json;
 
 fn quote(path: &Path) -> String {
     format!("\"{}\"", path.display())
@@ -159,12 +84,14 @@ async fn commands_on_the_default_tier_cannot_write_the_daemons_folders() {
         &mut connection,
         "system.handshake",
         json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 104}}),
-    );
+    )
+    .await;
     let created = call(
         &mut connection,
         "session.create",
         json!({"project_dir": project.display().to_string()}),
-    );
+    )
+    .await;
     assert!(
         created["isolation"]
             .as_str()

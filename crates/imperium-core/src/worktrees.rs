@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use imperium_config::{Settings, WorktreeLocation};
 use imperium_protocol::methods::SessionWorktree;
+use imperium_tools::WorktreeGit;
 use sha2::{Digest, Sha256};
 
 /// Where a repository's worktrees go.
@@ -680,6 +681,70 @@ pub(crate) fn registered_root(repo: &Path, path: &Path) -> Result<String, String
         return Err(moved.into());
     }
     Ok(root)
+}
+
+/// What commands in the OS tier may use of git outside the worktrees `records`, which the daemon
+/// made. A record that cannot be verified gets nothing, so its commands cannot commit.
+pub(crate) fn command_git(records: &[SessionWorktree]) -> Vec<WorktreeGit> {
+    records
+        .iter()
+        .filter_map(|record| match worktree_git(record) {
+            Ok(git) => Some(git),
+            Err(reason) => {
+                tracing::warn!(
+                    worktree = %record.path,
+                    %reason,
+                    "the sandbox does not open the git folder of this worktree"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+/// The git folders of `record`'s worktree, found from the repository the daemon recorded and
+/// never from the worktree's `.git` file, which a session can rewrite.
+fn worktree_git(record: &SessionWorktree) -> Result<WorktreeGit, String> {
+    let repo = Path::new(&record.repo);
+    let root = registered_root(repo, Path::new(&record.path))?;
+    let root = Path::new(&root)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let common = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = Path::new(&common)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let own: Vec<PathBuf> = std::fs::read_dir(common.join("worktrees"))
+        .map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|admin| {
+            std::fs::read_to_string(admin.join("gitdir")).is_ok_and(|named| {
+                admin
+                    .join(named.trim())
+                    .parent()
+                    .and_then(|tree| tree.canonicalize().ok())
+                    .is_some_and(|tree| tree == root)
+            })
+        })
+        .collect();
+    let [own] = own.as_slice() else {
+        return Err(format!(
+            "{} git folders claim the worktree, not one",
+            own.len()
+        ));
+    };
+    // A link among them could lead anywhere, so only real folders are opened.
+    let writable = ["objects", "refs", "logs", "reftable"]
+        .iter()
+        .map(|name| common.join(name))
+        .chain([own.clone()])
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .collect();
+    Ok(WorktreeGit { common, writable })
 }
 
 /// Whether git's own folder for the worktree `tree` is one of `repo`'s linked-worktree folders

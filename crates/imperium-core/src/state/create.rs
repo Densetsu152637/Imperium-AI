@@ -605,6 +605,12 @@ impl DaemonState {
         {
             workspace = workspace.with_project_worktrees();
         }
+        // A session on its own worktrees commits through the repository's git folder, which
+        // lies outside them.
+        if !options.worktrees.is_empty() {
+            workspace =
+                workspace.with_worktree_git(crate::worktrees::command_git(&options.worktrees));
+        }
         let unattended = options.background || !options.pre_approved.is_empty();
         // Saved allow rules that are not applied, named once: in the first session someone
         // watches.

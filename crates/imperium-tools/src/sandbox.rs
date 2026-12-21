@@ -16,6 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use tokio::process::Command;
 
 use crate::GrantedPath;
+use crate::WorktreeGit;
 
 use crate::ToolError;
 use crate::exec::{SPAWNED_MARK, shell};
@@ -454,8 +455,17 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
     ) -> Result<Command, ToolError> {
-        self.capped_command_for(roots, grants, command, name, read_only, session_gh, &[])
-            .map(|(process, _)| process)
+        self.capped_command_for(
+            roots,
+            grants,
+            command,
+            name,
+            read_only,
+            session_gh,
+            &[],
+            &[],
+        )
+        .map(|(process, _)| process)
     }
 
     /// Like [`Sandbox::named_command_for`], with `container_flags` (the resource caps'
@@ -473,6 +483,7 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
         container_flags: &[String],
+        worktree_git: &[WorktreeGit],
     ) -> Result<(Command, Option<Confinement>), ToolError> {
         let (mut process, confinement) = self.unscoped_command(
             roots,
@@ -482,6 +493,7 @@ impl Sandbox {
             read_only,
             session_gh,
             container_flags,
+            worktree_git,
         )?;
         // Every tier: the command (or its sandbox or container runtime) inherits nothing beyond
         // stdio, so a descriptor not yet marked close-on-exec (a terminal pane's pseudo
@@ -517,6 +529,7 @@ impl Sandbox {
             workspace.is_read_only(),
             workspace.session_gh(),
             container_flags,
+            workspace.worktree_git(),
         )
     }
 
@@ -530,6 +543,7 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
         container_flags: &[String],
+        worktree_git: &[WorktreeGit],
     ) -> Result<(Command, Option<Confinement>), ToolError> {
         let Some(root) = roots.first() else {
             return Err(ToolError::Io("the workspace has no folder".into()));
@@ -558,6 +572,18 @@ impl Sandbox {
                         .filter(|grant| grant.writable)
                         .map(|grant| grant.path.as_path()),
                 );
+                // A worktree session commits through its repository's git folder.
+                if !read_only {
+                    writable.extend(
+                        worktree_git
+                            .iter()
+                            .flat_map(|git| git.writable.iter().map(PathBuf::as_path)),
+                    );
+                }
+                let readable: Vec<&Path> = worktree_git
+                    .iter()
+                    .map(|git| git.common.as_path())
+                    .collect();
                 // A writable grant inside (or around) a read-only folder must not reopen it.
                 let protected: Vec<&Path> = if read_only {
                     roots.to_vec()
@@ -567,6 +593,7 @@ impl Sandbox {
                 os_command(
                     root,
                     &writable,
+                    &readable,
                     &protected,
                     command,
                     *network,
@@ -575,7 +602,14 @@ impl Sandbox {
                 .map(|process| (mark_as_spawned(process), None))
             }
             Sandbox::OsLandlock { network } => landlock_command(
-                root, roots, grants, command, *network, read_only, session_gh,
+                root,
+                roots,
+                grants,
+                command,
+                *network,
+                read_only,
+                session_gh,
+                worktree_git,
             )
             .map(|(process, confinement)| (mark_as_spawned(process), Some(confinement))),
             Sandbox::Container {
@@ -618,6 +652,7 @@ fn mark_as_spawned(mut process: Command) -> Command {
 /// The Landlock backend's command: the session's folders and writable grants read and write
 /// (read only in a read-only mount, for read-only grants, and inside the daemon's guarded
 /// folders outside their open ones), everything the daemon hides unreachable.
+#[allow(clippy::too_many_arguments)]
 fn landlock_command(
     cwd: &Path,
     roots: &[&Path],
@@ -626,15 +661,32 @@ fn landlock_command(
     network: bool,
     read_only: bool,
     session_gh: bool,
+    worktree_git: &[WorktreeGit],
 ) -> Result<(Command, Confinement), ToolError> {
     let guards = current_guards();
     let mut writable: Vec<PathBuf> = Vec::new();
     let mut readable: Vec<PathBuf> = Vec::new();
-    let candidates = roots.iter().map(|root| (*root, !read_only)).chain(
-        grants
-            .iter()
-            .map(|grant| (grant.path.as_path(), grant.writable)),
-    );
+    // The git folder is listed as readable only where no folder already covers it: Landlock
+    // cannot keep a folder inside a writable one read-only.
+    let git_common = worktree_git
+        .iter()
+        .map(|git| git.common.as_path())
+        .filter(|common| !roots.iter().any(|root| common.starts_with(root)))
+        .map(|common| (common, false));
+    let git_writable = worktree_git
+        .iter()
+        .flat_map(|git| git.writable.iter())
+        .map(|path| (path.as_path(), !read_only));
+    let candidates = roots
+        .iter()
+        .map(|root| (*root, !read_only))
+        .chain(
+            grants
+                .iter()
+                .map(|grant| (grant.path.as_path(), grant.writable)),
+        )
+        .chain(git_common)
+        .chain(git_writable);
     for (path, may_write) in candidates {
         for name in names_of(path) {
             // Inside a guarded folder (the daemon's) only the open folders stay writable.
@@ -882,11 +934,13 @@ fn displayed(roots: &[&Path]) -> Vec<String> {
 }
 
 /// Runs `command` in `cwd` with writes allowed only in `writable` (and temporary files), and
-/// never in `protected`, even where a writable path covers it.
+/// never in `protected`, even where a writable path covers it. The `readable` folders are bound
+/// read-only before the writable ones, so they stay visible under the private /tmp.
 #[cfg(target_os = "linux")]
 fn os_command(
     cwd: &Path,
     writable: &[&Path],
+    readable: &[&Path],
     protected: &[&Path],
     command: &str,
     network: bool,
@@ -903,16 +957,20 @@ fn os_command(
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
     let guards = relevant_guards(current_guards(), &writable);
-    process
-        .args(bwrap_args(
-            &shown(&writable),
-            &displayed(protected),
-            &guards,
-            &hidden,
-            &cwd.display().to_string(),
-            network,
-        ))
-        .args(["sh", "-c", command]);
+    let mut args = bwrap_args(
+        &shown(&writable),
+        &displayed(protected),
+        &guards,
+        &hidden,
+        &cwd.display().to_string(),
+        network,
+    );
+    // Right after the root, /dev, /proc and /tmp mounts, so every later mount wins over these.
+    let binds = displayed(readable)
+        .into_iter()
+        .flat_map(|path| ["--ro-bind".to_string(), path.clone(), path]);
+    args.splice(BASE_MOUNT_ARGS..BASE_MOUNT_ARGS, binds);
+    process.args(args).args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
 }
@@ -924,6 +982,10 @@ fn os_command(
 pub(crate) fn probe_bwrap_args() -> Vec<String> {
     bwrap_args(&[], &[], &Guards::default(), &[], "/", false)
 }
+
+/// How many of [`bwrap_args`]' arguments mount the root, /dev, /proc and /tmp.
+#[cfg(target_os = "linux")]
+const BASE_MOUNT_ARGS: usize = 9;
 
 /// bubblewrap: the whole filesystem read-only, the `writable` paths and a private /tmp
 /// writable, its own process namespace, and optionally no network. Runs in `cwd`. The
@@ -1011,6 +1073,8 @@ fn bwrap_args(
 fn os_command(
     cwd: &Path,
     writable: &[&Path],
+    // Seatbelt allows every read but the hidden paths'.
+    _readable: &[&Path],
     protected: &[&Path],
     command: &str,
     network: bool,
@@ -1153,6 +1217,7 @@ const TERMINAL_DEVICES: &str = concat!(
 fn os_command(
     _cwd: &Path,
     _writable: &[&Path],
+    _readable: &[&Path],
     _protected: &[&Path],
     _command: &str,
     _network: bool,

@@ -214,6 +214,26 @@ async fn a_tier_the_user_set_is_kept_with_no_probe_and_no_notice() {
     assert!(sandbox_notices(&state, id, 0).await.is_empty());
 }
 
+/// Every OS: with the tier set by no layer, Settings shows the tier the daemon resolved, as its
+/// value and as its default, not the built-in `policy` placeholder.
+#[tokio::test]
+async fn config_describe_reports_the_resolved_default_tier() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "");
+    state.resolve_isolation_default(|| Ok(()));
+    let mut connection = connect(&state);
+    let described = call(&mut connection, "config.describe", json!({}));
+    let entry = described["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "isolation.tier")
+        .unwrap();
+    assert_eq!(entry["value"], "os", "{entry}");
+    assert_eq!(entry["default"], "os", "{entry}");
+    assert_eq!(entry["source"], "default", "{entry}");
+}
+
 /// Every OS: on the default tier, a repository file asking for `policy` is ignored (it is not
 /// stricter) and one asking for `container` is applied.
 #[tokio::test]

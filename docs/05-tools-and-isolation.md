@@ -2503,6 +2503,11 @@ OS tier changes: the filesystem is read-only outside the session's folders, the 
 and grants, Wayland's socket is hidden, and no tool cache (`~/.cargo`, `~/.npm`, `~/.cache/pip`)
 is writable by default, since a writable shared cache is a way to plant code; a command that
 fails on a read-only path names it, and a path grant (the user's alone) makes it writable.
+A session started on its own worktrees also writes, in each repository's git folder, `objects`,
+`refs`, `logs`, `reftable` and its worktree's own folder, so its commands can commit; `hooks`,
+`config` and everything else there stay read-only (so `git config` and deleting a packed ref
+fail), and the folder is found from the daemon's record, never from the worktree's `.git` file.
+Its commands can therefore move any branch of that repository.
 `isolation.network` keeps its default (`true`). With `isolation.os_backend = "landlock"` the same
 probe decides the default; the backend then runs commands as described above.
 

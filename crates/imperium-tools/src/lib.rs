@@ -47,7 +47,7 @@ pub use sandbox::{
 };
 pub use search::{GrepQuery, Scope};
 pub use workspace::{
-    GrantedPath, NO_HOST_PROCESSES_REASON, Workspace, is_link, no_host_processes_message,
-    plain as plain_path,
+    GrantedPath, NO_HOST_PROCESSES_REASON, Workspace, WorktreeGit, is_link,
+    no_host_processes_message, plain as plain_path,
 };
 pub use writer_trees::{WriterStart, WriterTrees};
