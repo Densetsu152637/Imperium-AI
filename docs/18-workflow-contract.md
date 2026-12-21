@@ -401,7 +401,8 @@ readable.
 Relative Markdown links in pack instructions resolve from the source file, including imported
 files, skill files, and named agent definitions. Imperium renders them as `<pack>:<path>` or, for
 a path in a published skill, `skill:<name>[/<file>]`. Section anchors carry through. Relative
-links that leave the pack retain their target and carry a note.
+links that leave the pack retain their target and carry a note. Only `.md` files are rewritten;
+scripts and other files keep their text, apart from the plugin-root placeholder.
 Links rooted with `${CLAUDE_PLUGIN_ROOT}/` also use skill references when the destination
 is in a pack skill.
 
