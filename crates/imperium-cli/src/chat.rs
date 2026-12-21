@@ -85,6 +85,7 @@ pub fn run(
                 harness: None,
                 caller_key: None,
                 permission_envelope: None,
+                permission_envelope_ref: None,
                 temporary_environment: None,
                 release_on_idle: None,
             })
