@@ -11,10 +11,10 @@ Fixes #
 
 ## Kind
 
-<!-- Tick one box and delete the other. -->
+<!-- Tick one box and delete the other. Release-train policy: a node PR into the current `release/<version>` train needs its fast checks green before merge into the train (`detect`, `docs`, `workflows` and `lint` in `ci.yml`); CI may run more. A train PR into the integration branch `experimental` needs the full suite green on the train head (`rust`, `web`, `python`, `server` and `deny` in `ci.yml`). -->
 
-- [ ] Node PR. Base is the current `release/<version>` train branch. Cheap CI only.
-- [ ] Train PR. Base is the integration branch `experimental`. Runs the expensive suites.
+- [ ] Node PR into the current `release/<version>` train
+- [ ] Train PR into the integration branch `experimental`
 
 ## Changes
 
@@ -26,7 +26,7 @@ Fixes #
 
 ## Validation
 
-<!-- Node PR: list the cheap CI jobs that ran (`detect`, `docs`, `workflows` and `lint`) and their result. Train PR: list the expensive CI jobs that ran (for example `rust`, `web`, `python`, `server` and `deny`) and their result. -->
+<!-- Release-train policy. Node PR: the fast checks (`detect`, `docs`, `workflows` and `lint` in `ci.yml`) must be green before merge into the train; CI may run more. Train PR: the full suite (`rust`, `web`, `python`, `server` and `deny` in `ci.yml`) must be green on the train head. List the jobs that ran and their result. -->
 
 <!-- Checks not run, and why: name each one and the reason. -->
 
