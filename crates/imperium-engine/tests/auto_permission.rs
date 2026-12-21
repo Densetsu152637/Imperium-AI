@@ -1330,7 +1330,7 @@ async fn a_reply_that_stays_unreadable_asks_the_user_and_never_allows() {
         (
             "a cut verdict",
             Classifier::Reply(r#"{"verdict":"allow","reason":"writes the fi"#.into()),
-            "verdict format",
+            "malformed verdict",
         ),
         (
             "a reply cut at the cap",

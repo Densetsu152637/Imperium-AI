@@ -296,9 +296,8 @@ pub(super) fn parse_verdict(reply: &str, given: &str) -> Result<Classified, Stri
     for object in objects {
         let echoed = given.contains(&flattened(object));
         match read_verdict(object) {
-            // Only an allow copied from the call (whole, or by its reason) is dropped: an ask, copied or not, is always honoured.
-            Ok(verdict)
-                if verdict.allow && (echoed || given.contains(&flattened(&verdict.reason))) => {}
+            // Only an echoed allow is dropped: an ask, copied or not, is always honoured.
+            Ok(verdict) if echoed && verdict.allow => {}
             Ok(verdict) => {
                 last_end = object.as_ptr() as usize - text.as_ptr() as usize + object.len();
                 verdicts.push(verdict);
