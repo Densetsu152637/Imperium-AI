@@ -34,6 +34,16 @@ if [[ "$train" == true || ( "${BASE_REF:-}" == experimental && "${HEAD_REF:-}" =
   sensitive+='|apps/desktop/src-tauri/(capabilities/|permissions/|linux/|tauri\.conf\.json$|entitlements\.plist$'
   sensitive+='|src/(main|update|plugin_approval|mod_frames|runtime_call)\.rs$)'
   sensitive+='|apps/desktop/src/(mods/|daemon/userCall\.ts$|editor/preview/sanitize\.ts$|shared/openExternal\.ts$))'
+  # Files that hold an authority decision: project trust, the safety floor, permission modes and
+  # session allowances, tool refusal, and who may reach a listener or receive a token.
+  sensitive+='|^crates/imperium-core/src/((mcp|writers|automerge|review|agent_files|plugin_suggestions|eval)\.rs$'
+  sensitive+='|openai/|files/judge\.rs$|state/(harness|merge|agent_config|environments)\.rs$'
+  sensitive+='|initiative/(run|watch)\.rs$|autofix/(fix|review/work)\.rs$|llama_runtime/update\.rs$)'
+  sensitive+='|^crates/imperium-engine/src/((agent|skill_invocation|turn_changes)\.rs$'
+  sensitive+='|agent/(delegation|memory|parallel|script/program)\.rs$|session/(shared|run)\.rs$)'
+  sensitive+='|^crates/imperium-config/src/(layers|settings/(extensions|remote))\.rs$'
+  sensitive+='|^crates/imperium-(extensions/src/lib|client/src/lib|github/src/http|local/src/caller)\.rs$'
+  sensitive+='|^crates/imperium-web/src/(archive|browser/tools)\.rs$'
   # Source files named after what they guard, so that new ones are caught. Tests are left out.
   named='([Pp]ermission|[Pp]olic(y|ies)|[Aa]pproval|[Ss]andbox|[Cc]onfine|[Ss]ecret|[Cc]redential|[Tt]rust'
   named+='|[Oo][Aa]uth|[Pp]airing|Auth|Access|(Gate|Guard)([^a-z]|$)|[/_]token\.(rs|ts|py)$'

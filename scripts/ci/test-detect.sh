@@ -436,12 +436,30 @@ for path in \
   crates/imperium-new/src/permission_store.rs apps/desktop/src-tauri/src/update.rs \
   apps/desktop/src/mods/ModFrame.tsx apps/desktop/src/panels/ApprovalsPanel.tsx \
   harnesses/emperor/guard.ratio harnesses/RATIO_REV sidecars/cas/src/imperium_cas/guard.py \
+  crates/imperium-config/src/layers.rs crates/imperium-config/src/settings/extensions.rs \
+  crates/imperium-config/src/settings/remote.rs crates/imperium-core/src/mcp.rs \
+  crates/imperium-core/src/state/harness.rs crates/imperium-core/src/files/judge.rs \
+  crates/imperium-core/src/writers.rs crates/imperium-core/src/state/merge.rs \
+  crates/imperium-core/src/openai/mod.rs crates/imperium-core/src/automerge.rs \
+  crates/imperium-core/src/review.rs crates/imperium-core/src/agent_files.rs \
+  crates/imperium-core/src/plugin_suggestions.rs crates/imperium-core/src/eval.rs \
+  crates/imperium-core/src/state/agent_config.rs crates/imperium-core/src/state/environments.rs \
+  crates/imperium-core/src/initiative/run.rs crates/imperium-core/src/initiative/watch.rs \
+  crates/imperium-core/src/autofix/fix.rs crates/imperium-core/src/autofix/review/work.rs \
+  crates/imperium-core/src/llama_runtime/update.rs crates/imperium-engine/src/agent.rs \
+  crates/imperium-engine/src/agent/delegation.rs crates/imperium-engine/src/agent/memory.rs \
+  crates/imperium-engine/src/agent/parallel.rs crates/imperium-engine/src/agent/script/program.rs \
+  crates/imperium-engine/src/session/shared.rs crates/imperium-engine/src/session/run.rs \
+  crates/imperium-engine/src/skill_invocation.rs crates/imperium-engine/src/turn_changes.rs \
+  crates/imperium-extensions/src/lib.rs crates/imperium-client/src/lib.rs \
+  crates/imperium-github/src/http.rs crates/imperium-local/src/caller.rs \
+  crates/imperium-web/src/archive.rs crates/imperium-web/src/browser/tools.rs \
   .github/actions/setup/action.yml scripts/ci/gate.sh deny.toml runtimes/monty.env; do
   change "$path" sensitive
   expect "$path requires security checks" true "$(train_output security "$before" release/0.2.545 node false)"
 done
 for path in \
-  crates/imperium-engine/src/agent/prompts.rs crates/imperium-engine/src/agent/delegation.rs \
+  crates/imperium-engine/src/agent/prompts.rs crates/imperium-engine/src/agent/compaction.rs \
   crates/imperium-core/src/pets.rs crates/imperium-config/src/budgets.rs \
   crates/imperium-extensions/src/skills.rs crates/imperium-mcp/src/sampling.rs \
   crates/imperium-local/src/planner.rs crates/imperium-workflow/src/lib.rs \
