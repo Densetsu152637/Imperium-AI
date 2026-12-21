@@ -78,7 +78,6 @@ pub use queue::QueueError;
 pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 #[cfg(feature = "testing")]
 pub use read_gate::ReadGate;
-mod report_inbox;
 pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
 pub use report_inbox::{ReportInbox, ReportRead};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};

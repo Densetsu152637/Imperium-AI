@@ -213,6 +213,8 @@ struct Setup {
     pack: tempfile::TempDir,
     project: tempfile::TempDir,
     journal: tempfile::TempDir,
+    extensions: imperium_extensions::Extensions,
+    report_inbox: Option<Arc<dyn imperium_engine::ReportInbox>>,
 }
 
 impl Setup {
@@ -225,6 +227,8 @@ impl Setup {
             pack,
             project,
             journal: tempfile::tempdir().unwrap(),
+            extensions: Default::default(),
+            report_inbox: None,
         }
     }
 
@@ -246,9 +250,14 @@ impl Setup {
         subagents: Option<Arc<dyn SubagentHarnesses>>,
     ) -> Session {
         let context = ContextIndex::new(vec![Pack::load(self.pack.path()).unwrap()], &self.root());
+        let workspace = Workspace::new(&self.root()).unwrap();
+        let workspace = match &self.report_inbox {
+            Some(inbox) => workspace.with_scratch(inbox.path()),
+            None => workspace,
+        };
         let config = SessionConfig {
             id: "ctx".into(),
-            workspace: Workspace::new(&self.root()).unwrap(),
+            workspace,
             model: Some(ResolvedModel {
                 spec: "fake:m".into(),
                 endpoint: Endpoint {
@@ -268,7 +277,7 @@ impl Setup {
             local: None,
             tools: Vec::new(),
             notices: Vec::new(),
-            extensions: Default::default(),
+            extensions: self.extensions.clone(),
             memory: None,
             context: Some(Arc::new(context)),
             enforce: Enforce::RequiredBeforeAction,
@@ -295,6 +304,7 @@ impl Setup {
             journal_path: self.journal.path().join("s.jsonl"),
         };
         let options = SessionOptions {
+            report_inbox: self.report_inbox.clone(),
             ratio_harness: harness,
             subagent_harnesses: subagents,
             ..SessionOptions::default()
@@ -819,4 +829,189 @@ async fn an_apparitor_worker_with_required_items_writes_and_succeeds() {
     let (ok, report) = finished.expect("the worker finished");
     assert!(ok, "{report}");
     assert!(setup.root().join("a.txt").is_file());
+}
+
+#[derive(Debug)]
+struct Aedile;
+
+impl SubagentHarnesses for Aedile {
+    fn resolve(&self, name: &str, _by: HarnessNamer<'_>) -> Result<SubagentHarness, String> {
+        if name != "user:aedile" {
+            return Err(format!("no harness named {name}"));
+        }
+        let source = include_str!("../../../harnesses/aedile/main.ratio").to_owned();
+        Ok(SubagentHarness {
+            harness: Arc::unwrap_or_clone(harness(compile_one("aedile", source))),
+            notices: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct EvalInbox {
+    folder: PathBuf,
+    reads: Mutex<Vec<String>>,
+}
+
+impl imperium_engine::ReportInbox for EvalInbox {
+    fn path(&self) -> &Path {
+        &self.folder
+    }
+
+    fn read<'a>(&'a self, name: &'a str) -> imperium_engine::ReportRead<'a> {
+        Box::pin(async move {
+            lock(&self.reads).push(name.into());
+            std::fs::read_to_string(self.folder.join(name)).map_err(|error| error.to_string())
+        })
+    }
+}
+
+fn doctrine_result(task_id: &str) -> String {
+    let result = json!({
+        "schema": "doctrine-result/1",
+        "task_id": task_id,
+        "status": "ready for review",
+        "verdicts": [{"goal": "Understands the task", "pass": true, "evidence": "fixture"}],
+        "commits": [],
+        "paths": [],
+        "next_action": {"action": "review", "owner": "root"},
+        "lessons": [],
+    });
+    format!(
+        "Done: reviewed work\nVerified: observed the fixture\nNot done: nothing\n\n\x60\x60\x60json\n{result}\n\x60\x60\x60"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_doctrine_root_delegates_to_a_native_leaf_and_the_aedile_harness() {
+    let mut setup = Setup::new();
+    let pack = setup.pack.path();
+    for (file, text) in [
+        (
+            "imperium-workflow.toml",
+            "iwc = '1.2'\nname = 'lane-test'\nskills_prefix = 'doctrine'\n[hosts]\nimperium = 'IMPERIUM.md'\nclaude-code = 'CLAUDE.md'\n[roles]\nleaf = ['workflows/AGENTS.leaf.md']\n",
+        ),
+        ("AGENTS.md", "# Shared workflow\n\nCore sentinel"),
+        ("IMPERIUM.md", "Imperium host sentinel"),
+        ("CLAUDE.md", "Claude-only sentinel"),
+        ("workflows/AGENTS.leaf.md", "Leaf sentinel"),
+        (
+            "agents/validator.md",
+            "---\nname: validator\ndescription: Validates work.\n---\nNative named profile sentinel.",
+        ),
+    ] {
+        let dest = pack.join(file);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(dest, text).unwrap();
+    }
+    let index = ContextIndex::new(vec![Pack::load(pack).unwrap()], &setup.root());
+    let folders = [imperium_extensions::AgentFolder::pack(
+        pack.join("agents"),
+        "lane-test",
+        Some("doctrine"),
+    )];
+    setup.extensions.add_filtered_pack_agents(
+        &folders,
+        &|_| Err("no skills configured".into()),
+        &|path, text| index.serve_pack_agent(path, text),
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let inbox = Arc::new(EvalInbox {
+        folder: canonical(scratch.path()),
+        reads: Mutex::default(),
+    });
+    setup.report_inbox = Some(inbox.clone());
+    std::fs::write(inbox.folder.join("t1.r1.md"), doctrine_result("t1")).unwrap();
+    let pointer_path = imperium_tools::plain_path(&inbox.folder.join("t1.r1.md"));
+    let (url, bodies) = serve(move |body| {
+        let prompt = last_user(body);
+        if prompt.contains("Native doctrine evaluation") {
+            if step(body) == 0 {
+                return call("context_load", json!({"references": required_refs(body)}));
+            }
+            return text(&format!("RESULT t1 | ready for review | 1/1 pass | {pointer_path}"));
+        }
+        if prompt.contains("Aedile doctrine evaluation") || body.to_string().contains("You are Aedile") {
+            return text(&doctrine_result("t2"));
+        }
+        match step(body) {
+            0 => call("context_load", json!({"references": required_refs(body)})),
+            1 => call("spawn_agent", json!({"agent": "doctrine:validator", "brief": "Native doctrine evaluation. Return doctrine-result/1."})),
+            2 => call("spawn_agent", json!({"harness": "user:aedile", "brief": "Aedile doctrine evaluation. Return doctrine-result/1."})),
+            3 => call("await_tasks", json!({})),
+            _ => text("Both evaluations finished."),
+        }
+    }).await;
+    let session = setup.session_with(
+        &url,
+        None,
+        HarnessSettings::default(),
+        Some(Arc::new(Aedile)),
+    );
+    let mut events = session.subscribe();
+    session
+        .send("Delegate both Doctrine evaluations.".into())
+        .unwrap();
+    let mut loaded = std::collections::BTreeSet::new();
+    let mut returned = std::collections::BTreeSet::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.event {
+            SessionEvent::ContextLoaded { references }
+                if references
+                    .iter()
+                    .any(|reference| reference == "lane-test:IMPERIUM.md") =>
+            {
+                loaded.insert(event.agent_id);
+            }
+            SessionEvent::TaskFinished {
+                task_id,
+                ok,
+                result,
+                report,
+                ..
+            } => {
+                assert!(ok, "{task_id}: {report}");
+                let result = result.unwrap_or_else(|| panic!("{task_id}: {report}"));
+                assert_eq!(result.task_id, task_id);
+                assert_eq!(result.verdicts[0].pass, Some(true));
+                returned.insert(task_id);
+            }
+            SessionEvent::TurnCompleted { .. }
+                if event.agent_id == ROOT_AGENT && returned.len() == 2 =>
+            {
+                break;
+            }
+            SessionEvent::TurnFailed { message } if event.agent_id == ROOT_AGENT => {
+                panic!("{message}")
+            }
+            _ => {}
+        }
+    }
+    session.stop();
+    assert_eq!(
+        returned.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["t1", "t2"]
+    );
+    assert!(loaded.contains("t1") && loaded.contains("t2"), "{loaded:?}");
+    assert_eq!(lock(&inbox.reads).as_slice(), ["t1.r1.md"]);
+    let bodies = lock(&bodies);
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.to_string().contains("Native named profile sentinel"))
+    );
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.to_string().contains("You are Aedile"))
+    );
+    assert!(
+        bodies
+            .iter()
+            .all(|body| !body.to_string().contains("Claude-only sentinel"))
+    );
 }

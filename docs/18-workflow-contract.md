@@ -435,6 +435,10 @@ a one-line pointer to `<task-id>.r<N>.md` in that folder. The host checks the na
 The same validated verdicts feed critic escalation. A session can still receive an inline
 result when the leaf cannot use an inbox.
 
+Ratio turns and harness tasks carry the same manifest and inline the required references in
+the host-supplied message. Appending that message satisfies the context gate and records
+`context_loaded`, including for a harness turn that finishes without calling a tool.
+
 ### Audit
 
 Every manifest and every load is journaled (`context_manifest` and `context_loaded` events),

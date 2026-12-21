@@ -192,6 +192,7 @@ fn finish_turn(
             notices: outcome.notices,
             record: host.run_record(),
             tape: outcome.tape,
+            appended: *crate::ratio::lock(&host.turn_appended),
         },
         Err(message) => HarnessTurn {
             labels: host.main_labels(),
@@ -199,6 +200,7 @@ fn finish_turn(
             notices: host.take_notices(),
             record: host.run_record(),
             tape: None,
+            appended: *crate::ratio::lock(&host.turn_appended),
         },
     };
     // After every turn, completed or not: the store's records as one batch.
@@ -285,6 +287,7 @@ pub(crate) async fn run(
                 record: RunRecord::default(),
                 tape: None,
                 labels: ::ratio::Labels::NONE,
+                appended: false,
             };
             return (turn, Usage::default());
         }

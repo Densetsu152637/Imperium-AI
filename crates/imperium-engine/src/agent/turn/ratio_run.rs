@@ -315,6 +315,10 @@ impl Agent {
         stopped: Option<String>,
     ) -> TurnOutcome {
         self.cancelled |= cancelled;
+        // Tool-free turns never pass through serve_dispatch, so record their inline context here.
+        if turn.appended {
+            self.note_turn_appended();
+        }
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
