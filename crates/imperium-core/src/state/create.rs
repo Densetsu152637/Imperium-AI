@@ -732,23 +732,6 @@ impl DaemonState {
                 &env_config.repo_disabled_plugins,
             )
         };
-        // An evaluation that runs an agent file as its root reads the file the way a delegation
-        // would find it.
-        let root_agent = match eval.as_ref().and_then(|eval| eval.agent.as_deref()) {
-            Some(name) => Some(
-                self.extensions(
-                    project_dir_path,
-                    settings,
-                    None,
-                    options.environment_id.as_deref(),
-                    &env_config.repo_disabled_plugins,
-                )
-                .agent(name)
-                .cloned()
-                .ok_or_else(|| CreateError::Runtime(format!("no agent file named {name:?}")))?,
-            ),
-            None => None,
-        };
         // A profile also keeps servers from starting at all: a project's own `.mcp.json` names
         // commands, and an agent that may write files must not get one run by starting a session.
         if let Some((profile, _)) = &bound {
@@ -758,8 +741,11 @@ impl DaemonState {
                 .plugins
                 .set_filter(Arc::new(move |name| profile.allows_plugin(name)));
         }
-        let (context, personality) = if eval.is_some() {
-            (None, None)
+        let (context, personality) = if let Some(eval) = &eval {
+            let context = eval.workflow_pack.as_ref().map(|pack| {
+                Arc::new(ContextIndex::pack_only(project_dir_path, pack.clone()))
+            });
+            (context, None)
         } else {
             (
                 self.context(project_dir_path, &mut notices),
@@ -769,6 +755,30 @@ impl DaemonState {
         if let Some(index) = &context {
             super::extensions::with_pack_agents(&mut extensions, index);
         }
+        // A named eval root with a workflow pack resolves from the same pack as delegation.
+        // Keep the existing explicit agent lookup for evaluations without a workflow pack.
+        let root_agent = match eval.as_ref().and_then(|eval| eval.agent.as_deref()) {
+            Some(name) => {
+                let agent = if context.is_some() {
+                    extensions.agent(name).cloned()
+                } else {
+                    self.extensions(
+                        project_dir_path,
+                        settings,
+                        None,
+                        options.environment_id.as_deref(),
+                        &env_config.repo_disabled_plugins,
+                    )
+                    .agent(name)
+                    .cloned()
+                };
+                let agent = agent.ok_or_else(|| {
+                    CreateError::Runtime(format!("no agent file named {name:?}"))
+                })?;
+                Some(agent)
+            }
+            None => None,
+        };
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {
@@ -817,9 +827,13 @@ impl DaemonState {
         // moves into the session.
         let file_roots = crate::files::roots_of(&workspace, &options.worktrees);
         let files_remote = !local;
-        let report_inbox = context.as_ref().and_then(|_| {
-            crate::report_inbox::ScratchInbox::registered(self.me.clone(), &id, &file_roots)
-        });
+        // Evaluations return delegated reports inline, including with a workflow pack.
+        let report_inbox = context
+            .as_ref()
+            .filter(|_| eval.is_none())
+            .and_then(|_| {
+                crate::report_inbox::ScratchInbox::registered(self.me.clone(), &id, &file_roots)
+            });
         if resume {
             // A resumed session keeps its pin and its title.
             let meta = std::fs::read_to_string(self.meta_path(&id))
