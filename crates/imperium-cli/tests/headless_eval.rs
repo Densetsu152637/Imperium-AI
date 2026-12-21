@@ -898,6 +898,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             model_aliases: Vec::new(),
             ratio_tape: None,
             plugin_dirs: Vec::new(),
+            workflow_pack_dir: None,
         },
     }
 }
