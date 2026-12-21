@@ -397,6 +397,7 @@ async fn run(case: &Case, runner: Runner) -> Seen {
                     local: false,
                     structured: ratio::host::Structured::None,
                     logprobs: false,
+                    thinking_cap: false,
                 },
                 watch: Some(Arc::clone(&watch) as Arc<dyn HarnessWatch>),
                 keys: Keys::derive(&[7; 32]),
