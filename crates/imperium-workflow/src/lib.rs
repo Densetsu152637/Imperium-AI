@@ -519,6 +519,7 @@ impl ContextIndex {
     /// - a pack file or section whose only content is `Moved to skill ...` is served as that
     ///   skill, or as its section with the same heading;
     /// - `${CLAUDE_PLUGIN_ROOT}/` in pack text becomes `<pack>:`, so its links are references;
+    /// - a project reference to a registered pack file follows the pack's lane and role rules;
     /// - a role other than `root` is refused what is for the root agent only (a file whose role
     ///   line says root, the root's role file, a section marked root only, or a reference only
     ///   the root's index lists), and is served whole files without their root-only sections.
@@ -554,12 +555,40 @@ impl ContextIndex {
             return Err(LoadError::Outside(reference.into()));
         }
         let file = root.join(relative);
+        // A project reference to a registered file follows that pack's lane and role rules.
+        // Check the project boundary before applying the pack's own trust policy.
+        let registered = if source == PROJECT {
+            if let (Ok(file), Ok(root)) =
+                (std::fs::canonicalize(&file), std::fs::canonicalize(root))
+                && !file.starts_with(root)
+            {
+                return Err(LoadError::Outside(reference.into()));
+            }
+            self.packs.iter().find_map(|pack| {
+                pack_relative(&pack.root, &file).map(|path| (pack, path))
+            })
+        } else {
+            None
+        };
         // A pack file is judged by its path as the pack's index spells it: `/`-separated, and
         // named as the folder names it when it is there (another case or a short name reads
         // the same file).
-        let path = match pack {
-            Some(_) => pack_relative(root, &file).unwrap_or_else(|| slashed(relative)),
-            None => path.to_string(),
+        let (root, trusted, entry, pack, path) = match (registered, pack) {
+            (Some((pack, path)), _) => (
+                &pack.root,
+                pack.trusted,
+                Some(pack.entry.as_str()),
+                Some(pack),
+                path,
+            ),
+            (None, Some(pack)) => (
+                root,
+                trusted,
+                entry,
+                Some(pack),
+                pack_relative(root, &file).unwrap_or_else(|| slashed(relative)),
+            ),
+            (None, None) => (root, trusted, entry, None, path.to_string()),
         };
         let path = path.as_str();
         if pack.is_some_and(|pack| pack.claude_entry(path)) {

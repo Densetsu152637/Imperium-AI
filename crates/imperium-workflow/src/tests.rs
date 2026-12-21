@@ -988,6 +988,65 @@ fn claude_lane_is_withheld_from_every_role_and_import_path() {
     );
 }
 
+#[test]
+fn lane_classification_follows_registered_files_through_project_references() {
+    let project = project();
+    let root = project.path().join("registered");
+    let mixed = "# Mixed\n\n## Shared\nvisible rules\n\n## Hidden (Claude lane)\nhidden rules\n\n### Descendant\nhidden nested rules\n";
+    let claude = "# Private\n\nLane: claude\n\n## Details\nhidden file rules\n";
+    for (file, contents) in [
+        (
+            "imperium-workflow.toml",
+            "iwc = '1.2'\nname = 'sample'\n[hosts]\nimperium = 'IMPERIUM.md'\nclaude-code = 'CLAUDE.md'\n",
+        ),
+        ("AGENTS.md", "# Core\n"),
+        ("IMPERIUM.md", "# Host\n@mixed.md\n"),
+        ("CLAUDE.md", "# Claude\n\n## Details\nhidden host rules\n"),
+        ("mixed.md", mixed),
+        ("private.md", claude),
+        ("agents/profile.md", claude),
+    ] {
+        write(&root, file, contents);
+    }
+    write(project.path(), "ordinary.md", mixed);
+    write(project.path(), "private.md", claude);
+
+    let index = ContextIndex::new(vec![Pack::load(&root).unwrap()], project.path());
+    for role in ["root", "leaf", "critic"] {
+        for prefix in ["sample:", "project:registered/"] {
+            for path in [
+                "CLAUDE.md",
+                "CLAUDE.md#details",
+                "private.md",
+                "private.md#details",
+                "agents/profile.md",
+                "agents/profile.md#details",
+                "mixed.md#descendant",
+            ] {
+                let reference = format!("{prefix}{path}");
+                assert!(
+                    matches!(index.load_as(role, &reference), Err(LoadError::ClaudeOnly(_))),
+                    "{role}: {reference}"
+                );
+            }
+            for path in ["mixed.md", "mixed.md#shared", "IMPERIUM.md"] {
+                let served = index.load_as(role, &format!("{prefix}{path}")).unwrap();
+                assert!(served.contains("visible rules"), "{role}: {served}");
+                assert!(!served.contains("hidden rules"), "{role}: {served}");
+                assert!(!served.contains("hidden nested rules"), "{role}: {served}");
+            }
+        }
+        assert_eq!(index.load_as(role, "project:ordinary.md").unwrap(), mixed);
+        assert_eq!(index.load_as(role, "project:private.md").unwrap(), claude);
+        assert!(
+            index
+                .load_as(role, "project:ordinary.md#descendant")
+                .unwrap()
+                .contains("hidden nested rules")
+        );
+    }
+}
+
 fn slashed_absolute(path: &Path) -> String {
     let shown = imports::display_path(path).replace('\\', "/");
     shown.replace(' ', "\\ ")
