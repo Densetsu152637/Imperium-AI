@@ -416,6 +416,8 @@ Relative Markdown links in pack instructions resolve from the source file, inclu
 files, skill files, and named agent definitions. Imperium renders them as `<pack>:<path>` or, for
 a path in a published skill, `skill:<name>[/<file>]`. Section anchors carry through. Relative
 links that leave the pack retain their target and carry a note.
+Links rooted with `${CLAUDE_PLUGIN_ROOT}/` also use skill references when the destination
+is in a pack skill.
 
 For a pack, the manifest lists the entry index and any Imperium host entry as required
 items. It lists all packs' entries before role files and task matches, so a context
@@ -424,7 +426,8 @@ with its imports.
 
 Imperium withholds workflow pack files marked `Lane: claude` in their metadata and sections
 whose heading ends in `(Claude lane)`, including their subsections. This applies to every
-role and to imports, pack skills, and pack agent definitions. Project `CLAUDE.md` instructions
+role and to imports, pack skills, and pack agent definitions. An entry designated solely for
+Claude in `[hosts]` is also withheld. Project `CLAUDE.md` instructions
 still load, with a note when an imported workflow instruction is withheld. For a mixed pack
 file, use `context_load` to read the available sections.
 
