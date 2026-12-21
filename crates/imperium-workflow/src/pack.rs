@@ -28,6 +28,7 @@ use serde::Deserialize;
 
 use crate::text::{self, links, terms};
 
+mod ratio;
 mod skills;
 mod table;
 
@@ -80,6 +81,7 @@ pub struct Pack {
     /// The Imperium host entry, when the pack specifies one or ships the legacy companion.
     pub host_entry: Option<String>,
     claude_entry: Option<String>,
+    ratio_packages: BTreeMap<String, String>,
     /// Files every agent in a role must load.
     pub roles: BTreeMap<String, Vec<String>>,
     /// The files and sections the index offers beyond what each role must load.
@@ -113,6 +115,19 @@ struct Manifest {
     #[serde(default)]
     skills_prefix: Option<String>,
     hosts: Option<Hosts>,
+    #[serde(default)]
+    ratio: ratio::Ratio,
+}
+
+impl Manifest {
+    fn read(root: &Path, tree: &dyn Tree) -> Result<Self, PackError> {
+        match tree.read(MANIFEST) {
+            Some(text) => toml::from_str(&text).map_err(|error| {
+                PackError::Manifest(root.join(MANIFEST).display().to_string(), error.to_string())
+            }),
+            None => Ok(Self::default()),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -139,6 +154,10 @@ pub(crate) trait Tree {
     /// A file's text, by `/`-separated path relative to the pack.
     fn read(&self, path: &str) -> Option<String>;
     fn is_file(&self, path: &str) -> bool;
+    /// Whether a normalized relative path names a file within this tree.
+    fn is_contained_file(&self, path: &str) -> bool {
+        self.is_file(path)
+    }
     /// The names of the entries directly in `dir`, sorted.
     fn children(&self, dir: &str) -> Vec<String>;
 }
@@ -152,6 +171,11 @@ impl Tree for Folder<'_> {
 
     fn is_file(&self, path: &str) -> bool {
         self.0.join(path).is_file()
+    }
+
+    fn is_contained_file(&self, path: &str) -> bool {
+        let file = self.0.join(path);
+        crate::pack_relative(self.0, &file).is_some() && file.is_file()
     }
 
     fn children(&self, dir: &str) -> Vec<String> {
@@ -182,18 +206,18 @@ impl Pack {
         self
     }
 
+    /// The declared Ratio package names and their normalized paths relative to this pack.
+    pub fn ratio_packages(&self) -> &BTreeMap<String, String> {
+        &self.ratio_packages
+    }
+
     /// Reads a pack from `tree`, named `default_name` unless its manifest names it.
     pub(crate) fn read(
         root: &Path,
         default_name: String,
         tree: &dyn Tree,
     ) -> Result<Self, PackError> {
-        let manifest: Manifest = match tree.read(MANIFEST) {
-            Some(text) => toml::from_str(&text).map_err(|error| {
-                PackError::Manifest(root.join(MANIFEST).display().to_string(), error.to_string())
-            })?,
-            None => Manifest::default(),
-        };
+        let manifest = Manifest::read(root, tree)?;
         let entry = manifest.entry.unwrap_or_else(|| "AGENTS.md".into());
         let index = tree
             .read(&entry)
@@ -211,6 +235,7 @@ impl Pack {
             entry: entry.clone(),
             host_entry,
             claude_entry,
+            ratio_packages: manifest.ratio.package_paths(root, tree)?,
             roles: manifest.roles,
             candidates: Vec::new(),
             trusted: false,

@@ -234,6 +234,14 @@ for Claude Code in this layout is read as it is; its files are never edited for 
   `workflow.packs` brings in both, untrusted; `imperium workflow resolve` names each one it
   uses.
 
+## Ratio package metadata
+
+A pack manifest can declare named Ratio entry files under `[ratio.packages]`. Doctrine uses
+this table for its shared `wf_support` package and named orchestration adapters. Each value is
+a relative path from the pack root to an existing `.ratio` file inside the pack. The loader
+normalizes the paths and reports invalid entries as manifest errors. Packs without the table
+supply an empty package map. Loading a pack records these declarations as metadata only.
+
 ## Context retrieval
 
 ### Inputs
