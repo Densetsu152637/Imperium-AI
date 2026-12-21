@@ -109,10 +109,7 @@ fn parse_envelope(reader: impl Read, now_ms: u64) -> anyhow::Result<PermissionEn
     );
     let envelope: PermissionEnvelope =
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("{invalid_file}"))?;
-    ensure!(
-        envelope.expires_at_ms > now_ms,
-        "the permission envelope has expired"
-    );
+    envelope.validate(now_ms).map_err(anyhow::Error::msg)?;
     Ok(envelope)
 }
 
@@ -222,6 +219,27 @@ mod tests {
         let oversized = vec![b' '; MAX_ENVELOPE_BYTES as usize + 1];
         assert!(parse_envelope(oversized.as_slice(), 0).is_err());
         assert!(canonical_project_dir(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_scopes_before_review() {
+        for (json, expected_reason) in [
+            (
+                r#"{"paths":["../outside"],"expires_at_ms":200}"#,
+                "envelope paths",
+            ),
+            (
+                r#"{"commands":["first\nsecond"],"expires_at_ms":200}"#,
+                "envelope commands",
+            ),
+            (
+                r#"{"commands":["git status"],"git_actions":["push"],"expires_at_ms":200}"#,
+                "git actions",
+            ),
+        ] {
+            let error = parse_envelope(json.as_bytes(), 0).unwrap_err();
+            assert!(error.to_string().contains(expected_reason));
+        }
     }
 
     #[test]
