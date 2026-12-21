@@ -2271,7 +2271,7 @@ async fn ratio_emperor_runs_a_real_loop_headless() {
             "What do the notes say?",
             workspace.path(),
             &url,
-            &[
+            &refusing(&[
                 "--json",
                 "--context-tokens",
                 "32768",
@@ -2279,7 +2279,7 @@ async fn ratio_emperor_runs_a_real_loop_headless() {
                 "emperor",
                 "--model-alias",
                 "princeps=root",
-            ],
+            ]),
         ))
         .await;
     let out = &outcome.json;

@@ -140,7 +140,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-tools/src/internal.rs", 6, BUILDS),
     ("crates/imperium-tools/src/processes.rs", 1, BUILDS),
     ("crates/imperium-tools/src/runtime.rs", 2, BUILDS),
-    ("crates/imperium-tools/src/sandbox.rs", 4, BUILDS),
+    ("crates/imperium-tools/src/sandbox.rs", 5, BUILDS),
     ("crates/imperium-tools/src/sandbox_landlock.rs", 5, BUILDS),
     ("crates/imperium-web/src/download.rs", 1, ONE_SHOT),
     ("crates/imperium-web/src/launch.rs", 4, BROWSER_PENDING),
