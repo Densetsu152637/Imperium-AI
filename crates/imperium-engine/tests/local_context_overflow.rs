@@ -21,6 +21,9 @@ const PLANNED_CONTEXT: u64 = 65_536;
 const SERVER_CONTEXT: u64 = 20_736;
 /// A request this long (in serialised characters) is more than the server holds.
 const REFUSED_ABOVE_CHARS: usize = 70_000;
+/// Each turn adds about 25 000 characters: two turns stay under the refusal threshold, the third
+/// goes over it.
+const WORDS_PER_TURN: usize = 5_000;
 
 /// Leases carry a `max_tokens` reservation when `capped`, as the real runtime's do.
 #[derive(Debug, Default)]
@@ -222,7 +225,7 @@ async fn a_context_overflow_refusal_compacts_to_the_servers_window_and_sends_aga
         let seen = run_turn(
             &session,
             &mut events,
-            format!("{round} {}", "word ".repeat(7_000)),
+            format!("{round} {}", "word ".repeat(WORDS_PER_TURN)),
         )
         .await;
         assert!(matches!(
@@ -234,7 +237,7 @@ async fn a_context_overflow_refusal_compacts_to_the_servers_window_and_sends_aga
     let seen = run_turn(
         &session,
         &mut events,
-        format!("2 {}", "word ".repeat(7_000)),
+        format!("2 {}", "word ".repeat(WORDS_PER_TURN)),
     )
     .await;
 
@@ -270,14 +273,14 @@ async fn a_capped_request_refused_as_too_large_compacts_without_an_uncapped_rese
         run_turn(
             &session,
             &mut events,
-            format!("{round} {}", "word ".repeat(7_000)),
+            format!("{round} {}", "word ".repeat(WORDS_PER_TURN)),
         )
         .await;
     }
     let seen = run_turn(
         &session,
         &mut events,
-        format!("2 {}", "word ".repeat(7_000)),
+        format!("2 {}", "word ".repeat(WORDS_PER_TURN)),
     )
     .await;
 
