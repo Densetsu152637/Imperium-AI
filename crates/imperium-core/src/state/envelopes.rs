@@ -24,6 +24,13 @@ struct Approval {
 #[derive(Default)]
 pub(super) struct EnvelopeApprovals(Mutex<HashMap<String, Approval>>);
 
+impl std::fmt::Debug for EnvelopeApprovals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The store holds one-shot approval IDs and their scopes.
+        f.debug_struct("EnvelopeApprovals").finish_non_exhaustive()
+    }
+}
+
 impl DaemonState {
     /// Validates an operator's envelope and records it for a single claim of this directory.
     pub(crate) fn prepare_permission_envelope(
