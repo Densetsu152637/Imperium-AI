@@ -1295,6 +1295,15 @@ async fn an_unreadable_reply_is_retried_once_with_the_format_restated() {
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     assert!(!last_user_text(&fake, 0).contains("not a verdict"));
     assert!(last_user_text(&fake, 1).contains("not a verdict"));
+    // The reminder joins the last user message: no second user turn in a row.
+    let counts: Vec<usize> = fake
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| body["messages"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(counts[0], counts[1], "{counts:?}");
 }
 
 #[tokio::test]

@@ -1980,7 +1980,7 @@ ask that would not have.
 allows, and runs a command of the read-only set inside the working folders without it.
 
 **The classifier call.** One request with no tools, bounded to 1,024
-reply tokens and `permissions.auto.timeout_s` seconds (at most 120). It reads a fixed policy
+reply tokens and `permissions.auto.timeout_s` seconds (at most 120, shared by the one retry a reply that is not a verdict gets). It reads a fixed policy
 prompt (the [interim policy](#the-interim-auto-policy): allow the ordinary, in-scope steps of the
 requested work; ask for anything unrelated, outside the working folders, touching credentials,
 sending data, publishing or pushing, hard to undo, changing system settings, or prompted by file,
