@@ -86,13 +86,13 @@ permissions, UI mod entry points, and router hints.
 - **The load-time gate (implemented).** At each session start the daemon checks every plugin
   folder under `<config>/plugins` and withholds the **whole plugin** (skills, commands and agents
   too) from the new session, whatever `extensions.disabled_plugins` says, when: the folder has
-  hooks or MCP servers and no record (`not installed by Imperium: approve to load`); the folder
+  hooks, MCP servers or Ratio harnesses (a non-empty `harnesses/` folder, or one that is a link) and no record (`not installed by Imperium: approve to load`); the folder
   name, recorded name and manifest name are not all equal (the folder name is compared only for
   plugins Imperium downloaded; a preexisting or user plugin, such as a clone, may sit in a folder
   of another name); the folder is, or holds, a symbolic
   link, junction or other reparse point; its content hash differs from the recorded one; or it
-  has hooks or servers and no approval the build honours whose hash and run summary digest
-  (`plugins::runs`) equal what is there now. An unrecorded folder with neither hooks nor servers
+  has hooks, servers or harnesses and no approval the build honours whose hash and run summary digest
+  (`plugins::runs`) equal what is there now. An unrecorded folder with no hooks, servers or harnesses
   loads, except one an agent installed (`origin = agent`): that is withheld, with or without code,
   unless it has an approval the build honours whose hash equals what is there now (`an agent
   installed it and you have not approved it`). The gate returns the folders it allows, and a session loads a folder under
@@ -245,7 +245,7 @@ unlike the entry's, and any link or junction in the source. It creates
 folder is never merged into or overwritten; on Windows the move's copy fallback still always runs,
 but only into the empty folder just claimed), moves the content into it, writes `.imperium-source.json` and the record (`origin = marketplace`,
 no approval) and journals a `config.changes` entry (`config.undo` removes the folder). It never
-approves: a plugin with hooks or servers is installed **withheld**, and the result's `withheld`
+approves: a plugin with hooks, servers or Ratio harnesses is installed **withheld**, and the result's `withheld`
 and `reason` (the gate's) say so and point at the desktop app, the only place an approval
 counts; a plugin with neither loads. A stray `approve` or `environment` is ignored and noted.
 
@@ -261,7 +261,7 @@ load"), and its hook and server counts; folders that hold no plugin are listed a
 does not matter), moves the folder to `<data>/config-trash/` and removes its record, and journals
 a `config.changes` entry holding the folder's content hash and the record. Its secrets are not
 touched (stage 5). An agent's `install_extension` of a plugin, from a git URL, a folder or `name@marketplace`, is recorded too (`origin = agent`,
-no approval, so one with hooks or servers stays withheld whatever the user turns on); the daemon
+no approval, so one with hooks, servers or harnesses stays withheld whatever the user turns on); the daemon
 runs the first-start migration first if it has not, and refuses the install if the record file
 cannot be written.
 
@@ -290,7 +290,7 @@ hash answers `up_to_date` and changes nothing. Otherwise the swap is: take the o
 the store; move the old folder to `<data>/config-trash/`; create the folder exclusively and fill
 it; write the new record with **no approval**. At no instant does an old record or approval meet
 new content, and between the last two steps the new content has no record, so the gate withholds
-its code. A failure puts the old folder and record back. Any plugin with hooks or servers is
+its code. A failure puts the old folder and record back. Any plugin with hooks, servers or harnesses is
 withheld after an update until approved afresh, even when only a skill changed.
 
 **Secrets (protocol 0.54; not a paired phone).** For a plugin installed from a marketplace or by an
@@ -456,7 +456,7 @@ never read as an option; nothing is run.
 `install <name@mp> [--env e] [--sha256 h] [--yes]`, `update <name> [--sha256 h] [--yes]`,
 `enable|disable <name> [--env e]`, `uninstall <name> [--delete-secrets]`, `list [--env e]` and
 `secret set|delete <name> <VAR>`. **There is no approving command**: a command line can be driven
-by an agent, so nothing it does counts as the user's approval; a plugin with hooks or servers
+by an agent, so nothing it does counts as the user's approval; a plugin with hooks, servers or harnesses
 is approved only by the desktop app's native dialog. `install` and `update` call
 `plugins.inspect` and print the trust prompt (the marketplace and plugin source with commits, the
 plugin's own unverified claims, every hook and server with the install folder expanded, the
@@ -489,6 +489,7 @@ name: code-reviewer
 description: Reviews a diff for bugs and missing tests. Use after a change is written.
 tools: Read, Grep           # or a YAML list; left out: the delegator's tools
 model: inherit              # or a model id or <endpoint>:<model>; left out: normal routing
+tier: economy              # or specialist, frontier; wins over model for routing
 ---
 You review code. Report only problems you can point to ...
 ```
@@ -499,13 +500,23 @@ You review code. Report only problems you can point to ...
   stage 4). `harness_settings` is a table of short text values (identifier keys, each value at
   most 4 KiB, a file over that is skipped when it loads) merged into
   `[harness.settings."<package>"]` for that agent only, and only for a profile of your own
-  `<config>/agents/` or a built-in one; a plugin's or project's is ignored with a notice. The
+  `<config>/agents/` or a built-in one; a plugin's or project's is ignored with a notice. A profile
+  from a plugin or a project (or a pack) may name only a package of its own source
+  (`plugin:<its plugin>/<name>`, `project:<name>`) or one `harness.offered` lists; any other
+  `harness` is refused when it is selected. The
   built-in profiles are named after the packages Imperium ships (`emperor`, `consul`, `aedile`,
   `apparitor`, `quaestor`), each `harness: ratio:user:<name>`; a file of yours of the same name
   that sets a `harness` replaces one, and one that does not (a plain subagent) cannot: those names
   are reserved, so it never turns `--harness consul` into a native run. A selected profile's
   `model`, `tools` and body apply to the session's root as they do to a subagent
-  ([03](03-agent-engine.md#ratio-harness-selection-implemented)). For example:
+  ([03](03-agent-engine.md#ratio-harness-selection-implemented)). A file spawned as a subagent
+  (`spawn_agent`'s `agent`) runs its `harness` too, as that agent, with the tools it lists and
+  never more authority than its parent (RatioHost stage 6,
+  [03](03-agent-engine.md#subagents-on-a-ratio-harness-implemented-in-part)): your own file
+  names any package and configures it with `harness_settings`; a plugin's, a project's or a
+  workflow pack's names only a package `harness.offered` lists, and its `harness_settings` are
+  ignored. An `aedile-code` file of yours (`harness: ratio:user:aedile`) picks Aedile's `code`
+  craft by its name. For example:
 
   ```markdown
   ---
@@ -519,7 +530,8 @@ You review code. Report only problems you can point to ...
 
 - **Fields.** `name` (required, kebab-case) and `description` (required: when to use it) must be
   set, and the body must not be empty, or the file is skipped with a notice. `tools` is a comma
-  list or a YAML list; `model` is a model id or spec, or `inherit`; `skills` is a comma list or a
+  list or a YAML list; `model` is a model id or spec, or `inherit`; `tier` is `economy`,
+  `specialist` or `frontier` (see below); `skills` is a comma list or a
   YAML list of skill names, each loaded through the skill loader when the agent starts (see
   below). Any other key (`color`, `hooks`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
   these files use (plain, quoted and block scalars, block and inline lists); malformed YAML skips
@@ -563,6 +575,16 @@ You review code. Report only problems you can point to ...
   floor, plan mode, the agent's permission profile and MCP and plugin allowlists are applied to
   every call of a named agent exactly as to any subagent's: the file's tool list is only a
   further filter in front of them.
+- **`tier`.** The capability tier the agent wants: `economy`, `specialist` or `frontier` (any
+  case; they are the routing tiers basic, standard and frontier). The task is routed to the best
+  available model of at least that tier, on top of the call's own tier, location and rules. It
+  wins over `model` in the same file. Like `model` it is a preference: when no model of the tier
+  is available, or the value is not one of the three, the task is routed normally and a notice
+  says why; the spawn never fails. A `model` on the call overrides both.
+- **Claude aliases.** For agent files written for Claude Code, with no `tier`, a `model` of
+  `haiku`, `sonnet` or `opus` (or a `claude-` id with one of them in its name, such as
+  `claude-sonnet-4-5` or the older `claude-3-5-sonnet-20241022`; any case) stands for the economy, specialist or frontier tier. A model table row with exactly
+  that id still routes by name.
 - **`model`.** A preference, never an override. `inherit` is the delegating agent's model; a model
   id or spec goes through the same routing as `spawn_agent`'s `model`. The file's choice applies
   only when it satisfies the location the task is confined to (the call's `location`, else a
@@ -883,7 +905,7 @@ it does not count as the desktop app's approval, so it is kept apart from the ne
 
 **What an agent installs is withheld until the desktop app approves it.** A plugin or skill an
 agent installs is recorded with `origin = agent` and no approval, and the load-time gate (below)
-withholds it from every session, with or without hooks or servers, until the user approves it in
+withholds it from every session, with or without hooks, servers or harnesses, until the user approves it in
 the Imperium desktop app (Plugins, Installed) from the preview of its folder
 (`plugins.inspect_folder`, with `kind: "skill"` for a skill) through the same identity-checked
 challenge as any plugin approval. The install question and the desktop approval are two steps on
@@ -931,7 +953,7 @@ journalled with the session, and the agent is told when the plugin is withheld. 
 approve: that needs the desktop app's native dialog and the OS presence check ([who may
 approve](plans/plugin-marketplace.md#who-may-approve)).
 
-**A plugin with hooks or MCP servers installs turned off.** Its hooks are active from a session's
+**A plugin with hooks, MCP servers or Ratio harnesses installs turned off.** Its hooks are active from a session's
 start, and an agent's `activate_plugin` would start its servers: downloaded code running as the
 user with no approval, which is the same as the install running it. So the install adds the
 plugin to `extensions.disabled_plugins` and tells the agent so. A disabled plugin is not offered

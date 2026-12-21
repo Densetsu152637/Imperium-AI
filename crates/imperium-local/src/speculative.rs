@@ -197,10 +197,12 @@ mod tests {
     fn launch(draft: Option<&str>) -> ModelLaunch {
         ModelLaunch {
             cpu_moe_layers: Default::default(),
+            moe_context_policy: Default::default(),
             context: 4096,
             context_auto: false,
             pool_tokens: 16_384,
             pool_fixed: false,
+            pool_start_auto: false,
             pool_max: 16_384,
             pool_clamped: false,
             slots: 2,

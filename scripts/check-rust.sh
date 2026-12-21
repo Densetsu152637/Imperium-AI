@@ -18,7 +18,13 @@ if [ -z "${IMPERIUM_LIMITED:-}" ]; then
   fi
 fi
 
+# `lint` as the first argument runs only the formatting and clippy checks (CI's fast-fail `lint` job
+# of a pull request); the full run below repeats them before the tests.
 cargo fmt --all --check
+if [ "${1:-}" = lint ]; then
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  exit 0
+fi
 
 # The test-only `test-host` feature of imperium-github (any API host) must not reach a shipped build.
 for package in imperium-core imperium-cli imperium-desktop; do
@@ -30,7 +36,7 @@ for package in imperium-core imperium-cli imperium-desktop; do
   fi
   # Nor may code mode's test hooks (forcing a confinement stage to fail), nor the confinement
   # probe's (imperium-tools' test-support, which pulls in the landlock crate).
-  if grep -E 'imperium-(script(-worker)?|tools) feature "test-support"' <<<"$tree"; then
+  if grep -E 'imperium-(script(-worker)?|tools|ipc) feature "test-support"' <<<"$tree"; then
     echo "$package enables a test-support feature in a normal build." >&2
     exit 1
   fi

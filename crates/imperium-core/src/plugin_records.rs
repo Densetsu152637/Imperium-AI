@@ -643,8 +643,11 @@ pub(crate) fn parse(folder: &Path) -> Option<plugins::Plugin> {
         .next()
 }
 
+/// Whether the plugin runs code once loaded: hooks, servers, or Ratio harnesses (a package of
+/// `harnesses/` runs with the plugin's trust, so the plugin needs the same approval as one with
+/// a hook). The folder's content hash covers the harness files, so an update withholds it again.
 fn has_code(plugin: &plugins::Plugin) -> bool {
-    !plugin.hooks.is_empty() || !plugin.servers.is_empty()
+    plugin.runs_code()
 }
 
 /// A folder the gate refuses, and why.
@@ -1250,6 +1253,76 @@ mod tests {
         store.plugins.insert(canon_key(&renamed), moved);
         write_json(&store_path(&home.paths), &store).unwrap();
         assert!(withheld(&home).contains(&"renamed".to_string()));
+    }
+
+    /// RH-9: a plugin whose only code is a Ratio harness is code-running: withheld until
+    /// approved, loaded once approved, and withheld again when a harness file changes.
+    #[test]
+    fn a_plugin_with_only_harnesses_needs_approval_and_an_update_withholds_it_again() {
+        let home = home();
+        let root = plugin(&home, "ratio-only", "ratio-only", false);
+        write(
+            &root.join("harnesses/review/main.ratio"),
+            "meta { name: \"r\" }
+",
+        );
+        // Unrecorded: withheld, and the preview's run summary names the package.
+        assert!(has_code(&parse(&root).unwrap()));
+        assert_eq!(
+            plugins::runs(&parse(&root).unwrap()).harnesses,
+            vec!["review".to_string()]
+        );
+        assert!(withheld(&home).contains(&"ratio-only".to_string()));
+        // Recorded without an approval: still withheld.
+        record(&home, &root, Origin::Marketplace, None);
+        let found = reasons(&home, &TestVerifier);
+        assert!(found[0].1.contains("not approved"), "{found:?}");
+        // Approved: allowed.
+        record(
+            &home,
+            &root,
+            Origin::Marketplace,
+            Some(ApprovalKind::Counted),
+        );
+        assert!(
+            withheld(&home).is_empty(),
+            "{:?}",
+            reasons(&home, &TestVerifier)
+        );
+        assert_eq!(gate(&home.paths, &TestVerifier).allowed.len(), 1);
+        // A harness file edited after the approval: withheld again.
+        write(
+            &root.join("harnesses/review/main.ratio"),
+            "meta { name: \"r\" }
+const X = 1
+",
+        );
+        let found = reasons(&home, &TestVerifier);
+        assert!(found[0].1.contains("changed"), "{found:?}");
+        // Re-approved as it is now: allowed once more.
+        record(
+            &home,
+            &root,
+            Origin::Marketplace,
+            Some(ApprovalKind::Counted),
+        );
+        assert!(withheld(&home).is_empty());
+    }
+
+    /// RH-9: an empty `harnesses/` is no code; one that is a link is withheld.
+    #[test]
+    fn an_empty_harness_folder_is_no_code_and_a_linked_one_is_withheld() {
+        let home = home();
+        let empty = plugin(&home, "empty", "empty", false);
+        std::fs::create_dir_all(empty.join("harnesses")).unwrap();
+        assert!(!has_code(&parse(&empty).unwrap()));
+        assert!(!withheld(&home).contains(&"empty".to_string()));
+        let linked = plugin(&home, "linked-h", "linked-h", false);
+        let outside = tempfile::tempdir().unwrap();
+        if make_link(outside.path(), &linked.join("harnesses")) {
+            assert!(has_code(&parse(&linked).unwrap()));
+            assert!(withheld(&home).contains(&"linked-h".to_string()));
+        }
     }
 
     #[test]

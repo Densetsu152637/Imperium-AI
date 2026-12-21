@@ -12,4 +12,13 @@ size: number,
 /**
  * When it was last changed, in Unix milliseconds (0 when unknown).
  */
-modified_ms: number, };
+modified_ms: number, 
+/**
+ * A `.gitignore` file hides it (only listed when `show_ignored` is set).
+ */
+ignored?: boolean, 
+/**
+ * A link whose target is outside the root (or cannot be resolved inside it). The target is
+ * never listed or read.
+ */
+link_outside?: boolean, };

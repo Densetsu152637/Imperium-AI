@@ -8,18 +8,64 @@ use imperium_config::{Paths, SettingDef, SettingKind};
 use imperium_protocol::methods::{ConfigSet, ConfigSetParams};
 use serde_json::Value as Json;
 
-use crate::{REMOTE, block_on, connect};
+use crate::rpc::{REMOTE, block_on, connect};
 
 /// Sets `key` to `values` (several only for a list setting).
 pub fn set(key: &str, values: Vec<String>) -> anyhow::Result<()> {
+    if imperium_config::local_model_key(key).is_some() {
+        return apply_local_model(key, local_model_value(key, values)?);
+    }
     let def = imperium_config::setting(key).ok_or_else(|| unknown(key))?;
     apply(key, value(def, values)?)
 }
 
 /// Removes `key` from the user's config file, so its default applies.
 pub fn unset(key: &str) -> anyhow::Result<()> {
+    if imperium_config::local_model_key(key).is_some() {
+        return apply_local_model(key, Json::Null);
+    }
     imperium_config::setting(key).ok_or_else(|| unknown(key))?;
     apply(key, Json::Null)
+}
+
+/// A local model's own setting (`runtime.llamacpp.models."<id>".<setting>`): the daemon saves it
+/// in `models.toml` and applies it at once, so it goes through the daemon only.
+fn apply_local_model(key: &str, value: Json) -> anyhow::Result<()> {
+    let params = ConfigSetParams {
+        key: key.into(),
+        value,
+    };
+    let result = block_on(async {
+        let Ok((mut client, _)) = connect().await else {
+            return Ok(None);
+        };
+        Ok(Some(client.call::<ConfigSet>(params).await?))
+    })?;
+    let Some(result) = result else {
+        bail!(
+            "{key} is saved by the daemon in models.toml; start imperium-core (or use the              desktop's model settings) and try again"
+        );
+    };
+    println!("{key} = {}", result.entry.value);
+    Ok(())
+}
+
+/// The value of a local model's own setting: a list for several words, else `true`/`false`, a
+/// whole number, a number, or the text as it is (`auto`, a cache type, an alias).
+fn local_model_value(key: &str, values: Vec<String>) -> anyhow::Result<Json> {
+    if values.len() > 1 {
+        return Ok(Json::from(values));
+    }
+    let [text] = <[String; 1]>::try_from(values).map_err(|_| anyhow!("{key} takes a value"))?;
+    Ok(if let Ok(flag) = text.parse::<bool>() {
+        Json::from(flag)
+    } else if let Ok(whole) = text.parse::<i64>() {
+        Json::from(whole)
+    } else if let Ok(number) = text.parse::<f64>() {
+        Json::from(number)
+    } else {
+        Json::from(text)
+    })
 }
 
 fn unknown(key: &str) -> anyhow::Error {
@@ -44,7 +90,8 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
         }
         None => {
             let paths = Paths::from_env()?;
-            let state = imperium_config::set_user_setting(&paths, key, &value, std::env::vars())
+            let value = &offline_default(&paths, key, value)?;
+            let state = imperium_config::set_user_setting(&paths, key, value, std::env::vars())
                 .with_context(|| format!("could not set {key}"))?;
             // The offline path cannot refuse (only the daemon knows what is switched off), so it
             // says so after saving.
@@ -64,6 +111,24 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
         println!("Restart imperium-core for the change to apply.");
     }
     Ok(())
+}
+
+/// The value to save offline: `models.default` as a spec (a table id becomes its spec), or an
+/// error naming the form that works. Offline the local models are unknown, so a bare local id
+/// is refused; the daemon qualifies it when it is running. Other keys pass through.
+fn offline_default(paths: &Paths, key: &str, value: Json) -> anyhow::Result<Json> {
+    let (true, Some(named)) = (key == "models.default", value.as_str()) else {
+        return Ok(value);
+    };
+    let models = imperium_config::load(paths, None, std::env::vars())
+        .ok()
+        .and_then(|config| config.settings().ok())
+        .map(|settings| settings.models)
+        .unwrap_or_default();
+    models
+        .qualify_default(named, None)
+        .map(Json::from)
+        .map_err(|message| anyhow!(message))
 }
 
 /// What the offline `settings set models.default` says after saving when the model it was set to
@@ -110,11 +175,17 @@ fn value(def: &SettingDef, values: Vec<String>) -> anyhow::Result<Json> {
             text.parse::<f64>()
                 .map_err(|_| anyhow!("{} takes a number", def.key))?,
         ),
-        // `runtime.llamacpp.context` takes `auto` or a number; the registry reads both.
-        _ if def.key == "runtime.llamacpp.context" => match text.parse::<u64>() {
-            Ok(tokens) => Json::from(tokens),
-            Err(_) => Json::from(text),
-        },
+        // These take `auto` or a number; the registry reads both.
+        _ if matches!(
+            def.key,
+            "runtime.llamacpp.context" | "runtime.llamacpp.initial_pool"
+        ) =>
+        {
+            match text.parse::<u64>() {
+                Ok(tokens) => Json::from(tokens),
+                Err(_) => Json::from(text),
+            }
+        }
         _ => Json::from(text),
     })
 }
@@ -128,6 +199,19 @@ mod tests {
             imperium_config::setting(key).unwrap(),
             values.iter().map(|value| value.to_string()).collect(),
         )
+    }
+
+    #[test]
+    fn a_local_models_own_setting_takes_its_value_by_what_it_reads_as() {
+        let key = r#"runtime.llamacpp.models."Qwen3.5-9B".context"#;
+        assert!(imperium_config::local_model_key(key).is_some());
+        let of = |values: &[&str]| {
+            local_model_value(key, values.iter().map(|v| (*v).to_string()).collect()).unwrap()
+        };
+        assert_eq!(of(&["8192"]), Json::from(8192));
+        assert_eq!(of(&["auto"]), Json::from("auto"));
+        assert_eq!(of(&["true"]), Json::from(true));
+        assert_eq!(of(&["--a", "--b"]), Json::from(vec!["--a", "--b"]));
     }
 
     #[test]
@@ -146,8 +230,24 @@ mod tests {
             of("runtime.llamacpp.context", &["16384"]).unwrap(),
             Json::from(16384)
         );
+        assert_eq!(
+            of("runtime.llamacpp.initial_pool", &["auto"]).unwrap(),
+            Json::from("auto")
+        );
         assert!(of("pets.enabled", &["maybe"]).is_err());
         assert!(of("policy.personality", &["a", "b"]).is_err());
+    }
+
+    #[test]
+    fn an_unqualified_default_is_refused_with_the_form_that_works() {
+        let models = imperium_config::ModelSettings::default();
+        let error = models.qualify_default("Qwen3.5-9B", None).unwrap_err();
+        assert!(error.contains("<endpoint>:<model>"), "{error}");
+        assert!(error.contains("llamacpp:Qwen3.5-9B"), "{error}");
+        assert_eq!(
+            models.qualify_default("llamacpp:Qwen3.5-9B", None).unwrap(),
+            "llamacpp:Qwen3.5-9B"
+        );
     }
 
     #[test]

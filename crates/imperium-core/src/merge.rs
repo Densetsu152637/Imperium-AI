@@ -345,19 +345,17 @@ pub(crate) fn three_way(
     ours: &str,
     theirs: &str,
 ) -> Result<Outcome, String> {
-    let output = command(top)
-        .args([
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            "-z",
-            &format!("--merge-base={base}"),
-            ours,
-            theirs,
-        ])
-        .output()
-        .map_err(|error| format!("could not run git: {error}"))?;
+    let output = safe_git::output(command(top).args([
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        &format!("--merge-base={base}"),
+        ours,
+        theirs,
+    ]))
+    .map_err(|error| format!("could not run git: {error}"))?;
     match output.status.code() {
         Some(0) => {
             let tree = output

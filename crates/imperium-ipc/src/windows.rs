@@ -5,15 +5,22 @@
 //! only this one) allows `unsafe`; each block says why it is sound.
 #![allow(unsafe_code)]
 
+mod admin_only;
+pub mod confine;
 mod dll;
+mod elevate;
 mod hello;
 mod links;
 mod process;
+mod reveal;
 
+pub use admin_only::{Guard, other_writer, restrict_folder_to_administrators};
 pub use dll::harden_dll_search;
+pub use elevate::{Elevated, run_elevated};
 pub use hello::hello_check;
 pub use links::link_count;
 pub use process::{ClientProcess, client_process};
+pub use reveal::reveal;
 
 use std::ffi::c_void;
 use std::io;
@@ -213,6 +220,12 @@ pub async fn connect(address: &str, expected_pid: Option<u32>) -> io::Result<Str
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Whether `error` from [`connect`] means every instance of the pipe was still busy after its
+/// short wait (a daemon that is starting, or many clients at once), so trying again can work.
+pub fn is_busy(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
 }
 
 /// The process id of the client of an accepted connection, as the operating system reports it

@@ -1,0 +1,176 @@
+/* ---- Icons: Lucide line icons, one stroke (set in main.tsx), sized by the text around them ---- */
+.lucide {
+  flex: none;
+  width: 1.15em;
+  height: 1.15em;
+  vertical-align: -0.2em;
+}
+
+button:has(> .lucide) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4em;
+}
+
+/* A square button holding only an icon; its name comes from aria-label. */
+button.icon-only {
+  width: var(--control-h);
+  height: var(--control-h);
+  padding: 0;
+  flex: none;
+}
+
+button.icon-only .lucide {
+  width: var(--icon);
+  height: var(--icon);
+}
+
+button.small {
+  padding: calc(3 * var(--px)) var(--control-pad-sm);
+  font-size: var(--fs-sm);
+}
+
+/* ---- Chips: pill toggles for categories, the permission presets and the usage panel's ranges ---- */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.chip {
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-3);
+  border-radius: var(--radius-full);
+  font-size: var(--fs-sm);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.chip[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-strong) 45%, transparent);
+  color: var(--text);
+}
+
+/* Row tools (edit, remove, the queue's and folders' small buttons) are third-level tools: hidden
+   until their row is hovered or holds focus, so a list at rest shows its content, not its
+   buttons. Keyboard users reach them by tabbing, which reveals them. A row's single ⋯ button
+   (.row-more) is not hidden: it rests at --opacity-rest. Under a coarse pointer every control is
+   always shown (docs/22, Layout and density). */
+button.icon-only.row-tool {
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+button.icon-only.row-tool .lucide {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.row-more {
+  opacity: var(--opacity-rest);
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+:is(li, tr):hover button.row-tool,
+:is(li, tr):focus-within button.row-tool,
+button.row-tool:focus-visible,
+:is(li, tr):hover .row-more,
+:is(li, tr):focus-within .row-more,
+.row-more:focus-visible,
+.row-more[aria-expanded="true"] {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  button.icon-only.row-tool,
+  .row-more {
+    opacity: 1;
+  }
+}
+
+.spin {
+  animation: spin var(--dur-spin-fast) linear infinite;
+}
+
+.tool-icon {
+  width: 1em;
+  height: 1em;
+  vertical-align: -0.15em;
+}
+
+.tool-icon.ok {
+  color: var(--ok);
+}
+
+.tool-icon.failed {
+  color: var(--danger);
+}
+
+.tool-icon.spin {
+  color: var(--muted);
+}
+
+.field {
+  padding: 0.4rem 0.65rem;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  transition: border-color var(--dur-fast) var(--ease-standard);
+  width: 100%;
+}
+
+textarea.field {
+  resize: vertical;
+  font-family: var(--font-code);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+}
+
+.field:hover:not(:disabled) {
+  border-color: var(--text-subtle);
+}
+
+.field:focus-visible {
+  outline-offset: 0;
+  border-color: var(--focus);
+}
+
+.field:disabled {
+  opacity: var(--opacity-disabled);
+}
+
+.field::placeholder {
+  color: var(--muted);
+  opacity: var(--opacity-rest);
+}
+
+/* A search box with a magnifier inside its left edge. */
+.search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.search-field > .lucide {
+  position: absolute;
+  left: 0.6rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.search-field input {
+  width: 100%;
+  padding: 0.4rem 0.65rem 0.4rem 2rem;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-full);
+}
+
+.search-field input:focus-visible {
+  outline-offset: 0;
+  border-color: var(--focus);
+}

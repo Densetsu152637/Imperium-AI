@@ -6,4 +6,10 @@ export type RuntimeUpdateParams = {
  * daemon updates to exactly that release and refuses when the latest has changed since;
  * an empty value is refused.
  */
-release: string, };
+release: string, 
+/**
+ * The user chose `release` by tag (`imperium runtime update --tag`) rather than being
+ * offered the latest: exactly that build is read and installed, whether or not it is the
+ * latest, and it need not be newer than the build in use.
+ */
+exact?: boolean, };

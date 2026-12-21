@@ -190,7 +190,14 @@ impl Connection {
                             "installing the llama.cpp runtime",
                         )?;
                         local_user(&state, peer, daemon_pid, "installing llama.cpp").await?;
-                        crate::onboarding::install_runtime(state, params.release, params.pack).await
+                        crate::onboarding::install_runtime(
+                            state,
+                            params.release,
+                            params.pack,
+                            params.rollback,
+                            params.exact,
+                        )
+                        .await
                     }
                 },
             ),
@@ -214,7 +221,7 @@ impl Connection {
                             "updating the llama.cpp runtime",
                         )?;
                         local_user(&state, peer, daemon_pid, "updating llama.cpp").await?;
-                        crate::llama_runtime::update(state, params.release).await
+                        crate::llama_runtime::update(state, params.release, params.exact).await
                     }
                 },
             ),

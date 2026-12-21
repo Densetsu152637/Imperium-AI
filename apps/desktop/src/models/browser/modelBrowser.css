@@ -92,7 +92,7 @@
 }
 
 .model-result.selected {
-  border-color: var(--accent);
+  border-color: var(--accent-strong);
   background: var(--accent-soft);
 }
 
@@ -295,7 +295,7 @@
 }
 
 .model-download-size {
-  opacity: 0.8;
+  opacity: var(--opacity-rest);
 }
 
 .model-download-chevron {
@@ -350,7 +350,7 @@
 }
 
 .model-quant.chosen {
-  box-shadow: inset 3px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent-strong);
 }
 
 .model-quant-head {
@@ -446,7 +446,7 @@
 
 .model-browser-context input[type="range"] {
   width: calc(160 * var(--px));
-  accent-color: var(--accent);
+  accent-color: var(--accent-strong);
 }
 
 /* The model card fills the rest of the pane and scrolls on its own. */

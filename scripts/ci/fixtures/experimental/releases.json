@@ -1,0 +1,15 @@
+[
+  {"id": 900, "tag_name": "v0.2.300-experimental", "draft": true, "assets": []},
+  {"id": 120, "tag_name": "v0.2.120-experimental", "draft": false, "assets": ["Imperium_0.2.120-experimental_amd64.AppImage", "feed-linux.json", "SHA256SUMS-linux", "latest.json", "SHA256SUMS"]},
+  {"id": 119, "tag_name": "v0.2.119-experimental", "draft": false, "assets": ["Imperium_0.2.119-experimental_x64-setup.exe", "feed-linux.json", "SHA256SUMS-linux", "feed-windows.json", "SHA256SUMS-windows", "latest.json", "SHA256SUMS"]},
+  {"id": 118, "tag_name": "v0.2.118-experimental", "draft": false, "assets": ["Imperium_0.2.118-experimental_universal.app.tar.gz", "latest.json", "SHA256SUMS"]},
+  {"id": 117, "tag_name": "v0.2.117-experimental", "draft": false, "assets": ["latest.json", "SHA256SUMS"]},
+  {"id": 50, "tag_name": "v0.1.4-experimental.3", "draft": false, "assets": ["SHA256SUMS"]},
+  {"id": 901, "tag_name": "v0.2.119-experimental", "draft": true, "assets": ["feed-macos.json"], "age": 4000},
+  {"id": 903, "tag_name": "v0.2.120-experimental", "draft": true, "age": 30, "assets": ["feed-windows.json"]},
+  {"id": 904, "tag_name": "v0.2.120-experimental", "draft": true, "age": 4000, "assets": ["feed-macos.json"]},
+  {"id": 902, "tag_name": "v0.2.116-experimental", "draft": true, "assets": ["feed-linux.json"]},
+  {"id": 60, "tag_name": "v0.2.x-experimental-odd", "draft": false, "assets": ["SHA256SUMS"]},
+  {"id": 10, "tag_name": "v0.2.0", "draft": false, "assets": ["latest.json"]},
+  {"id": 11, "tag_name": "runtime-llama-b1234", "draft": false, "assets": ["llama.tar.gz"]}
+]

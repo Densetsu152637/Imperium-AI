@@ -8,15 +8,57 @@
 //!
 //! The profile ignores the session's isolation tier, network setting and folders, and it fails
 //! closed: where the sandbox cannot run, [`available`] says why and [`launch`] refuses; nothing
-//! here ever starts a program unconfined. Windows has its own implementation (not here yet).
+//! here ever starts a program unconfined. Windows has its own implementation (`windows`): an
+//! AppContainer, a server job and a broker, started through the daemon's own `confine` entry.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod launcher;
 mod linux;
 mod macos;
+#[cfg(windows)]
+mod windows;
+
+pub use launcher::{LauncherArgs, parse_launcher_args};
+#[cfg(windows)]
+pub use windows::{launch_via, run_launcher};
+
+/// The launcher is a Windows program; elsewhere it refuses (the sandbox there is `bwrap` or
+/// Seatbelt, started by [`launch`]).
+#[cfg(not(windows))]
+pub fn run_launcher<I>(_args: I) -> i32
+where
+    I: IntoIterator<Item = OsString>,
+{
+    eprintln!("imperium-core confine: only Windows uses the confine launcher");
+    64
+}
+
+/// The limits of one call that the Windows broker applies to every worker it starts (the front
+/// itself carries them on the other systems). They are the plan's defaults until the user layer
+/// changes them; the launcher checks them against the caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallLimits {
+    /// CPU seconds a call may use.
+    pub cpu_seconds: u32,
+    /// Committed memory a call may add, in MiB.
+    pub memory_mib: u32,
+    /// Wall-clock seconds a call may take.
+    pub wall_seconds: u32,
+}
+
+impl Default for CallLimits {
+    fn default() -> Self {
+        CallLimits {
+            cpu_seconds: 15,
+            memory_mib: 1024,
+            wall_seconds: 20,
+        }
+    }
+}
 
 /// The fixed absolute paths the OS sandbox programs are looked for at, never `PATH`: the commands'
 /// OS tier ([`crate::Sandbox`]) and its probe ([`crate::probe_os_tier`]) use them too, so the
@@ -31,6 +73,7 @@ pub struct Profile {
     root: PathBuf,
     temp: PathBuf,
     env: Vec<(String, String)>,
+    limits: CallLimits,
 }
 
 impl Profile {
@@ -50,7 +93,20 @@ impl Profile {
             root,
             temp: resolve(temp.as_ref()),
             env,
+            limits: CallLimits::default(),
         }
+    }
+
+    /// The same profile with the per-call limits the Windows broker gives its workers.
+    #[must_use]
+    pub fn with_limits(mut self, limits: CallLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// The per-call limits (used on Windows only).
+    pub fn limits(&self) -> CallLimits {
+        self.limits
     }
 
     /// The environment folder, readable and executable inside.
@@ -96,10 +152,12 @@ fn resolve(path: &Path) -> PathBuf {
 /// Why the sandbox cannot run here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unavailable {
+    /// What is missing or refused.
     pub reason: String,
 }
 
 impl Unavailable {
+    /// An unavailability with the given `reason`.
     pub(crate) fn new(reason: impl Into<String>) -> Self {
         Unavailable {
             reason: reason.into(),
@@ -121,9 +179,13 @@ impl std::error::Error for Unavailable {}
 /// itself, so a caller that forgets to clear its own still leaks nothing into the program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
+    /// The program to start.
     pub program: PathBuf,
+    /// The arguments after the program.
     pub args: Vec<OsString>,
+    /// The program's whole environment.
     pub env: Vec<(OsString, OsString)>,
+    /// The program's working folder.
     pub cwd: PathBuf,
 }
 
@@ -148,24 +210,47 @@ pub fn available() -> Result<(), Unavailable> {
         linux::available()
     } else if cfg!(target_os = "macos") {
         macos::available()
+    } else if cfg!(windows) {
+        windows_available()
     } else {
         Err(no_profile())
     }
+}
+
+#[cfg(windows)]
+fn windows_available() -> Result<(), Unavailable> {
+    windows::available()
+}
+
+#[cfg(not(windows))]
+fn windows_available() -> Result<(), Unavailable> {
+    Err(no_profile())
+}
+
+#[cfg(windows)]
+fn windows_launch(
+    profile: &Profile,
+    program: &Path,
+    args: &[OsString],
+) -> Result<Launch, Unavailable> {
+    windows::launch(profile, program, args)
+}
+
+#[cfg(not(windows))]
+fn windows_launch(
+    _profile: &Profile,
+    _program: &Path,
+    _args: &[OsString],
+) -> Result<Launch, Unavailable> {
+    Err(no_profile())
 }
 
 fn no_profile() -> Unavailable {
     Unavailable::new("this operating system has no confinement profile yet")
 }
 
-/// The command line that runs `program` (inside `profile`'s root, an absolute path) with `args`
-/// in the sandbox. It never returns an unconfined command: where the sandbox cannot be built,
-/// it is an error.
-pub fn launch(
-    profile: &Profile,
-    program: impl AsRef<Path>,
-    args: impl IntoIterator<Item = impl Into<OsString>>,
-) -> Result<Launch, Unavailable> {
-    let program = program.as_ref();
+/// Refuses a program that is not an absolute path inside the profile's root.
+pub(crate) fn check_inside_root(profile: &Profile, program: &Path) -> Result<(), Unavailable> {
     // `starts_with` compares components lexically, so `<root>/../bin/sh` would pass it.
     let escapes = program
         .components()
@@ -177,11 +262,26 @@ pub fn launch(
             profile.root().display()
         )));
     }
+    Ok(())
+}
+
+/// The command line that runs `program` (inside `profile`'s root, an absolute path) with `args`
+/// in the sandbox. It never returns an unconfined command: where the sandbox cannot be built,
+/// it is an error.
+pub fn launch(
+    profile: &Profile,
+    program: impl AsRef<Path>,
+    args: impl IntoIterator<Item = impl Into<OsString>>,
+) -> Result<Launch, Unavailable> {
+    let program = program.as_ref();
+    check_inside_root(profile, program)?;
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     if cfg!(target_os = "linux") {
         linux::launch(profile, program, &args)
     } else if cfg!(target_os = "macos") {
         macos::launch(profile, program, &args)
+    } else if cfg!(windows) {
+        windows_launch(profile, program, &args)
     } else {
         Err(no_profile())
     }

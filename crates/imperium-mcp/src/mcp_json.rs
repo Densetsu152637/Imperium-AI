@@ -39,6 +39,24 @@ struct Entry {
     headers: BTreeMap<String, String>,
 }
 
+/// The servers in `.mcp.json` text that carry a `limits` field. The field is never read: a
+/// project's file cannot set a server's caps, only the user's own settings do (by the server's
+/// name, `limits.mcp.servers."<name>"`).
+#[must_use]
+pub fn servers_with_limits(text: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let servers = value.get("mcpServers").unwrap_or(&value);
+    servers
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, entry)| entry.get("limits").is_some())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// Parses `.mcp.json` text. Stdio servers run in `project_dir`. `env` looks up variables.
 pub fn parse(
     text: &str,

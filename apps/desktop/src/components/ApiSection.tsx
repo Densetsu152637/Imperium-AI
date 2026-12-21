@@ -14,8 +14,9 @@ import type { ApiSetParams, ApiStatus, ApiTokenResult } from "@imperium/protocol
 
 import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
+import { useUnsavedEdit } from "../settings/unsavedEdits";
 import { LoadingState } from "./LoadingState";
-import { Notice } from "@imperium/ui";
+import { Notice, useConfirm } from "@imperium/ui";
 import { Row, RowNote } from "./SettingsRow";
 import { Switch } from "./Switch";
 
@@ -39,6 +40,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
   const [copied, setCopied] = useState<string | null>(null);
   const [port, setPort] = useState("");
   const [bind, setBind] = useState("");
+  const [confirmDialog, confirm] = useConfirm();
 
   const adopt = useCallback((next: ApiStatus) => {
     setStatus(next);
@@ -57,13 +59,15 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     };
   }, [client, adopt]);
 
-  const apply = async (part: Partial<ApiSetParams>) => {
+  const apply = async (part: Partial<ApiSetParams>): Promise<boolean> => {
     setBusy(true);
     setError(null);
     try {
       adopt(await userCaller.call<ApiStatus>("api.set", change(part)));
+      return true;
     } catch (failure) {
       setError(message(failure));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -92,12 +96,23 @@ export function ApiSection({ client }: { client: DaemonClient }) {
     }
   };
 
+  const portChanged = status !== null && port.trim() !== (status.port ? String(status.port) : "");
+  const bindChanged = status !== null && status.allow_lan && bind.trim() !== status.bind;
+  const portValid = Number.isInteger(Number(port)) && Number(port) > 0;
+  // A typed port or address is a draft until Apply: Settings asks before it is lost.
+  useUnsavedEdit("api", "API", portChanged || bindChanged, async () => {
+    const part: Partial<ApiSetParams> = {
+      ...(portChanged && portValid ? { port: Number(port) } : {}),
+      ...(bindChanged && bind.trim() ? { bind: bind.trim() } : {}),
+    };
+    if (Object.keys(part).length === 0) return !(portChanged || bindChanged);
+    return apply(part);
+  });
+
   if (!status) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState />;
 
   const local = status.models.filter((model) => !model.hosted);
   const hosted = status.models.filter((model) => model.hosted);
-  const portChanged = port.trim() !== (status.port ? String(status.port) : "");
-  const bindChanged = bind.trim() !== status.bind;
 
   return (
     <>
@@ -147,11 +162,14 @@ export function ApiSection({ client }: { client: DaemonClient }) {
             <button
               type="button"
               disabled={busy}
-              onClick={() => {
-                if (window.confirm("Rotate the API token? Tools using the old one stop working until you update them.")) {
-                  void fetchToken(true);
-                }
-              }}
+              onClick={() =>
+                void confirm({
+                  title: "Rotate the API token?",
+                  body: "Tools using the old token stop working until you give them the new one.",
+                  confirmLabel: "Rotate token",
+                  tone: "danger",
+                }).then((yes) => (yes ? fetchToken(true) : undefined))
+              }
             >
               Rotate
             </button>
@@ -174,7 +192,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
         />
         <button
           type="button"
-          disabled={busy || !portChanged || !Number.isInteger(Number(port)) || Number(port) <= 0}
+          disabled={busy || !portChanged || !portValid}
           onClick={() => void apply({ port: Number(port) })}
         >
           Apply
@@ -256,6 +274,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
           {error}
         </Notice>
       )}
+      {confirmDialog}
     </>
   );
 }

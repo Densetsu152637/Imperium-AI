@@ -19,13 +19,13 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use imperium_cloud_api::key::ApiKey;
-use imperium_cloud_api::oauth::{
+use imperium_cloud_client::key::ApiKey;
+use imperium_cloud_client::oauth::{
     AccountInfo, AuthorizeQuery, CALLBACK_PATH, Callback, DeviceAuthorization, DeviceCodeRequest,
     DeviceKeyKind, OAuthError, OAuthErrorCode, SLOW_DOWN_STEP_SECS, TokenRequest, TokenResponse,
     generate_state, generate_verifier, percent_encode,
 };
-use imperium_cloud_api::routes;
+use imperium_cloud_client::routes;
 use imperium_protocol::methods::{CloudSignInPollResult, CloudSignInState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

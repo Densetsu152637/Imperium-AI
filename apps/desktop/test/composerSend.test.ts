@@ -42,3 +42,9 @@ test("restoreAfterFailure never moves a message into another session", () => {
   assert.equal(restoreAfterFailure("", "hello", false), "");
   assert.deepEqual(restoreAfterFailure([], ["chip"], false), []);
 });
+
+test("the Send tooltip names the key Settings → Chat chose (S-03)", async () => {
+  const { sendKeyLabel } = await import("../src/panels/composerSend.ts");
+  assert.equal(sendKeyLabel("enter"), "Enter");
+  assert.equal(sendKeyLabel("mod-enter"), "Ctrl+Enter");
+});

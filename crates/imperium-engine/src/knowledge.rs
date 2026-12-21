@@ -211,15 +211,7 @@ pub(crate) fn context_tokens(frozen: &Frozen, conversation: &[ChatMessage]) -> u
 
 /// The context window to plan with for `model`, without loading it.
 fn window_of(shared: &Shared, model: &ResolvedModel) -> u64 {
-    let reported = if model.local {
-        shared
-            .local
-            .as_deref()
-            .and_then(|local| local.planned_context(&model.model))
-    } else {
-        None
-    };
-    crate::agent::effective_window(model.context_window, model.local, reported)
+    shared.runtime.window(model, None)
 }
 
 /// What a card says one question costs: the uncached share of the prefix plus a typical
@@ -254,6 +246,8 @@ fn question_cost(
 fn failed_result(content: &str) -> bool {
     content.starts_with("error:")
         || content.starts_with("The user denied")
+        || content.starts_with("denied: headless")
+        || content.starts_with("No one answered the approval request")
         || content.starts_with("A permission rule denies")
         || content.starts_with("This agent's permission profile")
         || content.starts_with("The session is in plan mode")
@@ -470,6 +464,14 @@ pub(crate) fn promote(
     if summary.knowledge.is_some() {
         return Err(format!(
             "{agent_id} is already a knowledge agent; retire it first to change its topic"
+        ));
+    }
+    // A knowledge agent's questions run the native loop, which never runs a harness
+    // subagent's conversation (`keep_as_knowledge` and the user's own request alike).
+    if let Some(harness) = &summary.harness {
+        return Err(format!(
+            "{agent_id} ran the Ratio harness {harness}, so it cannot be kept as a knowledge \
+             agent: a knowledge agent's questions run the native loop"
         ));
     }
     match summary.status {

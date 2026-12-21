@@ -1,0 +1,244 @@
+/* Empty states inside a panel are quieter and tighter than a full view's, so a short stacked
+   panel shows the title and its line instead of clipping the line. */
+.empty-state.compact {
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-3);
+}
+
+/* A compact empty state's action sits close under its line. */
+.empty-state.compact .empty-state-action {
+  margin-top: 0;
+}
+
+/* Telemetry: the Markdown table of the models in use, on the shared table. The figures stay on
+   one line and align right; the model column takes the rest of the width and ends in an ellipsis. */
+.telemetry .table td,
+.telemetry .table th {
+  padding-inline: var(--sp-1);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.telemetry .table td:first-child,
+.telemetry .table th:first-child {
+  width: 100%;
+  max-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+
+/* A hidden column's value moves to a muted second line under the model: `cell-sub-mid` while the
+   wider drops apply, `cell-sub-narrow` under 22 rem. */
+.cell-sub {
+  display: none;
+  margin-top: var(--sp-1);
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  white-space: normal;
+}
+
+.cell-sub .badge {
+  white-space: normal;
+}
+
+/* Under 22 rem the token columns give way, so the model keeps a readable name. */
+@container (max-width: 22rem) {
+  .cell-sub-narrow {
+    display: block;
+  }
+
+  .telemetry .table th:nth-child(3),
+  .telemetry .table td:nth-child(3),
+  .telemetry .table th:nth-child(4),
+  .telemetry .table td:nth-child(4) {
+    display: none;
+  }
+}
+
+/* Agents panel: one line per subagent, like the session list's rows. */
+.list button.agent-row-main {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.agent-row-main > .name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-elapsed {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Resources: usage meters with sparklines, then the local models and endpoints in use */
+.resources {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+
+.resources .meters {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.resources .gpu {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.meter {
+  display: grid;
+  grid-template-columns: minmax(0, 4.5rem) minmax(3rem, 1fr) 2.75rem minmax(3rem, 6rem);
+  grid-template-areas:
+    "label bar value spark"
+    ". detail detail detail";
+  align-items: center;
+  column-gap: var(--sp-2);
+  row-gap: var(--sp-1);
+}
+
+.meter-label {
+  grid-area: label;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  font-weight: var(--fw-semibold);
+  white-space: nowrap;
+}
+
+.meter-bar {
+  grid-area: bar;
+  height: var(--sp-2);
+  border-radius: var(--radius-full);
+  background: var(--surface-raised-hover);
+  overflow: hidden;
+}
+
+.meter-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent-strong);
+  transition: width var(--dur-base) var(--ease-standard);
+}
+
+.meter-bar[data-level="busy"] > span {
+  background: var(--warn);
+}
+
+.meter-bar[data-level="high"] > span {
+  background: var(--danger);
+}
+
+.meter-value {
+  grid-area: value;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.sparkline {
+  grid-area: spark;
+  width: 100%;
+  height: var(--sp-5);
+}
+
+.sparkline polyline {
+  fill: none;
+  stroke: var(--accent-strong);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.meter-detail {
+  grid-area: detail;
+  font-size: var(--fs-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resource-section h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-caps);
+  color: var(--text-muted);
+}
+
+/* A long model name is cut with an ellipsis (its full name is on hover) rather than widening the table. */
+.resources .table td:first-child {
+  max-width: 8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resources td.errors {
+  color: var(--danger);
+}
+
+.resources .daemon-usage {
+  margin: 0;
+  font-size: var(--fs-xs);
+}
+
+/* Narrower panels drop the less important table columns: State and Sessions (or Tokens and
+   Latency) first, then Placement (or Sessions), and under 22 rem the sparklines too. */
+@container (max-width: 38rem) {
+  .cell-sub-mid {
+    display: block;
+  }
+
+  .resources .resource-table th:nth-child(4),
+  .resources .resource-table td:nth-child(4),
+  .resources .resource-table th:nth-child(5),
+  .resources .resource-table td:nth-child(5) {
+    display: none;
+  }
+}
+
+@container (max-width: 22rem) {
+  .meter {
+    grid-template-columns: minmax(0, 4.5rem) minmax(3rem, 1fr) 2.75rem;
+    grid-template-areas:
+      "label bar value"
+      ". detail detail";
+  }
+
+  .sparkline {
+    display: none;
+  }
+
+  .resources .resource-table th:nth-child(2),
+  .resources .resource-table td:nth-child(2) {
+    display: none;
+  }
+
+  .resources .resource-table th,
+  .resources .resource-table td {
+    padding-inline: var(--sp-1);
+  }
+
+  .resources .resource-table td:first-child {
+    max-width: 5.5rem;
+  }
+}

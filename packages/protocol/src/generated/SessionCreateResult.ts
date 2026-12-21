@@ -9,7 +9,7 @@ model: string | null, isolation: string,
 /**
  * The notice of [`super::SessionSummary::isolation_notice`]: the session's commands run with
  * the user's own rights because the OS sandbox is not available here. Clients print it as a
- * warning. Added in 0.114.
+ * warning. Added in 0.117.
  */
 isolation_notice?: string, 
 /**
@@ -28,4 +28,9 @@ worktrees: Array<SessionWorktree>,
  * What the daemon changed about the request, such as `worktree: true` shared the folders
  * because `worktrees.mode` is `off`.
  */
-warnings: Array<string>, };
+warnings: Array<string>, 
+/**
+ * The caller key `caller_key: true` asked for, when it was given: a secret the creator
+ * keeps and never shows, and presents as `SessionRespondParams.caller_key`. Added in 0.109.
+ */
+caller_key?: string, };

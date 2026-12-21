@@ -24,8 +24,11 @@ pub type PromptFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> 
 /// One argument a prompt template declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptArgument {
+    /// The argument's name.
     pub name: String,
+    /// What the argument is for.
     pub description: String,
+    /// Whether the prompt cannot be used without it.
     pub required: bool,
 }
 
@@ -39,7 +42,9 @@ pub struct PromptInfo {
     pub server: String,
     /// The prompt's own name on the server.
     pub name: String,
+    /// What the prompt does, as the server describes it.
     pub description: String,
+    /// The arguments the prompt takes.
     pub arguments: Vec<PromptArgument>,
 }
 
@@ -72,12 +77,25 @@ pub struct ToolCheck {
     pub command: Option<String>,
 }
 
+/// One call made inside another (see [`ToolProvider::contained_calls`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainedCall {
+    /// The tool it calls, as its own permission rules name it.
+    pub name: String,
+    /// Whether it asks the user by default, as its own [`ToolCheck::ask`] says.
+    pub ask: bool,
+}
+
 /// One open tab of the session's browser, as reported with [`ToolEvent::BrowserView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserTabView {
+    /// The tab's identifier.
     pub id: String,
+    /// The page's address.
     pub url: String,
+    /// The page's title.
     pub title: String,
+    /// Whether this is the tab the session is acting on.
     pub active: bool,
 }
 
@@ -87,23 +105,33 @@ pub struct BrowserTabView {
 pub enum ToolEvent {
     /// A media file was saved in the project (`kind` is `image` or `speech`).
     MediaCreated {
+        /// The saved file's path in the project.
         path: String,
+        /// What was made: `image` or `speech`.
         kind: String,
+        /// The prompt it was made from.
         prompt: String,
     },
     /// The browser's page after an action, with a base64 JPEG screenshot, the tab it is and
     /// every open tab.
     BrowserView {
+        /// The page's address.
         url: String,
+        /// The page's title.
         title: String,
+        /// A base64 JPEG screenshot of the page.
         screenshot: String,
+        /// The identifier of the tab shown.
         tab: String,
+        /// Every open tab.
         tabs: Vec<BrowserTabView>,
     },
     /// The live preview changed: `url` is the loopback page now shown, or `None` once it is
     /// closed. `command` is the process serving it, when the session started one.
     PreviewChanged {
+        /// The loopback page now shown, or `None` once the preview is closed.
         url: Option<String>,
+        /// The process serving the page, when the session started one.
         command: Option<String>,
     },
 }
@@ -124,6 +152,7 @@ pub struct ToolContext<'a> {
 pub struct SamplingMessage {
     /// Written by the assistant rather than the user.
     pub assistant: bool,
+    /// The message text.
     pub text: String,
 }
 
@@ -132,7 +161,9 @@ pub struct SamplingMessage {
 pub struct SamplingRequest {
     /// The server's name in the configuration.
     pub server: String,
+    /// The system prompt the server supplied, if any.
     pub system_prompt: Option<String>,
+    /// The conversation to continue.
     pub messages: Vec<SamplingMessage>,
     /// Most tokens the reply may generate.
     pub max_tokens: u32,
@@ -141,6 +172,7 @@ pub struct SamplingRequest {
 /// The model's reply to a sampling request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SamplingReply {
+    /// The reply text.
     pub text: String,
     /// The model that wrote it.
     pub model: String,
@@ -155,6 +187,7 @@ pub type SamplingFuture<'a> =
 /// Runs a sampling request: asks the user to approve it, checks the budgets, and calls the
 /// session's model. An error is the reason it was refused.
 pub trait Sampler: Send + Sync {
+    /// Asks the user, checks the budgets and, if all allow it, returns the model's reply to `request`.
     fn sample<'a>(&'a self, request: SamplingRequest) -> SamplingFuture<'a>;
 }
 
@@ -240,6 +273,15 @@ pub trait ToolProvider: Send + Sync + fmt::Debug {
     /// before any hook runs.
     fn check(&self, name: &str, arguments: &str) -> Result<ToolCheck, String>;
 
+    /// The calls a call to `name` makes inside it (a batch's actions), each judged by the
+    /// permission rules as a call of its own before the call itself is asked or run: a deny rule
+    /// (or anything else that would refuse one of them) refuses the whole call. Called only for
+    /// a call whose [`check`](Self::check) passed; an error refuses the call, as nothing inside
+    /// it could be judged. None unless overridden.
+    fn contained_calls(&self, _name: &str, _arguments: &str) -> Result<Vec<ContainedCall>, String> {
+        Ok(Vec::new())
+    }
+
     /// Runs a call that passed its checks.
     fn call<'a>(
         &'a self,
@@ -272,19 +314,19 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
 }
 
 /// `text` with every Imperium Cloud key (`imk_live_…`, `imk_test_…`, whole or cut short)
-/// masked: see `imperium_cloud_api::key::redact`.
+/// masked: see `imperium_cloud_client::key::redact`.
 pub fn mask_keys(text: &str) -> std::borrow::Cow<'_, str> {
-    imperium_cloud_api::key::redact(text)
+    imperium_cloud_client::key::redact(text)
 }
 
 /// [`mask_keys`] for a window cut out of longer text, whose edges may cut a key in two: see
-/// `imperium_cloud_api::key::redact_window`.
+/// `imperium_cloud_client::key::redact_window`.
 pub fn mask_keys_in_window(
     text: &str,
     cut_front: bool,
     cut_back: bool,
 ) -> std::borrow::Cow<'_, str> {
-    imperium_cloud_api::key::redact_window(text, cut_front, cut_back)
+    imperium_cloud_client::key::redact_window(text, cut_front, cut_back)
 }
 
 #[cfg(test)]

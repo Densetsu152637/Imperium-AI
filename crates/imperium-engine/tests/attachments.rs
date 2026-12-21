@@ -102,6 +102,7 @@ async fn attachments_reach_the_model_and_the_journal() {
         instructions: None,
         personality: None,
         max_steps: 3,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

@@ -25,7 +25,12 @@ pub(super) enum OpenError {
 /// What a root's directory is, in one string that can be written to the session record and
 /// compared later: the device and inode, or the volume serial number and file index.
 pub(super) fn identity(dir: &Dir) -> io::Result<String> {
-    let metadata = dir.dir_metadata()?;
+    identity_of(&dir.dir_metadata()?)
+}
+
+/// The same string for any file's metadata (a file is told apart from another, or from itself
+/// after a replace, by it).
+pub(super) fn identity_of(metadata: &cap_std::fs::Metadata) -> io::Result<String> {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt;

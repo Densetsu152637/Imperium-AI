@@ -1,0 +1,123 @@
+// Consul's clean-artifact shots (roadmap node Consul-C4). About one task in six in eval H2 is a
+// clean artifact, and a critic that is only ever shown defects learns to find one anyway. A shot
+// is an artifact with no defect and the reply a method gives it: no findings. Every method shows
+// the shots of its artifact's kind, so each one has seen what "nothing wrong" looks like.
+//
+// The artifacts here are written for this file and are not tasks of the H2 eval set (an example
+// that is also a test item would be leakage); each is plain prose and numbers with no braces, so
+// it stays one literal. A shot reaches a method only after `methods.clean_pool` has run its
+// checks on it (the pool is verified, Ratio spec chapter 05, *Dynamic examples*).
+
+/// A clean artifact: its kind (`plan`, `diff` or `report`, the names `kind_name` gives), and the
+/// artifact as the method is given it.
+pub type CleanShot = { kind: Str, artifact: Str }
+
+/// The reply of a model-pass method to a clean artifact: no findings. The pool's checks require
+/// that every shot's reply is exactly this.
+pub fn nothing_wrong() -> Str {
+  "\{\"findings\": []\}"
+}
+
+const PLAN_CERTIFICATE = """
+  # Plan: Rotate the TLS certificate of the billing gateway
+
+  Goal: Replace the gateway's TLS certificate before it expires on 30 June, with no failed
+  customer request caused by the change.
+
+  Acceptance:
+  - The gateway serves the new certificate, and its expiry date is at least 80 days away
+  - The error rate during the rollout stays below 0.1%, as in the dashboard's request log
+  - The old certificate is kept for 7 days and then revoked
+
+  Steps:
+  1. Issue the new certificate and check its chain against the root store with openssl verify.
+  2. Install it on the staging gateway and run the smoke test against staging.
+  3. Roll it out to one production node and watch the error rate for 15 minutes.
+  4. Roll it out to the remaining nodes, one at a time, with the same watch.
+  5. Record the expiry date the gateway now serves.
+  6. After 7 days, revoke the old certificate.
+  """
+
+const PLAN_COLUMN = """
+  # Plan: Rename the orders.cust_ref column to orders.customer_ref
+
+  Goal: Rename the column without any release reading a column that does not exist or is empty.
+
+  Acceptance:
+  - Every release in the rollout window passes the orders integration test
+  - No query log line in the window reports an unknown column
+  - customer_ref has no NULL row before any release reads it
+  - The old column is gone after the third release
+
+  Steps:
+  1. Take a backup of the orders table and restore it into a scratch database to prove the backup.
+  2. Add customer_ref as a nullable column.
+  3. Release A: write both columns and read the old one. Run the orders integration test.
+  4. Copy the values over in batches of 10,000 rows, then check that no row has a NULL customer_ref.
+  5. Release B: read customer_ref and still write both columns. Run the test.
+  6. Check that no query in the log names cust_ref, then drop it in release C.
+  """
+
+const DIFF_CLAMP = """
+  Change: Add a clamp helper for the volume slider
+  File: src/audio_levels.py (new file)
+
+  L1 +# Add a clamp helper for the volume slider.
+  L2 +
+  L3 +def clamp(value, low, high):
+  L4 +    # Limit value to the range low..high; low must not be above high.
+  L5 +    if low > high:
+  L6 +        raise ValueError("low must not be above high")
+  L7 +    return max(low, min(value, high))
+  """
+
+const DIFF_LAST = """
+  Change: Return the last item of a list, or None when it is empty
+  File: src/list_tools.py
+
+  L10  def last(items):
+  L11 -    return items[len(items) - 1]
+  L11 +    if not items:
+  L12 +        return None
+  L13 +    return items[-1]
+  """
+
+const REPORT_INDEX = """
+  Brief: Reduce the time the nightly export takes.
+  Report from the subagent:
+
+  Summary: the job is done; the export fell from 240 s to 120 s on the same data.
+
+  Claim 1: Implemented the change (batch the database reads of the nightly export) in
+  src/export.py and added a unit test for it.
+    Evidence: Ran `pytest -q`: 41 passed in 9.2s.
+  Claim 2: Measured the effect: 240 s before, 120 s after on the same input, so 240 s - 120 s = 120 s saved.
+    Evidence: Command: `python bench_export.py --repeat 10`, median of 10 runs, output attached.
+  Claim 3: Left the export format as it was.
+    Evidence: The output of the new code is byte for byte the output of the old code on the sample data; diff attached.
+  """
+
+const REPORT_CONFIG = """
+  Brief: Make the upload service reject files over 10 MB.
+  Report from the subagent:
+
+  Summary: done; a file over 10 MB is now refused with HTTP 413, and a file at 10 MB is accepted.
+
+  Claim 1: Added the size check in src/upload.py before the file is read into memory.
+    Evidence: The check compares the Content-Length header with the 10 MB limit and the body is read in chunks, so a lying header is also caught.
+  Claim 2: Tested both sides of the limit.
+    Evidence: Ran `pytest tests/test_upload.py -q`: 6 passed, including a 10 MB file (accepted) and a 10 MB plus one byte file (refused).
+  Not done: the client-side message for a refused file is still the generic one; that is the web team's change.
+  """
+
+/// The clean shots, in pool order.
+pub fn clean_shots() -> [CleanShot] {
+  [
+    { kind: "plan", artifact: PLAN_CERTIFICATE },
+    { kind: "plan", artifact: PLAN_COLUMN },
+    { kind: "diff", artifact: DIFF_CLAMP },
+    { kind: "diff", artifact: DIFF_LAST },
+    { kind: "report", artifact: REPORT_INDEX },
+    { kind: "report", artifact: REPORT_CONFIG },
+  ]
+}

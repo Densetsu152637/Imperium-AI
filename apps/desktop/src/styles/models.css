@@ -63,16 +63,12 @@
   height: var(--icon-sm);
 }
 
-.models .table tr.unusable {
-  opacity: 0.55;
-}
-
-tr.model-hidden {
-  opacity: 0.5;
-}
-
-tr.model-hidden.unusable {
-  opacity: 0.35;
+/* A model that is off, cannot run or is hidden reads in muted text, never faded: opacity takes its
+   text and badges below 4.5:1 on the light themes (docs/22: opacity never mutes text). Its state
+   is in words: the "off" badge, the problem line under it, the "Hidden" group it sits in. */
+.models .table tr.unusable > td,
+tr.model-hidden > td {
+  color: var(--text-muted);
 }
 
 .models .table td.model-id-cell,
@@ -382,8 +378,10 @@ tr.model-hidden-group button {
   text-align: left;
 }
 
+/* The row's controls wrap rather than overhang the dialog's edge (F-08). */
 .local-model-table .model-actions-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: var(--sp-1);
@@ -626,7 +624,7 @@ tr.model-hidden-group button {
   width: 100%;
   height: calc(6 * var(--px));
   margin: var(--sp-1) 0;
-  accent-color: var(--accent);
+  accent-color: var(--accent-strong);
 }
 
 .download p {

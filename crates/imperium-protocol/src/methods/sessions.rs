@@ -47,7 +47,9 @@ impl Method for SessionAgents {
 
 /// `session.agent_cancel`: ends a paused (or otherwise finished) subagent without resuming it.
 /// It emits `task_finished` (not ok, reported as cancelled) and is no longer listed as paused;
-/// its conversation is kept, so it can still be resumed later. Fails while it is running.
+/// its conversation is kept, so it can still be resumed later. Fails while it is running, except
+/// for a subagent on a Ratio harness (0.107): its running turn is cancelled, and it emits
+/// `task_finished` (not ok, reported as cancelled) when it stops.
 #[derive(Debug)]
 pub struct SessionAgentCancel;
 
@@ -370,7 +372,7 @@ pub struct SessionSummary {
     /// Set when the session's commands run with the user's own rights because the default tier
     /// fell back to `policy` (`isolation.tier` unset and the OS sandbox not available here): the
     /// notice to show in the session's header, which names the reason. Absent when the user
-    /// chose the tier, and from daemons that predate it. Added in 0.114.
+    /// chose the tier, and from daemons that predate it. Added in 0.117.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub isolation_notice: Option<String>,

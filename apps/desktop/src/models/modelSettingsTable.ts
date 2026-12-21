@@ -9,6 +9,7 @@ import type { LocalDraft, TableDraft } from "./modelConfigDrafts.ts";
 /** What a setting changes, shown as a small tag beside its explanation. */
 export type Aspect = "availability" | "memory" | "speed" | "quality" | "routing" | "cost" | "naming" | "reliability";
 
+/** The lower-case name of each aspect, as shown in the settings table. */
 export const ASPECT_LABELS: Record<Aspect, string> = {
   availability: "availability",
   memory: "memory",
@@ -20,6 +21,7 @@ export const ASPECT_LABELS: Record<Aspect, string> = {
   reliability: "reliability",
 };
 
+/** One setting row: its key, label, group, the aspects it affects, and its help text. */
 export type SettingSpec<K extends string> = {
   key: K;
   label: string;
@@ -33,6 +35,7 @@ export type SettingSpec<K extends string> = {
   llamacppOnly?: boolean;
 };
 
+/** A titled table of settings. */
 export type SettingGroup = {
   id: string;
   title: string;
@@ -42,8 +45,10 @@ export type SettingGroup = {
 
 /** The settings that are not form fields: the on/off switch, which the daemon keeps apart. */
 export type LocalKey = keyof LocalDraft | "enabled";
+/** The keys of a table (cloud) model's settings: its form draft's fields. */
 export type TableKey = keyof TableDraft;
 
+/** The groups a local model's settings are drawn in, in order. */
 export const LOCAL_GROUPS: readonly SettingGroup[] = [
   { id: "identity", title: "Identity and availability" },
   { id: "memory", title: "Context and memory", note: "Bigger context and a fuller KV pool take more memory; the estimate above follows your changes." },
@@ -52,12 +57,14 @@ export const LOCAL_GROUPS: readonly SettingGroup[] = [
   { id: "advanced", title: "Advanced" },
 ];
 
+/** The groups a table model's settings are drawn in, in order. */
 export const TABLE_GROUPS: readonly SettingGroup[] = [
   { id: "identity", title: "Identity and availability" },
   { id: "routing", title: "Routing", note: "How routing and agents decide when to use this model." },
   { id: "cost", title: "Context and cost" },
 ];
 
+/** Every setting of a local model, grouped by `LOCAL_GROUPS`. */
 export const LOCAL_SETTINGS: readonly SettingSpec<LocalKey>[] = [
   {
     key: "enabled",
@@ -196,6 +203,7 @@ export const LOCAL_SETTINGS: readonly SettingSpec<LocalKey>[] = [
   },
 ];
 
+/** Every setting of a table model, grouped by `TABLE_GROUPS`. */
 export const TABLE_SETTINGS: readonly SettingSpec<TableKey>[] = [
   {
     key: "enabled",
@@ -294,6 +302,7 @@ export const ESTIMATE_ROWS = [
   },
 ] as const;
 
+/** The key of one row of the memory estimate. */
 export type EstimateKey = (typeof ESTIMATE_ROWS)[number]["key"];
 
 /** The settings of a group, in table order; for a vLLM model the llama.cpp-only ones stay listed. */

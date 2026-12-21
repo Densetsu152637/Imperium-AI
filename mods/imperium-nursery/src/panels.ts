@@ -302,8 +302,8 @@ async function nurseryPanel(ctx: ModContext): Promise<void> {
     sessions = list;
     nursery.snapshots(sessions, sel, Date.now());
   });
-  let selected: string | null;
-  [sessions, selected] = await Promise.all([ctx.sessions.list(), ctx.sessions.selected()]);
+  const [listed, selected] = await Promise.all([ctx.sessions.list(), ctx.sessions.selected()]);
+  sessions = listed;
   nursery.snapshots(sessions, selected, Date.now());
   refresh();
 

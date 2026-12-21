@@ -1,0 +1,101 @@
+// The open risks a turn ends with, and the end-of-turn decision (`finish`). Pure.
+
+import "./changes.ratio" {
+  ChangeSet, file_risks, pending_files
+}
+
+import "./gate.ratio" {
+  Gate, exhausted, gate_holds, open_findings
+}
+
+/// The open risks a turn ends with, one line each: every acceptance-changing finding a gate left
+/// open (id, location, short impact), a gate whose latest version was not fully reviewed, edits
+/// not reviewed, changes cut from the review, and changes made by tools the diff cannot see.
+pub fn risk_lines(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [Untrusted<Str>]) -> [Untrusted<Str>] {
+  var lines = list.concat(gate_risks(plan, "Plan"), gate_risks(changes, "Changes"))
+  if pending > 0 {
+    lines = list.push(lines, "{pending} edits not reviewed.")
+  }
+  if cut {
+    lines = list.push(lines, "Earlier changes were cut from the review, so they were not reviewed.")
+  }
+  if not list.is_empty(unseen) {
+    let names = text.join(list.unique(unseen), ", ")
+    lines = list.push(lines, "Changes made by {names} were not reviewed.")
+  }
+  lines
+}
+
+/// `risk_lines` with the host's change set known. The calls that can change files unseen stay
+/// named, since no review reads what they wrote. The files the host lists for them are named too,
+/// as not reviewed (Consul reads no file), and a generic risk says the list may be missing files
+/// the agent could not read. A list that is not whole is a risk of its own.
+pub fn all_risks(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [Untrusted<Str>], set: ChangeSet?) -> [Untrusted<Str>] {
+  let others_ran = not list.is_empty(unseen)
+  var lines = risk_lines(plan, changes, pending, cut, unseen)
+  lines = list.concat(lines, file_risks(pending_files(set, others_ran)))
+  if others_ran {
+    lines = list.push(lines, "Files changed outside what the agent can read may not be in any list of changed files.")
+  }
+  let partial = if let s = set { not s.complete } else { false }
+  if partial {
+    lines = list.push(lines, "The host's list of changed files was incomplete (too many files, or a folder outside git), so some changes were not named.")
+  }
+  lines
+}
+
+fn gate_risks(g: Gate, what: Str) -> [Untrusted<Str>] {
+  var lines: [Untrusted<Str>] = []
+  for f in open_findings(g) {
+    let impact = text.truncate(f.impact, 160)
+    lines = list.push(lines, "{what} {f.id} at {f.location}: {impact}")
+  }
+  if not g.complete {
+    lines = list.push(lines, "{what}: the latest review was incomplete.")
+  } else if g.open and list.is_empty(lines) {
+    lines = list.push(lines, "{what}: the latest version was not fully reviewed by Consul.")
+  }
+  lines
+}
+
+/// A reply with the harness's own list of open risks appended, so they reach the user whatever the
+/// model wrote.
+pub fn with_risks(reply: Untrusted<Str>, risks: [Untrusted<Str>]) -> Untrusted<Str> {
+  if list.is_empty(risks) {
+    reply
+  } else {
+    let items = text.join(risks, "\n- ")
+    "{reply}\n\nOpen risks:\n- {items}"
+  }
+}
+
+/// The final-diff gate reviews when the turn made changes it has not yet reviewed (`pending`: the edits no
+/// review has read).
+pub fn diff_review_due(g: Gate, pending: Int) -> Bool {
+  pending > 0 and gate_holds(g)
+}
+
+/// The final-diff gate sends the turn back to the model when its review found acceptance-changing
+/// problems and it still reviews.
+pub fn diff_sends_back(g: Gate) -> Bool {
+  g.stop is reviewing and not list.is_empty(open_findings(g))
+}
+
+/// What a reply with no tool calls leads to: a review of the turn's new changes; a converged
+/// diff gate with its rounds spent reopened at the budget (new edits cannot be reviewed); the
+/// open-risk notice before one more model call; or the end of the turn.
+pub enum Finish { review, spent, notify, done }
+
+/// The end-of-turn decision, asked again after each `review` and `spent` until it gives `notify`
+/// or `done`.
+pub fn finish(changes: Gate, pending: Int, risks: [Untrusted<Str>], told: Bool) -> Finish {
+  if diff_review_due(changes, pending) {
+    Finish.review
+  } else if exhausted(changes) and pending > 0 {
+    Finish.spent
+  } else if not told and not list.is_empty(risks) {
+    Finish.notify
+  } else {
+    Finish.done
+  }
+}

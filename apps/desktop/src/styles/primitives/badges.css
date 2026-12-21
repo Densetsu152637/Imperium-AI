@@ -1,0 +1,178 @@
+.muted {
+  color: var(--muted);
+}
+
+.empty {
+  color: var(--muted);
+  font-size: var(--fs-md);
+  margin: calc(var(--space) * 0.5);
+}
+
+/* ---- Badge: text on the soft colour of its tone; the legacy state classes map onto the tones ---- */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: 100%;
+  min-height: calc(18 * var(--px));
+  padding: calc(1 * var(--px)) var(--sp-2);
+  background: var(--surface-active);
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-tight);
+  white-space: nowrap;
+}
+
+.badge > .lucide {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.badge.tone-accent,
+.badge.running,
+.badge.cloud,
+.badge.persistent,
+.badge.knowledge {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.badge.tone-ok,
+.badge.finished,
+.badge.local,
+.badge.answered {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.badge.tone-warn,
+.badge.paused {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.badge.tone-danger,
+.badge.failed,
+.badge.timeout,
+.badge.cancelled,
+.badge.refused {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* Session status: a mark and words, with colour as a third cue */
+.badge.status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-mark {
+  font-size: var(--fs-xs);
+}
+
+.badge.status.idle {
+  background: transparent;
+}
+
+.badge.status.needs_attention {
+  font-weight: var(--fw-semibold);
+}
+
+.badge.status.needs_model,
+.badge.status.paused {
+  border-style: dashed;
+  border-color: currentColor;
+}
+
+.badge.status.merged {
+  background: var(--ok);
+  color: var(--on-ok);
+}
+
+.status-dot.task-running {
+  background: var(--accent-strong);
+  opacity: 1;
+  animation: status-dot-pulse var(--dur-pulse) var(--ease-standard) infinite;
+}
+
+.status-dot.task-finished {
+  background: var(--ok);
+  opacity: 1;
+}
+
+.status-dot.task-failed {
+  background: var(--danger);
+  opacity: 1;
+}
+
+.status-dot.task-paused {
+  background: transparent;
+  border: 1px solid var(--warn);
+  opacity: 1;
+}
+
+/* Standard clip pattern. Absolute, so it needs a positioned ancestor to stay inside: panel bodies
+   (shell.css) and dialogs are one, so a hidden label cannot widen the page. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.notice {
+  font-size: var(--fs-md);
+  color: var(--muted);
+  border-left: 2px solid var(--text-muted);
+  padding-left: var(--space);
+}
+
+.status-dot.working {
+  background: var(--accent-strong);
+  opacity: 1;
+  animation: status-dot-pulse var(--dur-pulse) var(--ease-standard) infinite;
+}
+
+.status-dot.watching,
+.status-dot.merged {
+  background: var(--ok);
+  opacity: 1;
+}
+
+.status-dot.needs_attention {
+  background: var(--danger);
+  opacity: 1;
+}
+
+.status-dot.needs_model,
+.status-dot.paused {
+  background: transparent;
+  border: 1px solid var(--accent-strong);
+  opacity: 1;
+}
+
+.row-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.path {
+  display: block;
+  max-width: 22rem;
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+
+.wrap-code pre,
+.wrap-code code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

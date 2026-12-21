@@ -1,0 +1,105 @@
+name: Nightly
+
+# Work that informs but does not gate, moved out of the pull-request path so it stops queueing behind
+# merges (docs/11-ci-cd.md, "Nightly"): the resource-cap and cold-start measurements, which only
+# write MEASURE lines to the run summary (the one assertion among them, a 2 second floor on the
+# script worker's release cold start, catches a broken worker), and the relay protocol's fuzz run, so
+# a change to the lockfile or toolchain alone (which no longer runs it on the pull request) is still
+# fuzzed within a day. It runs on the default branch, `experimental`, and by hand.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  # A workspace build and a headless Chromium session in an uncapped cgroup unit: the peak tasks,
+  # processes and memory the resource caps are sized from (scripts/ci/limits-measure.sh).
+  limits-measure:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - run: bash scripts/ci/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/experimental' }}
+      - name: Measurements (workspace build, headless Chromium)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/limits-measure.sh 2>&1 | tee limits.log
+          grep MEASURE limits.log >> "$GITHUB_STEP_SUMMARY" || true
+
+  # The script worker's cold start, binary size and resident memory in a release build, on each OS
+  # CI tests it on (the seccomp allowlist and the sandbox differ per OS and architecture).
+  script-worker-measure:
+    name: script-worker-measure (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/experimental' }}
+      - name: Measurements (release build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p imperium-script-worker --features test-support --test measure -- --nocapture 2>&1 | tee measure.log
+          grep MEASURE measure.log >> "$GITHUB_STEP_SUMMARY" || true
+
+  # The relay wire protocol's decoders under cargo fuzz for 10 minutes (remote relay plan, stage R0),
+  # the same job as CI's `remote-proto-fuzz`, which a pull request now runs only when the crate, the
+  # fuzz script or the workflow change.
+  remote-proto-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # libFuzzer's sanitizer flags need nightly; the workspace's own toolchain stays stable.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/imperium-remote-proto/fuzz -> target
+          save-if: ${{ github.ref == 'refs/heads/experimental' }}
+      - name: Install cargo-fuzz
+        timeout-minutes: 10
+        run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz the decoders for 10 minutes
+        timeout-minutes: 20
+        env:
+          FUZZ_SECONDS: '600'
+        run: bash scripts/ci/fuzz-remote-proto.sh
+      # The input that crashed, for reproducing with `cargo +nightly fuzz run decode <file>`.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-proto-fuzz-artifacts
+          path: crates/imperium-remote-proto/fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 7

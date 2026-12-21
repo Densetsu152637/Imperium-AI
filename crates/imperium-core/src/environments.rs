@@ -56,6 +56,7 @@ fn home() -> EnvironmentInfo {
         worktree_dir: None,
         builtin: true,
         plugins: Default::default(),
+        temporary: false,
     }
 }
 
@@ -297,6 +298,7 @@ impl Environments {
             worktree_dir: worktree_dir.filter(|dir| !dir.is_empty()),
             builtin: false,
             plugins: Default::default(),
+            temporary: params.temporary == Some(true),
         };
         if params.persistent_agent == Some(true) {
             add_default_agent(&mut env)?;
@@ -375,6 +377,15 @@ impl Environments {
             }
             if let Some(dir) = worktree_dir {
                 env.worktree_dir = (!dir.is_empty()).then_some(dir);
+            }
+            match params.temporary {
+                Some(true) => {
+                    return Err(EnvironmentError::Invalid(
+                        "an environment cannot be made temporary after it was created".into(),
+                    ));
+                }
+                Some(false) => env.temporary = false,
+                None => {}
             }
             Ok(())
         })
@@ -615,23 +626,64 @@ impl Environments {
         })
     }
 
+    /// Deletes the environment `id` only when it is temporary, is not built in and has no
+    /// persistent agent. Only the record goes: the folders, files and worktrees it names are
+    /// not touched. Whether sessions still use it is the caller's to have checked. True when
+    /// it was deleted.
+    pub fn delete_temporary(&self, id: &str) -> Result<bool, EnvironmentError> {
+        let mut gone = false;
+        let result = self.change(|list| {
+            let before = list.len();
+            list.retain(|env| {
+                !(env.id == id && env.temporary && !env.builtin && env.agents.is_empty())
+            });
+            gone = list.len() != before;
+            Ok(())
+        });
+        result.map(|()| gone)
+    }
+
+    /// The ids of the temporary environments (not built in, no persistent agent).
+    pub fn temporary_ids(&self) -> Vec<String> {
+        self.lock()
+            .iter()
+            .filter(|env| env.temporary && !env.builtin && env.agents.is_empty())
+            .map(|env| env.id.clone())
+            .collect()
+    }
+
     /// Adds an existing folder; one already in the environment is left where it is.
     pub fn add_folder(&self, id: &str, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
+        self.add_folder_stored(id, folder).map(|(env, ..)| env)
+    }
+
+    /// [`Self::add_folder`], also returning the folder as the store resolved it and whether this
+    /// call added it (false when the environment already had it), so a caller can tell what its
+    /// own call kept.
+    pub fn add_folder_stored(
+        &self,
+        id: &str,
+        folder: &str,
+    ) -> Result<(EnvironmentInfo, String, bool), EnvironmentError> {
         let runtime = self
             .get(id)
             .ok_or_else(|| EnvironmentError::NotFound(id.to_string()))?
             .runtime;
         let folder = folder_for(&runtime, folder)?;
-        self.change_one(id, |env| {
+        let stored = folder.clone();
+        let mut added = false;
+        let env = self.change_one(id, |env| {
             if !env
                 .folders
                 .iter()
                 .any(|known| same_in(&runtime, known, &folder))
             {
                 env.folders.push(folder);
+                added = true;
             }
             Ok(())
-        })
+        })?;
+        Ok((env, stored, added))
     }
 
     /// Removes a folder (compared as the same folder, whatever its spelling). The folder need
@@ -669,8 +721,30 @@ impl Environments {
         self.create_for_folder(folder)
     }
 
+    /// Like [`Self::for_folder`], and says whether the environment was made now: one made now is
+    /// temporary when `temporary`; one that already had the folder is returned as it is and
+    /// never becomes temporary.
+    pub fn for_folder_marked(
+        &self,
+        folder: &str,
+        temporary: bool,
+    ) -> Result<(EnvironmentInfo, bool), EnvironmentError> {
+        if let Some(env) = self.existing_for_folder(folder)? {
+            return Ok((env, false));
+        }
+        Ok((self.create_for_folder_as(folder, temporary)?, true))
+    }
+
     /// Creates an environment named after `folder`, without looking for one first.
     fn create_for_folder(&self, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
+        self.create_for_folder_as(folder, false)
+    }
+
+    fn create_for_folder_as(
+        &self,
+        folder: &str,
+        temporary: bool,
+    ) -> Result<EnvironmentInfo, EnvironmentError> {
         let folder = existing_folder(folder)?;
         let name = Path::new(&folder)
             .file_name()
@@ -680,6 +754,7 @@ impl Environments {
         self.create(EnvironmentCreateParams {
             name,
             folders: vec![folder],
+            temporary: temporary.then_some(true),
             ..EnvironmentCreateParams::default()
         })
     }
@@ -783,6 +858,9 @@ impl Environments {
                 .find(|env| env.id == id)
                 .ok_or_else(|| EnvironmentError::NotFound(id.to_string()))?;
             edit(env)?;
+            // A user's edit (a name, a folder, a plugin) makes the environment theirs: it is no
+            // longer deleted with its last session. The MCP harness never goes through here.
+            env.temporary = false;
             normalize(env);
             changed = Some(env.clone());
             Ok(())
@@ -1216,6 +1294,22 @@ mod tests {
     }
 
     #[test]
+    fn a_call_says_whether_it_added_the_folder_or_found_it_there() {
+        let data = tempfile::tempdir().unwrap();
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let envs = store(data.path());
+        let env = new(&envs, "Work", None, &[path(&one)]).unwrap();
+        let (_, _, added) = envs.add_folder_stored(&env.id, &path(&two)).unwrap();
+        assert!(added);
+        let again = format!("{}{}", path(&two), std::path::MAIN_SEPARATOR);
+        let (kept, stored, added) = envs.add_folder_stored(&env.id, &again).unwrap();
+        assert!(!added, "an existing folder is not this call's to roll back");
+        // The store keeps the canonical folder (on macOS a temp dir under /var is /private/var).
+        let canonical = plain(&two.path().canonicalize().unwrap());
+        assert_eq!((kept.folders.len(), stored), (2, canonical));
+    }
+
+    #[test]
     fn environments_a_run_made_are_swept_at_startup_and_others_kept() {
         let data = tempfile::tempdir().unwrap();
         let kept_folder = tempfile::tempdir().unwrap();
@@ -1284,6 +1378,34 @@ mod tests {
         assert!(
             store(data.path()).get(&claimed.id).is_some(),
             "kept at the next start"
+        );
+    }
+
+    #[test]
+    fn only_a_temporary_environment_is_deleted_as_temporary_and_it_survives_a_reload() {
+        let data = tempfile::tempdir().unwrap();
+        let (temp_folder, mine_folder) =
+            (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(temp_folder.path().join("keep.txt"), "mine").unwrap();
+        let envs = store(data.path());
+        let mine = new(&envs, "mine", None, &[path(&mine_folder)]).unwrap();
+        let (temp, made) = envs.for_folder_marked(&path(&temp_folder), true).unwrap();
+        assert!(made && temp.temporary);
+        // A folder that has an environment gets it back as it is, never marked.
+        let (again, made) = envs.for_folder_marked(&path(&mine_folder), true).unwrap();
+        assert!(!made && !again.temporary && again.id == mine.id);
+        // Marked on disk: a new store reads it back.
+        assert_eq!(store(data.path()).temporary_ids(), vec![temp.id.clone()]);
+        assert!(
+            !envs.delete_temporary(&mine.id).unwrap(),
+            "the user's stays"
+        );
+        assert!(!envs.delete_temporary(HOME_ID).unwrap(), "Home stays");
+        assert!(envs.delete_temporary(&temp.id).unwrap());
+        assert!(envs.get(&temp.id).is_none() && envs.get(&mine.id).is_some());
+        assert!(
+            temp_folder.path().join("keep.txt").exists(),
+            "files untouched"
         );
     }
 

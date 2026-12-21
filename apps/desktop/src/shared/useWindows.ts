@@ -1,11 +1,12 @@
 // Which windows and modes lie over the workspace: Settings, Connectors, the model dialog, an
-// environment's window, and the panel editor. Two keys close or open them (App.tsx draws them).
+// environment's window, and the panel editor. Two keys close or open them (app/view/ draws them).
 
 import { useEffect, useState, type RefObject } from "react";
 
 import type { ModelDialogTarget } from "../models/ModelConfigDialog";
 import type { AppSettings } from "../settings/settings";
 import { isCapturing, triggers } from "../settings/shortcuts";
+import { requestSettingsClose } from "../settings/closeGuard";
 import { anyModalOpen } from "../tour/tourSteps";
 
 /**
@@ -54,12 +55,14 @@ export function useWindows(isDetached: boolean, shortcuts: AppSettings["shortcut
     const onKey = (event: KeyboardEvent) => {
       if (!isCapturing() && triggers(event, shortcuts, "settings.toggle")) {
         event.preventDefault();
-        setShowSettings((open) => !open);
+        // Closing goes through the Settings window's guard, which asks before drafts are lost.
+        if (showSettings) requestSettingsClose(() => setShowSettings(false));
+        else setShowSettings(true);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isDetached, shortcuts]);
+  }, [isDetached, shortcuts, showSettings]);
 
   return {
     envWindow,

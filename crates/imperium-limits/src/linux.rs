@@ -11,6 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     os::fd::OwnedFd,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -156,6 +157,56 @@ impl Limits {
         tree.group_memory(&session_dir(session))
     }
 
+    /// Puts the running process `pid` (a terminal's supervisor or shell) in a new unit: its
+    /// cgroup (it and the descendants it has started so far are moved in; later children join
+    /// it by inheritance), or, in the fallback, the group the process leads.
+    pub(crate) fn adopt(&self, spec: UnitSpec, pid: u32) -> Result<Arc<UnitOs>, LimitError> {
+        self.adopt_within(spec, pid, ADOPT_PASSES)
+    }
+
+    /// [`Limits::adopt`] with the walk's pass cap given (a test shortens it).
+    fn adopt_within(
+        &self,
+        spec: UnitSpec,
+        pid: u32,
+        passes: usize,
+    ) -> Result<Arc<UnitOs>, LimitError> {
+        let raw = i32::try_from(pid).map_err(|err| LimitError::new("adopt", err))?;
+        let in_total = !matches!(spec.class, Class::Terminal | Class::Model);
+        let kind = match &self.mode {
+            Mode::Cgroup(tree) => {
+                let parent = match (&spec.session, in_total) {
+                    (Some(session), true) => {
+                        let known = self
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(session);
+                        if !known {
+                            self.set_session(session, Caps::default())?;
+                        }
+                        session_dir(session)
+                    }
+                    (None, true) => "total".to_owned(),
+                    (_, false) => ".".to_owned(),
+                };
+                let unit = tree
+                    .unit(&parent, spec.class.as_str(), &spec.caps)
+                    .map_err(|err| LimitError::new("cgroup", err))?;
+                walk_into(&unit, raw, passes)?;
+                Kind::Cgroup(unit)
+            }
+            Mode::Fallback => Kind::Fallback { pgid: raw },
+        };
+        Ok(Arc::new(UnitOs {
+            shared: Shared::default(),
+            caps: Mutex::new(spec.caps),
+            in_session: in_total && spec.session.is_some(),
+            cpu: matches!(&self.mode, Mode::Cgroup(tree) if tree.cpu),
+            kind,
+        }))
+    }
+
     pub(crate) fn command(
         &self,
         spec: UnitSpec,
@@ -243,7 +294,7 @@ impl Prepared {
             child,
             Arc::new(UnitOs {
                 shared: Shared::default(),
-                caps: self.spec.caps,
+                caps: Mutex::new(self.spec.caps),
                 in_session: self.in_session && self.spec.session.is_some(),
                 cpu: self.cpu,
                 kind,
@@ -262,13 +313,36 @@ enum Kind {
 
 pub(crate) struct UnitOs {
     pub(crate) shared: Shared,
-    caps: Caps,
+    /// Changed in place by [`UnitOs::set_caps`] (an adopted terminal switching to `command`).
+    caps: Mutex<Caps>,
     in_session: bool,
     cpu: bool,
     kind: Kind,
 }
 
 impl UnitOs {
+    pub(crate) fn caps(&self) -> Caps {
+        *self
+            .caps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets the caps where the unit is (R7): `memory.max` and `pids.max` on its own cgroup, or,
+    /// in the fallback, the poll's view. Nothing is moved.
+    pub(crate) fn set_caps(&self, caps: Caps) -> Result<(), LimitError> {
+        if let Kind::Cgroup(cgroup) = &self.kind {
+            cgroup
+                .set_caps(&caps, self.cpu)
+                .map_err(|err| LimitError::new("caps", err))?;
+        }
+        *self
+            .caps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = caps;
+        Ok(())
+    }
+
     /// The names (`comm`) of the processes in the unit now.
     pub(crate) fn process_names(&self) -> Vec<String> {
         let pids: Vec<i32> = match &self.kind {
@@ -323,11 +397,12 @@ impl UnitOs {
 
     pub(crate) fn not_enforced(&self) -> Vec<Limit> {
         let mut missing = Vec::new();
-        if self.caps.cpu_percent.is_some() && !self.cpu {
+        let caps = self.caps();
+        if caps.cpu_percent.is_some() && !self.cpu {
             missing.push(Limit::Cpu);
         }
         // A cgroup counts tasks; the process count is the fallback poll's.
-        if self.caps.processes.is_some() && matches!(self.kind, Kind::Cgroup(_)) {
+        if caps.processes.is_some() && matches!(self.kind, Kind::Cgroup(_)) {
             missing.push(Limit::Processes);
         }
         missing
@@ -364,7 +439,7 @@ impl Monitor {
     }
 
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
-        let caps = self.os.caps;
+        let caps = self.os.caps();
         let os = Arc::clone(&self.os);
         match &os.kind {
             Kind::Cgroup(cgroup) => {
@@ -407,7 +482,7 @@ impl Monitor {
 
     /// What the unit's event counters show stopped it, if anything.
     fn cgroup_limit(&self, cgroup: &UnitCgroup) -> Option<(Limit, u64)> {
-        let caps = self.os.caps;
+        let caps = self.os.caps();
         let memory = cgroup.read("memory.events").unwrap_or_default();
         if field(&memory, "oom_kill").unwrap_or(0) > 0 {
             // The unit's own limit counts in its `oom`; an ancestor's (the session or the total)
@@ -603,6 +678,86 @@ fn proc_stat(pid: i32) -> Option<Stat> {
     })
 }
 
+/// The most passes of the walk that moves a new unit's running descendants into it.
+const ADOPT_PASSES: usize = 8;
+/// The longest that walk lasts.
+const ADOPT_WALK: Duration = Duration::from_secs(1);
+/// The longest a unit that failed to adopt is waited on to empty after its kill.
+const ADOPT_KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// Moves the process `raw` and its running descendants into `unit`, parents before children, so
+/// a child never runs outside the unit while the walk goes on. A process forked after its
+/// parent joined is born in the unit, so only a child still outside it is moved (and followed):
+/// a fork loop adds nothing after the first pass, and the pass and time caps are a backstop for
+/// a process that keeps leaving the unit.
+///
+/// Fail closed: descendants left outside would escape the unit's kill and caps. On any error
+/// after the first join the unit is killed, and removed once empty, so nothing is left running
+/// in a unit nobody holds.
+fn walk_into(unit: &UnitCgroup, raw: i32, passes: usize) -> Result<(), LimitError> {
+    unit.join(raw)
+        .map_err(|err| LimitError::new("adopt", err))?;
+    let mut moved = HashSet::from([raw]);
+    let converged = converge(passes, ADOPT_WALK, || {
+        let mut grew = false;
+        for (&child, stat) in &proc_table() {
+            if moved.contains(&stat.ppid)
+                && !moved.contains(&child)
+                && !in_cgroup(child, &unit.path)
+            {
+                moved.insert(child);
+                grew = true;
+                // It may have exited since the listing.
+                let _ = unit.join(child);
+            }
+        }
+        grew
+    });
+    if converged {
+        return Ok(());
+    }
+    unit.kill();
+    let deadline = std::time::Instant::now() + ADOPT_KILL_WAIT;
+    while !unit.procs().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(LimitError {
+        stage: "adopt",
+        message: format!(
+            "the processes of {raw} did not settle into their unit within {passes} passes or              {ADOPT_WALK:?}"
+        ),
+    })
+}
+
+/// Runs `pass` (true when it moved a process) until one moves nothing: `true`. `false` when
+/// `passes` or `budget` ran out first, the last pass still having moved something.
+fn converge(passes: usize, budget: Duration, mut pass: impl FnMut() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    for _ in 0..passes {
+        if !pass() {
+            return true;
+        }
+        if started.elapsed() > budget {
+            return false;
+        }
+    }
+    false
+}
+
+/// The cgroup2 mount.
+const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+
+/// Whether `pid` is in the cgroup at `unit` (a process that is gone is not).
+fn in_cgroup(pid: i32, unit: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return false;
+    };
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(|rel| rel.trim().trim_start_matches('/'))
+        .is_some_and(|rel| !rel.is_empty() && Path::new(CGROUP_MOUNT).join(rel) == unit)
+}
+
 /// Every process on the machine, by id.
 fn proc_table() -> HashMap<i32, Stat> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -649,6 +804,102 @@ fn memory_of(pid: i32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tree three levels deep takes three passes to move and a fourth to see it is done.
+    #[test]
+    fn a_walk_that_runs_out_of_passes_does_not_converge() {
+        let deeper = |levels: &mut u32| {
+            let grew = *levels > 0;
+            *levels = levels.saturating_sub(1);
+            grew
+        };
+        let mut levels = 3;
+        assert!(!converge(1, Duration::from_secs(5), || deeper(&mut levels)));
+        let mut levels = 3;
+        assert!(converge(4, Duration::from_secs(5), || deeper(&mut levels)));
+        // A walk that never stops is cut by its time budget too.
+        assert!(!converge(usize::MAX, Duration::ZERO, || true));
+    }
+
+    /// A walk cut short fails the adoption and leaves nothing behind: the tree, a `setsid` child
+    /// included, is killed, and the unit's directory is removed. Needs a delegated subtree.
+    #[test]
+    fn a_walk_that_does_not_converge_kills_its_unit_and_removes_it() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+
+        let Some(parent) = std::env::var_os("IMPERIUM_TEST_CGROUP") else {
+            assert!(
+                std::env::var("IMPERIUM_REQUIRE_CGROUP").as_deref() != Ok("1"),
+                "IMPERIUM_REQUIRE_CGROUP=1 but IMPERIUM_TEST_CGROUP is not set"
+            );
+            return;
+        };
+        let root = crate::cgroup::prepare_child(Path::new(&parent), "adopt-walk").unwrap();
+        let limits = Limits::new(Config {
+            cgroup_root: Some(root.clone()),
+            launcher: Some(Launcher {
+                program: "/bin/false".into(),
+                args: Vec::new(),
+            }),
+            ..Config::default()
+        })
+        .unwrap();
+        let names = || -> std::collections::BTreeSet<_> {
+            std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect()
+        };
+        let before = names();
+        // A shell with a `setsid` child and a plain child: one pass moves both and has still
+        // moved something, so a walk of one pass does not converge.
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", "setsid sleep 61 & echo $!; sleep 62 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
+        let jobs: Vec<i32> = (0..2)
+            .map(|_| lines.next().unwrap().unwrap().trim().parse().unwrap())
+            .collect();
+        let spec = UnitSpec {
+            class: Class::Terminal,
+            caps: Caps::default(),
+            session: None,
+            label: "walk".to_owned(),
+        };
+        let error = limits
+            .adopt_within(spec, shell.id(), 1)
+            .err()
+            .expect("a walk of one pass does not converge");
+        assert_eq!(error.stage, "adopt");
+        let _ = shell.wait();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let gone = |pid: i32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+                stat.rsplit(')')
+                    .next()
+                    .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+            })
+        };
+        while !jobs.iter().all(|&pid| gone(pid)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            jobs.iter().all(|&pid| gone(pid)),
+            "a process of the tree survived: {jobs:?}"
+        );
+        assert_eq!(names(), before, "the unit's directory was left behind");
+    }
+
+    #[test]
+    fn a_process_is_in_a_cgroup_only_by_its_exact_path() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        assert!(!in_cgroup(me, Path::new("/sys/fs/cgroup/no/such/unit")));
+    }
 
     #[test]
     fn session_names_are_cleaned() {

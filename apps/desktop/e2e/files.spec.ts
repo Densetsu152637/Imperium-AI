@@ -1,6 +1,7 @@
-// The Files panel (stage 7a of the terminal and file panes plan) on the fake daemon: closed by
-// default and opened from the palette, the shortcut and Settings; quick open over the session's
-// files; a file read-only and highlighted; hostile content drawn as text; the cap, binary, image,
+// The Files panel (stages 7a and 7b of the terminal and file panes plan) on the fake daemon: closed
+// by default and opened from the palette, the shortcut and Settings; the folder tree (listing,
+// expanding, opening, marks, Show ignored, the keyboard between tree and viewer); quick open over
+// the session's files; a file read-only and highlighted; hostile content drawn as text; the cap, binary, image,
 // encoding and marker states; copy; re-reading on an edit event, focus and Refresh; the states
 // that need no file (no session, nothing open, error, offline). The journey ends with the axe and
 // reduced-transparency checks. Selects by role and accessible name.
@@ -108,6 +109,86 @@ test("Files: closed by default, opened from the palette, read-only and highlight
   await reduceTransparency(page);
   await expectReducedTransparency(page);
   await expectAccessible(page, "files");
+});
+
+test("Files: the tree lists, expands and opens files; marks names, links and special files; Show ignored; the keyboard moves between tree and viewer; Reveal in folder", async ({ page, daemon, native }) => {
+  const fake = seed(daemon)
+    .set("src/evil‮txt.js", { kind: "text", text: "// evil\n" })
+    .set("target/debug/app.d", { kind: "text", text: "built\n" })
+    .ignore("target")
+    .entry("", { name: "outside", kind: "link", link_outside: true })
+    .entry("", { name: "pipe", kind: "other" });
+  await openApp(page);
+  const files = await openFiles(page);
+
+  // The root is open, folders first; the ignored folder is not listed.
+  const tree = files.getByRole("tree", { name: "Folders of the session" });
+  const item = (name: string | RegExp) => tree.getByRole("treeitem", { name });
+  await expect(item(/^demo/)).toHaveAttribute("aria-expanded", "true");
+  await expect(item(/^src/)).toHaveAttribute("aria-expanded", "false");
+  await expect(item(/^target/)).toHaveCount(0);
+  await expect(item(/^outside/)).toContainText("link to outside the folder");
+  await expect(item(/^outside/)).toHaveAttribute("aria-disabled", "true");
+  await expect(item(/^pipe/)).toContainText("special file");
+
+  // A click expands a folder and opens a file in the viewer, marked selected.
+  await item(/^src/).click();
+  await expect(item(/^src/)).toHaveAttribute("aria-expanded", "true");
+  await item(/^main\.rs/).click();
+  await expect(contents(files, "main.rs")).toContainText("let answer = 42;");
+  await expect(item(/^main\.rs/)).toHaveAttribute("aria-selected", "true");
+
+  // Reveal in folder asks the app's own command for the open file by root and relative path; a refusal is said.
+  const revealed: unknown[] = [];
+  native.on("reveal_file", (args) => {
+    revealed.push(args);
+    throw new Error("the path leads outside the session's folder");
+  });
+  await files.getByRole("button", { name: "Files options" }).click();
+  await page.getByRole("menuitem", { name: "Reveal in folder" }).click();
+  await expect(files.getByRole("alert").filter({ hasText: "Could not reveal the file: the path leads outside the session's folder" })).toBeVisible();
+  expect(revealed).toEqual([expect.objectContaining({ sessionId: "s1", root: 0, path: "src/main.rs" })]);
+
+  // A name with a right-to-left override shows the marker, never the reordered text.
+  const evil = item(/^evil/);
+  await expect(evil).toContainText("evil‹U+202E›txt.js");
+  await expect(evil).toContainText("name has hidden characters");
+
+  // Show ignored lists the ignored folder, marked; Hide ignored takes it away again.
+  const menu = files.getByRole("button", { name: "Files options" });
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Show ignored files" }).click();
+  await expect(item(/^target/)).toContainText("ignored");
+  expect(fake.lists.some((list) => list.showIgnored)).toBe(true);
+  await item(/^target/).click();
+  await expect(item(/^debug/)).toBeVisible();
+  await menu.click();
+  await page.getByRole("menuitem", { name: "Hide ignored files" }).click();
+  await expect(item(/^target/)).toHaveCount(0);
+
+  // The keyboard: arrows move and expand, Enter opens a file and moves to the viewer, Escape comes back.
+  await item(/^src/).focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(item(/^src/)).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("ArrowRight");
+  await expect(item(/^src/)).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("ArrowRight");
+  await expect(item(/^evil/)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(item(/^main\.rs/)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(item(/^trojan\.js/)).toBeFocused();
+  await page.keyboard.press("Enter");
+  const trojan = contents(files, "trojan.js");
+  await expect(trojan).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(item(/^trojan\.js/)).toBeFocused();
+  // Space opens a file and leaves the keyboard in the tree.
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press(" ");
+  await expect(contents(files, "main.rs")).toBeVisible();
+  await expect(item(/^main\.rs/)).toBeFocused();
 });
 
 test("Files: the large-file, binary, image, encoding and marker states", async ({ page, daemon }) => {
@@ -236,7 +317,7 @@ test("Files: the empty, error and offline states, and Toggle files", async ({ pa
   await expect(files.getByRole("combobox", { name: "Find a file" })).toBeDisabled();
   await expect(contents(files, "main.rs")).toContainText("let answer = 42;");
   daemon.resume();
-  await page.getByRole("status").filter({ hasText: "imperium-core is not connected." }).getByRole("button", { name: "Retry" }).click();
+  await page.getByRole("status").filter({ hasText: "Imperium Core is not connected." }).getByRole("button", { name: "Retry" }).click();
   await expect(files.getByText("Showing the last content read.")).toHaveCount(0);
   await expect(files.getByRole("combobox", { name: "Find a file" })).toBeEnabled();
 });

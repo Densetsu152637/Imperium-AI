@@ -1,0 +1,113 @@
+.app {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+/* The app root takes keyboard focus at launch (shared/useWindows.ts) so shortcuts work without a click. */
+.app:focus,
+.app:focus-visible {
+  outline: none;
+}
+
+/* Title bar: a flat strip, the wordmark on the left and the window's tools on the right. */
+.titlebar {
+  position: relative;
+  z-index: var(--z-raised);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: calc(var(--control-h) + var(--sp-3));
+  padding: var(--sp-1) var(--sp-3) var(--sp-1) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+/* The one place the chrome gradient is kept. */
+.titlebar .brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--tracking-brand);
+  text-transform: uppercase;
+  background: var(--wordmark);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* A small accent-cored ring before the wordmark */
+.titlebar .brand::before {
+  content: "";
+  width: calc(12 * var(--px));
+  height: calc(12 * var(--px));
+  border-radius: var(--radius-full);
+  background: radial-gradient(circle, var(--accent-strong) 0 32%, transparent 36%);
+  border: calc(1.5 * var(--px)) solid var(--text-muted);
+}
+
+.connection {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+.connection::before {
+  content: "";
+  width: calc(7 * var(--px));
+  height: calc(7 * var(--px));
+  border-radius: var(--radius-full);
+  background: var(--text-subtle);
+}
+
+.connection[data-state="connected"]::before {
+  background: var(--ok);
+  box-shadow: 0 0 0 calc(3 * var(--px)) var(--ok-soft);
+}
+
+.connection[data-state="connecting"]::before {
+  background: var(--accent-strong);
+  animation: pulse var(--dur-pulse) var(--ease-standard) infinite;
+}
+
+.connection[data-state="failed"]::before {
+  background: var(--danger);
+}
+
+.spacer {
+  flex: 1;
+}
+
+/* The window's tools (connectors, layout, settings) sit together as one icon group. */
+.titlebar-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.layout-toggle[aria-pressed="true"],
+.layout-toggle[aria-pressed="true"]:hover:not(:disabled) {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+/* Updates: the version button carries the channel. */
+.update-version {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clipped so a panel's overflowing content (a wide table, a hidden label) never scrolls the page. */
+.workspace {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}

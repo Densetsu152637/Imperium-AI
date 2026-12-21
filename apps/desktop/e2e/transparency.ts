@@ -2,24 +2,36 @@
 // element computes a `backdrop-filter`, the `--glass-*` tokens resolve to opaque colours, and no
 // element `glass.css` paints with them is translucent.
 //
-// Today the app has neither glass tokens nor `glass.css`, so for the app only the
-// `backdrop-filter` half runs (`APP_GLASS` is null). The token half is proven against a fixture
-// stylesheet (`glass-fixture.css`, in `transparency.spec.ts`), and UIX/1 switches it on for the
-// app by filling `APP_GLASS` in with the selectors `glass.css` lists.
+// The app's glass is the tokens of packages/ui styles/tokens.css and the selectors of its
+// glass.css, read from that file so the two cannot drift (`APP_GLASS`). Both halves are also
+// proven against a fixture stylesheet (`glass-fixture.css`, in `transparency.spec.ts`).
+
+import { readFileSync } from "node:fs";
 
 import { expect, type Page } from "@playwright/test";
 
-/** The glass tints of the plan's token table. */
+/** The glass tints of the plan's token table, which the fixture defines in full. */
 export const GLASS_TOKENS = ["--glass-0", "--glass-1", "--glass-2", "--glass-2-float", "--glass-3"];
+
+/** The glass tints the app defines: its composer is docked, so tier 2 has no floating form. */
+export const APP_GLASS_TOKENS = ["--glass-0", "--glass-1", "--glass-2", "--glass-3"];
 
 /** What to check on a page that has glass: its tokens and the selectors its stylesheet paints with them. */
 export type Glass = { tokens: string[]; selectors: string[] };
 
-/**
- * The app's glass, or null while it has none. UIX/1: set to `{ tokens: GLASS_TOKENS, selectors:
- * [the selector list of glass.css] }`; the journeys then check it in reduced mode.
- */
-export const APP_GLASS: Glass | null = null;
+/** The selectors of every rule in a stylesheet that paints with a `--glass-N` tint. */
+export function glassSelectors(css: string): string[] {
+  const text = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  return [...text.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter((rule) => /var\(--glass-\d[\w-]*\)/.test(rule[2]))
+    .flatMap((rule) => rule[1].split(",").map((selector) => selector.trim()));
+}
+
+/** The app's glass: its tokens and every selector `glass.css` paints with them. The journeys check it in reduced mode. */
+export const APP_GLASS: Glass | null = {
+  tokens: APP_GLASS_TOKENS,
+  selectors: glassSelectors(readFileSync(new URL("../../../packages/ui/src/styles/glass.css", import.meta.url), "utf8")),
+};
 
 /**
  * Puts the page in reduced-transparency mode as the plan defines it: the root's

@@ -201,6 +201,7 @@ fn start_at(
         instructions: None,
         personality: None,
         max_steps: 3,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: gate,

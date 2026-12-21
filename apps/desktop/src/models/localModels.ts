@@ -118,7 +118,9 @@ export function downloadSummary(check: RuntimeUpdateCheck | null | undefined): s
   let text = `${parts.join(", ")}.`;
   const digests = check?.digests ?? [];
   if (digests.length > 0) text += ` SHA-256 of each file: ${digests.join("; ")}.`;
-  if (check?.target === "beside" && check.target_dir) {
+  if (check?.target === "machine" && check.target_dir) {
+    text += ` It goes machine-wide in ${check.target_dir}, for every user of this computer: Windows (or your system) then asks for an administrator's approval to install ${check.latest ? `llama.cpp ${check.latest}` : "llama.cpp"} there. If that is declined, or the machine-wide build is newer than this release (rolling it back for every user takes \`imperium runtime install --rollback\`), it is installed for you only.`;
+  } else if (check?.target === "beside" && check.target_dir) {
     text += ` It goes in a new folder beside yours (${check.target_dir}); your folder is left as it is.`;
   } else if (check?.target_dir) {
     text += ` It goes in ${check.target_dir}; the build in use is kept for rollback.`;

@@ -4,7 +4,7 @@
 // global layout, an imported preset, a repository's layout file) drop the panel without error.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { reconcile } from "../src/layout/arrangement.ts";
@@ -14,7 +14,12 @@ import { REMOVED_PANELS, layoutWithoutRemoved, namesRemoved, shapeWithoutRemoved
 import { canRemove, downloadFolders, removeFolder, removeModel, removeQuestion, removedText, unloadModel, type Call } from "../src/models/local/overview.ts";
 import { TOUR_STEPS } from "../src/tour/tourSteps.ts";
 
+import { appSource } from "./appSource.ts";
+
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
+/** The model dialog as one text: the dialog and its hooks and parts in models/config (the dialog is split by responsibility). */
+const dialogSource = () =>
+  [src("models/ModelConfigDialog.tsx"), ...readdirSync(new URL("../src/models/config/", import.meta.url)).map((name) => src(`models/config/${name}`))].join("\n");
 
 const GIB = 1024 ** 3;
 
@@ -78,7 +83,7 @@ test("rows and their state are keyed by path, so two repositories' models with o
 test("saving a model's switch on the page drops that model's unsaved switch in the dialog", () => {
   const page = src("models/local/LocalOverview.tsx");
   assert.match(page, /onSwitched\?\.\(spec\);\s*onChanged\(\);/);
-  const dialog = src("models/ModelConfigDialog.tsx");
+  const dialog = dialogSource();
   assert.match(dialog, /onModelSwitched=\{\(spec\) =>[\s\S]*?setLocalSwitches\(\(\{ \[spec\]: _saved, \.\.\.rest \}\) => rest\)/);
 });
 
@@ -93,7 +98,7 @@ test("models.remove may be made through the app's own connection", () => {
 // ---- The dialog opens on the page -------------------------------------------------------------
 
 test("the dialog opened on its local tab with no model shows the Local models page", () => {
-  const dialog = src("models/ModelConfigDialog.tsx");
+  const dialog = dialogSource();
   assert.match(dialog, /useState<string \| null>\(target\.id \?\? null\)/);
   assert.match(dialog, /const overview = tab === "local" && selected === null;/);
   assert.match(dialog, /\{overview && \(\s*<LocalOverview/);
@@ -104,13 +109,13 @@ test("the dialog opened on its local tab with no model shows the Local models pa
 
 test("the panel is gone from the registry, Settings → Panels and the app", () => {
   assert.equal(existsSync(new URL("../src/panels/LocalModelsPanel.tsx", import.meta.url)), false);
-  const app = src("App.tsx");
+  const app = appSource();
   assert.doesNotMatch(app, /local-models|LocalModelsPanel/);
   assert.ok(REMOVED_PANELS.includes("local-models"));
 });
 
 test("the titlebar's tool group has the Local models button, which opens the dialog's page", () => {
-  const app = src("App.tsx");
+  const app = appSource();
   const tools = app.slice(app.indexOf('<div className="titlebar-tools">'));
   const group = tools.slice(0, tools.indexOf("</div>"));
   assert.match(group, /label="Local models"/);
@@ -118,16 +123,16 @@ test("the titlebar's tool group has the Local models button, which opens the dia
   assert.match(group, /aria-expanded=\{localPageOpen\}/);
   assert.match(group, /onClick=\{\(\) => \(localPageOpen \? setModelDialog\(null\) : openLocalModels\(\)\)\}/);
   assert.match(app, /onLocalPage=\{setLocalPageOpen\}/);
-  const dialog = src("models/ModelConfigDialog.tsx");
+  const dialog = dialogSource();
   assert.match(dialog, /useEffect\(\(\) => \{\s*setTab\(target\.tab\);\s*setSelected\(target\.id \?\? null\);\s*\}, \[target\]\);/);
   assert.match(dialog, /useEffect\(\(\) => pageShown\.current\?\.\(overview\), \[overview\]\);/);
   assert.match(dialog, /useEffect\(\(\) => \(\) => pageShown\.current\?\.\(false\), \[\]\);/);
   assert.ok(group.indexOf('label="Model browser"') < group.indexOf('label="Local models"'), "beside the model browser's");
-  assert.match(app, /const openLocalModels = \(\) => setModelDialog\(\{ tab: "local" \}\);/);
+  assert.match(appSource(), /const openLocalModels = \(\) => windows\.setModelDialog\(\{ tab: "local" \}\);/);
 });
 
 test("the callers that opened the panel open the dialog", () => {
-  const app = src("App.tsx");
+  const app = appSource();
   assert.doesNotMatch(app, /togglePanel\("local-models"/);
   assert.equal(app.match(/onOpenLocalModels=\{openLocalModels\}/g)?.length, 2, "the session and the new-session views");
   assert.match(app, /onOpenModels=\{\(\) => \{\s*setShowSettings\(false\);\s*setModelDialog\(\{ tab: "local" \}\);/, "Settings → Models");
@@ -138,7 +143,7 @@ test("the command palette opens Local models and the model browser, and lists no
   assert.match(commands, /id: "models\.local",[\s\S]*?run: app\.openLocalModels/);
   assert.match(commands, /id: "models\.browse",[\s\S]*?run: app\.openModelBrowser/);
   assert.doesNotMatch(commands, /"local-models"/);
-  const app = src("App.tsx");
+  const app = appSource();
   assert.match(app, /\n\s+openLocalModels,\n\s+openModelBrowser: \(\) => setShowModelBrowser\(true\),/);
 });
 
@@ -146,7 +151,7 @@ test("the tour points at the model buttons, and at no Local models panel", () =>
   const step = TOUR_STEPS.find((candidate) => candidate.id === "models");
   assert.equal(step?.target, '[data-tour="models"]');
   assert.ok(TOUR_STEPS.every((candidate) => !candidate.target?.includes("local-models")));
-  assert.match(src("App.tsx"), /data-tour="models"/);
+  assert.match(appSource(), /data-tour="models"/);
 });
 
 // ---- Saved layouts drop the panel, one test per source ----------------------------------------
@@ -190,7 +195,7 @@ test("the persisted global layout forgets the panel everywhere: columns, closed,
   assert.ok(columns.every((column) => !column.panels.includes("local-models")));
   // A layout that never had it is left alone (and not written back).
   assert.equal(layoutWithoutRemoved({ ...next }), null);
-  assert.match(src("layout/state.ts"), /layoutWithoutRemoved\(layout\)/);
+  assert.match(src("layout/state.ts"), /layoutWithoutRemoved\(fresh\)/);
 });
 
 test("an imported preset that places the panel opens without it", () => {

@@ -23,7 +23,7 @@ use imperium_protocol::methods::{
     PluginsUpdate, PluginsUpdateParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// The longest secret value the daemon takes (64 KiB).
 const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -51,7 +51,7 @@ pub(crate) enum PluginCommand {
         id: String,
     },
     /// Install a plugin from a marketplace. Prints what it would run and its content hash and
-    /// asks before installing. Installing never approves: a plugin with hooks or servers is
+    /// asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is
     /// withheld until you approve it in the desktop app.
     Install {
         /// `name@marketplace`.
@@ -80,7 +80,7 @@ pub(crate) enum PluginCommand {
         #[arg(short, long)]
         yes: bool,
     },
-    /// Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on.
+    /// Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on.
     Enable {
         /// The plugin's name.
         name: String,
@@ -880,7 +880,8 @@ fn render(preview: &PluginPreview) -> String {
             claims.join("; ")
         ));
     }
-    let has_code = !preview.hooks.is_empty() || !preview.servers.is_empty();
+    let has_code =
+        !preview.hooks.is_empty() || !preview.servers.is_empty() || !preview.harnesses.is_empty();
     if has_code {
         text.push_str("It would run:\n");
         for hook in &preview.hooks {
@@ -924,13 +925,18 @@ fn render(preview: &PluginPreview) -> String {
                 ));
             }
         }
+        for harness in &preview.harnesses {
+            text.push_str(&format!(
+                "  Ratio harness {harness} (runs with the plugin's trust)\n"
+            ));
+        }
         if preview.launcher {
             text.push_str(
                 "WARNING: something it runs starts a launcher that fetches more code (npx, uvx, @latest), which this listing cannot show. Even without this warning, a script can download and run code.\n",
             );
         }
     } else {
-        text.push_str("It has no hooks or servers, so nothing in it runs.\n");
+        text.push_str("It has no hooks, servers or harnesses, so nothing in it runs.\n");
     }
     for (label, names) in [
         ("skills", &preview.skills),
@@ -970,7 +976,7 @@ fn render(preview: &PluginPreview) -> String {
     }
     if has_code {
         text.push_str(
-            "Installing it does not let it run: a plugin with hooks or servers is withheld until you approve it in the desktop app.\n",
+            "Installing it does not let it run: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app.\n",
         );
     }
     text
@@ -984,14 +990,16 @@ fn render_installed(done: &PluginsInstallResult) -> String {
     text.push_str(&format!("Installed {} into {}.\n", done.name, done.path));
     if done.withheld {
         text.push_str(&format!(
-            "It has code (hooks or servers), so it is withheld: it does not run until you approve it in the desktop app (Plugins window).{}\n",
+            "It has code (hooks, servers or harnesses), so it is withheld: it does not run until you approve it in the desktop app (Plugins window).{}\n",
             done.reason
                 .as_deref()
                 .map(|reason| format!(" ({reason})"))
                 .unwrap_or_default()
         ));
     } else {
-        text.push_str("It holds no hooks or servers, so it is available to new sessions.\n");
+        text.push_str(
+            "It holds no hooks, servers or harnesses, so it is available to new sessions.\n",
+        );
     }
     text
 }
@@ -1029,7 +1037,7 @@ fn render_list(listing: &PluginsListResult) -> String {
                 .unwrap_or_default();
             text.push_str(&format!("  source: {source}{commit}\n"));
         }
-        if plugin.hooks > 0 || !plugin.servers.is_empty() {
+        if plugin.hooks > 0 || !plugin.servers.is_empty() || !plugin.harnesses.is_empty() {
             text.push_str(&format!(
                 "  runs: {} hooks; servers: {}\n",
                 plugin.hooks,
@@ -1039,6 +1047,13 @@ fn render_list(listing: &PluginsListResult) -> String {
                     plugin.servers.join(", ")
                 }
             ));
+            if !plugin.harnesses.is_empty() {
+                text.push_str(&format!(
+                    "  harnesses: {}
+",
+                    plugin.harnesses.join(", ")
+                ));
+            }
         }
         if !plugin.missing_secrets.is_empty() {
             text.push_str(&format!(
@@ -1459,6 +1474,7 @@ mod tests {
             commands: Vec::new(),
             agents: Vec::new(),
             commands_with_shell: Vec::new(),
+            harnesses: Vec::new(),
             sha256: "aa".repeat(32),
             runs_digest: String::new(),
             installed,
@@ -1581,7 +1597,7 @@ mod tests {
     fn an_offer_that_starts_with_a_dash_stays_one_word_after_the_double_dash() {
         use clap::Parser;
 
-        use crate::Command;
+        use crate::cli::Command;
 
         let mut result = offers();
         result.marketplaces[0].source = "--remote=x\u{200b}".into();
@@ -1602,7 +1618,7 @@ mod tests {
 
         // The command line parser reads each printed command as one word after `--`, never as
         // an option.
-        let parsed = crate::Cli::try_parse_from([
+        let parsed = crate::cli::Cli::try_parse_from([
             "imperium",
             "plugin",
             "marketplace",
@@ -1627,7 +1643,7 @@ mod tests {
             ("--remote=x", Some("-v"))
         );
         let parsed =
-            crate::Cli::try_parse_from(["imperium", "plugin", "install", "--", "-lint@acme"])
+            crate::cli::Cli::try_parse_from(["imperium", "plugin", "install", "--", "-lint@acme"])
                 .unwrap();
         let Command::Plugin {
             command: PluginCommand::Install { id, .. },
@@ -1660,7 +1676,7 @@ mod tests {
                 walk(sub, found);
             }
         }
-        let root = crate::Cli::command();
+        let root = crate::cli::Cli::command();
         let plugin = root
             .find_subcommand("plugin")
             .expect("the plugin command exists");

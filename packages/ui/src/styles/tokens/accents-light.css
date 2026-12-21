@@ -1,0 +1,187 @@
+/* Accents, light: white inverts to the family's deepest ink with white ink on it. The twelve
+   colours' fills are dark enough for white ink at 4.5:1, and their text values for 4.5:1 on the
+   wash over every surface. */
+:root[data-theme="light"],
+:root[data-theme="light"][data-accent="white"] {
+  --accent: #2a1a66;
+  --accent-hover: #38248a;
+  --accent-soft: rgb(42 26 102 / 0.09);
+  --selected-hover: rgb(42 26 102 / 0.11);
+  --selected-press: rgb(42 26 102 / 0.13);
+  --accent-ink: #ffffff;
+  --accent-text: #2a1a66;
+  --focus: #5a2fc2;
+}
+
+:root[data-theme="light"]:where([data-light="peach"]),
+:root[data-theme="light"][data-light="peach"][data-accent="white"] {
+  --accent: #4a2410;
+  --accent-hover: #5e2f16;
+  --accent-soft: rgb(74 36 16 / 0.09);
+  --selected-hover: rgb(74 36 16 / 0.11);
+  --selected-press: rgb(74 36 16 / 0.13);
+  --accent-ink: #ffffff;
+  --accent-text: #4a2410;
+  --focus: #9a4a12;
+}
+
+:root[data-theme="light"]:where([data-light="mint"]),
+:root[data-theme="light"][data-light="mint"][data-accent="white"] {
+  --accent: #0c3b2e;
+  --accent-hover: #114c3b;
+  --accent-soft: rgb(12 59 46 / 0.09);
+  --selected-hover: rgb(12 59 46 / 0.11);
+  --selected-press: rgb(12 59 46 / 0.13);
+  --accent-ink: #ffffff;
+  --accent-text: #0c3b2e;
+  --focus: #0f6b52;
+}
+
+:root[data-theme="light"][data-accent="cyan"] {
+  --accent: #0a7186;
+  --accent-hover: #096679;
+  --accent-soft: rgb(10 113 134 / 0.1);
+  --selected-hover: rgb(10 113 134 / 0.12);
+  --selected-press: rgb(10 113 134 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #0a5869;
+  --focus: #0a5869;
+}
+
+:root[data-theme="light"][data-accent="teal"] {
+  --accent: #177a69;
+  --accent-hover: #156e5f;
+  --accent-soft: rgb(23 122 105 / 0.1);
+  --selected-hover: rgb(23 122 105 / 0.12);
+  --selected-press: rgb(23 122 105 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #145d4f;
+  --focus: #145d4f;
+}
+
+:root[data-theme="light"][data-accent="green"] {
+  --accent: #287a51;
+  --accent-hover: #246e49;
+  --accent-soft: rgb(40 122 81 / 0.1);
+  --selected-hover: rgb(40 122 81 / 0.12);
+  --selected-press: rgb(40 122 81 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #1c5d3d;
+  --focus: #1c5d3d;
+}
+
+:root[data-theme="light"][data-accent="lime"] {
+  --accent: #5d7523;
+  --accent-hover: #546920;
+  --accent-soft: rgb(93 117 35 / 0.1);
+  --selected-hover: rgb(93 117 35 / 0.12);
+  --selected-press: rgb(93 117 35 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #455a18;
+  --focus: #455a18;
+}
+
+:root[data-theme="light"][data-accent="amber"] {
+  --accent: #906317;
+  --accent-hover: #825915;
+  --accent-soft: rgb(144 99 23 / 0.1);
+  --selected-hover: rgb(144 99 23 / 0.12);
+  --selected-press: rgb(144 99 23 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #6e4d14;
+  --focus: #6e4d14;
+}
+
+:root[data-theme="light"][data-accent="orange"] {
+  --accent: #b15018;
+  --accent-hover: #9f4816;
+  --accent-soft: rgb(177 80 24 / 0.1);
+  --selected-hover: rgb(177 80 24 / 0.12);
+  --selected-press: rgb(177 80 24 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #853c15;
+  --focus: #853c15;
+}
+
+:root[data-theme="light"][data-accent="rose"] {
+  --accent: #cd284f;
+  --accent-hover: #b92447;
+  --accent-soft: rgb(205 40 79 / 0.1);
+  --selected-hover: rgb(205 40 79 / 0.12);
+  --selected-press: rgb(205 40 79 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #9a1d3d;
+  --focus: #9a1d3d;
+}
+
+:root[data-theme="light"][data-accent="magenta"] {
+  --accent: #b337a6;
+  --accent-hover: #a13295;
+  --accent-soft: rgb(179 55 166 / 0.1);
+  --selected-hover: rgb(179 55 166 / 0.12);
+  --selected-press: rgb(179 55 166 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #87297c;
+  --focus: #87297c;
+}
+
+:root[data-theme="light"][data-accent="violet"] {
+  --accent: #764cea;
+  --accent-hover: #6a44d3;
+  --accent-soft: rgb(118 76 234 / 0.1);
+  --selected-hover: rgb(118 76 234 / 0.12);
+  --selected-press: rgb(118 76 234 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #593aaf;
+  --focus: #593aaf;
+}
+
+:root[data-theme="light"][data-accent="indigo"] {
+  --accent: #4f5de5;
+  --accent-hover: #4754ce;
+  --accent-soft: rgb(79 93 229 / 0.1);
+  --selected-hover: rgb(79 93 229 / 0.12);
+  --selected-press: rgb(79 93 229 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #3d45af;
+  --focus: #3d45af;
+}
+
+:root[data-theme="light"][data-accent="blue"] {
+  --accent: #1e6ebe;
+  --accent-hover: #1b63ab;
+  --accent-soft: rgb(30 110 190 / 0.1);
+  --selected-hover: rgb(30 110 190 / 0.12);
+  --selected-press: rgb(30 110 190 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #165392;
+  --focus: #165392;
+}
+
+/* Sky: a light, clearly cyan-leaning sky blue (#38bdf8), set apart from Blue by lightness as well
+   as hue, with dark navy ink on it. Fills and washes are the light sky; what must stand 3:1 against
+   the surface on its own (checked controls, selected bars, meters, dots: --accent-strong) and the
+   focus ring are deeper skies, and accent text the deepest, for 4.5:1 on the wash. */
+:root[data-theme="light"][data-accent="sky"] {
+  --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --accent-strong: #0277b5;
+  --accent-strong-ink: #ffffff;
+  --accent-soft: rgb(56 189 248 / 0.16);
+  --selected-hover: rgb(56 189 248 / 0.22);
+  --selected-press: rgb(56 189 248 / 0.28);
+  --accent-ink: #082f49;
+  --accent-text: #075985;
+  --focus: #0369a1;
+}
+
+:root[data-theme="light"][data-accent="silver"] {
+  --accent: #736c5c;
+  --accent-hover: #686153;
+  --accent-soft: rgb(115 108 92 / 0.1);
+  --selected-hover: rgb(115 108 92 / 0.12);
+  --selected-press: rgb(115 108 92 / 0.14);
+  --accent-ink: #ffffff;
+  --accent-text: #585144;
+  --focus: #585144;
+}

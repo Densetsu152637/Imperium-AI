@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { appSourceFiles } from "./appSource.ts";
 import { deleteConfirmation, deleteItem, eraseSession } from "../src/sessions/deleteSession.ts";
 
 test("the menu offers Delete… for a running and an archived session alike", () => {
@@ -63,7 +64,7 @@ test("a cancel in the app's native dialog closes quietly", async () => {
 });
 
 test("the webview never names the daemon's session.erase: only the app's own shell may send it", () => {
-  const files = ["src/sessions/deleteSession.ts", "src/panels/DeleteSessionDialog.tsx", "src/panels/NavigationPanels.tsx", "src/App.tsx"];
+  const files = ["src/sessions/deleteSession.ts", "src/panels/DeleteSessionDialog.tsx", "src/panels/NavigationPanels.tsx", ...appSourceFiles().map((file) => `src/${file}`)];
   for (const file of files) {
     const text = readFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), "utf8");
     // Comments may name it; code never calls it.

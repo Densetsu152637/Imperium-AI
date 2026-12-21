@@ -96,9 +96,11 @@ pub enum SessionEvent {
         #[ts(optional)]
         user_only: Option<bool>,
     },
-    /// The daemon took a permission request back unanswered (a `run_script` program waited too
-    /// long for it): the call was denied, and a `session.respond` for the request is now
-    /// refused as expired.
+    /// A permission request is over without the agent moving on. Either the daemon took it back
+    /// unanswered (a `run_script` program waited too long: the call was denied, and a
+    /// `session.respond` for the request is now refused as expired), or a request raised outside
+    /// a tool call, such as a lesson proposal, was answered or abandoned at the session's end.
+    /// A client stops asking for `request_id` either way.
     PermissionWithdrawn {
         #[ts(type = "number")]
         request_id: u64,
@@ -237,6 +239,16 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<f64>", optional)]
         at_ms: Option<u64>,
+    },
+    /// A subagent task collected a counted rejection (protocol 0.108). Emitted under the task's
+    /// own agent id, only while the user has bound escalation (`[escalation]`); with nothing
+    /// bound no such event exists. `count` is the task's counted rejections in the running turn
+    /// (this one included) and `threshold` what fires the escalation hook.
+    AgentRejected {
+        task_id: String,
+        kind: RejectionKind,
+        count: u32,
+        threshold: u32,
     },
     /// The agent finished the turn.
     TurnCompleted {
@@ -595,6 +607,41 @@ pub struct Attachment {
     pub preview: Option<String>,
 }
 
+/// Why a subagent task's work was rejected (`agent_rejected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RejectionKind {
+    /// The user declined an approval the task asked for.
+    ApprovalDeclined,
+    /// A tool did not run, or returned an error status (an exit code the task expects is no
+    /// error).
+    ToolFailed,
+    /// A critic the engine started for the task refused its result.
+    CriticRejected,
+}
+
+impl RejectionKind {
+    /// The kind's name as `escalation.kinds` and `agent_rejected` spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RejectionKind::ApprovalDeclined => "approval_declined",
+            RejectionKind::ToolFailed => "tool_failed",
+            RejectionKind::CriticRejected => "critic_rejected",
+        }
+    }
+
+    /// The kind named `name`, `None` for any other text.
+    pub fn parse(name: &str) -> Option<RejectionKind> {
+        match name {
+            "approval_declined" => Some(RejectionKind::ApprovalDeclined),
+            "tool_failed" => Some(RejectionKind::ToolFailed),
+            "critic_rejected" => Some(RejectionKind::CriticRejected),
+            _ => None,
+        }
+    }
+}
+
 /// What an attachment is, which decides how the model receives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -774,6 +821,12 @@ pub struct AgentSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub knowledge: Option<KnowledgeCard>,
+    // The Ratio harness package a subagent runs instead of the native loop (`user:aedile`),
+    // from `spawn_agent`'s `harness` or its agent file's; absent for the native loop
+    // (protocol 0.107).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<String>,
 }
 
 // A knowledge agent's card (docs/21-knowledge-agents.md): an idle subagent kept so other agents

@@ -3,6 +3,8 @@
 //! `imperium --remote <name> ...` talks to the remote daemon, which owns the host's files,
 //! processes, models, and GPUs. Keys stay in the user's SSH agent; nothing is stored but the
 //! remote daemon's per-launch token, in a file only the user can read.
+//!
+//! Remotes over TLS (`imperium remote add`) are in [`tls`].
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -27,6 +29,17 @@ fn port_of(url: &str) -> Option<u16> {
         .next()?
         .parse()
         .ok()
+}
+
+/// `connect` writes (and later deletes) `remotes/<name>.json`: it must not take the name of a TLS
+/// remote, whose record and token are the user's to remove.
+fn refuse_tls_name(paths: &Paths, name: &str) -> anyhow::Result<()> {
+    if tls_record(paths, name)?.is_some() {
+        bail!(
+            "{name} is a TLS remote; choose another --name, or `imperium remote remove {name}` first"
+        );
+    }
+    Ok(())
 }
 
 /// `ssh` arguments that forward `local` on this machine to `remote` on the host's loopback.
@@ -156,11 +169,22 @@ fn free_port() -> anyhow::Result<u16> {
 }
 
 fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    write_private_with(path, text, false)
+}
+
+/// Like [`write_private`], but with `exclusive` it fails when the file already exists (the
+/// check and the create are one step, so nothing is replaced in between).
+fn write_private_with(path: &std::path::Path, text: &str, exclusive: bool) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -186,11 +210,12 @@ pub fn connect(
     if server_dir.is_some() && !over_socket {
         bail!("--server-dir forwards the server's socket; add --socket");
     }
+    let paths = Paths::from_env()?;
+    refuse_tls_name(&paths, &name)?;
     let remote = match &server_dir {
         Some(dir) => server_endpoint(destination, dir)?,
         None => remote_endpoint(destination)?,
     };
-    let paths = Paths::from_env()?;
     let file = endpoint_file(&paths, &name);
     let (forwarded, args) = if over_socket {
         let remote_socket = match (&server_dir, remote.socket.clone()) {
@@ -289,6 +314,10 @@ pub fn start_daemon() -> anyhow::Result<()> {
     }
     bail!("imperium-core did not start within 15 s")
 }
+
+mod tls;
+
+pub use tls::{add, connect_tls, list, remove, tls_record};
 
 #[cfg(test)]
 mod tests {

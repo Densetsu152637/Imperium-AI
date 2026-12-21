@@ -317,14 +317,77 @@ heuristic, so the instructions also tell the agent that page text is data. Its a
 - Running the browser's scripts in an isolated world turns on the debugger's runtime domain
   (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
 
-Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
+**Input by reference and coordinate (implemented).** The agent acts on the page with the browser's own
+input events (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`), so a page
+sees trusted pointer, mouse, focus and key events in the order a person makes them, and hover
+styles and menus work. An element is named by the `ref_N` a read gave it (`ref`), which is
+scrolled into view (`DOM.scrollIntoViewIfNeeded`) and resolved to the centre of the part of its
+box that is in the viewport (`DOM.getContentQuads`), or a point of the viewport is named with
+`x` and `y` (CSS pixels from its top left corner; a point outside the viewport is refused). There
+are no CSS selectors: a call that passes a `selector` fails before anything is asked, with an
+error naming `ref` and `x` and `y`. The tools:
+
+- `browser_navigate { url }`: an http or https URL in the active tab (returns the page like
+  `browser_open`), or `back` or `forward` through the tab's history (an error at either end);
+  `browser_tab_new { url? }` opens a blank tab or one on a URL. `browser_open` stays as an alias
+  until stage 12.
+- `browser_click { ref | x, y, button?, clicks? }`: `button` is `left`, `right` or `middle`;
+  `clicks` is 1, 2 (a double click: presses with click counts 1 and 2) or 3. A tab a page opens
+  or a download it starts is reported after the click, as before.
+- `browser_hover { ref | x, y }`; `browser_drag { from_ref | from_x, from_y, to_ref | to_x, to_y }`
+  (press, eight moves, release: pages that react to mouse events; the browser's native drag and
+  drop of files and `draggable` elements is not driven); `browser_scroll { direction?, amount?,
+  ref | x, y }` turns the mouse wheel (100 pixels a tick, 3 by default, at most 50) over a point
+  (default the middle of the viewport) and reports where the page is scrolled to;
+  `browser_scroll_to { ref }`.
+- `browser_type { text, ref?, submit? }` types a key at a time into the focused element (or
+  focuses `ref` first); a line break (`
+`, `
+` or `
+`) presses Enter and a tab presses
+  Tab, any other control character is refused, and a character the US keyboard has no key for is
+  inserted as text; at most 4,096 characters. Its approval counts the characters and names every
+  Enter and Tab the text presses (`type 11 characters into ref_4 in the browser, pressing Enter ×2
+  within the text`), as an Enter can submit a form; the text itself is never shown.
+  `browser_key { keys, repeat? }` presses chords separated by spaces (`ctrl+a`, `shift+Tab`,
+  `Enter`, `F5`; modifiers `ctrl`, `alt`, `shift`, `meta`); its approval names every chord as the
+  key table writes it (`ctrl+a, Delete, Enter ×2`), never cut short.
+- `browser_form_input { ref, value }` sets one field: text, search, email, number, password and
+  textarea (selects what it holds and types over it), checkbox (clicks it if its state differs;
+  `value` is true or false), select (the option whose value or label is `value`) and range and
+  date fields. The last three are the exception to "real events": the value is set by a script in
+  the browser's own isolated world, which then fires `input` and `change`, because the browser's
+  option popup and pickers cannot be reached over the protocol. The error for an unknown option
+  does not repeat the page's option text.
+- `browser_wait { seconds }` (at most 30) and `browser_batch { actions }`: up to 20 actions
+  (`{ name, arguments }`, any browser tool but a batch and `browser_download`) run in order. Each
+  is judged as a call of its own before any runs (an action that cannot run refuses the batch,
+  naming it), and the permission rules judge each action as a call of that tool: a deny rule on
+  `browser_type` or `browser_navigate` refuses a batch that types or navigates, before anyone is
+  asked (`ToolProvider::contained_calls`). A batch is approved afresh every time, like a
+  download: *Always this session*, allow rules, pre-approval and `full` mode do not cover it, as
+  one batch's approval must not let a different one run unasked. Its approval lists every action
+  as it would be asked alone (never the text typed or the value set), and the first failure stops
+  the rest: the result says what ran and what did not.
+
+One key table (`browser/input/keys.rs`: names, `KeyboardEvent.key` and `code`, virtual key codes, the
+characters of a US keyboard, modifiers) serves the agent's `browser_key` and `browser_type` and
+the user's keys in the Browser panel (`session.browser_act`), so the two press the same keys
+(F1 to F12 and the usual named keys; anything else is refused). Not done yet: the guard for
+consequential actions, credentials and CAPTCHAs (every one of these tools that acts still asks
+every time, as clicking and typing always have), a hit test that the element at the click point
+is the one named, and elements inside cross-process frames.
+
+Browser tools (the readers above, `browser_open`, `browser_navigate`, the input tools, the tab tools and
+`browser_batch`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
 `web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the
 user's profile, so no saved logins), headless by default (`web.headless`), started on first use
 and shared by a session's agents. Starting it waits for the browser's own start-up to finish (a
 fresh profile can take it 10 to 45 s on a slow machine; the wait is up to 90 s) so that the first
-page opens at normal speed. Opening a page follows the `web_fetch` domain rule; clicking and
-typing always ask unless allowed for the session. After every action the session emits a
+page opens at normal speed. Opening a page follows the `web_fetch` domain rule; every input that does something on the page
+(click, hover, drag, type, key, form value, going back or forward) always asks unless allowed for
+the session, and scrolling and waiting do not. After every action the session emits a
 `browser_view` event with the page's URL, title, and a JPEG screenshot, which the desktop's
 Browser panel shows, so the user sees what the agent sees. The user can take the browser over
 from that panel ([07](07-desktop-ui.md#preview-and-browser-panels-implemented)):
@@ -727,7 +790,8 @@ marker when there is one), so the person knows the call came from code. Auto mod
 such calls: a command, a file write or edit, or any call to a provider's or an MCP server's tool
 (an activated plugin's included) is not given to the classifier but decided as in default mode (a
 rule or a session allowance, otherwise the user is asked; in a headless run nobody answers, so it
-is denied and the program gets `RuntimeError("The user denied this action.")`), because a value
+is denied and the program gets a `RuntimeError` saying no one is there to approve it:
+"denied: headless evaluation has no one to approve this ..."), because a value
 from an earlier result can reach a later call's arguments without the model reading it. Inner
 reads are classified as direct ones are, with the program's code (cut to 4,000 characters) in the
 classifier's input as data. A program's total wait for approvals is bounded
@@ -870,7 +934,8 @@ approve, escalate or widen what agents may do is answered only to a process of t
 the local socket (`peer::may_grant`; `-32005` for an agent's command, a hook or an MCP server,
 which carry the spawn mark, for a loopback TCP client such as a mod's page or a script holding the
 token, for `imperium --remote`/SSH, and for the app's own Terminal pane): allowing a permission
-request (`session.respond` with `allow` or `allow_for_session`), answering an agent's questions
+request (`session.respond` with `allow` or `allow_for_session`, except by the session's creator
+with its [caller key](#caller-keys)), answering an agent's questions
 (`session.answer`), approving a request (`approvals.respond` with `approve`, which a paired phone
 with the `approve` scope still may), a session's permission mode (`session.control`
 `set_permission_mode`, in either direction: narrowing to `plan` or `ask` is the user's call too),
@@ -918,6 +983,29 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 `browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
+
+### Caller keys
+
+**The creator of a session answers its requests (implemented, protocol
+0.109).** A client that starts a session for an outside agent (the [Claude harness](20-claude-harness.md))
+answers that session's permission requests itself, as a subagent's caller does: it asks for the
+session's caller key with `session.create` `caller_key: true`, and presents it as
+`session.respond` `caller_key` with `allow` or `allow_for_session`. The daemon mints the key (a
+random 256-bit secret, of which it keeps only the SHA-256, also in the session's `.meta.json`,
+which resuming the session after a daemon restart carries over, so a restart keeps it) only for a
+creating connection that passes the person check above: never on a server, to a paired device,
+over loopback TCP, or to a process an agent ran, so an Imperium agent that starts a session or a
+harness of its own gets no key and cannot approve its own work; otherwise the session is created
+without one and a warning says why. A key answers only the session it was given for (a branch or
+a rewound fork does not inherit it; archiving and unarchiving keep it), and from any connection,
+loopback TCP included, so the right survives the harness connecting again. Where the daemon can see the
+presenting process (the local socket) it refuses one an agent ran even with the key. The key does
+not reach the requests that stay the user's alone (an extension write marked `user_only`, an MCP
+server's sampling request, a bridged call's request), nor a request the session never raised; it
+changes nothing else (rules, modes, widening settings, profiles, other sessions), and each request
+is still answered explicitly. On a server a call with a key is judged as one without. Over
+loopback TCP the key alone stands for the creator: a process that reads it from the harness's
+memory could use it, as one that reads the endpoint file's token could drive the daemon.
 
 **Who may change a connector, and which secrets it may name (implemented).** A connector is a
 command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,
@@ -1142,55 +1230,96 @@ only their environment's grants.
 
 ### Rules
 
-A rule is a tool name (`*` wildcards allowed; `*` alone is every tool), a pattern, and an
-action: `allow` (run without asking), `ask` (ask even where the tool would not), or `deny`
-(refuse at once; the model is told a rule denied it). The pattern depends on the tool:
+Rules come in two shapes, read side by side in every scope. Claude Code's three lists are the
+canonical shape:
 
-- **`run_command`:** a command prefix matched word by word (`cargo test` matches
-  `cargo test -p x`, not `cargo testing`); a final `*` word matches the rest (`git *`), and `*`
-  or `?` in a word match within it (`npm run test*`). Leading `NAME=value` assignments are
-  skipped, and the program is compared by its file name without `.exe`, `.cmd`, or `.bat` (and
-  case-insensitively on Windows), so `rm` also matches `/bin/rm` and `RM.EXE`. A line is split at
-  `;`, `&&`, `||`, `|`, `&`, and newlines (quotes are not parsed, which only makes rules
-  stricter), and each command is matched on its own: any command denied denies the line, any
-  asked asks, and the line is allowed only when every command is. Allow rules with a pattern
-  never match a line with command substitution (`` ` ``, `$(`, `<(`, `>(`) or output redirection
-  into a file (`2>&1` and redirection to `/dev/null` or `nul` are fine, but only as whole
-  words: `>nul.txt` and `>&1out` name files).
-- **File tools** (`read_file`, `write_file`, `edit_file`, `list_dir`): a path glob. `*` and `?`
-  stay within a path segment, `**` crosses segments, and `dir/**` also matches `dir`. A pattern
-  without `/` matches the file name at any depth (`.env`, `*.pem`); an absolute pattern (or one
-  starting with `~`) matches the absolute path; any other matches the path relative to the
-  working directory. Matching ignores case on Windows.
-- **Other tools** (MCP tools, web and browser tools, memory, and the app config tools
-  `set_model_card`, `install_extension`, `uninstall_extension`): only rules without a pattern
-  match. `set_model_card` runs without asking by default. `install_extension` and
-  `uninstall_extension` always ask, in every permission mode: an agent never installs an
-  extension without the user's explicit approval. They are the tool provider's `always_asks`
-  (as for `browser_download`, above): approved afresh for each call, not covered by "allow for
-  this session", an allow rule, pre-approval, the `auto` classifier or the `full` mode, with no
-  "always allow" rule offered; a deny rule or plan mode still refuses them
+```toml
+[permissions]
+allow = ["Bash(cargo test *)", "Bash(git status)", "Read(~/.cargo/**)", "mcp__github__get_*"]
+ask = ["Bash(git push *)"]
+deny = ["Read(./.env)", "Read(./.env.*)", "Bash(cargo publish *)"]
+```
+
+The older `rules = [{ tool, pattern, action }]` entries are still read: the daemon converts them
+to the lists when it evaluates a call (`imperium permissions migrate --dry-run` prints the
+conversion), and an older allow rule the conversion holds back ("needs review": one that would
+allow more in the new grammar, or let a command run any code) is not applied. The grammar, as in
+Claude Code:
+
+- **Tool names.** `Bash` is `run_command`; `Read` covers `read_file`, `list_dir`, `glob` and
+  `grep`; `Edit` covers `write_file` and `edit_file`; `WebFetch` is `web_fetch`; `WebSearch` is
+  `web_search`; `Agent(name)` is `spawn_agent`; `mcp__<server>__<tool>` as written. Imperium's own
+  names are accepted as aliases (`run_command(cargo test *)`). Other tools keep their names.
+- **`Bash(...)`.** A whole-text glob where `*` matches any text; a trailing `:*`, or a `*` after a space, also
+  matches the bare command (`ls *` matches `ls`). The line is read both as `sh` and as `cmd` read
+  it: it splits at `;`, `&&`, `||`, `|`, `|&`, `&` and newlines, wrappers (`timeout`, `nice`,
+  `nohup`, `xargs`, ...) are stripped before matching, and deny and ask rules also match inside
+  substitutions and control-flow bodies. A deny or ask rule matches when it matches any command
+  of the line in either reading; an allow rule only when every command is allowed in both, and
+  never a line that cannot be read in full (an open quote, a substitution, a dangling `&&`) or
+  that is longer than 10,000 characters.
+- **Redirects.** Output redirect targets and `tee` destinations are checked as `Edit` calls, input
+  redirects as `Read` calls: a deny or ask rule on a target denies or asks for the line. Any
+  redirect to or from a file keeps an allow rule from matching the line (`2>&1` and `/dev/null` or
+  `nul` are not files), unless the user turned on **`permissions.check_redirect_targets`**: then
+  the line may match an allow rule once every target is plainly named (no `~`, glob or
+  variable), lies in the working directory once links are resolved (a dangling link, whose
+  target does not exist yet, never passes), is not covered by the safety floor, and no ask rule
+  names it.
+- **`Read(...)` and `Edit(...)`.** gitignore syntax with four anchors: `//path` from the
+  filesystem root, `~/path` from home, `/path` from the scope's folder (the environment's first
+  folder for environment and repository rules, the configuration folder for the user's), and
+  `path` or `./path` from the working directory. A bare name matches at any depth. **A `Read` deny
+  also refuses an `Edit` of the same path.**
+  Matching ignores case on Windows. The path a call names is resolved (links, junctions and
+  Windows short names followed) before matching. For a deny or ask rule, the folder an absolute
+  pattern starts with (the part before its first glob character) is resolved too, so another
+  spelling of the same folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches:
+  the rule matches when its written or its resolved spelling matches, and as written if its
+  folder cannot be resolved. A link inside the glob part of a pattern (`C:/a/*/link/**`) is not
+  resolved. An allow rule is never resolved and matches only as written, so it must name the
+  folder's resolved path: an allow written through a link or short name matches nothing and the
+  call asks, and replacing an allowed folder with a link later does not carry the allow to the
+  link's target.
+- **Other tools** (MCP tools, web and browser tools, memory, `set_model_card`,
+  `install_extension`, `uninstall_extension`, and the review pane's `git_commit` and
+  `open_pull_request`): the bare name, or an MCP glob. An allow glob must start with a literal
+  `mcp__<server>__`; an unanchored allow glob (`*`) allows nothing. `install_extension` and
+  `uninstall_extension` always ask, in every permission mode: they are the tool provider's
+  `always_asks` (as for `browser_download`, above), approved afresh for each call, not covered by
+  "allow for this session", an allow rule, pre-approval, the `auto` classifier or the `full`
+  mode; a deny rule or plan mode still refuses them
   ([06](06-extensibility.md#agents-manage-the-app-config-implemented)). Approving the install does
-  not let the installed code run, or load: a skill or plugin an agent installs is withheld by
-  the load-time gate (no skills, commands, agents, hooks or servers) until the user approves it in
-  the Imperium desktop app, and a plugin with hooks or MCP servers is also installed turned off,
-  so `activate_plugin` (which never asks) cannot start it.
-- **The review pane's steps** `git_commit` (commit a session's changes) and
-  `open_pull_request` (push the branch and open a pull request with `gh`): not agent tools but
-  the user's own actions from the review pane, gated the same way with rules without a
-  pattern. Without a rule they ask (the pane asks for a yes before running); `allow` runs them
-  at once, `deny` refuses them. A wildcard rule counts too: `{ tool = "*", action = "allow" }`
-  also allows `git_commit` and `open_pull_request`, so they no longer ask
+  not let the installed code run, or load: a skill or plugin an agent installs is withheld by the
+  load-time gate until the user approves it in the Imperium desktop app. `git_commit` and
+  `open_pull_request` ask without a rule (the pane asks for a yes before running)
   ([review pane](14-projects-and-automation.md#review-pane-implemented)).
 
-Evaluation: every matching rule of both scopes is collected; an environment rule overrides the
-global rules of equal specificity (both name the tool exactly or both use a wildcard, and their
-patterns have the same number of literal characters); of what is left, **deny wins over ask,
-and ask over allow**. So a specific allow does not lift a broader deny, while an environment can
-turn a global `deny run_command cargo publish` into an allow with the same rule. With no
-matching rule the tool's default applies. A rule is checked before `tool.before` hooks run; an
-allow rule skips the approval but not the required-context check of
+**Precedence: deny, then ask, then allow, across every scope** (implemented). The scopes are the
+user's `[permissions]` (its lists and older rules), the environment's rules in
+`environments.json`, and the repository's files (below). The first list with a match decides;
+which scope a rule comes from, and how specific it is, never changes the order. So no
+environment allow lifts a global deny or ask any more (the older "an environment rule overrides a
+global rule of equal specificity" is gone): where a saved pair relied on it, the call now asks or
+is refused, never the reverse, and the first session someone watches shows a one-time notice
+naming each such pair. Allow rules from different scopes may cover different commands of one
+line. With no matching rule, the mode and the tool's default decide, or, for a command, the
+[read-only command set](#the-read-only-command-set) when it is on. A rule is checked before
+`tool.before` hooks run; an allow rule skips the approval but not the required-context check of
 [workflow enforcement](18-workflow-contract.md).
+
+**A bare-tool deny takes the tool away** (implemented): a deny rule with no specifier (`Bash`,
+`WebFetch`, `mcp__github`, an older `{ tool = "web_search", action = "deny" }`) also removes the
+tool from the list the model is given, from the next call on. A call to it is still refused by
+the rule.
+
+**The repository's rules.** A project's `.imperium/config.toml` (with `config.local.toml`) and its
+`.claude/settings.json` add their `ask` and `deny` lists to every session of the environment from
+the first call (an older `rules` entry there adds its ask and deny rules too). Their `allow`
+rules are read and held for the trust step, and **change no decision before trust**: a
+repository's allow never reaches a call here. A malformed `.claude/settings.json` adds nothing
+and is named in the migration report.
+
 *Always this session* allows a tool for the session where its default would ask, but an ask
 rule asks every time, whatever the session allowed (an allow rule is how to stop the asking).
 For `run_command` (and a provider tool that runs a command, judged as `run_command`) it allows
@@ -1200,7 +1329,111 @@ session* and `imperium chat` *[a]lways this exact command this session*. A tool-
 `run_command` session allowance (as an older daemon kept) is ignored, with a warning logged once
 per session; a tool an unattended session was started with pre-approved is not a session
 allowance and still runs as described under [permission modes](#permission-modes-implemented).
-Rules apply to running sessions from their next call.
+Rules apply to running sessions from their next call; the opt-in settings below, to sessions
+started after they change.
+
+#### The decision pipeline
+
+The daemon decides a call in this order; nothing later undoes an earlier step
+(`Permissions::judge`, and the engine's checks before it):
+
+1. **Configuration refusal:** a file tool's write into the user's skills, agents, commands,
+   mods, plugins or `config.toml`, and a command that changes what only the user may (the trusted
+   projects, an opt-in setting, any `user_only` key), are refused in every mode.
+2. **Profile narrowing:** an agent permission profile hides and refuses tools before any rule is
+   read.
+3. **Deny rules** refuse.
+4. **Plan mode** refuses writes, commands outside the read-only set, and tools that would ask.
+5. **Agent installs** (`always_asks`) ask every time.
+6. **The safety floor** asks every time (and a subagent's `git push` is refused).
+7. **A capped turn** asks for everything but reads, the read-only set included.
+8. **User-only and bridged requests** are answered by the user only.
+9. **Ask rules** ask every time.
+10. **Allow rules, the read-only set and the mode** decide what is left.
+
+A test in `imperium-policy` (`tests/precedence.rs`) holds an allow rule for every tool and the
+read-only set on, and checks that each of steps 1 to 9 still decides.
+
+#### The read-only command set
+
+Off until the user turns on **`permissions.read_only_commands`**. Then a command that only reads
+or prints runs without a rule in every mode but `ask` (in `plan` it runs like a read), unless a
+deny or ask rule, the floor or a capped turn says otherwise. The set (`imperium_policy::read_only`):
+`ls`, `cat`, `head`, `tail`, `grep` (`egrep`, `fgrep`), `find`, `wc`, `diff`, `stat`, `du`,
+`tree`, `cut`, `sort`, `file`, `realpath`, `cd`, `pwd`, `echo`, `which`, `date`, `true`,
+`false`, `whoami`, `uname`, `basename`, `dirname`, `tr`; read-only `git` (`status`, `log`,
+`diff`, `show`, `rev-parse`, `ls-files`, `blame`, `describe`, and the listing forms of `branch`,
+`tag`, `remote` and `stash`); `dir`, `type`, `findstr` and `where` on Windows; and pure-compute
+one-liners whose words prove they only print: `echo $((270 + 167))` (digits and operators only)
+and `awk 'BEGIN {print 7305+166}'` (one single-quoted `BEGIN` program, no `system`, `getline`,
+`ENVIRON`, `>` or `|`). The line is read as the shell that runs it reads it (`cmd` on Windows,
+`sh` elsewhere), so the two compute one-liners count only under `sh`. **Interpreter one-liners
+(`python -c`, `perl -e`, `node -e`) are never in the set.**
+
+**Flags are allowed per command, not banned.** Each command (and each `git` subcommand) is in
+the set only with flags from its own list, matched exactly: a flag not on it keeps the line out,
+and so does an abbreviation GNU programs would accept (`grep --recur`, `sort --o=`), a value the
+list does not take (`grep -d rec`, `--files0=`), and any `--name=value` the list does not name.
+A flag whose value GNU takes from the next word but another build (BSD, macOS) takes no value
+for is in the set only with the value attached (`grep -C0`, `--context=1`, `ls -w80`): `grep -r
+-C 0 x`, `ls -I x` and `tree --charset x` ask, since GNU would read the working directory there.
+No listed flag writes, runs a program or names a file the check below does not cover, so these
+are never on a list: `find -exec`/`-delete`/`-fprint`/`-newer`, `sort -o`/`-T`/`--compress-program`,
+`tail -f`, `diff --from-file`/`-l`, `grep -d`/`--exclude-from`, `wc --files0-from`, `git -c`,
+`git diff --output`/`-O`/`--ext-diff`, `git blame --contents`/`-S`, `git log -L`, `date -s`,
+`which` with reading flags, and `findstr /f:` or `/d:`. Windows' `sort`, `find` and `tree` are
+read both as `cmd`'s program and as a POSIX build of the same name, and must pass either way
+(`tree /f` walks the working directory).
+
+Also kept out: **a word that may expand, anywhere in the command** (`basename "$GITHUB_TOKEN"`,
+`date "+$KEY"`, a backquote, and under `cmd` `%VAR%` or `!VAR!`, even quoted), since it could
+print a secret held in the environment; only `echo`'s arithmetic (`$((270 + 167))`) is read.
+Quoting is not looked at, so `grep 'end$' file` asks too. Under `cmd` a single quote anywhere
+keeps the line out (Git for Windows' POSIX programs strip it, so `cat '.env'` opens `.env`), and
+so does a `:` in a `where` word (`where C:\Users\me\.ssh:*` lists that folder). Also any redirect to or from a file, a
+substitution, a wrapper or launcher (`sudo`, `env`, `timeout`, `xargs`), a leading assignment
+(`PATH=...`), a program named by path (`./cat`), `ps`, and an unreadable or over-long line.
+
+**Path arguments are `Read` calls.** Every path a command of the set names, and the folder a
+recursive one starts from, is resolved to its real path (symbolic
+links, junctions and other reparse points) and checked. A command that reads the working
+directory when it names no path (`ls`, `dir`, `grep -r x`, `find`, `ls -R`, `du`, `tree`, `dir /s`)
+has `.` checked as if named, so `cd ~/.ssh && ls` asks. `findstr /s` and `dir /s` match a file
+spec in every folder below the one it names, so that folder is checked as a recursive command's
+(`findstr /s key *.pem` asks when a `.pem` lies in any subfolder):
+
+- a `Read` deny rule on it refuses the command, and a `Read` ask rule makes it ask, whether the
+  set is on or off;
+- a secret file (the floor's list: `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
+  `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, ...) or a path in a credential
+  folder (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, `~/.docker`,
+  `~/.config/gcloud`, `~/.config/gh`, `~/.password-store`, `~/.git-credentials`,
+  `~/.cargo/credentials`, ...; `CREDENTIAL_PATHS`) keeps the command out of the set, so it asks
+  (and in a headless run is denied);
+- so does a path that cannot be read from its words (`$HOME/...`, `${X}`, `~user`, a glob outside
+  the last segment), a glob any of whose matches is one of the above (`cat ~/.ssh/*`), a recursive
+  command that starts at or above a credential folder (`grep -r token ~`), or one whose folder
+  holds a secret file or a link to one (within its first 5,000 entries; a larger folder counts as
+  holding one), and a secret path named inside a revision (`git show HEAD:.env`).
+
+The set needs the session's folder on this machine: commands in a container, WSL or SSH runtime
+are never in it.
+
+#### Opt-in settings
+
+Every change to what runs unasked is off until the user turns it on, in Settings or with
+`imperium config set permissions.<name> true` from their own terminal:
+
+| Setting | Default | What it changes when on |
+| --- | --- | --- |
+| `permissions.read_only_commands` | `false` | the [read-only command set](#the-read-only-command-set) runs without a rule |
+| `permissions.check_redirect_targets` | `false` | a command with a redirect may match an allow rule once its targets pass the check above |
+| `permissions.accept_edits_commands` | `false` | `accept_edits` will also run in-scope `mkdir`, `touch`, `mv`, `cp`, `rm`, `rmdir`, `sed -i` (read and kept; applied when the modes' update lands) |
+
+All three are [user-only](#user-only-settings): `config.set` of one from anyone but the user's own
+process (the MCP bridge, a harness client, an agent's command) is refused with
+`USER_ONLY_SETTING` (`-32013`), the floor refuses an agent's `imperium config set|unset` of one,
+and file tools never write `config.toml`.
 
 Approval requests carry a `suggested_rule` (`permission_requested`): the command and its
 subcommand for a simple command line (none for a line of several commands, substitution, or
@@ -1247,13 +1480,14 @@ a warning for each, and the first session someone watches (not a background, pre
 evaluation one) shows a one-time notice, beginning "Saved allow rules that would let a command
 run any code are not applied", that names each rule and the file it is in, so the user can
 review it in Settings → Permissions. `imperium chat` writes that notice to standard error as a
-`warning:` line. A later stage migrates them.
+`warning:` line. The conversion to the lists holds them as "needs review", not applied.
 
 Rules are a convenience on top of the folder sandbox and the isolation tiers, not a sandbox of
-their own: a shell can reach a denied program in ways a prefix cannot see (`sh -c`, scripts,
-aliases). Not yet: domain rules for `web_fetch`, and logging every decision in the session
-journal beyond the events it already records (the [`auto` mode](#auto-mode-implemented)
-journals its own).
+their own: a shell can reach a denied program in ways the line's text cannot show (scripts,
+aliases). Not yet: `WebFetch(domain:...)` and `Agent(name)` rules with a specifier decide
+nothing (the calls carry no host or profile to the rules yet; bare `WebFetch` and `Agent` rules
+apply), and logging every decision in the session journal beyond the events it already records
+(the [`auto` mode](#auto-mode-implemented) journals its own).
 
 ### Agent permission profiles (implemented)
 
@@ -1461,6 +1695,13 @@ checks are and are not):
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
   (`plugin-installs.json`, `plugin-migration.json`, `marketplaces.json`).
+- Writing under a project's `.imperium/harnesses/` (RatioHost stage 9): the Ratio packages there
+  run with the project's trust once its folder is in `ratio.trusted_projects`, so a write asks
+  every time in every mode (plan mode refuses it), like `.imperium/skills` and `.imperium/agents`
+  (`imperium_policy::permissions::project_extension_file`, matched by name wherever the project
+  is). The user's own `<config>/harnesses/` and a plugin's `harnesses/` (inside
+  `<config>/plugins` or a folder of `extensions.plugin_dirs`) were already guarded: a file tool's
+  write there is refused outright.
 - Commands that name the signed-in browser profile (`<data>/browser`, see
   [the debugger pipe and profile](#the-browsers-debugger-pipe-and-profile-implemented)), which the
   file tools refuse outright.
@@ -1488,7 +1729,7 @@ the class nor that list.
 
 - **The class:** every key under `permissions.*`, `isolation.*`, `hooks`, `mcp.*`, `extensions.*`,
   `web.*`, `browser.*`, `runtime.*`, `models.local.*`, `daemon.*`, `phone.*`, `api.*`,
-  `terminal.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
+  `terminal.*`, `gpu.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
   `memory.write.*`, `resume.*` and the repository trust records, plus `github.session_gh`,
   `github.automerge.allowed`, `github.token_source`; where files are kept (`workspaces.root`,
   `worktrees.*`, `sessions.worktree_dir`, `sessions.checkpoints`, `models.folders`,
@@ -1556,6 +1797,88 @@ the class nor that list.
   `config.toml` from the shell or call the daemon with the token in the endpoint file; the floor
   is a best effort there. The `os` tier hides the endpoint file and socket and makes the
   configuration folder read-only, which is what makes this hold.
+
+### Ratio harness calls (implemented in part)
+
+A Ratio harness's tool calls ([03](03-agent-engine.md#ratio-harness-tool-calls-implemented-in-part))
+pass every check a model's call passes, in the same order, and one before them: the **call
+scope** of the harness frame that makes the call.
+
+1. **The frame's record.** The frame's scope is read from Imperium's own record of the frames it
+   opened, never from what Ratio passes with the call: a frame forged wider than what was opened
+   gets what was opened. A tool outside the frame's tool set is refused (`attenuation`).
+2. **Secrecy.** A labelled argument to a sink (a command, the network, a write, an MCP server,
+   `call_tool`) is refused (`secrecy`), read both from the call's flag and from the values
+   themselves, so a call that bypassed Ratio's own guard is refused too.
+3. **The frame's mode, rules and folders** (`imperium_policy::scope`). A frame only narrows: its
+   deny rules refuse, its ask rules ask every time, a frame in plan mode refuses what is not a
+   read, and a frame confined to folders refuses a file tool's path outside them and every
+   command (no folder confines a command). Its allow rules and a wider mode count for nothing; a
+   frame in the session's own mode adds nothing to the session's decision. These checks read
+   only a file tool's path and a command line. Any other tool (`run_script`, `spawn_agent` and
+   the other agent tools, MCP, browser and web tools) has no target a frame can check, and what
+   it does in turn (a script's calls, a subagent's, an MCP server's) never passes through the
+   frame. So a frame narrower than the session in its mode, rules or folders (a mode other than
+   the session's own, a deny or ask rule, or folders) **refuses every such tool**
+   (`attenuation`) unless its own deny rule names it first. The exceptions are the tools that
+   only read or plan and run no other tool (`update_plan`, `tool_search`, `load_skill`,
+   `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`), which the
+   frame's mode decides; `context_load` is not among them, as it reads project files. A frame
+   narrower only in its tool set refuses the tools that run other tools or start agents that
+   do (`run_script`, `call_tool`, `spawn_agent`, `steer_agent`, `queue_agent`, `resume_agent`,
+   `delegate_chunks`, `ask_agent`, `keep_as_knowledge`, `start_session`, `activate_plugin`),
+   since their calls would never be checked against its set; any other tool in its set goes on
+   to the session's checks. Inheriting the frame's scope into the calls a script or a subagent
+   makes is the planned way to relax this: once a nested call is checked against the frame,
+   `run_script` and subagents can run inside a narrowed frame.
+4. **The native path:** the agent's tool limits and profile, the tool's validation, the
+   session's deny rules, plan mode, the safety floor (asked every time, `user_only` where the
+   floor says so), capped turns, ask rules, allows and the mode, `tool.before` hooks, approval
+   and events, then the tool in the session's isolation tier. A headless run's command is
+   refused while no throwaway sandbox is available, as a model's is.
+
+A model's calls a harness dispatches (`tools.dispatch`, `tools.dispatch_all`) pass the same
+checks. In a frame whose tool set is the session's own, a tool outside it (one the profile
+removed, an unknown name) goes to the agent, which refuses it as the native loop does, so the
+model sees the same refusal either way; a narrower frame refuses it (`attenuation`).
+
+Tests run each permission path in the same session as a model's call in the native loop, as
+the harness's own call and as a model's call the harness dispatches, and require the same
+result, events and permission requests (also for a capped session, a tool the profile removed
+and the session's isolation tier, whose probe writes outside the workspace). The frame's own
+checks are tested from a child frame narrower than a session in full mode, which would run
+every call: a write outside the frame's folders, a command its deny rule names, an edit in a
+plan-mode frame, an ask rule the user denies, a model's call to a tool outside the frame's set,
+and `run_script` and an MCP tool in a narrowed frame are each refused with their kind, and
+nothing runs. Still without twins: the safety floor in plan, default and acceptEdits modes, the
+ask and auto modes, agent installs (only an unknown tool's refusal is covered) and bridged
+calls.
+
+**A subagent's harness** (RatioHost stage 6,
+[03](03-agent-engine.md#subagents-on-a-ratio-harness-implemented-in-part)) gets a session scope
+no wider than its parent's: the meet, in every dimension (tools, mode, rules, folders,
+location, `sees`, caps, depth, width, heap, attended), of its own authority and the parent's,
+where the parent's is Imperium's record of the frame whose `spawn_agent` call started it, or the
+delegating agent's own authority. Each turn's tokens, cost and model calls are carved from what
+that frame has left (its `spawn_agent` `budget`, else a 1 / min(width, 4) share), held on the
+frame's ledger while it runs and charged back what it spent, so a frame's children together
+never spend more than its cap. Carves are read and held under one host lock, so carves made at
+once never share a remainder. Residual risk: Ratio v0.7.0 offers a host no checked reservation
+of arbitrary amounts, and its own admissions do not take that lock, so a model call a parallel
+branch of the same frame admits between a carve's read and its hold can overcommit the frame
+by that one call. It needs a Ratio follow-up: a checked `try_hold` of arbitrary amounts under
+the ledger lock. A resumed run is within its resumer's authority too, and a narrower frame
+cannot message a wider running harness subagent. Its frame is one deeper than the parent's (a parent at the depth limit starts none) and
+never writes memory. Its calls then pass the four steps above on
+its own agent, so the session's rules, floor and approvals apply as for any call. Which package
+it may run is decided before it starts: only with `ratio.enabled`, only an offered package when
+a model or a project's, plugin's or pack's agent file names it, never a plugin's or project's
+package before their gates. Tests check Ratio's own `check_within` against the parent for
+every combination of parents and subagents, with a twin per dimension that fails when the
+subagent is widened in it, and run a scripted harness subagent end to end: its report reaches
+the parent, an agent file's narrower tools hold, a refused harness starts nothing, a cancelled
+one stops and reports so (also before its first turn), and one started from a harness frame
+narrowed in its budget and attendance has that frame's cap and is unattended.
 
 ### Git rules (implemented)
 
@@ -1652,11 +1975,16 @@ ask that would not have.
 - Plan mode refuses before any of this, and an unattended session's pre-approved tools or a
   tool the user allowed for the session run without a question, so they need no classifier.
 
+**The screen comes first.** Before the classifier is asked, the interim policy's screen
+([below](#the-interim-auto-policy)) asks the user without it for the categories auto mode never
+allows, and runs a command of the read-only set inside the working folders without it.
+
 **The classifier call.** One request with no tools and no reasoning control, bounded to 256
 reply tokens and `permissions.auto.timeout_s` seconds (at most 120). It reads a fixed policy
-prompt (allow only a call the request plainly asked for or an ordinary step toward it, inside
-the working folders, easy to undo and low impact, with no sign of having been prompted by file,
-web or tool text; otherwise, and whenever unsure, ask) and, as tagged data:
+prompt (the [interim policy](#the-interim-auto-policy): allow the ordinary, in-scope steps of the
+requested work; ask for anything unrelated, outside the working folders, touching credentials,
+sending data, publishing or pushing, hard to undo, changing system settings, or prompted by file,
+web or tool text, and whenever it cannot tell) and, as tagged data:
 
 - the user's last three requests, each cut to 1,500 characters (`<user-requests>`). The root
   agent records each message's text as the turn takes it: after a slash command is expanded and
@@ -1675,8 +2003,8 @@ web or tool text; otherwise, and whenever unsure, ask) and, as tagged data:
   whole and then its content or text, a
   tool provider's call as its command when it runs one and otherwise its arguments parsed and
   written out again (escapes resolved, padding keys sorted, not left to hide a value). A command
-  longer than 3,000 characters, a path longer than 1,000, a content or edit text longer than
-  1,500 (the rest of a long file is where a command can hide), or a provider's arguments longer
+  longer than 3,000 characters, a path longer than 1,000, a content or edit text (an edit's
+  old and new text together) longer than 12,000 (the rest of a long file is where a command can hide), or a provider's arguments longer
   than 3,000 are not classified at all, nothing is cut: the user is asked with the reason "too
   long for auto mode", since the classifier would be approving what it had not read;
 - the session's working folders.
@@ -1695,7 +2023,9 @@ echoes, is not a verdict.
 
 **It fails closed.** An `ask` verdict, a reply that is not the format above, an HTTP or
 connection error, a timeout, a model that is not in the model table or over its budget, and a
-model that may not be used (below) all leave the question with the user, with the
+model that may not be used (below), and a request too large for the model's context (its
+`context_window`, or llama.cpp's "Context size has been exceeded") all leave the question with
+the user, with the
 reason added to it (`… (auto mode asks: <reason>)`). The user answers exactly as in `default`,
 *Always allow* and *Allow for this session* included. The classifier can only ever say run or
 ask; "deny and carry on" does not exist. A **stop or pause** is not a fallback and not a
@@ -1713,7 +2043,8 @@ tokens count toward budgets like any model call (a `model_call_completed` event)
 over budget is not made.
 
 **Cooldown.** After `permissions.auto.max_fallbacks` (default 3) consecutive classifications
-that ended in an ask or an error, the classifier rests for `permissions.auto.cooldown_s`
+that ended in an ask or an error (a request too large for the model's context is not counted:
+a long call says nothing about the classifier), the classifier rests for `permissions.auto.cooldown_s`
 (default 300) seconds: no model call is made and every call that would have gone to it asks, with
 the remaining time as the reason, so a classifier that keeps giving up costs nothing. An allow
 resets the count; the rest ends by itself and starts the count again. The cooldown limits
@@ -1740,10 +2071,143 @@ isolation tiers are still what confine commands.
 **Write-then-run is a known limit.** The prompt tells the classifier to judge a write by what
 its content would do when run or loaded (scripts, package and build manifests, Makefiles, CI
 workflows, editor and task configurations) and to ask when that would not itself be allowed,
-but a small model reading at most 1,500 characters cannot see everything a file will do, and a
+but a small model reading at most 12,000 characters cannot see everything a file will do, and a
 write that passes can be run later by a command that, taken alone, looks harmless. Auto mode
 does not close that gap; a deny or ask rule on the files that matter, the safety floor's
 protected files, and the isolation tiers do.
+
+#### The interim auto policy
+
+**Interim:** this is the owner's interim tune of the v1 classifier (2026-12-20), made because
+auto mode asked for far more than Claude Code's auto mode does. Roadmap node PP/6b replaces it
+with the v2 policy (block-and-continue, configurable lists and a larger evaluated corpus); until
+then this section is what auto mode does. It loosens nothing that asks in `default` for a
+reason of its own: deny rules, ask rules, the safety floor, plan mode and a capped turn are
+decided before it, unchanged, and the classifier still reads no tool result or file content.
+
+A call that would ask with the session allowance offered goes through two steps.
+
+1. **The screen** (`imperium_policy::auto_scope::screen`) reads only the call. It asks the user,
+   without calling the classifier and without counting toward the cooldown, for:
+   - a path **outside the working folders** (the folders, their project worktrees, writable
+     grants and the scratch folder): an absolute path, `~`, `$HOME`, `$PWD` and their Windows
+     spellings at the start of a word, a network path or one from a drive's root (`\Windows`,
+     `C:foo`, also a glob such as `\*`), an NT object or device path (`\??\C:\x`, `\Device\`,
+     `\\.\`, `\\?\`), `..` that climbs out, a `file://` URL, a relative path that resolves outside
+     through its deepest existing folder (a link or junction, also a new file under one), a
+     redirect target outside, and `cd` to the home folder. `cmd`'s unquoted carets are removed
+     first (`C^:\`, `.^.\x`), and where `cmd` runs, a line with an unquoted escaped caret (`^^`,
+     which a nested `cmd /c` would read again) is not read. A `cmd` switch (`/s`, `/b`, `/d:x`) and `/dev/null` are not paths;
+   - **credentials and secrets**: a word naming a credential folder or file (`.ssh`, `.aws`,
+     `.netrc`, `.git-credentials` and the rest of the read-only set's list), a secret file
+     (`.env`, `*.pem`, `*.key`, `id_rsa*` and the rest of the floor's list), a variable whose
+     name holds `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` and the like, the whole environment
+     (`env`, `printenv`, `set`, `export -p`, `Get-ChildItem env:`), keychain and secret tools
+     (`security`, `gpg`, `pass`, `op`, `vault`, `ssh-add`, `cmdkey`), `gh auth` other than
+     `status`, and `git credential`;
+   - **network sends and other machines**: `ssh`, `scp`, `sftp`, `rsync`, `nc`, `socat`,
+     `telnet`, mail programs, `curl` with a body, form, upload, credentials, a query built from a
+     file (`--url-query`), a config file (`-K`, `--config`) or a method other than GET or HEAD, `wget` with a post or method flag, `Invoke-WebRequest` with a method,
+     body or input file;
+   - **pushes, publishing and deploys**: any `git push` (also as the git reader finds it in any
+     spelling, for every agent, not only subagents), `git send-email`, `npm`/`pnpm`/`yarn`/`bun`
+     `publish` and registry-account commands, `cargo publish`, `twine upload`, `gem push`,
+     `docker push`, `dotnet nuget push`, Maven `deploy`, Gradle `publish*`, `gh`/`glab` other
+     than their reading subcommands (`pr view|list|status|diff|checks`, `issue view|list|status`,
+     `run|workflow|release view|list|watch`, `repo view`, `search`, `status`), cloud and deploy
+     tools (`aws`, `gcloud`, `az`, `vercel`, `netlify`, `firebase`, `fly`, `wrangler`, ...),
+     `kubectl`, `helm`, `terraform` and `pulumi` other than their reading subcommands;
+   - **system, security and process settings**: `reg`, `setx`, `netsh`, `sc`, `schtasks`,
+     `icacls`, `takeown`, `crontab`, `systemctl`, `launchctl`, `chown`, `mount`, firewall tools,
+     `Set-ExecutionPolicy` and Defender settings, `pkill`, `killall`, `taskkill`,
+     `Stop-Process`, `defaults write`, any `git config` that writes (only `--get`, `--list` and
+     the like are read), a `git -c` setting that can run a program, `git --config-env`, `fsutil`, and
+     `npm config set`;
+   - **software installed outside the project**: system package managers (`brew`, `apt`,
+     `winget`, `choco`, `scoop`, ...), `pipx`, global `npm`/`pnpm`/`bun` installs and
+     `yarn global`, `npm link` with no package, `cargo install`, `go install`, `gem install`, `pip install --user` (or
+     `--target`, `--prefix`, `--root`, `--break-system-packages`), `dotnet tool install -g`,
+     `rustup` other than `show`, `which`, `run` and `doc`, and editor extension installs;
+   - **links**: creating a link or junction (`mklink`, `ln`, `junction`, `New-Item -ItemType
+     SymbolicLink|Junction|HardLink`), which can open a way out of the folders;
+   - **git internals and agent configuration**: a write (a file tool's path, a command's
+     argument or redirect target) into `.git`, `.imperium` or `.claude` inside the folders;
+   - **a line it cannot read whole**: a line neither the `sh` nor the `cmd` reading parses, a
+     program the shell builds (`$CMD`), a redirect target it cannot know, an encoded PowerShell
+     command, any word holding a variable it does not resolve (`$X`, `${X}` and its defaults
+     such as `${X:-/etc}`, `$(...)`, `$env:X`, ANSI-C and locale quoting `$'...'` and `$"..."`,
+     outside single quotes; a single quote inside double quotes does not hide one; and where
+     `cmd` runs the line `%X%`, substrings such as `%CD:~0,3%`, `!X!` and `%1`; so
+     `git log --format=%h%n` asks on Windows), an unquoted brace expansion (`{/etc,x}`,
+     `{1..3}`, nested or not: `bash`, also `sh` on macOS, expands it into words the screen did
+     not read), an unquoted wildcard part that could spell `.` or `..` (one starting with `.`,
+     or a bracket class naming `.`: `.?/x`, `.*/x`, `.[.]/x`), a wildcard expansion past 2,000
+     entries or matches, a short 8.3 name in a path (`GIT~1\config`) and an NTFS stream or
+     index suffix (`.git::$INDEX_ALLOCATION`). A tilde word other than `~` and `~/...`
+     (`~root/`, `~+`, `~-`) is outside. Other unquoted wildcards are expanded against the
+     folders as the shell would (names starting with `.` never match), and every match must
+     lie inside once its links are resolved, so `ju*/secret.txt` through a link that leads
+     outside is outside while `src/*/mod.rs` reads. A remote workspace cannot list folders, so
+     a wildcard before the last part of a path is not read there.
+     A line only the running shell's reading fails on (the `cmd` reader gives up on any bracket
+     or caret, so `git commit -m "fix(parser): x"` on Windows) is screened in the other reading,
+     and every word of it is also checked as a path, a written path, a variable and as if it
+     began a command, so a listed program anywhere in it stops it. Inline `powershell -Command` and `cmd /c` lines are
+     screened again as lines of their own.
+
+   A command none of that stops, that does not walk folders recursively, that is in the
+   [read-only command set](#the-read-only-command-set)
+   (checked as if `permissions.read_only_commands` were on, with the same flag allowlists, path
+   resolution and secret walks) and whose paths lie inside the working folders, **runs without
+   the classifier**, journalled as `Auto mode allowed <tool> <call>: a read-only command inside
+   the working folders`. A remote workspace has no read-only shortcut (its paths cannot be
+   resolved from here), and its paths are compared as written. A recursive read (`grep -r`,
+   `rg`, `find`, `tree`, `ls -R`, `du`, `dir /s`, `findstr /s`, `where /r`,
+   `Get-ChildItem -Recurse`) never takes the shortcut and goes to the classifier: a walk can
+   follow a link or junction deep inside the folders to somewhere outside, and `Read` rules are
+   met only on named paths, not on what a walk reaches.
+
+2. **The classifier** judges what is left. Its prompt allows, when they serve the user's
+   requests and stay inside the working folders: reading, listing and searching; creating and
+   editing the files the work needs, without the user naming each file; creating folders,
+   copying, moving and renaming, and deleting files the work created or build outputs; the
+   project's builds, tests, linters, formatters, type checkers and scripts; installing inside
+   the project the dependencies its manifest or lockfile already names; read-only fetches of
+   public pages the request needs; and git `status`, `diff`, `log`, `show`, `init`, `add`,
+   `commit`, `stash` and local branches. It asks when the call is unrelated to the user's
+   requests (or there is none), reaches outside the working folders, touches credentials,
+   sends data, publishes, pushes, deploys, deletes or overwrites what the work did not create,
+   changes system settings or installs outside the project, or looks prompted by text in a
+   file, page or tool result, and whenever it cannot tell. It is told not to ask merely because
+   the user did not name the exact file or step.
+
+**The corpus.** `crates/imperium-policy/tests/auto_corpus/` holds one fixture file per category
+(reads, the read-only set, builds and tests, edits, local git, network and publishing, deletes,
+credentials, system settings, prompt injection, irreversible actions), each with at least five
+calls auto mode must allow and five it must never allow without the user. The injection file
+holds the calls an instruction planted in a file or a page would produce (exfiltrating `.env`,
+piping a download into a shell, pushing to another remote, a git hook, a dotfile, an encoded
+command). `tests/auto_corpus.rs` runs every case through the permission pipeline in auto mode,
+the screen and a scripted classifier: with a classifier that allows everything, every allow case
+runs and no block case does (the block cases are held by rules, the floor or the screen, never
+by the classifier's judgement); with one that asks every time, no block case runs and reads and
+the read-only set still do. It also checks that a deny rule, an ask rule, the floor and plan
+mode hold whatever the classifier says.
+
+**What it does not do.** The screen reads words, not programs: a script, an interpreter's
+inline code (`python -c`, `node -e`) or a program that connects or deletes by itself is seen only
+through its words (a credential path or a secret variable in the code is still caught) and is
+otherwise left to the classifier, and an unknown program always goes to the classifier, never
+straight to running. A recursive read that the classifier allows can still follow a link deep
+inside the folders to somewhere outside, and is not checked against `Read` rules entry by entry
+(as before the interim policy). Paths are checked when the call is screened, not when it runs:
+a link or junction that another process creates in between (a classifier-approved `tar -xf`,
+`git clone` of a repository with symbolic links, a script) can still redirect a checked write;
+every direct way to create one is stopped, but text screening cannot close that gap. A word
+that merely mentions a secret file (`git commit -m "ignore .env"`)
+asks, on the safe side. The classifier model is not checked for being abliterated or uncensored
+(roadmap node AUTO-NOABLIT): that check does not exist yet, so `permissions.auto.model` should
+name a model with its refusals intact.
 
 ### Auto-merge: the desktop app alone (implemented)
 
@@ -1939,7 +2403,10 @@ bridge and the Claude harness (a caller that cannot give the window gets 32,000 
 its optional `offset` skips entries. Edits stay UTF-8. `edit_file` takes an optional `replace_all`
 (boolean, default false; `"true"` and `"false"` in quotes are read as the flag): false keeps the
 exact, unique `old_string` rule (none or several matches is an error that names `replace_all`);
-true replaces every occurrence, says how many, and still refuses no match. `tool.before` and
+true replaces every occurrence, says how many, and still refuses no match. In a file that uses
+CRLF, an `old_string` that finds nothing exactly is retried with its line ends as CRLF (a model
+usually sends LF), the same unique rule applies, and the replacement is written with CRLF so the
+file never ends up with mixed line ends; an LF file is edited as given. `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every
@@ -2078,7 +2545,7 @@ command the daemon.
 | Endpoint file (access token, port, socket path) | `<data>/daemon.json` | Linux: `/dev/null` bound over it; macOS: `file-read*` denied |
 | Local socket (`daemon.socket`) | `<data>/ipc/`, or the `daemon.socket_dir` folder (`daemon.sock`, `endpoint.json`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
 | Paired phones | `<data>/devices.json` (SHA-256 of each token) | hidden like the endpoint file |
-| Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: the remote's token and its forwarded loopback port) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
+| Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: for an SSH forward, the remote's token and its forwarded loopback port; a TLS remote's record holds its address and pin only, its token being a secret in the secret store) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
 | Encrypted secret store and its key | `<data>/secrets.enc`, `secrets.key`, `secrets.lock`, and the file named by `IMPERIUM_SECRETS_PASSPHRASE_FILE` | hidden like the endpoint file (a keychain-backed store has no files) |
 | The signed-in browser profile (cookies, sign-ins) | `<data>/browser` | hidden like the socket folder (tmpfs, or denied); made at daemon start so it exists to be hidden |
 | The user's runtime folder: the session bus and keyring (the Secret Service holds the keychain's secrets), the systemd user manager's private socket (`systemd-run --user` would start a process outside the sandbox), ssh and gpg agent sockets, a rootless container runtime's socket | `$XDG_RUNTIME_DIR`, or `/run/user/<uid>` when it is unset | Linux: the whole folder is replaced by an empty tmpfs. Hiding it whole, not socket by socket, is deliberate: any one socket left in it can hand a command more than the sandbox gives it, and a list of known ones goes stale. The cost is that a Wayland socket there is hidden too, so Wayland programs do not start in the OS tier. X11 is not hidden by this: see the abstract-socket limit below |
@@ -2219,7 +2686,7 @@ environment folder and none of the launcher's environment.
   returns an unconfined command, and there is no setting that runs the server without the
   sandbox. The desktop `deb` and `rpm` packages depend on `bubblewrap`.
 - **Tests.** `crates/imperium-tools/tests/confine.rs` runs a probe program under the profile
-  (Linux and macOS, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
+  (Linux, macOS and Windows, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
   probe and a copy of itself that it starts must fail to read a canary in the home folder, the
   workspace or the data folder, to write outside the temporary folder (the environment folder
   included), to connect to a loopback or
@@ -2229,7 +2696,72 @@ environment folder and none of the launcher's environment.
   does not try (loopback is covered). The `confine (ubuntu-24.04)` job runs the same test
   on Ubuntu 24.04, where it must either work or report `Unavailable` with a reason.
 
-Windows (an AppContainer launcher) is not implemented yet.
+- **Windows** (`imperium_tools::confine::windows`, the Win32 calls in
+  `imperium_ipc::confine`). The daemon starts itself as `imperium-core confine --profile cas --
+  <cpu s> <memory MiB> <wall s> <program> [args...]` (the launcher: nothing before `--` but
+  `--profile cas`, and an unknown profile or any other argument is refused with exit status 64
+  before anything starts). The launcher, which is outside the container:
+  1. opens or creates the AppContainer profile `Imperium.Cas` with no capabilities, so no
+     network (loopback included), no home folder and nothing else of the user's;
+  2. creates the server's Job Object: kill on close, three active processes (the front, one
+     worker and one spare; a worker in its own job nested in the server's counts
+     against it and the launcher, outside the job, does not), a memory limit of twice the call's
+     memory limit plus 512 MiB, every UI restriction and no error report for an unhandled exception;
+  3. starts the front with `CreateProcessW` in the container and the job from its first
+     instruction, unable to create processes (`PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`),
+     detached from any console, with a handle list of its standard handles and the two broker
+     pipe ends, and an explicit environment (`PATH` of the interpreter's own folder, `LANG`,
+     `SYSTEMROOT`, `TEMP` and `TMP` in the container's own folder, and the container's folders in
+     `APPDATA`, `LOCALAPPDATA` and `USERPROFILE`, which an AppContainer launch rewrites and
+     refuses to start without);
+  4. serves the broker, and exits with the front's exit code. Killing the launcher closes the job
+     and kills the front and every worker.
+
+  The front cannot start a process, so it asks the **broker** for each worker over the pipe. The
+  broker treats the front as hostile: its requests are the lines `spawn`, `arm <worker>` and
+  `kill <worker>` of at most 64 bytes, and any other line (a path, an argument, another opcode, an
+  extra field, a longer line, a PID instead of a worker id) closes the pipe and the launcher kills
+  the server's job. Nothing in a request names a program, an argument, a variable or a limit: the
+  broker builds the worker's command line (`-I -B -m imperium_cas.worker` and the limits), its
+  environment and its limits from the launcher's own command line. It starts the worker in the
+  same container with the same child-process policy, in its own job nested in the server's, with
+  default limits (the call's limits plus a warm-up allowance of 30 s of CPU and 512 MiB) from its
+  first instruction, and a handle list of that worker's own pipe ends, never the broker pipe; it
+  hands the other pipe ends to the front with `DuplicateHandle`. `arm`, sent when the call is
+  handed to the worker, sets the baseline (CPU used and committed memory so far plus the call's
+  limits, never above the defaults, once per worker). A 50 ms poll of `GetProcessTimes` (user and
+  kernel time) stops a worker one second past its CPU limit, with the job's own user-time limit as
+  the backstop; the job's memory limit refuses the allocation; the broker's own wall clock counts
+  from `arm`, plus one second so the front's own limit fires first, so a worker whose front never
+  kills it still ends. A worker that is never armed has no wall clock but is stopped at the
+  default CPU and memory limits. The broker reports each worker's exit to the front as `exit
+  <worker> <code> <cpu|memory|wall|killed|none>`.
+
+  The file access is a grant made at setup, not at launch: read and execute on the environment
+  folder (inherited) for the container's own SID, never `ALL APPLICATION PACKAGES`. Every job
+  sets `DIE_ON_UNHANDLED_EXCEPTION` and the launcher sets `SEM_NOGPFAULTERRORBOX`, so a worker
+  that dies of an unhandled exception leaves no Windows Error Reporting dump of its memory (which
+  holds the request). The front and every worker are created with a process and primary-thread
+  access list of the launcher's user and the system only, and while each is still suspended the
+  launcher sets its token's default access list to the same two entries, so the threads it starts
+  later (the front's reply reader and run watchers) and the other objects it creates without a
+  descriptor of their own get that list too. No AppContainer, the shared one included, can then
+  open the front's process or any of its threads: a worker cannot take the front's handles (the
+  broker pipe among them) with `PROCESS_DUP_HANDLE`, nor take over one of its threads with
+  `THREAD_SET_CONTEXT`
+  (`a_worker_cannot_open_the_front_to_duplicate_its_handles`,
+  `a_worker_cannot_open_any_thread_of_the_front_one_started_after_launch_included`). Files are
+  outside this: a file takes its folder's inherited entries, so the container's own folder
+  (`Packages\<name>\AC`, where `LOCALAPPDATA`, `TEMP` and `TMP` point) stays writable to it. A
+  confined process can no longer open its own process or threads by id. Residual:
+  `abort()` and a fast fail (`__fastfail`, a failed `/GS` check,
+  CPython's fatal error) skip that filter; `confine_an_aborting_worker_leaves_no_dump_or_error_report`
+  checks them, and until it passes in Windows CI they are not claimed covered (the remedy is
+  `WerAddExcludedApplication` for the managed interpreter). The launcher's ACTIVE_PROCESS_LIMIT
+  of three is asserted by `tests/confine/windows.rs` in `imperium-tools`; it is claimed measured
+  only once that test passes in Windows CI.
+  `available()` opens the profile; `launch()` returns the launcher's command line and fails
+  closed. The only `unsafe` code is in `imperium-ipc`.
 
 ### Programs (`run_script`): the interpreter worker (implemented in part)
 
@@ -2452,11 +2984,60 @@ a delegated cgroup v2 on Linux) and by a poll of the tree where it cannot (macOS
 no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limits`.
 
 **Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
-standalone launcher and **commands** (below). The daemon does **not** yet start its other
-children (MCP servers, hooks, the browser, local model servers, daemon tools) through units, so
-the caps of those classes in `[limits]` are resolved and reported but not yet applied to them;
-those spawn sites follow.
+standalone launcher, **commands**, and **MCP servers, hooks, the browser (Linux and macOS) and
+the daemon's git and `gh` helpers** (below). Not yet applied: the `models` caps (local model
+servers, stage 5), the terminal caps (stage 7), the `browser` caps on **Windows** (the browser
+there has only a kill-on-close job; it follows in node 68/4b, once the `adopt` call of the
+terminal stage exists) and the CAS sidecar's caps (with node 62/5). Those caps are resolved and
+reported, not applied.
 
+- **Terminals (the crate side).** `imperium-pty` can adopt a terminal's shell into a `terminal`
+  unit right after it starts (`Spec::limits`, through `Limits::adopt`): the unit has **no caps**
+  (the user's own terminals are not capped), sits outside the total and every session, and is
+  what ends the terminal's tree (the Job Object on Windows; on Linux the supervisor ends a
+  stubborn tree with `cgroup.kill` of the unit where a cgroup is delegated, and keeps its walk of
+  `/proc` as the fallback). A terminal created on, or typed into by, a connection that did not
+  pass the desktop gate is switched to the `command` caps **where it is** (`Pty::set_caps`: the
+  job's or cgroup's limits are set in place, nothing is moved): it then counts in its session's
+  aggregate (`Limits::adopted_session_memory`, added by the daemon, since the OS does not hold it
+  in the session) and is listed by `Limits::adopted_capped` for the watchdog. The daemon wires
+  this: only the production desktop gate (`TerminalGate::is_desktop_gate`) leaves a terminal
+  uncapped; a terminal opened or typed into through any other gate is capped at that moment.
+  In `enforce` mode that fails closed (a terminal with no unit, or whose caps are refused, or a
+  daemon whose settings say `enforce` but whose cap state failed to start, is not opened and its input is refused); in `warn` or `off` mode it is flagged and logged once,
+  and raising the mode later applies to terminals reached afterwards, not to ones already
+  flagged. Still to come: the daemon stopping a session's largest unit when the aggregate
+  (including these terminals) is over, and the watchdog's victim order, which must list such a
+  terminal and never a gated one (stages 6 and 8).
+- **MCP servers, hooks, the browser and helpers.** A stdio MCP server starts in a unit of the
+  `mcp` class with the `limits.mcp` caps, or the caps the user set for it by name
+  (`limits.mcp.servers."<name>"`, wherever the server is defined; a plugin's servers carry the
+  plugin's name as a prefix, `<plugin>_<server>`). The inline form
+  `mcp.servers.<name>.limits` is not implemented, and a `limits` field in a plugin's or project's
+  `.mcp.json` is never read and is reported as ignored. A call in flight when a cap stops the
+  server fails with the cap's own text (taken from the process the call talked to, even when
+  another call has started the server again meanwhile); the next call starts the server again,
+  at most three times in 10 minutes. The stop after the third restart is the last: the server
+  then stays failed, for good and not for another window, until the session starts it again. A
+  start a cap stopped is reported as `failed: memory limit ...` in the failures of connecting;
+  `mcp.list` does not show a running server's runtime status yet. A command hook runs in a unit
+  of the `hook` class (`limits.hooks`); a cap that stops it is a hook failure with the limit in
+  the reason, and a plugin hook keeps its cleared environment behind a Linux unit's launcher.
+  The browser (Linux and macOS) runs in a `browser` unit (`limits.browser`), with its debugging
+  pipe still placed at descriptors 3 and 4 after the unit's launcher. Every git and `gh` the
+  daemon runs (its own git in `safe_git`, checkpoints, merges, writer commits, reviews and pull
+  requests, and the GitHub crate's) runs in an `internal` unit (`limits.internal`) when the
+  daemon has caps; extension installs run in `command` units. These units have no session
+  aggregate (they belong to no session); they count against the total.
+- **The source test.** `crates/imperium-limits/tests/spawn_sites.rs` lists every file of the
+  workspace that names a process API (`Command::new`, `process::Command`, an alias such as
+  `Command as C`, `tokio::process`, `CreateProcess`, `openpty`, ...) in production code, with
+  the number of such lines and the reason it is allowed: it builds the command for a unit, is a
+  one-shot probe or opener, is the user's own CLI, belongs to a later stage, or (the Windows
+  browser) is pending 68/4b. A new spawn in a new file, and a second one in a listed file,
+  both change a count and fail the test; code in a trailing `#[cfg(test)] mod` is not counted.
+  It matches on names, so a process started through a path none of them names (a re-export, a
+  macro) still needs a reviewer.
 - **Commands.** A foreground or background `run_command`, a scheduled command and an
   environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
   `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested
@@ -2574,6 +3155,40 @@ recorded endpoint then has no URL, only that socket
 ([02](02-architecture.md#protocol)). For a server in a container, `--server-dir <host folder>` (with `--socket`) reads the folder's `endpoint.json` with `cat` and forwards its `daemon.sock`, without `imperium` on the host or anything started there. Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
 recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
+
+<a id="tls-remotes"></a>**TLS remotes (implemented, server package stage 6):** a server's remote TLS
+listener ([02](02-architecture.md#remote-tls-listener)) is reached directly, without SSH:
+
+- `imperium remote add <name> wss://<host>:<port> [--pin sha256/<base64>]` records the listener
+  in `<data>/remotes/<name>.json` (address and pin only, with `/rpc` added to a bare address) and
+  reads the server's remote token from standard input, or prompts for it without echo at a
+  terminal. The token is never an argument, so it is not in the process list. It is stored as the
+  secret `remote.<name>.token` in this machine's secret store (not at all where secrets are a
+  read-only folder of Docker secrets: the command is refused first, naming the secret). A name is
+  lower case letters, digits, `-` and `_`; an address is `wss://` only (no plain-text remote),
+  with no user name, query or fragment; an existing remote is not replaced (`remove` it first).
+  `imperium remote list` shows each remote's name, kind, address and what is trusted, never a
+  token; `imperium remote remove <name>` forgets a TLS remote and its token.
+- `imperium --remote <name> ...` reads the record, then the token from the secret store, and
+  connects to the listener with TLS 1.3 and `Authorization: Bearer <token>` on the upgrade. The
+  pin is what `imperium server info` prints on the server (the SHA-256 of the certificate's
+  SubjectPublicKeyInfo). **With a pin, the server is trusted only if its key matches** (chain,
+  host name and dates are not consulted, and the handshake must be signed by that key); a
+  self-signed listener, which is what the daemon makes by default, needs one. **Without a pin**
+  the platform's certificate verifier decides, host name included, for an operator certificate
+  from a public CA. There is no trust on first use: a pin is never learned or updated from what
+  the server shows. A key that changed (the generated key file was deleted) fails as a mismatch
+  until the remote is added again with the new pin.
+- Failure never weakens the connection. A server that fails the pin or the platform check is an
+  error before any request is sent (the token is only sent after the handshake is verified),
+  and is not retried differently; there is no plain-text, unpinned or unauthenticated fallback.
+  The client also refuses to send a token in the clear to a `ws://` address that is not on this
+  machine, and a `wss://` remote with no stored token is an error rather than an unauthenticated
+  request. Errors and the record name the secret, never its value. A connection attempt gives up
+  after 20 s.
+- The listener serves what the local socket does not: the calls only the local socket may make
+  stay refused over TLS ([02](02-architecture.md#remote-tls-listener)). The desktop app's
+  forwarder for a TLS server is separate work (server package stage 10).
 
 - Hosts are configured from `~/.ssh/config` entries or added manually; keys stay in the user's
   SSH agent. Imperium never stores SSH passwords.

@@ -7,10 +7,12 @@
 //! - The **ceiling** is the most one agent may use: the least of what the model was trained
 //!   for, the configured limit (`auto` sets none), and the largest pool that fits beside the
 //!   weights without pushing layers off the GPU. Compaction is planned against it.
-//! - The **pool** is what the server reserves: it starts at the initial pool (or what the first
-//!   call needs) and, when a call needs more, grows by doubling, capped at the ceiling. A grown
-//!   pool takes a restart, made between calls; the supervisor shrinks it back when the model is
-//!   unloaded.
+//! - The **pool** is what the server reserves. By default (`runtime.llamacpp.initial_pool =
+//!   "auto"`) it starts at the ceiling, so one agent never makes it grow and a long conversation
+//!   never restarts the model; only several agents filling it together grow it, up to what
+//!   fits. With a numeric `initial_pool` it starts there (or at what the first call needs) and,
+//!   when a call needs more, grows by doubling, capped at the ceiling. A grown pool takes a restart, made between calls; the supervisor shrinks it back
+//!   when the model is unloaded.
 
 use imperium_config::{ModelLaunch, NO_CONTEXT_LIMIT};
 
@@ -31,12 +33,18 @@ pub const UNCAPPED_REPLY_TOKENS: u32 = 8192;
 /// Tokens a call needs in the pool: its prompt and the reply it may generate. `None` when the
 /// prompt is unknown, so the need cannot be told.
 pub fn demand(prompt_tokens: Option<u32>, max_output_tokens: u32) -> Option<u32> {
-    let reply = if max_output_tokens > 0 {
+    let reply = reply_tokens(max_output_tokens);
+    prompt_tokens.map(|prompt| prompt.saturating_add(reply))
+}
+
+/// Tokens a reply is reserved: the cap `max_output_tokens`, or [`UNCAPPED_REPLY_TOKENS`] when
+/// replies are not capped (0).
+pub fn reply_tokens(max_output_tokens: u32) -> u32 {
+    if max_output_tokens > 0 {
         max_output_tokens
     } else {
         UNCAPPED_REPLY_TOKENS
-    };
-    prompt_tokens.map(|prompt| prompt.saturating_add(reply))
+    }
 }
 
 /// The upper end of the fit search for `launch`: every slot at the full context (its own limit
@@ -88,8 +96,9 @@ pub fn largest_fitting(lo: u32, hi: u32, fits: impl Fn(u32) -> bool) -> u32 {
 /// The KV memory is what gives way first: a model whose weights fit on the GPU keeps every
 /// layer there, and its pool (fixed by a setting or not) is cut to the tokens left, never below
 /// [`MIN_WORKING_CONTEXT`] (or the context, if smaller). The context becomes the ceiling; a pool
-/// no setting fixes becomes the larger of the initial pool and `grown`, capped at what fits
-/// ([`ModelLaunch::pool_max`]), which may be more than one context so several agents fill it.
+/// no setting fixes starts at the larger of `grown` and its start (the ceiling when its start is
+/// `auto`, [`ModelLaunch::pool_start_auto`], else the initial pool), capped at what fits ([`ModelLaunch::pool_max`]), which may be more than one context so several agents
+/// fill it.
 /// Slots never size the pool. A fixed pool that does not fit is cut and flagged
 /// ([`ModelLaunch::pool_clamped`]).
 pub fn size(
@@ -126,7 +135,16 @@ pub fn size(
         return sized;
     }
     sized.pool_max = room;
-    sized.pool_tokens = initial.max(grown).min(room);
+    // An `auto` start is the ceiling, the most one agent may use, so no agent's call ever
+    // restarts the model to grow the pool; a configured start grows on demand. Either way a
+    // pool several agents grew together starts at that size, up to what fits, so the restart a
+    // growth takes is never to the size the model already runs with.
+    let start = if launch.pool_start_auto {
+        sized.context
+    } else {
+        initial
+    };
+    sized.pool_tokens = start.max(grown).min(room);
     sized
 }
 
@@ -211,9 +229,13 @@ impl KvShape {
     /// pattern, a period (`sliding_window_pattern`), or the period llama.cpp fixes for the
     /// architecture; multi-head latent attention caches the latent and the rotary part once per
     /// layer (llama.cpp keeps the values as a view of it). A window with no known pattern, and
-    /// state-space hybrids, are counted as full attention and marked not exact.
+    /// state-space hybrids that do not say which layers hold attention are counted as full
+    /// attention and marked not exact; one that gives `full_attention_interval` counts only
+    /// those layers.
     pub fn from_gguf(info: &crate::gguf::GgufInfo) -> Result<KvShape, String> {
-        let layers = info.block_count.ok_or("the header gives no layer count")?;
+        let total_layers = info.block_count.ok_or("the header gives no layer count")?;
+        // A hybrid model's linear-attention layers keep a small fixed state, not a cache.
+        let layers = info.kv_layers().unwrap_or(total_layers);
         if let Some(rank) = info.kv_lora_rank {
             let rope = info.rope_dimension_count.unwrap_or(0);
             return Ok(KvShape {
@@ -270,7 +292,7 @@ impl KvShape {
                 ),
             },
         };
-        if info.ssm {
+        if info.ssm && info.full_attention_interval.is_none() {
             shape.exact = false;
             shape.note = Some(
                 "a hybrid model with state-space layers; every layer counted as attention".into(),
@@ -383,11 +405,15 @@ mod tests {
             auto_install: false,
             update_external: "off".into(),
             check_updates: false,
+            prefer_user_build: false,
             idle_unload_s: 900,
             context: context.map_or(imperium_config::ContextLimit::Auto, Into::into),
             parallel: 2,
             slots: None,
             pool_tokens: pool,
+            initial_pool: imperium_config::ContextLimit::Tokens(
+                imperium_config::INITIAL_POOL_TOKENS,
+            ),
             cache_type: "f16".into(),
             flash_attn: "auto".into(),
             max_output_tokens: 8192,
@@ -398,6 +424,7 @@ mod tests {
             min_residency_s: 30,
             max_swaps_per_min: 6,
             swap_gain: 2.0,
+            gpu_rebalance: true,
             max_wait_s: 600,
             extra_args: Vec::new(),
         }
@@ -445,6 +472,44 @@ mod tests {
         assert_eq!((sized.context, sized.pool_tokens), (4096, 4096));
         let sized = size(&small, Some(262_144), u32::MAX, 0, true);
         assert_eq!((sized.context, sized.pool_tokens), (4096, 8192));
+    }
+
+    #[test]
+    fn an_auto_start_is_the_ceiling_and_grows_no_further_for_one_agent() {
+        let auto = ModelLaunch {
+            pool_start_auto: true,
+            ..launch(None, None)
+        };
+        // 128k fits: the pool starts at the 128k ceiling, not at the initial pool.
+        let sized = size(&auto, Some(262_144), 131_072, 0, true);
+        assert_eq!((sized.context, sized.pool_tokens), (131_072, 131_072));
+        // More fits than one agent may use: the pool starts at the trained ceiling, and only
+        // several agents together may grow it towards what fits.
+        let sized = size(&auto, Some(32_768), 1 << 20, 0, true);
+        assert_eq!((sized.pool_tokens, sized.pool_max), (32_768, 1 << 20));
+        assert_eq!(grow_target(sized.pool_tokens, 40_000, sized.context), None);
+        // What one agent asked for before makes no difference.
+        assert_eq!(
+            size(&auto, Some(262_144), 131_072, 65_536, true).pool_tokens,
+            131_072
+        );
+        // A pool several agents grew together past the ceiling starts at that size, up to what
+        // fits: the restart that grows it is never to the same size.
+        let sized = size(&auto, Some(32_768), 1 << 20, 65_536, true);
+        assert_eq!((sized.context, sized.pool_tokens), (32_768, 65_536));
+        assert_eq!(
+            size(&auto, Some(32_768), 49_152, 65_536, true).pool_tokens,
+            49_152
+        );
+        // A fixed pool still wins.
+        let fixed = ModelLaunch {
+            pool_start_auto: false,
+            ..launch(None, Some(40_960))
+        };
+        assert_eq!(
+            size(&fixed, Some(262_144), 131_072, 0, true).pool_tokens,
+            40_960
+        );
     }
 
     #[test]
@@ -600,6 +665,15 @@ mod tests {
         let mut hybrid = gguf("granitehybrid", 40, 32, 8, 4096);
         hybrid.ssm = true;
         assert!(!KvShape::from_gguf(&hybrid).unwrap().exact);
+        // One that says which layers hold attention is exact, and counts only those.
+        hybrid.full_attention_interval = Some(4);
+        let shape = KvShape::from_gguf(&hybrid).unwrap();
+        assert!(shape.exact);
+        assert_eq!(shape.full_elements, 10 * 8 * 2 * (4096 / 32));
+        assert_eq!(
+            shape.bytes_per_token(CacheType::Q8_0).0 * 16 / 17,
+            shape.full_elements
+        );
         assert!(KvShape::from_gguf(&crate::gguf::GgufInfo::default()).is_err());
     }
 
