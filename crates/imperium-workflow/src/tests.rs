@@ -741,6 +741,35 @@ fn stubs_are_served_as_their_skill_or_its_section() {
 }
 
 #[test]
+fn served_links_skip_code_and_resume_after_the_matching_fence() {
+    let pack = pack_dir();
+    let project = project();
+    let examples = concat!(
+        "````markdown\n",
+        "```\n",
+        "[Short fence](../guides/git-usage.md)\n",
+        "~~~~\n",
+        "[Mismatched fence](../guides/git-usage.md)\n",
+        "````\n",
+    );
+    let source = format!(
+        "Use `[label]` then [Guide](../guides/git-usage.md) ![Logo](logo.png).\n\
+         {examples}[After](../guides/git-usage.md)\n"
+    );
+    write(pack.path(), "workflows/example.md", &source);
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+    let name = &index.packs()[0].name;
+    let served = index.load(&format!("{name}:workflows/example.md")).unwrap();
+    assert_eq!(
+        served,
+        format!(
+            "Use `[label]` then [Guide]({name}:guides/git-usage.md) ![Logo](logo.png).\n\
+             {examples}[After]({name}:guides/git-usage.md)\n"
+        )
+    );
+}
+
+#[test]
 fn plugin_root_placeholders_become_pack_references() {
     let project = project();
     // A loader that leaves the placeholder as written.
@@ -1018,7 +1047,10 @@ fn claude_lane_is_withheld_from_every_role_and_import_path() {
         assert!(refs.contains(&"sample:mixed.md#shared"), "{role}: {refs:?}");
         assert!(refs.contains(&"skill:test:demo"), "{role}: {refs:?}");
         let host = index.load_as(role, "sample:IMPERIUM.md").unwrap();
-        assert!(host.contains("[Shared guide](skill:test:demo#shared)"), "{host}");
+        assert!(
+            host.contains("[Shared guide](skill:test:demo#shared)"),
+            "{host}"
+        );
         assert!(
             host.contains("[Hidden guide](skill:test:demo#descendant)"),
             "{host}"
@@ -1117,7 +1149,10 @@ fn lane_classification_follows_registered_files_through_project_references() {
             ] {
                 let reference = format!("{prefix}{path}");
                 assert!(
-                    matches!(index.load_as(role, &reference), Err(LoadError::ClaudeOnly(_))),
+                    matches!(
+                        index.load_as(role, &reference),
+                        Err(LoadError::ClaudeOnly(_))
+                    ),
                     "{role}: {reference}"
                 );
             }
@@ -1154,9 +1189,16 @@ fn nested_pack_owns_its_files_through_every_reference() {
     );
     write(&inner, "AGENTS.md", "# Inner\n");
     write(&inner, "IMPERIUM.md", "# Inner host\n@guide.md\n");
-    write(&inner, "CLAUDE.md", "# Hidden host\n\n## Details\nsecret rules\n");
+    write(
+        &inner,
+        "CLAUDE.md",
+        "# Hidden host\n\n## Details\nsecret rules\n",
+    );
     write(&inner, "guide.md", "# Inner guide\n");
     write(&inner, "private.md", "# Private\n\nRole: root\n");
+    let definition = "[Guide](../guide.md)";
+    let agent = inner.join("agents/profile.md");
+    write(&inner, "agents/profile.md", definition);
 
     let outer = Pack::load(&outer).unwrap();
     let inner = Pack::load(&inner).unwrap();
@@ -1165,6 +1207,17 @@ fn nested_pack_owns_its_files_through_every_reference() {
         vec![inner.clone(), outer.clone()],
     ] {
         let index = ContextIndex::new(packs, project.path());
+        assert_eq!(
+            index.serve_pack_agent(&agent, definition).unwrap(),
+            "[Guide](inner:guide.md)"
+        );
+        let withheld = index
+            .serve_pack_agent(&inner.root.join("CLAUDE.md"), "# Hidden host")
+            .unwrap_err();
+        assert!(withheld.contains(lane::CLAUDE_ONLY), "{withheld}");
+        let unowned = index.serve_pack_agent(&project.path().join("AGENTS.md"), definition);
+        assert!(unowned.is_err());
+
         for role in ["root", "leaf", "critic"] {
             for prefix in ["inner:", "outer:nested/", "project:outer/nested/"] {
                 for host in ["CLAUDE.md", "CLAUDE.md#details"] {
@@ -1203,6 +1256,11 @@ fn nested_pack_owns_its_files_through_every_reference() {
         vec![conflicting, inner, outer],
     ] {
         let index = ContextIndex::new(packs, project.path());
+        let ambiguous = index.serve_pack_agent(&agent, definition).unwrap_err();
+        assert!(
+            ambiguous.contains("has ambiguous workflow pack ownership"),
+            "{ambiguous}"
+        );
         for reference in [
             "inner:IMPERIUM.md",
             "conflicting:IMPERIUM.md",

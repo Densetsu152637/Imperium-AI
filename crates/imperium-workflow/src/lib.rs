@@ -495,17 +495,17 @@ impl ContextIndex {
         }
     }
 
-    /// Renders the relative links in a pack agent definition against its original file.
+    /// Serves a pack agent definition as a leaf, resolving links against its original file.
+    ///
+    /// Returns an error if the file lacks a unique registered owner or is withheld from leaves.
     pub fn serve_pack_agent(&self, path: &Path, definition: &str) -> Result<String, String> {
-        for pack in &self.packs {
-            if let Some(relative) = pack_relative(&pack.root, path) {
-                if lane::claude_file(definition) {
-                    return Err(lane::CLAUDE_ONLY.into());
-                }
-                return Ok(serve(pack, "leaf", &relative, definition));
-            }
-        }
-        Err("agent definition is outside its workflow pack".into())
+        let outside_pack = "agent definition is outside its workflow pack";
+        let file = std::fs::canonicalize(path).map_err(|_| outside_pack)?;
+        let (pack, relative) = self
+            .registered_owner(&file)
+            .map_err(|err| err.to_string())?
+            .ok_or(outside_pack)?;
+        serve_instruction(pack, "leaf", &relative, definition)
     }
 
     /// Filters an instruction file when it belongs to a registered workflow pack.
@@ -517,8 +517,9 @@ impl ContextIndex {
         text: &str,
     ) -> Result<String, String> {
         if let Ok(file) = std::fs::canonicalize(path)
-            && let Some((pack, relative)) =
-                self.registered_owner(&file).map_err(|err| err.to_string())?
+            && let Some((pack, relative)) = self
+                .registered_owner(&file)
+                .map_err(|err| err.to_string())?
         {
             return serve_instruction(pack, role, &relative, text);
         }
@@ -678,20 +679,18 @@ impl ContextIndex {
                 .filter(|name| *name != path)
                 .map(|name| root.join(name))
                 .collect();
-            let filter = |imported: &Path, text: &str| {
-                match self
-                    .registered_owner(imported)
-                    .map_err(|err| err.to_string())?
-                {
-                    Some((owner, base)) => serve_instruction(owner, role, &base, text),
-                    None if pack.is_some() && role != ROOT && text::root_file(text) => {
-                        Err("it is for the root agent only".into())
-                    }
-                    None if pack.is_some() && role != ROOT => {
-                        Ok(text::redact(text, text::root_section))
-                    }
-                    None => Ok(text.to_string()),
+            let filter = |imported: &Path, text: &str| match self
+                .registered_owner(imported)
+                .map_err(|err| err.to_string())?
+            {
+                Some((owner, base)) => serve_instruction(owner, role, &base, text),
+                None if pack.is_some() && role != ROOT && text::root_file(text) => {
+                    Err("it is for the root agent only".into())
                 }
+                None if pack.is_some() && role != ROOT => {
+                    Ok(text::redact(text, text::root_section))
+                }
+                None => Ok(text.to_string()),
             };
             let mut allowed = vec![root.clone()];
             if pack.is_none() {
@@ -852,14 +851,6 @@ impl ContextIndex {
         };
         Some(serve(pack, role, &key, &text))
     }
-}
-
-/// `file`'s path inside `root`, `/`-separated, as the folder names it; `None` when it is not
-/// there.
-fn pack_relative(root: &Path, file: &Path) -> Option<String> {
-    let file = std::fs::canonicalize(file).ok()?;
-    let root = std::fs::canonicalize(root).ok()?;
-    Some(slashed(file.strip_prefix(root).ok()?))
 }
 
 /// A relative path's names joined with `/`.
