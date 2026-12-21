@@ -59,13 +59,21 @@ async fn answer(mut socket: WebSocket, created: Value, requests: Requests) {
                 "protocol": PROTOCOL_VERSION,
                 "server": false,
             }),
-            "harnesses.list" => json!({"select": "consul", "profiles": []}),
+            "harnesses.list" => json!({
+                "enabled": true,
+                "select": "consul",
+                "profiles": [{
+                    "name": "consul", "description": "Consul", "harness": "ratio:consul",
+                    "origin": "builtin", "settings": [],
+                }],
+                "packages": [],
+            }),
             "session.create" => created.clone(),
             "session.subscribe" => json!({"history": []}),
             "session.send" => json!({"id": "test-message"}),
             "session.list" => json!({"sessions": []}),
-            "environments.list" => json!({"environments": []}),
-            "session.control" => json!({}),
+            "environments.list" => json!({"environments": [], "git": []}),
+            "session.control" => json!({"model": null, "context": null}),
             _ => Value::Null,
         };
         let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
@@ -82,7 +90,7 @@ async fn answer(mut socket: WebSocket, created: Value, requests: Requests) {
 fn created_session(dir: &str) -> Value {
     json!({
         "session_id": SESSION_ID, "model": "test-model", "environment_id": "test-environment",
-        "folders": [dir], "isolation": "none", "worktrees": [],
+        "folders": [dir], "isolation": "none", "worktrees": [], "warnings": [],
     })
 }
 
@@ -199,7 +207,12 @@ async fn unconfirmed_mcp_start_archives_without_dispatching_the_prompt() {
         ("folders", Some(json!([folder(&other)]))),
         ("folders", Some(json!([dir, folder(&other)]))),
         ("worktrees", None),
-        ("worktrees", Some(json!([{"path": dir}]))),
+        (
+            "worktrees",
+            Some(json!([{
+                "folder": dir, "path": folder(&other), "branch": "imperium/test", "repo": dir,
+            }])),
+        ),
     ] {
         let mut created = created_session(&dir);
         created["permission_envelope_id"] = json!(ENVELOPE_ID);
@@ -237,23 +250,21 @@ async fn ordinary_mcp_start_still_requests_caller_authority_and_sends_a_prompt()
     let (endpoint, requests) = mock_daemon(created).await;
     let mut harness = initialized(Harness::start(&endpoint).await).await;
 
-    let reply = start_session(
-        &mut harness,
-        json!({"project_dir": dir, "profile": "native", "prompt": PROMPT}),
-    )
-    .await;
+    let reply = start_session(&mut harness, json!({"project_dir": dir, "prompt": PROMPT})).await;
     let started = tool_json(&reply);
     assert_eq!(started["session_id"], SESSION_ID);
+    assert_eq!(started["profile"], "consul");
     assert!(started.get("permission_envelope_id").is_none(), "{started}");
     assert!(!reply.to_string().contains(CALLER_KEY), "{reply}");
 
     {
         let calls = requests.lock().unwrap();
+        assert_eq!(calls.first().unwrap()["method"], "harnesses.list");
         assert_eq!(
             create_params(&calls),
             &json!({
                 "project_dir": dir, "temporary_environment": true, "caller_key": true,
-                "harness": "native", "release_on_idle": true,
+                "release_on_idle": true,
             })
         );
         assert!(
