@@ -179,8 +179,11 @@ impl Tree for Folder<'_> {
     }
 
     fn is_contained_file(&self, path: &str) -> bool {
-        let file = self.0.join(path);
-        crate::pack_relative(self.0, &file).is_some() && file.is_file()
+        let Ok(root) = std::fs::canonicalize(self.0) else {
+            return false;
+        };
+        std::fs::canonicalize(self.0.join(path))
+            .is_ok_and(|file| file.starts_with(&root) && file.is_file())
     }
 
     fn children(&self, dir: &str) -> Vec<String> {
