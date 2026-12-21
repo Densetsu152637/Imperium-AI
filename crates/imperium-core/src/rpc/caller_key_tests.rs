@@ -376,32 +376,197 @@ async fn a_branch_does_not_accept_the_parents_key() {
     assert!(!again.caller_key_matches(&branch, &key));
 }
 
+pub(super) const ENVELOPED_FILE: &str = "release-notes.md";
+pub(super) const UNLISTED_FILE: &str = "unlisted.md";
+pub(super) const NOTE_CONTENTS: &str = "A synthetic release note.\n";
+
+/// As in the daemon's agent configuration tests, emit one tool call per model request.
+pub(super) async fn envelope_model() -> (String, tokio::task::JoinHandle<()>) {
+    let router = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            let done = body["messages"]
+                .as_array()
+                .expect("the model request has messages")
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .count();
+            let delta = match [ENVELOPED_FILE, UNLISTED_FILE].get(done) {
+                Some(path) => json!({"tool_calls": [{
+                    "index": 0,
+                    "id": format!("write-{done}"),
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json!({"path": path, "content": NOTE_CONTENTS}).to_string()
+                    }
+                }]}),
+                None => json!({"content": "Done."}),
+            };
+            let chunk = json!({"choices": [{"delta": delta}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, task)
+}
+
+pub(super) async fn verify_envelope_turn(connection: &mut Connection, subscription: Subscription) {
+    let Subscription {
+        session_id,
+        mut events,
+    } = subscription;
+    outcome(&connection.handle_text(&request(
+        9,
+        SessionSend::NAME,
+        json!({"session_id": session_id, "text": "Write the two test notes."}),
+    )))
+    .expect("the turn starts");
+
+    let mut prompts = Vec::new();
+    let mut writes = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            match events.recv().await.expect("a session event").event {
+                SessionEvent::PermissionRequested {
+                    request_id,
+                    tool,
+                    summary,
+                    ..
+                } => {
+                    prompts.push((tool, summary));
+                    outcome(&connection.handle_text(&request(
+                        10,
+                        SessionRespond::NAME,
+                        json!({
+                            "session_id": session_id,
+                            "request_id": request_id,
+                            "decision": "deny"
+                        }),
+                    )))
+                    .expect("the permission request is denied");
+                }
+                SessionEvent::ToolFinished { tool, ok, .. }
+                    if tool.as_deref() == Some("write_file") =>
+                {
+                    writes.push(ok);
+                }
+                SessionEvent::TurnCompleted { .. } => break,
+                SessionEvent::TurnFailed { message } => panic!("the turn failed: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the scripted turn finishes");
+
+    assert_eq!(writes, [true, false]);
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    let (tool, summary) = &prompts[0];
+    assert_eq!(tool, "write_file");
+    assert!(summary.contains(UNLISTED_FILE), "{summary}");
+}
+
+pub(super) fn envelope_daemon(home: &std::path::Path, url: &str) -> Arc<DaemonState> {
+    let paths = Paths::under(home);
+    let config = format!(
+        "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{url}\"\n\
+         [workflow]\nenabled = false\n[memory]\nenabled = false\n[permissions]\nmode = \"default\""
+    );
+    let settings = Config::from_layers([
+        Layer::defaults(),
+        Layer::new(
+            imperium_config::Source::User(paths.user_config_file()),
+            config.parse().unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap();
+    DaemonState::with_secrets(paths, settings, None, Arc::new(MemorySecrets::new()))
+}
+
+pub(super) fn verify_envelope_journal(home: &std::path::Path, id: &str, envelope_id: &str) {
+    let journal = Paths::under(home)
+        .data_dir()
+        .join("sessions")
+        .join(format!("{id}.jsonl"));
+    let approval = format!("Permission envelope {envelope_id} approved write_file");
+    assert!(
+        imperium_engine::journal_events(&journal).iter().any(|event| {
+            matches!(&event.event, SessionEvent::Notice { message } if message == &approval)
+        }),
+        "missing approval in the session journal: {approval}"
+    );
+}
 
 #[tokio::test]
 async fn a_permission_envelope_requires_a_trusted_creator_and_stays_with_one_session() {
-    let daemon = daemon(false);
+    let (url, model) = envelope_model().await;
+    let home = tempfile::tempdir().unwrap();
+    let state = envelope_daemon(home.path(), &url);
     let folder = tempfile::tempdir().unwrap();
-    let mut creator =
-        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
-    let mut loopback = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    let mut creator = handshaken(Connection::new(Arc::clone(&state)).as_desktop_app_for_tests());
+    let mut loopback = handshaken(Connection::new(Arc::clone(&state)));
     let request_with_envelope = request(
         8,
         SessionCreate::NAME,
         json!({
             "project_dir": folder.path(),
             "permission_envelope": {
-                "paths": ["release-notes.md"],
+                "paths": [ENVELOPED_FILE],
                 "expires_at_ms": imperium_api::time::unix_ms() + 60_000
             }
         }),
     );
     assert!(refused(&loopback.handle_text(&request_with_envelope)).contains("local socket"));
-    let created = outcome(&creator.handle_text(&request_with_envelope)).unwrap();
+    let handled = creator.handle_text(&request_with_envelope);
+    let created = outcome(&handled).unwrap();
     let id = created["session_id"].as_str().unwrap();
-    assert_eq!(created["permission_envelope_id"], format!("{id}:envelope"));
-    assert!(daemon.state.session(id).unwrap().has_permission_envelope());
+    let envelope_id = created["permission_envelope_id"].as_str().unwrap();
+    assert_eq!(envelope_id, format!("{id}:envelope"));
+
+    verify_envelope_turn(&mut creator, handled.subscription.unwrap()).await;
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join(ENVELOPED_FILE)).unwrap(),
+        NOTE_CONTENTS
+    );
+    assert!(!folder.path().join(UNLISTED_FILE).try_exists().unwrap());
+    verify_envelope_journal(home.path(), id, envelope_id);
 
     let separate = create(&mut creator, folder.path());
-    let id = separate["session_id"].as_str().unwrap();
-    assert!(!daemon.state.session(id).unwrap().has_permission_envelope());
+    let separate_id = separate["session_id"].as_str().unwrap();
+    assert!(!state.session(separate_id).unwrap().has_permission_envelope());
+    let branch = state
+        .branch(&SessionBranchParams {
+            session_id: id.into(),
+            at: None,
+            title: None,
+            worktree: false,
+        })
+        .expect("the session is branched");
+    assert_ne!(branch.session_id, id);
+    assert!(
+        !state
+            .session(&branch.session_id)
+            .unwrap()
+            .has_permission_envelope()
+    );
+    assert!(state.session(id).unwrap().has_permission_envelope());
+
+    drop((creator, loopback, state));
+    let again = envelope_daemon(home.path(), &url);
+    assert!(again.resume_sessions() >= 1);
+    assert!(
+        !again
+            .session(id)
+            .expect("the parent resumed")
+            .has_permission_envelope()
+    );
+
+    model.abort();
+    let _ = model.await;
 }
