@@ -41,6 +41,10 @@ workspace = true
 name = "held_exec"
 harness = false
 
+[[test]]
+name = "unit_ledger"
+harness = false
+
 [dev-dependencies]
 axum = "0.8.9"
 imperium-engine = { path = "../imperium-engine" }

@@ -284,7 +284,7 @@ impl ProcessSpeechLauncher {
         // Written down beside the language-model servers, so a daemon that dies without
         // stopping it does not leave it running: the next one's startup sweep ends it.
         if let (Some(pid), Some(logs)) = (child.id(), spec.log.parent()) {
-            crate::ledger::record(logs, pid);
+            crate::ledger::record(logs, pid, child.started());
         }
         let root = format!("http://127.0.0.1:{port}");
         let ready = tokio::time::timeout(

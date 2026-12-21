@@ -482,6 +482,14 @@ impl Process {
         }
     }
 
+    /// How it was started, for [`crate::ledger::record`].
+    pub(crate) fn started(&self) -> crate::ledger::Started {
+        match &self.kind {
+            ProcessKind::Plain(_) => crate::ledger::Started::Directly,
+            ProcessKind::Unit(_) => crate::ledger::Started::InUnit,
+        }
+    }
+
     /// How the process ended, once it has; `None` while it runs or when the OS cannot say.
     pub(crate) fn exit(&mut self) -> Option<String> {
         match &mut self.kind {

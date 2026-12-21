@@ -378,7 +378,7 @@ impl ProcessLauncher {
         }
         // Written down so a daemon that dies without stopping it does not leave it running.
         if let Some(pid) = child.id() {
-            crate::ledger::record(&self.logs, pid);
+            crate::ledger::record(&self.logs, pid, child.started());
         }
         // From here on the container is ours to remove: by `stop`, on a failed start, or when
         // this future is dropped (a cancelled start) or the server is.
