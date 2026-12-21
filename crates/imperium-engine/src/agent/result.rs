@@ -90,8 +90,8 @@ fn reprompt(problem: &str) -> String {
 }
 
 /// Reads the result from the subagent's final reply, asking for it again (at most twice) while
-/// it is broken, or missing when `required`. Returns the parsed result, or `None` after a
-/// notice when it never came. `outcome` ends as the last turn's reply, with every turn's usage.
+/// it is broken, or missing when `required`. An explicit invalid reference ends settlement
+/// as a failed outcome. `outcome` keeps the final report and every turn's usage.
 pub(super) async fn settle(
     agent: &mut Agent,
     outcome: &mut TurnOutcome,
@@ -99,6 +99,15 @@ pub(super) async fn settle(
 ) -> Option<SubagentResult> {
     let mut asked = 0;
     loop {
+        // Doctrine's explicit invalid hand-back takes precedence over inline JSON.
+        if !outcome.paused && outcome.text.trim().starts_with("INVALID RESULT ") {
+            outcome.ok = false;
+            outcome.unfinished = false;
+            agent.emit(SessionEvent::Notice {
+                message: format!("{} marked its report reference invalid", agent.id),
+            });
+            return None;
+        }
         let problem = match extract_report(agent, &outcome.text).await {
             Extracted::Valid(result) => {
                 let result = with_real_task_id(agent, *result);
