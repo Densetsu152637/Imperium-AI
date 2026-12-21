@@ -15,7 +15,8 @@ pub(super) fn load(dir: &str) -> Result<Pack, String> {
     if !is_local_absolute(&root) || !root.is_dir() {
         return Err(invalid());
     }
-    Pack::load_local_checked(&root).map_err(|error| format!("invalid workflow pack {dir:?}: {error}"))
+    Pack::load_local_checked(&root)
+        .map_err(|error| format!("invalid workflow pack {dir:?}: {error}"))
 }
 
 fn is_local_absolute(path: &Path) -> bool {

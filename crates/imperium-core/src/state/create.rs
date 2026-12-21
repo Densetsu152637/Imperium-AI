@@ -742,9 +742,10 @@ impl DaemonState {
                 .set_filter(Arc::new(move |name| profile.allows_plugin(name)));
         }
         let (context, personality) = if let Some(eval) = &eval {
-            let context = eval.workflow_pack.as_ref().map(|pack| {
-                Arc::new(ContextIndex::pack_only(project_dir_path, pack.clone()))
-            });
+            let context = eval
+                .workflow_pack
+                .as_ref()
+                .map(|pack| Arc::new(ContextIndex::pack_only(project_dir_path, pack.clone())));
             (context, None)
         } else {
             (
@@ -772,9 +773,8 @@ impl DaemonState {
                     .agent(name)
                     .cloned()
                 };
-                let agent = agent.ok_or_else(|| {
-                    CreateError::Runtime(format!("no agent file named {name:?}"))
-                })?;
+                let agent = agent
+                    .ok_or_else(|| CreateError::Runtime(format!("no agent file named {name:?}")))?;
                 Some(agent)
             }
             None => None,
@@ -828,12 +828,9 @@ impl DaemonState {
         let file_roots = crate::files::roots_of(&workspace, &options.worktrees);
         let files_remote = !local;
         // Evaluations return delegated reports inline, including with a workflow pack.
-        let report_inbox = context
-            .as_ref()
-            .filter(|_| eval.is_none())
-            .and_then(|_| {
-                crate::report_inbox::ScratchInbox::registered(self.me.clone(), &id, &file_roots)
-            });
+        let report_inbox = context.as_ref().filter(|_| eval.is_none()).and_then(|_| {
+            crate::report_inbox::ScratchInbox::registered(self.me.clone(), &id, &file_roots)
+        });
         if resume {
             // A resumed session keeps its pin and its title.
             let meta = std::fs::read_to_string(self.meta_path(&id))

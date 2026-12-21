@@ -703,7 +703,12 @@ mod tests {
     fn reports_require_utf8_text() {
         let mut utf8 = b"\xef\xbb\xbfvalid".as_slice();
         assert_eq!(read_report_body(&mut utf8).unwrap().unwrap(), "valid");
-        for invalid in [b"\xffbad".as_slice(), b"\xff\xfeh\0", b"binary\0", b"GIF89a"] {
+        for invalid in [
+            b"\xffbad".as_slice(),
+            b"\xff\xfeh\0",
+            b"binary\0",
+            b"GIF89a",
+        ] {
             let mut source = invalid;
             assert!(read_report_body(&mut source).unwrap().is_err());
         }

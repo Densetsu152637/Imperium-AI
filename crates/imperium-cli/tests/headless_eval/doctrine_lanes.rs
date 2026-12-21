@@ -106,7 +106,9 @@ fn assert_journal(journal: &Path) {
         let AgentEvent { agent_id, event } = serde_json::from_str(line).unwrap();
         match event {
             SessionEvent::ContextLoaded { references }
-                if references.iter().any(|reference| reference == HOST_REFERENCE) =>
+                if references
+                    .iter()
+                    .any(|reference| reference == HOST_REFERENCE) =>
             {
                 loaded.insert(agent_id);
             }
@@ -224,7 +226,8 @@ async fn explicit_workflow_pack_runs_native_and_aedile_leaves() {
     assert_eq!(outcome.code, 0, "{:#}", outcome.json);
     assert_eq!(
         outcome.json["exit_reason"], "completed",
-        "{:#}", outcome.json
+        "{:#}",
+        outcome.json
     );
     assert_journal(&journal);
     let requests = seen.lock().unwrap();

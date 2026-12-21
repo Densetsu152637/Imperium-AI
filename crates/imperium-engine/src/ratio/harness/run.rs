@@ -257,12 +257,7 @@ fn tape_mode(harness: &Harness) -> Option<TapeMode> {
 
 /// Runs one turn of `harness` for the message `text` (or, for a subagent with a task, its
 /// `@task` entry).
-pub(crate) async fn run(
-    harness: &Harness,
-    side: AgentSide,
-    text: &str,
-    index: i64,
-) -> HarnessRun {
+pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i64) -> HarnessRun {
     let spent = Arc::new(Spent {
         total: Mutex::default(),
         calls: std::sync::atomic::AtomicU64::new(0),
