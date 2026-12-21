@@ -139,6 +139,7 @@ async fn run(script: Arc<Script>, loop_guard: LoopGuardConfig) -> Seen {
                 local: false,
                 structured: ratio::host::Structured::None,
                 logprobs: false,
+                thinking_cap: false,
             },
             watch: None,
             keys: Keys::derive(&[7; 32]),
