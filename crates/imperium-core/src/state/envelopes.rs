@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use imperium_api::time::unix_ms;
 use imperium_engine::validate_permission_envelope;
-use imperium_protocol::methods::{EnvironmentRuntime, PermissionEnvelope};
+use imperium_protocol::methods::PermissionEnvelope;
 use imperium_tools::Workspace;
 
 use super::{CreateError, DaemonState, SessionOptions};
@@ -109,7 +109,7 @@ pub(super) fn check_envelope_workspace(
     let Some(root) = options.permission_envelope_root.as_deref() else {
         return Ok(());
     };
-    if options.runtime != EnvironmentRuntime::Local
+    if options.runtime.is_remote()
         || options.resume_id.is_some()
         || options.worktree
         || !options.worktrees.is_empty()
@@ -134,6 +134,8 @@ mod tests {
     use std::thread;
 
     use imperium_config::{Config, Layer, Paths};
+    use imperium_protocol::methods::EnvironmentRuntime;
+    use imperium_tools::Sandbox;
     use tempfile::tempdir;
 
     use super::*;
@@ -288,6 +290,39 @@ mod tests {
                 .prepare_permission_envelope(canonical.to_str().unwrap(), approval())
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_local_container_keeps_the_approved_workspace() {
+        let project = tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let image = "test-image".to_string();
+        let workspace = Workspace::new(&root)
+            .unwrap()
+            .with_sandbox(Sandbox::Container {
+                runtime: "docker".into(),
+                image: image.clone(),
+                network: false,
+            });
+        let local = SessionOptions {
+            runtime: EnvironmentRuntime::Docker {
+                image: image.clone(),
+                container: None,
+            },
+            permission_envelope: Some(approval()),
+            permission_envelope_root: Some(root),
+            ..SessionOptions::default()
+        };
+        assert!(check_envelope_workspace(&local, &workspace).is_ok());
+
+        let remote = SessionOptions {
+            runtime: EnvironmentRuntime::Docker {
+                image,
+                container: Some("running-container".into()),
+            },
+            ..local
+        };
+        assert!(check_envelope_workspace(&remote, &workspace).is_err());
     }
 
     #[test]
