@@ -167,6 +167,7 @@ pub(crate) fn settings() -> LlamaCppSettings {
         cache_type: "f16".into(),
         slots: None,
         pool_tokens: None,
+        initial_pool: imperium_config::ContextLimit::Tokens(imperium_config::INITIAL_POOL_TOKENS),
         flash_attn: "auto".into(),
         max_output_tokens: 256,
         models: BTreeMap::new(),

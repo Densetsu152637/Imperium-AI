@@ -18,6 +18,7 @@ mod dereference;
 mod model_call;
 mod prompt;
 mod ratio_events;
+mod ratio_loop;
 mod ratio_run;
 mod run;
 mod steering;
@@ -25,5 +26,6 @@ mod support;
 mod tool_round;
 
 use model_call::Called;
+pub(crate) use ratio_loop::{RatioLoopWatch, turn_token};
 use support::thinking_finished;
 pub(super) use support::{Streamed, TurnCost, add_cost, add_usage, maybe_signalled, signalled};

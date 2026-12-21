@@ -27,7 +27,7 @@ export interface WindowActions {
 function makeAttempt({ client, setBusy, setError }: WindowState) {
   return async <T,>(work: (client: DaemonClient) => Promise<T>): Promise<T | null> => {
     if (!client) {
-      setError("Not connected to imperium-core.");
+      setError("Imperium Core is not connected.");
       return null;
     }
     setBusy(true);

@@ -46,6 +46,7 @@ fn narrow() -> Scope {
     scope.attended = false;
     scope.memory_writes = false;
     scope.context = Context::Fresh;
+    scope.commitments = Default::default();
     scope
 }
 
@@ -104,16 +105,23 @@ fn a_subagents_scope_is_never_wider_than_its_parents() {
 /// above would catch a scope that let one through.
 #[test]
 fn a_child_widened_in_any_dimension_fails_the_check() {
+    use ::ratio::interp::commitments::KeySet;
+
     let parent = narrow();
     let child = subagent_scope(&parent, &Scope::session()).unwrap();
     type Widen = fn(&mut Scope);
-    let widenings: [(Dimension, Widen); 11] = [
+
+    let widenings: [(Dimension, Widen); 13] = [
         (Dimension::Tools, |s| s.tools = ToolSet::all()),
         (Dimension::Mode, |s| s.mode = Mode::Full),
         (Dimension::Rules, |s| s.rules.deny.clear()),
         (Dimension::Paths, |s| s.paths = Paths::Any),
         (Dimension::Location, |s| s.location = Location::Any),
         (Dimension::Sees, |s| s.sees = Sees::ALL),
+        (Dimension::Sees, |s| s.commitments.reads = KeySet::All),
+        (Dimension::Commitments, |s| {
+            s.commitments.writes = KeySet::All
+        }),
         (Dimension::Depth, |s| s.depth -= 1),
         (Dimension::Width, |s| s.width += 1),
         (Dimension::Heap, |s| s.heap = None),
@@ -175,6 +183,7 @@ fn model_call() -> ::ratio::frame::ModelCall {
             local: true,
             structured: Structured::None,
             logprobs: false,
+            thinking_cap: false,
         },
         min_reply: 1,
     }

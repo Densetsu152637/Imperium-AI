@@ -724,6 +724,8 @@ fn loaded_entry(
         launch,
         stale,
         growing: false,
+        growing_since: None,
+        no_growth_until: None,
         squeezed: boot.squeezed,
         promoting: false,
         crashed: false,

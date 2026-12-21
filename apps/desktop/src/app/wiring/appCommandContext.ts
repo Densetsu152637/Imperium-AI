@@ -21,6 +21,8 @@ export type CommandCtx = {
   workspace: WorkspaceActions;
   panels: PanelSet;
   openPanel: (id: string) => void;
+  /** Goes to the first approval waiting, or says none is (the Approvals shortcut's action). */
+  goToApprovals: () => void;
   startTour: () => void;
 };
 
@@ -72,6 +74,7 @@ export const commandListings = (ctx: CommandCtx) => {
     localModels: data.localModels?.models ?? [],
     modelMarks: settings.modelMarks,
     panels: panelRows(ctx),
+    approvalsWaiting: data.approvals.length,
     settingsSections: SETTINGS_SECTIONS,
     theme: resolvedTheme(settings.theme),
     canCheckUpdates: !!updates,
@@ -105,7 +108,7 @@ const sessionHandlers = ({ state, actions, workspace }: CommandCtx) => {
 };
 
 /** What the window, panel and settings commands run. */
-const windowHandlers = ({ state, openPanel, startTour }: CommandCtx) => {
+const windowHandlers = ({ state, openPanel, goToApprovals, startTour }: CommandCtx) => {
   const { layout, updates } = state;
   const { settings, updateSettings } = state.settingsModel;
   const { setSettingsRequest, setShowSettings, setShowConnectors, setShowPlugins, setModelDialog, openLocalModels, setShowModelBrowser } = state.overlays;
@@ -120,6 +123,7 @@ const windowHandlers = ({ state, openPanel, startTour }: CommandCtx) => {
     openLocalModels,
     openModelBrowser: () => setShowModelBrowser(true),
     openPanel,
+    goToApprovals,
     closePanel: layout.closePanel,
     detachPanel: layout.detach,
     dockPanel: layout.dock,

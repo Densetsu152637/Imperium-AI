@@ -31,6 +31,7 @@ export type Accent =
   | "violet"
   | "indigo"
   | "blue"
+  | "sky"
   | "silver";
 /** Days between automatic update checks. */
 export type UpdateInterval = 1 | 7 | 28;
@@ -228,6 +229,7 @@ export const ACCENTS: Record<Accent, { label: string; base: string }> = {
   violet: { label: "Violet", base: "#9b7cf0" },
   indigo: { label: "Indigo", base: "#6f7bea" },
   blue: { label: "Blue", base: "#3d8fe0" },
+  sky: { label: "Sky", base: "#38bdf8" },
   silver: { label: "Silver", base: "#b9b3a7" },
 };
 

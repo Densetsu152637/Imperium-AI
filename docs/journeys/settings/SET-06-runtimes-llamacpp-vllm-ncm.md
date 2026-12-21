@@ -17,7 +17,7 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 Effects to confirm
 
 - `runtime.llamacpp.backend`/`custom_path`/`find_existing`/`auto_install`/`update_external`/`check_updates`/`prefer_user_build`: see MOD-03 for the card they drive; change here and re-check the card.
-- `runtime.llamacpp.context`, `parallel`, `cache_type`, `idle_unload_s`, `gpu_rebalance`, `ram_headroom_mb`, `extra_args`: change, restart the daemon, load a model (MOD-02 Test) and read the effective values in the model configuration dialog (MOD-04) and `imperium models config`.
+- `runtime.llamacpp.context`, `initial_pool`, `parallel`, `cache_type`, `idle_unload_s`, `gpu_rebalance`, `ram_headroom_mb`, `extra_args`: change, restart the daemon, load a model (MOD-02 Test) and read the effective values in the model configuration dialog (MOD-04) and `imperium models config`.
 - `runtime.vllm.*`: `command`, `version`, `docker_image`, `wsl_distro`, `max_gpu_memory_utilization`, `extra_args` take effect at the next `imperium runtime vllm setup` or serve.
 - `runtime.ncm.*`: `custom_path` is set with `imperium runtime ncm use <path>`, `device`, `context`, `extra_args`.
 
@@ -28,7 +28,8 @@ Settings in this journey
 | `runtime.llamacpp.backend` | llama.cpp backend | select | auto, cpu, vulkan, cuda12, cuda13, rocm, metal | user only |
 | `runtime.llamacpp.custom_path` | Custom llama-server | text (typed path, no picker) | Your own llama-server executable, used instead of an installed runtime for models loaded from then on. | user only |
 | `runtime.llamacpp.find_existing` | Use a llama-server found here | toggle | With no runtime installed and no custom llama-server, use one already on this computer (on PATH or in a llama.cpp build in your home folder) that starts and supports the flags Imperium passes. | user only |
-| `runtime.llamacpp.context` | Max context per agent | text | Most tokens one agent may use on a local model: auto (what the model was trained for, capped to what fits in memory) or a number of tokens. The KV cache starts small and grows on demand up to it. | user only |
+| `runtime.llamacpp.context` | Max context per agent | text | Most tokens one agent may use on a local model: auto (what the model was trained for, capped to what fits in memory) or a number of tokens. | user only |
+| `runtime.llamacpp.initial_pool` | Starting KV pool | text | Tokens of KV cache a local model starts with when no pool size is fixed: auto (the most one agent may use, as Max context per agent sets it, so a long conversation never restarts the model to grow it) or a number of tokens to start at and grow from on demand, which restarts the model between calls. | user only |
 | `runtime.llamacpp.auto_install` | Offer to download llama.cpp | toggle | With no usable llama-server (or only a CPU build on a machine with a GPU), offer llama.cpp's official build for this computer the first time a local model is needed. It is only offered: nothing is downloaded until you approve it, in Local models or with imperium runtime install. | user only |
 | `runtime.llamacpp.update_external` | Update a package-manager llama.cpp | select | off, ask, auto | user only |
 | `runtime.llamacpp.check_updates` | Check for llama.cpp updates | toggle | Look for a newer llama.cpp release at most once a day (a small request to GitHub, only while local models are on) and show it as an available update. A check downloads nothing; updating always asks first. | user only |

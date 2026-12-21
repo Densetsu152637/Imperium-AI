@@ -250,7 +250,7 @@
 }
 
 .usage-chart rect {
-  fill: var(--accent);
+  fill: var(--accent-strong);
 }
 
 .usage-chart rect:hover {

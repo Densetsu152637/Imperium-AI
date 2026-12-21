@@ -49,7 +49,7 @@ button.small {
 
 .chip[aria-pressed="true"] {
   background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  border-color: color-mix(in srgb, var(--accent-strong) 45%, transparent);
   color: var(--text);
 }
 

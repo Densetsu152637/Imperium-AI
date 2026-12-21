@@ -30,6 +30,7 @@ fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRunti
         },
         structured,
         logprobs,
+        thinking_cap: false,
         prices: model.pricing.as_ref().map(|p| ::ratio::frame::Prices {
             input: micros(p.input_usd_per_mtok),
             output: micros(p.output_usd_per_mtok),
@@ -311,6 +312,7 @@ pub(crate) async fn run(
     config.info = side.info.clone();
     config.plan = side.plan.clone();
     config.preamble = side.preamble.clone();
+    config.safe_points = side.safe_points.clone();
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),

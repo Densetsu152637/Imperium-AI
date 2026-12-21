@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { attachToSession, callAsUser, callGated, turnCallerFor, withAttachedDaemon } from "../src/daemon/userCall.ts";
+import { NEEDS_DESKTOP, NOT_CONNECTED, attachToSession, callAsUser, callGated, makeUserCaller, refusedOutsideApp, turnCallerFor, withAttachedDaemon } from "../src/daemon/userCall.ts";
 
 test("inside the app a settings call goes through the native command, not the daemon connection", async () => {
   const sent: Array<[string, Record<string, unknown>]> = [];
@@ -185,4 +185,69 @@ test("a gated call for another daemon goes to that daemon; its other refusals st
   const refused = routes("imperium-core returned error -32005: refused");
   await assert.rejects(async () => callGated(refused.client, "models.unload", { model: "m" }, refused.bridge, "launch-token"));
   assert.deepEqual(refused.webview, []);
+});
+
+test("outside the app the user's caller makes the call on the window's own client", async () => {
+  const direct: Array<[string, unknown]> = [];
+  const caller = makeUserCaller(
+    () => ({ inside: false, invoke: async () => assert.fail("no native bridge outside the app") }),
+    () => "launch-token",
+    () => ({
+      call: async <Result,>(method: string, params?: unknown) => {
+        direct.push([method, params]);
+        return { saved: true } as Result;
+      },
+    }),
+  );
+  const result = await caller.call<{ saved: boolean }>("budgets.set", { limits: [] });
+  assert.deepEqual(direct, [["budgets.set", { limits: [] }]]);
+  assert.equal(result.saved, true);
+});
+
+test("outside the app a call the daemon keeps for the desktop app says to open the app, not a raw error", async () => {
+  const refuse = (error: Error) =>
+    makeUserCaller(
+      () => ({ inside: false, invoke: async () => assert.fail("no native bridge outside the app") }),
+      () => "launch-token",
+      () => ({ call: async () => Promise.reject(error) }),
+    );
+  const forbidden = Object.assign(new Error("only a process of your own on the local socket may change the budgets"), { code: -32005 });
+  const userOnly = Object.assign(new Error("this changes what the daemon launches"), { code: -32013 });
+  for (const error of [forbidden, userOnly]) {
+    await assert.rejects(refuse(error).call("config.set", {}), (thrown: Error) => {
+      assert.equal(thrown.message, NEEDS_DESKTOP);
+      assert.doesNotMatch(thrown.message, /invoke|-320/);
+      return true;
+    });
+  }
+  // Any other failure reaches the caller unchanged.
+  const other = Object.assign(new Error("budget limit must be positive"), { code: -32602 });
+  await assert.rejects(refuse(other).call("budgets.set", {}), /budget limit must be positive/);
+  assert.equal(refusedOutsideApp(other), false);
+});
+
+test("outside the app with no daemon attached the user's caller says so and sends nothing", async () => {
+  const caller = makeUserCaller(
+    () => ({ inside: false, invoke: async () => assert.fail("no native bridge outside the app") }),
+    () => null,
+    () => null,
+  );
+  await assert.rejects(caller.call("session.respond", {}), (thrown: Error) => thrown.message === NOT_CONNECTED);
+});
+
+test("inside the app the user's caller still goes through the native command", async () => {
+  const sent: string[] = [];
+  const caller = makeUserCaller(
+    () => ({
+      inside: true,
+      invoke: async (command, args) => {
+        sent.push(`${command}:${String(args.method)}:${String(args.daemon)}`);
+        return { ok: true };
+      },
+    }),
+    () => "launch-token",
+    () => ({ call: async () => assert.fail("the webview's client is not used inside the app") }),
+  );
+  await caller.call("session.respond", { decision: "allow" });
+  assert.deepEqual(sent, ["runtime_user_call:session.respond:launch-token"]);
 });
