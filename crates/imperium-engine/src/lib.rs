@@ -31,6 +31,7 @@ pub mod ratio;
 #[cfg(feature = "testing")]
 mod read_gate;
 mod replay;
+mod report_inbox;
 mod review;
 mod runtime;
 mod sampling_summary;
@@ -77,7 +78,9 @@ pub use queue::QueueError;
 pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 #[cfg(feature = "testing")]
 pub use read_gate::ReadGate;
+mod report_inbox;
 pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
+pub use report_inbox::{ReportInbox, ReportRead};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
 pub use runtime::ModelRuntime;
 pub use scope_store::{inherit_scopes, scopes_dir};

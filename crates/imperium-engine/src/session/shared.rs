@@ -102,6 +102,7 @@ pub(crate) struct Shared {
     pub knowledge: crate::knowledge::Knowledge,
     /// Answers subagents from recordings (an evaluation harness), when set.
     pub replay: Option<Arc<dyn crate::SubagentReplay>>,
+    pub report_inbox: Option<Arc<dyn crate::ReportInbox>>,
     /// The Ratio harness the root agent's turns run, when set; replaced only between turns
     /// (`Session::set_harness`).
     pub ratio_harness: Mutex<Option<Arc<crate::ratio::Harness>>>,

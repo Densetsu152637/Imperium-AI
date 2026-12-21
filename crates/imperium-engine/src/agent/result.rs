@@ -1,7 +1,9 @@
 //! A subagent's structured result: reading the `doctrine-result/1` block its final message may
 //! end with, asking again when the block is broken, and how the report carries it.
 
-use imperium_protocol::subagent_result::{self, Extracted, SCHEMA_ID, SubagentResult};
+use imperium_protocol::subagent_result::{
+    self, Extracted, ReportReference, SCHEMA_ID, SubagentResult,
+};
 
 use super::*;
 
@@ -23,7 +25,50 @@ const MAX_APPENDED_BYTES: usize = 16 * 1024;
 /// Whether the text that started a subagent's work asks for the structured result by name. Only
 /// then is a missing block asked for again; a broken block is always asked for again.
 pub(super) fn requested(text: &str) -> bool {
-    text.contains(SCHEMA_ID)
+    text.contains(SCHEMA_ID) || text.contains("doctrine-ref/1")
+}
+
+/// Names the session's results area only for native work that requests a Doctrine result.
+pub(super) fn inbox_guidance(agent: &Agent) -> Option<String> {
+    let inbox = agent.shared.report_inbox.as_ref()?;
+    if agent.ratio.is_some() || agent.workspace.scratch().is_none() {
+        return None;
+    }
+    let directory = imperium_tools::plain_path(inbox.path());
+    Some(format!(
+        "Your Doctrine report inbox is {directory}. Write the result file directly in this \
+         folder ({}.rN.md, with N starting at 1). Return its doctrine-ref/1 line with the absolute \
+         path, or the inline result if you cannot write the file.",
+        agent.id
+    ))
+}
+
+async fn extract_report(agent: &Agent, text: &str) -> Extracted {
+    let inline = subagent_result::extract(text);
+    if inline != Extracted::Absent {
+        return inline;
+    }
+    let pointer = match ReportReference::parse(text) {
+        Ok(Some(pointer)) => pointer,
+        Ok(None) => return inline,
+        Err(why) => return Extracted::Invalid(why),
+    };
+    let result = async {
+        let inbox = agent
+            .shared
+            .report_inbox
+            .as_ref()
+            .ok_or("this session has no report inbox")?;
+        let path = imperium_tools::plain_path(inbox.path());
+        let name = pointer.file_name(std::path::Path::new(&path), &agent.id)?;
+        let report = inbox.read(name).await?;
+        pointer.validate(&report)
+    }
+    .await;
+    match result {
+        Ok(result) => Extracted::Valid(Box::new(result)),
+        Err(why) => Extracted::Invalid(why),
+    }
 }
 
 /// The valid result a finished message ends with, without asking for anything.
@@ -54,7 +99,7 @@ pub(super) async fn settle(
 ) -> Option<SubagentResult> {
     let mut asked = 0;
     loop {
-        let problem = match subagent_result::extract(&outcome.text) {
+        let problem = match extract_report(agent, &outcome.text).await {
             Extracted::Valid(result) => {
                 let result = with_real_task_id(agent, *result);
                 return consistent(agent, result, &outcome.text);

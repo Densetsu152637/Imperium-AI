@@ -428,6 +428,13 @@ role and to imports, pack skills, and pack agent definitions. Project `CLAUDE.md
 still load, with a note when an imported workflow instruction is withheld. For a mixed pack
 file, use `context_load` to read the available sections.
 
+A local session with a registered Scratch folder can use `doctrine-ref/1`. When a native
+subagent's brief requests a structured result, it receives the inbox path and may return
+a one-line pointer to `<task-id>.r<N>.md` in that folder. The host checks the named file's
+`doctrine-result/1` block against the task, status, and counts before carrying its result.
+The same validated verdicts feed critic escalation. A session can still receive an inline
+result when the leaf cannot use an inbox.
+
 ### Audit
 
 Every manifest and every load is journaled (`context_manifest` and `context_loaded` events),

@@ -817,6 +817,9 @@ impl DaemonState {
         // moves into the session.
         let file_roots = crate::files::roots_of(&workspace, &options.worktrees);
         let files_remote = !local;
+        let report_inbox = context.as_ref().and_then(|_| {
+            crate::report_inbox::ScratchInbox::registered(self.me.clone(), &id, &file_roots)
+        });
         if resume {
             // A resumed session keeps its pin and its title.
             let meta = std::fs::read_to_string(self.meta_path(&id))
@@ -1197,6 +1200,7 @@ impl DaemonState {
             },
             imperium_engine::SessionOptions {
                 replay: eval.as_ref().and_then(|eval| eval.subagent_replay.clone()),
+                report_inbox,
                 root_agent,
                 tool_edits: eval
                     .as_ref()
