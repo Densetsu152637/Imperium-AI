@@ -10,6 +10,7 @@
     "properties": {
       "rule": { "type": "string" },
       "memoryIndex": { "type": "string" },
+      "repoKey": { "type": "string", "description": "stable repository identifier for the optional writer cap" },
       "repo": { "type": "string" },
       "base": { "type": "string" },
       "ceiling": { "type": "string", "enum": ["light", "balanced", "heavy"] },

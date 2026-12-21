@@ -31,6 +31,7 @@
         },
         "description": "optional; when given, the plan read is skipped"
       },
+      "repoKeys": { "type": "object", "description": "stable writer-cap identifiers keyed by repository name" },
       "repos": { "type": "object", "description": "map from the table's repo names to absolute checkout paths" },
       "writers": { "type": "object", "description": "writers per repo by name, with a default key" },
       "maxWriters": { "type": "integer", "description": "writers at once across repos, default 4" },

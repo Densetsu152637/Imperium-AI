@@ -2,13 +2,13 @@
 import { isMain, preToolDecision, runHook, str } from './lib/hook-io.mjs';
 import { readOwnerOverrides } from './lib/owner-overrides.mjs';
 import {
-  bindWriter, cancelReservation, confirmResume, reserve, resumeWriter, stopWriter, withWriterRegistry,
+  bindWriter, confirmResume, openReservations, releaseReservation, reserve, resumeWriter, stopWriter, withWriterRegistry,
 } from './lib/writer-registry.mjs';
 
 const WRITER_PROFILES = new Set(['implementer', 'tester', 'local-fixer', 'mechanical-fixer', 'local-mechanical-fixer']);
 const NATIVE = new Set(['Agent', 'Task']);
 const A_START = 'mcp__imperium__start_session';
-const A_STOP = 'mcp__imperium__stop_session';
+const A_SEND = 'mcp__imperium__send_message';
 
 function writerProfile(value) {
   const name = str(value).trim().toLowerCase().replace(/^doctrine[:-]/, '');
@@ -36,9 +36,11 @@ function remoteResponse(output) {
 }
 
 function preToolOperation(tool, args, call) {
-  if (tool === 'SendMessage') {
-    const agent = str(args.to).trim();
-    return agent && call ? { apply: resumeWriter, agent } : null;
+  if (tool === 'SendMessage' || tool === A_SEND) {
+    const remote = tool === A_SEND;
+    const agent = str(remote ? args.session_id : args.to).trim();
+    if (!agent) return null;
+    return call ? { apply: resumeWriter, agent, remote } : { reason: 'Writer resume has no tool-use ID.' };
   }
   const profile = tool === A_START
     ? (args.read_only === true ? '' : 'aedile')
@@ -64,16 +66,19 @@ function lifecycleOperation(input, tool, args, call) {
     };
   }
   if (agent && profile && event === 'SubagentStop') return { apply: stopWriter, profile, agent };
-  if (['PostToolUseFailure', 'PermissionDenied'].includes(event) && call && (NATIVE.has(tool) || tool === A_START)) {
-    return { apply: cancelReservation };
+  if (event === 'PermissionDenied' && call && (NATIVE.has(tool) || tool === A_START || tool === 'SendMessage' || tool === A_SEND)) {
+    return { apply: releaseReservation };
   }
   if (event !== 'PostToolUse') return null;
   if (tool === A_START && call) {
     const remote = str(remoteResponse(input.tool_response)?.session_id);
     if (remote) return { apply: bindWriter, profile: 'aedile', agent: remote };
   }
-  if (tool === A_STOP && str(args.session_id) && remoteResponse(input.tool_response)?.stopped === true) {
-    return { apply: stopWriter, profile: 'aedile', agent: args.session_id };
+  if (tool === A_SEND && call) {
+    const remote = str(remoteResponse(input.tool_response)?.session_id);
+    if (remote && remote === args.session_id) {
+      return { apply: confirmResume, agent: remote, profile: 'aedile' };
+    }
   }
   return null;
 }
@@ -92,11 +97,32 @@ export async function handle(input, env = process.env, now = Date.now()) {
     const cap = readOwnerOverrides(env).implementers_per_repo;
     if (!cap) return null;
     if (!parent || op.reason) return isPre ? deny(op.reason ?? 'Missing session ID.') : null;
-    const reason = await withWriterRegistry(env, now, (db) => op.apply(db, { ...op, parent, call, cap, now }));
+    const reason = await withWriterRegistry(env, (db) => op.apply(db, { ...op, parent, call, cap, now }));
     return reason ? deny(reason) : null;
   } catch {
     return isPre ? deny('The writer registry or owner overrides are unavailable.') : null;
   }
 }
 
-if (isMain(import.meta.url)) await runHook('writer-cap', handle);
+async function recover(args, env) {
+  const [command, parent, call, ...extra] = args;
+  if (command === 'list' && args.length === 1) {
+    const rows = await withWriterRegistry(env, openReservations);
+    process.stdout.write(JSON.stringify(rows, null, 2) + '\n');
+    return;
+  }
+  if (command === 'release-verified-stopped' && parent && call && !extra.length) {
+    await withWriterRegistry(env, (db) => releaseReservation(db, {
+      parent, call, now: Date.now(), verifiedStop: true,
+    }));
+    return;
+  }
+  process.stderr.write('Usage: writer-cap.mjs list | release-verified-stopped <parent> <call>\n');
+  process.exitCode = 2;
+}
+
+if (isMain(import.meta.url)) {
+  const args = process.argv.slice(2);
+  if (args.length) await recover(args, process.env);
+  else await runHook('writer-cap', handle);
+}

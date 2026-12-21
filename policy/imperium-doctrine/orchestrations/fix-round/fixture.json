@@ -1,6 +1,7 @@
 {
   "args": {
     "repo": "C:/example/checkout",
+    "repoKey": "example/example-project",
     "branch": "fix/lock-release",
     "pr": "#123",
     "check": {

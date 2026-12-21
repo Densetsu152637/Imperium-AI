@@ -28,6 +28,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  *   findings       [{ id, repo, location, title, severity?, evidence?, impact?, fix? }]   optional verified findings (the
  *                  swarm-review shape; location is "path:line" relative to the repo)
  *   reportPaths    [string]   optional absolute paths of review reports to read when no `findings` are given
+ *   repoKeys       { name: stable owner/repository identifier } optional when the owner caps writers
  *   repos          { name: absolute checkout path }   the repos to touch; a finding for any other repo is skipped
  *   writers        { name: n, default: n }   optional writers per repo (Doctrine default 1 each; the owner may set more)
  *   maxWriters     number     optional writers at once across repos (default 4)
@@ -151,7 +152,7 @@ const runGroup = async (g) => {
   const specialist = at('specialist')
   const child = {
     id: `review-fix/${g.id}`, brief: briefOf(g), acceptance: acceptanceOf(g),
-    repo: rootOf(g.repo), branch: `${a.branchPrefix || 'fix/review'}-${g.id}`,
+    repo: rootOf(g.repo), ...(a.repoKeys?.[g.repo] ? { repoKey: a.repoKeys[g.repo] } : {}), branch: `${a.branchPrefix || 'fix/review'}-${g.id}`,
     noBuilds: !!a.noBuilds, tier: TIER,
     model: MODEL[specialist], criticModel: MODEL[specialist], effort: EFFORT[specialist], ceiling: a.ceiling || 'specialist',
     ...(TIER <= 1 ? { agentBudget: 3 - explorerAgents } : {}),

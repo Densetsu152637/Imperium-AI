@@ -22,7 +22,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  *
  * args (object):
  *   repo            string     absolute path of the main checkout
- *   repoKey         string     stable repo identifier used by the optional owner writer cap
+ *   repoKey         string     optional stable owner/repository identifier for writer-cap enforcement
  *   worktree        string     optional absolute path of the PR's worktree (else a fresh one is made for `branch`)
  *   branch          string     the PR branch
  *   pr              string     optional PR number or URL (context only)
@@ -198,7 +198,7 @@ Add or keep a test that would have caught it. Do not skip, weaken or loosen any 
   : `Resolve the merge conflict of the PR branch against ${a.base || 'origin/main'}${a.head ? ` (PR head ${a.head})` : ''}: merge the base into the branch, resolve every conflict, and record in the commit message what each side intended and why the resolution keeps both intents. Do not drop either side's behaviour silently. Change nothing beyond the conflict.`
 // Preflight checks run under a lease when one can be had; a refused lease is reported, never waited on, and CI must cover them.
 const PREFLIGHT_RULE = !a.noBuilds && PREFLIGHT.length
-  ? `\nBefore you finish, run these preflight checks in the worktree under a hardware lock lease: ${PREFLIGHT.map((c) => `\`${c}\``).join(', ')}. This round does not wait for a lease: if it is refused, do not run them, set leaseRefused to true and list each one you did not run in notRun.`
+  ? `\nBefore you finish, run these preflight checks in the worktree. Before acquiring a Doctrine-managed lease, read the owner override file per guides/owner-overrides.md. If it sets builds_use_hardware_lock: false, skip the explicit lease for build commands only. Still honor any host-enforced lock or refusal. Otherwise use the normal lease. Checks: ${PREFLIGHT.map((c) => `\`${c}\``).join(', ')}. This round does not wait for a lease: if it is refused, do not run them, set leaseRefused to true and list each one you did not run in notRun.`
   : ''
 const repoLine = a.repoKey ? `repo: ${a.repoKey}\n` : ''
 const SLOT_RULE = SLOT

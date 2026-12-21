@@ -11,6 +11,7 @@
   "args": {
     "type": "object",
     "properties": {
+      "repoKey": { "type": "string", "description": "stable repository identifier for the optional writer cap" },
       "repo": {"type": "string"},
       "base": {"type": "string"},
       "chain": {

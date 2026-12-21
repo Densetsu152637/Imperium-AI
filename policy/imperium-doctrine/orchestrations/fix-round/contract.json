@@ -13,6 +13,7 @@
     "type": "object",
     "properties": {
       "repo": { "type": "string" },
+      "repoKey": { "type": "string", "description": "stable owner/repository identifier for writer-cap enforcement in writer briefs" },
       "worktree": { "type": "string" },
       "branch": { "type": "string" },
       "pr": { "type": "string" },
