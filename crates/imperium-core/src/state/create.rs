@@ -550,6 +550,7 @@ impl DaemonState {
             fixed_rules,
             repository_rules,
         )?;
+        envelopes::check_envelope_workspace(&options, &workspace)?;
         // An evaluation session (a headless run) never starts a process on this machine, in any
         // permission mode and any tier: its commands run only in a throwaway sandbox, and none
         // exists yet. The flag is on the workspace, so every
@@ -594,8 +595,9 @@ impl DaemonState {
         workspace = workspace.with_session_gh(session_gh);
         // An environment's sessions also get its repositories' worktrees, unless it turned them
         // off. A session started on its own worktrees keeps to them, so its edits stay apart
-        // from the user's checkout.
-        if options.worktrees.is_empty()
+        // from the user's checkout. An approval reference opens only its approved folder.
+        if options.permission_envelope_root.is_none()
+            && options.worktrees.is_empty()
             && eval.is_none()
             && options
                 .environment_id
@@ -1074,6 +1076,7 @@ impl DaemonState {
                 agent.tools.is_some() || agent.no_tools || !agent.prompt.trim().is_empty()
             }),
         });
+        envelopes::check_envelope_workspace(&options, &workspace)?;
         let session = Session::spawn_with(
             SessionConfig {
                 attended,
@@ -1216,6 +1219,7 @@ impl DaemonState {
                 replay: eval.as_ref().and_then(|eval| eval.subagent_replay.clone()),
                 report_inbox,
                 permission_envelope: options.permission_envelope,
+                permission_envelope_root: options.permission_envelope_root,
                 root_agent,
                 tool_edits: eval
                     .as_ref()
