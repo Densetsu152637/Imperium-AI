@@ -97,6 +97,11 @@ docs_only=false
 base_green=false
 summary='no change set to classify, so everything runs'
 base="${DIFF_BASE:-}"
+if [[ "${EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/train/* ]]; then
+  # The temporary merge train validates the entire combined tree, regardless of changed paths.
+  base=''
+  summary='merge train push, so everything runs'
+fi
 if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
   { git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$base" 2>/dev/null; }; then
   # Without rename detection, a moved file lists its old path too, so moving watched code away
@@ -130,7 +135,7 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
       fi
     fi
   fi
-  # Only a pull request or a merge group may skip: a push to experimental or main runs everything.
+  # Only a pull request or a merge group may skip the code jobs.
   # An empty or unreadable diff runs everything too, and so does a path git has to quote.
   case "${EVENT_NAME:-}" in
     pull_request | merge_group)

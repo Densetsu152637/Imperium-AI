@@ -8,12 +8,12 @@ updates.
 
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
-| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main` and `experimental`, merge queue | Required checks; `CI gate`, `CI gate (experimental)` or `CI gate (release train)`, depending on the base branch |
+| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main`, `experimental` and `train/**`, merge queue | Required checks; `CI gate`, `CI gate (experimental)` or `CI gate (release train)`, depending on the base branch |
 | `build.yml`         | Called by release workflows and `bundle-check.yml` only | Builds desktop bundles and CLI archives (all OSes, or the ones its `os` input names; `arch: x64` limits it to the x86-64 bundles) |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
 | `experimental.yml`  | CI finishing a push to `experimental` (`workflow_run`; docs-only commits build nothing), manual run on it | Experimental-channel GitHub pre-release, each OS built and published on its own after CI passed it; per-OS result report |
 | `nightly.yml`       | Daily, manual run | The resource-cap and script-worker measurements and the relay protocol fuzz run (informational) |
-| `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes, manual run | Plugin approval end to end with the OS presence check |
+| `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes and on temporary merge-train pushes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
 | `skill-corpus.yml`  | Weekly, manual run, same-repository pull requests that change the skill loader or its tests | Runs the skill loader over a fresh checkout of the public skills repository (needs the network; informational) |
@@ -88,7 +88,7 @@ families are `rust`, `script-worker`, `limits`, `python-cas` and `presence-e2e`;
 (`docs`, `web`, `python`, `deny`, `workflows`, `harnesses`, `server`, ...) is OS-independent. On a pull request
 into `experimental` only some of them gate (below); on every other event all of them must pass.
 
-**macOS legs run only for main, the main merge queue and tags; experimental needs Linux or Windows.**
+**macOS legs run for main, the main merge queue, tags and temporary merge-train branches.**
 
 `needs:` waits for every leg of a matrix job, so a stuck macOS runner would hold a gate that needs
 `rust`. The gate jobs have distinct names, with the full gate using a separate name on release-node PRs:
@@ -117,6 +117,14 @@ legs (the same test on different OSes) form a family: `rust`, `script-worker`, `
 and the presence headless probes. The Linux-only presence end-to-end test (`presence e2e (linux)`, 120
 minutes) is not a leg of that family but a required job that must succeed. `scripts/ci/test-gate-any-os.sh`
 (no network, no `jq`) and the `OS_FAMILIES` cases of `test-gate.sh` check both halves.
+
+### Temporary merge-train pushes
+
+Doctrine pushes the combined commit to a temporary `train/**` branch. Every push runs
+`CI gate` with the applicable jobs across all hosted OS legs, including Rust lint and the presence
+suite. Even a docs-only diff runs the full suite. The workflow uses read-only repository
+permissions and suppresses diagnostic artifact uploads for these pushes. Publishing and
+stability markers still run on their existing events.
 
 ### Node PRs into a release train
 
@@ -470,8 +478,6 @@ started this run; a manual run waits up to 60 minutes) and applies `scripts/ci/c
   `detect`, or `detect` and `lint` (which needs only `detect`), or nothing, which
   `test-experimental-publish.sh` checks; a job list that is empty or lacks `detect` allows no
   early pass, and the OS waits for the whole run.
-
-**macOS legs run only for main, the main merge queue and tags; experimental needs Linux or Windows.**
 
 An OS that did not pass is not published for that version (the run summary says why), and its
 installs stay on their last good build. The stability markers (`experimental-stable-<os>`, the

@@ -36,7 +36,7 @@ needs() {
 expect() {
   local what="$1" want="$2" got
   shift 2
-  if TRAIN_NODE="${TRAIN_NODE:-false}" SECURITY_LABEL="${SECURITY_LABEL:-false}" OS_FAMILIES="${OS_FAMILIES:-}" INFORMATIONAL="${INFORMATIONAL:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
+  if TRAIN_PUSH="${TRAIN_PUSH:-false}" TRAIN_NODE="${TRAIN_NODE:-false}" SECURITY_LABEL="${SECURITY_LABEL:-false}" OS_FAMILIES="${OS_FAMILIES:-}" INFORMATIONAL="${INFORMATIONAL:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: got $got, expected $want" >&2
     exit 1
@@ -129,6 +129,17 @@ INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "lint still gates" fail true fal
 INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "the workflow check still gates" fail true false false success workflows=failure
 INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "a draft needs no standardised test" pass true false false skipped   output:heavy=false output:draft=true
 expect "a push still gates on the informational jobs" fail true false false success web-e2e=failure
+
+TRAIN_PUSH=true expect "merge-train push, full suite passed" pass true false false success \
+  output:heavy=true output:draft=false
+TRAIN_PUSH=true expect "merge-train push cannot use the docs fast path" fail false true true skipped \
+  output:heavy=false output:draft=false lint=skipped
+TRAIN_PUSH=true expect "merge-train push cannot use release-node coverage" fail true false false skipped \
+  output:heavy=false output:draft=false output:train_light=true web=success
+TRAIN_PUSH=true expect "merge-train push cannot skip lint" fail true false false success \
+  output:heavy=true output:draft=false lint=skipped
+TRAIN_PUSH=true expect "merge-train push cannot filter out the presence job" fail true false false success \
+  output:heavy=true output:draft=false output:presence=false presence-e2e=skipped
 
 # gate.sh's list of build and test jobs matches ci.yml: every job whose `if:` asks for
 # needs.detect.outputs.code == 'true' is listed, with the other detect output its `if:` asks for.

@@ -3,12 +3,13 @@
 # detect job's outputs. It fails when:
 #   - detect, docs, workflows or source branch did not succeed;
 #   - a release node did not run its lint/type checks or its required full security suite;
+#   - a merge-train push did not request full coverage;
 #   - detect's `code` is not `true`, unless it is `false` with `docs_only=true` and
 #     `base_green=true` (the documentation fast path);
 #   - a build or test job whose code exists did not succeed while `code=true`, or ran when it should
 #     have been skipped;
 #   - any other job neither succeeded nor was skipped on the fast path;
-#   - lint failed or was cancelled (it runs on pull requests only, so skipped is fine);
+#   - lint failed, was cancelled or was skipped when required;
 #   - a draft pull request (detect's draft=true, heavy=false) ran a build or test job: a draft runs
 #     detect, lint, docs, workflows and the source check only, and full CI starts when it is marked
 #     ready for review.
@@ -53,6 +54,12 @@ esac
 
 train_light="$(output train_light)"
 train_security="$(output train_security)"
+if [ "${TRAIN_PUSH:-false}" = true ]; then
+  if [ "$code" != true ] || [ "$(output heavy)" != true ] || [ "$(output docs_only)" != false ] ||
+    [ "$(output draft)" != false ] || [ "$train_light" = true ] || [ "$(output presence)" != true ]; then
+    fail "detect did not request full CI for the merge-train push"
+  fi
+fi
 if [ "${TRAIN_NODE:-false}" = true ]; then
   case "$train_light:$train_security:${SECURITY_LABEL:-false}" in
     true:false:false | false:false:true | false:true:true | false:true:false) ;;
@@ -86,9 +93,10 @@ if [ "$code" = true ] && [ "$heavy_run" != true ]; then
   fi
 fi
 
-# The fast-fail lint job runs on pull requests only: success or skipped, never failed or cancelled.
+# Lint must pass on a merge-train push or release-node PR when Rust checks apply.
 lint="$(result lint)"
-if [ "${TRAIN_NODE:-false}" = true ] && [ "$code" = true ] && [ "$(output rust)" = true ]; then
+if { [ "${TRAIN_PUSH:-false}" = true ] || [ "${TRAIN_NODE:-false}" = true ]; } &&
+  [ "$code" = true ] && [ "$(output rust)" = true ]; then
   if [ "$lint" != success ]; then fail "lint: $lint, expected success"; fi
 elif [ "$lint" != success ] && [ "$lint" != skipped ]; then
   fail "lint: $lint"

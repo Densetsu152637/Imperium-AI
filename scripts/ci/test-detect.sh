@@ -414,3 +414,17 @@ before="$(git rev-parse HEAD)"
 git mv crates/imperium-limits/src/lib.rs docs/old-limits.md
 git commit -qm "move a security path"
 expect "moving a security path still requires full CI" true "$(train_output security "$before" release/0.2.545 node false)"
+
+train_base="$(git rev-parse HEAD)"
+printf '\nMerge train fixture.\n' >> docs/notes.md
+git commit -qam "merge train docs only"
+for check in code presence server remote_proto python_cas web windows; do
+  expect "a docs-only change on a merge-train push enables $check" true \
+    "$(GITHUB_REF=refs/heads/train/release/fixture pr_output "$check" "$train_base" push '' '[]')"
+done
+expect "a docs-only change on a merge-train push does not use the docs fast path" false \
+  "$(GITHUB_REF=refs/heads/train/release/fixture pr_output docs_only "$train_base" push '' '[]')"
+expect "an ordinary push still filters the presence test" false \
+  "$(GITHUB_REF=refs/heads/experimental pr_output presence "$train_base" push '' '[]')"
+expect "a PR from a merge-train branch keeps its normal coverage" false \
+  "$(GITHUB_REF=refs/heads/train/release/fixture pr_output presence "$train_base" pull_request experimental '[]')"

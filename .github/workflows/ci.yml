@@ -6,7 +6,7 @@ on:
     # label change re-runs it, so the `security` label (Windows and Linux both required) takes effect.
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   push:
-    branches: [main, experimental]
+    branches: [main, experimental, 'train/**']
   merge_group:
 
 permissions:
@@ -37,6 +37,7 @@ jobs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
       base_green: ${{ steps.detect.outputs.base_green }}
       code: ${{ steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true' }}
+      train_push: ${{ github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/') }}
       train_light: ${{ steps.train.outputs.light }}
       train_security: ${{ steps.train.outputs.security }}
       windows: ${{ steps.train.outputs.security == 'true' || steps.detect.outputs.windows == 'true' }}
@@ -113,7 +114,7 @@ jobs:
   # Rust format and clippy fail fast before the test legs start.
   lint:
     needs: detect
-    if: github.event_name == 'pull_request' && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: (github.event_name == 'pull_request' || needs.detect.outputs.train_push == 'true') && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -142,9 +143,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only for main and tags (owner, 2026-12-16). Windows on a pull request into experimental
-        # only when detect says so (OS-specific paths or the `security` label, scripts/ci/detect.sh).
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
+        # Full train and main validation include macOS. Experimental PRs add Windows for
+        # OS-specific paths or the `security` label (scripts/ci/detect.sh).
+        os: ${{ fromJSON((needs.detect.outputs.train_push == 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
@@ -242,14 +243,14 @@ jobs:
       - run: bash scripts/check-web.sh e2e
       # The journeys' end states in every theme and window size (apps/desktop/e2e/matrix.ts), for a
       # person and for browser verification; kept whether the checks passed or not.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && needs.detect.outputs.train_push != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-matrix
           path: apps/desktop/test-results/matrix
           if-no-files-found: ignore
           retention-days: 7
-      - if: failure()
+      - if: failure() && needs.detect.outputs.train_push != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-traces
@@ -278,8 +279,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only for main and tags (owner, 2026-12-16): PRs into experimental need Linux or Windows.
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
+        # Full train and main validation include macOS. Experimental runs use Linux and Windows.
+        os: ${{ fromJSON((needs.detect.outputs.train_push == 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -375,7 +376,7 @@ jobs:
           grep -q 'http://llamacpp:8080/v1' /tmp/explain
           docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml down --volumes --remove-orphans
 
-  # Plugin approval end to end with the OS presence check, only when the change touches it.
+  # Plugin approval end to end for merge-train pushes and changes touching the presence check.
   presence-e2e:
     needs: detect
     if: needs.detect.outputs.presence == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
@@ -431,7 +432,7 @@ jobs:
           FUZZ_SECONDS: '600'
         run: bash scripts/ci/fuzz-remote-proto.sh
       # The input that crashed, for reproducing with `cargo +nightly fuzz run decode <file>`.
-      - if: failure()
+      - if: failure() && needs.detect.outputs.train_push != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remote-proto-fuzz-artifacts
@@ -448,8 +449,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only for main and tags (owner, 2026-12-16). Windows as for `rust` above.
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","ubuntu-24.04-arm","macos-latest","windows-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-22.04","ubuntu-24.04-arm"]')) }}
+        # The same OS rules as the Rust matrix above, with a Linux ARM64 leg.
+        os: ${{ fromJSON((needs.detect.outputs.train_push == 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","ubuntu-24.04-arm","macos-latest","windows-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-22.04","ubuntu-24.04-arm"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -480,9 +481,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only for main and tags (owner, 2026-12-16). Windows on a pull request into experimental
-        # only when detect says so (OS-specific paths or the `security` label, scripts/ci/detect.sh).
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
+        # Full train and main validation include macOS. Experimental PRs add Windows for
+        # OS-specific paths or the `security` label (scripts/ci/detect.sh).
+        os: ${{ fromJSON((needs.detect.outputs.train_push == 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -712,6 +713,7 @@ jobs:
       - name: Fail if any check failed or was skipped without a reason
         env:
           NEEDS: ${{ toJSON(needs) }}
+          TRAIN_PUSH: ${{ needs.detect.outputs.train_push }}
           TRAIN_NODE: ${{ startsWith(github.base_ref, 'release/') }}
           SECURITY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
           GH_TOKEN: ${{ github.token }}
@@ -767,7 +769,7 @@ jobs:
   stable-markers:
     name: stable-markers
     needs: [gate]
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/experimental' && !github.event.repository.fork }}
+    if: ${{ always() && github.event_name == 'push' && github.event.ref == 'refs/heads/experimental' && !github.event.deleted && !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
