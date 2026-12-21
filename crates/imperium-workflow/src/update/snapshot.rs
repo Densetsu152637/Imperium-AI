@@ -1,45 +1,12 @@
-//! A pack folder read into memory and hashed: the limits, name checks and the folder reader.
+//! Reading a pack's folder into a [`Snapshot`] and hashing it.
 
-use super::error::{UpdateError, io};
-use imperium_api::encoding::hex;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The manifest file a pack may carry.
-pub(super) const MANIFEST: &str = "imperium-workflow.toml";
-/// Most files a pack may hold.
-pub const MAX_FILES: usize = 2000;
-/// Largest single file in a pack.
-pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// Largest pack, in bytes.
-pub const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-/// Shortest hash prefix that accepts an update.
-pub const MIN_HASH_PREFIX: usize = 12;
+use imperium_api::encoding::hex;
+use sha2::{Digest, Sha256};
 
-/// Whether `name` may name a source: it becomes a folder name and a pack reference prefix.
-pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 40
-        && !name.starts_with('.')
-        // `project:<path>` is how references name the project's own files, `skill:<name>` a
-        // pack's skills.
-        && name != "project"
-        && name != "skill"
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-pub(super) fn check_name(name: &str) -> Result<(), UpdateError> {
-    if valid_name(name) {
-        Ok(())
-    } else {
-        Err(UpdateError::Invalid(format!(
-            "{name:?} cannot name a pack source: use 1-40 letters, digits, '-', '_' or '.', not starting with '.'"
-        )))
-    }
-}
+use super::{MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES, UpdateError, io};
 
 /// The files of a pack, by path relative to its folder (always `/`-separated).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -82,10 +49,12 @@ impl Snapshot {
         Ok(snapshot)
     }
 
+    /// The files by path, with their content.
     pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.files
     }
 
+    /// Whether the snapshot holds no files.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
@@ -117,7 +86,7 @@ impl Snapshot {
     }
 }
 
-pub(super) fn read_dir(
+fn read_dir(
     dir: &Path,
     prefix: &str,
     snapshot: &mut Snapshot,

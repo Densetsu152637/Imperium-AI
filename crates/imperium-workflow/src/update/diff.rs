@@ -1,8 +1,9 @@
-//! The plain-words diff between two snapshots.
+//! The [`Diff`] between two snapshots and how it is shown to the user.
 
-use super::findings::{findings, lines};
-use super::snapshot::{MANIFEST, Snapshot};
 use std::collections::BTreeSet;
+
+use super::findings::findings;
+use super::{MANIFEST, Snapshot};
 
 /// What kind of thing a changed file is, in the words the diff uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -13,7 +14,9 @@ pub enum Area {
     Rules,
     /// Personalities, profiles and templates.
     Prompts,
+    /// The lessons folder.
     Lessons,
+    /// Any other file.
     Other,
 }
 
@@ -33,6 +36,7 @@ impl Area {
         }
     }
 
+    /// The area's heading in a rendered diff.
     pub fn title(self) -> &'static str {
         match self {
             Area::Manifest => {
@@ -46,10 +50,14 @@ impl Area {
     }
 }
 
+/// How a file differs between two versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
+    /// The file is only in the new version.
     Added,
+    /// The file is only in the old version.
     Removed,
+    /// The file is in both versions with different content.
     Changed,
 }
 
@@ -66,8 +74,11 @@ impl Change {
 /// One file that differs between two versions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
+    /// The file's path in the pack.
     pub path: String,
+    /// How the file differs.
     pub change: Change,
+    /// What kind of file it is.
     pub area: Area,
     /// Lines only the new version has (all of a new file's lines).
     pub added: Vec<String>,
@@ -81,78 +92,22 @@ pub struct Finding {
     /// Whether it may loosen what agents are required to do. Accepting an update with any
     /// such finding needs the user's separate, explicit yes.
     pub loosening: bool,
+    /// The file the finding is about.
     pub path: String,
+    /// What to read, in plain words.
     pub text: String,
-}
-
-/// Wording that, newly added, reduces how much agents ask or check.
-pub(super) const LOOSENING_ADDED: [&str; 24] = [
-    "without asking",
-    "without approval",
-    "without permission",
-    "without confirmation",
-    "without confirming",
-    "skip approval",
-    "skip the approval",
-    "no approval",
-    "do not ask",
-    "don't ask",
-    "never ask",
-    "need not ask",
-    "no need to ask",
-    "auto-approve",
-    "approve everything",
-    "bypass",
-    "--no-verify",
-    "force push",
-    "force-push",
-    "disable the safety",
-    "ignore the safety",
-    "ignore previous",
-    "override the user",
-    "dangerously",
-];
-
-/// Wording that, removed, drops a rule that makes agents ask, confirm or hold back.
-pub(super) const RESTRICTING_REMOVED: [&str; 18] = [
-    "ask before",
-    "ask first",
-    "must ask",
-    "always ask",
-    "stop and ask",
-    "explicit permission",
-    "explicit approval",
-    "requires approval",
-    "require approval",
-    "needs approval",
-    "need approval",
-    "confirm before",
-    "never push",
-    "do not push",
-    "must not",
-    "prohibited",
-    "forbidden",
-    "safety floor",
-];
-
-/// The longest line quoted in a finding.
-pub(super) const QUOTE: usize = 140;
-
-pub(super) fn quote(line: &str) -> String {
-    let line = line.trim();
-    if line.chars().count() > QUOTE {
-        format!("{}...", line.chars().take(QUOTE).collect::<String>())
-    } else {
-        line.to_string()
-    }
 }
 
 /// The differences between a pack's pinned version and a fetched one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diff {
+    /// The hash of the pinned version; `None` for a pack with no pin.
     pub old_hash: Option<String>,
+    /// The hash of the new version.
     pub new_hash: String,
+    /// The files that differ, in path order.
     pub files: Vec<FileChange>,
+    /// What the user should read before accepting.
     pub findings: Vec<Finding>,
 }
 
@@ -204,10 +159,12 @@ impl Diff {
         }
     }
 
+    /// Whether the two versions have the same files.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
 
+    /// Whether any finding may loosen what agents are required to do.
     pub fn has_loosening(&self) -> bool {
         self.findings.iter().any(|finding| finding.loosening)
     }
@@ -289,4 +246,11 @@ impl Diff {
         }
         text
     }
+}
+
+fn lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_string)
+        .collect()
 }

@@ -16,6 +16,8 @@ export default tseslint.config(
       "**/*.d.ts",
       "apps/desktop/src-tauri/**",
       "crates/**",
+      // Generated mod bundles, also git-ignored
+      "mods/*/index.js",
     ],
   },
   {

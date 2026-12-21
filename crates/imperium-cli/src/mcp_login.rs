@@ -9,13 +9,17 @@ use imperium_protocol::methods::{
     McpList, McpListParams, McpLogin, McpLoginParams, McpLogout, McpLogoutParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// A little longer than the daemon waits for the browser, so its own timeout is what ends it.
 const WAIT: Duration = Duration::from_secs(320);
 
 pub fn login(name: String) -> anyhow::Result<()> {
-    if crate::REMOTE.get().and_then(Option::as_deref).is_some() {
+    if crate::rpc::REMOTE
+        .get()
+        .and_then(Option::as_deref)
+        .is_some()
+    {
         bail!(
             "the sign-in returns to 127.0.0.1 on the machine the daemon runs on, so sign in there \
              (or in that machine's app) instead of through --remote"

@@ -80,8 +80,8 @@ use imperium_protocol::methods::{
 use imperium_protocol::methods::{
     EnvironmentAddFolder, EnvironmentConfigGet, EnvironmentCreate, EnvironmentCreateParams,
     EnvironmentDelete, EnvironmentFolderParams, EnvironmentList, EnvironmentListParams,
-    EnvironmentRef, EnvironmentRemoveFolder, EnvironmentTestRuntime, EnvironmentUpdate,
-    EnvironmentUpdateParams,
+    EnvironmentRef, EnvironmentRemoveFolder, EnvironmentRequestFolder, EnvironmentRequestMemory,
+    EnvironmentTestRuntime, EnvironmentUpdate, EnvironmentUpdateParams,
 };
 use imperium_protocol::methods::{
     HfCard, HfFiles, HfSearch, ModelDownload, ModelDownloadCancel, ModelDownloadCancelParams,
@@ -141,6 +141,8 @@ use imperium_protocol::workspaces::{
 
 mod access;
 mod agent_files;
+#[cfg(test)]
+mod caller_key_tests;
 mod cloud;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
@@ -272,6 +274,9 @@ pub struct Connection {
     /// The Imperium Cloud sign-ins this connection started: only it may answer them, and they
     /// are declined (any key revoked) when it ends.
     cloud_owned: Arc<std::sync::Mutex<cloud::OwnedSignIns>>,
+    /// Names this connection to the sessions that are released when it ends
+    /// (`session.create` `release_on_idle`).
+    release_id: u64,
 }
 
 impl Connection {
@@ -300,6 +305,7 @@ impl Connection {
             lease: None,
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
+            release_id: next_release_id(),
         }
     }
 
@@ -378,6 +384,7 @@ impl Connection {
             lease: None,
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
+            release_id: next_release_id(),
         }
     }
 
@@ -601,12 +608,20 @@ impl Connection {
     }
 }
 
+/// A number for each connection, in the order they were made.
+fn next_release_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Drop for Connection {
     /// The evaluation sessions this connection made go with it, so a client that vanishes
     /// leaves no session running (or the model's key held); and it is detached from every
     /// terminal, so a terminal nothing else watches ends after the hour unattached.
     fn drop(&mut self) {
         self.eval_sessions.close(&self.state);
+        // The sessions it started for a task are released once idle, as it ended.
+        self.state.connection_ended(self.release_id);
         self.terminal.close(&self.state);
         // Closing the connection closes its sign-in dialog: declined, any key revoked.
         let owned = cloud::close_owned(&self.cloud_owned);
@@ -1234,6 +1249,11 @@ mod tests {
             (
                 ConfigSet::NAME,
                 json!({"key": "github.autofix.push", "value": "auto"}),
+            ),
+            // The escalation binding: which profile takes over a rejected task.
+            (
+                ConfigSet::NAME,
+                json!({"key": "escalation.profile", "value": "consul"}),
             ),
             // Caps on every process Imperium starts: a raised cap, the mode and the watchdog.
             (
@@ -1893,6 +1913,71 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
         assert!(connection.state.devices().list().is_empty(), "{who}");
         assert!(!crate::openai::status(&connection.state).enabled, "{who}");
+    }
+
+    /// Binding, changing or unbinding escalation (`escalation.*`, set or unset with a null value)
+    /// is the user's own call: a paired phone (even one whose scopes name `config.set`), a token
+    /// holder that is not the user (a mod's page, a forwarded client, loopback TCP) and a process
+    /// an agent ran are refused, and nothing is written. (A daemon in server mode cannot tell
+    /// callers apart and leaves every widening setting to its token holders.)
+    #[tokio::test]
+    async fn escalation_is_bound_only_by_the_users_own_process() {
+        let calls = [
+            ("escalation.profile", json!("consul")),
+            ("escalation.profile", json!(null)),
+            ("escalation.kinds", json!(["tool_failed"])),
+            ("escalation.threshold", json!(1)),
+            ("escalation", json!({"profile": "consul"})),
+        ];
+        let check = |connection: &mut Connection, who: &'static str| {
+            let file = connection.state.paths().user_config_file();
+            let before = std::fs::read_to_string(&file).ok();
+            let codes: Vec<Option<i32>> = (10..)
+                .zip(calls.iter())
+                .map(|(id, (key, value))| {
+                    let handled = connection.handle_text(&request(
+                        id,
+                        ConfigSet::NAME,
+                        json!({"key": key, "value": value}),
+                    ));
+                    error_code(&handled)
+                })
+                .collect();
+            assert!(
+                codes
+                    .iter()
+                    .all(|code| matches!(code, Some(codes::FORBIDDEN | codes::USER_ONLY_SETTING))),
+                "{who}: {codes:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
+        };
+        // A token holder that is not the user's own process (a mod's page, loopback TCP).
+        let mut token_holder = handshaken();
+        check(&mut token_holder, "token holder");
+        // A paired phone whose scopes name config.set.
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut phone = Connection::restricted(state, vec![Handshake::NAME, ConfigSet::NAME]);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        check(&mut phone, "paired device");
+        // The user's own process binds it and the daemon applies it.
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let bound = user.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"key": "escalation.profile", "value": "consul"}),
+        ));
+        assert_eq!(error_code(&bound), None, "{:?}", bound.response);
+        let written = std::fs::read_to_string(user.state.paths().user_config_file()).unwrap();
+        assert!(
+            written.contains("profile") && written.contains("consul"),
+            "{written}"
+        );
     }
 
     /// Pairing a phone, unpairing one, listing them, and the OpenAI-compatible API's settings and

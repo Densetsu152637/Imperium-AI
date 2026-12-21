@@ -1,12 +1,11 @@
-//! The user's list of pack sources and the checks on a source's address and revision.
+//! The user's own list of pack sources, and the checks a source must pass.
 
-use super::error::{UpdateError, io};
-use super::snapshot::check_name;
-use serde::Deserialize;
-use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{UpdateError, check_name, io};
 
 /// One update source, from the user's own `pack-sources.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,12 +96,15 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// The sources' file name inside the configuration folder.
     pub const FILE: &'static str = "pack-sources.toml";
 
+    /// The path of the sources file in `config_dir`.
     pub fn path(config_dir: &Path) -> PathBuf {
         config_dir.join(Self::FILE)
     }
 
+    /// Reads the sources file in `config_dir`; a missing file is an empty list, and an entry with a bad name, address or revision is an error.
     pub fn load(config_dir: &Path) -> Result<Self, UpdateError> {
         let path = Self::path(config_dir);
         let text = match std::fs::read_to_string(&path) {
@@ -124,6 +126,7 @@ impl Sources {
         Ok(sources)
     }
 
+    /// Writes the sources file in `config_dir` atomically, creating the folder if needed.
     pub fn save(&self, config_dir: &Path) -> Result<(), UpdateError> {
         std::fs::create_dir_all(config_dir).map_err(io(config_dir))?;
         let text = toml::to_string(self).map_err(|error| {
@@ -132,14 +135,17 @@ impl Sources {
         write_atomic(&Self::path(config_dir), &text)
     }
 
+    /// The source named `name`, if any.
     pub fn get(&self, name: &str) -> Option<&Source> {
         self.sources.get(name)
     }
 
+    /// Every source by name, in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Source)> {
         self.sources.iter()
     }
 
+    /// Adds a source; the name, address and revision are checked, and a name already taken is refused.
     pub fn add(&mut self, name: &str, source: Source) -> Result<(), UpdateError> {
         check_name(name)?;
         check_url(&source.url)?;
@@ -155,6 +161,7 @@ impl Sources {
         Ok(())
     }
 
+    /// Removes the source named `name`; whether there was one.
     pub fn remove(&mut self, name: &str) -> bool {
         self.sources.remove(name).is_some()
     }

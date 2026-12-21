@@ -11,7 +11,7 @@ the harness itself exposes those.
 
 The harness is a client of the daemon, like `imperium chat`: it reads the endpoint file
 (`daemon.json` in the data folder, or a remote's with `--remote`), connects with the token in it over the local
-socket or loopback WebSocket, and calls the ordinary protocol methods
+socket, and calls the ordinary protocol methods
 ([02](02-architecture.md#protocol)). The session tools added no protocol methods; the
 [model tools](#model-tools) and the [session file tools](#environments-and-session-files) call
 methods protocol 0.101 added for them and for the desktop app (`models.hf_search`,
@@ -19,6 +19,16 @@ methods protocol 0.101 added for them and for the desktop app (`models.hf_search
 `2025-03-26`, `2024-11-05`; `initialize`, `ping`, `tools/list`, `tools/call`), written by hand in
 `imperium-cli` (`crates/imperium-cli/src/mcp_serve.rs`); only protocol messages go to standard
 output.
+
+**Transport.** When the endpoint names a local socket (a Windows named pipe or a Unix socket,
+`daemon.socket`, on by default), the harness connects and reconnects only over it
+(`Route::Socket` in `imperium-client`), never falling back to loopback TCP as other commands
+do: choosing a session's Ratio profile and answering permission requests are taken only from a
+process of the user's own on that socket, and on TCP the daemon refuses them (`-32005`). A pipe
+whose instances are all busy (a daemon that is starting, with several clients connecting at
+once) is waited for up to 30 seconds. An endpoint with no socket (`daemon.socket = false`) is
+reached at its loopback URL, where those calls are refused. The daemon's gate itself is
+unchanged: a forwarded or remote client is still refused.
 
 What it does not do:
 
@@ -33,8 +43,19 @@ What it does not do:
   the user in the desktop app or the CLI. The same holds for a request to `install_extension` or
   `uninstall_extension`: an agent never installs an extension without the user's explicit
   approval, so a harness driven by another agent cannot give it. The refusal is the harness's
-  (it reads the asked tool's name); the daemon's own `session.respond` does not tell its clients
-  apart, so a client other than the harness can still answer.
+  (it reads the asked tool's name), and the daemon refuses these requests to a caller key too.
+- **It answers only the sessions it started.** The caller vets each request of the sessions it
+  started against its own rules, as it would a subagent's, and allows or denies it; allowing a
+  request in any other session is refused by the harness (another MCP client's sessions, or the
+  user's, stay with the user). `start_session` asks the daemon for the session's
+  [caller key](05-tools-and-isolation.md#caller-keys), which the daemon gives only when the
+  harness is a process of the user's own on its local socket (not one an Imperium agent ran, not
+  on a server); the harness keeps it in memory, never in a tool result, and presents it with
+  every allowing answer, so the right survives the harness connecting to the daemon again, even
+  over loopback TCP, and a daemon restart. It ends with the harness process. When the daemon gives
+  no key, `start_session` returns its reason in `warnings`, and only the user can allow that
+  session's requests: `respond_permission` refuses an allow for it before asking the daemon,
+  which refuses it too (except on a server, which answers every token holder as before).
 - **It never shows the token.** The token stays in the harness process; no tool result or error
   includes it (the integration test checks every reply for it). The harness is as trusted as
   the user who can read the endpoint file: anything that can run it can drive the daemon, so
@@ -48,18 +69,21 @@ requests are read from the session's event history (`session.subscribe`), and a 
 
 | Tool | What it does |
 | ---- | ------------ |
-| `list_environments` | The environments (id, name, folders, runtime). |
+| `list_environments` | The environments (id, name, folders, runtime, `temporary`). |
 | `list_sessions` | Sessions with status, model and environment; filter by `environment`, `include_archived`. |
-| `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `harness`) and, with `prompt`, sends the first message. `harness` is the loop the root agent runs: `native`, a harness profile (`consul`) or a Ratio package that `harness.offered` lists ([selecting a harness](03-agent-engine.md#ratio-harness-selection-implemented)); a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and a Ratio harness needs `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders and a `cursor`. With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
+| `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `profile`) and, with `prompt`, sends the first message. `profile` (deprecated alias `harness`; giving both with different values is an error) is the Ratio profile, a Ratio execution script, the root agent runs: left out, `emperor`, a coordinator that spawns Aedile subagents itself, since an MCP client is most often an agent handing work to subagents. A `harness.select` of the user's other than `native` wins over that default, as the user's own stated preference. A `harness.select = "native"` does not: the daemon reports it the same as no setting, so the default still applies, and `profile: "native"` is the per-session opt-out. `native` runs the native loop; another profile such as `consul` (`aedile`, `apparitor` and `quaestor` have no turn entry, so they cannot be a root and are refused); or a Ratio package that `harness.offered` lists ([selecting a Ratio profile](03-agent-engine.md#ratio-harness-selection-implemented)). When the default `emperor` cannot run (`ratio.enabled` off, no `emperor` profile, the connection not on the local socket) the session starts in the native loop and the result's `note` says why. A profile named explicitly fails loudly instead: a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and the daemon refuses a Ratio profile without `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders, `profile` (what the session runs, `native` included), `note` when the default fell back, a `cursor`, and `warnings` when the daemon changed something (no caller key, say). With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
 | `send_message` | Sends `text` to a session: it starts a turn when idle and queues otherwise (`steer` joins the running turn). Returns a `cursor`; `wait_timeout_s` waits as above. |
 | `wait_for_turn` | Waits (`timeout_s`, default 60, at most 600) for the turn that began at `since`, or the latest turn. Returns an `outcome`: `completed`, `failed`, `stopped`, `permission_required`, `questions_asked`, or `timeout` (still running: call again). It also returns `assistant_text`, the `tool_log` of the window, `pending_permissions`, `pending_questions`, token `usage` and a `cursor` (see below). |
 | `get_session` | Status, pending permission requests and questions, and the latest turn's outcome. |
 | `get_tool_log` | Tool calls with arguments, results (clipped) and permission requests, oldest first (`since`, `limit`). |
 | `get_transcript` | The daemon's export of the whole session (`markdown` or `json`), including subagents. Verbatim: it may hold secrets the agents read. A long one loses its start (`max_chars`). |
-| `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. |
+| `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. Allowing is refused for a session this harness did not start. |
 | `answer_questions` | Answers an `ask_user` batch, one string per question. |
 | `stop_session` | Stops a session's work (`session.control` `stop`); it can be messaged again. |
-| `create_environment` | Creates an environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
+| `end_session` | Finishes a task: archives a session this connection started (`session.control` `archive`). When it was the last live session in a [temporary environment](14-projects-and-automation.md#temporary-environments-implemented) the daemon deletes the environment's record (never its folders); the result says `environment_removed`. |
+| `create_environment` | Creates a temporary environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
+| `add_environment_folder` | Asks to add an existing folder to an environment (`environment`, `folder`, optional `wait_timeout_s`). A request, not a change: the daemon refuses system folders, the home folder, credential stores and its own data, applies it when an `environment_add_folder` allow rule covers the folder, and otherwise asks the user in the app. Replies `applied`, `unchanged`, `pending` (with `approval_id`; applied later when the user approves) or `denied`. The harness cannot approve it. See [`environments.request_folder`](14-projects-and-automation.md#environments-implemented). |
+| `add_environment_memory` | Asks to write an entry into an environment's `Memory.md` (`environment`, `name`, `description`, `type`, `body`, optional `wait_timeout_s`), under `memory.write.environment` (`ask` shows the user the whole entry). Same replies. |
 | `list_session_files` | Lists a folder of a session this connection started (`session_id`, `root?`, `path?`). |
 | `read_session_file` | Reads a text file of a session this connection started (`session_id`, `path`, `root?`, `max_bytes?`), framed as untrusted. |
 | `hardware_info` | GPUs, RAM, the memory local models may use, free space for downloads, the llama.cpp runtime. |
@@ -184,9 +208,43 @@ apply. Reading tools are always offered. The two that spend bandwidth or disk:
 
 ### Environments and session files
 
-`create_environment` makes an environment over `environments.create` (`name`, `folders` that
-exist). Environments keep no model of their own: a `model` given here is remembered by this
+`create_environment` makes a temporary environment over `environments.create` (`name`, `folders`
+that exist, `temporary: true`). `start_session` with `project_dir` likewise makes a temporary
+environment unless one already has the folder. A task's environment is not a permanent entry in
+the user's list: call `end_session` when the agent is done, and the daemon deletes the
+environment with its last session (see
+[temporary environments](14-projects-and-automation.md#temporary-environments-implemented)).
+
+The harness cannot be counted on to say it is done: Claude Code may kill it the moment the agent
+stops, with a turn still running. So the daemon does the ending. `start_session` sends
+`session.create` `release_on_idle`, which ties the session to the harness's daemon connection.
+When that connection ends (end of input, a killed process, anything), the daemon archives the
+session as soon as it has nothing left to do and its environment is temporary: at once if it is
+idle, or when its turn ends if one is running, which survives the process dying. A session that is
+`needs_attention` (a permission or a question the user can answer in the app), `paused` (a usage
+limit) or still working is not archived while it is; it is left for the user, and archived by the
+daemon only when it finishes. A short grace after the connection ends lets a harness that lost its
+connection and opened it again take its sessions back (`session.control` `release_on_idle`, which
+it sends for every session it started). A session in an environment the user made is never
+archived this way. At end of input the harness also archives, at once and without waiting, the
+sessions it started in a temporary environment that are idle, watching a pull request or merged;
+everything else is the daemon's to release. A daemon that cannot be reached leaves the sessions
+as they are, and the daemon's start sweep does not remove an environment that still has a live
+session. Only the record goes: folders and files stay. An environment the user made, found by name, id or folder, is used
+as it is and never deleted. Environments keep no model of their own: a `model` given here is remembered by this
 connection and used by `start_session` in that environment when no model is given.
+
+`start_session` with `environment` (a name, case-insensitively, or an id) starts in that
+environment as the user configured it: all its folders, its isolation, permissions and runtime;
+`harness` and `worktree` apply there too, and no environment is made for the session.
+
+`add_environment_folder` and `add_environment_memory` let the harness ask for more. They only
+request (`environments.request_folder`, `environments.request_memory`): the daemon refuses
+folders it never hands out and entries `memory_remember` would refuse, applies what the user's
+own rules allow (an `environment_add_folder` allow rule, `memory.write.environment = auto`),
+and otherwise queues an approval that only the user answers in the app. A `pending` reply
+carries the `approval_id`; the change is applied when the user approves, and `list_environments`
+shows it. `wait_timeout_s` makes the call wait for the answer. Changes are logged by the daemon.
 
 `list_session_files` and `read_session_file` read through the daemon's read-only `files.list`
 and `files.read`, which confine every path to the session's own folders (canonicalised, no
@@ -240,6 +298,7 @@ Both flows are driven by Claude Code calling the tools; the results are JSON.
    (in the environment's folders) before trusting the result. `send_message` continues the same
    session with feedback.
 6. `stop_session` ends work that has gone wrong.
+7. `end_session` when the task is finished, so a temporary environment made for it is deleted.
 
 ### Smoke-test an agent capability
 
@@ -283,6 +342,13 @@ naming the secret, `max_bytes`, two downloads asked for at once starting one, th
 confirm, the default model refused, and a removal deleting only the confirmed repository's
 files. The session file tools are tested on a session one connection started: listing,
 reading, `max_bytes`, paths that leave the folder, and another connection refused.
+`crates/imperium-cli/tests/mcp_harness_default.rs` covers the default Ratio profile (`emperor`
+when Ratio is on, the native loop with a note when it is off), `native` and `emperor` named
+explicitly, profiles without a turn entry refused, a named profile failing with Ratio off, and the `harness` alias.
+`crates/imperium-cli/tests/mcp_transport.rs`, which never treats a caller as the user, covers
+the transport: the harness connects over the local socket, an unreachable socket is an error on
+that route rather than a fallback to TCP, and a client on loopback TCP is still refused a
+profile while its default falls back to native.
 
 ## Exposing Imperium's own tools (implemented)
 

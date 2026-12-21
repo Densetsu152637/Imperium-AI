@@ -1,23 +1,9 @@
-//! Finding a pack's skills and qualifying their names.
+//! Reading a pack's skills: the plugin name and the `skills/<name>/SKILL.md` folders.
 
-use super::types::{PackSkill, Tree};
-use crate::text;
-use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Whether `set` holds `key`, case ignored: on a filesystem that ignores case, another case
-/// reads the same file.
-pub(super) fn holds(set: &BTreeSet<String>, key: &str) -> bool {
-    set.contains(key)
-        || set
-            .iter()
-            .any(|item| item.to_lowercase() == key.to_lowercase())
-}
-
-/// The folder of a `/`-separated path, `""` at the pack root.
-pub(super) fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(dir, _)| dir)
-}
+use super::{PackSkill, Tree};
+use crate::text;
 
 /// The `name` in `.claude-plugin/plugin.json`.
 pub(super) fn plugin_name(tree: &dyn Tree) -> Option<String> {

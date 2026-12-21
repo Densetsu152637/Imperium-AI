@@ -7,7 +7,7 @@ use imperium_protocol::methods::{
     HarnessesCheck, HarnessesCheckParams, HarnessesCheckResult, HarnessesList, HarnessesListParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// A `.ratio` path as the daemon needs it (absolute); any other name as given.
 fn spec(name: &str) -> anyhow::Result<String> {

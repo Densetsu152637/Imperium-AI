@@ -13,10 +13,14 @@ use serde::{Deserialize, Serialize};
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
+    /// The lowest reasoning effort.
     Low,
+    /// A moderate reasoning effort.
     #[default]
     Medium,
+    /// A high reasoning effort.
     High,
+    /// The highest reasoning effort.
     Max,
 }
 
@@ -24,6 +28,7 @@ impl Effort {
     /// Every level, lowest first.
     pub const ALL: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Max];
 
+    /// The effort's lowercase name, as it is stored and sent.
     pub fn as_str(self) -> &'static str {
         match self {
             Effort::Low => "low",

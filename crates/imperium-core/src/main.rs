@@ -43,6 +43,7 @@ fn main() -> anyhow::Result<()> {
     }
     imperium_core::run_pty_supervisor_if_asked();
     imperium_core::run_limit_if_asked();
+    imperium_core::run_runtime_promote_if_asked();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("IMPERIUM_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
@@ -201,6 +202,15 @@ async fn run() -> anyhow::Result<()> {
     // Before any session loads plugins: records what is installed so nothing that runs today stops.
     daemon.migrate_plugins();
     let resumed = daemon.resume_sessions();
+    // Temporary environments (made for an MCP agent's task) whose sessions ended while the
+    // daemon was down.
+    let swept = daemon.sweep_temporary_environments();
+    if swept > 0 {
+        tracing::info!(
+            environments = swept,
+            "removed temporary environments left behind"
+        );
+    }
     if resumed > 0 {
         tracing::info!(
             sessions = resumed,

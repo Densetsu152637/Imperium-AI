@@ -240,6 +240,16 @@ pub enum SessionEvent {
         #[ts(as = "Option<f64>", optional)]
         at_ms: Option<u64>,
     },
+    /// A subagent task collected a counted rejection (protocol 0.108). Emitted under the task's
+    /// own agent id, only while the user has bound escalation (`[escalation]`); with nothing
+    /// bound no such event exists. `count` is the task's counted rejections in the running turn
+    /// (this one included) and `threshold` what fires the escalation hook.
+    AgentRejected {
+        task_id: String,
+        kind: RejectionKind,
+        count: u32,
+        threshold: u32,
+    },
     /// The agent finished the turn.
     TurnCompleted {
         usage: TokenUsage,
@@ -595,6 +605,41 @@ pub struct Attachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub preview: Option<String>,
+}
+
+/// Why a subagent task's work was rejected (`agent_rejected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RejectionKind {
+    /// The user declined an approval the task asked for.
+    ApprovalDeclined,
+    /// A tool did not run, or returned an error status (an exit code the task expects is no
+    /// error).
+    ToolFailed,
+    /// A critic the engine started for the task refused its result.
+    CriticRejected,
+}
+
+impl RejectionKind {
+    /// The kind's name as `escalation.kinds` and `agent_rejected` spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RejectionKind::ApprovalDeclined => "approval_declined",
+            RejectionKind::ToolFailed => "tool_failed",
+            RejectionKind::CriticRejected => "critic_rejected",
+        }
+    }
+
+    /// The kind named `name`, `None` for any other text.
+    pub fn parse(name: &str) -> Option<RejectionKind> {
+        match name {
+            "approval_declined" => Some(RejectionKind::ApprovalDeclined),
+            "tool_failed" => Some(RejectionKind::ToolFailed),
+            "critic_rejected" => Some(RejectionKind::CriticRejected),
+            _ => None,
+        }
+    }
 }
 
 /// What an attachment is, which decides how the model receives it.

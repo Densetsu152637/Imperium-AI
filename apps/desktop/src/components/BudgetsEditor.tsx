@@ -22,6 +22,7 @@ import type {
 import { describeUsage, formatShare } from "../models/budgets";
 import { type DaemonClient, formatTokens } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
+import { useUnsavedEdit } from "../settings/unsavedEdits";
 import { LoadingState } from "./LoadingState";
 import { Notice } from "@imperium/ui";
 import { Select } from "./Select";
@@ -125,13 +126,10 @@ export function BudgetsSection({ client }: { client: DaemonClient }) {
     };
   }, [client]);
 
-  if (!saved || !draft) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState />;
-  const changed = JSON.stringify(draft) !== JSON.stringify(saved.settings);
-  const endpoints = [...new Set(specs.map((spec) => spec.split(":")[0]))].sort();
-  const setBudget = (index: number, change: Partial<Budget>) =>
-    setDraft({ ...draft, limits: draft.limits.map((budget, i) => (i === index ? { ...budget, ...change } : budget)) });
+  const changed = saved !== null && draft !== null && JSON.stringify(draft) !== JSON.stringify(saved.settings);
 
-  const save = async () => {
+  const save = async (): Promise<boolean> => {
+    if (!draft) return true;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -140,12 +138,20 @@ export function BudgetsSection({ client }: { client: DaemonClient }) {
       setSaved(result);
       setDraft(result.settings);
       setNotice("Saved. Budgets apply at once; usage already recorded in the current windows counts.");
+      return true;
     } catch (failure) {
       setError(message(failure));
+      return false;
     } finally {
       setBusy(false);
     }
   };
+  useUnsavedEdit("budgets", "Budgets", changed, save);
+
+  if (!saved || !draft) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState />;
+  const endpoints = [...new Set(specs.map((spec) => spec.split(":")[0]))].sort();
+  const setBudget = (index: number, change: Partial<Budget>) =>
+    setDraft({ ...draft, limits: draft.limits.map((budget, i) => (i === index ? { ...budget, ...change } : budget)) });
 
   return (
     <>

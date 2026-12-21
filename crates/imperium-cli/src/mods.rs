@@ -11,7 +11,7 @@ use imperium_protocol::methods::{
     ModInspect, ModInspectParams, ModInstall, ModInstallParams, ModList, ModListParams, ModPreview,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// What each permission lets the mod's frame ask the app for.
 const PERMISSIONS: [(&str, &str); 4] = [
@@ -225,7 +225,7 @@ pub fn update(id: String, sha256: Option<String>, yes: bool) -> anyhow::Result<(
 /// machine, which may be elsewhere). Anything else (a URL, or a folder on a remote daemon's
 /// machine) is passed on as given.
 pub(crate) fn absolute_folder(source: String) -> String {
-    let local = crate::REMOTE.get().is_none_or(Option::is_none);
+    let local = crate::rpc::REMOTE.get().is_none_or(Option::is_none);
     if local
         && Path::new(&source).is_dir()
         && let Ok(absolute) = std::path::absolute(&source)

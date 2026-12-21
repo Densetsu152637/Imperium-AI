@@ -13,6 +13,13 @@
   gap: calc(2 * var(--px));
 }
 
+/* A row that joins a list while it is showing (a new session, an environment) fades in. The rows
+   a list starts with, and those of a list that mounts again, carry no class and appear at once
+   (shared/joined.ts). */
+.list > li.joined {
+  animation: fade-in var(--dur-base) var(--ease-enter);
+}
+
 .list button {
   width: 100%;
   text-align: left;

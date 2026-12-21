@@ -1093,7 +1093,12 @@ async fn locate_refuses_a_path_outside_the_roots_before_touching_the_file_system
             .expect_err(crafted)
             .to_string();
         assert!(
-            message.contains("not inside any folder") || message.contains("outside"),
+            // On Linux a backslash name is no UNC path but a relative name, refused by its
+            // spelling below the root (names.rs); elsewhere it lies outside every folder.
+            message.contains("not inside any folder")
+                || message.contains("outside")
+                || message.contains("is absolute")
+                || message.contains("holds a backslash"),
             "{crafted}: {message}"
         );
         // A network attempt would take far longer than a spelling check.

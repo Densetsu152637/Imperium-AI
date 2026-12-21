@@ -6,7 +6,7 @@
 //! `prompt.submit` hook may be a security check, so every hook is active from the start (they
 //! cost no context and run nothing until their event).
 
-#![warn(unreachable_pub)]
+#![warn(unreachable_pub, missing_docs)]
 
 pub mod activation;
 pub mod agents;
@@ -33,6 +33,7 @@ pub use skills::{Skill, SkillSource};
 pub struct Sources {
     /// The user's configuration folder: `skills/`, `commands/`, and `plugins/` inside it.
     pub config_dir: PathBuf,
+    /// The project folder.
     pub project_dir: PathBuf,
     /// More plugin folders (each a plugin, or a folder of plugins). These may include folders an
     /// environment's configuration added, so a plugin found only here is not the user's own.
@@ -46,6 +47,7 @@ pub struct Sources {
     pub disabled_plugins: Vec<String>,
     /// `[[hooks]]` from the user's configuration.
     pub hooks: Vec<ConfiguredHook>,
+    /// How long a plugin's MCP server may take to answer a request.
     pub server_timeout: Duration,
     /// Load skills and plugins on first use; off, everything loads up front.
     pub lazy: bool,
@@ -83,8 +85,11 @@ pub struct SkillGate {
 /// Everything extensions contribute to a session.
 #[derive(Debug, Clone, Default)]
 pub struct Extensions {
+    /// The skills found, after precedence.
     pub skills: Vec<Skill>,
+    /// The hooks to run, from the user's configuration and from plugins.
     pub hooks: Hooks,
+    /// The slash commands found.
     pub commands: Vec<SlashCommand>,
     /// Named subagents, by name, after precedence (see [`agents`]).
     pub agents: Vec<AgentDef>,
@@ -254,56 +259,12 @@ pub fn load_with_secrets(
     project_trusted: bool,
     secrets: Option<&plugins::PluginSecrets>,
 ) -> Extensions {
-    let mut plugin_dirs = vec![sources.config_dir.join("plugins")];
-    plugin_dirs.extend(sources.plugin_dirs.iter().cloned());
-    let (mut plugins, mut notices) = plugins::discover_with(
-        &plugin_dirs,
-        sources.server_timeout,
-        &sources.downloaded,
-        sources
-            .allowed
-            .as_deref()
-            .map(|allowed| (sources.config_dir.join("plugins"), allowed)),
-        secrets,
-    );
-    plugins.retain(|plugin| !sources.disabled_plugins.contains(&plugin.name));
-    restrict_foreign_hooks(&mut plugins, sources);
-    confine_plugin_environments(&mut plugins, sources);
+    let (plugins, mut notices) = load_plugins(sources, secrets);
     let eager = |name: &str| !sources.lazy || sources.eager.iter().any(|eager| eager == name);
 
     let project = &sources.project_dir;
-    let (project_skill_dirs, skill_folder_notices) =
-        project_folders(project, [".imperium/skills", ".claude/skills"]);
-    notices.extend(skill_folder_notices);
-    let mut skill_dirs = vec![skills::SkillSource::new(
-        sources.config_dir.join("skills"),
-        "user".to_string(),
-    )];
-    skill_dirs.extend(
-        project_skill_dirs
-            .into_iter()
-            .map(|dir| skills::SkillSource::new(dir, "project".to_string())),
-    );
-    let (project_command_dirs, command_folder_notices) =
-        project_folders(project, [".imperium/commands", ".claude/commands"]);
-    notices.extend(command_folder_notices);
-    let mut command_dirs = vec![(
-        sources.config_dir.join("commands"),
-        "user".to_string(),
-        None,
-    )];
-    command_dirs.extend(
-        project_command_dirs
-            .into_iter()
-            .map(|dir| (dir, "project".to_string(), None)),
-    );
-    let mut hooks = Vec::new();
-    for hook in sources.hooks.iter().cloned() {
-        match hook.into_hook("user config") {
-            Ok(hook) => hooks.push(hook),
-            Err(error) => notices.push(format!("[[hooks]]: {error}")),
-        }
-    }
+    let (mut skill_dirs, mut command_dirs) = user_and_project_dirs(sources, &mut notices);
+    let mut hooks = configured_hooks(sources, &mut notices);
     // Lowest precedence first: plugins (added below), the user's, the project's.
     let mut agent_folders = Vec::new();
     let mut lazy_plugins = Vec::new();
@@ -339,21 +300,7 @@ pub fn load_with_secrets(
         &sources.skill_gate.withheld,
         &sources.skill_gate.agent,
     );
-    // A namespaced skill matches by its full name, or by its bare name only while no other
-    // skill has it, so an eager name never pulls in a same-named skill of another plugin.
-    let bare_counts: Vec<usize> = skills
-        .iter()
-        .map(|skill| {
-            skills
-                .iter()
-                .filter(|other| other.name == skill.name)
-                .count()
-        })
-        .collect();
-    for (skill, count) in skills.iter_mut().zip(bare_counts) {
-        skill.eager = eager(&skill.full_name())
-            || (eager(&skill.name) && (skill.prefix.is_none() || count == 1));
-    }
+    mark_eager(&mut skills, eager);
     notices.append(&mut skill_problems);
     agent_folders.push(AgentFolder::new(sources.config_dir.join("agents"), "user"));
     let (project_agent_folders, agent_folder_notices) =
@@ -369,6 +316,98 @@ pub fn load_with_secrets(
         commands: commands::discover(&command_dirs),
         plugins: Arc::new(PluginTools::new(lazy_plugins)),
         notices,
+    }
+}
+
+/// A `commands/` folder to read, where it came from, and the namespace of its commands.
+type CommandDir = (PathBuf, String, Option<String>);
+
+/// The plugins found in the plugin folders that are not disabled, with their hooks and
+/// environments set to what their folder allows, and what to tell the user about them.
+fn load_plugins(
+    sources: &Sources,
+    secrets: Option<&plugins::PluginSecrets>,
+) -> (Vec<plugins::Plugin>, Vec<String>) {
+    let mut plugin_dirs = vec![sources.config_dir.join("plugins")];
+    plugin_dirs.extend(sources.plugin_dirs.iter().cloned());
+    let (mut plugins, notices) = plugins::discover_with(
+        &plugin_dirs,
+        sources.server_timeout,
+        &sources.downloaded,
+        sources
+            .allowed
+            .as_deref()
+            .map(|allowed| (sources.config_dir.join("plugins"), allowed)),
+        secrets,
+    );
+    plugins.retain(|plugin| !sources.disabled_plugins.contains(&plugin.name));
+    restrict_foreign_hooks(&mut plugins, sources);
+    confine_plugin_environments(&mut plugins, sources);
+    (plugins, notices)
+}
+
+/// The user's skill and command folders, then the project's.
+fn user_and_project_dirs(
+    sources: &Sources,
+    notices: &mut Vec<String>,
+) -> (Vec<skills::SkillSource>, Vec<CommandDir>) {
+    let project = &sources.project_dir;
+    let (project_skill_dirs, skill_folder_notices) =
+        project_folders(project, [".imperium/skills", ".claude/skills"]);
+    notices.extend(skill_folder_notices);
+    let mut skill_dirs = vec![skills::SkillSource::new(
+        sources.config_dir.join("skills"),
+        "user".to_string(),
+    )];
+    skill_dirs.extend(
+        project_skill_dirs
+            .into_iter()
+            .map(|dir| skills::SkillSource::new(dir, "project".to_string())),
+    );
+    let (project_command_dirs, command_folder_notices) =
+        project_folders(project, [".imperium/commands", ".claude/commands"]);
+    notices.extend(command_folder_notices);
+    let mut command_dirs = vec![(
+        sources.config_dir.join("commands"),
+        "user".to_string(),
+        None,
+    )];
+    command_dirs.extend(
+        project_command_dirs
+            .into_iter()
+            .map(|dir| (dir, "project".to_string(), None)),
+    );
+    (skill_dirs, command_dirs)
+}
+
+/// The hooks of the user's configuration; one that is not valid is reported and left out.
+fn configured_hooks(sources: &Sources, notices: &mut Vec<String>) -> Vec<Hook> {
+    let mut hooks = Vec::new();
+    for hook in sources.hooks.iter().cloned() {
+        match hook.into_hook("user config") {
+            Ok(hook) => hooks.push(hook),
+            Err(error) => notices.push(format!("[[hooks]]: {error}")),
+        }
+    }
+    hooks
+}
+
+/// Marks the skills that load up front. A namespaced skill matches by its full name, or by its
+/// bare name only while no other skill has it, so an eager name never pulls in a same-named
+/// skill of another plugin.
+fn mark_eager(skills: &mut [Skill], eager: impl Fn(&str) -> bool) {
+    let bare_counts: Vec<usize> = skills
+        .iter()
+        .map(|skill| {
+            skills
+                .iter()
+                .filter(|other| other.name == skill.name)
+                .count()
+        })
+        .collect();
+    for (skill, count) in skills.iter_mut().zip(bare_counts) {
+        skill.eager = eager(&skill.full_name())
+            || (eager(&skill.name) && (skill.prefix.is_none() || count == 1));
     }
 }
 

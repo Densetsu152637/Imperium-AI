@@ -13,6 +13,7 @@ import type { Plan } from "./Plan";
 import type { Question } from "./Question";
 import type { QuestionOutcome } from "./QuestionOutcome";
 import type { QueuedMessage } from "./QueuedMessage";
+import type { RejectionKind } from "./RejectionKind";
 import type { SessionStatus } from "./SessionStatus";
 import type { SubagentResult } from "./SubagentResult";
 import type { TokenCountMethod } from "./TokenCountMethod";
@@ -154,7 +155,7 @@ text: string, model: string,
 /**
  * When it happened, in milliseconds since the Unix epoch; absent in older journals.
  */
-at_ms?: number, } | { "type": "turn_completed", usage: TokenUsage, 
+at_ms?: number, } | { "type": "agent_rejected", task_id: string, kind: RejectionKind, count: number, threshold: number, } | { "type": "turn_completed", usage: TokenUsage, 
 /**
  * Absent when the model has no configured prices.
  */

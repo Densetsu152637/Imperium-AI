@@ -39,10 +39,6 @@
     "count": 5,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/environments/EnvironmentWindow.tsx": {
-    "count": 7,
-    "stage": "UIX/6"
-  },
   "apps/desktop/src/layout/Columns.tsx": {
     "count": 1,
     "stage": "UIX/3"
@@ -107,10 +103,6 @@
     "count": 3,
     "stage": "UIX/4"
   },
-  "apps/desktop/src/panels/EnvironmentAgents.tsx": {
-    "count": 4,
-    "stage": "UIX/6"
-  },
   "apps/desktop/src/panels/EnvironmentConfigSection.tsx": {
     "count": 1,
     "stage": "UIX/6"
@@ -136,7 +128,7 @@
     "stage": "UIX/5"
   },
   "apps/desktop/src/panels/NavigationPanels.tsx": {
-    "count": 3,
+    "count": 2,
     "stage": "UIX/3"
   },
   "apps/desktop/src/panels/NewSessionPanel.tsx": {
@@ -151,13 +143,25 @@
     "count": 10,
     "stage": "UIX/5"
   },
-  "apps/desktop/src/panels/ReviewPanel.tsx": {
+  "apps/desktop/src/panels/QueueView.tsx": {
     "count": 3,
-    "stage": "UIX/5"
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/ResumeControls.tsx": {
+    "count": 1,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/SessionEntries.tsx": {
+    "count": 2,
+    "stage": "UIX/4"
   },
   "apps/desktop/src/panels/SessionPanel.tsx": {
-    "count": 16,
+    "count": 10,
     "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/SessionRow.tsx": {
+    "count": 1,
+    "stage": "UIX/3"
   },
   "apps/desktop/src/panels/TelemetryPanel.tsx": {
     "count": 1,
@@ -183,12 +187,8 @@
     "count": 1,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/settings/ConfigRow.tsx": {
-    "count": 1,
-    "stage": "UIX/6"
-  },
   "apps/desktop/src/settings/FieldRow.tsx": {
-    "count": 2,
+    "count": 1,
     "stage": "UIX/6"
   },
   "apps/desktop/src/settings/PersonalityRow.tsx": {
@@ -206,5 +206,37 @@
   "apps/desktop/src/shared/UpdateControl.tsx": {
     "count": 3,
     "stage": "UIX/3"
+  },
+  "apps/desktop/src/panels/review/ReviewFiles.tsx": {
+    "count": 3,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/EnvironmentAgents.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/panels/agents/AgentList.tsx": {
+    "count": 3,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/DangerSection.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/FoldersSection.tsx": {
+    "count": 2,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/GeneralSection.tsx": {
+    "count": 2,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/MemorySection.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/WindowChrome.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
   }
 }

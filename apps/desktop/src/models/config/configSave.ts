@@ -1,0 +1,78 @@
+// Saving the model configuration: Save, and Apply that keeps the dialog open.
+
+import { useEffect } from "react";
+import type { DaemonClient } from "@imperium/client";
+import type { ModelConfigResult, ModelSetConfigParams } from "@imperium/protocol";
+
+import { callAsUser } from "../../daemon/userCall";
+import { message, type Availability, type ConfigState, type Edits } from "./configState";
+
+/**
+ * Saves the changed models. With `close`, closes the dialog after; without (Apply), keeps it
+ * open, shows what is now in effect (such as a pool cut to fit or the layers on the GPU), and
+ * says so briefly. Closing after an Apply keeps what was applied.
+ */
+export function useSave(
+  client: DaemonClient | null,
+  s: ConfigState,
+  avail: Availability,
+  edits: Edits,
+  on: { onClose: () => void; onSaved: () => void },
+) {
+  const { saving, newDefault, applied, setError, setSaving, setConfig, setLocalDrafts, setTableDrafts, setLocalSwitches, setNewDefault, setApplied } = s;
+  const { defaultOff } = avail;
+  const save = async (close: boolean) => {
+    if (!client || saving) return;
+    setError(null);
+    let params: ModelSetConfigParams;
+    try {
+      params = edits.collect();
+    } catch (e) {
+      setError(message(e));
+      return;
+    }
+    if (params.local.length === 0 && params.table.length === 0 && params.disabled === null) {
+      if (close) on.onClose();
+      return;
+    }
+    setSaving(true);
+    let switchedDefault: string | null = null;
+    try {
+      // The new default first: the daemon refuses to switch the old one off while it is the default.
+      if (defaultOff !== null && newDefault !== "") {
+        await callAsUser(client, "models.use", { model: newDefault });
+        switchedDefault = newDefault;
+      }
+      const result = await callAsUser<ModelConfigResult>(client, "models.set_config", params);
+      on.onSaved();
+      if (close) {
+        on.onClose();
+        return;
+      }
+      setConfig(result);
+      setLocalDrafts({});
+      setTableDrafts({});
+      setLocalSwitches({});
+      setNewDefault("");
+      setApplied(true);
+    } catch (e) {
+      // The default was changed by the first call even though the rest failed.
+      if (switchedDefault !== null) {
+        on.onSaved();
+        setError(`${message(e)} (your default model was already changed to ${switchedDefault})`);
+      } else {
+        setError(message(e));
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // The "Saved" note after an Apply fades after a moment.
+  useEffect(() => {
+    if (!applied) return;
+    const timer = setTimeout(() => setApplied(false), 2500);
+    return () => clearTimeout(timer);
+  }, [applied]);
+  return save;
+}

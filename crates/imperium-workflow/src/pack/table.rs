@@ -1,8 +1,8 @@
-//! Trigger tables in Markdown.
+//! The trigger tables of an index file: their rows and the root-only notes in their cells.
 
-use crate::text;
-use crate::text::terms;
 use std::collections::BTreeSet;
+
+use crate::text::{self, terms};
 
 /// What a cell says is root only: for each `<words> section is root only` (or `sections are`),
 /// the words naming the section.

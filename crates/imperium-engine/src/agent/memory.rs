@@ -615,7 +615,9 @@ impl LessonAsk {
             }
             let allowed = matches!(
                 decision,
-                Some(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+                Some(crate::session::Reply::Decided(
+                    PermissionDecision::Allow | PermissionDecision::AllowForSession
+                ))
             );
             if !allowed || self.shared.strong_count() == 0 {
                 continue;

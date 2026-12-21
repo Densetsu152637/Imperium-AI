@@ -1,21 +1,119 @@
 //! The on-disk store of pins and pending updates.
 
-use super::diff::Diff;
-use super::error::{UpdateError, io};
-use super::pins::{
-    AcceptError, PINNED_CACHE, PINNED_TTL, PackStore, Pending, Pin, Pinned, PinnedPack,
-    PinnedSnapshot, Pins,
-};
-use super::snapshot::{MIN_HASH_PREFIX, Snapshot, check_name};
-use super::sources::write_atomic;
-use crate::pack::Pack;
-use imperium_api::time::unix_secs;
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use imperium_api::time::unix_secs;
+use serde::{Deserialize, Serialize};
+
+use super::sources::write_atomic;
+use super::{Diff, MIN_HASH_PREFIX, Snapshot, UpdateError, check_name, io};
+use crate::pack::Pack;
+
+/// An accepted version of a pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    /// The address the version was fetched from.
+    pub url: String,
+    /// The SHA-256 of the pack's content ([`Snapshot::hash`]).
+    pub hash: String,
+    /// The commit it was fetched at.
+    pub commit: String,
+    /// When it was accepted, in seconds since the Unix epoch.
+    pub accepted: u64,
+}
+
+/// A fetched version waiting for the user's decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    /// The address the version was fetched from.
+    pub url: String,
+    /// The SHA-256 of the pack's content ([`Snapshot::hash`]).
+    pub hash: String,
+    /// The commit it was fetched at.
+    pub commit: String,
+    /// When it was fetched, in seconds since the Unix epoch.
+    pub fetched: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Pins {
+    #[serde(default)]
+    packs: BTreeMap<String, Pin>,
+}
+
+/// A pinned pack that is ready to load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPack {
+    /// The pack's name.
+    pub name: String,
+    /// The folder holding the pinned files.
+    pub dir: PathBuf,
+    /// The pinned content's SHA-256.
+    pub hash: String,
+}
+
+/// The pinned packs that passed their hash check, and what was skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pinned {
+    /// The packs ready to load.
+    pub packs: Vec<PinnedPack>,
+    /// Why a pinned pack was skipped, in plain words.
+    pub notices: Vec<String>,
+}
+
+/// A pinned version with its content.
+#[derive(Debug, Clone)]
+pub struct PinnedSnapshot {
+    /// The accepted version's record.
+    pub pin: Pin,
+    /// The pinned files.
+    pub snapshot: Snapshot,
+}
+
+/// Why an update could not be accepted.
+#[derive(Debug, thiserror::Error)]
+pub enum AcceptError {
+    /// The pack has no staged update.
+    #[error("{0} has no pending update; run imperium pack check first")]
+    NoPending(String),
+    #[error(
+        "that is not the pending version ({0}); read it with imperium pack diff and pass its hash"
+    )]
+    /// The hash given is not the staged version's.
+    HashMismatch(String),
+    #[error(
+        "this update has changes that may loosen what agents must do (see the marked items); read them, then accept again with --allow-loosening"
+    )]
+    /// The update has findings that may loosen what agents must do, and the user has not separately allowed that.
+    Loosening,
+    /// The staged files are not a loadable pack.
+    #[error("the pending update is not a loadable pack: {0}")]
+    NotAPack(String),
+    /// The staged files changed after they were staged.
+    #[error("the staged files no longer match their hash; run imperium pack check again")]
+    Tampered,
+    /// Reading or writing the store failed.
+    #[error(transparent)]
+    Update(#[from] UpdateError),
+}
+
+/// How long a verified [`PackStore::pinned`] result is reused, so one session start (which asks
+/// for the packs and for their personalities) and a settings screen hash the packs once.
+const PINNED_TTL: Duration = Duration::from_secs(2);
+
+static PINNED_CACHE: Mutex<BTreeMap<PathBuf, (Instant, Pinned)>> = Mutex::new(BTreeMap::new());
+
+/// Pins and pending updates, under `<data>/packs/`.
+#[derive(Debug, Clone)]
+pub struct PackStore {
+    root: PathBuf,
+}
 
 impl PackStore {
+    /// A store under `<data_dir>/packs/`.
     pub fn new(data_dir: &Path) -> Self {
         PackStore {
             root: data_dir.join("packs"),
@@ -58,6 +156,7 @@ impl PackStore {
         write_atomic(&self.pins_file(), &text)
     }
 
+    /// Every pin, by pack name.
     pub fn pins(&self) -> Result<BTreeMap<String, Pin>, UpdateError> {
         Ok(self.read_pins()?.packs)
     }

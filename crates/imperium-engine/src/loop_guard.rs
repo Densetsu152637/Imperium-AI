@@ -6,7 +6,7 @@
 //!
 //! - the same call (tool name and canonical arguments) with the same result, one right after
 //!   the other, within the last `window` calls;
-//! - a cycle of 2 to 4 calls, calls and results alike, that comes round again and again with
+//! - a cycle of 2 to 8 calls, calls and results alike, that comes round again and again with
 //!   nothing between;
 //! - the same reply text, round after round, with no call that came back with anything new.
 //!
@@ -25,7 +25,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde_json::Value;
 
 /// Longest cycle looked for.
-const MAX_PERIOD: usize = 4;
+const MAX_PERIOD: usize = 8;
 /// Whether the tool only looks: a different call to one of them does not start the count
 /// again. From the tools' own metadata (a built-in file tool's access, a model-facing tool's
 /// `read_only`); a tool nothing is known about (a plugin's, an MCP server's) changes things.
@@ -98,7 +98,7 @@ pub(crate) struct LoopGuard {
     last_text: String,
     text_streak: u32,
     nudged: bool,
-    /// Calls since the last one that repeated the one before it; enough of them end the
+    /// New calls since the last one that repeated the one before it; enough of them end the
     /// warning, so a loop that starts again much later is warned about again.
     quiet: usize,
 }
@@ -133,21 +133,24 @@ impl LoopGuard {
             label: label(name, &canonical),
         };
         let repeats_last = self.calls.back() == Some(&call);
-        if !observing(name) && !repeats_last && !self.calls.contains(&call) {
+        let novel = !self.calls.contains(&call);
+        if !observing(name) && !repeats_last && novel {
             // A call that changes things, and did not just happen with the same result, is
             // progress: what came before it no longer counts. One that did (a failing edit
             // or test tried again) keeps the history, so a cycle through it is seen.
             self.calls.clear();
             self.fresh_this_round = true;
-        } else if !self.calls.contains(&call) {
+        } else if novel {
             self.fresh_this_round = true;
         }
         self.calls.push_back(call);
         if repeats_last {
             self.quiet = 0;
-        } else {
+        } else if novel {
+            // Only calls not seen lately count as quiet: a cycle coming round again is the
+            // loop the warning is about, so the lap that follows it must still stop the turn.
             self.quiet += 1;
-            if self.quiet >= self.window() {
+            if self.quiet >= self.window().max(MAX_PERIOD + 1) {
                 self.nudged = false;
             }
         }
@@ -249,9 +252,14 @@ impl LoopGuard {
 
 /// The tell-the-model notice for a first detection.
 pub(crate) fn nudge_text(what: &str) -> String {
+    format!("<loop-notice>{}</loop-notice>", nudge_body(what))
+}
+
+/// The words of [`nudge_text`] without its tag, for a caller that frames the notice itself.
+pub(crate) fn nudge_body(what: &str) -> String {
     format!(
-        "<loop-notice>Loop guard: {what}. You are repeating yourself without making progress. \
-         Change your approach, or finish and report what you have.</loop-notice>"
+        "Loop guard: {what}. You are repeating yourself without making progress. \
+         Change your approach, or finish and report what you have."
     )
 }
 
@@ -555,6 +563,54 @@ mod tests {
             found = round(&mut guard, "web_search", r#"{"q":"x"}"#, "b").or(found);
         }
         assert!(found.is_some(), "a cycle of read-only calls is seen");
+    }
+
+    #[test]
+    fn a_cycle_of_five_or_seven_calls_is_detected() {
+        for period in [5_usize, 7, 8] {
+            let mut guard = guard();
+            let mut found = None;
+            for _ in 0..3 {
+                for step in 0..period {
+                    let args = format!(r#"{{"n":{step}}}"#);
+                    found = round(&mut guard, "grep", &args, &format!("r{step}")).or(found);
+                }
+            }
+            assert!(
+                matches!(&found, Some(Detection::Nudge(what)) if what.contains(&format!("cycle of {period}"))),
+                "period {period}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_nudge_text_is_unchanged() {
+        assert_eq!(
+            nudge_text("x"),
+            "<loop-notice>Loop guard: x. You are repeating yourself without making progress. Change your approach, or finish and report what you have.</loop-notice>"
+        );
+    }
+
+    #[test]
+    fn a_small_window_still_stops_a_cycle_after_the_warning() {
+        // The reset after a warning counts new calls only, so a cycle shorter than the window
+        // that goes on after the warning is stopped, whatever the window.
+        let mut guard = LoopGuard::new(LoopGuardConfig {
+            window: 3,
+            ..LoopGuardConfig::default()
+        });
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            for step in 0..5 {
+                let args = format!(r#"{{"n":{step}}}"#);
+                seen.extend(round(&mut guard, "grep", &args, &format!("r{step}")));
+            }
+        }
+        assert!(
+            matches!(seen.first(), Some(Detection::Nudge(_))),
+            "{seen:?}"
+        );
+        assert!(matches!(seen.get(1), Some(Detection::Stop(_))), "{seen:?}");
     }
 
     #[test]

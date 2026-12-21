@@ -45,7 +45,7 @@
   width: calc(12 * var(--px));
   height: calc(12 * var(--px));
   border-radius: var(--radius-full);
-  background: radial-gradient(circle, var(--accent) 0 32%, transparent 36%);
+  background: radial-gradient(circle, var(--accent-strong) 0 32%, transparent 36%);
   border: calc(1.5 * var(--px)) solid var(--text-muted);
 }
 
@@ -70,7 +70,7 @@
 }
 
 .connection[data-state="connecting"]::before {
-  background: var(--accent);
+  background: var(--accent-strong);
   animation: pulse var(--dur-pulse) var(--ease-standard) infinite;
 }
 

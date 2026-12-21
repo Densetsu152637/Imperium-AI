@@ -381,23 +381,28 @@ fn the_host_is_pinned_whatever_the_environment_says() {
     assert!(status.success());
 
     // No source file of the client reads the environment, so none could pick a host.
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut folders = vec![src];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).unwrap() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                // A module split into a folder is part of the client too.
-                folders.push(path);
-                continue;
+                sources(&path, out);
+            } else {
+                out.push(path);
             }
-            let text = std::fs::read_to_string(&path).unwrap();
-            assert!(
-                !text.contains("env::var"),
-                "{} reads the environment",
-                path.display()
-            );
         }
+    }
+    let mut files = Vec::new();
+    sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("env::var"),
+            "{} reads the environment",
+            path.display()
+        );
     }
 }
 

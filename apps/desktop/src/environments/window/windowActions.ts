@@ -1,0 +1,207 @@
+// What the environment window does: the daemon calls (folders, Memory.md, save, delete) and the
+// rules for saving and closing with unsaved edits.
+
+import type { DaemonClient } from "@imperium/client";
+import type { EnvironmentInfo, PermissionSet } from "@imperium/protocol";
+
+import { userCaller } from "../../daemon/userCall";
+import { pickFolder } from "../../daemon/connection";
+import { isRemote, runtimeOf } from "../../panels/EnvironmentRuntimeFields";
+import { closeAction, environmentDirty, footerSaveBlocked, saveTarget, worktreeDirDraft } from "../environmentSections";
+import { sameFolder } from "../projectIcons";
+import { message, type WindowProps, type WindowState } from "./windowState";
+
+/** The window's actions. */
+export interface WindowActions {
+  addFolder: (typed?: string) => Promise<void>;
+  removeFolder: (folder: string) => Promise<void>;
+  openWorking: (target: "folder" | "memory") => Promise<void>;
+  remove: () => Promise<void>;
+  saveEnvironment: () => void;
+  saveNow: () => void;
+  /** Esc, the backdrop, the X and Cancel: unsaved edits ask first; asking again discards them. */
+  requestClose: (fromKey?: boolean) => void;
+}
+
+/** Runs a daemon call, showing its error in the window. */
+function makeAttempt({ client, setBusy, setError }: WindowState) {
+  return async <T,>(work: (client: DaemonClient) => Promise<T>): Promise<T | null> => {
+    if (!client) {
+      setError("Imperium Core is not connected.");
+      return null;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      return await work(client);
+    } catch (failure) {
+      setError(message(failure));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+}
+
+type Attempt = ReturnType<typeof makeAttempt>;
+
+/** The folders of the environment (typed in for a remote runtime), and Memory.md and the working folder. */
+function folderActions(w: WindowState, props: WindowProps, attempt: Attempt) {
+  const { environment, setNewFolders, setWorking } = w;
+  const addFolder = async (typed?: string) => {
+    const folder =
+      typed ?? (await pickFolder(environment ? `Add folder to ${environment.name}` : "Add folder to the new environment"));
+    if (!folder) return;
+    if (!environment) {
+      setNewFolders((all) => (all.some((known) => sameFolder(known, folder)) ? all : [...all, folder]));
+      return;
+    }
+    const env = await attempt((c) =>
+      c.call<EnvironmentInfo>("environments.add_folder", {
+        id: environment.id,
+        folder,
+      }),
+    );
+    if (env) props.onSaved(env);
+  };
+
+  const removeFolder = async (folder: string) => {
+    if (!environment) {
+      setNewFolders((all) => all.filter((known) => known !== folder));
+      return;
+    }
+    const env = await attempt((c) =>
+      c.call<EnvironmentInfo>("environments.remove_folder", {
+        id: environment.id,
+        folder,
+      }),
+    );
+    if (env) props.onSaved(env);
+  };
+
+  /** Opens the working folder or Memory.md with the computer's own programs. */
+  const openWorking = async (target: "folder" | "memory") => {
+    if (!environment) return;
+    const done = await attempt((c) => c.call("workspaces.open", { environment_id: environment.id, target }));
+    if (done !== null && target === "memory") setWorking((current) => current && { ...current, memory_exists: true });
+  };
+  return { addFolder, removeFolder, openWorking };
+}
+
+/** The set as saved: rules without a tool name are dropped. */
+const cleaned = (set: PermissionSet): PermissionSet => ({
+  grants: set.grants,
+  rules: set.rules.filter((rule) => rule.tool.trim()),
+});
+
+/** The request that creates or updates the environment: only what changed is sent on an update. */
+function saveRequest(w: WindowState, chosen: ReturnType<typeof runtimeOf>, trimmed: string) {
+  const { environment, choice, newFolders, projectWorktrees, worktreeDir, runtime, pet, permissions, runtimeChanged, permissionsChanged } = w;
+  return !environment
+    ? userCaller.call<EnvironmentInfo>("environments.create", {
+        name: trimmed,
+        icon: choice.icon,
+        color: choice.color,
+        folders: newFolders,
+        runtime: chosen,
+        project_worktrees: projectWorktrees,
+        ...(worktreeDir.trim() && !isRemote(runtime) ? { worktree_dir: worktreeDir.trim() } : {}),
+        ...(pet ? { pet } : {}),
+        permissions: cleaned(permissions),
+      })
+    : userCaller.call<EnvironmentInfo>("environments.update", {
+        id: environment.id,
+        name: trimmed,
+        icon: choice.icon,
+        color: choice.color,
+        ...(runtimeChanged ? { runtime: chosen } : {}),
+        ...(projectWorktrees !== (environment.project_worktrees ?? true)
+          ? { project_worktrees: projectWorktrees }
+          : {}),
+        ...(worktreeDirDraft(environment.worktree_dir, worktreeDir, isRemote(runtime)).changed
+          ? { worktree_dir: worktreeDir.trim() }
+          : {}),
+        ...(pet !== (environment.pet ?? "") ? { pet } : {}),
+        ...(permissionsChanged ? { permissions: cleaned(permissions) } : {}),
+      });
+}
+
+/** Saving and deleting the environment, and Ctrl+S. */
+function saveActions(w: WindowState, props: WindowProps, attempt: Attempt) {
+  const { environment, name, busy, client, agentForm, agentsRef, setSection, setError, nameInput } = w;
+  const save = async () => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setSection("general");
+      setError("An environment needs a name.");
+      nameInput.current?.focus();
+      return;
+    }
+    const chosen = runtimeOf(w.runtime);
+    if (typeof chosen === "string") {
+      setSection("folders");
+      setError(chosen);
+      return;
+    }
+    const env = await attempt(() => saveRequest(w, chosen, trimmed));
+    if (env) {
+      props.onSaved(env);
+      props.onClose();
+    }
+  };
+
+  const remove = async () => {
+    if (!environment) return;
+    const done = await attempt((c) => c.call("environments.delete", { id: environment.id }));
+    if (done !== null) {
+      props.onDeleted(environment.id);
+      props.onClose();
+    }
+  };
+
+  /** Saves the environment, when it can be saved now. */
+  const saveEnvironment = () => {
+    if (!busy && client && name.trim() && !footerSaveBlocked(agentForm.dirty)) void save();
+  };
+
+  /** Ctrl+S: the agent form while it holds changes, else the environment. */
+  const saveNow = () => {
+    if (busy || !client) return;
+    if (saveTarget(agentForm.open, agentForm.dirty) === "agent") agentsRef.current?.save();
+    else saveEnvironment();
+  };
+  return { remove, saveEnvironment, saveNow };
+}
+
+/** Whether anything is unsaved, and what Esc, the backdrop, the X and Cancel do about it. */
+function closeActions(w: WindowState, props: WindowProps) {
+  const { environment, creating, name, choice, initialChoice, pet, projectWorktrees, worktreeDir, runtime, runtimeChanged, newFolders, permissionsChanged, agentForm, discarding, setDiscarding } = w;
+  const unsaved = environmentDirty({
+    name: name !== (environment?.name ?? ""),
+    icon: choice.icon !== initialChoice.icon || choice.color !== initialChoice.color,
+    pet: pet !== (environment?.pet ?? ""),
+    worktrees:
+      projectWorktrees !== (environment?.project_worktrees ?? true) ||
+      worktreeDirDraft(environment?.worktree_dir, worktreeDir, isRemote(runtime)).changed,
+    runtime: runtimeChanged || (creating && runtime.kind !== "local"),
+    folders: creating && newFolders.length > 0,
+    permissions: permissionsChanged,
+    agent: agentForm.dirty,
+  });
+  return (fromKey = false) => {
+    const action = closeAction(unsaved, discarding, fromKey);
+    if (action === "confirm") setDiscarding(true);
+    else if (action === "dismiss") setDiscarding(false);
+    else props.onClose();
+  };
+}
+
+/** Every action the window's parts call. */
+export function windowActions(w: WindowState, props: WindowProps): WindowActions {
+  const attempt = makeAttempt(w);
+  return {
+    ...folderActions(w, props, attempt),
+    ...saveActions(w, props, attempt),
+    requestClose: closeActions(w, props),
+  };
+}

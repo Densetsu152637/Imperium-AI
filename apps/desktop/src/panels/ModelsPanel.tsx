@@ -73,11 +73,11 @@ export function ModelsPanel({
   if (!table || table.models.length === 0) {
     return (
       <EmptyState
+        className="compact"
         title="No model table yet"
         body={
           <>
-            Add <code>[[models.catalog]]</code> entries (id, spec, location, tier) to your config
-            {onAddCloudModel ? ", or pick a model from Imperium Cloud" : ""}.
+            Add one in Settings → Models{onAddCloudModel ? " or from Imperium Cloud" : ""}.
           </>
         }
         action={

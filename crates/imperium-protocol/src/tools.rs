@@ -115,6 +115,7 @@ pub fn spawn_agent() -> ToolDefinition {
             "effort": {"type": "string", "enum": ["low", "medium", "high", "max"], "description": "How hard the subagent's model thinks, if it can reason. Default: the session's effort."},
             "knowledge": {"type": "string", "description": "A topic (up to 300 characters) that keeps this read-only subagent as a knowledge agent when its first turn finishes, so you and other subagents can ask it questions with ask_agent instead of reading what it read again. Use it for research whose results several later tasks will need, such as reading a module, a specification or a set of pages; it runs on Emperor when that model is installed. Not for writers or single_call subagents."},
             "access": {"type": "string", "enum": ["read", "write"], "description": "Set \"write\" for a subagent that will edit files while other writers run at the same time: it gets a git worktree of its own on its own branch (made from the project's last commit), its file tools and commands work there, and when it finishes its changes are committed on that branch and its report says whether the branch merges cleanly; merge it yourself. Outside a repository it shares your folders. Leave it out for a lone writer that should edit your folders directly, and for subagents that only read (they always share your folders). Default read."},
+            "critiques": {"type": "string", "description": "With role \"critic\": the id of the subagent task this critic reviews. The engine, not the critic's words, ties the critic to that task: when the user has bound escalation, a critic whose structured result (doctrine-result/1) fails a goal counts as a rejection of that task. Leave it out for any other subagent."},
             "agent": {"type": "string", "description": "The name of a named agent from the list in your instructions: the subagent works under that agent's own instructions, with the tools its file lists (never more than yours), and on its model unless you pass model. The brief is still what it is asked to do."},
             "harness": {"type": "string", "description": "A Ratio harness package to run instead of the native loop, one harness.offered lists (e.g. std:default)."},
             "budget": {"type": "object", "description": "With harness: spend cap {tokens, cost_usd, model_calls}."},
@@ -128,7 +129,7 @@ pub fn spawn_agent() -> ToolDefinition {
 pub fn await_tasks() -> ToolDefinition {
     ToolDefinition {
         name: "await_tasks",
-        description: "Wait for subagents to finish and return their reports. Omit task_ids to wait for all running tasks. Uses no tokens while waiting.",
+        description: "Wait for subagents to finish and return their reports. Omit task_ids to wait for all running tasks. Uses no tokens while waiting. A report marked unfinished means the subagent stopped early with its conversation kept: continue it with resume_agent, do not spawn the same task again.",
         parameters: json!({"type": "object", "properties": {
             "task_ids": {"type": "array", "items": {"type": "string"}}
         }}),
@@ -180,7 +181,7 @@ pub fn list_agents() -> ToolDefinition {
 pub fn resume_agent() -> ToolDefinition {
     ToolDefinition {
         name: "resume_agent",
-        description: "Give a finished or paused subagent a follow-up. It continues with its full earlier conversation (what it read, found, and did), so prefer it to spawn_agent for follow-ups on the same area; for a subagent paused by the user's steering, the text can re-brief it. Collect its report with await_tasks. With cancel: true (and no text), end a paused subagent instead of resuming it.",
+        description: "Give a finished, unfinished or paused subagent a follow-up. A subagent whose report says it is unfinished (stopped before it was done) is continued with this, never replaced by a new spawn_agent of the same task: a new agent starts from nothing. It continues with its full earlier conversation (what it read, found, and did), so prefer it to spawn_agent for follow-ups on the same area; for a subagent paused by the user's steering, the text can re-brief it. Collect its report with await_tasks. With cancel: true (and no text), end a paused subagent instead of resuming it.",
         parameters: json!({"type": "object", "properties": {
             "agent_id": {"type": "string", "description": "The subagent's task id, such as t1"},
             "text": {"type": "string", "description": "The follow-up; required unless cancelling"},

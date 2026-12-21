@@ -18,7 +18,7 @@ use imperium_protocol::methods::{
     RuntimeStatusResult, RuntimeUpdate, RuntimeUpdateCheck, RuntimeUpdateParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// `path` made absolute against the current folder, as the daemon needs.
 fn absolute(path: &Path) -> anyhow::Result<String> {
@@ -193,6 +193,9 @@ fn print_update_available(check: &RuntimeUpdateCheck) {
     });
     let target = match (check.target.as_str(), &check.target_dir) {
         ("beside", Some(dir)) => format!(" into a new folder beside yours ({dir})"),
+        ("machine", Some(dir)) => {
+            format!(" machine-wide into {dir} (an administrator prompt follows)")
+        }
         _ => String::new(),
     };
     println!(
@@ -274,6 +277,103 @@ pub fn use_server(path: Option<std::path::PathBuf>, build: Option<String>) -> an
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * MIB;
 
+/// Prints the GPUs and the RAM the daemon sees.
+fn print_hardware(hardware: Option<&imperium_protocol::methods::HardwareInfo>) {
+    let Some(hardware) = hardware else {
+        return;
+    };
+    for gpu in &hardware.gpus {
+        println!(
+            "GPU  {} ({}): {:.1} of {:.1} GiB free",
+            gpu.name,
+            gpu.vendor,
+            gpu.vram_free_bytes as f64 / GIB,
+            gpu.vram_total_bytes as f64 / GIB
+        );
+    }
+    println!(
+        "RAM  {:.1} of {:.1} GiB available, {} cores{}{}",
+        hardware.ram_available_bytes as f64 / GIB,
+        hardware.ram_total_bytes as f64 / GIB,
+        hardware.cpu_cores,
+        if hardware.unified_memory {
+            ", unified memory"
+        } else {
+            ""
+        },
+        if hardware.overridden {
+            " (from [hardware] settings)"
+        } else {
+            ""
+        },
+    );
+}
+
+/// Prints one model row of `imperium models`.
+fn print_model(listing: &LocalModelListResult, model: &imperium_protocol::methods::LocalModelRow) {
+    let state = if model.loaded {
+        let queue = match model.queued {
+            0 => String::new(),
+            queued => format!(", {queued} waiting"),
+        };
+        format!(
+            "loaded, {}/{} slots busy{queue}",
+            model.slots_in_use, model.slots
+        )
+    } else {
+        match model.placement.as_str() {
+            "cpu" if model.cpu_lane => "CPU lane (pinned to RAM)".into(),
+            "partial" => format!(
+                "fits partially ({} GPU layers)",
+                model.gpu_layers.unwrap_or(0)
+            ),
+            "none" => "does not fit".into(),
+            placement => format!("fits on {placement}"),
+        }
+    };
+    let state = match &model.problem {
+        Some(problem) => format!("cannot run here: {problem}"),
+        None => state,
+    };
+    let default = listing
+        .default_model
+        .as_deref()
+        .is_some_and(|spec| spec == format!("{}:{}", model.runtime, model.id));
+    let speed = model
+        .tokens_per_s
+        .map_or_else(String::new, |rate| format!(", {rate:.1} tok/s"));
+    let state = if model.enabled {
+        state
+    } else if listing.local_enabled {
+        format!("off (switched off); {state}")
+    } else {
+        format!("off (local models are off); {state}")
+    };
+    println!(
+        "{:<40} {:>8} {:>7.1} GiB  needs {:>6.1} GiB  {}{}",
+        format!("{}:{}", model.runtime, model.id),
+        model.quantization.as_deref().unwrap_or("?"),
+        model.size_bytes as f64 / GIB,
+        model.required_bytes as f64 / GIB,
+        state,
+        speed
+    );
+    if let Some(alias) = &model.alias {
+        println!("    \"{alias}\"");
+    }
+    if let Some(repo) = &model.repo {
+        println!(
+            "    {repo}{}{}",
+            if model.mmproj.is_some() {
+                " · vision"
+            } else {
+                ""
+            },
+            if default { " · default" } else { "" }
+        );
+    }
+}
+
 pub fn list() -> anyhow::Result<()> {
     block_on(async {
         let (mut client, _) = connect().await?;
@@ -287,33 +387,7 @@ pub fn list() -> anyhow::Result<()> {
             println!("or download one with `imperium models pull <owner/name>`.");
             return Ok(());
         }
-        if let Some(hardware) = &listing.hardware {
-            for gpu in &hardware.gpus {
-                println!(
-                    "GPU  {} ({}): {:.1} of {:.1} GiB free",
-                    gpu.name,
-                    gpu.vendor,
-                    gpu.vram_free_bytes as f64 / GIB,
-                    gpu.vram_total_bytes as f64 / GIB
-                );
-            }
-            println!(
-                "RAM  {:.1} of {:.1} GiB available, {} cores{}{}",
-                hardware.ram_available_bytes as f64 / GIB,
-                hardware.ram_total_bytes as f64 / GIB,
-                hardware.cpu_cores,
-                if hardware.unified_memory {
-                    ", unified memory"
-                } else {
-                    ""
-                },
-                if hardware.overridden {
-                    " (from [hardware] settings)"
-                } else {
-                    ""
-                },
-            );
-        }
+        print_hardware(listing.hardware.as_ref());
         if let Some(runtime) = &listing.runtime {
             println!(
                 "llama.cpp {} ({}): {}",
@@ -333,67 +407,7 @@ pub fn list() -> anyhow::Result<()> {
             println!("No GGUF models in {}", listing.folders.join(", "));
         }
         for model in &listing.models {
-            let state = if model.loaded {
-                let queue = match model.queued {
-                    0 => String::new(),
-                    queued => format!(", {queued} waiting"),
-                };
-                format!(
-                    "loaded, {}/{} slots busy{queue}",
-                    model.slots_in_use, model.slots
-                )
-            } else {
-                match model.placement.as_str() {
-                    "cpu" if model.cpu_lane => "CPU lane (pinned to RAM)".into(),
-                    "partial" => format!(
-                        "fits partially ({} GPU layers)",
-                        model.gpu_layers.unwrap_or(0)
-                    ),
-                    "none" => "does not fit".into(),
-                    placement => format!("fits on {placement}"),
-                }
-            };
-            let state = match &model.problem {
-                Some(problem) => format!("cannot run here: {problem}"),
-                None => state,
-            };
-            let default = listing
-                .default_model
-                .as_deref()
-                .is_some_and(|spec| spec == format!("{}:{}", model.runtime, model.id));
-            let speed = model
-                .tokens_per_s
-                .map_or_else(String::new, |rate| format!(", {rate:.1} tok/s"));
-            let state = if model.enabled {
-                state
-            } else if listing.local_enabled {
-                format!("off (switched off); {state}")
-            } else {
-                format!("off (local models are off); {state}")
-            };
-            println!(
-                "{:<40} {:>8} {:>7.1} GiB  needs {:>6.1} GiB  {}{}",
-                format!("{}:{}", model.runtime, model.id),
-                model.quantization.as_deref().unwrap_or("?"),
-                model.size_bytes as f64 / GIB,
-                model.required_bytes as f64 / GIB,
-                state,
-                speed
-            );
-            if let Some(alias) = &model.alias {
-                println!("    \"{alias}\"");
-            }
-            if let Some(repo) = &model.repo {
-                println!(
-                    "    {repo}{}{}",
-                    if model.mmproj.is_some() {
-                        " · vision"
-                    } else {
-                        ""
-                    },
-                    if default { " · default" } else { "" }
-                );
-            }
+            print_model(&listing, model);
         }
         for skipped in &listing.skipped {
             println!("skipped {}: {}", skipped.path, skipped.reason);
@@ -435,10 +449,24 @@ pub fn refuse_while_local_off(
     Ok(())
 }
 
-/// Reads the release `imperium runtime install` offers: the latest, else the pinned one.
+/// The release to offer: the one the user chose by `tag` (a build or a version tag; a version
+/// is read as the build it publishes), else the latest, else the pinned one.
 async fn offered_release(
     http: &reqwest::Client,
+    tag: Option<&str>,
 ) -> anyhow::Result<imperium_local::runtime::Release> {
+    if let Some(tag) = tag {
+        let release = fetch_release(http, GITHUB_API, tag)
+            .await
+            .with_context(|| format!("could not read llama.cpp release {tag} from GitHub"))?;
+        if release.tag_name != tag {
+            println!(
+                "llama.cpp {tag} publishes its builds as {}",
+                release.tag_name
+            );
+        }
+        return Ok(release);
+    }
     match fetch_latest(http, GITHUB_API).await {
         Ok(release) => Ok(release),
         Err(error) => {
@@ -454,12 +482,16 @@ async fn offered_release(
 }
 
 /// Says exactly what installing `release` for `packs` downloads (source, build, size and the
-/// SHA-256 digest each file is verified against) and asks for the yes; false when it was not
-/// given. The release shown is the one installed: it is not read again.
+/// SHA-256 digest each file is verified against) and where it goes (machine-wide `destination`,
+/// after an administrator prompt, or why for this user only), and asks for the yes; false when
+/// it was not given. The release shown is the one installed: it is not read again.
 fn approve_release(
     release: &imperium_local::runtime::Release,
     packs: &[String],
+    destination: &Result<std::path::PathBuf, String>,
+    machine_wide_newer: &dyn Fn(&str) -> Option<String>,
     yes: bool,
+    rollback: bool,
 ) -> anyhow::Result<bool> {
     let planned = plan(release, packs, GITHUB_API)
         .with_context(|| format!("llama.cpp {} cannot be installed here", release.tag_name))?;
@@ -474,18 +506,67 @@ fn approve_release(
     for digest in &planned.digests {
         println!("  {digest}");
     }
+    println!(
+        "{}",
+        where_it_goes(
+            &planned.release,
+            destination,
+            machine_wide_newer(&planned.release).as_deref(),
+            rollback
+        )
+    );
     crate::vllm::confirm("Download and install it?", yes)
+}
+
+/// Where installing `release` puts it, for the approval: machine-wide in `destination` (after an
+/// administrator prompt), as a rollback of the machine-wide build for every user when that
+/// build (`machine_newer`) is newer and the user asked for one (`rollback`), else for this user
+/// only and why.
+fn where_it_goes(
+    release: &str,
+    destination: &Result<std::path::PathBuf, String>,
+    machine_newer: Option<&str>,
+    rollback: bool,
+) -> String {
+    match (destination, machine_newer) {
+        (Err(why), _) => format!("It is installed for you only ({why})"),
+        (Ok(dir), Some(newer)) if rollback => format!(
+            "It rolls the machine-wide llama.cpp back from {newer} to {release} in {}, for every \
+             user of this computer: an administrator prompt follows, naming llama.cpp {release}, \
+             that folder and --rollback (declined, it is installed for you only)",
+            dir.join(release).display()
+        ),
+        (Ok(_), Some(newer)) => format!(
+            "The machine-wide build {newer} is newer, so it is installed for you only (to roll \
+             the machine-wide build back for every user, add --rollback)"
+        ),
+        (Ok(dir), None) => format!(
+            "It goes machine-wide in {}, for every user of this computer: an administrator \
+             prompt follows, naming llama.cpp {release} and that folder (declined, it is \
+             installed for you only)",
+            dir.join(release).display()
+        ),
+    }
 }
 
 /// `imperium runtime install`: shows what would be downloaded and asks here, then the daemon
 /// downloads, verifies, installs and switches to it (`runtime.install`, answered only to a
 /// process of the user's own on its local socket), so nothing is written by this command itself.
-pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
+pub fn install_runtime(
+    pack: Option<String>,
+    yes: bool,
+    rollback: bool,
+    tag: Option<String>,
+) -> anyhow::Result<()> {
     refuse_for_agents("installing the llama.cpp runtime")?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     refuse_while_local_off(&settings, "installing the llama.cpp runtime")?;
     let hardware = probe(&settings.hardware);
+    let roots = imperium_local::runtime::Roots::of(&paths);
+    let destination = imperium_local::runtime_shared::machine_wide_offer(&roots);
+    let machine_wide_newer =
+        |release: &str| imperium_local::runtime_shared::machine_wide_newer(&roots, release);
     let packs = match &pack {
         Some(pack) => vec![pack.clone()],
         None => update_packs(&settings.runtime.llamacpp.backend, &hardware),
@@ -494,16 +575,31 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()?;
-        let release = offered_release(&http).await?;
-        if !approve_release(&release, &packs, yes)? {
+        let release = offered_release(&http, tag.as_deref()).await?;
+        if !approve_release(
+            &release,
+            &packs,
+            &destination,
+            &machine_wide_newer,
+            yes,
+            rollback,
+        )? {
             println!("Nothing was downloaded.");
             return Ok(());
         }
         let (mut client, _) = connect().await?;
         // Exactly the release that was shown is installed. When the latest has no build that
         // runs here, the pinned release is a different download: it is shown and asked again.
-        let mut job = install_in_daemon(&mut client, &release.tag_name, pack.clone()).await?;
-        if job.state == "failed" && release.tag_name != llama_cpp_ref() {
+        let mut job = install_in_daemon(
+            &mut client,
+            &release.tag_name,
+            pack.clone(),
+            rollback,
+            tag.is_some(),
+        )
+        .await?;
+        // A release chosen by tag is not replaced by another one.
+        if job.state == "failed" && tag.is_none() && release.tag_name != llama_cpp_ref() {
             println!(
                 "llama.cpp {} could not be installed here: {}",
                 release.tag_name,
@@ -512,11 +608,18 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
             let pinned = fetch_release(&http, GITHUB_API, llama_cpp_ref())
                 .await
                 .context("could not read llama.cpp's pinned release from GitHub")?;
-            if !approve_release(&pinned, &packs, yes)? {
+            if !approve_release(
+                &pinned,
+                &packs,
+                &destination,
+                &machine_wide_newer,
+                yes,
+                rollback,
+            )? {
                 println!("Nothing more was downloaded.");
                 return Ok(());
             }
-            job = install_in_daemon(&mut client, &pinned.tag_name, pack).await?;
+            job = install_in_daemon(&mut client, &pinned.tag_name, pack, rollback, false).await?;
         }
         if job.state == "failed" {
             anyhow::bail!(
@@ -543,11 +646,15 @@ async fn install_in_daemon(
     client: &mut imperium_client::Client,
     release: &str,
     pack: Option<String>,
+    rollback: bool,
+    exact: bool,
 ) -> anyhow::Result<RuntimeInstallJob> {
     let job = client
         .call::<RuntimeInstall>(RuntimeInstallParams {
             release: release.to_string(),
             pack,
+            rollback,
+            exact,
         })
         .await?;
     follow(client, job).await
@@ -555,11 +662,14 @@ async fn install_in_daemon(
 
 /// `imperium runtime update`: the daemon looks for the latest release, this shows what it
 /// would download and where it would go, asks, and follows the update to its end.
-pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
+pub fn update_runtime(yes: bool, tag: Option<String>) -> anyhow::Result<()> {
     refuse_for_agents("updating the llama.cpp runtime")?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     refuse_while_local_off(&settings, "updating the llama.cpp runtime")?;
+    if let Some(tag) = tag {
+        return block_on(update_to_tag(&paths, &settings, &tag, yes));
+    }
     block_on(async {
         let (mut client, _) = connect().await?;
         let check = client
@@ -591,6 +701,11 @@ pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
             println!("  {digest}");
         }
         match (check.target.as_str(), &check.target_dir) {
+            ("machine", Some(dir)) => println!(
+                "It goes machine-wide in {dir}, for every user of this computer: an administrator \
+                 prompt follows, naming llama.cpp {latest} and that folder (declined, it is \
+                 installed for you only); the build in use is kept for rollback"
+            ),
             ("beside", Some(dir)) => println!(
                 "It goes in a new folder beside yours ({dir}); your folder is left as it is and \
                  Imperium uses the new one once it starts and sees the GPU"
@@ -608,10 +723,53 @@ pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
         let job = client
             .call::<RuntimeUpdate>(RuntimeUpdateParams {
                 release: latest.to_string(),
+                exact: false,
             })
             .await?;
         follow_job(&mut client, job).await
     })
+}
+
+/// `imperium runtime update --tag <release>`: updates to the release the user named (a build
+/// such as `b12900` or a version such as `v1.2.0`, which may be older than the build in use),
+/// after showing what it downloads and asking, exactly as an install does.
+async fn update_to_tag(
+    paths: &Paths,
+    settings: &imperium_config::Settings,
+    tag: &str,
+    yes: bool,
+) -> anyhow::Result<()> {
+    let packs = update_packs(
+        &settings.runtime.llamacpp.backend,
+        &probe(&settings.hardware),
+    );
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let release = offered_release(&http, Some(tag)).await?;
+    let roots = imperium_local::runtime::Roots::of(paths);
+    let destination = imperium_local::runtime_shared::machine_wide_offer(&roots);
+    let machine_wide_newer =
+        |release: &str| imperium_local::runtime_shared::machine_wide_newer(&roots, release);
+    if !approve_release(
+        &release,
+        &packs,
+        &destination,
+        &machine_wide_newer,
+        yes,
+        false,
+    )? {
+        println!("Nothing was downloaded.");
+        return Ok(());
+    }
+    let (mut client, _) = connect().await?;
+    let job = client
+        .call::<RuntimeUpdate>(RuntimeUpdateParams {
+            release: release.tag_name,
+            exact: true,
+        })
+        .await?;
+    follow_job(&mut client, job).await
 }
 
 /// Prints an installation's progress (whole tens of percents) until it ends; an error when it
@@ -663,6 +821,26 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The approval says a rollback rolls the machine-wide build back for every user, and that
+    /// an older release without one is installed for this user only.
+    #[test]
+    fn the_approval_names_a_machine_wide_rollback() {
+        let dir: Result<std::path::PathBuf, String> = Ok("machine".into());
+        let text = where_it_goes("b100", &dir, Some("b200"), true);
+        assert!(text.contains("rolls the machine-wide llama.cpp back from b200 to b100"));
+        assert!(text.contains("for every user") && text.contains("--rollback"));
+        let text = where_it_goes("b100", &dir, Some("b200"), false);
+        assert!(text.contains("b200 is newer, so it is installed for you only"));
+        let text = where_it_goes("b300", &dir, None, false);
+        assert!(text.starts_with("It goes machine-wide in"), "{text}");
+        assert!(!text.contains("  "), "{text}");
+        let none: Result<std::path::PathBuf, String> = Err("per-user Imperium".into());
+        assert_eq!(
+            where_it_goes("b100", &none, Some("b200"), true),
+            "It is installed for you only (per-user Imperium)"
+        );
+    }
 
     #[test]
     fn installs_and_setups_are_refused_while_local_models_are_off() {

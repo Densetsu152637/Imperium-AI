@@ -14,8 +14,17 @@
 # whose code exists and was not skipped by the documentation fast path). Pushes, merge groups, pull requests
 # into main and tags never come here: their gate (gate.sh) needs every leg.
 #
+# A security-boundary pull request (the `security` label) is stricter, by the owner's merge rule: each
+# family in BOTH_OS_FAMILIES needs a green Linux leg (a job whose name has `ubuntu`) AND a green
+# Windows leg (`windows`), and fails when either OS finished with none green or never ran. The
+# caller names those families only when the pull request carries the label (SECURITY=true; the script
+# also reads the label live from the pull request, PR_NUMBER, so a label added after the run started
+# is enforced too, and fails the gate if the Windows legs did not run: push again or re-run).
+#
 # Env: FAMILIES (`;` separated; empty passes at once), REQUIRED_JOBS (`;` separated exact job names that
-#      must succeed, e.g. a Linux-only end-to-end test), REPO, RUN_ID, GH_TOKEN (gh reads the jobs),
+#      must succeed, e.g. a Linux-only end-to-end test), SECURITY (`true` for a security-labelled pull
+#      request), BOTH_OS_FAMILIES (`;` separated, the families that then need Linux and Windows green),
+#      PR_NUMBER (reads the live labels), REPO, RUN_ID, GH_TOKEN (gh reads the jobs and the labels),
 #      POLL_SECONDS (default 30), DEADLINE_SECONDS (default 7200).
 # Test hook: JOBS_FILE holds tab separated "name status conclusion" lines instead of the API, and the
 #      script judges them once: exit 0 pass, 1 a family failed, 2 still pending.
@@ -27,6 +36,22 @@ families="$(split "${FAMILIES:-}")"
 required="$(split "${REQUIRED_JOBS:-}")"
 poll="${POLL_SECONDS:-30}"
 deadline=$((SECONDS + ${DEADLINE_SECONDS:-7200}))
+
+both="$(split "${BOTH_OS_FAMILIES:-}")"
+security="${SECURITY:-false}"
+# The label may have been added after this run started: read it live (not in the test hook mode).
+if [ "$security" != true ] && [ -n "${PR_NUMBER:-}" ] && [ -z "${JOBS_FILE:-}" ]; then
+  # Fails closed: labels that cannot be read count as the security label.
+  if ! labels="$(gh api "repos/${REPO:?}/issues/${PR_NUMBER}/labels" --jq '.[].name')"; then
+    echo "::warning::could not read the pull request's labels; requiring Windows and Linux both."
+    labels=security
+  fi
+  if grep -qx security <<< "$labels"; then
+    security=true
+    echo "The pull request is labelled security: Windows and Linux must both be green."
+  fi
+fi
+if [ "$security" != true ]; then both=''; fi
 
 jobs_tsv() {
   if [ -n "${JOBS_FILE:-}" ]; then
@@ -48,7 +73,31 @@ judge() {
     total="$(grep -c . <<< "$legs" || true)"
     ok="$(awk -F'\t' '$3 == "success"' <<< "$legs" | grep -c . || true)"
     done="$(awk -F'\t' '$2 == "completed"' <<< "$legs" | grep -c . || true)"
-    if [ "$ok" -gt 0 ]; then
+    if grep -qxF "$fam" <<< "$both"; then
+      # Both OSes: Linux and Windows each need a green leg; a missing leg fails once the family is done.
+      local os verdict_os
+      for os in ubuntu windows; do
+        verdict_os="$(awk -F'	' -v f="$os" '
+          index($1, f) { total++; if ($3 == "success") ok++; if ($2 == "completed") done++ }
+          END { if (ok > 0) print "pass"; else if (total > 0 && done == total) print "fail"; else print "wait" }' <<< "$legs")"
+        if [ "$verdict_os" = wait ] && [ "$total" -gt 0 ] && [ "$done" -eq "$total" ]; then verdict_os=missing; fi
+        case "$verdict_os" in
+          pass) echo "$fam: $os leg green (security: both OSes required)" ;;
+          fail)
+            echo "::error::$fam: no $os leg passed (security pull requests need Windows and Linux green)"
+            verdict=fail
+            ;;
+          missing)
+            echo "::error::$fam: no $os leg ran (security pull requests need Windows and Linux green; push again or re-run so detect sees the label)"
+            verdict=fail
+            ;;
+          *)
+            echo "$fam: waiting for the $os leg (security)"
+            [ "$verdict" = fail ] || verdict=pending
+            ;;
+        esac
+      done
+    elif [ "$ok" -gt 0 ]; then
       echo "$fam: passed ($ok of $total legs green; the rest are informational)"
     elif [ "$total" -gt 0 ] && [ "$done" -eq "$total" ]; then
       echo "::error::$fam: no OS leg passed ($total legs finished)"

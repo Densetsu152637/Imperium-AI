@@ -32,7 +32,7 @@ export function AgentFilesView({ client, environment, query }: { client: DaemonC
   useEffect(() => {
     void model?.load();
   }, [model]);
-  if (!model) return <EmptyState icon={Bot} title="Not connected" body="Connect to imperium-core to manage agent files." />;
+  if (!model) return <EmptyState icon={Bot} title="Not connected" body="Connect to Imperium Core to manage agent files." />;
   return <Loaded model={model} query={query} />;
 }
 

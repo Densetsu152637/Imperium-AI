@@ -1,11 +1,7 @@
-#![cfg_attr(not(unix), allow(unused_imports))]
-use super::diff::{Area, Change, Diff, FileChange};
-use super::findings::findings;
-use super::pins::{AcceptError, PackStore, Pending};
-use super::snapshot::{MANIFEST, Snapshot, read_dir, valid_name};
-use super::sources::{Source, Sources, check_revision, check_url};
-use crate::pack::Pack;
+use super::*;
 use std::collections::BTreeMap;
+
+use crate::pack::Pack;
 
 fn pack(files: &[(&str, &str)]) -> Snapshot {
     let mut all = vec![(

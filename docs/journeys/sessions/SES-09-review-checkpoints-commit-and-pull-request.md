@@ -1,0 +1,50 @@
+# SES-09: Review changes, rewind to a checkpoint, commit, and manage the pull request
+
+Persona: developer reviewing what an agent changed before keeping it.
+Goal: read each diff, accept or reject hunks and files, rewind if needed, commit, open or bind a pull request, and enable auto-fix or auto-merge.
+Entry state: session in a git environment where the agent changed 2 text files and added 1 binary; GitHub access configured for the PR branch (SET-13).
+Preconditions: F-DEV; a repository with a GitHub remote (for the PR card use a scratch repo). Do not enable auto-merge on a real repo during a walk.
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Open Review | Panel "Review" (Ctrl+Shift+D) | Header "Since" select with "the session's start" and checkpoints (aria "Review changes since this checkpoint"), "Refresh the review" button, menu "Rewind to a checkpoint" (hidden while the agent is busy); list "Changed files" |
+| 2 | Read a diff | Expand a file | Hunks with headers; each hunk and file has "Accept <what>" and "Reject <what>" buttons; a binary or large file shows "Binary or large file - Accept or reject it whole." |
+| 3 | Reject a hunk | Click "Reject hunk ..." | Hunk is reverted in the working tree; list refreshes |
+| 4 | Rewind | Menu "Rewind to a checkpoint" -> pick one | Confirmation, then files and conversation return to that checkpoint; a notice states what was restored |
+| 5 | Commit | Footer: select "Repository to commit in", field "Commit message" (prefilled from the session title), Commit | Confirm group "Confirm" ("Commit ...?" ); after confirming the changes leave the list |
+| 6 | Open a pull request | "Open pull request" | Confirm "Push the branch and open a pull request?"; Cancel keeps; a PR card appears in the session when done; if `gh` is unavailable the panel shows "Commands to open the pull request" to run yourself |
+| 7 | PR card | In the session header area | Card "Pull request": title, status, "Failing checks", "Open on GitHub in your browser" (opens the system browser, see LinkDialog), merge method select ("Merge method"), auto-fix and auto-merge toggles with their reasons |
+| 8 | Bind an existing PR | "Bind a pull request" -> field "Pull request address" (placeholder <https://github.com/owner/repo/pull/12>) -> Bind | Card shows that PR; wrong repo gives "It must be a pull request in this session's repository." |
+| 9 | Untrusted comment notice | When PR comment text was handled | Notice "Untrusted comment text was handled" with "Got it" |
+
+Success criteria
+
+- Working tree matches the accept/reject choices; commit exists in the chosen repo; PR card reflects status; after reload the card and review state persist.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 1 | No session open | Empty state "No session open - Open a session to review what it changed." |
+| 1 | Session has no checkpoints | "No review" with the daemon's reason |
+| 1 | No changes | "No changes to review" ("No changes left to review since this checkpoint.") |
+| 3 | File changed since | Reject refused with a message; Refresh |
+| 5 | Nothing staged / empty message | Commit disabled |
+| 5 | Several repos | Repository select appears |
+| 6 | Not signed in to GitHub | Error with how to fix (SET-13 `github.token_source`); no PR opened |
+| 7 | GitHub unreadable | Title "GitHub could not be read just now" |
+| 7 | Auto-merge disabled by server mode or `github.automerge.allowed` off | Toggle off with reason ("daemon.server" notes) |
+| 8 | Not a PR URL | Inline error |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 2 | Accept/Reject are buttons with full names | "Accept hunk 2 of file.rs" etc. | diff add/remove coloured but also +/- signs | stays near the hunk |
+| 5-6 | Confirm uses `alertdialog` "Confirm" | Reads the question | n/a | initial focus on Cancel (verify) |
+| 7 | Status uses text not colour only | "Status" list; "Failing checks" list | status chips 4.5:1 | n/a |
+
+Variants
+
+- Review panel narrow (sheet) at 560px; light/dark; forced colours (diff stays legible).
+
+What changed
+
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

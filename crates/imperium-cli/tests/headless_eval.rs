@@ -1071,7 +1071,10 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
         ]}"#,
     );
     let mut input = String::new();
-    for row in 0..200 {
+    // Large enough to be stored as an artefact (past 75% of the window) while the fixed
+    // prompt and tools still fit the window, which a request is never sent past. 1300 rows of
+    // 40 chars is about 13000 tokens, clear of the strict 12000 threshold of a 16000 window.
+    for row in 0..1300 {
         input.push_str(&format!("NEEDLE row {row:06} lorem ipsum dolor sit\n"));
     }
     let (url, _) = endpoint_with(|index, body| match index {
@@ -1085,7 +1088,7 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
                 .to_string();
             tool_call_body(
                 "delegate_chunks",
-                &json!({"artefact_id": id, "chunk_tokens": 100,
+                &json!({"artefact_id": id, "chunk_tokens": 600,
                     "brief": "list the rows", "reduce": "merge the lists"}),
             )
         }
@@ -1098,7 +1101,12 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
             &input,
             workspace.path(),
             &url,
-            &["--context-tokens", "1000", "--subagent-replay", &recordings],
+            &[
+                "--context-tokens",
+                "16000",
+                "--subagent-replay",
+                &recordings,
+            ],
         ))
         .await;
     let out = &outcome.json;
@@ -2157,6 +2165,7 @@ async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
 
 /// The user's configuration that lets a run take a Ratio harness.
 const RATIO_ON: &str = "[ratio]\nenabled = true";
+const RATIO_OFF: &str = "[ratio]\nenabled = false";
 
 fn harnesses_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harnesses")
@@ -2323,7 +2332,7 @@ async fn a_harness_needs_ratio_enabled_in_the_users_own_configuration() {
             "{message}"
         );
     };
-    let off = Daemon::start("").await;
+    let off = Daemon::start(RATIO_OFF).await;
     let workspace = tempfile::tempdir().unwrap();
     let list = run_args(
         "Review this.",
@@ -2914,7 +2923,7 @@ async fn print_prompt_with_a_harness_shows_its_entry_and_pins() {
         "{:#}",
         emperor.json
     );
-    let off = Daemon::start("").await;
+    let off = Daemon::start(RATIO_OFF).await;
     let mut list = strings(&["--print-prompt", "--harness", "consul"]);
     list.extend(strings(&["--context-tokens", "32768"]));
     let error = try_run(&off, &list).await.expect_err("refused");
