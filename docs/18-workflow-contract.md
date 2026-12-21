@@ -179,11 +179,14 @@ for Claude Code in this layout is read as it is; its files are never edited for 
   with the pack's `skills/` folder registered as a source of origin `pack:<name>`. These skills
   are reached through `context_load` only, not `load_skill`, so the role rules below hold for
   them. When the user also enables the pack as a plugin, `load_skill` offers the same skills;
-  for an agent other than the root, a skill whose folder is a pack skill's, or whose namespaced
-  name is, is served as `context_load` serves its `skill:` reference, under the same role rules.
+  a skill whose folder is a pack skill's, or whose namespaced name is, is served to every agent,
+  the root included (`load_skill`, `/<skill>` and eager loading), as `context_load` serves its
+  `skill:` reference, under the same lane and role rules.
   `skill` is therefore a reserved source name: a pack source cannot be called `skill`.
-- **Placeholders.** `${CLAUDE_PLUGIN_ROOT}/` in served pack text (and the folder the skill
-  loader expands it to) becomes `<pack>:`, so links in pack and skill text are references.
+- **Placeholders.** `${CLAUDE_PLUGIN_ROOT}/` in the prose and links of served pack text (and
+  the folder the skill loader expands it to) becomes `<pack>:`, so links in pack and skill text
+  are references. Code spans, fenced code and non-Markdown files are served with the paths as
+  they came, so a command in them can still run.
 - **Stubs.** A file whose only content is ``Moved to skill `<name>` `` is served as that skill; a
   section whose only content is that line is served as the skill's section with the same
   heading (`guides/validation.md#shared-hardware-tests` serves the `ci-and-hardware` skill's

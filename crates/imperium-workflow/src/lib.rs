@@ -241,9 +241,9 @@ impl ContextIndex {
 
     /// The `skill:` reference of a workflow pack's skill, if the skill `full_name` in folder
     /// `dir` is one: its folder is the pack skill's, or its namespaced name is. A pack the user
-    /// also enabled as a plugin offers the same skills to `load_skill`, where an agent other
-    /// than the root is served them as `context_load` serves the reference, so what is for the
-    /// root agent only stays withheld whichever way the skill is asked for.
+    /// also enabled as a plugin offers the same skills to `load_skill`, where every agent is
+    /// served them as `context_load` serves the reference, so what is withheld from its role
+    /// stays withheld whichever way the skill is asked for.
     pub fn pack_skill(&self, full_name: &str, dir: &Path) -> Option<String> {
         let reference = |pack: &Pack, skill: &PackSkill| {
             format!("{SKILL}:{}", pack.skill_full_name(&skill.name))
@@ -549,7 +549,8 @@ impl ContextIndex {
     ///   ([`Self::with_skills`]), cut to the section when an anchor is given;
     /// - a pack file or section whose only content is `Moved to skill ...` is served as that
     ///   skill, or as its section with the same heading;
-    /// - `${CLAUDE_PLUGIN_ROOT}/` in pack text becomes `<pack>:`, so its links are references;
+    /// - `${CLAUDE_PLUGIN_ROOT}/` in pack prose and links becomes `<pack>:`, so its links are
+    ///   references; code spans and fences stay as written, so commands keep real paths;
     /// - a registered file follows its innermost pack's lane and role rules, whether reached
     ///   through the project or a named pack; equally specific registrations are refused;
     /// - a role other than `root` is refused what is for the root agent only (a file whose role
