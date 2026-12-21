@@ -45,18 +45,18 @@ What it does not do:
   `uninstall_extension`: an agent never installs an extension without the user's explicit
   approval, so a harness driven by another agent cannot give it. The refusal is the harness's
   (it reads the asked tool's name), and the daemon refuses these requests to a caller key too.
-- **It answers only the sessions it started.** The caller vets each request of the sessions it
-  started against its own rules, as it would a subagent's, and allows or denies it; allowing a
-  request in any other session is refused by the harness (another MCP client's sessions, or the
-  user's, stay with the user). `start_session` asks the daemon for the session's
+- **It answers only the sessions it started.** For ordinary starts, the caller vets each request
+  against its own rules, as it would a subagent's, and allows or denies it; allowing a request in
+  any other session is refused by the harness (another MCP client's sessions, or the user's,
+  stay with the user). `start_session` asks the daemon for the session's
   [caller key](05-tools-and-isolation.md#caller-keys), which the daemon gives only when the
   harness is a process of the user's own on its local socket (not one an Imperium agent ran, not
-  on a server); the harness keeps it in memory, never in a tool result, and presents it with
-  every allowing answer, so the right survives the harness connecting to the daemon again, even
-  over loopback TCP, and a daemon restart. It ends with the harness process. When the daemon gives
-  no key, `start_session` returns its reason in `warnings`, and only the user can allow that
-  session's requests: `respond_permission` refuses an allow for it before asking the daemon,
-  which refuses it too (except on a server, which answers every token holder as before).
+  on a server). The harness keeps the key in memory, never in a tool result, and presents it with
+  every allowing `respond_permission` answer. When the daemon gives no key, `start_session`
+  returns its reason in `warnings`; the caller must leave those requests for the user to handle.
+  An operator-approved `permission_envelope` start intentionally omits the caller key and warning:
+  the user reviewed the envelope in the CLI, and handles any remaining prompts. The daemon still
+  enforces its permission rules and prompts.
 - **It never shows the token.** The token stays in the harness process; no tool result or error
   includes it (the integration test checks every reply for it). The harness is as trusted as
   the user who can read the endpoint file: anything that can run it can drive the daemon, so
