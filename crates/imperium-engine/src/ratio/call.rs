@@ -401,9 +401,11 @@ async fn open_ticket(
         priority: calls.priority,
         agent: &calls.agent,
     };
+    // A call already taken back opens nothing, so the cancellation is looked at first.
     tokio::select! {
-        opened = calls.runtime.open(spec, &*calls.emit) => opened.map_err(NotOpened::Closed),
+        biased;
         () = cx.cancel.cancelled() => Err(NotOpened::Cancelled),
+        opened = calls.runtime.open(spec, &*calls.emit) => opened.map_err(NotOpened::Closed),
         () = sleep_until(cx.deadline) => Err(NotOpened::Deadline),
     }
 }
@@ -535,14 +537,16 @@ async fn attempt(
         ),
         None => client.stream_seam(request, &seam, &mut on_delta),
     };
+    // The cancellation first: the request is sent when `work` is first polled.
     tokio::select! {
+        biased;
+        () = cx.cancel.cancelled() => Ended::Cancelled,
         r = &mut work => Ended::Done(r),
         () = over.notified() => if counts.over.load(Ordering::SeqCst) {
             Ended::Over
         } else {
             Ended::Thought
         },
-        () = cx.cancel.cancelled() => Ended::Cancelled,
         () = sleep_until(cx.deadline) => Ended::Deadline,
     }
     // `work` and the ticket drop here: a stopped request's HTTP stream closes, a local slot is
@@ -611,6 +615,14 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
                 // Charged first, so the session's budgets have it when they are asked. With no
                 // second request, the call ends on this attempt and it is not charged again.
                 let used = charged.charge_attempt(&ended);
+                // The call was taken back meanwhile (the user's No, a stop): nothing more is
+                // asked of the model.
+                if cx.cancel.is_cancelled() {
+                    break StreamItem::End(StreamEnd {
+                        usage: used,
+                        finish: Finish::Cancelled,
+                    });
+                }
                 if let Some(taken) = ask.take(&req) {
                     second = Some(taken);
                     add_usage(&mut spent, &used);

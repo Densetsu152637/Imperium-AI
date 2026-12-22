@@ -504,3 +504,55 @@ async fn the_reported_usage_holds_both_requests() {
         requests[2]
     );
 }
+
+/// A budget that lets the second request through, with the user stopping the session while it is
+/// asked.
+#[derive(Debug)]
+struct StopsWhileAsked {
+    seen: Requests,
+    session: Arc<std::sync::OnceLock<Arc<Session>>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BudgetGate for StopsWhileAsked {
+    fn check(&self, _spec: &str) -> BudgetVerdict {
+        if !sent(&self.seen).is_empty()
+            && let Some(session) = self.session.get()
+        {
+            session.stop();
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        BudgetVerdict::Go
+    }
+
+    fn confirm(&self, _key: &str) {}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_second_request_starts_no_model_request() {
+    let (url, requests) = model(vec![Answer::Empty, Answer::Text("hello")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(std::sync::OnceLock::new());
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = StopsWhileAsked {
+        seen: Arc::clone(&requests),
+        session: Arc::clone(&held),
+        stopped: Arc::clone(&stopped),
+    };
+    let limits = Limits {
+        gate: Some(Arc::new(gate)),
+        ..Limits::default()
+    };
+    let session = Arc::new(start_with(&url, dir.path(), true, false, limits));
+    held.set(Arc::clone(&session)).unwrap();
+
+    session.send("go".into()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "the budget is asked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sent(&requests).len(), 1);
+}
