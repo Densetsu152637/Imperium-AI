@@ -2,7 +2,11 @@
 // subagent's report. Each leaves the gate open and says so when a review fails or is incomplete.
 
 import user:consul {
-  Kind, Review, consul, improve, review_budget
+  CriticMethod, Kind, Review, consul, improve, review_budget
+}
+
+import "./changes.ratio" {
+  small_change
 }
 
 import "./gate.ratio" {
@@ -91,11 +95,14 @@ fn improve_plan(conv: Conversation, artifact: Untrusted<Str>, goals: Untrusted<S
 }
 
 /// The final-diff gate's review of the turn's changes, as a delta review from its second round.
-/// A failed or incomplete review leaves the gate open, and the open-risk notice says so.
+/// A failed or incomplete review leaves the gate open, and the open-risk notice says so. A small
+/// change (`small_change`) gets one question, in what situation it fails, instead of every method:
+/// on a local model each further method costs the user a wait after the answer.
 @allow(model_guard)
 pub fn review_diff(conv: Conversation, changes: Untrusted<Str>, goals: Untrusted<Str>, gate: Gate, window: Int) -> Gate {
   eval.metric("emperor_diff_rounds", 1.0)
-  match result(|| consul(changes, Kind.diff, goals, prior: gate.prior) with { budget: review_budget(window) }) {
+  let only: [CriticMethod]? = if small_change(changes) { [CriticMethod.counter_model] } else { none }
+  match result(|| consul(changes, Kind.diff, goals, prior: gate.prior, only: only) with { budget: review_budget(window) }) {
     Ok { value } => {
       let c = value
       if not list.is_empty(c.failed) {

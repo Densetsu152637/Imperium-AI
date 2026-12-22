@@ -41,6 +41,9 @@ const METHOD_WIDTH = 4
 /// repeats the same malformed reply, so a method that failed is asked again a little warmer.
 const RETRY_TEMPERATURE = 0.4
 
+/// How long one method may take, its wait for a busy model and its verify calls included. One that
+/// takes longer is lost, and the critique is then incomplete.
+const METHOD_TIME = 5m
 
 /// Consul's budget for one review, set by every caller in a call override because reading the
 /// window is an engine effect and a declaration must be effect-free (design.md, settings). Up to
@@ -55,7 +58,10 @@ pub fn review_budget(window: Int) -> Budget {
 
 /// Consul reviews `artifact` against `goals`. `sources` are the only sources a finding may cite.
 /// With `prior` (an earlier critique of the same artifact), a delta review runs too, and the
-/// critique lists the earlier findings the revision resolves.
+/// critique lists the earlier findings the revision resolves. `only` narrows the review to those of
+/// the kind's methods, for an artifact too small to be worth them all; a set that holds none of them
+/// is ignored, so a review never runs no method. The model answers without thinking first: a method
+/// asks one narrow question, and its findings are checked against the artifact.
 pub harness consul(
   artifact: Untrusted<Str>,
   kind: ArtifactKind,
@@ -63,10 +69,12 @@ pub harness consul(
   sources: Untrusted<Str> = "",
   prior: ConsulCritique? = none,
   persona: Bool = true,
+  only: [Method]? = none,
 ) -> ConsulCritique
   with {
     model: PRINCEPS,
     sampling: { temperature: 0.0 },
+    thinking: { off: true },
     tools: { need: [], want: [web_search] },
     permissions: { mode: plan },
     context: none,
@@ -80,7 +88,7 @@ pub harness consul(
     files: false,
   }
   let f = features(artifact)
-  let methods = triage(kind, f, prior != none, can)
+  let methods = narrowed(triage(kind, f, prior != none, can), only)
   for why in skipped(kind, methods, f, can) {
     log.info("consul skipped {why}")
   }
@@ -94,7 +102,7 @@ pub harness consul(
   // improvements (`advisory`): its loss changes no verdict, so it is logged and named in the summary,
   // and the critique stays complete.
   let first = [x for x in methods if not (x is delta)]
-  let settled = par_map_settled(first, run(_, b), limit: METHOD_WIDTH)
+  let settled = par_map_settled(first, |x: Method| timeout(METHOD_TIME, || run(x, b)), limit: METHOD_WIDTH)
   var found: [Finding] = []
   var dropped = 0
   var gone: [Method] = []
@@ -118,7 +126,7 @@ pub harness consul(
       },
     }
   }
-  let second = par_map_settled(again, rerun(_, b), limit: METHOD_WIDTH)
+  let second = par_map_settled(again, |x: Method| timeout(METHOD_TIME, || rerun(x, b)), limit: METHOD_WIDTH)
   for (x, r) in list.zip(again, second) {
     match r {
       Ok { value } => {
@@ -150,7 +158,7 @@ pub harness consul(
   var standing: [Finding] = []
   var resolved: [Untrusted<Str>] = []
   if let p = prior {
-    match result(|| m.delta(b, p)) {
+    match result(|| timeout(METHOD_TIME, || m.delta(b, p))) {
       Ok { value } => {
         let (new, fixed) = value
         resolved = [id for id in fixed if list.any(p.findings, _.id == id)]
@@ -203,6 +211,17 @@ pub harness consul(
   }
 }
 
+/// The methods of `chosen` that `only` names, with the delta review kept; all of them when `only` is
+/// none or names none of them.
+fn narrowed(chosen: [Method], only: [Method]?) -> [Method] {
+  if let names = only {
+    if list.any(chosen, |x| list.contains(names, x)) {
+      return [x for x in chosen if x is delta or list.contains(names, x)]
+    }
+  }
+  chosen
+}
+
 /// What the summary says about findings whose own quote refuted them (`think.verify`), so a drop
 /// is never silent.
 fn audit_note(dropped: Int) -> Str {
@@ -230,11 +249,12 @@ fn demote(x: Finding) -> Finding {
 }
 
 /// Whether a method's failure is worth a second try: an endpoint error, a reply that did not match
-/// its schema, a timeout, or a usage limit. A refusal (`Denied`), a bad argument (`Invalid`), an
-/// exhausted budget and a cancelled session fail the same way again, so they are not retried. `ToolFailed` is not retried either: a failed tool call (precedent's
+/// its schema, or a usage limit. A refusal (`Denied`), a bad argument (`Invalid`), an exhausted budget
+/// and a cancelled session fail the same way again, so they are not retried, and neither is a method
+/// that used up its time (`METHOD_TIME`): a second try would cost the user as much again. `ToolFailed` is not retried either: a failed tool call (precedent's
 /// `web_search`) is not a chance event. Nor is `Unsupported`: it is the backend's answer.
 fn transient(e: Error) -> Bool {
-  e.kind is ModelFailed or e.kind is SchemaMismatch or e.kind is Timeout or e.kind is RateLimited
+  e.kind is ModelFailed or e.kind is SchemaMismatch or e.kind is RateLimited
 }
 
 /// A method that can only add improvements, never a blocker (a lost debate is `improvement`
@@ -272,6 +292,7 @@ pub harness improve(
   with {
     model: PRINCEPS,
     sampling: { temperature: 0.0 },
+    thinking: { off: true },
     tools: [],
     permissions: { mode: plan },
     context: none,

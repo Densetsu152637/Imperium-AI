@@ -146,6 +146,11 @@ pub const MAX_DIFF_CHARS = 12000
 /// The most characters of an undecoded call's raw arguments put in the diff.
 const MAX_RAW_CHARS = 2000
 
+/// A small change: at most this many files and changed lines. Its review asks one question.
+pub const SMALL_FILES = 3
+/// The changed lines (added and removed) of a small change.
+pub const SMALL_LINES = 150
+
 const CUT_NOTE = "[Earlier changes were cut to fit the review: only the newest are shown, and the cut part is not reviewed.]"
 
 /// One file-changing call's change, as a unified diff built from the call's own arguments. A
@@ -233,4 +238,26 @@ pub fn diff_window(edits: [Untrusted<Str>]) -> Untrusted<Str> {
   } else {
     all
   }
+}
+
+/// Whether what a review reads (`diff_window`) is a small change: nothing was cut from it, and it
+/// holds at most `SMALL_FILES` files and `SMALL_LINES` changed lines. A file edited several times
+/// counts once; its lines count each time. Edited text cannot pass for a file line: in a diff every
+/// line of a file starts with a space, `+`, `-` or `@`.
+pub fn small_change(changes: Untrusted<Str>) -> Bool {
+  if text.starts_with(changes, CUT_NOTE) {
+    return false
+  }
+  let lines = text.lines(changes)
+  var files: [Untrusted<Str>] = []
+  for l in lines {
+    if text.starts_with(l, "File: ") {
+      let name = text.before(l, " (")
+      if not list.contains(files, name) {
+        files = list.push(files, name)
+      }
+    }
+  }
+  let changed = list.count(lines, |l| text.starts_with(l, "+") or text.starts_with(l, "-"))
+  list.len(files) <= SMALL_FILES and changed <= SMALL_LINES
 }
