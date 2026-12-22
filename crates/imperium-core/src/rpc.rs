@@ -160,6 +160,7 @@ mod models;
 mod pets;
 mod policy;
 mod pull_requests;
+mod schedules;
 mod sessions;
 mod system;
 mod terminal;
@@ -567,6 +568,10 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_connectors(&mut c) {
+            return outcome;
+        }
+        // Before `policy`, which answers `schedules.list` in full.
+        if let Some(outcome) = self.dispatch_schedules(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_policy(&mut c) {
