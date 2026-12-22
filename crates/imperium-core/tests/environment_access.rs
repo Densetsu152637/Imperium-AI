@@ -360,6 +360,8 @@ async fn a_memory_entry_shows_the_user_the_whole_entry_and_is_written_when_they_
         .respond(pending["approval_id"].as_u64().unwrap(), true);
     eventually(|| memory_text(&fx).contains("Run cargo test -q first.")).await;
     assert!(memory_text(&fx).contains("## build-notes"));
+    // The user approved the text, so it is not marked as an agent's conclusion.
+    assert!(!memory_text(&fx).contains("inferred"));
 
     let answer = fx.answer_later(false);
     let declined = fx
@@ -397,6 +399,7 @@ async fn the_memory_write_policy_decides_without_asking_when_it_is_auto_or_off()
         .unwrap();
     assert_eq!(written["status"], "applied", "{written}");
     assert!(memory_text(&auto).contains("saved at once") && auto.waiting() == 0);
+    assert!(memory_text(&auto).contains("<!-- confidence: inferred -->"));
 
     let mut off = fixture("[memory.write]\nenvironment = \"off\"\n").await;
     let error = off

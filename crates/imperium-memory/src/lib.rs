@@ -11,14 +11,14 @@ pub mod environment;
 pub mod lessons;
 pub mod migrate;
 pub mod models;
+pub mod policy;
 pub mod retrieval;
 mod search;
 pub mod sessions;
 
 use std::path::{Path, PathBuf};
 
-use imperium_api::markdown::front_matter;
-
+pub use policy::{Confidence, Share};
 pub use search::score;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -76,24 +76,247 @@ pub struct Entry {
     /// `private: true` in the entry's file, which only the user writes: its text is a secret
     /// source for Ratio harnesses, and it is never put into a prompt unasked.
     pub private: bool,
+    /// The `share` field: whether the entry may leave the machine
+    /// ([`policy::may_send_off_machine`]).
+    pub share: Share,
+    /// The `confidence` field.
+    pub confidence: Confidence,
     pub path: PathBuf,
 }
 
-impl Entry {
-    /// The entry as its file holds it.
-    fn to_markdown(&self) -> String {
-        format!(
-            "---\nname: {}\ndescription: {}\ntype: {}\nscope: {}\ncreated: {}\nsource: {}\n{}---\n\n{}\n",
-            self.name,
-            self.description.replace('\n', " "),
-            self.kind,
-            self.scope.as_str(),
-            self.created,
-            self.source,
-            if self.private { "private: true\n" } else { "" },
-            self.body.trim()
-        )
+/// An entry's file as it is written: front matter in blocks, one per key with the lines that
+/// belong to it, and everything after it. What Imperium does not know, and the bytes of the body,
+/// go back as they were found.
+struct Document {
+    /// Up to and including the opening `---` line.
+    open: String,
+    blocks: Vec<Block>,
+    /// From the closing `---` on: its line end, the blank lines, the body.
+    tail: String,
+    /// The line end of the front matter.
+    newline: &'static str,
+    /// The file starts like front matter that never ends, so its fields cannot be read.
+    unclosed: bool,
+}
+
+/// One key of the front matter, or a comment or blank line.
+struct Block {
+    key: Option<String>,
+    /// Its lines, line ends included.
+    raw: String,
+}
+
+impl Block {
+    /// The value on the key's own line, quotes taken off, read as
+    /// [`imperium_api::markdown::front_matter`] reads it.
+    fn value(&self) -> &str {
+        let line = self.raw.lines().next().unwrap_or_default();
+        let value = line.split_once(':').map_or("", |(_, value)| value).trim();
+        let unquoted = |quote: char| value.strip_prefix(quote)?.strip_suffix(quote);
+        unquoted('"').or_else(|| unquoted('\'')).unwrap_or(value)
     }
+}
+
+impl Document {
+    /// An empty body under front matter with no keys.
+    fn empty() -> Self {
+        Document {
+            open: "---\n".into(),
+            blocks: Vec::new(),
+            tail: "\n".into(),
+            newline: "\n",
+            unclosed: false,
+        }
+    }
+
+    /// The file at `path`; `None` when there is none, an error when it cannot be read, so it is
+    /// never replaced by a rewrite of nothing.
+    fn read(path: &Path) -> Result<Option<Self>, MemoryError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(Document::parse(&text))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io(path, error)),
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        let unmarked = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let opened = ["---\n", "---\r\n"]
+            .iter()
+            .find_map(|fence| unmarked.strip_prefix(*fence));
+        let closed = opened.and_then(|rest| {
+            let end = rest.match_indices("\n---").map(|(at, _)| at).find(|at| {
+                let after = &rest[at + 4..];
+                after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n")
+            })?;
+            Some((rest, end))
+        });
+        let Some((rest, end)) = closed else {
+            // No front matter: all of it is body, under front matter of its own from now on.
+            return Document {
+                tail: format!("\n\n{unmarked}"),
+                unclosed: opened.is_some(),
+                ..Document::empty()
+            };
+        };
+        let open = &text[..text.len() - rest.len()];
+        Document {
+            open: open.to_string(),
+            blocks: blocks(&rest[..=end]),
+            tail: rest[end + 4..].to_string(),
+            newline: if open.ends_with("\r\n") { "\r\n" } else { "\n" },
+            unclosed: false,
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let blocks: String = self.blocks.iter().map(|block| block.raw.as_str()).collect();
+        format!("{}{blocks}---{}", self.open, self.tail)
+    }
+
+    /// The value of `key`, the last one when it is repeated.
+    fn field(&self, key: &str) -> Option<&str> {
+        self.blocks
+            .iter()
+            .rfind(|block| block.key.as_deref() == Some(key))
+            .map(Block::value)
+    }
+
+    fn body(&self) -> &str {
+        self.tail.trim()
+    }
+
+    /// Whether the entry may leave the machine, and its confidence.
+    fn policy(&self) -> (Share, Confidence) {
+        let fields = self
+            .blocks
+            .iter()
+            .filter_map(|block| Some((block.key.as_deref()?, block.value())));
+        let (share, confidence) = policy::read(fields);
+        // A mark may be among the fields that cannot be read.
+        let share = if self.unclosed {
+            Share::LocalOnly
+        } else {
+            share
+        };
+        (share, confidence)
+    }
+
+    fn entry(&self, path: &Path, scope: Scope) -> Option<Entry> {
+        let owned = |key: &str| self.field(key).map(str::to_string);
+        let (share, confidence) = self.policy();
+        Some(Entry {
+            name: owned("name").or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })?,
+            description: owned("description").unwrap_or_default(),
+            kind: owned("type").unwrap_or_else(|| "project".into()),
+            scope,
+            created: owned("created").unwrap_or_default(),
+            source: owned("source").unwrap_or_default(),
+            body: self.body().to_string(),
+            private: self.field("private").is_some_and(is_private),
+            share,
+            confidence,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Makes the known fields say what `entry` says. A field that says it already keeps its lines;
+    /// a new one goes after the last known one, so the unknown keys keep their order. `private` is
+    /// only the user's to write.
+    fn set_fields(&mut self, entry: &Entry) {
+        let (share, confidence) = self.policy();
+        self.set("name", &entry.name);
+        self.set("description", &entry.description.replace(['\r', '\n'], " "));
+        self.set("type", &entry.kind);
+        self.set("scope", entry.scope.as_str());
+        self.set("created", &entry.created);
+        self.set("source", &entry.source);
+        if share != entry.share || self.unclosed {
+            self.set(policy::SHARE, entry.share.as_str());
+        }
+        if confidence != entry.confidence {
+            self.set(policy::CONFIDENCE, entry.confidence.as_str());
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        if self.field(key).unwrap_or_default() == value {
+            return;
+        }
+        let block = Block {
+            key: Some(key.to_string()),
+            raw: format!("{key}: {value}{}", self.newline),
+        };
+        let is = |block: &Block, keys: &[&str]| {
+            block.key.as_deref().is_some_and(|key| keys.contains(&key))
+        };
+        if let Some(old) = self.blocks.iter().rposition(|block| is(block, &[key])) {
+            self.blocks[old] = block;
+            return;
+        }
+        let last_known = self.blocks.iter().rposition(|block| is(block, &KNOWN_KEYS));
+        self.blocks.insert(last_known.map_or(0, |at| at + 1), block);
+    }
+
+    /// Replaces the body. One that is the same but for the space around it stays byte for byte.
+    fn set_body(&mut self, body: &str) {
+        let body = body.trim();
+        if self.body() != body {
+            let newline = self.newline;
+            self.tail = format!("{newline}{newline}{body}{newline}");
+        }
+    }
+
+    /// Replaces the one occurrence of `old` in the body with `new`, every other byte left alone.
+    fn edit_body(&mut self, old: &str, new: &str) -> Result<(), MemoryError> {
+        let body = replace_once(self.body(), old, new)?;
+        let start = self.tail.len() - self.tail.trim_start().len();
+        let end = self.tail.trim_end().len();
+        self.tail = format!("{}{body}{}", &self.tail[..start], &self.tail[end..]);
+        Ok(())
+    }
+}
+
+/// The front matter keys Imperium reads and writes; any other is kept as it is.
+const KNOWN_KEYS: [&str; 9] = [
+    "name",
+    "description",
+    "type",
+    "scope",
+    "created",
+    "source",
+    "private",
+    policy::SHARE,
+    policy::CONFIDENCE,
+];
+
+/// The lines between the `---` lines, grouped by the key they belong to. Indented lines, list
+/// items and lines with no `:` go on with the key above them, and so do blank lines before them.
+fn blocks(text: &str) -> Vec<Block> {
+    let blank = |line: &str| line.trim().is_empty();
+    let mut blocks: Vec<Block> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let key = line
+            .split_once(':')
+            .filter(|_| !line.starts_with([' ', '\t', '#', '-']))
+            .map(|(key, _)| key.trim().to_string());
+        let goes_on = key.is_none() && !blank(line) && !line.starts_with('#');
+        let above = blocks.iter().rposition(|block| !blank(&block.raw));
+        if let Some(above) = above.filter(|_| goes_on) {
+            let gap: String = blocks.drain(above + 1..).map(|block| block.raw).collect();
+            blocks[above].raw.push_str(&gap);
+            blocks[above].raw.push_str(line);
+        } else {
+            blocks.push(Block {
+                key,
+                raw: line.to_string(),
+            });
+        }
+    }
+    blocks
 }
 
 /// A memory to save.
@@ -197,30 +420,44 @@ impl Store {
             .collect()
     }
 
-    /// Saves an entry, replacing one of the same name in the same scope, and rewrites the
-    /// scope's `INDEX.md`. An entry the user marked private stays private.
+    /// [`save_as`](Self::save_as) for text nobody approved: the entry is marked
+    /// [`Confidence::Inferred`].
     pub fn save(&self, new: NewEntry) -> Result<Entry, MemoryError> {
+        self.save_as(new, Confidence::Inferred)
+    }
+
+    /// Saves an entry, replacing one of the same name in the same scope, and rewrites the
+    /// scope's `INDEX.md`. `confidence` is [`Confidence::Confirmed`] only when the user wrote or
+    /// approved this text. Of an entry it replaces, the creation date, the `private` and `share`
+    /// marks, and every front matter key Imperium does not know stay as they were.
+    pub fn save_as(&self, new: NewEntry, confidence: Confidence) -> Result<Entry, MemoryError> {
         validate(&new)?;
         let dir = self
             .dir(new.scope)
             .ok_or(MemoryError::NoScope(new.scope.as_str()))?;
         std::fs::create_dir_all(dir).map_err(|error| io(dir, error))?;
         let path = dir.join(format!("{}.md", new.name));
-        let old = read_entry(&path, new.scope);
-        let private = old.as_ref().is_some_and(|old| old.private);
-        let created = old.map_or_else(today, |old| old.created);
+        let found = Document::read(&path)?;
+        let old = found
+            .as_ref()
+            .and_then(|document| document.entry(&path, new.scope));
         let entry = Entry {
             name: new.name,
             description: new.description.trim().to_string(),
             kind: new.kind,
             scope: new.scope,
-            created,
+            private: old.as_ref().is_some_and(|old| old.private),
+            share: old.as_ref().map_or(Share::Default, |old| old.share),
+            confidence,
+            created: old.map_or_else(today, |old| old.created),
             source: new.source,
             body: new.body,
-            private,
             path: path.clone(),
         };
-        std::fs::write(&path, entry.to_markdown()).map_err(|error| io(&path, error))?;
+        let mut document = found.unwrap_or_else(Document::empty);
+        document.set_fields(&entry);
+        document.set_body(&entry.body);
+        std::fs::write(&path, document.to_text()).map_err(|error| io(&path, error))?;
         self.write_index(entry.scope)?;
         Ok(entry)
     }
@@ -243,8 +480,10 @@ impl Store {
 
     /// Replaces the one occurrence of `old` in the body of the global entry `name` with `new`
     /// (the rules of `edit_file`: `old` must match exactly and be unique). The description, type
-    /// and creation date stay; `source` becomes the editor's. Refuses text that looks like a
-    /// secret. The scope's `INDEX.md` is rewritten.
+    /// and creation date stay, and so do the front matter keys Imperium does not know and every
+    /// other byte of the body; `source` becomes the editor's, and the entry is marked
+    /// [`Confidence::Inferred`]. Refuses text that looks like a secret. The scope's `INDEX.md` is
+    /// rewritten.
     pub fn edit(
         &self,
         name: &str,
@@ -252,9 +491,11 @@ impl Store {
         new: &str,
         source: &str,
     ) -> Result<Entry, MemoryError> {
-        let mut entry = self.edited(name, old, new)?;
+        let (mut entry, mut document) = self.edited(name, old, new)?;
         entry.source = source.to_string();
-        std::fs::write(&entry.path, entry.to_markdown()).map_err(|error| io(&entry.path, error))?;
+        entry.confidence = Confidence::Inferred;
+        document.set_fields(&entry);
+        std::fs::write(&entry.path, document.to_text()).map_err(|error| io(&entry.path, error))?;
         self.write_index(entry.scope)?;
         Ok(entry)
     }
@@ -265,15 +506,17 @@ impl Store {
         self.edited(name, old, new).map(|_| ())
     }
 
-    fn edited(&self, name: &str, old: &str, new: &str) -> Result<Entry, MemoryError> {
-        let mut entry = self
-            .get(name)
-            .ok_or_else(|| MemoryError::Edit(format!("no global memory named {name:?}")))?;
-        entry.body = replace_once(&entry.body, old, new)?;
+    /// The entry `name` with its body edited, and its file with the same edit.
+    fn edited(&self, name: &str, old: &str, new: &str) -> Result<(Entry, Document), MemoryError> {
+        let missing = || MemoryError::Edit(format!("no global memory named {name:?}"));
+        let mut entry = self.get(name).ok_or_else(missing)?;
+        let mut document = Document::read(&entry.path)?.ok_or_else(missing)?;
+        document.edit_body(old, new)?;
+        entry.body = document.body().to_string();
         if let Some(reason) = looks_secret(&entry.body) {
             return Err(MemoryError::LooksSecret(reason));
         }
-        Ok(entry)
+        Ok((entry, document))
     }
 
     /// Takes the global entry `name` out of memory, to `<data>/memory/trash/<name>.<date>.md`
@@ -372,26 +615,7 @@ fn io(path: &Path, error: std::io::Error) -> MemoryError {
 }
 
 fn read_entry(path: &Path, scope: Scope) -> Option<Entry> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let (fields, body) = front_matter(&text);
-    let name = fields.get("name").cloned().or_else(|| {
-        path.file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-    })?;
-    Some(Entry {
-        name,
-        description: fields.get("description").cloned().unwrap_or_default(),
-        kind: fields
-            .get("type")
-            .cloned()
-            .unwrap_or_else(|| "project".into()),
-        scope,
-        created: fields.get("created").cloned().unwrap_or_default(),
-        source: fields.get("source").cloned().unwrap_or_default(),
-        body: body.trim().to_string(),
-        private: fields.get("private").is_some_and(|v| is_private(v)),
-        path: path.to_path_buf(),
-    })
+    Document::read(path).ok()??.entry(path, scope)
 }
 
 /// Whether a `private` field says so: anything but a plain no does, so a misspelt mark keeps the
@@ -551,6 +775,166 @@ mod tests {
             .save(entry("pin", Scope::Global, "The door", "It is 2222."))
             .unwrap();
         assert!(store.get("pin").unwrap().private);
+    }
+
+    /// An entry written by hand or by another tool: keys Imperium does not know, values over
+    /// several lines, comments, and a body with odd spacing.
+    const FOREIGN: &str = "---\n# kept by hand\nname: tools\ntags:\n  - build\n  - js\ndescription: >\n  Tool choices\n\n  of the team\nmetadata:\n  type: feedback\n  nested: {a: 1}\ntype: feedback\nscope: global\ncreated: 2026-01-02\n\nmodel: \"x: y\"\nsource: import\nallowed-tools: Read, Edit\n---\n\n\n  Use pnpm.  \n\n---\n\nUse vitest.\t\n\n\n";
+
+    /// `text` as the file of the global entry `tools`.
+    fn store_with(text: &str) -> (tempfile::TempDir, Store, PathBuf) {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path());
+        let dir = store.dir(Scope::Global).unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tools.md");
+        std::fs::write(&path, text).unwrap();
+        (data, store, path)
+    }
+
+    #[test]
+    fn save_edit_and_forget_keep_unknown_keys_and_the_body_bytes() {
+        for text in [
+            FOREIGN.to_string(),
+            FOREIGN.replace('\n', "\r\n"),
+            format!("\u{feff}{FOREIGN}"),
+        ] {
+            let newline = if text.contains('\r') { "\r\n" } else { "\n" };
+            let (_data, store, path) = store_with(&text);
+            let read = || std::fs::read_to_string(&path).unwrap();
+            let old = store.get("tools").unwrap();
+            assert_eq!(
+                (old.kind.as_str(), old.source.as_str()),
+                ("feedback", "import")
+            );
+
+            // An edit changes the passage, the source and the confidence, and no other byte.
+            store.edit("tools", "pnpm", "bun", "session x").unwrap();
+            let edited = text.replace("Use pnpm.", "Use bun.").replace(
+                &format!("source: import{newline}"),
+                &format!("source: session x{newline}confidence: inferred{newline}"),
+            );
+            assert_eq!(read(), edited);
+
+            // Saving it with the body it has: the description's lines are the only others to go.
+            let mut new = entry("tools", Scope::Global, "Tools", "");
+            new.body = store.get("tools").unwrap().body;
+            new.source = "session x".into();
+            store.save(new).unwrap();
+            let folded =
+                format!("description: >{newline}  Tool choices{newline}{newline}  of the team");
+            let saved = edited.replace(&folded, "description: Tools");
+            assert_eq!(read(), saved);
+
+            // A new body leaves the front matter as it is.
+            let mut new = entry("tools", Scope::Global, "Tools", "Ask first.");
+            new.source = "session x".into();
+            store.save(new).unwrap();
+            let front = &saved[..saved.find("  Use bun.").unwrap()];
+            let front = front.trim_end();
+            assert_eq!(
+                read(),
+                format!("{front}{newline}{newline}Ask first.{newline}")
+            );
+
+            // Forgetting moves the file as it is.
+            let before = read();
+            let moved = store.trash("tools", Scope::Global).unwrap().unwrap();
+            assert_eq!(std::fs::read_to_string(moved).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn forgetting_one_entry_leaves_the_others_as_they_are() {
+        let (_data, store, path) = store_with(FOREIGN);
+        store
+            .save(entry("other", Scope::Global, "second", "two"))
+            .unwrap();
+        assert!(store.forget("other", Scope::Global).unwrap());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), FOREIGN);
+    }
+
+    #[test]
+    fn share_and_confidence_are_read_kept_and_written() {
+        // Without the fields: no mark, confirmed.
+        let (_data, store, path) = store_with(FOREIGN);
+        let read = store.get("tools").unwrap();
+        assert_eq!(
+            (read.share, read.confidence),
+            (Share::Default, Confidence::Confirmed)
+        );
+        let marked = FOREIGN.replacen(
+            "name: tools\n",
+            "name: tools\nshare: local-only # mine\nconfidence: confirmed\n",
+            1,
+        );
+        std::fs::write(&path, marked).unwrap();
+        assert_eq!(store.get("tools").unwrap().share, Share::LocalOnly);
+
+        // An agent's edit and save keep the user's share mark and are inferred.
+        let edited = store.edit("tools", "pnpm", "bun", "s").unwrap();
+        assert_eq!(
+            (edited.share, edited.confidence),
+            (Share::LocalOnly, Confidence::Inferred)
+        );
+        let new = || entry("tools", Scope::Global, "Tools", "Ask first.");
+        store.save(new()).unwrap();
+        let read = store.get("tools").unwrap();
+        assert_eq!(
+            (read.share, read.confidence),
+            (Share::LocalOnly, Confidence::Inferred)
+        );
+
+        // Text the user approved is confirmed again.
+        store.save_as(new(), Confidence::Confirmed).unwrap();
+        let read = store.get("tools").unwrap();
+        assert_eq!(
+            (read.share, read.confidence),
+            (Share::LocalOnly, Confidence::Confirmed)
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("share: local-only # mine\n"), "{text}");
+    }
+
+    #[test]
+    fn an_approved_new_entry_is_written_as_before_the_fields_existed() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path());
+        let new = entry("tools", Scope::Global, "Tool choices", "Use pnpm.");
+        let saved = store.save_as(new, Confidence::Confirmed).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&saved.path).unwrap(),
+            format!(
+                "---\nname: tools\ndescription: Tool choices\ntype: feedback\nscope: global\ncreated: {}\nsource: test\n---\n\nUse pnpm.\n",
+                saved.created
+            )
+        );
+    }
+
+    #[test]
+    fn a_file_whose_fields_cannot_be_read_stays_on_the_machine() {
+        let (_data, store, path) = store_with("---\nshare: local-only\n\nUse pnpm.\n");
+        assert_eq!(store.get("tools").unwrap().share, Share::LocalOnly);
+        // Rewriting it gives it front matter, which keeps that.
+        store.edit("tools", "pnpm", "bun", "s").unwrap();
+        assert_eq!(store.get("tools").unwrap().share, Share::LocalOnly);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.ends_with("---\n\n---\nshare: local-only\n\nUse bun.\n"),
+            "{text}"
+        );
+        // Text with no front matter at all has no mark to miss.
+        std::fs::write(&path, "Use pnpm.\n").unwrap();
+        assert_eq!(store.get("tools").unwrap().share, Share::Default);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_overwritten() {
+        let (_data, store, path) = store_with("");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let saved = store.save(entry("tools", Scope::Global, "d", "b"));
+        assert!(matches!(saved, Err(MemoryError::Io(..))));
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
     }
 
     #[test]

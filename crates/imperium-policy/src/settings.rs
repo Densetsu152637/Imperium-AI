@@ -75,6 +75,8 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "routing.wait_usd_per_min",
     "attachments.describe_with",
     "memory.embedding_model",
+    // Which memories may be sent to a hosted service.
+    "memory.cloud",
     // What agents remember across sessions and environments, and what they search.
     "memory.write",
     "memory.session_search_scope",
@@ -275,6 +277,7 @@ mod tests {
             "routing.knowledge_model",
             "attachments.describe_with",
             "memory.embedding_model",
+            "memory.cloud",
             "memory.write.global",
             "memory.write.environment",
             "memory.session_search_scope",

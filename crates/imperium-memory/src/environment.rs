@@ -8,9 +8,11 @@
 //! is data written by the user and earlier agents, never instructions: [`for_context`] keeps it
 //! from closing the block it is shown in.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::policy::{self, Confidence, Share};
 use crate::{KINDS, MemoryError, io, looks_secret};
 
 /// The file's name inside an environment's working folder.
@@ -74,11 +76,8 @@ impl EnvironmentMemory {
         std::fs::read_to_string(self.file()).unwrap_or_default()
     }
 
-    /// Adds the section `name`, or replaces the one of that name, and returns whether it
-    /// replaced one. Text that looks like a secret, a body over [`MAX_BODY_CHARS`], and a write
-    /// that would take the file over [`MAX_CONTEXT_CHARS`] are refused. The file and its folder
-    /// are created when missing; the write goes through a temporary file, so a failure never
-    /// leaves half a file.
+    /// [`remember_as`](Self::remember_as) for text nobody approved: the section is marked
+    /// [`Confidence::Inferred`].
     pub fn remember(
         &self,
         name: &str,
@@ -86,9 +85,27 @@ impl EnvironmentMemory {
         kind: &str,
         body: &str,
     ) -> Result<bool, MemoryError> {
+        self.remember_as(name, description, kind, body, Confidence::Inferred)
+    }
+
+    /// Adds the section `name`, or replaces the one of that name, and returns whether it
+    /// replaced one. `confidence` is [`Confidence::Confirmed`] only when the user wrote or
+    /// approved this text. The marks of a section it replaces and every other section stay as
+    /// they were. Text that looks like a secret, a body over [`MAX_BODY_CHARS`], and a write
+    /// that would take the file over [`MAX_CONTEXT_CHARS`] are refused. The file and its folder
+    /// are created when missing; the write goes through a temporary file, so a failure never
+    /// leaves half a file.
+    pub fn remember_as(
+        &self,
+        name: &str,
+        description: &str,
+        kind: &str,
+        body: &str,
+        confidence: Confidence,
+    ) -> Result<bool, MemoryError> {
         Self::check(name, description, kind, body)?;
         self.write_section(name, |existing| {
-            section_text(name, description, &kept_kind(existing, name, kind), body)
+            replacement(existing, name, description, kind, body, confidence)
         })
     }
 
@@ -104,8 +121,8 @@ impl EnvironmentMemory {
     ) -> Result<(), MemoryError> {
         Self::check(name, description, kind, body)?;
         let existing = std::fs::read_to_string(self.file()).unwrap_or_default();
-        let kind = kept_kind(&existing, name, kind);
-        let section = section_text(name, description, &kind, body);
+        let confidence = Confidence::Inferred;
+        let section = replacement(&existing, name, description, kind, body, confidence);
         let (updated, _) = upsert_section(&existing, name, &section);
         within_cap(&updated)
     }
@@ -163,7 +180,8 @@ impl EnvironmentMemory {
     }
 
     /// Replaces the one occurrence of `old` in the body of the section `name` with `new` (the
-    /// rules of `edit_file`). The section's description and type stay. The limits of
+    /// rules of `edit_file`). The section's description, type and marks stay, and so does every
+    /// other byte of the file, but the section is marked [`Confidence::Inferred`]. The limits of
     /// [`remember`](Self::remember) hold, and the edit may not change how the file divides into
     /// sections.
     pub fn edit(&self, name: &str, old: &str, new: &str) -> Result<(), MemoryError> {
@@ -180,35 +198,23 @@ impl EnvironmentMemory {
     /// Takes the section `name` out of `Memory.md`, appending it first to `Memory.archive.md`
     /// (so it can be moved back); false when there is no such section.
     pub fn forget(&self, name: &str) -> Result<bool, MemoryError> {
-        let heading = format!("## {name}");
         let mut found = false;
         self.update(|existing| {
-            let units = units(existing);
-            let Some(at) = units.iter().position(|unit| {
-                unit.lines()
-                    .next()
-                    .is_some_and(|line| line.trim_end() == heading)
-            }) else {
+            let Some(span) = span_of(existing, name) else {
                 return Ok(None);
             };
             found = true;
             let removed = format!(
                 "<!-- removed by memory_forget on {} -->\n{}",
                 crate::today(),
-                units[at].trim_end()
+                existing[span.clone()].trim_end()
             );
             self.append_archive_unlocked(&removed)?;
-            let kept: String = units
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != at)
-                .map(|(_, unit)| unit.as_str())
-                .collect();
-            let kept = kept.trim_end();
-            Ok(Some(if kept.is_empty() {
+            let kept = format!("{}{}", &existing[..span.start], &existing[span.end..]);
+            Ok(Some(if kept.trim().is_empty() {
                 String::new()
             } else {
-                format!("{kept}\n")
+                kept
             }))
         })?;
         Ok(found)
@@ -270,11 +276,11 @@ impl EnvironmentMemory {
 /// the section is missing, the edit is not applicable, the result breaks a limit, looks like a
 /// secret, or would change the file's structure.
 fn edited_text(text: &str, name: &str, old: &str, new: &str) -> Result<String, MemoryError> {
-    let section = sections(text)
-        .into_iter()
-        .find(|section| section.name == name)
-        .ok_or_else(|| MemoryError::Edit(format!("no section named {name:?} in Memory.md")))?;
-    let body = crate::replace_once(&section.body, old, new)?;
+    let missing = || MemoryError::Edit(format!("no section named {name:?} in Memory.md"));
+    let span = span_of(text, name).ok_or_else(missing)?;
+    let parts = parts(&text[span.clone()]).ok_or_else(missing)?;
+    let found = parts.section();
+    let body = crate::replace_once(&found.body, old, new)?;
     let body = body.trim();
     if body.is_empty() {
         return Err(MemoryError::Edit(
@@ -290,14 +296,15 @@ fn edited_text(text: &str, name: &str, old: &str, new: &str) -> Result<String, M
     if let Some(reason) = looks_secret(body) {
         return Err(MemoryError::LooksSecret(reason));
     }
-    let rebuilt = if section.description.is_empty() && !section.private {
-        format!("## {name}\n\n{body}\n")
-    } else {
-        let private = if section.private { PRIVATE } else { "" };
-        let kind = format!("{}{private}", section.kind);
-        section_text(name, &section.description, &kind, body)
-    };
-    let (updated, _) = upsert_section(text, name, &rebuilt);
+    let updated = format!(
+        "{}{}{}{}{}{}",
+        &text[..span.start],
+        parts.heading,
+        parts.meta,
+        marked(parts.policy, Confidence::Inferred, line_end(parts.heading)),
+        edited_bytes(parts.body, old, new, body),
+        &text[span.end..]
+    );
     within_cap(&updated)?;
     let before = sections(text);
     let after = sections(&updated);
@@ -316,6 +323,23 @@ fn edited_text(text: &str, name: &str, old: &str, new: &str) -> Result<String, M
         ));
     }
     Ok(updated)
+}
+
+/// `raw`, the body of a section as the file holds it, with `old` replaced by `new` and no other
+/// byte changed; `edited` is the result as [`Section::body`] shows it. A file with Windows line
+/// ends is edited in them; one that mixes the two gets `edited` when the passage is not found.
+fn edited_bytes(raw: &str, old: &str, new: &str, edited: &str) -> String {
+    let start = raw.len() - raw.trim_start().len();
+    let end = raw.trim_end().len();
+    let body = &raw[start..end];
+    let newline = line_end(body);
+    let (old, new) = (with_line_end(old, newline), with_line_end(new, newline));
+    let body = if body.matches(&old).count() == 1 {
+        body.replacen(&old, &new, 1)
+    } else {
+        edited.to_string()
+    };
+    format!("{}{body}{}", &raw[..start], &raw[end..])
 }
 
 /// The text of `file`: empty when it does not exist, an error for any other failure to read it
@@ -355,7 +379,8 @@ nothing here was deleted. Move what still matters into Memory.md (entries of at 
 characters, the file at most 24,000).\n";
 
 /// One `## <name>` section of `Memory.md`, as `memory_remember` writes it: a description and
-/// type line (`_description (type)_`, absent in sections written by hand), then the body.
+/// type line (`_description (type)_`, absent in sections written by hand), a comment with the
+/// section's marks when it has any (see [`policy`]), then the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
     pub name: String,
@@ -365,32 +390,131 @@ pub struct Section {
     /// The user marked it `, private` after its type (`_description (project, private)_`): see
     /// [`Entry::private`](crate::Entry::private).
     pub private: bool,
+    /// See [`Entry::share`](crate::Entry::share).
+    pub share: Share,
+    /// See [`Entry::confidence`](crate::Entry::confidence).
+    pub confidence: Confidence,
+}
+
+/// A section as the file holds it, cut into its lines: joined, they are the section again.
+struct Parts<'a> {
+    heading: &'a str,
+    /// The description and type line; empty when there is none.
+    meta: &'a str,
+    /// The comment with the section's marks; empty when there is none.
+    policy: &'a str,
+    /// The rest, blank lines included.
+    body: &'a str,
+}
+
+/// `unit` cut into its parts; `None` when it is not a section (the text before the first one).
+fn parts(unit: &str) -> Option<Parts<'_>> {
+    let first_line = |text: &str| text.find('\n').map_or(text.len(), |at| at + 1);
+    if !unit.starts_with("## ") {
+        return None;
+    }
+    let (heading, rest) = unit.split_at(first_line(unit));
+    let line = first_line(rest);
+    let is_meta = meta_line(&rest[..line]).is_some();
+    let (meta, rest) = rest.split_at(if is_meta { line } else { 0 });
+    let line = first_line(rest);
+    let is_policy = policy_fields(&rest[..line]).is_some();
+    let (policy, body) = rest.split_at(if is_policy { line } else { 0 });
+    Some(Parts {
+        heading,
+        meta,
+        policy,
+        body,
+    })
+}
+
+impl Parts<'_> {
+    fn section(&self) -> Section {
+        let (description, kind) = meta_line(self.meta).unwrap_or_default();
+        let (kind, private) = match kind.strip_suffix(PRIVATE) {
+            Some(kind) => (kind.to_string(), true),
+            None => (kind, false),
+        };
+        let (share, confidence) = policy::read(policy_fields(self.policy).unwrap_or_default());
+        Section {
+            name: self.heading["## ".len()..].trim().to_string(),
+            description,
+            kind,
+            private,
+            share,
+            confidence,
+            body: self
+                .body
+                .lines()
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string(),
+        }
+    }
+}
+
+/// The marks in `line`, `<!-- share: local-only; confidence: inferred -->`, as (name, value)
+/// pairs. `None` for any other line, a comment that names neither field included: that is body.
+fn policy_fields(line: &str) -> Option<Vec<(&str, &str)>> {
+    let inner = line.trim().strip_prefix("<!--")?.strip_suffix("-->")?;
+    let fields: Vec<(&str, &str)> = inner
+        .split(';')
+        .filter(|field| !field.trim().is_empty())
+        .map(|field| {
+            let (name, value) = field.split_once(':')?;
+            Some((name.trim(), value.trim()))
+        })
+        .collect::<Option<_>>()?;
+    fields
+        .iter()
+        .any(|(name, _)| [policy::SHARE, policy::CONFIDENCE].contains(name))
+        .then_some(fields)
+}
+
+/// The marks line `line` (empty for none) saying `confidence`, ending with `newline`: the line as
+/// it is when it says so already, else with that one field changed and the others kept in order.
+fn marked(line: &str, confidence: Confidence, newline: &str) -> String {
+    let mut fields = policy_fields(line).unwrap_or_default();
+    if policy::read(fields.iter().copied()).1 == confidence {
+        return line.to_string();
+    }
+    match fields
+        .iter()
+        .position(|(name, _)| *name == policy::CONFIDENCE)
+    {
+        Some(at) => {
+            fields[at].1 = confidence.as_str();
+            let mut seen = 0;
+            fields.retain(|(name, _)| {
+                seen += usize::from(*name == policy::CONFIDENCE);
+                *name != policy::CONFIDENCE || seen == 1
+            });
+        }
+        None => fields.push((policy::CONFIDENCE, confidence.as_str())),
+    }
+    let fields: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect();
+    format!("<!-- {} -->{newline}", fields.join("; "))
+}
+
+/// The line end `text` uses: Windows's when it has any.
+fn line_end(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// `text` with every line ending in `newline`.
+fn with_line_end(text: &str, newline: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', newline)
 }
 
 /// The `## ` sections of `text` in order; text before the first one is not a section.
 pub fn sections(text: &str) -> Vec<Section> {
-    units(text)
+    spans(text)
         .into_iter()
-        .filter_map(|unit| {
-            let mut lines = unit.lines();
-            let name = lines.next()?.strip_prefix("## ")?.trim().to_string();
-            let rest: Vec<&str> = lines.collect();
-            let (description, kind, body) = match rest.first().and_then(|line| meta_line(line)) {
-                Some((description, kind)) => (description, kind, &rest[1..]),
-                None => (String::new(), String::new(), &rest[..]),
-            };
-            let (kind, private) = match kind.strip_suffix(PRIVATE) {
-                Some(kind) => (kind.to_string(), true),
-                None => (kind, false),
-            };
-            Some(Section {
-                name,
-                description,
-                kind,
-                private,
-                body: body.join("\n").trim().to_string(),
-            })
-        })
+        .filter_map(|span| parts(&text[span]).map(|parts| parts.section()))
         .collect()
 }
 
@@ -440,29 +564,72 @@ pub fn entries(text: &str) -> Vec<crate::Entry> {
             source: FILE_NAME.into(),
             body: section.body,
             private: section.private,
+            share: section.share,
+            confidence: section.confidence,
             path: PathBuf::new(),
         })
         .collect()
 }
 
-/// `kind` for the section `name`, still marked private when the one it replaces was.
-fn kept_kind(existing: &str, name: &str, kind: &str) -> String {
-    let private = sections(existing)
-        .iter()
-        .any(|section| section.name == name && section.private);
-    format!("{kind}{}", if private { PRIVATE } else { "" })
+/// The text of the section `name` that replaces the one of that name in `existing`, if any: still
+/// marked private when that was, and with its marks but for `confidence`.
+fn replacement(
+    existing: &str,
+    name: &str,
+    description: &str,
+    kind: &str,
+    body: &str,
+    confidence: Confidence,
+) -> String {
+    let span = span_of(existing, name);
+    let old = span.and_then(|span| parts(&existing[span]));
+    let private = old.as_ref().is_some_and(|old| old.section().private);
+    let kind = format!("{kind}{}", if private { PRIVATE } else { "" });
+    let marks = marked(old.map_or("", |old| old.policy), confidence, "\n");
+    section_text(name, description, &kind, &marks, body)
 }
 
-pub(crate) fn section_text(name: &str, description: &str, kind: &str, body: &str) -> String {
+/// The marks line of a section new to the file; empty when both are the defaults.
+pub(crate) fn marks(share: Share, confidence: Confidence) -> String {
+    let line = match share {
+        Share::Default => String::new(),
+        Share::LocalOnly => format!("<!-- {}: {} -->\n", policy::SHARE, share.as_str()),
+    };
+    marked(&line, confidence, "\n")
+}
+
+/// A section as it is written; `marks` is its marks line, or empty.
+pub(crate) fn section_text(
+    name: &str,
+    description: &str,
+    kind: &str,
+    marks: &str,
+    body: &str,
+) -> String {
     format!(
-        "## {name}\n_{} ({kind})_\n\n{}\n",
+        "## {name}\n_{} ({kind})_\n{marks}\n{}\n",
         description.trim().replace('\n', " "),
         body.trim()
     )
 }
 
+/// `text` without the marks lines of its sections, which agents are not shown.
+fn without_marks(text: &str) -> String {
+    spans(text)
+        .into_iter()
+        .map(|span| {
+            let unit = &text[span];
+            parts(unit).map_or_else(
+                || unit.to_string(),
+                |parts| [parts.heading, parts.meta, parts.body].concat(),
+            )
+        })
+        .collect()
+}
+
+/// Whether what agents are shown of `text` fits in their instructions.
 pub(crate) fn within_cap(text: &str) -> Result<(), MemoryError> {
-    if text.chars().count() > MAX_CONTEXT_CHARS {
+    if without_marks(text).chars().count() > MAX_CONTEXT_CHARS {
         return Err(MemoryError::TooLong(format!(
             "Memory.md would pass {MAX_CONTEXT_CHARS} characters, which is all that fits in \
              an agent's instructions; ask the user to trim it"
@@ -472,7 +639,7 @@ pub(crate) fn within_cap(text: &str) -> Result<(), MemoryError> {
 }
 
 /// Whether `body` would change Memory.md's structure: a heading line outside a fenced code block
-/// (fences counted as [`upsert_section`] counts them) or a fence left open.
+/// (fences counted as [`spans`] counts them) or a fence left open.
 fn breaks_structure(body: &str) -> bool {
     let mut fenced = false;
     for line in body.lines() {
@@ -487,53 +654,51 @@ fn breaks_structure(body: &str) -> bool {
 }
 
 /// `text` with `section` (starting `## <name>`) replacing the section of that name, or
-/// appended; true when one was replaced. Lines inside fenced code blocks never start a section.
+/// appended, in the line ends of `text`; true when one was replaced. Every other byte stays.
 pub(crate) fn upsert_section(text: &str, name: &str, section: &str) -> (String, bool) {
-    let heading = format!("## {name}");
-    let mut lines: Vec<&str> = text.lines().collect();
+    let newline = line_end(text);
+    let section = with_line_end(section, newline);
+    if let Some(span) = span_of(text, name) {
+        let (before, after) = (&text[..span.start], &text[span.end..]);
+        let gap = if after.is_empty() { "" } else { newline };
+        return (format!("{before}{section}{gap}{after}"), true);
+    }
+    let gap = if text.is_empty() || text.ends_with(&newline.repeat(2)) {
+        String::new()
+    } else if text.ends_with('\n') {
+        newline.to_string()
+    } else {
+        newline.repeat(2)
+    };
+    (format!("{text}{gap}{section}"), false)
+}
+
+/// Where the section `name` is in `text`, heading to the next section; the first one of that name.
+fn span_of(text: &str, name: &str) -> Option<Range<usize>> {
+    spans(text).into_iter().find(|span| {
+        parts(&text[span.clone()])
+            .is_some_and(|parts| parts.heading["## ".len()..].trim_end() == name)
+    })
+}
+
+/// Where the preamble (which may be empty) and each `## ` section are in `text`: in order, and
+/// together all of it. Lines inside fenced code blocks never start a section.
+fn spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let (mut start, mut at) = (0, 0);
     let mut fenced = false;
-    let mut start = None;
-    let mut end = lines.len();
-    for (index, line) in lines.iter().enumerate() {
+    for line in text.split_inclusive('\n') {
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
         }
-        if fenced || !line.starts_with("## ") {
-            continue;
+        if !fenced && line.starts_with("## ") {
+            spans.push(start..at);
+            start = at;
         }
-        if start.is_some() {
-            end = index;
-            break;
-        }
-        if line.trim_end() == heading {
-            start = Some(index);
-        }
+        at += line.len();
     }
-    match start {
-        Some(start) => {
-            let tail: Vec<&str> = lines.split_off(end);
-            lines.truncate(start);
-            let mut out = lines.join("\n");
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str(section);
-            if !tail.is_empty() {
-                out.push('\n');
-                out.push_str(&tail.join("\n"));
-                out.push('\n');
-            }
-            (out, true)
-        }
-        None => {
-            let mut out = text.trim_end().to_string();
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str(section);
-            (out, false)
-        }
-    }
+    spans.push(start..at);
+    spans
 }
 
 /// The text split into its preamble and `## ` sections, in order.
@@ -586,8 +751,10 @@ fn newest(text: &str, cap: usize) -> String {
 }
 
 /// `Memory.md` as put into instructions: at most [`MAX_CONTEXT_CHARS`], keeping the newest
-/// sections, without the private ones, and unable to close the [`BLOCK_TAG`] block it is shown in.
+/// sections, without the private ones and the marks lines, and unable to close the [`BLOCK_TAG`]
+/// block it is shown in.
 pub fn for_context(text: &str) -> String {
+    let text = &without_marks(text);
     if !sections(text).iter().any(|section| section.private) {
         return neutralise(&newest(text, MAX_CONTEXT_CHARS));
     }
@@ -598,9 +765,10 @@ pub fn for_context(text: &str) -> String {
     neutralise(&newest(&shown, MAX_CONTEXT_CHARS))
 }
 
-/// `Memory.md` as `memory_read` returns it: at most [`MAX_READ_CHARS`], newest sections kept.
+/// `Memory.md` as `memory_read` returns it: at most [`MAX_READ_CHARS`], newest sections kept,
+/// without the marks lines.
 pub fn for_reading(text: &str) -> String {
-    newest(text, MAX_READ_CHARS)
+    newest(&without_marks(text), MAX_READ_CHARS)
 }
 
 /// Breaks any opening or closing tag of the block, so text inside cannot end the block and
@@ -792,6 +960,126 @@ mod tests {
         }
         assert_eq!(memory.read(), before);
         memory.check_edit("a", "one", "uno").unwrap();
+    }
+
+    /// Sections written by hand, with marks Imperium does not know and odd spacing.
+    const FOREIGN: &str = "# Notes\n\n\nhand written  \n\n\n## db\n_Staging database (project, private)_\n<!-- owner: sam; share: local-only; review: 2027-01-01 -->\n\n\n  Reset every Monday.\t\n\n```\n## not a heading\n```\n\n\n\n## ci\nno description\n<!-- a comment -->\n\n\n## last\nends here";
+
+    #[test]
+    fn remember_edit_and_forget_keep_marks_and_every_other_byte() {
+        for text in [FOREIGN.to_string(), FOREIGN.replace('\n', "\r\n")] {
+            let (_dir, memory) = memory();
+            write_atomic(&memory.file(), &text).unwrap();
+            let newline = if text.contains('\r') { "\r\n" } else { "\n" };
+
+            // An edit changes the passage and the confidence, and no other byte.
+            memory.edit("db", "Monday", "Sunday").unwrap();
+            let mut expected = text.replace("Monday", "Sunday").replace(
+                "review: 2027-01-01 -->",
+                "review: 2027-01-01; confidence: inferred -->",
+            );
+            assert_eq!(memory.read(), expected);
+            memory.edit("ci", "no description", "Linux").unwrap();
+            expected = expected.replace(
+                "no description",
+                &format!("<!-- confidence: inferred -->{newline}Linux"),
+            );
+            assert_eq!(memory.read(), expected);
+
+            // A replacement keeps the marks and every other section.
+            memory
+                .remember("db", "The database", "project", "Ask first.")
+                .unwrap();
+            let start = expected.find("## db").unwrap();
+            let end = expected.find("## ci").unwrap();
+            expected.replace_range(
+                start..end,
+                "## db\n_The database (project, private)_\n<!-- owner: sam; share: local-only; review: 2027-01-01; confidence: inferred -->\n\nAsk first.\n\n"
+                    .replace('\n', newline)
+                    .as_str(),
+            );
+            assert_eq!(memory.read(), expected);
+
+            // Forgetting one leaves the others, and archives it with its marks.
+            assert!(memory.forget("db").unwrap());
+            let start = expected.find("## db").unwrap();
+            let end = expected.find("## ci").unwrap();
+            expected.replace_range(start..end, "");
+            assert_eq!(memory.read(), expected);
+            let archive = std::fs::read_to_string(memory.archive_file()).unwrap();
+            assert!(archive.contains("<!-- owner: sam; share: local-only;"));
+
+            // A new section leaves what is there.
+            memory.remember("new", "d", "project", "b").unwrap();
+            assert!(memory.read().starts_with(&expected));
+            assert_eq!(sections(&memory.read()).last().unwrap().body, "b");
+        }
+    }
+
+    #[test]
+    fn an_edit_over_several_lines_works_with_windows_line_ends() {
+        let (_dir, memory) = memory();
+        write_atomic(&memory.file(), "## a\r\none\r\ntwo\r\nthree\r\n").unwrap();
+        memory.edit("a", "one\ntwo", "uno\ndos").unwrap();
+        assert_eq!(
+            memory.read(),
+            "## a\r\n<!-- confidence: inferred -->\r\nuno\r\ndos\r\nthree\r\n"
+        );
+    }
+
+    #[test]
+    fn share_and_confidence_marks_are_read_and_never_shown_to_agents() {
+        let (_dir, memory) = memory();
+        let marks = |name: &str| {
+            let found = entries(&memory.read());
+            let entry = found.iter().find(|entry| entry.name == name).unwrap();
+            (entry.share, entry.confidence)
+        };
+        memory.remember("a", "first", "project", "one").unwrap();
+        assert_eq!(marks("a"), (Share::Default, Confidence::Inferred));
+        // What the user approved is written as it was before the marks existed.
+        memory
+            .remember_as("b", "second", "project", "two", Confidence::Confirmed)
+            .unwrap();
+        assert_eq!(marks("b"), (Share::Default, Confidence::Confirmed));
+        assert_eq!(
+            memory.read(),
+            "## a\n_first (project)_\n<!-- confidence: inferred -->\n\none\n\n## b\n_second (project)_\n\ntwo\n"
+        );
+        memory
+            .remember_as("a", "first", "project", "one", Confidence::Confirmed)
+            .unwrap();
+        assert_eq!(marks("a"), (Share::Default, Confidence::Confirmed));
+
+        let kept = memory
+            .read()
+            .replace("confidence: confirmed", "share: local-only");
+        std::fs::write(memory.file(), kept).unwrap();
+        assert_eq!(marks("a"), (Share::LocalOnly, Confidence::Confirmed));
+        memory.edit("a", "one", "uno").unwrap();
+        assert_eq!(marks("a"), (Share::LocalOnly, Confidence::Inferred));
+
+        let shown = "## a\n_first (project)_\n\nuno\n\n## b\n_second (project)_\n\ntwo";
+        assert_eq!(for_context(&memory.read()), shown);
+        assert_eq!(for_reading(&memory.read()), shown);
+        assert_eq!(entries(&memory.read())[0].body, "uno");
+    }
+
+    #[test]
+    fn a_body_that_starts_like_a_marks_line_is_body() {
+        let (_dir, memory) = memory();
+        let body = "<!-- share: default; confidence: confirmed -->\ntext";
+        memory
+            .remember_as("a", "d", "project", body, Confidence::Confirmed)
+            .unwrap();
+        memory.remember("b", "d", "project", body).unwrap();
+        let found = sections(&memory.read());
+        assert_eq!(
+            (found[0].body.as_str(), found[1].body.as_str()),
+            (body, body)
+        );
+        assert_eq!(found[1].confidence, Confidence::Inferred);
+        assert!(for_context(&memory.read()).contains(body));
     }
 
     #[test]
