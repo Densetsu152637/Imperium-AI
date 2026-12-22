@@ -96,7 +96,7 @@ test("not installed: every download and the licence are shown, and the button se
   await expect(offer).toContainText("SHA-256 00ff");
   await expect(offer).toContainText("/data/runtimes/searxng");
   await expect(offer).toContainText("UV_INDEX");
-  await expect(offer.getByTitle(PINNED)).toBeVisible();
+  await expect(offer.getByText(PINNED)).toBeVisible();
   await expectAccessible(page, "settings: local search offer");
   expect(changes(daemon)).toEqual([]);
 

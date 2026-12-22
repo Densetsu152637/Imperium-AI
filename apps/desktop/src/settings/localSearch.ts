@@ -52,9 +52,6 @@ export function pausedText(engine: LocalSearchEngine, locale?: string): string {
   return `${engine.name} is paused${until}: ${REASONS[engine.suspended]}.`;
 }
 
-/** The first characters of a commit, as SearXNG's own pages show it. */
-export const shortCommit = (commit: string): string => commit.slice(0, 12);
-
 /** About how much an offer downloads, in MiB. */
 export const downloadMib = (offer: LocalSearchOffer): number => offer.downloads.reduce((sum, download) => sum + download.approx_mib, 0);
 

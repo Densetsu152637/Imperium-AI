@@ -13,7 +13,7 @@ Steps
 | 1 | Open | Settings -> "Web and browser" | The card "Local search" with the badge "not installed", where searches go and what the engines see, and "Installing it downloads SearXNG ...": the licence, the source, each download with its source and size, and its SHA-256 where it has one |
 | 2 | Look only | Close Settings and open it again | Nothing was downloaded; the card is the same |
 | 3 | Install | "Download and install" | The badge says "installing", a progress bar and the step it is at; the download list is gone |
-| 4 | Wait | Until it ends | The badge says "ready"; SearXNG's short commit, the licence and the engines that are on |
+| 4 | Wait | Until it ends | The badge says "ready"; SearXNG's commit, the licence and the engines that are on |
 | 5 | Search | In a new session ask the agent to search the web | Results with links; back in Settings the badge says "running" |
 | 6 | Turn an engine off | Remove a line from "Local search engines" | The card's engines follow at once; the next search uses them |
 | 7 | Remove | "Remove local search", then "Remove" in the question | The badge says "not installed"; "Web search provider" is still Local |

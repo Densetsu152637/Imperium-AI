@@ -306,6 +306,12 @@ tr.model-hidden-group button {
   margin: 0;
 }
 
+/* A whole commit or digest breaks rather than widening the card. */
+.runtime-card .runtime-facts code,
+.runtime-card .runtime-update code {
+  overflow-wrap: anywhere;
+}
+
 .runtime-card .runtime-update,
 .runtime-card .runtime-candidates {
   display: flex;

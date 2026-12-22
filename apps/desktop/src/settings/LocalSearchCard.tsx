@@ -10,7 +10,7 @@ import { Badge, Notice, useConfirm } from "@imperium/ui";
 
 import { Spinner } from "../components/LoadingState";
 import { callAsUser } from "../daemon/userCall";
-import { DISCLOSURE, STATE_BADGES, approval, cardState, downloadMib, pausedEngines, pausedText, shortCommit, type LocalSearchChange } from "./localSearch";
+import { DISCLOSURE, STATE_BADGES, approval, cardState, downloadMib, pausedEngines, pausedText, type LocalSearchChange } from "./localSearch";
 
 /** How often a running install is asked how far it is. */
 const POLL_MS = 1000;
@@ -142,7 +142,7 @@ function Installed({ status }: { status: LocalSearchStatusResult }) {
     <dl className="runtime-facts">
       <dt>SearXNG</dt>
       <dd>
-        <code title={status.commit ?? undefined}>{shortCommit(status.commit ?? "")}</code>
+        <code>{status.commit}</code>
       </dd>
       <dt>Licence</dt>
       <dd>
@@ -173,7 +173,7 @@ function Offer({
   return (
     <div className="runtime-update" role="group" aria-label={update ? "Update local search" : "Install local search"}>
       <p>
-        {update ? "An update is available. It" : "Installing it"} downloads SearXNG <code title={offer.commit}>{shortCommit(offer.commit)}</code> (licence {licence}, source at {source}) and what it needs, about{" "}
+        {update ? "An update is available. It" : "Installing it"} downloads SearXNG <code>{offer.commit}</code> (licence {licence}, source at {source}) and what it needs, about{" "}
         {downloadMib(offer)} MiB:
       </p>
       <ul>
