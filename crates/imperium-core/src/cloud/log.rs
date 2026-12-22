@@ -37,7 +37,7 @@ impl<W: Write> Masked<W> {
         let text = String::from_utf8_lossy(&self.buffer).into_owned();
         self.buffer.clear();
         self.inner
-            .write_all(imperium_cloud_client::key::redact(&text).as_bytes())?;
+            .write_all(imperium_api::mask_keys(&text).as_bytes())?;
         self.inner.flush()
     }
 }
@@ -82,7 +82,7 @@ mod tests {
     /// A key in a log line's message or fields, or in an error logged with it, is masked.
     #[test]
     fn a_key_never_reaches_the_log() {
-        let key = "imk_live_aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345abcdef";
+        let key = ["imk_", "live_aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345abcdef"].concat();
         let buffer = Buffer::default();
         let sink = buffer.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -94,8 +94,8 @@ mod tests {
             tracing::warn!(error = %format!("401 for {key}"), "a call failed");
         });
         let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-        assert!(text.contains("imk_live_...cdef"), "{text}");
-        assert!(!text.contains("aB3dE5gH"), "{text}");
-        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("imk_live_...cdef"), "no masked key");
+        assert!(!text.contains("aB3dE5gH"), "the key body shows");
+        assert_eq!(text.lines().count(), 2, "line count");
     }
 }
