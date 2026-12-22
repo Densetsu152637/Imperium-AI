@@ -113,6 +113,17 @@ impl Agent {
             history,
             preamble.clone(),
         );
+        side.turn_over = {
+            let shared = Arc::clone(&self.shared);
+            let declined = Arc::clone(&self.declined_turn);
+            let (run, turn) = (cancel.clone(), turn_cancel.clone());
+            Arc::new(move || {
+                shared.controls.is_stopped()
+                    || declined.load(Ordering::SeqCst)
+                    || run.is_cancelled()
+                    || turn.is_cancelled()
+            })
+        };
         side.safe_points = Some(Arc::clone(&watch) as Arc<dyn crate::ratio::SafePoints>);
         let run = self
             .drive_ratio(harness, side, &text, index, &mut jobs, &watch)
@@ -284,6 +295,8 @@ impl Agent {
             holder: self.holder(),
             priority: self.call_priority(),
             emit: Arc::new(move |event| shared.emitter.emit(&agent_id, event)),
+            // Set by the turn, which owns its cancellation.
+            turn_over: Arc::new(|| false),
             effort: Arc::new(move || own_effort.unwrap_or_else(|| session.effort.get())),
             alias_models: self.alias_models(harness, model),
             local: model.local,

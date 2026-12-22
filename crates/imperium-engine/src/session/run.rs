@@ -507,7 +507,6 @@ pub(super) async fn run_bridged_calls(
                 }
             }
         };
-        root.end_bridged();
         bridge.finish(&run.id, ok, output);
     }
     open

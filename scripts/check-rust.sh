@@ -59,6 +59,27 @@ verify_exports() {
   fi
 }
 
+# Prints the failed tests in the output of `cargo test --no-fail-fast` in file $1, each with its test
+# program: the names libtest lists last, before its result line. Then the programs cargo counts as
+# failed, for one that died before it could name a test.
+failed_tests() {
+  echo
+  echo "Failed tests:"
+  # Cargo's own lines may be coloured (CARGO_TERM_COLOR).
+  sed $'s/\x1b\\[[0-9;]*m//g' "$1" | awk '
+    /^ *(Running|Doc-tests) / { sub(/^ */, ""); program = $0; next }
+    /^failures:$/ { listing = 1; names = 0; next }
+    listing && /^    [^ ]/ { name[names++] = $1; next }
+    /^test result: / {
+      if (/FAILED/) for (i = 0; i < names; i++) print "  " name[i] "  (" program ")"
+      listing = 0; names = 0
+    }
+    /^error: [0-9]+ targets? failed:$/ { print "Failed test programs:"; targets = 1; next }
+    targets && /^    / { sub(/^ */, "  "); print; next }
+    { targets = 0 }
+  '
+}
+
 # `protocol` as the first argument regenerates and compares only imperium-protocol's exports (CI's
 # `lint` job of a pull request into a release train). The generated types are removed first: ts-rs
 # never deletes, so a type that no longer exists would otherwise leave its file unnoticed.
@@ -137,7 +158,18 @@ grep -qF 'imperium-protocol feature "pool"' <<<"$tree" || {
   echo "cargo tree no longer lists imperium-protocol's pool feature; fix the leak check." >&2
   exit 1
 }
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+
+# Every test program runs, also after one failed, so a single run shows all there is to repair.
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
+tested=0
+cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$log" || tested=$?
+if [ "$tested" != 0 ]; then
+  failed_tests "$log"
+  # What the tests wrote is compared as well; the run fails either way.
+  (verify_exports) || true
+  exit "$tested"
+fi
 
 verify_exports

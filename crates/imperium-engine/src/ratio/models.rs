@@ -30,6 +30,11 @@ use crate::runtime::{ModelRuntime, Route, TurnHolders};
 /// a finished call's telemetry, the booking of a charged failure), as the agent's.
 type Emit = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
+/// Whether the turn is over for its model calls: the user stopped the session or answered with a
+/// plain No, or the turn was cancelled. Read where that is recorded. The cancellation of a call
+/// follows it through the tasks between them, which a busy machine may run after the next request.
+pub(crate) type TurnOver = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// How a model's calls are made: through the session's model runtime, as one agent.
 #[derive(Clone)]
 pub(super) struct ModelCalls {
@@ -42,6 +47,15 @@ pub(super) struct ModelCalls {
     pub(super) emit: Emit,
     /// The holders a local model's calls are made under; none for an endpoint.
     pub(super) holders: Option<Arc<TurnHolders>>,
+    /// Read right before each request is sent; none where no turn runs.
+    pub(super) turn_over: Option<TurnOver>,
+}
+
+impl ModelCalls {
+    /// Whether nothing more may be sent.
+    pub(super) fn over(&self) -> bool {
+        self.turn_over.as_ref().is_some_and(|over| over())
+    }
 }
 
 /// A model a Ratio program may name.
@@ -89,6 +103,7 @@ impl ModelEntry {
                 priority: Priority::Interactive,
                 emit: Arc::new(|_| {}),
                 holders: None,
+                turn_over: None,
             },
             model,
         }
@@ -129,6 +144,13 @@ impl ModelEntry {
     #[must_use]
     pub(crate) fn with_holders(mut self, holders: Option<Arc<TurnHolders>>) -> Self {
         self.calls.holders = holders;
+        self
+    }
+
+    /// Sends nothing for the entry's calls once `over` says the turn is.
+    #[must_use]
+    pub(crate) fn until(mut self, over: TurnOver) -> Self {
+        self.calls.turn_over = Some(over);
         self
     }
 
