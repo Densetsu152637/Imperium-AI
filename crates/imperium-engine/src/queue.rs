@@ -230,8 +230,9 @@ impl Inbox {
         Ok(())
     }
 
+    /// Emits the event and lets the session's status see it: a resume asks whether messages wait.
     fn emit(&self, event: SessionEvent) {
-        self.emitter.emit_raw(&self.agent_id, event);
+        self.emitter.emit(&self.agent_id, event);
     }
 
     fn changed(&self, state: &InboxState) {
