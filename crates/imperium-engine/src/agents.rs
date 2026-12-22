@@ -52,6 +52,9 @@ struct Record {
     /// own call, so what the agent read through a program is found here (knowledge cards).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     program_calls: Vec<ProgramCall>,
+    /// The structured report the subagent owes, when it was started with a report schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<ReportTask>,
 }
 
 /// Most calls of programs kept per agent; the oldest go first.
@@ -79,6 +82,22 @@ pub(crate) struct NamedAgent {
     /// The only tools it may use: what the file listed that its delegator also had. `None`
     /// when the file lists none (it has what any subagent of the session has).
     pub tools: Option<Vec<String>>,
+}
+
+/// A subagent's structured report: what it must match, and what was submitted so far.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ReportTask {
+    pub schema: serde_json::Value,
+    /// How many invalid reports are returned to the subagent before the task fails.
+    pub repairs: u32,
+    /// Invalid or missing reports so far.
+    pub failures: u32,
+    /// What was wrong with the latest one.
+    pub problem: String,
+    /// The report that matched the schema, whole.
+    pub accepted: Option<serde_json::Value>,
+    /// The task ended with this report, or without one; its next run owes a new one.
+    pub finished: bool,
 }
 
 /// What kind of agent a record describes.
@@ -223,6 +242,7 @@ fn new_record(id: &str, parent: Option<String>, role: &str, task: &str, model: &
         turn_started_ms: 0,
         named: None,
         program_calls: Vec::new(),
+        report: None,
     }
 }
 
@@ -518,6 +538,23 @@ impl AgentStore {
             .records
             .get(id)
             .and_then(|record| record.named.clone())
+    }
+
+    /// Keeps the structured report `id` owes, as it stands.
+    pub(crate) fn set_report(&self, id: &str, report: ReportTask) {
+        let mut state = lock(&self.state);
+        if let Some(record) = state.records.get_mut(id) {
+            record.report = Some(report);
+            self.write(record);
+        }
+    }
+
+    /// The structured report `id` owes, if it was started with a report schema.
+    pub(crate) fn report(&self, id: &str) -> Option<ReportTask> {
+        lock(&self.state)
+            .records
+            .get(id)
+            .and_then(|record| record.report.clone())
     }
 
     pub(crate) fn kind(&self, id: &str) -> AgentKind {

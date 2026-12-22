@@ -1,5 +1,7 @@
 use super::*;
 
+mod report;
+
 impl Agent {
     pub(super) async fn spawn_agent(&mut self, arguments: &str) -> Result<String, String> {
         #[derive(Deserialize)]
@@ -34,8 +36,14 @@ impl Agent {
             harness: Option<String>,
             #[serde(default)]
             budget: Option<SpawnBudget>,
+            #[serde(default)]
+            report_schema: Option<serde_json::Value>,
+            #[serde(default)]
+            repairs: Option<u32>,
         }
-        let args: Args = parse(arguments)?;
+        let mut args: Args = parse(arguments)?;
+        // The structured report the task must end with, checked before anything starts.
+        let report = crate::agents::ReportTask::asked(args.report_schema.take(), args.repairs)?;
         if args.brief.trim().is_empty() {
             return Err("brief must not be empty".into());
         }
@@ -183,6 +191,14 @@ impl Agent {
             knowledge.is_some(),
             args.budget.as_ref(),
         )?;
+        if report.is_some() && (args.single_call || knowledge.is_some() || sub_harness.is_some()) {
+            return Err(
+                "report_schema needs an ordinary subagent: a single_call one has no tools to \
+                 submit a report with, a knowledge agent answers questions, and a harness \
+                 subagent's harness decides its report"
+                    .into(),
+            );
+        }
         let mut tags = args.tags.clone();
         if knowledge.is_some() && !tags.iter().any(|tag| tag == "knowledge") {
             tags.push("knowledge".into());
@@ -542,6 +558,10 @@ impl Agent {
             // Kept with the subagent's record, so a resumed one is the same agent.
             self.shared.agents.set_named(&task_id, named.clone());
             agent = agent.with_named(named.clone());
+        }
+        if let Some(report) = report {
+            // Kept with the subagent's record, as its named agent is.
+            self.shared.agents.set_report(&task_id, report);
         }
         if isolated {
             agent = agent.writing();
@@ -1443,7 +1463,7 @@ impl Agent {
                     if !task.paused {
                         self.finished_tasks.push(task.task_id.clone());
                     }
-                    let mut text = task.render(usize::MAX);
+                    let mut text = self.with_reports(task.render(usize::MAX), [&task]);
                     // A subagent that read a lot may be worth keeping for the tasks after it.
                     if task.ok
                         && !task.paused
@@ -1882,7 +1902,8 @@ pub(super) async fn run_escalating(
     }
     let max = shared.routing.escalation_attempts;
     let mut attempt = 0;
-    while needs_escalation(&report) && attempt < max {
+    // A report that never matched its schema is final: repairs, not routes, are its retries.
+    while needs_escalation(&report) && !report::mismatched(&shared, &id) && attempt < max {
         attempt += 1;
         let notice = |message: String| {
             shared.emitter.emit(&id, SessionEvent::Notice { message });
@@ -2014,6 +2035,10 @@ pub(super) async fn run_subagent(
         text.push_str("\n\n");
         text.push_str(&guidance);
     }
+    if let Some(guidance) = report::begin(&agent) {
+        text.push_str("\n\n");
+        text.push_str(&guidance);
+    }
     let mut outcome = agent.run_turn(text, None).await;
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.
@@ -2067,8 +2092,11 @@ pub(super) async fn run_subagent(
         .as_ref()
         .map(|sub| sub.harness.program.name.clone());
     outcome = stopped_on_cancel(outcome, harness.as_deref(), cancelled, queued);
+    // A report the task owes is asked for until it is accepted or its repairs are used up.
+    report::collect(&mut agent, &mut outcome).await;
     // A structured result the final message ends with is read, and asked for again while broken.
     let result = super::result::settle(&mut agent, &mut outcome, wants_result).await;
+    report::conclude(&agent, &mut outcome);
     if outcome.paused {
         // Paused for the user's steering message to the root: what still waited for it goes
         // back to the root in its status, and its state is kept to resume from.

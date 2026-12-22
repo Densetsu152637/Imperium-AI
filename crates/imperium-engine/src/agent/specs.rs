@@ -99,6 +99,23 @@ pub(super) fn activate_plugin_spec() -> ToolSpec {
     }
 }
 
+/// The tool a subagent with a report schema delivers its report with.
+pub(super) const SUBMIT_REPORT: &str = "submit_report";
+
+/// `submit_report` for a task whose report must match `schema`. The schema is wrapped in an
+/// argument of its own, since a tool's arguments are always an object and a report need not be.
+pub(super) fn submit_report_spec(schema: &serde_json::Value) -> ToolSpec {
+    ToolSpec {
+        name: SUBMIT_REPORT.into(),
+        description: "Deliver this task's report. Call it once the work is done, with the whole \
+                      report; one that does not match the schema comes back with what is wrong."
+            .into(),
+        parameters: json!({"type": "object", "properties": {
+            "report": schema
+        }, "required": ["report"], "additionalProperties": false}),
+    }
+}
+
 pub(super) fn load_skill_spec() -> ToolSpec {
     ToolSpec {
         name: LOAD_SKILL.into(),

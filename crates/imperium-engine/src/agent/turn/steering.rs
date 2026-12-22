@@ -28,7 +28,7 @@ impl Agent {
             .filter(|report| report.paused)
             .map(|report| report.task_id.clone())
             .collect();
-        let status = self.stopped_status(&stopped);
+        let status = self.with_reports(self.stopped_status(&stopped), &stopped);
         for (index, message) in steering.into_iter().enumerate() {
             let mut text = steering_text(&message.text);
             let mut listed = Vec::new();
