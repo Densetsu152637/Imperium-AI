@@ -6,6 +6,8 @@
 
 pub mod ratio;
 
+pub use crate::tools::ToolOutput;
+
 /// The tag a tool's output is wrapped in.
 pub const TOOL_RESULT_FRAME: &str = "imperium_tool_result";
 
