@@ -2,9 +2,10 @@
 //! run folder with its copy of the workspace, made when the session is, read back (and applied
 //! when asked) when the root's turn ends, and deleted with the session.
 //!
-//! It fails closed: with no backend, a refused workspace or a copy that cannot be made, no
-//! [`imperium_tools::Throwaway`] exists, so the session's workspace keeps refusing every command
-//! (and `--sandbox require` refuses the run before any model call). The run folder is a
+//! The run works in the copy whether or not this machine can confine a command, so the caller's
+//! workspace is never the session's. It fails closed: with no backend every command is refused
+//! ([`NoBackend`]), `--sandbox require` refuses the run before any model call, and a refused
+//! workspace or a copy that cannot be made refuses the run. The run folder is a
 //! [`imperium_sandbox::Run`], which deletes itself when dropped, so a session that goes any way
 //! (deleted, its client gone, the daemon's deadline) takes the folder with it; a daemon that is
 //! killed leaves a folder whose lock is free, which the next run's [`imperium_sandbox::sweep`]
@@ -20,8 +21,9 @@ use imperium_protocol::methods::{
 };
 use imperium_sandbox::{
     Backend, Bubblewrap, CopyOptions, CopyReport, DISK_POLL_INTERVAL, DiskLimit, DiskWatcher,
-    EnvSpec, FinishOptions, Finished, HostPaths, Manifest, PrepareOptions, Prepared, Probe, Run,
-    RunRoot, build_environment, default_path_dirs, folder_size, sweep,
+    EnvSpec, FinishOptions, Finished, HostPaths, Manifest, PrepareOptions, Prepared, Probe,
+    ProbeReason, Run, RunRoot, SandboxError, SandboxSpec, build_environment, default_path_dirs,
+    folder_size, sweep,
 };
 use imperium_tools::Throwaway;
 
@@ -36,17 +38,40 @@ const MIB: u64 = 1 << 20;
 /// What `--sandbox none` says.
 const NONE_ASKED: &str = "the run asked for no sandbox (--sandbox none)";
 
-/// The backend this machine has for throwaway runs, or why there is none. A bubblewrap found
-/// inside `untrusted` (the caller's workspace) is never run.
+/// The backend of a machine that has none: a run still gets its copy, and every command in it is
+/// refused with the reason, never started unconfined.
+struct NoBackend(String);
+
+impl Backend for NoBackend {
+    fn name(&self) -> &'static str {
+        "no backend"
+    }
+
+    fn probe(&self) -> Probe {
+        Probe::Unavailable(ProbeReason::Other(self.0.clone()))
+    }
+
+    fn command(&self, _spec: &SandboxSpec) -> Result<std::process::Command, SandboxError> {
+        Err(SandboxError::Invalid(format!(
+            "Commands run only in a throwaway sandbox, and none is available here: {}",
+            self.0
+        )))
+    }
+}
+
+/// The backend this machine has for throwaway runs ([`NoBackend`] where there is none yet) and
+/// where their folders go. An error: there is nowhere to keep one. A bubblewrap found inside
+/// `untrusted` (the caller's workspace) is never run.
 pub(crate) fn backend(untrusted: Option<&Path>) -> Result<(Arc<dyn Backend>, RunRoot), String> {
     let Some(root) = RunRoot::default_path().map(RunRoot::new) else {
         return Err("no cache folder to keep run folders in".into());
     };
     if !cfg!(target_os = "linux") {
-        return Err(format!(
+        let reason = format!(
             "no throwaway sandbox backend on {} yet (bubblewrap runs on Linux only)",
             std::env::consts::OS
-        ));
+        );
+        return Ok((Arc::new(NoBackend(reason)), root));
     }
     let untrusted: Vec<&Path> = untrusted.into_iter().collect();
     let backend = Bubblewrap::discover_excluding(root.clone(), &untrusted);
@@ -132,10 +157,10 @@ pub(crate) struct Making<'a> {
 
 impl State {
     /// Makes the run: probes `backend`, checks the workspace and the grants, copies the
-    /// workspace and builds the commands' tier. `Ok(None)` when the run has no sandbox (none
-    /// asked, or no backend): its commands stay refused. An error refuses the run itself: a
-    /// workspace or grant that must not be used, a copy past its cap, a refused variable, or no
-    /// sandbox under `--sandbox require`.
+    /// workspace and builds the commands' tier. Without a backend the copy is made all the same
+    /// and the tier refuses every command. `Ok(None)` only for `--sandbox none`. An error refuses
+    /// the run itself: a workspace or grant that must not be used, a copy past its cap, a refused
+    /// variable, nowhere to keep the copy, or no backend under `--sandbox require`.
     pub(crate) fn make(
         &mut self,
         making: &Making<'_>,
@@ -148,20 +173,27 @@ impl State {
                 .map(|(backend, _)| backend.as_ref())
                 .map_err(String::as_str),
         );
-        if !available {
-            let reason = status.reason.clone().unwrap_or_default();
+        if making.mode == EvalSandboxMode::None {
             self.status = Some(status);
-            if making.mode == EvalSandboxMode::Require {
-                return Err(format!(
-                    "the run requires a throwaway sandbox (--sandbox require), and none is \
-                     available here: {reason}"
-                ));
-            }
             return Ok(None);
         }
-        let Ok((backend, root)) = backend else {
-            unreachable!("a probe ran, so there is a backend");
+        let reason = status.reason.clone().unwrap_or_default();
+        if !available && making.mode == EvalSandboxMode::Require {
+            self.status = Some(status);
+            return Err(format!(
+                "the run requires a throwaway sandbox (--sandbox require), and none is \
+                 available here: {reason}"
+            ));
+        }
+        let (backend, root) =
+            backend.map_err(|error| format!("the throwaway sandbox was not made: {error}"))?;
+        // A backend whose probe failed is not asked for a command either.
+        let backend: Arc<dyn Backend> = if available {
+            backend
+        } else {
+            Arc::new(NoBackend(reason))
         };
+        let network = available && making.options.network;
         let options = making.options;
         // Run folders a killed daemon left behind (their lock is free) go first.
         let _ = sweep(&root);
@@ -235,12 +267,12 @@ impl State {
             backend,
             paths,
             env,
-            options.network,
+            network,
             prepared.read_grants.clone(),
             disk_cap,
         );
         let mut status = status;
-        status.network = options.network;
+        status.network = network;
         status.copy_bytes = prepared.copy.copy_bytes;
         status.copy_files = prepared.copy.copy_files;
         status.excluded = prepared
@@ -424,7 +456,6 @@ mod tests {
     use std::process::Command;
 
     use imperium_protocol::methods::EvalSandboxEnv;
-    use imperium_sandbox::{ProbeReason, SandboxError, SandboxSpec};
 
     use super::*;
 
@@ -505,30 +536,79 @@ mod tests {
         })
     }
 
-    /// Fail closed: no backend, or one whose probe fails, makes no tier (the session's commands
-    /// stay refused) and no run folder; under `require` it refuses the run.
+    /// Fail closed: where no command can be confined the run still works in a copy, its commands
+    /// are refused with the reason (and share no network), and what its file tools wrote is read
+    /// back without reaching the workspace.
     #[test]
-    fn no_backend_makes_no_sandbox_and_require_refuses() {
+    fn without_a_backend_the_run_has_its_copy_and_every_command_is_refused() {
+        let fixture = fixture();
+        let options = EvalSandboxOptions {
+            network: true,
+            ..EvalSandboxOptions::default()
+        };
+        let mut state = State::default();
+        let tier = state
+            .make(
+                &making(&fixture, EvalSandboxMode::Auto, &options),
+                with(
+                    Probe::Unavailable(ProbeReason::BubblewrapMissing),
+                    &fixture.root,
+                ),
+            )
+            .unwrap()
+            .expect("the copy is made");
+        let copy = state.copy_folder().unwrap();
+        assert_eq!(copy, tier.workspace());
+        assert!(!copy.starts_with(&fixture.workspace));
+        let status = state.status().unwrap();
+        assert!(!status.available && !status.network);
+        assert_eq!(status.backend, None);
+        assert_eq!(status.reason.as_deref(), Some("bubblewrap missing"));
+        assert_eq!(status.copy_files, 1);
+
+        std::fs::write(copy.join("a.txt"), "changed").unwrap();
+        state.finish();
+        let status = state.status().unwrap();
+        assert_eq!(status.changes.len(), 1);
+        assert_eq!(status.changes[0].path, "a.txt");
+        assert_eq!(status.changes[0].status, "modified");
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("a.txt")).unwrap(),
+            "a"
+        );
+        assert_eq!(runs(&fixture.root), 0);
+    }
+
+    #[test]
+    fn a_missing_backend_never_builds_a_command() {
+        let backend = NoBackend("nothing here".into());
+        assert!(!backend.probe().is_available());
+        let run = imperium_sandbox::RunPaths {
+            folder: "/run".into(),
+            workspace: "/run/workspace".into(),
+            home: "/run/home".into(),
+            tmp: "/run/tmp".into(),
+        };
+        let refused = backend
+            .command(&SandboxSpec::new(run, "/bin/sh".into(), Vec::new()))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("nothing here"), "{refused}");
+    }
+
+    /// Nowhere to keep a copy refuses the run rather than letting it work in the workspace, no
+    /// backend refuses it under `require`, and `none` makes nothing.
+    #[test]
+    fn no_place_for_a_copy_and_require_without_a_backend_refuse_the_run() {
         let fixture = fixture();
         let options = EvalSandboxOptions::default();
-        for backend in [
-            Err("no backend here".to_owned()),
-            with(
-                Probe::Unavailable(ProbeReason::BubblewrapMissing),
-                &fixture.root,
-            ),
-        ] {
-            let mut state = State::default();
-            let made = state
-                .make(&making(&fixture, EvalSandboxMode::Auto, &options), backend)
-                .unwrap();
-            assert!(made.is_none());
-            assert!(state.copy_folder().is_none());
-            let status = state.status().unwrap();
-            assert!(!status.available);
-            assert!(status.reason.is_some());
-            assert_eq!(runs(&fixture.root), 0);
-        }
+        let refused = State::default()
+            .make(
+                &making(&fixture, EvalSandboxMode::Auto, &options),
+                Err("no cache folder".to_owned()),
+            )
+            .unwrap_err();
+        assert!(refused.contains("no cache folder"), "{refused}");
         let mut state = State::default();
         let refused = state
             .make(

@@ -80,6 +80,15 @@ impl DaemonState {
         prepared: Arc<Prepared>,
         guarded: bool,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+        // The folder copied is the one named, else the environment's first. A remote runtime's
+        // folders are not on this machine: `create_in_environment` refuses such a run.
+        let workspace = project_dir.map(str::to_owned).or_else(|| {
+            let env = self.environments().get(environment_id?)?;
+            if env.runtime.is_remote() {
+                return None;
+            }
+            env.folders.first().cloned()
+        });
         // The throwaway sandbox first: its copy becomes the session's only folder (in the
         // caller's environment, whose deny rules and floor still apply), and its tier runs the
         // commands. A run it refuses (a workspace that must not be copied, `--sandbox require`
@@ -87,7 +96,7 @@ impl DaemonState {
         prepared
             .run
             .make_sandbox(
-                project_dir.map(std::path::Path::new),
+                workspace.as_deref().map(std::path::Path::new),
                 self.paths.config_dir().to_path_buf(),
                 self.paths.data_dir().to_path_buf(),
                 prepared.preview,
@@ -95,12 +104,10 @@ impl DaemonState {
             .map_err(CreateError::Runtime)?;
         // In the throwaway sandbox a command that passes the deny rules and the safety floor runs
         // without asking (pre-approval never settles a floored call); anything else that would
-        // ask is denied, as nobody answers. Without one, commands are refused before any ask.
-        let pre_approved = if prepared.run.sandbox_tier().is_some() {
-            vec![imperium_policy::permissions::COMMAND_TOOL.to_string()]
-        } else {
-            Vec::new()
-        };
+        // ask is denied, as nobody answers. Without a sandbox every command is refused where it
+        // would start (`Workspace::without_host_processes`, `NoBackend`), so the model reads why
+        // instead of a denied ask.
+        let pre_approved = vec![imperium_policy::permissions::COMMAND_TOOL.to_string()];
         let options = || SessionOptions {
             permission_mode: Some(prepared.permission_mode),
             effort: prepared.effort,

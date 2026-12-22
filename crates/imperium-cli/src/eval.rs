@@ -406,11 +406,14 @@ pub struct Outcome {
 /// Runs the command in the daemon `client` is connected to: one task, or the prompt printout.
 pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> {
     let printing = args.print_prompt;
-    if args.permission_mode == PermissionMode::Full {
+    if matches!(
+        args.permission_mode,
+        PermissionMode::Full | PermissionMode::AcceptEdits
+    ) {
         eprintln!(
-            "warning: --permission-mode full runs everything your permission rules and the \
-             safety floor do not stop, except commands, which a headless run never starts on \
-             this machine"
+            "warning: --permission-mode {} is lowered to default: a headless run never allows \
+             more, and a call that would ask is denied",
+            args.permission_mode
         );
     }
     let setup = Setup::new(&args)?;
