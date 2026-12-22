@@ -17,6 +17,7 @@ on:
       - "scripts/searxng_spike_harness.py"
       - "scripts/searxng-pin.sh"
       - "crates/imperium-local/src/searxng_env.rs"
+      - "crates/imperium-local/src/searxng_env/**"
       - "crates/imperium-local/tests/searxng_live.rs"
 
 permissions:
@@ -82,7 +83,7 @@ jobs:
         shell: bash
         run: bash scripts/searxng-spike.sh run "${{ matrix.serve }}"
 
-  # The real install: the code the daemon runs (crates/imperium-local/src/searxng_env.rs), with the
+  # The real install: the code the daemon runs (crates/imperium-local/src/searxng_env.rs and searxng_env/), with the
   # real uv, the digest-checked source, the hashed wheels-only sync and a start under Granian, then
   # waitress when Granian fails. It reaches only GitHub and PyPI and never a search engine.
   install:
