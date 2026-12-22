@@ -40,6 +40,9 @@ pub enum ChatMessage {
     },
 }
 
+/// What an assistant message with neither text nor a tool call says on the wire.
+const NO_ANSWER: &str = "(no answer)";
+
 impl ChatMessage {
     /// A user message with text only.
     pub fn user(content: impl Into<String>) -> Self {
@@ -61,6 +64,18 @@ impl ChatMessage {
                         .map(|url| json!({"type": "image_url", "image_url": {"url": url}})),
                 );
                 json!({"role": "user", "content": parts})
+            }
+            // A model may answer with reasoning only, or with nothing, and a stored history
+            // may hold such an answer. Servers refuse an assistant message without content or
+            // tool calls. It is kept, with a neutral text, because a strict chat template
+            // needs the roles to alternate.
+            ChatMessage::Assistant {
+                content,
+                tool_calls,
+            } if tool_calls.is_empty()
+                && content.as_deref().unwrap_or_default().trim().is_empty() =>
+            {
+                json!({"role": "assistant", "content": NO_ANSWER})
             }
             message => serde_json::to_value(message).unwrap_or(Value::Null),
         }
@@ -260,6 +275,20 @@ mod tests {
             serde_json::to_value(&tool).unwrap(),
             json!({"role":"tool","tool_call_id":"c1","content":"ok"})
         );
+    }
+
+    #[test]
+    fn an_empty_stored_answer_is_never_sent_empty() {
+        for stored in [
+            r#"{"role":"assistant"}"#,
+            r#"{"role":"assistant","content":" \n"}"#,
+        ] {
+            let message: ChatMessage = serde_json::from_str(stored).unwrap();
+            assert_eq!(
+                message.to_wire(),
+                json!({"role": "assistant", "content": "(no answer)"})
+            );
+        }
     }
 
     #[test]
