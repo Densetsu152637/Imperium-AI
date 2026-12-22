@@ -1903,6 +1903,10 @@ that names a missing package) runs chat with a notice; a mode the caller named t
 resolve is refused. Interactive sessions a person starts take the default (resumed ones keep their
 recorded mode; background, persistent, launcher-made and scheduled ones keep running the native
 loop unless a mode is named), and `harness.select` no longer picks the harness of a Home session.
+When chat is the default and `harness.select` names a Ratio harness that code mode can run, the new
+session says so in one notice, with `/mode code` as the way to start that harness. There is no such
+notice when the caller names a mode or a harness, when the selection is the native loop or cannot
+run, or when a session is resumed.
 
 **A selected profile narrows in every mode.** When `harness.select` names an
 [agent profile](#ratio-harness-selection-implemented), a new chat session (Home's default, `mode:
