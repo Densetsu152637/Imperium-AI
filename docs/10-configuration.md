@@ -58,7 +58,12 @@ them.
   applies at once, as the model dialog's save does; a setting a local model does not have is
   refused. `config explain` takes the same key.
   With a daemon running they go through `config.set`, so settings it applies at once take
-  effect; otherwise they write the user file directly.
+  effect; otherwise they write the user file directly, except when the command runs for one of
+  the daemon's agents (it, or a process it descends from, carries the daemon's spawned mark, or
+  an ancestor is the daemon), since only the daemon judges such a caller's change. An offline
+  change is also refused when the command cannot read its process tree to the top, and so
+  cannot tell whether an agent runs it. This is usual on Windows, even in your own terminal.
+  In either case nothing is written; start the daemon, or edit `config.toml` by hand.
 
 ### Editing settings from the app
 

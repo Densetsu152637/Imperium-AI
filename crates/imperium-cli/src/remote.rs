@@ -14,12 +14,66 @@ use anyhow::{Context, bail};
 use imperium_config::Paths;
 use imperium_protocol::discovery::DaemonEndpoint;
 
-/// Where forwarded remote endpoints are recorded.
-pub fn endpoint_file(paths: &Paths, name: &str) -> PathBuf {
-    paths
+/// The longest remote name.
+const MAX_REMOTE_NAME: usize = 64;
+
+/// Device names Windows reserves in every folder, whatever the extension.
+const WINDOWS_DEVICES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Refuses a remote name that is not a plain file name: it becomes `remotes/<name>.json` (and
+/// `.sock`), so it is ASCII letters, digits, `.`, `-` and `_`, starts with a letter or digit,
+/// does not end with `.`, holds no `..`, and is no Windows device name. Nothing else is
+/// accepted, whatever the platform, so a name never leaves the remotes folder.
+pub fn check_name(name: &str) -> anyhow::Result<()> {
+    let plain = !name.is_empty()
+        && name.len() <= MAX_REMOTE_NAME
+        && name
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric())
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    let stem = name.split('.').next().unwrap_or_default();
+    let device = WINDOWS_DEVICES
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device));
+    if !plain || device {
+        bail!(
+            "{name:?} cannot name a remote: use up to {MAX_REMOTE_NAME} ASCII letters, digits, \
+             `.`, `-` and `_`, starting with a letter or digit"
+        );
+    }
+    Ok(())
+}
+
+/// The name `connect` records a destination under when no `--name` is given: every character
+/// that cannot be in a remote name becomes `_`. Still checked with [`check_name`].
+fn default_name(destination: &str) -> String {
+    destination
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Where forwarded remote endpoints are recorded; refused for a name [`check_name`] refuses.
+pub fn endpoint_file(paths: &Paths, name: &str) -> anyhow::Result<PathBuf> {
+    check_name(name)?;
+    Ok(paths
         .data_dir()
         .join("remotes")
-        .join(format!("{name}.json"))
+        .join(format!("{name}.json")))
 }
 
 /// The remote daemon's port, from its `ws://127.0.0.1:<port>/rpc` URL.
@@ -203,7 +257,8 @@ pub fn connect(
     over_socket: bool,
     server_dir: Option<String>,
 ) -> anyhow::Result<()> {
-    let name = name.unwrap_or_else(|| destination.replace(['@', ':', '/', '\\'], "_"));
+    let name = name.unwrap_or_else(|| default_name(destination));
+    check_name(&name)?;
     // A server in a container: its folder is on the host, `imperium` need not be (it never is
     // started there), and the socket is the folder's `daemon.sock`.
     let server_dir = server_dir.as_deref().map(server_dir_arg).transpose()?;
@@ -216,7 +271,7 @@ pub fn connect(
         Some(dir) => server_endpoint(destination, dir)?,
         None => remote_endpoint(destination)?,
     };
-    let file = endpoint_file(&paths, &name);
+    let file = endpoint_file(&paths, &name)?;
     let (forwarded, args) = if over_socket {
         let remote_socket = match (&server_dir, remote.socket.clone()) {
             (Some(dir), _) => format!("{dir}/{}", imperium_config::SOCKET_FILE),
@@ -322,6 +377,53 @@ pub use tls::{add, connect_tls, list, remove, tls_record};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_name_is_a_plain_file_name() {
+        for good in ["gpu-box", "user_host.example.com", "box2", "A.b-c_d"] {
+            assert!(check_name(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/../b",
+            "a/b",
+            "a\\b",
+            "C:x",
+            "/abs",
+            ".hidden",
+            "-opt",
+            "trailing.",
+            "a..b",
+            "spa ce",
+            "nul",
+            "CON.box",
+            "lpt1",
+            "caf\u{e9}",
+            "x\0y",
+        ] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_name(&"a".repeat(MAX_REMOTE_NAME + 1)).is_err());
+        let paths = Paths::under(std::path::Path::new("/home/me/.imperium"));
+        assert!(endpoint_file(&paths, "../../escape").is_err());
+        assert!(
+            endpoint_file(&paths, "box")
+                .unwrap()
+                .ends_with("remotes/box.json")
+        );
+    }
+
+    #[test]
+    fn a_destination_gives_a_name_that_passes_the_check() {
+        assert_eq!(default_name("me@gpu-box:22"), "me_gpu-box_22");
+        assert_eq!(default_name("[::1]"), "___1_");
+        assert!(check_name(&default_name("me@gpu.example.com")).is_ok());
+        // What cannot be made plain is still refused, never written.
+        assert!(check_name(&default_name("..")).is_err());
+    }
 
     #[test]
     fn forwards_target_the_remote_loopback() {
