@@ -50,6 +50,106 @@ pub struct SessionExportResult {
     pub warning: Option<String>,
 }
 
+/// What the redaction pass over a session's shared data leaves in. Every field left out redacts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RedactionOptions {
+    /// Keep the user's name, this computer's name and email addresses.
+    #[serde(default)]
+    pub keep_personal: bool,
+    /// Keep the memory blocks that were added to messages.
+    #[serde(default)]
+    pub keep_memories: bool,
+    /// Binary artefacts to include, by the name they were given: they are not redacted, only
+    /// refused when their bytes hold a known secret.
+    #[serde(default)]
+    pub include_binary: Vec<String>,
+}
+
+/// What kind of text the redaction pass replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RedactionClass {
+    /// A secret the daemon knows, or text with a credential's shape.
+    Secret,
+    /// Credentials sent to a server: in a URL, or an `Authorization` header.
+    Remote,
+    /// A folder of this computer.
+    Path,
+    /// The user's name, this computer's name or an email address.
+    Personal,
+    /// Saved memories added to a message.
+    Memory,
+}
+
+/// How sure a replacement is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RedactionStrength {
+    /// Known to be what its class says.
+    Certain,
+    /// Only looks like it could be.
+    Heuristic,
+}
+
+/// How many stretches of text of one class and strength were replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RedactionCount {
+    pub class: RedactionClass,
+    pub strength: RedactionStrength,
+    pub count: u32,
+}
+
+/// One replaced stretch of text, in a dry run. It never holds the text that was replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RedactionSpan {
+    /// Where it was, such as `event 12` or `artefact notes.txt`.
+    pub place: String,
+    pub class: RedactionClass,
+    pub strength: RedactionStrength,
+    /// What it was, such as `a GitHub token` or `the home folder`.
+    pub what: String,
+    /// Up to 40 characters before it, themselves redacted.
+    pub before: String,
+    /// Up to 40 characters after it, themselves redacted.
+    pub after: String,
+}
+
+/// What the redaction pass did with one artefact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RedactionArtefact {
+    /// Its name, replaced by `artefact-<n>` when the name itself held something to redact.
+    pub name: String,
+    /// Not text, so its content is not redacted.
+    pub binary: bool,
+    pub included: bool,
+    /// Why it was left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
+/// What the redaction pass over a session's shared data replaced. It names kinds, places and
+/// secrets' names, never a secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RedactionReport {
+    pub counts: Vec<RedactionCount>,
+    pub artefacts: Vec<RedactionArtefact>,
+    /// The names of stored secrets too short to search for: they may still be in the text.
+    pub too_short: Vec<String>,
+    /// Every replacement, in a dry run; empty otherwise.
+    pub spans: Vec<RedactionSpan>,
+    /// How long the pass took.
+    #[ts(type = "number")]
+    pub duration_ms: u64,
+}
+
 /// `session.search`: searches what was said and done in sessions, running and archived. The
 /// daemon indexes session journals in the background; ranking is by keyword, fused with vector
 /// similarity when `memory.embedding_model` is set (see docs/17-memory.md#session-search).

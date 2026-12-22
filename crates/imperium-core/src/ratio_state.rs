@@ -37,6 +37,12 @@ fn key_name(session: &str) -> Result<SecretName, String> {
     secret(format!("imperium.ratio.key.{}", part(session)))
 }
 
+/// The secret keys a session's Ratio state uses: its own, and the user's tape key. They are named
+/// only, so nothing is read or made.
+pub(crate) fn key_names(session: &str) -> Result<[SecretName; 2], String> {
+    Ok([key_name(session)?, secret(TAPE_KEY.to_owned())?])
+}
+
 fn head_name(session: &str, agent: &str) -> Result<SecretName, String> {
     secret(format!(
         "imperium.ratio.head.{}.{}",
