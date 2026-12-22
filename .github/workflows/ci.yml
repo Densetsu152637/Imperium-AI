@@ -41,6 +41,7 @@ jobs:
       train_push: ${{ github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/') }}
       train_light: ${{ steps.train.outputs.light }}
       train_security: ${{ steps.train.outputs.security }}
+      protocol: ${{ steps.train.outputs.protocol }}
       windows: ${{ steps.train.outputs.full == 'true' || steps.detect.outputs.windows == 'true' }}
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
       heavy: ${{ github.event.pull_request.draft != true && steps.train.outputs.light != 'true' && (steps.train.outputs.full == 'true' || steps.detect.outputs.code == 'true') }}
@@ -59,6 +60,7 @@ jobs:
           bash scripts/ci/test-check-nsis-hooks.sh
           bash scripts/ci/test-failed-jobs.sh
           bash scripts/ci/test-build-matrix.sh
+          bash scripts/ci/test-check-protocol.sh
       - id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -121,6 +123,9 @@ jobs:
     if: (github.event_name == 'pull_request' || needs.detect.outputs.train_push == 'true') && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
+    # Evidence for the gate that the protocol step below ran and passed.
+    outputs:
+      protocol: ${{ steps.protocol.outputs.passed }}
     steps:
       - run: |
           df -h /
@@ -140,6 +145,15 @@ jobs:
           # cache quota is shared, and a pull request's own caches evict the ones every run reads).
           save-if: ${{ github.ref == 'refs/heads/experimental' || github.ref == 'refs/heads/main' }}
       - run: bash scripts/check-rust.sh lint
+      # A pull request into a release train that touches Rust code or the generated protocol
+      # types: imperium-protocol's tests rewrite them, and any difference fails. A step of this job,
+      # so it reuses its toolchain, system libraries, cache and compiled macros.
+      - name: Protocol types are up to date
+        id: protocol
+        if: needs.detect.outputs.protocol == 'true'
+        run: |
+          bash scripts/check-rust.sh protocol
+          echo 'passed=true' >> "$GITHUB_OUTPUT"
 
   rust:
     needs: [detect, lint]

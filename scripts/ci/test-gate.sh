@@ -15,7 +15,7 @@ needs() {
   json="$(jq -n --arg code "$code" --arg d "$docs_only" --arg b "$base_green" '{
     detect: {result: "success", outputs: {rust: "true", web: "true", python: "true",
       python_cas: "true", harnesses: "true", presence: "true", server: "true", remote_proto: "true", code: $code, docs_only: $d,
-      base_green: $b}},
+      base_green: $b, protocol: "false"}},
     docs: {result: "success", outputs: {}}, workflows: {result: "success", outputs: {}},
     source: {result: "success", outputs: {}}, lint: {result: "success", outputs: {}}}')"
   for job in $heavy; do
@@ -26,6 +26,9 @@ needs() {
       output:*)
         override="${override#output:}"
         json="$(jq --arg k "${override%%=*}" --arg v "${override#*=}" '.detect.outputs[$k] = $v' <<< "$json")"
+        ;;
+      lint-output:*)
+        json="$(jq --arg v "${override#lint-output:}" '.lint.outputs.protocol = $v' <<< "$json")"
         ;;
       drop:*) json="$(jq --arg j "${override#drop:}" 'del(.[$j])' <<< "$json")" ;;
       *) json="$(jq --arg j "${override%%=*}" --arg r "${override#*=}" '.[$j] = {result: $r, outputs: {}}' <<< "$json")" ;;
@@ -115,6 +118,28 @@ for sensitive in false true; do
       output:heavy=false output:train_light=true output:train_security="$sensitive" web=success rust=success
   done
 done
+# A release node that touches Rust code or the protocol types has to prove the comparison ran: a
+# failed, cancelled, skipped or missing lint job, or a skipped step, cannot pass.
+node=(true false false skipped output:heavy=false output:train_light=true output:train_security=false
+  web=success)
+checked=(output:protocol=true lint-output:true)
+TRAIN_NODE=true expect "protocol check passed" pass "${node[@]}" "${checked[@]}"
+TRAIN_NODE=true expect "protocol check skipped" fail "${node[@]}" output:protocol=true
+TRAIN_NODE=true expect "protocol check gave no pass" fail "${node[@]}" output:protocol=true lint-output:false
+for result in failure cancelled skipped; do
+  # Named after the override, which would otherwise reset the job's outputs.
+  TRAIN_NODE=true expect "protocol check: lint $result" fail "${node[@]}" lint="$result" "${checked[@]}"
+done
+TRAIN_NODE=true expect "protocol check: lint missing" fail "${node[@]}" output:protocol=true drop:lint
+TRAIN_NODE=true expect "protocol check required without Rust" fail "${node[@]}" output:protocol=true \
+  output:rust=false rust=skipped
+for answer in '' maybe; do
+  TRAIN_NODE=true expect "release node without a protocol answer ('$answer')" fail "${node[@]}" \
+    output:protocol="$answer"
+done
+TRAIN_NODE=true expect "release node that needs no protocol check" pass "${node[@]}"
+expect "another pull request needs no protocol proof" pass true false false success output:protocol=
+
 TRAIN_NODE=true expect "release node has no coverage classification" fail true false false success
 TRAIN_NODE=true SECURITY_LABEL=true expect "release node was not given the light checks" fail true false false success \
   output:train_light=false output:train_security=true
