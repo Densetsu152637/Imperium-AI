@@ -216,6 +216,14 @@ jobs:
           # Chrome the hosted runners have installed, and fail rather than skip without it.
           IMPERIUM_REQUIRE_BROWSER: '1'
         run: bash scripts/check-rust.sh
+      # The headless tests read the same flag, and a headless run has no backend on Windows yet, so
+      # there the suite is required on its own. It opens the runner's Python to the AppContainer.
+      - name: Throwaway sandbox escape suite (AppContainer)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          IMPERIUM_REQUIRE_THROWAWAY: '1'
+        run: cargo test --locked -p imperium-sandbox --test escape -- --nocapture --test-threads=1
 
   # A pull request into a release train runs lint and typechecking only.
   web:

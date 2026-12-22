@@ -30,12 +30,35 @@ const UNLOCKED_GRACE: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug)]
 pub struct RunRoot {
     path: PathBuf,
+    /// Whether each run gets an AppContainer profile of its own. Clones share it, so what the
+    /// backend's probe finds holds for the runs its caller makes.
+    #[cfg(windows)]
+    own_profiles: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RunRoot {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            #[cfg(windows)]
+            own_profiles: std::sync::Arc::default(),
+        }
+    }
+
+    /// Whether the runs made here get an AppContainer profile each, not the shared one with a
+    /// capability of the run's own.
+    #[cfg(windows)]
+    pub(crate) fn has_own_profiles(&self) -> bool {
+        self.own_profiles.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Gives every run made here (and in this root's clones) from now on an AppContainer profile of
+    /// its own, or stops that. The backend's probe decides it; the tests force it.
+    #[cfg(windows)]
+    pub fn use_own_profiles(&self, own: bool) {
+        self.own_profiles
+            .store(own, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A cache folder on disk, not the system temporary folder (a tmpfs on many systems, where
@@ -95,6 +118,9 @@ pub struct Run {
     id: String,
     paths: RunPaths,
     lock: Option<File>,
+    /// The run's own folders, held open so that no command can replace them.
+    #[cfg(windows)]
+    pinned: Vec<File>,
     discard_on_drop: bool,
 }
 
@@ -148,13 +174,15 @@ impl Run {
             id,
             paths,
             lock: None,
+            #[cfg(windows)]
+            pinned: Vec::new(),
             discard_on_drop: true,
         };
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(run.paths.folder.join(LOCK_FILE))
+        // While it is empty, so that everything made in it later inherits the access list.
+        #[cfg(windows)]
+        crate::windows::secure(&run.paths.folder, &run.id, root.has_own_profiles())
+            .map_err(|error| SandboxError::io("closing the run folder to others", error))?;
+        let lock = create_lock(&run.paths.folder.join(LOCK_FILE))
             .map_err(|error| SandboxError::io("creating the run's lock", error))?;
         lock.try_lock()
             .map_err(|error| SandboxError::io("taking the run's lock", io::Error::other(error)))?;
@@ -162,6 +190,11 @@ impl Run {
         for dir in [&run.paths.workspace, &run.paths.home, &run.paths.tmp] {
             fs::create_dir(dir)
                 .map_err(|error| SandboxError::io(format!("creating {}", dir.display()), error))?;
+        }
+        #[cfg(windows)]
+        {
+            run.pinned = crate::windows::pin(&run.paths, &run.id, root.has_own_profiles())
+                .map_err(|error| SandboxError::io("holding the run's folders", error))?;
         }
         Ok(run)
     }
@@ -194,7 +227,7 @@ impl Run {
     /// An I/O error when the folder cannot be removed (the next [`sweep`] retries).
     pub fn discard(mut self) -> Result<(), SandboxError> {
         self.discard_on_drop = false;
-        self.lock = None;
+        self.release();
         remove_folder(&self.paths.folder).map_err(|error| {
             SandboxError::io(format!("removing {}", self.paths.folder.display()), error)
         })
@@ -212,18 +245,44 @@ impl Run {
         self.discard_on_drop = false;
         Ok(self.paths.folder.clone())
     }
+
+    /// Lets go of the lock and the run's folders, so that they can be removed.
+    fn release(&mut self) {
+        self.lock = None;
+        #[cfg(windows)]
+        self.pinned.clear();
+    }
+}
+
+/// Makes the run's lock file.
+#[cfg(not(windows))]
+fn create_lock(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Makes the run's lock file, which a command of the run cannot remove.
+#[cfg(windows)]
+fn create_lock(path: &Path) -> io::Result<File> {
+    crate::windows::open_held(path, true)
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
         if self.discard_on_drop {
-            self.lock = None;
+            self.release();
             let _ = remove_folder(&self.paths.folder);
         }
     }
 }
 
 fn remove_folder(folder: &Path) -> io::Result<()> {
+    // First: the folder names the profile, so it stays for the next sweep when this fails.
+    #[cfg(windows)]
+    crate::windows::forget_profile(folder)?;
     open_up(folder);
     match fs::remove_dir_all(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
