@@ -1,3 +1,7 @@
+---
+section: Added
+---
+
 - Windows has a throwaway sandbox: `imperium sandbox exec` runs a program in an AppContainer at Low
   integrity, in a copy of the folder that only that run can open. It cannot read the user's files or
   the Credential Manager, open other processes or reach the network. A tool chain installed for one
