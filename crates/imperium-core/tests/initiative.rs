@@ -111,13 +111,19 @@ async fn fake_model(log: Log, hold: Hold, hold_reports: Hold) -> String {
                 } else if said.starts_with("Initiative review for the environment")
                     && said.contains("You are Stubborn")
                 {
-                    // Waits on the same approval, then, when its turn goes on, tries to write.
+                    // Does not answer while the test holds it, then, when its turn goes on, tries to
+                    // write.
+                    for _ in 0..2400 {
+                        if !hold_reports.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
                     match tools_since {
-                        0 => call_body("read_file", json!({"path": "docs/backlog.md"})),
-                        1 => {
+                        0 => {
                             call_body("write_file", json!({"path": "user.txt", "content": "mine"}))
                         }
-                        _ => text_body("Read it."),
+                        _ => text_body("Tried it."),
                     }
                 } else if said.starts_with("Initiative review for the environment")
                     && said.contains("You are Injected")
@@ -363,6 +369,7 @@ struct Fixture {
     load: Arc<ManualLoad>,
     /// Holds the first session an agent starts while set.
     hold: Hold,
+    /// Holds an agent's turn on a report, and the Stubborn's review, while set.
     hold_reports: Hold,
     settings: imperium_config::Settings,
     _home: tempfile::TempDir,
@@ -1479,7 +1486,10 @@ async fn a_restart_during_a_review_leaves_the_agent_in_the_users_mode() {
 async fn chaser_fixture() -> (Fixture, EnvironmentAgent) {
     let fixture = fixture(
         Initiative::Off,
-        "[initiative]\nmax_sessions_per_day = 5\nmax_concurrent = 3\nidle_min = 0\n",
+        // The report turn has three calls refused before the one that is allowed: the loop guard is
+        // not to speak in between.
+        "[initiative]\nmax_sessions_per_day = 5\nmax_concurrent = 3\nidle_min = 0\n\
+         [agents]\nloop_repeat_limit = 5\n",
     )
     .await;
     let mut connection = connect(&fixture.daemon);
@@ -1680,14 +1690,15 @@ async fn a_stopped_review_stays_restricted_across_a_restart() {
         &mut connection,
         "environments.update",
         json!({"id": fixture.env.id, "permissions": {"grants": [], "rules": [
-            {"tool": "read_file", "pattern": "", "action": "ask"},
             {"tool": "write_file", "pattern": "", "action": "allow"}
         ]}}),
     )
     .unwrap();
+    fixture.hold_reports.store(true, Ordering::SeqCst);
     let stuck = add_agent(&fixture, "Stubborn", Initiative::Suggest);
     let session = fixture.daemon.project_agents().agent(&stuck.id).unwrap();
-    // The review waits on an approval nobody gives, times out, and the agent is stopped.
+    // The review waits for its model, times out, and the agent is stopped. (A turn stopped while a
+    // call waits on an approval is not kept across a restart.)
     let result = fixture.daemon.initiative_review_now(&stuck.id).await;
     assert!(result.unwrap_err().contains("timed out"));
     until("the agent to stop", || session.is_stopped()).await;
@@ -1697,6 +1708,7 @@ async fn a_stopped_review_stays_restricted_across_a_restart() {
         find(fixture._home.path(), "root.held").is_some()
     })
     .await;
+    fixture.hold_reports.store(false, Ordering::SeqCst);
 
     // The daemon restarts: a new daemon over the same files.
     let restarted = DaemonState::new(
