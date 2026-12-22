@@ -131,6 +131,7 @@ const FACTS = {
   },
   required: ['table', 'prs'],
 }
+const TEXT_RULE = 'Pull request text and commit messages go on standard input (git commit -F -, --body-file -) or in a file named after the repository, pull request (the branch until a number exists) and task, never a common name: parallel leaves share a temp folder. After every pull request create or edit, read the body back (gh pr view --json title,body), check that it describes this pull request, and report a mismatch.'
 const EDIT = {
   type: 'object',
   properties: {
@@ -265,6 +266,7 @@ Revision line: ${revisionLine ? `replace the revision line ${JSON.stringify(oldR
 Changelog: ${a.changelog ? `append one line to ${a.changelog} that lists every added row id and every flipped row id with its new status` : 'no changelog file was given: return that line as changelogLine only'}
 Line endings: ${planCrlf ? 'the file uses CRLF line endings; every line you write keeps CRLF line endings' : 'the file uses LF line endings; keep LF'}. Keep every other byte. Do not touch a row with a format drift (${JSON.stringify(formatDrift)}); list it under skipped instead.
 Do not run builds or test suites. Commit the edit once with the message "docs: sync roadmap rows from PR facts", ending with a Co-Authored-By trailer that names the model writing it. Do not push.
+${TEXT_RULE}
 Return changed (the paths you changed), changelogLine (the line you wrote or would write, or empty), and skipped (each flip or row you did not apply, with a reason).`,
   { label: 'edit', phase: 'Edit', schema: EDIT, agentType: 'doctrine:documenter', model: mechanical ? ECONOMY : SPECIALIST, effort: mechanical ? 'low' : 'medium' }
 )

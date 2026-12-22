@@ -32,11 +32,13 @@ mod ratio;
 mod scoped;
 mod skills;
 mod table;
+mod version;
 
 use scoped::ScopedFolder;
 use skills::{plugin_name, qualify, read_skills};
 pub(crate) use table::Row;
 use table::{noted_root_sections, table_rows};
+pub use version::newest_installed;
 
 /// The manifest file a pack may carry.
 const MANIFEST: &str = "imperium-workflow.toml";
@@ -94,6 +96,8 @@ pub struct Pack {
     /// The namespace of the pack's skills: the manifest's `skills_prefix`, else the name in
     /// `.claude-plugin/plugin.json`.
     pub skills_prefix: Option<String>,
+    /// The release version in `.claude-plugin/plugin.json`.
+    pub version: Option<String>,
     /// The skills in `skills/`.
     pub skills: Vec<PackSkill>,
     /// Problems worth telling the user about when the pack loads.
@@ -130,6 +134,29 @@ impl Manifest {
             None => Ok(Self::default()),
         }
     }
+
+    /// The entry, host and role files the manifest names that are not files inside the pack.
+    /// Ratio packages are checked where they are read; `local_paths` names files of the user's.
+    fn missing_paths(&self, tree: &dyn Tree) -> Vec<String> {
+        let hosts = self.hosts.iter().flat_map(|hosts| {
+            [&hosts.imperium, &hosts.claude, &hosts.claude_code]
+                .into_iter()
+                .flatten()
+        });
+        self.entry
+            .iter()
+            .chain(hosts)
+            .chain(self.roles.values().flatten())
+            .filter(|path| {
+                !text::resolve_link("", "", path).is_some_and(|resolved| {
+                    tree.is_contained_file(resolved.split('#').next().unwrap_or_default())
+                })
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -149,6 +176,16 @@ pub enum PackError {
     /// The manifest could not be read or is invalid; holds the pack's name and the reason.
     #[error("{0}: {1}")]
     Manifest(String, String),
+    /// The manifest names files the pack does not have, so none of the pack is used.
+    #[error(
+        "{manifest}: pack version {version} names missing files: {}; the pack is not active",
+        .paths.join(", ")
+    )]
+    MissingPaths {
+        manifest: String,
+        version: String,
+        paths: Vec<String>,
+    },
 }
 
 /// Where a pack's files are read from: a folder, or a snapshot of one.
@@ -242,6 +279,16 @@ impl Pack {
         tree: &dyn Tree,
     ) -> Result<Self, PackError> {
         let manifest = Manifest::read(root, tree)?;
+        let version = version::plugin_version(tree);
+        let version_name = version.as_deref().unwrap_or("unknown");
+        let missing = manifest.missing_paths(tree);
+        if !missing.is_empty() {
+            return Err(PackError::MissingPaths {
+                manifest: root.join(MANIFEST).display().to_string(),
+                version: version_name.to_string(),
+                paths: missing,
+            });
+        }
         let entry = manifest.entry.unwrap_or_else(|| "AGENTS.md".into());
         let index = tree
             .read(&entry)
@@ -259,7 +306,15 @@ impl Pack {
             entry: entry.clone(),
             host_entry,
             claude_entry,
-            ratio_packages: manifest.ratio.package_paths(root, tree)?,
+            ratio_packages: manifest.ratio.package_paths(root, tree).map_err(
+                |error| match error {
+                    PackError::Manifest(manifest, reason) => PackError::Manifest(
+                        manifest,
+                        format!("{reason} (pack version {version_name})"),
+                    ),
+                    other => other,
+                },
+            )?,
             roles: manifest.roles,
             candidates: Vec::new(),
             trusted: false,
@@ -268,6 +323,7 @@ impl Pack {
                 .map(|prefix| prefix.trim().to_string())
                 .filter(|prefix| !prefix.is_empty())
                 .or_else(|| plugin_name(tree)),
+            version,
             skills: read_skills(tree),
             warnings: Vec::new(),
             shared: BTreeSet::new(),

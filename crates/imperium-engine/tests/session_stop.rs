@@ -1,19 +1,24 @@
 //! Stopping a session: the root and every subagent halt at their next safe point (a model
 //! request in flight is cancelled and sent again on resume), nothing progresses while stopped,
 //! state is kept, queued messages wait, the stop survives a restart, and resuming completes
-//! the work.
+//! the work. A turn a Ratio harness runs is cancelled instead, with every call it has open.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_engine::{ResolvedModel, Session, SessionConfig};
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest};
+use imperium_engine::ratio::{Harness, Keys, MemoryJournal, compile};
+use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, PermissionDecision, SendMode, SessionEvent, SessionStatus,
 };
 use imperium_tools::Workspace;
+use ratio::frame::Card;
+use ratio::{MemoryRegistry, PackageId, RelPath, Source};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -107,7 +112,11 @@ async fn serve(fake: Arc<Fake>) -> String {
 }
 
 fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
-    Session::spawn(SessionConfig {
+    Session::spawn(config(url, dir, resume)).unwrap()
+}
+
+fn config(url: &str, dir: &std::path::Path, resume: bool) -> SessionConfig {
+    SessionConfig {
         id: "s".into(),
         workspace: Workspace::new(dir).unwrap(),
         model: Some(ResolvedModel {
@@ -154,8 +163,7 @@ fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
         effort: Default::default(),
         knowledge: Default::default(),
         journal_path: dir.join(".sessions/s.jsonl"),
-    })
-    .unwrap()
+    }
 }
 
 /// Waits for an event from `agent` matching `wanted` and returns it with the events before it.
@@ -487,4 +495,234 @@ async fn a_session_stopped_during_a_permission_wait_stays_stopped_across_a_resta
         "nothing ran after the restart"
     );
     assert!(!dir.path().join("b.txt").exists());
+}
+
+/// Adds one to its counter when dropped, so a future dropped halfway is counted.
+struct CountDrop(Arc<AtomicUsize>);
+
+impl Drop for CountDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits until `counter` reaches `wanted`.
+async fn reaches(counter: &AtomicUsize, wanted: usize, what: &str) {
+    for _ in 0..600 {
+        if counter.load(Ordering::SeqCst) >= wanted {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "{what}: {} of {wanted} within 15 s",
+        counter.load(Ordering::SeqCst)
+    );
+}
+
+/// A model that never answers: how many calls it was sent, and how many of them were given up.
+async fn serve_hanging() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (sent, dropped) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let (calls, ends) = (Arc::clone(&sent), Arc::clone(&dropped));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(_): axum::Json<Value>| {
+            let held = CountDrop(Arc::clone(&ends));
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let _held = held;
+                std::future::pending::<String>().await
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, sent, dropped)
+}
+
+/// A root profile that asks four profiles of its own, two at a time. The settled form goes on
+/// past a branch that failed, so only a cancellation keeps the last two from starting.
+const BRANCHES: &str = r#"meta { name: "branches", version: "0.1.0", description: "session stop test: parallel branches" }
+
+harness branch(question: Str) -> Untrusted<Str>
+  with { context: none, tools: [] }
+{
+  model.generate(prompt {
+    system "Answer in one word."
+    data question as "question"
+  })
+}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let settled = par_map_settled(["a", "b", "c", "d"], |q: Str| branch(q), limit: 2)
+  { text: "{list.len(settled)} branches ended", status: ReplyStatus.done }
+}
+"#;
+
+fn branches() -> Harness {
+    let mut registry = MemoryRegistry::new();
+    let package = PackageId::new(
+        Source::User,
+        ratio::PackageName::parse("branches").expect("a package name"),
+    );
+    let main = RelPath::parse("main.ratio").unwrap();
+    registry.set_entry(&package, main.clone());
+    registry.add_file(&package, main, BRANCHES.as_bytes().to_vec());
+    Harness {
+        program: compile(&registry, "user:branches")
+            .unwrap_or_else(|error| panic!("the profile does not compile: {error:?}")),
+        source: "user".into(),
+        aliases: Default::default(),
+        settings: Default::default(),
+        headless: false,
+        cost_cap: None,
+        token_cap: None,
+        card: Card {
+            max_output: Some(4000),
+            window: Some(32_768),
+            prices: None,
+            local: false,
+            structured: ratio::host::Structured::None,
+            logprobs: false,
+            thinking_cap: false,
+        },
+        watch: None,
+        keys: Keys::derive(&[7; 32]),
+        journal: Arc::new(MemoryJournal::default()),
+        tape: None,
+        store: Arc::default(),
+        limits: ratio::Limits::default(),
+    }
+}
+
+/// Stopping cancels the root's harness turn and every branch it has open: the calls in flight
+/// are given up, and neither the branches still to come nor a resume makes another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_cancels_every_branch_of_the_roots_harness_turn() {
+    let (url, sent, dropped) = serve_hanging().await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::spawn_with(
+        config(&url, dir.path(), false),
+        SessionOptions {
+            ratio_harness: Some(Arc::new(branches())),
+            ..SessionOptions::default()
+        },
+    )
+    .unwrap();
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    reaches(&sent, 2, "model calls in flight").await;
+
+    session.stop();
+    let ended = until(&mut events, "root", root_turn_ended).await;
+    let SessionEvent::TurnFailed { message } = &ended.last().unwrap().event else {
+        panic!("the turn completed: {ended:?}");
+    };
+    assert!(message.starts_with("Cancelled"), "{message}");
+    reaches(&dropped, 2, "calls given up").await;
+    drain(&mut events, Duration::from_millis(800)).await;
+    assert_eq!(
+        sent.load(Ordering::SeqCst),
+        2,
+        "no branch started after the stop"
+    );
+
+    session.resume_work();
+    drain(&mut events, Duration::from_millis(500)).await;
+    assert_eq!(
+        sent.load(Ordering::SeqCst),
+        2,
+        "the cancelled turn does not go on"
+    );
+}
+
+/// A loaded local model whose slots are all taken until `free` is set.
+#[derive(Debug)]
+struct Busy {
+    url: String,
+    free: tokio::sync::watch::Sender<bool>,
+    queued: AtomicUsize,
+    left: Arc<AtomicUsize>,
+}
+
+impl LocalModels for Busy {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Loaded
+    }
+
+    fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
+        self.acquire_with(model, holder, LocalRequest::default())
+    }
+
+    fn acquire_with<'a>(
+        &'a self,
+        _model: &'a str,
+        _holder: &'a str,
+        _request: LocalRequest,
+    ) -> AcquireFuture<'a> {
+        Box::pin(async move {
+            let _waiting = CountDrop(Arc::clone(&self.left));
+            self.queued.fetch_add(1, Ordering::SeqCst);
+            let mut free = self.free.subscribe();
+            let _ = free.wait_for(|free| *free).await;
+            Ok(LocalLease::new(self.url.clone(), Some(0), None, ()))
+        })
+    }
+}
+
+/// A native turn that waits for a local model's slot leaves the queue when the session is
+/// stopped, makes no call when a slot comes free, and asks again on resume.
+#[tokio::test]
+async fn a_stop_takes_a_turn_out_of_the_queue_for_a_slot() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let busy = Arc::new(Busy {
+        url: url.clone(),
+        free: tokio::sync::watch::Sender::new(false),
+        queued: AtomicUsize::new(0),
+        left: Arc::default(),
+    });
+    let mut config = config(&url, dir.path(), false);
+    if let Some(model) = &mut config.model {
+        model.local = true;
+    }
+    config.local = Some(Arc::clone(&busy) as Arc<dyn LocalModels>);
+    // The aids for small models make calls of their own; only the turn's is wanted here.
+    config.harness = imperium_config::HarnessSettings {
+        dereference: imperium_config::HarnessMode::Off,
+        state: imperium_config::HarnessMode::Off,
+        hints: imperium_config::HarnessMode::Off,
+        clarify: imperium_config::HarnessMode::Off,
+        ..Default::default()
+    };
+    let session = Session::spawn(config).unwrap();
+    let mut events = session.subscribe();
+    session.send("hello".into()).unwrap();
+    reaches(&busy.queued, 1, "calls waiting for a slot").await;
+
+    session.stop();
+    reaches(&busy.left, 1, "calls out of the queue").await;
+    busy.free.send_replace(true);
+    let quiet = drain(&mut events, Duration::from_millis(500)).await;
+    assert!(!quiet.iter().any(|event| root_turn_ended(&event.event)));
+    assert!(
+        fake.requests().is_empty(),
+        "no model call while the session is stopped"
+    );
+
+    session.resume_work();
+    let turn = until(&mut events, "root", root_turn_ended).await;
+    assert!(
+        matches!(
+            turn.last().unwrap().event,
+            SessionEvent::TurnCompleted { .. }
+        ),
+        "{turn:?}"
+    );
+    assert_eq!(fake.requests().len(), 1);
 }

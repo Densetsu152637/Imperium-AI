@@ -117,7 +117,8 @@ pub(crate) struct Shared {
     pub(crate) subagent_ratio: Mutex<HashMap<String, crate::agent::SubagentRatio>>,
     /// The cancellation of each harness subagent whose run (its turns before it reports) is
     /// under way, by its id, with the sequence number of the entry that registered it
-    /// ([`crate::ratio::CancelEntry`]).
+    /// ([`crate::ratio::CancelEntry`]). The root's running harness turn is here too, under
+    /// [`crate::ratio::ROOT_TURN`]; stopping the session cancels them all.
     pub(crate) ratio_cancels: crate::ratio::RunEntries,
     /// Starts the programs of `run_script`; `None` when code mode is not available.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,

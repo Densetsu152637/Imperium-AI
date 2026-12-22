@@ -21,6 +21,10 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  * args (object; a string is read as the range in the current checkout):
  *   repo        string     absolute checkout path (default: the session's working directory)
  *   range       string     git range, e.g. "origin/main...HEAD" (default)
+ *   pr          string     optional PR number or URL; routes to root’s recorded critic without dispatching
+ *   base        string     optional exact PR base SHA, required for a PR handoff
+ *   head        string     optional exact PR head SHA, required for a PR handoff
+ *   currentHead string     optional fresh remote head SHA, checked against head
  *   brief       string     optional: what the change is meant to do (the acceptance the critics judge against)
  *   dimensions  [string]   optional: override the scout's dimensions
  *   batch       number     optional: findings per verifier batch (default 12)
@@ -40,6 +44,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  *   verdict: 'no-findings' | 'findings' | 'incomplete' (a dimension or verify batch failed: re-run before trusting it) | 'self-check' (smallDiff only: root self-check, not critic-reviewed),
  *   findings: [{ id, dimension, severity, title, location, evidence, fix, verify }],
  *   rejected: number, coverage: { files: number, failedDimensions: [string], unverifiedBatches: number },
+ *   handoff: review evidence and next action when pr is set,
  *   error: string (set only on the early return when the scope agent failed and the gate did not run),
  *   gate: 'critic' | 'self-check' (set only with smallDiff), mergeGate: boolean (set only on the self-check path, always false), note: string (self-check path only),
  *   diffLines: number or null (set when the diff was counted),
@@ -57,7 +62,36 @@ const stageOf = (name) => (/secur/i.test(name) ? FRONT : SPEC)
 
 const input = typeof args === 'string' ? { range: args } : (args || {})
 const where = input.repo ? `the checkout at ${input.repo}` : 'the current checkout'
-const range = input.range || 'origin/main...HEAD'
+const range = input.range || (input.pr !== undefined ? `${input.base || ''}...${input.head || ''}` : 'origin/main...HEAD')
+if (input.pr !== undefined) {
+  const sha = (value) => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value)
+  const invalid = !input.pr || !sha(input.base) || !sha(input.head) || input.base.length !== input.head.length
+    || range !== `${input.base}...${input.head}`
+    || (input.currentHead !== undefined && input.currentHead !== input.head)
+  if (invalid) {
+    return { range, verdict: 'incomplete', findings: [],
+      error: 'PR review requires a matching range between exact base and head SHAs and a current head that has not moved.' }
+  }
+  return {
+    range,
+    verdict: 'incomplete',
+    findings: [],
+    handoff: {
+      action: 'resume-pr-review',
+      pr: input.pr,
+      repo: input.repo || null,
+      base: input.base,
+      head: input.head,
+      range,
+      brief: input.brief || '',
+      dimensions: input.dimensions || [],
+      improve: input.improve ?? false,
+      combined: Boolean(input.combined),
+      diffKind: input.diffKind || 'implementation',
+      next: 'Confirm both PR revisions are current, then have the recorded independent critic review the supplied range. Root refutes or accepts findings and records the review against the exact SHA.',
+    },
+  }
+}
 const TIER = input.tier || 2
 const BATCH = input.batch || 12
 const RULES = 'Read-only: do not edit files, commit, push or merge. Do not run builds or full test suites; read the diff and the code around it. Every finding needs path:line, evidence, impact and the smallest fix. No style nitpicks.'

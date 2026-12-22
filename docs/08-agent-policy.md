@@ -239,8 +239,9 @@ is later work; until then, put Markdown files in `<config>/personalities/` by ha
   warnings-first and plain-deliverables rules, which still win. `policy.voice_strength = "off"`
   turns it off; nothing is appended when the personality is `none` or when no pack has
   `voice.md` (not an error), and subagents never get it. The file is not a personality and is
-  never listed. The bundled snapshot does not ship `voice.md` yet, so until it is re-synced the
-  rules apply only when a workflow pack you added provides the file.
+  never listed. The bundled snapshot ships `voice.md`, so the rules apply unless you turn them
+  off. Only you change this setting: an agent's `imperium config set policy.voice_strength` is
+  refused without asking.
 - **When a change applies:** the daemon applies `policy.personality` and `policy.voice_strength` at once (no restart), and
   each session reads it when it starts, so new sessions use the new choice. A running session
   keeps the personality it started with until it is resumed after a daemon restart, when it

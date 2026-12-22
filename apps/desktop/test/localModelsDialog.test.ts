@@ -206,14 +206,14 @@ test("the tour points at the model buttons, and at no Local models panel", () =>
 // ---- Saved layouts drop the panel, one test per source ----------------------------------------
 
 const DEFAULTS = [
-  { id: "left", panels: ["projects", "sessions", "approvals"] },
+  { id: "left", panels: ["project-list", "approvals"] },
   { id: "main", panels: ["session"] },
   { id: "right", panels: ["agents", "review", "models", "telemetry"] },
 ];
 
 const OLD_SHAPE = {
   arrangement: [
-    { id: "left", panels: ["projects", "sessions"] },
+    { id: "left", panels: ["project-list"] },
     { id: "main", panels: ["session"] },
     { id: "right", panels: ["agents", "local-models", "models"] },
   ],
@@ -252,7 +252,7 @@ test("an imported preset that places the panel opens without it", () => {
   const result = parsePreset(text);
   assert.ok(result.ok, result.ok ? "" : result.error);
   if (!result.ok) return;
-  assert.deepEqual(result.preset.shape, { ...shapeWithoutRemoved(OLD_SHAPE), hidden: [...shapeWithoutRemoved(OLD_SHAPE).hidden, "files"] });
+  assert.deepEqual(result.preset.shape, { ...shapeWithoutRemoved(OLD_SHAPE), hidden: [...shapeWithoutRemoved(OLD_SHAPE).hidden, "files", "terminal"] });
   assert.ok(!namesRemoved(result.preset.shape));
   // Exported again, it no longer names the panel.
   assert.doesNotMatch(presetText(result.preset), /local-models/);
@@ -271,5 +271,5 @@ test("a repository's layout file that places the panel opens without it", async 
   if (result.kind !== "found") return;
   assert.ok(!namesRemoved(result.shape));
   assert.deepEqual(result.shape.arrangement?.[2].panels, ["agents", "models"]);
-  assert.deepEqual(result.shape.hidden, ["usage", "files"]);
+  assert.deepEqual(result.shape.hidden, ["usage", "files", "terminal"]);
 });

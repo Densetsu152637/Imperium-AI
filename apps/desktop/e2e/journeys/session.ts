@@ -27,7 +27,7 @@ export const J3: Journey = {
     const live = daemon.live("s2");
     await openApp(page);
 
-    await panel(page, "Sessions").getByRole("button", { name: "New session" }).click();
+    await panel(page, "Projects").getByRole("button", { name: "New session" }).click();
     const session = panel(page, "Session");
     await expect(session.getByRole("heading", { name: "New session" })).toBeVisible();
     await choose(page, session, "Model", /^sage/);
@@ -462,8 +462,8 @@ export const J19: Journey = {
       return { erased: true, cancelled: false, reason: null };
     });
     await openApp(page);
-    const sessions = panel(page, "Sessions");
-    const list = sessions.getByRole("list", { name: "All sessions" });
+    const sessions = panel(page, "Projects");
+    const list = sessions.getByRole("list", { name: "Sessions in demo" });
     await expect(list.getByRole("listitem")).toHaveCount(2);
 
     // Search finds the other session and opens it.

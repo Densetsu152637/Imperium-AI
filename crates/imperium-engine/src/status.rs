@@ -32,6 +32,10 @@ struct Tracker {
     needs_model: bool,
     /// The error of the last failed turn when it says the session's model is unusable.
     unusable: Option<String>,
+    /// Messages wait in the root's queue.
+    queued: bool,
+    /// A resume set a failed session working for its queued message, whose turn has not begun.
+    awaiting_turn: bool,
     /// Set by the daemon: the session is watching a pull request, or it merged.
     overlay: Option<(SessionStatus, String)>,
     shown: Option<(SessionStatus, Option<String>)>,
@@ -155,9 +159,15 @@ impl Controls {
             SessionEvent::TurnStarted { .. } if root => {
                 tracker.base = Some(SessionStatus::Working);
                 tracker.unusable = None;
+                tracker.awaiting_turn = false;
+            }
+            SessionEvent::MessageQueued { .. } if root => tracker.queued = true,
+            SessionEvent::QueueChanged { messages } if root => {
+                tracker.queued = !messages.is_empty();
             }
             SessionEvent::TurnCompleted { .. } if root => {
                 tracker.base = Some(SessionStatus::Idle);
+                tracker.awaiting_turn = false;
                 tracker.asking.clear();
                 tracker.unusable = None;
             }
@@ -166,6 +176,7 @@ impl Controls {
                 tracker.unusable = message
                     .contains(imperium_api::UNUSABLE_MODEL_MARKER)
                     .then(|| message.clone());
+                tracker.awaiting_turn = false;
                 tracker.asking.clear();
                 tracker.paused = false;
                 tracker.hold = None;
@@ -206,9 +217,24 @@ impl Controls {
             }
             SessionEvent::WorkResumed {} if root => {
                 tracker.stopped = false;
+                // An earlier failure is not news while a waiting message is about to run.
+                if tracker.queued && tracker.base == Some(SessionStatus::NeedsAttention) {
+                    tracker.base = Some(SessionStatus::Working);
+                    tracker.awaiting_turn = true;
+                }
                 self.stop.send_replace(false);
             }
             _ => {}
+        }
+        Self::changed(&mut tracker)
+    }
+
+    /// The message a resume was working towards is gone with no turn (a hook refused it).
+    pub(crate) fn turn_dropped(&self) -> Option<SessionEvent> {
+        let mut tracker = lock(&self.tracker);
+        if tracker.awaiting_turn && !tracker.queued {
+            tracker.awaiting_turn = false;
+            tracker.base = Some(SessionStatus::Idle);
         }
         Self::changed(&mut tracker)
     }

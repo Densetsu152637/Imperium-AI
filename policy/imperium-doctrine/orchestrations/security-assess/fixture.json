@@ -1,0 +1,191 @@
+{
+  "args": {
+    "mode": "review",
+    "repo": "F:/example/shop",
+    "scope": "login and file upload at 3f9c2e1",
+    "securityBoundary": true
+  },
+  "agents": {
+    "model": {
+      "assets": [
+        "session tokens"
+      ],
+      "boundaries": [
+        "server authorization"
+      ],
+      "entryPoints": [
+        "POST /login",
+        "POST /upload"
+      ],
+      "surfaces": [
+        {
+          "id": "S1",
+          "name": "login",
+          "locator": "src/auth.js",
+          "boundary": true
+        },
+        {
+          "id": "S2",
+          "name": "upload",
+          "locator": "src/upload.js",
+          "boundary": false
+        }
+      ]
+    },
+    "trace:S1": {
+      "findings": [
+        {
+          "severity": "high",
+          "confidence": "high",
+          "locator": "src/auth.js:12",
+          "prerequisites": "an unauthenticated request",
+          "path": "the token check is skipped",
+          "impact": "another account is readable",
+          "fix": "check the token",
+          "verify": "an unsigned token is refused"
+        }
+      ],
+      "inspected": [
+        "src/auth.js"
+      ],
+      "residual": "the session store was not read"
+    },
+    "trace:S2": {
+      "findings": [],
+      "inspected": [
+        "src/upload.js"
+      ],
+      "residual": ""
+    },
+    "verify:reachability": {
+      "verdicts": [
+        {
+          "id": "S1.1",
+          "holds": true,
+          "reason": "reachable through the login route"
+        }
+      ]
+    },
+    "verify:exploitability": {
+      "verdicts": [
+        {
+          "id": "S1.1",
+          "holds": true,
+          "reason": "reachable through the login route"
+        }
+      ]
+    },
+    "coverage": {
+      "missed": []
+    }
+  },
+  "workflows": {},
+  "budget": null,
+  "failures": {
+    "model-failed": {
+      "tier": 2,
+      "agents": {
+        "model": null
+      },
+      "expect": {
+        "labels": [
+          "model"
+        ],
+        "return": {
+          "verified": false,
+          "remaining": [
+            "review"
+          ],
+          "pushed": false
+        }
+      }
+    },
+    "coverage-failed": {
+      "tier": 3,
+      "agents": {
+        "coverage": null
+      },
+      "expect": {
+        "labels": [
+          "model",
+          "trace:S1",
+          "trace:S2",
+          "verify:exploitability",
+          "verify:reachability",
+          "coverage"
+        ],
+        "return": {
+          "verified": false,
+          "remaining": [
+            "coverage"
+          ]
+        }
+      }
+    },
+    "vet-auditor-failed": {
+      "tier": 2,
+      "args": {
+        "mode": "vet-tooling",
+        "components": [
+          {
+            "name": "notify-hook",
+            "path": "F:/example/plugins/notify",
+            "kind": "hook"
+          }
+        ]
+      },
+      "agents": {
+        "vet:notify-hook": null
+      },
+      "expect": {
+        "labels": [
+          "vet:notify-hook"
+        ],
+        "return": {
+          "verified": false,
+          "remaining": [
+            "notify-hook"
+          ]
+        }
+      }
+    },
+    "confirm-failed": {
+      "tier": 2,
+      "args": {
+        "mode": "vet-tooling",
+        "components": [
+          {
+            "name": "notify-hook",
+            "path": "F:/example/plugins/notify",
+            "kind": "hook"
+          }
+        ]
+      },
+      "agents": {
+        "vet:notify-hook": {
+          "verdict": "enable-with-conditions",
+          "evidence": [
+            "hooks.json:4"
+          ],
+          "conditions": [
+            "pin the version"
+          ],
+          "residual": "one outbound host"
+        },
+        "confirm:notify-hook": null
+      },
+      "expect": {
+        "labels": [
+          "vet:notify-hook",
+          "confirm:notify-hook"
+        ],
+        "return": {
+          "verified": false,
+          "remaining": [
+            "notify-hook"
+          ]
+        }
+      }
+    }
+  }
+}

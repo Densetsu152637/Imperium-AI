@@ -11,6 +11,7 @@
   "args": {
     "type": "object",
     "properties": {
+      "continuations": { "type": "object" },
       "repoKey": { "type": "string", "description": "stable repository identifier for the optional writer cap" },
       "repo": {"type": "string"},
       "base": {"type": "string"},
@@ -21,7 +22,8 @@
           "properties": {
             "pr": {"type": ["string", "number"]},
             "branch": {"type": "string"},
-            "worktree": {"type": "string"}
+            "worktree": {"type": "string"},
+            "standalone": {"type": "boolean", "description": "Root confirms this branch-only entry has not been published. Claims must verify it."}
           },
           "required": []
         }
@@ -58,6 +60,7 @@
   "returns": {
     "type": "object",
     "properties": {
+      "handoff": { "type": "object" },
       "status": {
         "type": "string",
         "enum": ["resolved", "wave-done", "nothing-to-do", "verify-failed", "unconverged", "failed"]

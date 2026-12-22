@@ -1,8 +1,8 @@
-// One row of the Sessions panel: the session's title (renamed in place), its status, its age, and
+// One session row of the Projects panel: the session's title (renamed in place), its status, its age, and
 // its ⋯ menu. What the row says and offers is worked out by the pure helpers below; the panel
 // (NavigationPanels.tsx) owns which row is selected or being renamed.
 
-import { Archive, ArchiveRestore, Download, FolderOpen, Pencil, Pin, PinOff, Trash } from "lucide-react";
+import { Archive, ArchiveRestore, Download, Pencil, Pin, PinOff, Trash } from "lucide-react";
 import type { CSSProperties, KeyboardEvent } from "react";
 
 import type { EnvironmentInfo } from "@imperium/protocol";
@@ -25,7 +25,6 @@ export type SessionRowActions = {
   onDelete?: (sessionId: string) => void;
   onRename: (sessionId: string, title: string) => void;
   onExport?: (sessionId: string, format: "markdown" | "json") => void;
-  onShowEnvironment: (environmentId: string) => void;
 };
 
 /** What the row calls its session, and where that session works. */
@@ -66,12 +65,10 @@ const filingItems = (session: SessionState, persistent: boolean, actions: Sessio
   ];
 };
 
-/** The row's ⋯ menu. `inScope`: the panel already shows only this session's environment. */
+/** The row's ⋯ menu. */
 const menuItems = (
   session: SessionState,
-  { place, persistent }: Named,
-  env: EnvironmentInfo | null,
-  inScope: boolean,
+  { persistent }: Named,
   actions: SessionRowActions,
   onRename: () => void,
 ): MenuItem[] => {
@@ -86,7 +83,6 @@ const menuItems = (
           { label: "Export as JSON", icon: Download, onSelect: () => onExport(id, "json") },
         ]
       : []),
-    { label: `Show ${place}`, icon: FolderOpen, onSelect: () => env && actions.onShowEnvironment(env.id), disabled: !env || inScope },
     ...(onDelete ? [{ ...deleteItem(session.summary), icon: Trash, separatorBefore: true, onSelect: () => onDelete(id) }] : []),
   ];
 };
@@ -104,7 +100,6 @@ export function SessionRow({
   session,
   depth,
   env,
-  inScope,
   selected,
   joined,
   renaming,
@@ -116,7 +111,6 @@ export function SessionRow({
   /** How deep a branch sits under the session it came from; 0 for a root. */
   depth: number;
   env: EnvironmentInfo | null;
-  inScope: boolean;
   selected: boolean;
   /** The row arrived while the list was showing, so it fades in (shared/joined.ts). */
   joined: boolean;
@@ -164,7 +158,7 @@ export function SessionRow({
             <span className="session-ago">{formatAgo(at)}</span>
           </button>
         )}
-        <Menu label={`More for ${title}`} items={menuItems(session, named, env, inScope, actions, () => onRenaming(true))} />
+        <Menu label={`More for ${title}`} items={menuItems(session, named, actions, () => onRenaming(true))} />
       </div>
     </li>
   );

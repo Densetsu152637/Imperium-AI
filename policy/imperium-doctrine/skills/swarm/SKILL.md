@@ -27,13 +27,14 @@ The words set a tier, and the tier caps the size. The task's shape ([swarm sizin
 | ---- | ----- | --------------- |
 | 1 | cook, let it cook | at most 3 agents in total, critics and children included: a light workflow, verification only where it fits the cap |
 | 2 | mega cook, swarm, go wide, fan out | the shape-computed size: the efficient default with normal two-lens verification |
-| 3 | mega swarm, ultracode, send the army | the shape's natural maximum: three-lens majority verification, loop-until-dry where discovery is open-ended (capped, logged), more critic rounds |
+| 3 | mega swarm, ultracode, send the army, exa-swarm, exa swarm, exa, peta-swarm, peta swarm, peta | the shape's natural maximum: three-lens majority verification, loop-until-dry where discovery is open-ended (capped, logged), more critic rounds |
 
 - Intensifiers (mega, giga, ultra, max, "full send") move one tier up; diminishers (lil, quick, light) move one tier down. The tier stays within 1-3. A bare "full send" with no base word ("go full send") takes tier 2 as its base, so it runs at tier 3. Only a bare "full send" drops a leading "go": "go swarm" and "go cook" are deliberate non-triggers (no tier), so the owner opts in with "swarm" or "go wide" instead. A multi-word trigger keeps its meaning after "go" ("go fan out", "go send the army").
+- **Exa scale.** The exa and peta words, and close slang of the same kind, run tier 3 at the host's maximum: several workflows side by side, each with its own disjoint files. The forge's API quota, CI runners, file overlap and the hardware lock set the width, and host caps and owner limits still apply.
 - Pass the tier to the workflow as `tier`; every library workflow enforces it (tests dry-run each one at tier 1 and assert at most 3 agents). What tier 3 adds per workflow:
   - `swarm-review`: a third verify lens, and the completeness critic loops until dry (at most 3 rounds per repo).
   - `review-changes`: a third verify lens.
-  - `implement-node` and `swarm-roadmap`: 5 critic rounds per node.
+  - `implement-node` and `swarm-roadmap`: Up to five critic rounds per node, with the same PR critic handling each delta.
   - `research`: gap-filling rounds until dry (at most 3).
   - `innovate`: 6 lenses.
   - `capture-rule`: 5 critic rounds in the edit child, and the diff audit runs (tier 1 leaves it undone).
@@ -47,6 +48,7 @@ The words set a tier, and the tier caps the size. The task's shape ([swarm sizin
   - `land-chain`: tier 1 resolves the first PR that needs work and leaves the verify stage undone; tier 3 gives each PR 5 fix and critic rounds in `fix-round`.
   - `walk-journeys`: tier 1 runs one navigator for every journey and no verifier (at most 2 agents); tier 3 adds a refuting critic per flagged journey.
   - `inspect-media`: tier 1 is one inspector on one unit, unverified; tier 2 adds the Select explorer and a second inspector on fail and unable items; tier 3 verifies every item.
+  - `security-assess`: tier 1 handles one unit (the model and the first surface, or the first component); tier 3 adds a coverage critic (review) or a critic on enable verdicts too (vet-tooling).
 
 ## Swarm sizing
 
@@ -101,7 +103,7 @@ Each script states its args and return shape in a header comment, so ports to ot
 | -------- | ----- | --- |
 | [swarm-review](../../workflows/swarm-review.js) | review or audit | Whole-repo or multi-repo review: scout partitions, critics plus auditors, two-lens verify, completeness, fix nodes |
 | [review-changes](../../workflows/review-changes.js) | review | The critic gate on one diff range: dimensions, find, dedupe, adversarial verify, verdict |
-| [implement-node](../../workflows/implement-node.js) | one node | One implementer in a worktree, then the critic loop until convergence; returns the commit |
+| [implement-node](../../workflows/implement-node.js) | one node | One implementer and one initial critic. Root resumes the recorded pair with any outstanding work. |
 | [swarm-roadmap](../../workflows/swarm-roadmap.js) | dependency work | The plan's ready set, one implement-node per ready node within the writer caps, re-planned as nodes finish |
 | [research](../../workflows/research.js) | exploration | Multi-modal sweep, deep read, completeness check, cited synthesis |
 | [innovate](../../workflows/innovate.js) | innovation | A fixed panel of named lenses plus one judge |
@@ -123,6 +125,7 @@ Each script states its args and return shape in a header comment, so ports to ot
 | [roadmap-sync](../../workflows/roadmap-sync.js) | plan node table | Reads the node table and each PR cell's state, moves rows forward from those facts, recounts and commits one verified edit in the roadmap worktree; never pushes |
 | [walk-journeys](../../workflows/walk-journeys.js) | per journey set | Map a diff to its journeys, walk each in the running app with one navigator (variants inside), verify only failing and friction steps; returns verdicts, findings and unverified external-effect steps |
 | [salvage-leaf](../../workflows/salvage-leaf.js) | one stalled leaf | Preserves the stalled worktree's diff outside the repository, classifies the stall, debugs only an unknown cause, and drafts the replacement brief for root to dispatch |
+| [security-assess](../../workflows/security-assess.js) | per surface or component | A threat review (model, trace per surface, two-lens verify) or an agent-tooling vetting with a verdict and evidence per component; installs and enables nothing |
 
 No script fits: write one for the task under the same policy, or chain several (understand, then design, then implement, then review), reading each result before the next.
 

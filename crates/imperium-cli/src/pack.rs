@@ -15,6 +15,9 @@ use imperium_workflow::update::{
     Source, Sources, check_revision, check_url, valid_name,
 };
 
+/// Doctrine's plugin name, which is also its skills' namespace.
+const DOCTRINE: &str = "doctrine";
+
 /// Longest a fetch may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -26,7 +29,57 @@ fn short(hash: &str) -> &str {
     &hash[..MIN_HASH_PREFIX.min(hash.len())]
 }
 
+/// The Doctrine version sessions here resolve, beside the newest one installed.
+fn doctrine_lines(resolved: Option<&str>, newest: Option<&str>) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Doctrine  resolved {}, newest installed {}",
+        resolved.unwrap_or("none"),
+        newest.unwrap_or("none found")
+    )];
+    if let (Some(resolved), Some(newest)) = (resolved, newest)
+        && resolved != newest
+    {
+        lines.push(format!(
+            "warning: sessions use Doctrine {resolved} but {newest} is installed; \
+             update the pack, or re-pin the bundled copy with scripts/pin-doctrine.sh"
+        ));
+    }
+    lines
+}
+
+/// The config folders of the agent hosts that install Doctrine as a plugin.
+fn host_homes() -> Vec<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    [("CLAUDE_CONFIG_DIR", ".claude"), ("CODEX_HOME", ".codex")]
+        .into_iter()
+        .filter_map(|(variable, folder)| {
+            std::env::var_os(variable)
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|home| Path::new(home).join(folder)))
+        })
+        .collect()
+}
+
+fn show_doctrine() -> anyhow::Result<()> {
+    let index = crate::workflow::configured(&std::env::current_dir()?)?;
+    let resolved = index.as_ref().and_then(|index| {
+        index
+            .packs()
+            .iter()
+            .find(|pack| pack.skills_prefix.as_deref() == Some(DOCTRINE))
+            .and_then(|pack| pack.version.as_deref())
+    });
+    let newest = imperium_workflow::pack::newest_installed(DOCTRINE, &host_homes());
+    for line in doctrine_lines(resolved, newest.as_deref()) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 pub fn list() -> anyhow::Result<()> {
+    if let Err(error) = show_doctrine() {
+        println!("Doctrine  problem: {error:#}");
+    }
     let paths = Paths::from_env()?;
     let sources = Sources::load(paths.config_dir())?;
     if sources.iter().next().is_none() {
@@ -476,5 +529,17 @@ mod tests {
             );
             assert_eq!(listed_pack_called(&packs, "other"), None, "{entry}");
         }
+    }
+
+    #[test]
+    fn a_stale_doctrine_pin_is_listed_with_a_warning() {
+        let stale = doctrine_lines(Some("0.16.0"), Some("0.17.1"));
+        assert_eq!(
+            stale[0],
+            "Doctrine  resolved 0.16.0, newest installed 0.17.1"
+        );
+        assert!(stale[1].starts_with("warning: sessions use Doctrine 0.16.0"));
+        assert_eq!(doctrine_lines(Some("0.17.1"), Some("0.17.1")).len(), 1);
+        assert_eq!(doctrine_lines(Some("0.17.1"), None).len(), 1);
     }
 }
