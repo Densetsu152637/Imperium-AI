@@ -11,7 +11,9 @@ use axum::Router;
 use axum::routing::post;
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
-use imperium_protocol::session::{AgentEvent, AgentStatus, SendMode, SessionEvent};
+use imperium_protocol::session::{
+    AgentEvent, AgentStatus, PermissionDecision, SendMode, SessionEvent,
+};
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -384,6 +386,73 @@ async fn agent_state_survives_a_restart() {
     let seen = until(&mut events, "root", turn_ended).await;
     assert!(seen.iter().any(|event| matches!(&event.event,
         SessionEvent::TaskSpawned { task_id, .. } if task_id == "t2")));
+}
+
+/// The user's follow-up for t1, once the session has started.
+async fn resume_t1(session: &Session) -> Result<String, String> {
+    for _ in 0..100 {
+        match session.resume_agent("t1", "carry on".into()) {
+            Err(error) if error.contains("still starting") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the session did not start");
+}
+
+#[tokio::test]
+async fn a_subagent_of_a_capped_turn_is_not_continued_without_the_cap() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+    let first = start(&url, dir.path(), false);
+    let mut events = first.subscribe();
+
+    // The turn that starts t1 is capped, as a review wake's is: starting t1 asks.
+    assert!(first.workspace().permissions().try_cap());
+    first.send("delegate".into()).unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(15), events.recv())
+            .await
+            .expect("an event within 15 s")
+            .unwrap();
+        if let SessionEvent::PermissionRequested { request_id, .. } = event.event {
+            first
+                .respond(request_id, PermissionDecision::Allow)
+                .unwrap();
+        } else if event.agent_id == "root" && turn_ended(&event.event) {
+            break;
+        }
+    }
+    first.workspace().permissions().uncap();
+    let asked = fake.subagent_requests().len();
+    assert!(asked > 0, "t1 ran");
+
+    // The cap is over: neither the user nor the root agent continues t1, cancelled or not.
+    let refused = resume_t1(&first).await.unwrap_err();
+    assert!(refused.contains("limited permissions"), "{refused}");
+    first.send("follow up".into()).unwrap();
+    let seen = until(&mut events, "root", turn_ended).await;
+    assert!(seen.iter().any(|event| matches!(&event.event,
+        SessionEvent::ToolFinished { output, .. } if output.contains("limited permissions"))));
+    first.cancel_agent("t1").unwrap();
+    assert!(resume_t1(&first).await.is_err());
+
+    // Nor after a restart.
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let resumed = start(&url, dir.path(), true);
+    let refused = resume_t1(&resumed).await.unwrap_err();
+    assert!(refused.contains("limited permissions"), "{refused}");
+    assert_eq!(fake.subagent_requests().len(), asked, "t1 did not run");
+
+    // Under a cap it goes on.
+    let mut events = resumed.subscribe();
+    assert!(resumed.workspace().permissions().try_cap());
+    resume_t1(&resumed).await.unwrap();
+    until(&mut events, "t1", task_finished).await;
 }
 
 #[tokio::test]

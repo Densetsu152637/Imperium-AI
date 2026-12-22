@@ -1222,6 +1222,9 @@ async fn a_turn_the_user_started_first_does_not_let_the_wake_run_uncapped() {
             if kind == "tool" {
                 assert!(summary.contains("write_file"), "{summary}");
                 assert_eq!(owner.permission_mode(), PermissionMode::Ask);
+                // Its message is marked as one that needs the cap, so a restart drops it.
+                let message = owner.turn_message().expect("the wake's turn runs");
+                assert!(message.starts_with("capped-"), "{message}");
             }
             true
         })
@@ -1262,6 +1265,9 @@ async fn subagents_do_not_outlive_the_cap() {
     assert!(waited >= Duration::from_millis(2000), "{waited:?}");
     assert!(!session.workspace().permissions().is_capped());
     assert_eq!(session.permission_mode(), PermissionMode::Full);
+    // Nor is it continued on the session's own permissions afterwards.
+    let refused = session.resume_agent("t1", "go on".into()).unwrap_err();
+    assert!(refused.contains("limited permissions"), "{refused}");
 }
 
 #[tokio::test]

@@ -220,7 +220,9 @@ pub(super) async fn owner_turn(
         announce_session(state, session);
         return Owned::NotStarted(stop.message);
     }
-    let id = session.reserve_message_id();
+    // The id marks the message as one that needs the cap: should it still wait in the queue when
+    // the daemon stops, the session does not restore it.
+    let id = imperium_engine::turn_capped_id(&session.reserve_message_id());
     if session.send_as(id.clone(), prompt.to_string()).is_err() {
         drop(hold);
         announce_session(state, session);

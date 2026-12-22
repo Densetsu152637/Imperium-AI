@@ -1441,7 +1441,10 @@ wait, or join the running turn when the user asks.
   show as tool calls in the transcript.
 - **Persistence:** queue events are journalled. A resumed session restores the root agent's
   queue from the latest `queue_changed` and delivers it (after reporting a turn the restart cut
-  off as failed); ids continue from the highest journalled one. A subagent's queue is not
+  off as failed); ids continue from the highest journalled one. A review wake's message that
+  still waited is the exception (its id starts with `capped-`): its
+  [permission limit](05-tools-and-isolation.md) ended with the daemon, so it is removed from the
+  queue, with a notice. A subagent's queue is not
   kept: a subagent the restart cut off is marked interrupted and resumed with a new follow-up
   ([agent state](#agent-state)).
 
@@ -1544,6 +1547,12 @@ already explored it.
   subagent not yet collected must be collected before it is resumed). No per-task budgets
   exist yet ([budgets](#budgets-and-limits)); when they do, a resume counts like a spawn.
   A running subagent, the root, an unknown id, or an empty follow-up is refused.
+- **Limited subagents.** The record notes (`turn_capped`) whether the subagent ever ran while
+  the session was capped by a [review wake](05-tools-and-isolation.md). One that did is
+  continued only while the session is capped; otherwise the call is refused and says to start a
+  new subagent. That holds for the user and the root agent, after a cancel and after a restart.
+  A record written before the note was kept does not tell, so it is treated the same way: it
+  still loads and is listed, and is not continued outside a cap.
 - **From clients.** `session.agents` (`session_id`) returns every agent's summary
   (`AgentSummary`: the fields above, `resumable`, and `updated_at_ms`), the root first, and
   `session.agent_resume` (`session_id`, `agent_id`, `text`) resumes a subagent for the user,

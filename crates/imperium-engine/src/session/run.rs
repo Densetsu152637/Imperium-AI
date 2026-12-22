@@ -43,6 +43,7 @@ pub(super) async fn run(
         checkpoints: config.checkpoints.clone(),
     };
     let (shared, bridge, root_agent) = build_shared(config, started, loaded_skills);
+    shared.inboxes.announce_dropped();
     shared
         .hook(
             HookEvent::SessionStart,
