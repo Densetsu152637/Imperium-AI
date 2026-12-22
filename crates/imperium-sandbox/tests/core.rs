@@ -1195,6 +1195,30 @@ fn a_kept_run_survives_the_sweep() {
     let swept = sweep(&world.root).unwrap();
     assert!(swept.removed.is_empty());
     assert!(folder.is_dir());
+
+    // Without its marker, beside the folder, it is a stale run like any other.
+    fs::remove_file(folder.with_extension("keep")).unwrap();
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.removed, std::slice::from_ref(&folder));
+    assert!(!folder.exists());
+}
+
+/// On Windows a command may write in the run folder itself, beside `workspace/`.
+#[test]
+fn nothing_in_a_stale_run_folder_keeps_the_sweep_away() {
+    let world = World::new();
+    let stale = world.root.path().join("0000000000000000deadbeefdeadbeef");
+    put(&stale, "workspace/leftover.txt", "x");
+    put(&stale, "keep", "planted");
+    let lock = stale.join("lock");
+    fs::write(&lock, b"").unwrap();
+    let mut read_only = fs::metadata(&lock).unwrap().permissions();
+    read_only.set_readonly(true);
+    fs::set_permissions(&lock, read_only).unwrap();
+
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.removed, std::slice::from_ref(&stale));
+    assert!(!stale.exists());
 }
 
 #[test]

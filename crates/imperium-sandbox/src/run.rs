@@ -7,6 +7,9 @@
 //!   tmp/         empty
 //!   manifest     the copy's starting manifest, written here and never mounted
 //!   lock         held (an exclusive file lock) while the run is alive
+//! <run root>/<run id>.keep
+//!                the run was kept for debugging; beside the folder, since on Windows a command
+//!                may write in the run folder itself
 //! ```
 
 use std::{
@@ -22,7 +25,7 @@ use crate::{SandboxError, manifest::Manifest};
 
 const LOCK_FILE: &str = "lock";
 const MANIFEST_FILE: &str = "manifest";
-const KEEP_FILE: &str = "keep";
+const KEEP_EXTENSION: &str = "keep";
 /// A folder with no lock file yet is a run still being made; it is stale only after this long.
 const UNLOCKED_GRACE: Duration = Duration::from_secs(120);
 
@@ -233,14 +236,14 @@ impl Run {
         })
     }
 
-    /// Keeps the folder for debugging (`--sandbox-keep`): [`sweep`] leaves it alone. Returns its
-    /// path.
+    /// Keeps the folder for debugging (`--sandbox-keep`): [`sweep`] leaves it alone while the
+    /// marker `<run id>.keep` is beside it. Returns the folder's path.
     ///
     /// # Errors
     ///
     /// An I/O error when the marker cannot be written.
     pub fn keep(mut self) -> Result<PathBuf, SandboxError> {
-        fs::write(self.paths.folder.join(KEEP_FILE), b"")
+        fs::write(keep_marker(&self.paths.folder), b"")
             .map_err(|error| SandboxError::io("marking the run kept", error))?;
         self.discard_on_drop = false;
         Ok(self.paths.folder.clone())
@@ -252,6 +255,21 @@ impl Run {
         #[cfg(windows)]
         self.pinned.clear();
     }
+}
+
+/// The file that says the run whose folder is `folder` was kept.
+fn keep_marker(folder: &Path) -> PathBuf {
+    folder.with_extension(KEEP_EXTENSION)
+}
+
+/// Opens a run's lock file to see whether it is held. A command may have made the file read-only
+/// (on Windows it may change the run folder), and reading is enough to try the lock.
+fn open_lock(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .or_else(|_| File::open(path))
 }
 
 /// Makes the run's lock file.
@@ -458,14 +476,10 @@ pub fn sweep(root: &RunRoot) -> io::Result<Swept> {
         let Ok(meta) = fs::symlink_metadata(&folder) else {
             continue;
         };
-        if !meta.is_dir() || folder.join(KEEP_FILE).exists() {
+        if !meta.is_dir() || keep_marker(&folder).exists() {
             continue;
         }
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .open(folder.join(LOCK_FILE));
-        let stale = match lock {
+        let stale = match open_lock(&folder.join(LOCK_FILE)) {
             Ok(lock) => match lock.try_lock() {
                 Ok(()) => {
                     drop(lock);

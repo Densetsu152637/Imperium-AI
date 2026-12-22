@@ -2154,10 +2154,17 @@ while not os.path.exists('stop'):
         other.discard().unwrap();
         assert!(!has_profile(&id), "a discarded run left its profile");
 
+        // The command tries to keep the sweep away: a marker of its own, and a read-only lock.
+        let done = lab
+            .cmd(&prepared, r"echo x>..\keep & attrib +r ..\lock")
+            .await;
+        let planted = prepared.run.paths().folder.join("keep");
+        assert!(planted.is_file(), "{}", all_text(&done));
+
         // A crash: the folder and the profile stay, and nobody holds the lock.
         let id = prepared.run.id().to_owned();
         let folder = prepared.run.keep().unwrap();
-        fs::remove_file(folder.join("keep")).unwrap();
+        fs::remove_file(folder.with_extension("keep")).unwrap();
         assert!(has_profile(&id));
         let swept = sweep(&lab.root).unwrap();
         assert!(swept.removed.contains(&folder), "{swept:?}");

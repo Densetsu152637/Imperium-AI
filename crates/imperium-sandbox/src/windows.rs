@@ -77,6 +77,11 @@ const NETWORK_CAPABILITIES: [&str; 3] = ["S-1-15-3-1", "S-1-15-3-2", "S-1-15-3-3
 /// The launcher's first argument.
 const LAUNCH: &str = "imperium-appcontainer-launch";
 
+/// Set for the launcher by [`AppContainer::command`] alone, and not passed on to the command. The
+/// arguments of `imperium sandbox exec` are the untrusted command's own, so they alone must never
+/// make this program the launcher.
+const LAUNCH_ENV: &str = "IMPERIUM_SANDBOX_LAUNCHER";
+
 /// The launcher's exit code when the command could not be started; the reason is on stderr.
 const REFUSED: i32 = 125;
 
@@ -591,18 +596,19 @@ impl Backend for AppContainer {
             .env("LOCALAPPDATA", &spec.run.home)
             .env("TEMP", &spec.run.tmp)
             .env("TMP", &spec.run.tmp)
-            .envs(spec.env.iter().map(|(name, value)| (name, value)));
+            .envs(spec.env.iter().map(|(name, value)| (name, value)))
+            .env(LAUNCH_ENV, "1");
         Ok(command)
     }
 }
 
-/// The launcher: when `args` are the ones [`AppContainer::command`] writes, starts the command they
-/// name in its AppContainer, waits for it and returns its exit code (125 when it could not be
-/// started, with the reason on stderr). `None` when they are something else.
+/// The launcher: when [`AppContainer::command`] started this process, starts the command `args` name
+/// in its AppContainer, waits for it and returns its exit code (125 when it could not be started,
+/// with the reason on stderr). `None` when something else started it, whatever `args` say.
 #[must_use]
 pub fn run_if_launcher(args: &[OsString]) -> Option<i32> {
     let (first, rest) = args.split_first()?;
-    if first != LAUNCH {
+    if first != LAUNCH || std::env::var_os(LAUNCH_ENV).is_none() {
         return None;
     }
     Some(launch_command(rest).unwrap_or_else(|error| {
@@ -634,7 +640,9 @@ fn launch_command(args: &[OsString]) -> Result<i32, String> {
     }
     // Windows keeps each drive's folder in variables that start with `=`.
     let environment: Vec<(OsString, OsString)> = std::env::vars_os()
-        .filter(|(name, _)| !name.to_string_lossy().starts_with('='))
+        .filter(|(name, _)| {
+            !name.to_string_lossy().starts_with('=') && !name.eq_ignore_ascii_case(LAUNCH_ENV)
+        })
         .collect();
     let program = Path::new(program);
     let streams = |error: io::Error| format!("streams: {error}");
@@ -841,7 +849,13 @@ mod tests {
                 error: "Access is denied. (os error 5)".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn arguments_alone_do_not_make_a_launcher() {
         assert_eq!(run_if_launcher(&["python".into()]), None);
         assert_eq!(run_if_launcher(&[]), None);
+        // This process was not started by the backend, so the launcher's own words mean nothing.
+        assert_eq!(run_if_launcher(&[LAUNCH.into()]), None);
     }
 }
