@@ -715,8 +715,18 @@ pub(crate) async fn search(
     })
 }
 
+/// Why a Hub repository reads as a model whose refusals were removed: its name or a card tag says
+/// so.
+fn hub_refusals_removed(repo: &str, tags: &[String]) -> Option<String> {
+    imperium_config::refusals_removed(
+        std::iter::once(("the repository name", repo))
+            .chain(tags.iter().map(|tag| ("a card tag", tag.as_str()))),
+    )
+}
+
 fn summary_row(found: imperium_local::hf::ModelSummary) -> HfModelSummary {
     HfModelSummary {
+        refusals_removed: hub_refusals_removed(&found.repo, &found.tags),
         repo: found.repo,
         author: found.author,
         downloads: found.downloads,
@@ -773,6 +783,8 @@ pub(crate) async fn recommend(
     let budget = download_budget(&state).await?;
     let hub = state.hub();
     let mut skipped = Vec::new();
+    // What the search says of each repository, for the ones that get recommended.
+    let mut flagged = std::collections::HashMap::new();
     let mut wanted: Vec<Ranked> =
         imperium_local::suggest::candidates_for(&settings.models.suggestions, need, None)
             .into_iter()
@@ -808,6 +820,11 @@ pub(crate) async fn recommend(
     };
     match hub.search(&search).await {
         Ok(found) => {
+            for model in &found {
+                if let Some(why) = hub_refusals_removed(&model.repo, &model.tags) {
+                    flagged.insert(model.repo.to_ascii_lowercase(), why);
+                }
+            }
             for model in found {
                 if wanted.len() >= RECOMMEND_LISTINGS {
                     break;
@@ -898,6 +915,15 @@ pub(crate) async fn recommend(
         recommendations: picks
             .into_iter()
             .map(|pick| ModelRecommendation {
+                refusals_removed: flagged
+                    .get(&pick.repo.to_ascii_lowercase())
+                    .cloned()
+                    .or_else(|| {
+                        imperium_config::refusals_removed([
+                            ("the repository name", pick.repo.as_str()),
+                            ("the file name", pick.model_id.as_str()),
+                        ])
+                    }),
                 runtime: pick.weights.runtime().into(),
                 repo: pick.repo,
                 variant: pick.variant,
@@ -1250,6 +1276,34 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn a_hub_model_is_flagged_by_its_repository_name_or_a_card_tag() {
+        let row = |repo: &str, tags: &[&str]| {
+            summary_row(imperium_local::hf::ModelSummary {
+                repo: repo.into(),
+                author: "acme".into(),
+                downloads: 0,
+                likes: 0,
+                gated: false,
+                updated: None,
+                task: None,
+                tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+                parameters: None,
+                chat: true,
+            })
+            .refusals_removed
+        };
+        assert_eq!(
+            row("acme/Qwen3.5-9B-Uncensored-GGUF", &["gguf"]).as_deref(),
+            Some("the repository name says \"uncensored\"")
+        );
+        assert_eq!(
+            row("acme/Qwen3.5-9B-GGUF", &["gguf", "Abliterated"]).as_deref(),
+            Some("a card tag says \"abliterated\"")
+        );
+        assert_eq!(row("acme/Qwen3.5-9B-GGUF", &["gguf"]), None);
+    }
 
     #[test]
     fn variants_carry_the_overhead_terms_a_client_recomputes() {

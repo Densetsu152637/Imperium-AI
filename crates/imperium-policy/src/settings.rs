@@ -197,6 +197,7 @@ mod tests {
             "permissions.mode",
             "permissions.default_mode",
             "permissions.auto.model",
+            "permissions.auto.flagged_model",
             "isolation.tier",
             "hooks",
             "mcp.servers.x",

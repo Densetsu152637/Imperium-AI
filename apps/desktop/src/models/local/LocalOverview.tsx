@@ -33,6 +33,7 @@ import {
   defaultOffer,
   defaultOfferAnswered,
   downloadFolders,
+  refusalsRemovedTitle,
   removeFolder,
   removeModel,
   removeQuestion,
@@ -548,6 +549,11 @@ function ModelRows({
             {row.runtime === "ncm" && <Badge>NCM</Badge>}
             {row.mmproj && <Badge title={row.mmproj}>vision</Badge>}
             {isDefault && <Badge tone="ok">default</Badge>}
+            {row.refusals_removed && (
+              <Badge tone="warn" title={refusalsRemovedTitle(row.refusals_removed)}>
+                refusals removed
+              </Badge>
+            )}
             {offReason !== null && (
               <Badge className="off" title={offReason}>
                 off

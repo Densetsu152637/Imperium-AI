@@ -12,7 +12,7 @@ Steps
 | 2 | Turn on | Switch "Enabled: local models" | Text "On. Each model below has its own switch too; a model runs only when both are on."; while off the house models list ("House models") shows "off" badges |
 | 3 | Add a folder | "Add folder" in "Model folders" | Native picker (browser preview: text prompt); folder listed as code with "Stop scanning <folder>" (tooltip "Stop scanning this folder (its files stay)"); models appear |
 | 4 | Rescan | "Rescan" (tooltip "Scan the model folders and the download folder again. Turns nothing on.") | "Scanning..." then rows refresh; files left out show in a details group "Left out N item(s) that are not usable chat models" with reasons |
-| 5 | Read the table | Table columns Model, Quant, Size, Context, On this machine, (Actions) | Badges: "vision", "default", "loaded", off reasons; the "On this machine" column explains fit ("needs 6.2 GiB") |
+| 5 | Read the table | Table columns Model, Quant, Size, Context, On this machine, (Actions) | Badges: "vision", "default", "refusals removed" (its tooltip says why; the model still works, and does not decide auto-mode permissions unless allowed), "loaded", off reasons; the "On this machine" column explains fit ("needs 6.2 GiB") |
 | 6 | Make it the default | Row "Use" (tooltip "Use for new sessions: <description>") | "default" badge moves; Settings -> Models "Default model" shows it; new sessions start on it |
 | 7 | Per-model switch | Switch "Enabled: <name>" | Off: Use disabled with "Off: <reason>"; the model disappears from pickers (SES-05) |
 | 8 | Test | "Test" (tooltip "Load it and send one short prompt") | "Testing..." then a pass/fail line with timing or the error |
@@ -51,3 +51,4 @@ What changed
 - 2026-12-20 UX-REWORK/shell-1: an off, unusable or hidden model row reads in muted text at full opacity, its state in the "off" badge or problem line, so it passes 4.5:1 on light themes (F-05); row actions wrap inside the dialog (F-08).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: F-08 is partly done: row actions wrap inside the dialog, but the footer still offers Close, Apply and Save side by side (open for shell-2).
 - 2026-12-22 #639: with no default model set and local models on, a notice above the table offers the first model that can run, with "Make default" and "Not now"; once answered it is not shown again. A context that was never read shows "unknown". Not yet walked.
+- 2026-12-22 AUTO-NOABLIT: step 5: the "refusals removed" badge. Not yet walked.

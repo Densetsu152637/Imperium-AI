@@ -404,6 +404,7 @@ impl LocalRuntime {
             repo: model.repo.clone(),
             mmproj: model.mmproj.as_ref().map(|path| path.display().to_string()),
             problem: self.model_problem(model),
+            refusals_removed: model.refusals_removed(),
             architecture: model.info.architecture.clone(),
             quantization: model.info.quantization_label(&model.path),
             parts: model.parts,

@@ -154,6 +154,7 @@ fn build_shared(
         attachments: config.attachments,
         auto_permissions: config.auto_permissions,
         auto_guard: Mutex::default(),
+        flagged_models: Default::default(),
         user_requests: Mutex::default(),
         descriptions: Mutex::new(std::collections::HashMap::new()),
         labels: Mutex::default(),

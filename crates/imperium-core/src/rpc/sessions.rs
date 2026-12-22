@@ -655,6 +655,16 @@ fn offered(
     }
 }
 
+/// Whether permission request `request_id` of `session` is the one that lets a model whose refusals
+/// were removed classify auto-mode calls.
+fn lets_flagged_model_classify(session: &Session, request_id: u64) -> bool {
+    let (history, _) = session.subscribe_with_history();
+    history.iter().any(|event| {
+        matches!(&event.event, SessionEvent::PermissionRequested { request_id: id, tool, .. }
+            if *id == request_id && tool == imperium_engine::FLAGGED_CLASSIFIER_REQUEST)
+    })
+}
+
 /// An error unless permission request `request_id` still waits for its answer. An answer that saves
 /// something must be to such a request: [`offered`] reads the history, which keeps answered requests
 /// and goes with the session to another project, where an old card's rule was never offered.
@@ -721,6 +731,11 @@ impl Connection {
             && let Some(key) = &caller_key
         {
             self.caller_key_gate(&session, &session_id, request_id, key)?;
+        }
+        // Letting a model whose refusals were removed decide permissions is the user's own call
+        // everywhere: where nobody can be told from a person (a server), nobody may.
+        if decision.allows() && lets_flagged_model_classify(&session, request_id) {
+            self.user_only("let a model whose refusals were removed decide permissions")?;
         }
         // A request a program waited too long for was taken back (it was denied and a
         // `permission_withdrawn` event said so): the answer comes too late.
