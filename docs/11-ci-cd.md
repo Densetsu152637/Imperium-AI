@@ -146,7 +146,8 @@ types (`packages/protocol`), the protocol crate's files or `scripts/check-rust.s
 caused them. It removes `packages/protocol/src/generated`, runs the tests of the `imperium-protocol`
 crate only (they write the types, tool schemas and method names; they compare nothing) and fails on
 any difference from what is checked in, including a file whose type no longer exists. It is a step of
-the `lint` job on one Linux runner, reusing that job's toolchain, cache and compiled macros, and
+the `lint` job on one Linux runner, so it needs no second runner or toolchain setup (it builds the
+crate and its dependencies again: clippy's output is of little use to a test build), and
 `CI gate (release train)` requires its pass: a failed, cancelled, skipped or missing run does not
 pass, and neither does a diff that cannot be read (the check runs).
 
