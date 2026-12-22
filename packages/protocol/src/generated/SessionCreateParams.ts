@@ -77,6 +77,6 @@ release_on_idle?: boolean,
  * names (else `std:default`; needs `ratio.enabled`). Unset, the default of the
  * environment: chat in Home, code in any other environment when `ratio.enabled` allows,
  * else chat. A resumed session keeps its recorded mode. With `harness`, the two must
- * agree. Added in 0.117.
+ * agree. Added in 0.120.
  */
 mode?: SessionMode, };

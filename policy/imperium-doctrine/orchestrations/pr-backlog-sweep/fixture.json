@@ -1,0 +1,60 @@
+{
+  "args": { "repos": [{ "name": "app", "slug": "example/app", "path": "/app" }], "mode": "deps" },
+  "agents": {
+    "facts:app": {
+      "prs": [
+        {
+          "labels": [],
+          "mergeable": "MERGEABLE",
+          "behind": 0,
+          "headSha": "abc1234",
+          "lastRunHeadSha": "abc1234",
+          "files": ["package.json"],
+          "n": 4,
+          "checks": [{ "name": "test", "state": "failure", "logPath": "/logs/test" }]
+        },
+        {
+          "labels": [],
+          "mergeable": "MERGEABLE",
+          "behind": 0,
+          "headSha": "abc1234",
+          "lastRunHeadSha": "abc1234",
+          "files": ["package.json"],
+          "n": 5,
+          "title": "Update parser",
+          "dependency": true,
+          "bump": "patch",
+          "checks": [{ "name": "test", "state": "success" }]
+        }
+      ]
+    },
+    "bump:app#5": { "verdict": "merge", "reason": "Compatible patch." },
+    "refute:app#5": { "agree": true, "reason": "No breaking changes." }
+  },
+  "workflows": {
+    "doctrine:triage-ci": {
+      "checks": [
+        {
+          "name": "app#4 test",
+          "class": "real",
+          "confidence": "high",
+          "cause": "Empty input",
+          "signature": "empty",
+          "evidence": "Assertion failed",
+          "disputed": false
+        }
+      ],
+      "groups": []
+    }
+  },
+  "failures": {
+    "facts-failed": {
+      "tier": 2,
+      "agents": { "facts:app": null },
+      "expect": {
+        "labels": ["facts:app"],
+        "return": { "prs": [], "verified": false, "unverified": ["app: the facts explorer failed; no PR of it was swept"] }
+      }
+    }
+  }
+}

@@ -10,7 +10,9 @@
 
 mod record;
 mod replay;
+mod throwaway;
 pub(crate) mod variant;
+mod workflow;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,8 +31,8 @@ use imperium_models::OpenAiCompatible;
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     EvalEnd, EvalHarness, EvalMetric, EvalOptions, EvalPermission, EvalQuestion, EvalResult,
-    EvalSandbox, EvalSandboxMode, EvalTapeMode, EvalToolLoading, EvalVariant, PromptPreview,
-    SANDBOX_UNAVAILABLE, ToolEdits,
+    EvalSandbox, EvalSandboxMode, EvalSandboxOptions, EvalTapeMode, EvalToolLoading, EvalVariant,
+    PromptPreview, SANDBOX_UNAVAILABLE, ToolEdits,
 };
 use imperium_protocol::session::{AgentEvent, PermissionDecision, ROOT_AGENT, SessionEvent};
 use imperium_web::{SearchFuture, SearchProvider, Web, WebError, WebTools};
@@ -60,6 +62,10 @@ pub(crate) struct EvalRun {
     ephemeral_env: Mutex<Option<String>>,
     /// What the run asked of the throwaway sandbox (`--sandbox`).
     sandbox: EvalSandboxMode,
+    /// How the throwaway sandbox is made (`--sandbox-*`).
+    sandbox_options: EvalSandboxOptions,
+    /// The run's throwaway sandbox, once the session is made, until it ends.
+    throwaway: Mutex<throwaway::State>,
     /// The run's Ratio harness, once resolved, and how its last turn ended.
     harness: Mutex<Option<HarnessRecord>>,
 }
@@ -75,28 +81,36 @@ struct HarnessRecord {
     turn: Option<HarnessTurn>,
 }
 
-/// Where a run's commands can run. No throwaway sandbox exists yet, so none is available and
-/// every command is refused: the session's workspace starts no process on this machine.
-pub(crate) fn sandbox_status(mode: EvalSandboxMode) -> EvalSandbox {
-    EvalSandbox {
-        mode,
-        available: false,
-        backend: None,
-        reason: Some(match mode {
-            EvalSandboxMode::None => "the run asked for no sandbox (--sandbox none)".into(),
-            EvalSandboxMode::Auto | EvalSandboxMode::Require => {
-                imperium_tools::NO_HOST_PROCESSES_REASON.into()
-            }
-        }),
+/// Where a run's commands can run, before the run is made: the backend this machine has (its
+/// probe runs the real thing once), or why there is none. Without one every command is refused:
+/// the session's workspace starts no process on this machine.
+pub(crate) fn sandbox_status(mode: EvalSandboxMode, workspace: Option<&str>) -> EvalSandbox {
+    if mode == EvalSandboxMode::None {
+        return throwaway::status(mode, Err("")).0;
     }
+    let backend = throwaway::backend(workspace.map(std::path::Path::new));
+    throwaway::status(
+        mode,
+        backend
+            .as_ref()
+            .map(|(backend, _)| backend.as_ref())
+            .map_err(String::as_str),
+    )
+    .0
 }
 
 /// The refusal of a run that requires a throwaway sandbox (`--sandbox require`) where there is
 /// none, before the session is made, so no model is called. Its data carries the exit reason
 /// and the `sandbox` block for the command's JSON.
-pub(crate) fn sandbox_refusal(options: &EvalOptions) -> Option<ErrorObject> {
-    let status = sandbox_status(options.sandbox);
-    if options.sandbox != EvalSandboxMode::Require || status.available {
+pub(crate) fn sandbox_refusal(
+    options: &EvalOptions,
+    workspace: Option<&str>,
+) -> Option<ErrorObject> {
+    if options.sandbox != EvalSandboxMode::Require {
+        return None;
+    }
+    let status = sandbox_status(options.sandbox, workspace);
+    if status.available {
         return None;
     }
     let reason = status.reason.clone().unwrap_or_default();
@@ -141,6 +155,8 @@ pub(crate) struct Prepared {
     pub agent: Option<String>,
     /// `--plugin-dir`: the plugin folders whose skills (and nothing else) the session has.
     pub plugin_dirs: Vec<std::path::PathBuf>,
+    /// The single explicit workflow pack for this run, loaded before session creation.
+    pub workflow_pack: Option<imperium_workflow::Pack>,
     pub timeout_s: Option<u64>,
     pub subagent_replay: Option<Arc<dyn SubagentReplay>>,
     /// Answer every model call with a fixed reply (a prompt preview).
@@ -242,6 +258,11 @@ impl Prepared {
                 }
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let workflow_pack = options
+            .workflow_pack_dir
+            .as_deref()
+            .map(workflow::load)
+            .transpose()?;
         let pricing = match (options.model.price_in, options.model.price_out) {
             (None, None) => None,
             (input, output) => Some(Pricing {
@@ -372,6 +393,8 @@ impl Prepared {
                 progress: Mutex::new(Progress::default()),
                 ephemeral_env: Mutex::new(None),
                 sandbox: options.sandbox,
+                sandbox_options: options.sandbox_options.clone(),
+                throwaway: Mutex::new(throwaway::State::default()),
                 harness: Mutex::new(None),
             }),
             model,
@@ -385,6 +408,7 @@ impl Prepared {
             effort,
             agent: options.agent.clone(),
             plugin_dirs,
+            workflow_pack,
             timeout_s: options.timeout_s,
             subagent_replay,
             preview,
@@ -590,6 +614,8 @@ impl EvalRun {
 
     /// What the session recorded, with the prompt's identity from its first request.
     pub(crate) fn result(&self, workspace_root: &str) -> EvalResult {
+        // Before any other lock: it takes the progress lock itself, and may read the copy back.
+        let sandbox = self.sandbox_result();
         let record = record::lock(&self.record);
         let (prompt_hash, template) = match &record.first_root {
             Some(first) => {
@@ -630,7 +656,7 @@ impl EvalRun {
             ended: progress.ended.clone(),
             plan: progress.plan.clone(),
             tool_loading: tool_loading(&record),
-            sandbox: Some(sandbox_status(self.sandbox)),
+            sandbox: Some(sandbox),
             harness: self.harness_result(),
         }
     }
@@ -664,6 +690,140 @@ impl EvalRun {
             }
             _ => {}
         }
+    }
+
+    /// Makes the run's throwaway sandbox for a session over `workspace` (none: an empty copy),
+    /// and returns the tier its commands run under. `Ok(None)`: no sandbox (none asked, or no
+    /// backend), so the session's commands stay refused. An error refuses the run. A prompt
+    /// preview runs no command and makes none.
+    pub(crate) fn make_sandbox(
+        &self,
+        workspace: Option<&std::path::Path>,
+        config: std::path::PathBuf,
+        data: std::path::PathBuf,
+        preview: bool,
+    ) -> Result<Option<imperium_tools::Throwaway>, String> {
+        if preview {
+            return Ok(None);
+        }
+        let mode = self.sandbox;
+        if !self.sandbox_options.is_default() && mode == EvalSandboxMode::None {
+            return Err(
+                "--sandbox-* options need a throwaway sandbox, and the run asked for none \
+                 (--sandbox none)"
+                    .into(),
+            );
+        }
+        let backend = if mode == EvalSandboxMode::None {
+            Err(String::new())
+        } else {
+            throwaway::backend(workspace)
+        };
+        self.throwaway_state().make(
+            &throwaway::Making {
+                mode,
+                options: &self.sandbox_options,
+                workspace,
+                config,
+                data,
+            },
+            backend,
+        )
+    }
+
+    /// The run's copy, the session's only folder, when it has a throwaway sandbox.
+    pub(crate) fn sandbox_folder(&self) -> Option<std::path::PathBuf> {
+        self.throwaway_state().copy_folder()
+    }
+
+    /// The workspace the run's copy was made from, when it has a throwaway sandbox.
+    pub(crate) fn sandbox_original(&self) -> Option<std::path::PathBuf> {
+        self.throwaway_state().original_folder()
+    }
+
+    /// The tier the session's commands run under, when it has a throwaway sandbox.
+    pub(crate) fn sandbox_tier(&self) -> Option<imperium_tools::Throwaway> {
+        self.throwaway_state().tier()
+    }
+
+    /// Ends the run's sandbox: the session's background commands are stopped (so nothing writes
+    /// the copy any more), then the copy is read back, applied when asked, and deleted. Once.
+    pub(crate) fn end_sandbox(&self, session: &Session) {
+        if !self.throwaway_state().pending() {
+            return;
+        }
+        session.workspace().processes().stop_all_now();
+        self.throwaway_state().finish();
+    }
+
+    /// [`EvalRun::end_sandbox`] on a blocking thread: it waits for the halted commands, and the
+    /// tasks that run them must keep running meanwhile (on any runtime flavour).
+    pub(crate) async fn end_sandbox_async(self: &Arc<Self>, session: &Arc<Session>) {
+        let (run, session) = (Arc::clone(self), Arc::clone(session));
+        let _ = tokio::task::spawn_blocking(move || run.end_sandbox(&session)).await;
+    }
+
+    /// Ends the run's sandbox now when the root's turn is already over in the session's history
+    /// but the event pump has not got to its end event yet: a client that saw the end on its own
+    /// subscription may ask for the result first, and must still see the changes.
+    pub(crate) async fn end_sandbox_if_over(self: &Arc<Self>, session: &Arc<Session>) {
+        if !self.throwaway_state().pending() {
+            return;
+        }
+        let (history, _) = session.subscribe_with_history();
+        if history.iter().any(ends_the_run) {
+            self.end_sandbox_async(session).await;
+        }
+    }
+
+    /// Deletes the run's folder, unread (the session is going).
+    pub(crate) fn discard_sandbox(&self) {
+        self.throwaway_state().discard();
+    }
+
+    /// Polls the run folder's size; past its cap the session is stopped and the run ends.
+    fn watch_sandbox_disk(self: &Arc<Self>, session: &Arc<Session>) {
+        let weak = Arc::downgrade(session);
+        let run = Arc::downgrade(self);
+        self.throwaway_state().watch_disk(move || {
+            // Commands first (the running one too): the end is recorded, and the copy may then
+            // be read back, only once nothing writes it.
+            if let Some(session) = weak.upgrade() {
+                session.stop();
+                session.stop_processes_now();
+            }
+            if let Some(run) = run.upgrade() {
+                let mut progress = run.progress.lock().unwrap_or_else(PoisonError::into_inner);
+                progress.ended.get_or_insert(EvalEnd {
+                    reason: "limit".into(),
+                    message: Some("the run folder grew past its disk cap".into()),
+                });
+            }
+        });
+    }
+
+    fn throwaway_state(&self) -> std::sync::MutexGuard<'_, throwaway::State> {
+        self.throwaway
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The `sandbox` block: once the run has ended, with what it changed. A run whose end was
+    /// seen only here (not through its events) is read back now.
+    fn sandbox_result(&self) -> EvalSandbox {
+        let ended = self
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended
+            .is_some();
+        let mut state = self.throwaway_state();
+        if ended && state.pending() {
+            state.finish();
+        }
+        state
+            .status()
+            .unwrap_or_else(|| sandbox_status(self.sandbox, None))
     }
 
     /// The daemon stopped the session at its deadline.
@@ -769,6 +929,7 @@ fn tool_loading(record: &record::Record) -> Option<EvalToolLoading> {
 /// history again after a lag, so a request whose event was dropped is still answered. It holds
 /// the session only while it answers, so deleting the session ends it.
 pub(crate) fn watch(session: &Arc<Session>, run: Arc<EvalRun>) {
+    run.watch_sandbox_disk(session);
     let (history, mut events) = session.subscribe_with_history();
     let mut seen = history.len();
     let weak = Arc::downgrade(session);
@@ -779,7 +940,7 @@ pub(crate) fn watch(session: &Arc<Session>, run: Arc<EvalRun>) {
                 break;
             };
             for event in batch.drain(..) {
-                answer(&session, &run, event);
+                answer(&session, &run, event).await;
             }
             drop(session);
             match events.recv().await {
@@ -804,7 +965,12 @@ pub(crate) fn watch(session: &Arc<Session>, run: Arc<EvalRun>) {
     });
 }
 
-fn answer(session: &Session, run: &EvalRun, event: AgentEvent) {
+async fn answer(session: &Arc<Session>, run: &Arc<EvalRun>, event: AgentEvent) {
+    // The root's turn is over: its commands stop and the copy is read back before the end is
+    // recorded, so a client that sees the end also sees the changes.
+    if ends_the_run(&event) {
+        run.end_sandbox_async(session).await;
+    }
     run.observe(&event);
     let mut asks = run.asks.lock().unwrap_or_else(PoisonError::into_inner);
     match event.event {
@@ -837,6 +1003,17 @@ fn answer(session: &Session, run: &EvalRun, event: AgentEvent) {
     }
 }
 
+/// Whether `event` ends the run (as [`EvalRun::observe`] records it).
+fn ends_the_run(event: &AgentEvent) -> bool {
+    match event.event {
+        SessionEvent::Paused { .. } => true,
+        SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => {
+            event.agent_id == ROOT_AGENT
+        }
+        _ => false,
+    }
+}
+
 impl HarnessWatch for EvalRun {
     fn turn(&self, turn: &HarnessTurn) {
         if let Some(record) = self
@@ -865,6 +1042,8 @@ mod tests {
             progress: Mutex::default(),
             ephemeral_env: Mutex::default(),
             sandbox: EvalSandboxMode::Auto,
+            sandbox_options: EvalSandboxOptions::default(),
+            throwaway: Mutex::default(),
             harness: Mutex::default(),
         }
     }
@@ -908,9 +1087,13 @@ mod tests {
 
     #[test]
     fn no_sandbox_is_available_and_require_is_refused_with_its_exit_reason() {
+        if throwaway::backend(None).is_ok_and(|(backend, _)| backend.probe().is_available()) {
+            // This machine has a backend: the refusal is covered by `throwaway`'s own tests.
+            return;
+        }
         let status = run().result("/w").sandbox.unwrap();
         assert!(!status.available);
-        assert_eq!(status.reason.as_deref(), Some("no throwaway sandbox yet"));
+        assert!(status.reason.is_some());
         let options = |mode: &str| -> EvalOptions {
             serde_json::from_value(serde_json::json!({
                 "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
@@ -918,9 +1101,9 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(sandbox_refusal(&options("auto")).is_none());
-        assert!(sandbox_refusal(&options("none")).is_none());
-        let refused = sandbox_refusal(&options("require")).unwrap();
+        assert!(sandbox_refusal(&options("auto"), None).is_none());
+        assert!(sandbox_refusal(&options("none"), None).is_none());
+        let refused = sandbox_refusal(&options("require"), None).unwrap();
         let data = refused.data.unwrap();
         assert_eq!(data["exit_reason"], "sandbox_unavailable");
         assert_eq!(data["sandbox"]["available"], false);

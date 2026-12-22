@@ -22,7 +22,7 @@ export type SessionControlParams = { session_id: string,
  * the user's own call; added in 0.103), `release_on_idle` (the calling connection takes
  * the session over as its task, as `session.create` `release_on_idle` does: for a client
  * that connected again; added in 0.110), or `set_mode` (with `mode`: `chat` or `code`; the
- * same switch seen as a mode; added in 0.117).
+ * same switch seen as a mode; added in 0.120).
  */
 action: "set_resume_policy" | "resume_now" | "watch" | "unwatch" | "set_model" | "set_effort" | "set_permission_mode" | "compact" | "set_pinned" | "rename" | "archive" | "unarchive" | "stop" | "resume" | "set_harness" | "release_on_idle" | "set_mode", resume_policy: ResumePolicy | null, repo: string | null, pull_request: number | null, 
 

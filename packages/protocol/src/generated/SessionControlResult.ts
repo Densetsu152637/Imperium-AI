@@ -14,7 +14,7 @@ model: string | null,
  */
 harness?: HarnessInfo, previous_harness?: HarnessInfo, 
 /**
- * For `set_harness` and `set_mode` (0.117): the session's mode afterwards, and before.
+ * For `set_harness` and `set_mode` (0.120): the session's mode afterwards, and before.
  */
 mode?: SessionMode, previous_mode?: SessionMode, 
 /**

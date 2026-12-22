@@ -1,0 +1,14 @@
+{
+  "1": [
+    {"phase":"List","label":"list","profile":"doctrine:explorer","tier":1,"isolation":null,"schema":"00371feec976","promptHash":"0b326e74e0da2e19"},
+    {"phase":"Check","label":"check:1","profile":"doctrine:explorer","tier":1,"isolation":null,"schema":"a8887cc57113","promptHash":"0878d4598d329e4c"}
+  ],
+  "2": [
+    {"phase":"List","label":"list","profile":"doctrine:explorer","tier":2,"isolation":null,"schema":"00371feec976","promptHash":"0b326e74e0da2e19"},
+    {"phase":"Check","label":"check:1","profile":"doctrine:explorer","tier":2,"isolation":null,"schema":"a8887cc57113","promptHash":"0878d4598d329e4c"}
+  ],
+  "3": [
+    {"phase":"List","label":"list","profile":"doctrine:explorer","tier":3,"isolation":null,"schema":"00371feec976","promptHash":"0b326e74e0da2e19"},
+    {"phase":"Check","label":"check:1","profile":"doctrine:explorer","tier":3,"isolation":null,"schema":"a8887cc57113","promptHash":"0878d4598d329e4c"}
+  ]
+}

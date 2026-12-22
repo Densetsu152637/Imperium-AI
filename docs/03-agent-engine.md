@@ -178,16 +178,20 @@ already ejected only when it names a scope the agent's scope book ejected, never
 alone; stale-result clearing leaves such results alone only with task scopes on.
 
 The agent keeps a scope index, one line per ejected scope (id, title, outcome, the source labels,
-`trusted` or `untrusted`, and the summary's first line; the newest 40). A compaction summarises old
+`trusted` or `untrusted`, the stored copy's fingerprint, and the summary's first line; the
+newest 40). A compaction summarises old
 summary blocks away with their turns; the index is put in a `<scope-index>` block in the first
 kept user message, after the session state and the plan, so the scopes can still be found, with
 their labels and trust. That one place is the index: a `<scope-index>` block in any other message,
 or anywhere else in that one, is text. A restored conversation reads the index back from that
 block and the summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
 above every id the book and the store hold (a name in the conversation counts only for a scope the
-store holds, so a forged huge id cannot use the ids up). Ids are never reused while the store
-keeps their files; a copy of a session without its `.scopes` folder can reuse ids its
-conversation still names, so recalling a scope will check that the stored scope is the one named.
+store holds, so a forged huge id cannot use the ids up). The floor also counts the agent's own
+`scope_ejected` events in the session's journal (below), which code writes and no text can forge.
+So ids are never reused while either the store keeps their files or the journal keeps their
+events; only a copy of a session without both can give an id its conversation still names to new
+work, and a recall never mistakes the one for the other: each stored copy has a fingerprint that
+its summary block and index line carry (below).
 An agent whose ids ran out opens no more scopes.
 
 The full material of a scope has a place to live before anything uses it: the scope store,
@@ -219,6 +223,57 @@ No migration is needed for the per-agent layout: the store is in no release (and
 flat `<N>.json` directly in `<session id>.scopes/` can only be left by a development build. It is
 ignored: never read or copied to a branch (only an agent's folder is), though it still counts
 against the budget until the session is deleted.
+
+With the setting on the agent also has three tools (with it off they are not in its list).
+`recall_scope { id, part?, range? }` reads one of the agent's own ejected scopes back from its
+own folder of the store; it is the only way in, takes an id and never a path, and needs no
+approval (it reads what the session already held). A Ratio frame narrower than the session (its
+mode, rules, folders or tool set) refuses it, since the scope may hold what that frame could not
+have read ([05](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)). The id is a number, which names the agent's
+own scope of that number, or a full name as its summary block writes it (`t1/7` in subagent
+`t1`); a name of another agent's scope is refused, so a subagent never reads the root's scopes,
+nor the root a subagent's, nor one subagent another's. A scope is read only when the agent's
+scope book ejected it (one still in the conversation, or one never stored, is an error that
+says which), and only when the stored copy is the scope the conversation names. When ejection stores a
+scope it gives the stored copy a fingerprint (64 bits of a SHA-256 of its id, title, time and
+parts, each part with its label and untrusted and local-only flags), kept in the scope's file and
+written by code into its summary block (`fingerprint="..."`) and its index line. A recall needs
+every summary block and index line that names the id to carry one and the same fingerprint, and
+the stored copy to have exactly it. Each ejection is also journalled as a `scope_ejected` event (the
+agent, the scope's name and the fingerprint), and the agent's scope book keeps every fingerprint
+each id was stored with, read back from the journal when the session or a subagent is resumed. When
+two marks disagree, when the book has recorded more than one fingerprint for the id (the id was used
+again after the store was lost; the book still knows after compaction has dropped the older block
+and the index kept only the newest line), or when the store's copy has another fingerprint (the
+store was lost or replaced), the scope is "no longer available" and nothing is returned. Incoming
+text is defanged, so no tool result can carry a block or index line with a fingerprint of its own,
+and an index line's fingerprint field counts only as 16 lowercase hex digits or `none` (anything
+else there is read as the older form's summary, with no fingerprint). So only the scopes
+the conversation still names, by a summary block or a line of its scope index (the newest 40),
+can be recalled; one that nothing names any more is "no longer available" too. The `id`
+parameter takes an integer or a string, so `"7"` and `"t1/7"` (the form a subagent's blocks
+write) are accepted as they are; leading zeros are read as a number in both (`"07"` and
+`"t1/07"` name scope 7). `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
+`<recalled-scope id="<name>">` frame marked as reference data, with each result in a `<recalled-part>` that
+repeats its tool, arguments, source label and untrusted flag from the store; the text is the
+stored text exactly, except that an opening of the frame's tags, a scope summary or index, the
+plan or the session state, or a stub, has its first bracket swapped for a look-alike. A result
+that only a model on this machine may read is withheld from any other model, which is told so
+and given the scope's summary in its place. A recall stays within the result-spill threshold:
+longer material comes in pages, each saying which `range` reads on, so nothing is copied out of
+the store. Like every tool result it is defanged on the way in. A recall belongs to the scope
+that asked, leaves with it (keeping the labels and flags of what it read back: the recall's own
+label is the harness's, raised to the highest label it read back), and an old recall is cleared
+like an old file read. The three names are the agent's own only while the setting is on: then
+another tool of one of those names (a built-in integration's) is not offered and a call runs the
+agent's tool, a recall is never saved to the results folder, and old recalls are cleared. With the
+setting off the names mean nothing special: a tool of one of them (an outside tool's, say) is
+offered, saved and kept like any other. MCP and plugin tools are named `mcp__<server>__<tool>`, so
+they never clash. `begin_task { title }` and `end_task` let a model that works without a plan
+bound a task itself: what it reads between them is one scope (inside a plan step at most),
+ejected when the task ends, and their replies name it as its blocks do (`3`, or `t1/3` in a
+subagent); `end_task` with no task open is an error. Both are refused in a turn woken by review
+comments, as `update_plan` is: the title and summary go to the scope index, which later turns read.
 
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
@@ -1754,7 +1809,7 @@ environment that defaults to code, with a harness that cannot run) falls back to
 notice, keeping the `tools` and body of the profile `harness.select` names; `--mode code` that cannot
 run is refused. A run in chat for any other reason does not read `harness.select`. The result's `harness` reports which ran
 (`native` is chat); the result gains no key. Scored baselines state `--mode` so a default can
-never change them. A daemon older than protocol 0.117 would drop `--mode` unread, so `imperium
+never change them. A daemon older than protocol 0.120 would drop `--mode` unread, so `imperium
 run --mode` and `imperium chat --mode` refuse it.
 
 **Current limits.** Background, persistent, launcher-made and scheduled sessions keep running the
@@ -2015,6 +2070,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--effort`, `--thinking on\|off`, `--chat-template-kwargs '<json>'` | Reasoning passthrough: `reasoning_effort`, and `chat_template_kwargs` (`enable_thinking`, anything else a chat template reads) merged into every request body of the root model. |
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
+| `--workflow-pack-dir <path>` | Opt in to one trusted local workflow pack for this evaluation only. Pass an absolute path on the machine running the daemon. When the CLI and daemon share a filesystem, you can use a relative path resolved from the CLI's working directory. The daemon verifies and loads the pack folder. Requires protocol 0.117 or later. `--plugin-dir` independently supplies plugin skills. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
 | `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused when your own config sets `ratio.enabled = false` (on by default; an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--mode <chat\|code>` | State the run's mode: `chat` is the native loop (no `--harness`), `code` runs the harness `--harness` names, else your code harness. Without it a run is a Home run, in chat, unless `--harness` is given; the result's `harness` reports which ran ([session modes](#session-modes-chat-and-code-implemented)). |
@@ -2022,7 +2078,11 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
 | `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`), except commands (see [no host processes](#headless-runs-start-no-process-on-the-host)), and warns on stderr; `auto` is refused (it asks a classifier model). |
-| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). No throwaway sandbox exists yet, so commands are refused in every mode. |
+| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). The throwaway sandbox has a backend on Linux (bubblewrap) only so far; elsewhere commands are refused. |
+| `--sandbox-apply` | After the run, write the copy's changes back onto `--workspace` (never `.git/`, links or the safety floor's paths; a file the host changed meanwhile is a conflict, left alone). |
+| `--sandbox-network off\|on` | Share the host's network whole with the sandbox's commands (default `off`). |
+| `--sandbox-read <path>`, `--sandbox-env <NAME>`, `--sandbox-exclude <glob>`, `--sandbox-include-secret <path>` | Read-only grants (floored paths refused), variables passed through with this shell's value (secret-shaped names refused), globs left out of the copy, secret-named files copied anyway; each repeatable. |
+| `--sandbox-max-copy-mb <N>`, `--sandbox-disk-mb <N>` | A larger workspace refuses the run before any model call (default 2048); how far the run folder may grow past the copy (default 4096; past it the run ends, `exit_reason` from `ended.reason` `limit`). |
 | `--config-home <dir>` | Look up named variants under this folder's `config` folder (laid out as `IMPERIUM_HOME`) instead of the user's. The daemon's own configuration is always the one that applies. |
 | `--local` | The root model runs on this machine, so the harness aids set to `auto` count as on. |
 | `--timeout-s`, `--journal <file>` | A wall-clock limit (default 1800), enforced by the daemon too (the session stops at the deadline and is deleted 30 seconds later, even if the command is gone), and a file the session's events are written to, one JSON object per line. The session itself is not kept: it is deleted when the run ends, or when the connection that made it closes. |
@@ -2137,7 +2197,7 @@ session's workspace is made `without_host_processes`, and every place `imperium-
 starts a process refuses before it builds one (`run_command`, background commands, and a
 remote runtime's client, `docker exec`, `wsl.exe` or `ssh`, which the file tools of a remote
 environment use too), with *Commands run only in a throwaway sandbox, and none is available
-here: no throwaway sandbox yet*. The flag is on the workspace, so every subagent's workspace
+here*. The flag is on the workspace, so every subagent's workspace
 has it, in every permission mode and isolation tier; `crates/imperium-tools/tests/spawn_points.rs`
 lists the crate's spawn points and fails when one is added without saying how it keeps to
 the flag. A write delegation (`spawn_agent` with `access: "write"`) gets no worktree: an
@@ -2145,8 +2205,29 @@ evaluation session has no writer trees, so it never runs `git worktree add` or `
 in the host repository, and its writers share the session's folder. Preview servers are not
 offered (the session's tools are the engine's and the offline web tools). Code mode stays off
 in headless runs until it runs inside the throwaway sandbox. File
-tools on local folders are unchanged. The `sandbox` block of the output says so:
-`{"mode": "auto", "available": false, "backend": null, "reason": "no throwaway sandbox yet"}`.
+tools on local folders are unchanged. Without a sandbox the `sandbox` block of the output says
+why: `{"mode": "auto", "available": false, "backend": null, "reason": "bubblewrap missing"}`.
+
+**With a throwaway sandbox** (Linux with bubblewrap; `--sandbox auto` or `require`), the daemon
+makes the run folder when it makes the session: it checks `--workspace` (refused when it is or
+holds the home or temporary folder, or is, holds or lies in `~/.ssh`, a cloud credential folder,
+`<config>`, `<data>` or the sandbox root), copies it without following links and without the
+floor's secret files, and starts the session in the caller's environment (its deny rules and
+the floor still apply; its path grants do not) with the copy as its only folder. A deny or ask
+rule that names a path of the workspace (in any scope) applies to the same path of the copy; an
+allow rule does not carry over. Commands
+(`run_command`, background ones, from the root and every subagent) run under the workspace's
+`Sandbox::Throwaway` tier, confined to the copy; a command that passes the deny rules and the
+floor runs without asking, and anything else that would ask is denied. When the root's turn
+ends (or the daemon's deadline does), the session's background commands are stopped and the
+copy is read back: the `sandbox` block gains `backend`, `backend_version`, `network`,
+`copy_bytes`, `copy_files`, `excluded`, `changes` (path, status, SHA-256, bytes),
+`manifest_sha256`, `refused`, `applied`, `conflicts` and `limited`, and with `--sandbox-apply`
+the allowed changes are written back. The run folder is deleted then, and in any case with the
+session (a client that goes, a deleted session); a daemon that was killed leaves one whose lock
+is free, which the next run sweeps. A failure to make the sandbox fails closed: no tier is
+installed and the commands stay refused, or the run is refused when the workspace or a grant
+must not be used. `--sandbox-*` options need protocol 0.119.
 An evaluation in an environment reached through a runtime's client (a Docker container
 through `docker exec`, WSL or SSH) is refused when the session is made, since every tool would
 fail. `imperium run` checks the daemon's protocol in the handshake first: a daemon older than

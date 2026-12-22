@@ -88,7 +88,7 @@ fn connect(state: &Arc<DaemonState>) -> Connection {
         Connection::new(Arc::clone(state)).with_peer(Some((std::process::id(), 0)));
     let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "system.handshake", "params":
         {"client": {"name": imperium_protocol::methods::EVAL_CLIENT, "version": "0"},
-         "protocol": {"major": 0, "minor": 117}}});
+         "protocol": imperium_protocol::methods::SESSION_MODE_PROTOCOL}});
     connection.handle_text(&frame.to_string());
     connection
 }

@@ -570,8 +570,29 @@ impl DaemonState {
         // permission mode and any tier: its commands run only in a throwaway sandbox, and none
         // exists yet. The flag is on the workspace, so every
         // subagent's workspace and every background command has it too.
-        if eval.is_some() {
+        if let Some(eval) = &eval {
             workspace = workspace.without_host_processes();
+            // With a throwaway sandbox, commands run in it against the run's copy (the
+            // session's only folder); the environment's path grants, which name host folders,
+            // do not apply there (its read grants are the run's own `--sandbox-read`).
+            if let Some(tier) = eval.run.sandbox_tier() {
+                // Rules naming the original's paths (`Read(/abs/orig/secrets/**)`) cover the
+                // copy too: the session's folder is the copy.
+                let mut permissions = workspace.permissions().clone();
+                if let Some(original) = eval.run.sandbox_original() {
+                    let mut from = vec![original.display().to_string()];
+                    if let Ok(real) = original.canonicalize() {
+                        from.push(real.display().to_string());
+                    }
+                    let from: Vec<&str> = from.iter().map(String::as_str).collect();
+                    permissions = permissions
+                        .with_paths_mirrored(&from, &tier.workspace().display().to_string());
+                }
+                workspace = workspace
+                    .without_grants()
+                    .with_permissions(permissions)
+                    .with_sandbox(imperium_tools::Sandbox::Throwaway(tier));
+            }
             // A remote runtime's folders are reached only through its client, a process on
             // this machine, so every tool would fail mid-run: refused before the session starts.
             if workspace.runtime().is_some() {
@@ -748,23 +769,6 @@ impl DaemonState {
                 &env_config.repo_disabled_plugins,
             )
         };
-        // An evaluation that runs an agent file as its root reads the file the way a delegation
-        // would find it.
-        let root_agent = match eval.as_ref().and_then(|eval| eval.agent.as_deref()) {
-            Some(name) => Some(
-                self.extensions(
-                    project_dir_path,
-                    settings,
-                    None,
-                    options.environment_id.as_deref(),
-                    &env_config.repo_disabled_plugins,
-                )
-                .agent(name)
-                .cloned()
-                .ok_or_else(|| CreateError::Runtime(format!("no agent file named {name:?}")))?,
-            ),
-            None => None,
-        };
         // A profile also keeps servers from starting at all: a project's own `.mcp.json` names
         // commands, and an agent that may write files must not get one run by starting a session.
         if let Some((profile, _)) = &bound {
@@ -774,17 +778,48 @@ impl DaemonState {
                 .plugins
                 .set_filter(Arc::new(move |name| profile.allows_plugin(name)));
         }
-        let (context, personality) = if eval.is_some() {
-            (None, None)
+        let (context, personality) = if let Some(eval) = &eval {
+            let context = eval
+                .workflow_pack
+                .as_ref()
+                .map(|pack| Arc::new(ContextIndex::pack_only(project_dir_path, pack.clone())));
+            (context, None)
         } else {
             (
                 self.context(project_dir_path, &mut notices),
-                self.personality(&settings.policy.personality, &mut notices),
+                self.personality(
+                    &settings.policy.personality,
+                    settings.policy.voice_strength,
+                    &mut notices,
+                ),
             )
         };
         if let Some(index) = &context {
             super::extensions::with_pack_agents(&mut extensions, index);
         }
+        // A named eval root with a workflow pack resolves from the same pack as delegation.
+        // Keep the existing explicit agent lookup for evaluations without a workflow pack.
+        let root_agent = match eval.as_ref().and_then(|eval| eval.agent.as_deref()) {
+            Some(name) => {
+                let agent = if context.is_some() {
+                    extensions.agent(name).cloned()
+                } else {
+                    self.extensions(
+                        project_dir_path,
+                        settings,
+                        None,
+                        options.environment_id.as_deref(),
+                        &env_config.repo_disabled_plugins,
+                    )
+                    .agent(name)
+                    .cloned()
+                };
+                let agent = agent
+                    .ok_or_else(|| CreateError::Runtime(format!("no agent file named {name:?}")))?;
+                Some(agent)
+            }
+            None => None,
+        };
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {
@@ -833,6 +868,10 @@ impl DaemonState {
         // moves into the session.
         let file_roots = crate::files::roots_of(&workspace, &options.worktrees);
         let files_remote = !local;
+        // Evaluations return delegated reports inline, including with a workflow pack.
+        let report_inbox = context.as_ref().filter(|_| eval.is_none()).and_then(|_| {
+            crate::report_inbox::ScratchInbox::registered(self.me.clone(), &id, &file_roots)
+        });
         if resume {
             // A resumed session keeps its pin and its title.
             let meta = std::fs::read_to_string(self.meta_path(&id))
@@ -1260,6 +1299,7 @@ impl DaemonState {
             },
             imperium_engine::SessionOptions {
                 replay: eval.as_ref().and_then(|eval| eval.subagent_replay.clone()),
+                report_inbox,
                 root_agent,
                 tool_edits: eval
                     .as_ref()
@@ -1459,7 +1499,16 @@ impl DaemonState {
         // The id of a new Home session whose folder this call made, to take it back if the
         // session does not start.
         let mut made_home_folder = None;
-        if env.folders.is_empty() && env.builtin && !options.workspaces_locked {
+        // A headless run with a throwaway sandbox works in its copy only.
+        let throwaway = options
+            .eval
+            .as_ref()
+            .and_then(|eval| eval.0.run.sandbox_folder());
+        if env.folders.is_empty()
+            && env.builtin
+            && !options.workspaces_locked
+            && throwaway.is_none()
+        {
             if options.worktree {
                 return Err(CreateError::Worktree(
                     "Home has no project folders to start on a worktree".into(),
@@ -1499,16 +1548,17 @@ impl DaemonState {
             options.id = Some(id);
             options.home_dir = Some(dir.display().to_string());
         }
-        if env.folders.is_empty() && options.home_dir.is_none() {
+        if env.folders.is_empty() && options.home_dir.is_none() && throwaway.is_none() {
             return Err(EnvironmentError::Invalid(format!(
                 "the environment {} has no folders yet; add one first",
                 env.name
             ))
             .into());
         }
-        let mut folders = match options.home_dir.take() {
-            Some(dir) => vec![dir],
-            None => env.folders.clone(),
+        let mut folders = match (throwaway, options.home_dir.take()) {
+            (Some(copy), _) => vec![copy.display().to_string()],
+            (None, Some(dir)) => vec![dir],
+            (None, None) => env.folders.clone(),
         };
         // Narrowed to a subfolder: it is the session's only folder, so the environment's other
         // folders (and the rest of this one) are closed to its tools.

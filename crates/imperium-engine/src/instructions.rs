@@ -263,6 +263,7 @@ fn same_contents(a: &Path, b: &Path) -> bool {
 pub(crate) fn discover(
     workspace: &Workspace,
     context: &ContextIndex,
+    role: &str,
     touched: &[PathBuf],
     tracker: &mut Tracker,
 ) -> Vec<Loaded> {
@@ -285,6 +286,12 @@ pub(crate) fn discover(
     let project = std::fs::canonicalize(context.project_dir()).ok();
     let served_root = std::fs::canonicalize(workspace.root()).ok();
     let mut out = Vec::new();
+    let allowed = roots
+        .iter()
+        .cloned()
+        .chain(context.packs().iter().map(|pack| pack.root.clone()))
+        .collect::<Vec<_>>();
+    let filter = |path: &Path, text: &str| context.filter_instruction(role, path, text);
     for dir in touched {
         let Some(root) = roots
             .iter()
@@ -317,8 +324,9 @@ pub(crate) fn discover(
             let Ok(expanded) = imports::expand(
                 &file,
                 &Policy {
-                    allowed: roots.clone(),
+                    allowed: allowed.clone(),
                     trusted: false,
+                    filter: Some(imports::Filter(&filter)),
                     skip: tracker.loaded.iter().map(PathBuf::from).collect(),
                     ..Policy::default()
                 },

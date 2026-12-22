@@ -4531,10 +4531,37 @@ Options:
           [default: default]
 
       --sandbox <SANDBOX>
-          Where the agent's commands run. A headless run never runs a command on this machine, in any permission mode: `auto` runs them in a throwaway sandbox when there is one and refuses them otherwise; `require` refuses the run before any model call when there is none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every command. No throwaway sandbox exists yet, so commands are refused
+          Where the agent's commands run. A headless run never runs a command on this machine, in any permission mode: `auto` runs them in a throwaway sandbox when there is one and refuses them otherwise; `require` refuses the run before any model call when there is none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every command. The sandbox works on a copy of `--workspace` (secret files left out) that is deleted when the run ends; bubblewrap on Linux is the only backend so far
           
           [default: auto]
           [possible values: auto, require, none]
+
+      --sandbox-apply
+          After the run, write the sandbox copy's changes back onto `--workspace` (never `.git/`, links or the safety floor's paths; a file changed meanwhile is left alone)
+
+      --sandbox-network <SANDBOX_NETWORK>
+          Share the host's network whole with the sandbox's commands (off by default)
+          
+          [default: off]
+          [possible values: on, off]
+
+      --sandbox-read <PATH>
+          A read-only grant in the sandbox for a tool chain (repeatable); floored paths are refused
+
+      --sandbox-env <NAME>
+          Pass one environment variable, with this shell's value, into the sandbox (repeatable); secret-shaped names are refused
+
+      --sandbox-exclude <GLOB>
+          Leave matching paths out of the sandbox copy (repeatable)
+
+      --sandbox-include-secret <PATH>
+          Copy one file the secret patterns would leave out (repeatable; no globs)
+
+      --sandbox-max-copy-mb <MIB>
+          Refuse a larger workspace before any model call, in MiB (default 2048)
+
+      --sandbox-disk-mb <MIB>
+          How far the sandbox's run folder may grow past the copy, in MiB (default 4096)
 
       --timeout-s <SECONDS>
           Stop the run after this many seconds
@@ -4546,6 +4573,9 @@ Options:
 
       --plugin-dir <DIR>
           Give the run the skills of this plugin folder (a plugin, or a folder of plugins); only its skills, none of its hooks, commands, agents or servers. Repeatable. The task can invoke one by name, `/<plugin>:<skill> [arguments]`, as a user would
+
+      --workflow-pack-dir <PATH>
+          Use one trusted local workflow pack for this evaluation
 
   -h, --help
           Print help

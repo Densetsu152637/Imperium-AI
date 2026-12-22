@@ -170,7 +170,8 @@ impl Agent {
         let mut stored = scope.clone();
         stored.state = ScopeState::Ejected;
         let store = self.scope_store();
-        if let Err(error) = store.put(&StoredScope::new(&stored, material.parts.clone())) {
+        let record = StoredScope::new(&stored, material.parts.clone());
+        if let Err(error) = store.put(&record) {
             self.scopes.hold(scope.id, None);
             self.emit(SessionEvent::Notice {
                 message: format!(
@@ -183,6 +184,7 @@ impl Agent {
         }
         let labels = material.labels();
         let id = ScopeRef::new(store.agent().clone(), scope.id);
+        let name = id.to_string();
         let block = scope_eject::summary_block(&Summary {
             id: &id,
             title: &scope.title,
@@ -193,24 +195,59 @@ impl Agent {
             text: summary,
             max_tokens: self.scope_limits().summary_tokens,
             files: &material.files,
+            fingerprint: &record.fingerprint,
         });
         scope_eject::apply(&mut self.messages, &material.indices, &block, &id);
         for index in &material.indices {
             self.spans.remove(index);
         }
         self.scopes.set_state(scope.id, ScopeState::Ejected);
-        self.scopes.record_index(IndexLine::new(
-            id,
-            &scope.title,
-            outcome,
-            &labels,
-            material.untrusted(),
-            &scope_eject::clean_summary(summary, self.scope_limits().summary_tokens),
-        ));
+        self.scopes.record_index(
+            IndexLine::new(
+                id,
+                &scope.title,
+                outcome,
+                &labels,
+                material.untrusted(),
+                &scope_eject::clean_summary(summary, self.scope_limits().summary_tokens),
+            )
+            .with_fingerprint(&record.fingerprint),
+        );
+        // Journalled, so a resumed session knows every copy the id was stored as.
+        self.scopes
+            .record_fingerprint(scope.id, &record.fingerprint);
+        self.emit(SessionEvent::ScopeEjected {
+            scope: name,
+            fingerprint: record.fingerprint.clone(),
+        });
         // The prompt changed from the first replaced result: the reported size no longer holds.
         self.last_reported = None;
         self.last_call = None;
         self.checkpoint();
+    }
+
+    /// Reads back from the journal every fingerprint this agent's scopes were stored with (its
+    /// `scope_ejected` events), after [`Agent::restore`] rebuilt the scope book.
+    /// The largest id among them also becomes a floor for new scope ids: when it is above what
+    /// the book has given out (the store was lost, so the restored book started too low), the
+    /// book is rebuilt above it, so while the journal survives an id is never given out twice.
+    pub(crate) fn restore_scope_fingerprints(&mut self, history: &[AgentEvent]) {
+        if !self.scopes.enabled() {
+            return;
+        }
+        let own = self.scope_agent();
+        let journalled = crate::scope_recall::journalled_fingerprints(history, &self.id, &own);
+        let floor = crate::scope_recall::journalled_floor(&journalled);
+        if floor > self.scope_journal_floor {
+            self.scope_journal_floor = floor;
+            if floor >= self.scopes.last_id() {
+                // Nothing was tagged since the restore, so the book can be built again.
+                self.restore_scopes();
+            }
+        }
+        for (id, fingerprint) in journalled {
+            self.scopes.record_fingerprint(id, &fingerprint);
+        }
     }
 
     /// The id a restored conversation's new scopes start above: the largest this agent's store
