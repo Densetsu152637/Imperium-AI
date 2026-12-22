@@ -71,6 +71,12 @@ impl Foreground {
     pub(crate) fn halted(&self) -> tokio::sync::futures::Notified<'_> {
         self.halt.notified()
     }
+
+    /// Whether the table was closed ([`Processes::stop_all_now`]): the command must not start.
+    /// Asked once `halted` is enabled, so a close is either seen here or signalled there.
+    pub(crate) fn closed(&self) -> bool {
+        lock(&self.table.0).closed
+    }
 }
 
 impl Drop for Foreground {
@@ -90,6 +96,8 @@ struct Table {
     /// Foreground commands in flight, and the signal that halts them.
     foreground: usize,
     halt: Arc<tokio::sync::Notify>,
+    /// Set by [`Processes::stop_all_now`]: the session is over, and no command starts any more.
+    closed: bool,
     /// This table's claim on its session's cap aggregate, which goes when the table does
     /// (unless the session has been loaded again since, with a table of its own).
     session: Option<crate::caps::SessionClaim>,
@@ -642,16 +650,25 @@ fn make_room(table: &mut Table) {
     }
 }
 
+/// Why no command starts in a closed table.
+pub(crate) fn session_over() -> ToolError {
+    ToolError::Io("stopped: the run ended".into())
+}
+
 impl Processes {
     /// Starts `command` in the background under the workspace's tier and returns its id.
     pub fn start(&self, workspace: &Workspace, command: &str) -> Result<String, ToolError> {
         crate::sandbox::check_commands(workspace)?;
+        crate::control_text::check_command(workspace, command)?;
         if workspace.runtime().is_some() {
             return Err(ToolError::Invalid(
                 "a background command in a remote runtime starts with start_remote".into(),
             ));
         }
         let mut table = lock(&self.0);
+        if table.closed {
+            return Err(session_over());
+        }
         let running = table.entries.iter().filter(|entry| entry.active()).count();
         if running >= MAX_RUNNING {
             return Err(ToolError::Invalid(format!(
@@ -819,11 +836,15 @@ impl Processes {
         command: &str,
     ) -> Result<String, ToolError> {
         workspace.check_host_processes()?;
+        crate::control_text::check_command(workspace, command)?;
         let remote = workspace
             .remote_folders()
             .ok_or_else(|| ToolError::Io("not a remote workspace".into()))?;
         let tools = crate::remote_files::probe(workspace).await?;
         let mut table = lock(&self.0);
+        if table.closed {
+            return Err(session_over());
+        }
         let running = table.entries.iter().filter(|entry| entry.active()).count();
         if running >= MAX_RUNNING {
             return Err(ToolError::Invalid(format!(
@@ -1094,10 +1115,15 @@ impl Processes {
     /// Like [`Processes::stop_all`], but the kills have finished when it returns, for a caller
     /// about to delete or move the folder the commands may be holding open. It blocks briefly
     /// (the kill runs helper programs), so call it from a blocking context or accept the pause.
+    /// It closes the table: an agent that has not halted yet starts no command after it.
     pub fn stop_all_now(&self) {
         // A foreground command in flight is halted too, and waited for: it would otherwise keep
         // writing the folder the caller is about to read back or delete.
-        let halt = Arc::clone(&lock(&self.0).halt);
+        let halt = {
+            let mut table = lock(&self.0);
+            table.closed = true;
+            Arc::clone(&table.halt)
+        };
         halt.notify_waiters();
         let (kill, wait) = {
             let mut table = lock(&self.0);
@@ -1487,6 +1513,28 @@ mod tests {
         );
         assert!(processes.active_commands().is_empty());
         assert_eq!(processes.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_command_starts_after_the_last_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        workspace.processes().stop_all_now();
+        let error = workspace
+            .processes()
+            .start(&workspace, "echo x > background.txt")
+            .unwrap_err();
+        assert!(error.to_string().contains("the run ended"), "{error}");
+        let error = crate::exec::run_command(
+            &workspace,
+            "echo x > foreground.txt",
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("the run ended"), "{error}");
+        assert!(!dir.path().join("background.txt").exists());
+        assert!(!dir.path().join("foreground.txt").exists());
     }
 
     /// Whether a process with this id exists.

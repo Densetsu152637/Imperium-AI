@@ -12,14 +12,14 @@ Steps
 | 2 | Hide and show | Toggle a switch off then on | Panel leaves/returns to the workspace; the command palette shows "Open <panel>" / "Close <panel>" |
 | 3 | Toggle by key | Ctrl+Shift+E/D/M/U/F | Projects, Review, Models, Usage, Files toggle |
 | 4 | Panel menu | A panel's "<title> options" menu | Items: "Collapse/Expand all in this column", "Open in its own window", "Close panel" |
-| 5 | Edit layout | Titlebar "Edit layout" | Edit mode: columns show drag handles and "Drop a panel here"; "Remove column"; "Collapse/Expand <panel>" per panel; modules list "Modules in <panel>" |
-| 6 | Move and resize | Drag a panel to another column; drag a column edge | Layout updates live; minimum widths keep text readable; keyboard alternative exists (arrow-key move handles; verify) |
-| 7 | Detach | Menu "Open in its own window" | A separate OS window titled "<panel> - Imperium" with "<title> options", "Keep above other windows" (pressed state) and "Dock" ("Dock: return to the main window"); the main window lists it under "Windows" with the title "<panel> is in its own window: press to dock it, or drag it into a column" |
+| 5 | Edit layout | Titlebar "Edit layout" | Edit mode: the editor's bar and, under it, the "Windows" strip are rounded sheets of their own with the panes' gutter and a solid fill (their words never lie on the backdrop); columns show drag handles and "Drop a panel here"; "Remove column"; "Collapse/Expand <panel>" per panel; modules list "Modules in <panel>" |
+| 6 | Move and resize | Drag a panel to another column; drag the gutter between two columns | Layout updates live; the title bar and each column stay separate rounded sheets with an 8 px gutter between them and round the window's edge; minimum widths keep text readable; keyboard alternative exists (arrow-key move handles; verify) |
+| 7 | Detach | Menu "Open in its own window" | A separate OS window titled "<panel> - Imperium" with "<title> options", "Keep above other windows" (pressed state) and "Dock" ("Dock: return to the main window"); in the layout editor the main window lists it under "Windows" as a chip, after the words "In their own windows (press one to dock it, or drag it into a column):" |
 | 8 | Dock | "Dock" or Settings -> Panels "Dock" | Panel returns to its column |
 | 9 | Presets | Settings -> Panels -> "Layout presets": "Export..." / "Import..." | Export writes a JSON file (panel places, closed panels and modules, never code); Import shows "Replace the current layout with "<name>"?" with Replace and Cancel |
 | 10 | Project layout | Row "Project layout": "Save as project layout" / "Use global layout" | The environment gets its own layout (titlebar badge "Project layout", title "<env> uses its own layout; Settings -> Panels switches back to the global one"); a repo layout shows the badge "Repo layout" (title "...from .imperium/layout.json in the repository...") or "Repo layout ignored" with the reason |
 | 11 | Reset | "Reset layout" (also in Data and storage) | Defaults restored (Files starts closed) |
-| 12 | Narrow window | Resize below the column minimums | Panels move into sheets with a close button ("Close <label>"); titlebar "More panels" reaches the rest. Below 600 px "Edit layout" is dimmed but focusable (aria-disabled); pressing it shows the toast "Editing the layout needs a window at least 600 px wide. Widen the window, then try again." and no editor opens |
+| 12 | Narrow window | Resize below the column minimums | A window exactly as wide as the minimums (220 + 360 + 280) still shows every column: the gutter comes out of the sheets, not the minimums. Narrower, panels move into sheets with a close button ("Close <label>"); titlebar "More panels" reaches the rest. Below 600 px "Edit layout" is dimmed but focusable (aria-disabled); pressing it shows the toast "Editing the layout needs a window at least 600 px wide. Widen the window, then try again." and no editor opens |
 
 Settings covered here (app settings / local layout documents)
 Panel visibility, layout and detached windows are stored in the layout document (not in `AppSettings`); `restoreSession` is exercised in SHL-06.
@@ -45,10 +45,14 @@ Accessibility per step
 
 Variants
 
-- 1440x900, 1024x700, 560x800; light/dark; reduced motion (no sliding sheets).
+- 1440x900, 1024x700, 860x900 (the exact fit), 560x800; light/dark; reduced transparency (the sheets are solid and the gutter shows the flat background); reduced motion (no sliding sheets).
 
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: below 600 px "Edit layout" stays focusable (aria-disabled); pressing it shows the toast "Editing the layout needs a window at least 600 px wide. Widen the window, then try again." (F-11).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: step 12 carries the narrow Edit layout result (was a note only).
+- 2026-12-22 UIX/3: the title bar and every column are separate sheets with an 8 px gutter (steps 6 and 12, variants); a detached panel's chip no longer carries a native title: the editor's Windows strip says in words how to dock it (step 7).
+- 2026-12-22 UIX/3/fix-r1: step 5: the editor's bar and its Windows strip are sheets with the gutter, a pane's edge and a solid fill (no text on the backdrop, no full-width rule under the strip). Walk step 5 and 7 in light, dark and reduced. The journey's screenshots now include 860x900.
+- 2026-12-22 UIX/3/walk-fix-r1: the default window at 1440 px: a side panel's empty-state hint has its panel's whole width (the gutter had narrowed the side column, the hints wrapped, and the second line was cut). Still cut: a hint that needs two lines in a stacked panel about 92 px high (Telemetry at 1440 px; most at 860 px), as before UIX/3.
+- 2026-12-22 UIX/3/walk-fix-r2: stacked side panels at 1440, 1200 and 860 px by 900 and 700 px: an empty state, and a bar or card beside one, is shown whole or left out (title first, then a hint with all its lines, then the action), so the note above about hints still cut no longer holds. At 860 px Preview's two-row address bar does not fit and its panel is blank until it has room or the keyboard reaches the field. A panel with content (Resources' meters, Usage's budgets) scrolls and can still meet its body's edge mid-line. Walked in chromium at 1440 and 860 px.

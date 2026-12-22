@@ -86,6 +86,19 @@ test("scrolling back to within the threshold of the bottom follows again", () =>
   assert.equal(nextFollow(left, { type: "scrolled", metrics: at(500), previousTop: 400, count: 6 }), left);
 });
 
+test("the first steps of a scroll up do not follow again, however small", () => {
+  const left = nextFollow(FOLLOWING, { type: "up", count: 3 });
+  // A scroll event from before the first step, then steps within the threshold.
+  for (const [top, previousTop] of [[600, 600], [599, 600], [577, 599], [570, 577]] as const) {
+    assert.equal(nextFollow(left, { type: "scrolled", metrics: at(top), previousTop, count: 3 }), left);
+  }
+});
+
+test("content that shrinks up to the end of the view follows again", () => {
+  const left: FollowState = { following: false, leftAt: 3, fresh: false };
+  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(600), previousTop: 900, count: 3 }), FOLLOWING);
+});
+
 test("new output while not following is marked; while following it is not", () => {
   assert.equal(nextFollow(FOLLOWING, { type: "output" }), FOLLOWING);
   const left: FollowState = { following: false, leftAt: 3, fresh: false };

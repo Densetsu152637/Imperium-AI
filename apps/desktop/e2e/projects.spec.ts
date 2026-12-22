@@ -156,7 +156,7 @@ test.describe("moving a session to another project", () => {
 
     const dialog = page.getByRole("dialog", { name: "Move session" });
     await expect(dialog.getByRole("combobox", { name: "Project" })).toContainText("tools");
-    await dialog.getByRole("button", { name: "Move session" }).focus();
+    await dialog.getByRole("button", { name: "Move session", exact: true }).focus();
     await page.keyboard.press("Enter");
     // Nothing moved yet: what changes is listed, and Enter again would cancel, not agree.
     await expect(dialog.getByText(WIDER)).toBeVisible();
@@ -194,7 +194,7 @@ test.describe("moving a session to another project", () => {
     await here.click();
     const dialog = page.getByRole("dialog", { name: "Move session" });
     await expect(dialog.getByRole("combobox", { name: "Project" })).toContainText("tools");
-    await dialog.getByRole("button", { name: "Move session" }).click();
+    await dialog.getByRole("button", { name: "Move session", exact: true }).click();
     await expect(projects.getByRole("list", { name: "Sessions in tools" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();
     expect(daemon.called("session.move")).toHaveLength(1);
   });
@@ -221,7 +221,7 @@ test.describe("moving a session to another project", () => {
     const dialog = page.getByRole("dialog", { name: "Move session" });
     await dialog.getByRole("combobox", { name: "Project" }).click();
     await page.getByRole("option", { name: /Unsorted/ }).click();
-    await dialog.getByRole("button", { name: "Move session" }).click();
+    await dialog.getByRole("button", { name: "Move session", exact: true }).click();
     // Its folder is still demo's first one: being moved out decides, not the folder.
     await expect(projects.getByRole("list", { name: "Sessions in Unsorted" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();
 
@@ -239,7 +239,7 @@ test.describe("moving a session to another project", () => {
     await projects.getByRole("button", { name: "More for Fix the parser" }).click();
     await page.getByRole("menuitem", { name: "Move to project…" }).click();
     const dialog = page.getByRole("dialog", { name: "Move session" });
-    await dialog.getByRole("button", { name: "Move session" }).click();
+    await dialog.getByRole("button", { name: "Move session", exact: true }).click();
     await expect(dialog.getByRole("alert")).toHaveText(/^This session cannot be moved: a turn is running/);
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(projects.getByRole("list", { name: "Sessions in demo" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();

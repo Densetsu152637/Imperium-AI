@@ -10,7 +10,8 @@ import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { callGated } from "../daemon/userCall";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
-import { ModelName } from "../components/ModelName";
+import { DetailTip } from "../components/DetailTip";
+import { modelName, modelTitle, useModelNames } from "../models/modelNames";
 
 /** Samples kept for the sparklines: two minutes at one every two seconds. */
 const HISTORY = 60;
@@ -26,6 +27,18 @@ function countdown(ms: number): string {
   const s = Math.round(ms / 1000);
   return s >= 60 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 }
+
+/** Each core's load, four cores to a line, for the CPU meter's details. */
+export function coreLines(perCore: readonly number[]): string[] {
+  const cores = perCore.map((core, index) => `core ${index}: ${core.toFixed(0)}%`);
+  return Array.from({ length: Math.ceil(cores.length / 4) }, (_, row) => cores.slice(row * 4, row * 4 + 4).join(" · "));
+}
+
+/** What the `ctx` and `pool` figures of a loaded model mean. */
+const POOL_NOTE = "ctx: tokens one session may use · pool: KV pool reserved by running calls / its size";
+
+/** The sessions using something, one line; none when the list is empty. */
+const sessionsLine = (sessions: readonly string[]): string | null => (sessions.length > 0 ? `Sessions: ${sessions.join(", ")}` : null);
 
 type History = Record<string, number[]>;
 
@@ -49,6 +62,7 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
   const [history, setHistory] = useState<History>({});
   const [error, setError] = useState<string | null>(null);
   const [unloading, setUnloading] = useState<string | null>(null);
+  const aliases = useModelNames();
 
   useEffect(() => {
     if (!client) return;
@@ -102,7 +116,7 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
           label="CPU"
           percent={cpu.total_percent}
           detail={`${cpu.per_core.length} cores`}
-          title={cpu.per_core.map((core, i) => `core ${i}: ${core.toFixed(0)}%`).join("\n")}
+          details={coreLines(cpu.per_core)}
           history={history.cpu}
         />
         <Meter
@@ -110,7 +124,7 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
           label="RAM"
           percent={share(memory.ram_used_bytes, memory.ram_total_bytes)}
           detail={`${gib(memory.ram_used_bytes)} / ${gib(memory.ram_total_bytes)}`}
-          title={`Swap ${gib(memory.swap_used_bytes)} / ${gib(memory.swap_total_bytes)}`}
+          details={[`Swap ${gib(memory.swap_used_bytes)} / ${gib(memory.swap_total_bytes)}`]}
           history={history.ram}
         />
         {snapshot.gpus.map((gpu) => (
@@ -152,8 +166,14 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
               {snapshot.local_models.map((model) => {
                 const process = model.pid === null ? undefined : snapshot.processes.find((p) => p.pid === model.pid);
                 const placement = model.cpu_pinned ? "CPU lane" : model.placement === "partial" ? `partial · ${model.gpu_layers} layers` : model.placement;
+                // While it unloads the row's state says so, in the place the state has: no words arrive
+                // beside the button, so the button stays where it was pressed.
                 const state =
-                  model.slots_in_use > 0 ? (
+                  unloading === model.model ? (
+                    <span role="status">
+                      <Badge tone="accent">Unloading…</Badge>
+                    </span>
+                  ) : model.slots_in_use > 0 ? (
                     <Badge tone="accent">
                       {model.slots_in_use}/{model.slots} busy{model.queued > 0 ? ` · ${model.queued} queued` : ""}
                     </Badge>
@@ -164,31 +184,31 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
                   ) : (
                     <Badge>idle{model.unload_in_ms === null ? "" : ` · unloads in ${countdown(model.unload_in_ms)}`}</Badge>
                   );
+                const name = `${model.runtime}:${model.model}`;
+                // What the row has to say beyond its cells, on the model's name: hover, keyboard focus or a tap.
+                const details = [
+                  modelTitle(aliases, name),
+                  process
+                    ? `pid ${process.pid} · CPU ${process.cpu_percent.toFixed(1)}% · RAM ${gib(process.ram_bytes)}` +
+                      (process.vram_bytes === null ? "" : ` · VRAM ${gib(process.vram_bytes)}`)
+                    : null,
+                  POOL_NOTE,
+                  sessionsLine(model.sessions),
+                ];
                 return (
-                  <tr
-                    key={model.model}
-                    title={
-                      process
-                        ? `pid ${process.pid} · CPU ${process.cpu_percent.toFixed(1)}% · RAM ${gib(process.ram_bytes)}` +
-                          (process.vram_bytes === null ? "" : ` · VRAM ${gib(process.vram_bytes)}`)
-                        : undefined
-                    }
-                  >
+                  <tr key={model.model}>
                     <td>
-                      <ModelName name={`${model.runtime}:${model.model}`} />
-                      <span className="cell-sub cell-sub-narrow" title="Tokens one session may use · KV pool reserved by running calls / its size">
+                      <DetailTip details={details}>{modelName(aliases, name)}</DetailTip>
+                      <span className="cell-sub cell-sub-narrow">
                         {placement} · ctx {model.context} · pool {model.pool_reserved_tokens}/{model.pool_tokens}
                       </span>
                       <span className="cell-sub cell-sub-mid">
-                        {state} ·{" "}
-                        <span title={model.sessions.join("\n")}>
-                          {model.sessions.length} {model.sessions.length === 1 ? "session" : "sessions"}
-                        </span>
+                        {state} · {model.sessions.length} {model.sessions.length === 1 ? "session" : "sessions"}
                       </span>
                     </td>
                     <td>
                       {placement}
-                      <span className="muted" title="Tokens one session may use · KV pool reserved by running calls / its size">
+                      <span className="muted">
                         {" "}
                         · ctx {model.context} · pool {model.pool_reserved_tokens}/{model.pool_tokens}
                       </span>
@@ -199,16 +219,18 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
                       {model.ram_bytes > 0 && `${gib(model.ram_bytes)} RAM`}
                     </td>
                     <td>{state}</td>
-                    <td title={model.sessions.join("\n")}>{model.sessions.length}</td>
-                    <td>
+                    <td>{model.sessions.length}</td>
+                    <td className="resource-actions">
+                      {/* While it unloads the button stays (aria-disabled, presses ignored), so keyboard focus
+                          keeps its place; the row's state says what it is doing. */}
                       {model.can_unload && (
                         <IconButton
                           icon={PowerOff}
                           size="sm"
                           label={`Unload ${model.model}`}
-                          tooltip={`Unload ${model.model} now`}
-                          onClick={() => unload(model.model)}
-                          disabled={unloading === model.model}
+                          tooltip={unloading === model.model ? `Unloading ${model.model}…` : `Unload ${model.model} now`}
+                          aria-disabled={unloading === model.model}
+                          onClick={() => unloading !== model.model && unload(model.model)}
                         />
                       )}
                     </td>
@@ -236,9 +258,9 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
                 const kind = `${unit.class}${unit.lingering ? " · lingering" : unit.background ? " · background" : ""}`;
                 const memory = unit.memory_cap_bytes === null ? gib(unit.memory_bytes) : `${gib(unit.memory_bytes)} / ${gib(unit.memory_cap_bytes)}`;
                 return (
-                  <tr key={i} title={unit.session_id ?? undefined}>
+                  <tr key={i}>
                     <td>
-                      {unit.name}
+                      <DetailTip details={[unit.session_id ? `Session ${unit.session_id}` : null]}>{unit.name}</DetailTip>
                       <span className="cell-sub cell-sub-narrow">{kind}</span>
                     </td>
                     <td>{kind}</td>
@@ -269,10 +291,18 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
             </thead>
             <tbody>
               {snapshot.endpoints.map((endpoint) => (
-                <tr key={endpoint.spec} title={endpoint.host ? `${endpoint.endpoint} · ${endpoint.host}` : endpoint.endpoint}>
+                <tr key={endpoint.spec}>
                   <td>
-                    {endpoint.spec}
-                    <span className="cell-sub cell-sub-narrow" title={endpoint.sessions.join("\n")}>
+                    <DetailTip
+                      details={[
+                        endpoint.host ? `${endpoint.endpoint} · ${endpoint.host}` : endpoint.endpoint,
+                        sessionsLine(endpoint.sessions),
+                        endpoint.last_error ? `Last error: ${endpoint.last_error}` : null,
+                      ]}
+                    >
+                      {endpoint.spec}
+                    </DetailTip>
+                    <span className="cell-sub cell-sub-narrow">
                       {endpoint.sessions.length} {endpoint.sessions.length === 1 ? "session" : "sessions"}
                     </span>
                     <span className="cell-sub cell-sub-mid">
@@ -280,13 +310,11 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
                       {endpoint.last_latency_ms === null ? "—" : `${(endpoint.last_latency_ms / 1000).toFixed(1)} s`}
                     </span>
                   </td>
-                  <td title={endpoint.sessions.join("\n")}>{endpoint.sessions.length}</td>
+                  <td>{endpoint.sessions.length}</td>
                   <td>{endpoint.requests}</td>
                   <td>{(endpoint.prompt_tokens + endpoint.completion_tokens).toLocaleString()}</td>
                   <td>{endpoint.last_latency_ms === null ? "—" : `${(endpoint.last_latency_ms / 1000).toFixed(1)} s`}</td>
-                  <td title={endpoint.last_error ?? undefined} className={endpoint.errors > 0 ? "errors" : undefined}>
-                    {endpoint.errors}
-                  </td>
+                  <td className={endpoint.errors > 0 ? "errors" : undefined}>{endpoint.errors}</td>
                 </tr>
               ))}
             </tbody>
@@ -320,23 +348,24 @@ function Meter({
   label,
   percent,
   detail,
-  title,
+  details = [],
   history = [],
 }: {
   icon?: ComponentType<{ "aria-hidden"?: boolean }>;
   label: string;
   percent: number | null;
   detail: string;
-  title?: string;
+  /** More than the row shows (each core, swap): the label's tooltip, on hover, keyboard focus or a tap. */
+  details?: string[];
   history?: number[];
 }) {
   const value = percent === null ? null : Math.max(0, Math.min(100, percent));
   return (
-    <div className="meter" title={title}>
-      <span className="meter-label">
+    <div className="meter">
+      <DetailTip className="meter-label" details={details}>
         {Icon && <Icon aria-hidden={true} />}
         {label}
-      </span>
+      </DetailTip>
       <span
         className="meter-bar"
         role="meter"

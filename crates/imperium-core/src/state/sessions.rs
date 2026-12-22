@@ -403,8 +403,10 @@ impl DaemonState {
         }
         // Its background commands end first, and the kills finish before the scratch folder is
         // deleted below: a command still running in it would keep the folder from being removed.
+        // Its agents are stopped first: a subagent goes on without the handle.
         let handle = self.session(id);
         if let Some(session) = &handle {
+            session.stop();
             super::archive::run_blocking(|| session.stop_processes_now());
         }
         self.forget_session(id);

@@ -25,6 +25,8 @@ import {
   shortPath,
   withoutOffer,
   type Caller,
+  newestClaim,
+  runningActions,
 } from "../src/plugins/model.ts";
 
 const listing = (over: Partial<PluginListing>): PluginListing => ({
@@ -314,4 +316,24 @@ test("scope: an environment is named only when the switch or the list is for it"
   assert.deepEqual(calls.at(-1)?.params, {});
   await api.installed();
   assert.deepEqual(calls.at(-1)?.params, { environment: "env1" });
+});
+
+test("only the newest request for the installed list is shown", () => {
+  const claim = newestClaim();
+  const toggled = claim();
+  const scoped = claim();
+  assert.equal(toggled(), false);
+  assert.equal(scoped(), true);
+});
+
+test("an action that ends does not free the controls while another is running", () => {
+  const running = runningActions();
+  const toggle = running.start("uix");
+  const scope = running.start("scope");
+  assert.equal(toggle.finish(), "scope");
+  assert.equal(scope.finish(), null);
+  const first = running.start("*");
+  const second = running.start("*");
+  assert.equal(second.finish(), "*");
+  assert.equal(first.finish(), null);
 });

@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Open Local models | Titlebar "Local models" | Dialog on the Local models page: card "Local models" with switch "Enabled: local models" (off), runtime card "llama.cpp runtime", section "Model folders", model table |
+| 1 | Open Local models | Titlebar "Local models", or "Open Local models" in the Models panel's "Local models" summary (a badge "on" or "off", the count such as "2 models · 1 loaded", and that one button) | Dialog on the Local models page: card "Local models" with switch "Enabled: local models" (off), runtime card "llama.cpp runtime", section "Model folders", model table |
 | 2 | Turn on | Switch "Enabled: local models" | Text "On. Each model below has its own switch too; a model runs only when both are on."; while off the house models list ("House models") shows "off" badges |
 | 3 | Add a folder | "Add folder" in "Model folders" | Native picker (browser preview: text prompt); folder listed as code with "Stop scanning <folder>" (tooltip "Stop scanning this folder (its files stay)"); models appear |
 | 4 | Rescan | "Rescan" (tooltip "Scan the model folders and the download folder again. Turns nothing on.") | "Scanning..." then rows refresh; files left out show in a details group "Left out N item(s) that are not usable chat models" with reasons |
@@ -51,3 +51,6 @@ What changed
 - 2026-12-20 UX-REWORK/shell-1: an off, unusable or hidden model row reads in muted text at full opacity, its state in the "off" badge or problem line, so it passes 4.5:1 on light themes (F-05); row actions wrap inside the dialog (F-08).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: F-08 is partly done: row actions wrap inside the dialog, but the footer still offers Close, Apply and Save side by side (open for shell-2).
 - 2026-12-22 #639: with no default model set and local models on, a notice above the table offers the first model that can run, with "Make default" and "Not now"; once answered it is not shown again. A context that was never read shows "unknown". Not yet walked.
+- 2026-12-22 UIX/5: the Models panel carries a "Local models" summary (state badge, count, one primary action "Open Local models") that opens this page; it fits a 280 px side column. While local models are off, or Imperium Core is not connected, "Add folder" and "Download" on the setup cards are disabled with the reason in words under the button ("Turn on local models first"). Not yet walked.
+- 2026-12-22 UIX/5: until the local models listing is read (start-up, Imperium Core away, a failed read) the summary shows no "on" or "off" badge, only "Not read yet". Not yet walked.
+- 2026-12-22 UIX/5/walk-fix-r2: with no model table the Models panel's empty state and the Local models summary share one element, so a stacked panel too low for the summary leaves it out whole (with UIX/3's rule) and no longer draws its card's top edge. Walked in chromium at 860 px on the two nodes merged.

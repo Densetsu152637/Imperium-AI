@@ -244,8 +244,17 @@ fn command_line(spec: &SpawnSpec<'_>) -> io::Result<Vec<u16>> {
 /// PACKAGES`, so leaving both out refuses it everything, whatever the user's entry grants. The
 /// same list becomes the process's default for what it creates later (`restrict_default_dacl`):
 /// its later threads most of all, which would otherwise be open to the shared AppContainer.
+///
+/// The front and the workers also share an owner, the launcher's user.
+/// Windows lets an object's owner read and change its access list whatever the list says, unless
+/// the list has an entry for `OWNER RIGHTS` (`OW`, S-1-3-4). A process in an AppContainer was
+/// refused that in a test, but Microsoft does not document it, so the entry here leaves an owner
+/// only the reading. The launcher keeps every right through the user's own entry.
 fn owner_only_descriptor() -> io::Result<Descriptor> {
-    Descriptor::from_sddl(&format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?))
+    Descriptor::from_sddl(&format!(
+        "D:P(A;;RC;;;OW)(A;;GA;;;{})(A;;GA;;;SY)",
+        current_user_sid()?
+    ))
 }
 
 /// The handles the process starts with: its three standard handles and the handle list.
@@ -659,7 +668,8 @@ pub(super) fn committed_bytes(process: &OwnedHandle) -> io::Result<usize> {
 
 /// The access rights a confined process must not get on the front's process or threads, by name.
 #[cfg(feature = "test-support")]
-const PROCESS_RIGHTS: [(&str, u32); 10] = {
+const PROCESS_RIGHTS: [(&str, u32); 12] = {
+    use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
     use windows_sys::Win32::System::Threading::{
         PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -676,11 +686,14 @@ const PROCESS_RIGHTS: [(&str, u32); 10] = {
         ("terminate", PROCESS_TERMINATE),
         ("query_limited", PROCESS_QUERY_LIMITED_INFORMATION),
         ("synchronize", PROCESS_SYNCHRONIZE),
+        ("write_dac", WRITE_DAC),
+        ("write_owner", WRITE_OWNER),
     ]
 };
 
 #[cfg(feature = "test-support")]
-const THREAD_RIGHTS: [(&str, u32); 9] = {
+const THREAD_RIGHTS: [(&str, u32); 11] = {
+    use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
     use windows_sys::Win32::System::Threading::{
         THREAD_DIRECT_IMPERSONATION, THREAD_GET_CONTEXT, THREAD_IMPERSONATE,
         THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT, THREAD_SET_INFORMATION,
@@ -696,6 +709,8 @@ const THREAD_RIGHTS: [(&str, u32); 9] = {
         ("terminate", THREAD_TERMINATE),
         ("query_limited", THREAD_QUERY_LIMITED_INFORMATION),
         ("synchronize", THREAD_SYNCHRONIZE),
+        ("write_dac", WRITE_DAC),
+        ("write_owner", WRITE_OWNER),
     ]
 };
 

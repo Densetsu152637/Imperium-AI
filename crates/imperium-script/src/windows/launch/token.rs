@@ -109,8 +109,17 @@ pub(super) fn low_token() -> io::Result<Handle> {
 /// that escaped the interpreter could open another session's worker, take its pipe or write its
 /// memory, and call tools as that session. An AppContainer is checked against the list a second
 /// time, as its own SID and `ALL APPLICATION PACKAGES`, so the user's entry does not let it in.
+///
+/// The workers also share an owner, the daemon's user.
+/// Windows lets an object's owner read and change its access list whatever the list says, unless
+/// the list has an entry for `OWNER RIGHTS` (`OW`, S-1-3-4). A process in an AppContainer was
+/// refused that in a test, but Microsoft does not document it, so the entry here leaves an owner
+/// only the reading. The daemon keeps every right through the user's own entry.
 pub(super) fn owner_only() -> io::Result<Descriptor> {
-    Descriptor::from_sddl(&format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?))
+    Descriptor::from_sddl(&format!(
+        "D:P(A;;RC;;;OW)(A;;GA;;;{})(A;;GA;;;SY)",
+        current_user_sid()?
+    ))
 }
 
 /// Makes the access list of `access` the default of `process`'s token (step 7). Windows gives it
