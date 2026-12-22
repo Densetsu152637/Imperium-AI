@@ -9,7 +9,7 @@ model: string | null, isolation: string,
 /**
  * The notice of [`super::SessionSummary::isolation_notice`]: the session's commands run with
  * the user's own rights because the OS sandbox is not available here. Clients print it as a
- * warning. Added in 0.117.
+ * warning. Added in 0.121.
  */
 isolation_notice?: string, 
 /**

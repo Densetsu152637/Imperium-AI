@@ -14,6 +14,8 @@ imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
 # The cap units commands run in (`caps`).
 imperium-limits = { path = "../imperium-limits" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
+# The throwaway sandbox a headless run's commands run in (`Sandbox::Throwaway`).
+imperium-sandbox = { path = "../imperium-sandbox" }
 # Walks folders for glob and grep the way ripgrep does, honouring .gitignore and .ignore files.
 ignore = "0.4.23"
 regex = "1.13.1"

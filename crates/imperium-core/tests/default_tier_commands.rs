@@ -83,7 +83,7 @@ async fn commands_on_the_default_tier_cannot_write_the_daemons_folders() {
     call(
         &mut connection,
         "system.handshake",
-        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 104}}),
+        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 121}}),
     )
     .await;
     let created = call(

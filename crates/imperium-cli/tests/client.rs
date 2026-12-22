@@ -9,7 +9,7 @@ use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::discovery::DaemonEndpoint;
 use imperium_protocol::methods::{
     EventsSubscribe, EventsSubscribeParams, Peer, Ping, PingParams, SessionCreate,
-    SessionCreateParams, SessionSend, SessionSendParams,
+    SessionCreateParams, SessionMode, SessionSend, SessionSendParams,
 };
 use imperium_protocol::session::{SESSION_EVENT, SessionEvent, SessionEventParams};
 use tokio::net::TcpListener;
@@ -166,6 +166,7 @@ async fn a_topic_choice_stops_and_restores_session_events() {
             environment_id: None,
             project_dir: Some(project.path().to_string_lossy().into_owned()),
             model: None,
+            mode: Some(SessionMode::Chat),
             ..SessionCreateParams::default()
         })
         .await

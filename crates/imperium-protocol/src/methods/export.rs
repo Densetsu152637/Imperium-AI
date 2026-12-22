@@ -204,6 +204,14 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub release_on_idle: Option<bool>,
+    /// The session's mode: `chat` runs the native loop, `code` the harness `harness.select`
+    /// names (else `std:default`; needs `ratio.enabled`). Unset, the default of the
+    /// environment: chat in Home, code in any other environment when `ratio.enabled` allows,
+    /// else chat. A resumed session keeps its recorded mode. With `harness`, the two must
+    /// agree. Added in 0.120.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<SessionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -215,7 +223,7 @@ pub struct SessionCreateResult {
     pub isolation: String,
     /// The notice of [`super::SessionSummary::isolation_notice`]: the session's commands run with
     /// the user's own rights because the OS sandbox is not available here. Clients print it as a
-    /// warning. Added in 0.117.
+    /// warning. Added in 0.121.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub isolation_notice: Option<String>,

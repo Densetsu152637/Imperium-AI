@@ -116,6 +116,7 @@ pub(super) fn summary(session: &Session) -> SessionSummary {
         capped: None,
         reaches_further: false,
         harness: None,
+        mode: None,
     }
 }
 

@@ -92,6 +92,7 @@ impl Session {
                 effort: effort.clone(),
                 bridge: Arc::clone(&bridge),
                 replay: options.replay,
+                report_inbox: options.report_inbox,
                 root_agent: options.root_agent,
                 tool_edits: options.tool_edits,
                 tool_watch: options.tool_watch,

@@ -78,7 +78,7 @@ const openSessionBody = ({ state, actions }: PanelCtx, session: SessionState): R
   const { sessionsRef, prefill, setCompareView } = state.store;
   const { modelTable, localModels, budgets, runtimeInstall, residency } = state.data;
   const { openLocalModels } = state.overlays;
-  const { send, runBuiltin, changeQueued, respond, alwaysAllow, answer, setResumePolicy, resumeNow, stopSession, setModel, setEffort, setPermissionMode } = actions;
+  const { send, runBuiltin, changeQueued, respond, alwaysAllow, answer, setResumePolicy, resumeNow, stopSession, setModel, setEffort, setSessionMode, setPermissionMode } = actions;
   const { setSessionArchived, searchFocus, answerBudget, showAgent, branchFrom, compareModels, selectSession, openMerge } = actions;
   return (
     <SessionPanel
@@ -99,6 +99,7 @@ const openSessionBody = ({ state, actions }: PanelCtx, session: SessionState): R
       onOpenLocalModels={openLocalModels}
       onSetModel={setModel}
       onSetEffort={setEffort}
+      onSetSessionMode={setSessionMode}
       onSetPermissionMode={setPermissionMode}
       client={client}
       onUnarchive={() => setSessionArchived(session.summary.session_id, false)}

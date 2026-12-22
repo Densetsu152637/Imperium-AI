@@ -31,6 +31,7 @@ pub mod ratio;
 #[cfg(feature = "testing")]
 mod read_gate;
 mod replay;
+mod report_inbox;
 mod review;
 mod runtime;
 mod sampling_summary;
@@ -44,6 +45,7 @@ mod scope;
     reason = "the recall and pin stages use what ejection only records"
 )]
 mod scope_eject;
+mod scope_recall;
 #[allow(
     dead_code,
     reason = "the ejection stage uses what this stage only stores"
@@ -78,6 +80,7 @@ pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 #[cfg(feature = "testing")]
 pub use read_gate::ReadGate;
 pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
+pub use report_inbox::{ReportInbox, ReportRead};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
 pub use runtime::ModelRuntime;
 pub use scope_store::{inherit_scopes, scopes_dir};

@@ -2,13 +2,13 @@
 
 Written 2026-12-20 (UX-JOURNEYS/map-1) from the code on `origin/experimental` at `89f6d003e`, under the Imperium Doctrine user-journeys skill rules: one journey per file, `docs/journeys/<area>/<id>-<slug>.md`, ids stable. These journeys describe the UI as it is now, so a navigator agent can walk the running app, judge each step against the expected result, and say whether the UI needs rework. None has been walked yet: every status below is "written, not walked".
 
-Counts: **71 journeys** (68 desktop-app journeys, 3 light CLI journeys), **241 daemon settings** (every row of the registry table `crates/imperium-config/src/registry/table.rs`), **40 app settings** (`apps/desktop/src/settings/settings.ts`), and every other configuration group mapped (CLI-03). Settings unmapped: **0**.
+Counts: **71 journeys** (68 desktop-app journeys, 3 light CLI journeys), **243 daemon settings** (every row of the registry table `crates/imperium-config/src/registry/table.rs`), **40 app settings** (`apps/desktop/src/settings/settings.ts`), and every other configuration group mapped (CLI-03). Settings unmapped: **0**.
 
 ## How to walk
 
 ### Launch the app
 
-Pick the method that fits the journey. User-only settings, stated plainly: only the Tauri window (method A) can change them, because they go through the Tauri shell's own connection. Settings that only the user may change (198 of the 241 daemon keys, plus permissions, API, budgets, runtime installs, connectors, and plugin approvals) go through the Tauri shell's own connection, so they can only be walked in method A.
+Pick the method that fits the journey. User-only settings, stated plainly: only the Tauri window (method A) can change them, because they go through the Tauri shell's own connection. Settings that only the user may change (200 of the 243 daemon keys, plus permissions, API, budgets, runtime installs, connectors, and plugin approvals) go through the Tauri shell's own connection, so they can only be walked in method A.
 
 | Method | Commands | Use for | Limits |
 | --- | --- | --- | --- |
@@ -125,9 +125,9 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ## Coverage
 
-### Daemon settings (registry): 241 keys, each mapped to one journey
+### Daemon settings (registry): 243 keys, each mapped to one journey
 
-Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 1, SET-05: 16, SET-06: 24, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
+Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 24, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
 | Daemon setting key | Settings pane | Journey |
 | --- | --- | --- |
@@ -250,6 +250,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `memory.session_search_scope` | Memory | SET-09 |
 | `memory.embedding_model` | Memory | SET-09 |
 | `policy.personality` | Personality | SET-04 |
+| `policy.voice_strength` | Voice strength | SET-04 |
 | `workflow.enabled` | Workflow | SET-10 |
 | `workflow.packs` | Workflow | SET-10 |
 | `workflow.default_pack` | Workflow | SET-10 |
@@ -429,7 +430,7 @@ Found while reading the code; none has been seen in the running app. Each says w
 
 | Id | Where | What looks wrong | Confirm by |
 | --- | --- | --- | --- |
-| S-01 | `apps/desktop/src/daemon/userCall.ts`, used by `SettingsWindow`, `PermissionsSection`, `ApiSection`, `BudgetsEditor`, `RuntimeCard`, connectors, plugins | `userCaller.call` calls the Tauri `invoke` directly, with no browser fallback, although the file's header says a browser preview makes these calls as ordinary ones (that is `callAsUser`, which only some screens use). In method B every user-only setting (198 of 241 keys), permission save, API change, budget save, runtime install and connector edit would fail with a bridge error. When attached to a non-local daemon the app also refuses them by design, with an unseen message | Change `Port`, a permission rule and a budget in method B and A; record the error text |
+| S-01 | `apps/desktop/src/daemon/userCall.ts`, used by `SettingsWindow`, `PermissionsSection`, `ApiSection`, `BudgetsEditor`, `RuntimeCard`, connectors, plugins | `userCaller.call` calls the Tauri `invoke` directly, with no browser fallback, although the file's header says a browser preview makes these calls as ordinary ones (that is `callAsUser`, which only some screens use). In method B every user-only setting (200 of 243 keys), permission save, API change, budget save, runtime install and connector edit would fail with a bridge error. When attached to a non-local daemon the app also refuses them by design, with an unseen message | Change `Port`, a permission rule and a budget in method B and A; record the error text |
 | S-02 | `ConfigRow`, `SettingsWindow.setConfigValue` | After a failed save the typed text stays in the field and the only cue is a danger notice at the top of the window, possibly scrolled out of view; the row does not revert | Enter an invalid path in a long pane and scroll |
 | S-03 | `panels/Composer.tsx` send button tooltip | The tooltip always says "(Enter)" even when Settings -> Chat "Send with" is Ctrl+Enter | Set Ctrl+Enter and hover Send |
 | S-04 | `panels/Composer.tsx` mic button | The microphone button is always drawn, even with no speech-to-text configured (`voice.transcription`), so first use ends in an error strip | Fresh install, click the mic |

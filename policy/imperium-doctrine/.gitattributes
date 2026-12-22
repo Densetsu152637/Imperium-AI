@@ -1,2 +1,11 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Docs, scripts and data files are always LF in the working tree, so the byte and character budgets that
+# check-docs measures do not depend on core.autocrlf.
+*.md text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf

@@ -94,7 +94,7 @@ async fn a_worktree_session_commits_on_the_default_tier() {
     call(
         &mut connection,
         "system.handshake",
-        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 104}}),
+        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 121}}),
     )
     .await;
     let env = call(

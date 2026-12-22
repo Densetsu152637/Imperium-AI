@@ -51,7 +51,7 @@ fn connect(state: &Arc<DaemonState>) -> Connection {
     call(
         &mut connection,
         "system.handshake",
-        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 104}}),
+        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 121}}),
     );
     connection
 }

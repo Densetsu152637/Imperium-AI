@@ -1,6 +1,6 @@
 // The Ratio profiles a new session can run (PROFILE-PICK): which of the packages the daemon's
-// `harnesses.list` reports may be picked, which one the picker starts on (the user's
-// `harness.select`), what `session.create` is sent, and how the active profile of a session is
+// `harnesses.list` reports may be picked, which one the picker starts on (by the environment's
+// default mode and the user's `harness.select`), what `session.create` is sent, and how the active profile of a session is
 // named. Everything here is pure; the picker (panels/ProfileSelect.tsx) and session creation
 // (sessions/createWithProfile.ts) use it.
 
@@ -87,30 +87,44 @@ export const profileChoices = (list: HarnessesListResult): ProfileChoices =>
   list.enabled ? { kind: "ready", select: list.select, options: profileOptions(list) } : { kind: "off" };
 
 /** The option `harness.select` names, if the picker offers it. */
-export const defaultOption = (choices: ProfileChoices): ProfileOption | null =>
+const defaultOption = (choices: ProfileChoices): ProfileOption | null =>
   choices.kind === "ready" ? (choices.options.find((option) => option.aliases.includes(choices.select.trim())) ?? null) : null;
 
+/** The harness code mode runs when `harness.select` names none. */
+const CODE_DEFAULT = "std:default";
+
 /**
- * The value the picker shows, which is also the `harness` the session is created with: the user's
- * pick for this session if it is still offered, else `harness.select`, else `native` (a default
- * that cannot be picked is reported beside the picker). Null while Ratio is off, the daemon has no
- * profiles or the list has not loaded: no `harness` is sent, and the daemon applies
- * `harness.select` itself.
+ * The option an untouched picker's session runs, by the environment's default mode: the native
+ * loop in Home (chat); in a custom environment (code) a non-native `harness.select`, else
+ * `std:default`. Null when that one is not offered: the daemon then starts the native loop.
  */
-export const shownProfile = (choices: ProfileChoices, picked: string | null): string | null => {
+export const untouchedOption = (choices: ProfileChoices, home: boolean): ProfileOption | null => {
+  if (choices.kind !== "ready") return null;
+  const select = choices.select.trim();
+  const code = select === "" || select === NATIVE ? CODE_DEFAULT : select;
+  const wanted = home ? NATIVE : code;
+  return choices.options.find((option) => option.aliases.includes(wanted)) ?? null;
+};
+
+/**
+ * The value the picker shows: the user's pick for this session if it is still offered, else what
+ * the daemon starts when nothing is named ([`untouchedOption`]), else `native`. Null while Ratio
+ * is off, the daemon has no profiles or the list has not loaded.
+ */
+export const shownProfile = (choices: ProfileChoices, picked: string | null, home: boolean): string | null => {
   if (choices.kind !== "ready") return null;
   const offered = picked !== null && choices.options.some((option) => option.value === picked);
-  return offered ? picked : (defaultOption(choices)?.value ?? NATIVE);
+  return offered ? picked : (untouchedOption(choices, home)?.value ?? NATIVE);
 };
 
 /**
  * The `harness` a new session is created with: the shown profile once the user picked one for
- * this session, else none. An untouched picker sends nothing, so the daemon applies
- * `harness.select` itself and, when that cannot run (an environment turned Ratio off, a profile
+ * this session, else none. An untouched picker sends nothing, so the daemon applies the
+ * environment's default itself and, when that cannot run (an environment turned Ratio off, a profile
  * that no longer resolves), starts the native loop with its own notice instead of refusing.
  */
-export const harnessToSend = (choices: ProfileChoices, picked: string | null): string | null =>
-  picked === null ? null : shownProfile(choices, picked);
+export const harnessToSend = (choices: ProfileChoices, picked: string | null, home: boolean): string | null =>
+  picked === null ? null : shownProfile(choices, picked, home);
 
 /** Whether the user's `harness.select` names something the picker does not offer (a package without `@turn`, a path). */
 export const defaultUnavailable = (choices: ProfileChoices): boolean =>

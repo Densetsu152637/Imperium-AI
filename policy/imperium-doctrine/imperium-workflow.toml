@@ -1,0 +1,26 @@
+iwc = "1.2"
+name = "imperium-doctrine"
+entry = "AGENTS.md"
+skills_prefix = "doctrine"
+
+[hosts]
+claude-code = "CLAUDE.md"
+imperium = "IMPERIUM.md"
+
+[roles]
+root = ["workflows/AGENTS.root.md"]
+leaf = ["workflows/AGENTS.leaf.md"]
+
+[local_paths]
+"worktrees.md" = "worktrees.custom_path"
+
+[ratio.packages]
+wf_support = "ratio/wf_support/main.ratio"
+"implement-node" = "orchestrations/implement-node/main.ratio"
+"innovate" = "orchestrations/innovate/main.ratio"
+"migrate" = "orchestrations/migrate/main.ratio"
+"research" = "orchestrations/research/main.ratio"
+"review-changes" = "orchestrations/review-changes/main.ratio"
+"swarm-review" = "orchestrations/swarm-review/main.ratio"
+"swarm-roadmap" = "orchestrations/swarm-roadmap/main.ratio"
+"triage-ci" = "orchestrations/triage-ci/main.ratio"

@@ -9,7 +9,7 @@ import { askAgent, cancelAgent, changeAgentQueued, keepAgent, resumeAgent, sendT
 import { alwaysAllow, answer, respond } from "./answers";
 import { branchFrom, compareModels, keepBranch, openMerge, runMerge } from "./branching";
 import type { Merging, SearchFocus, SessionCtx } from "./context";
-import { control, renameSession, resumeNow, setEffort, setModel, setPermissionMode, setResumePolicy, setSessionArchived, setSessionPinned, stopSession } from "./controls";
+import { control, renameSession, resumeNow, setEffort, setModel, setPermissionMode, setResumePolicy, setSessionArchived, setSessionMode, setSessionPinned, stopSession } from "./controls";
 import { createSession, eraseAsked, exportSessionTranscript, openSearchHit, openWorktree, selectSession } from "./lifecycle";
 import { answerBudget, changeQueued, runBuiltin, send } from "./messaging";
 
@@ -49,6 +49,7 @@ const controlActions = (ctx: SessionCtx) => ({
   stopSession: stopSession(ctx),
   setModel: setModel(ctx),
   setEffort: setEffort(ctx),
+  setSessionMode: setSessionMode(ctx),
   setPermissionMode: setPermissionMode(ctx),
 });
 

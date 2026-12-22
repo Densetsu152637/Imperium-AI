@@ -1,0 +1,73 @@
+{
+  "args": {
+    "plan": "roadmap.md",
+    "worktree": "F:/Git-Worktrees/example/roadmap",
+    "repo": "roadmap",
+    "rowFormat": "| ID | Status | Depends on | Owner | Paths | PR |",
+    "changelog": "changelog.d/roadmap-sync.md"
+  },
+  "agents": {
+    "facts:roadmap": {
+      "table": {
+        "columns": ["ID", "Status", "Depends on", "Owner", "Paths", "PR"],
+        "rows": [
+          { "id": "N1", "status": "done", "deps": [], "pr": "#10", "prRepo": "roadmap" },
+          { "id": "N2", "status": "in progress", "deps": ["N1"], "pr": "#12", "prRepo": "roadmap" },
+          { "id": "N3", "status": "pending", "deps": ["N2"], "pr": "#15", "prRepo": "roadmap" },
+          { "id": "N4", "status": "pending", "deps": ["N3"], "pr": "", "prRepo": "roadmap" },
+          { "id": "N5", "status": "pending", "deps": ["N9"], "pr": "", "prRepo": "roadmap" },
+          { "id": "N6", "status": "pending", "deps": ["N2"], "pr": "", "prRepo": "roadmap" }
+        ],
+        "crlf": true,
+        "revisionLine": "Revision r1",
+        "countsLine": "Counts: 4 total (done 1, in progress 1, pending 2)",
+        "declaredCounts": [
+          { "status": "total", "count": 4 },
+          { "status": "done", "count": 1 },
+          { "status": "in progress", "count": 1 },
+          { "status": "pending", "count": 2 }
+        ],
+        "snapshotReady": ["N4", "N6"]
+      },
+      "prs": [
+        { "repo": "roadmap", "number": 10, "state": "MERGED", "draft": false, "headRef": "node/n1", "headOid": "1111111" },
+        { "repo": "roadmap", "number": 12, "state": "MERGED", "draft": false, "headRef": "node/n2", "headOid": "2222222" },
+        { "repo": "roadmap", "number": 15, "state": "OPEN", "draft": true, "headRef": "node/n3", "headOid": "3333333" }
+      ]
+    },
+    "edit": {
+      "changed": ["roadmap.md", "changelog.d/roadmap-sync.md"],
+      "changelogLine": "Roadmap sync: flipped N2 to done and N3 to in progress; added no rows.",
+      "skipped": []
+    },
+    "verify": {
+      "head": "4444444",
+      "files": ["roadmap.md", "changelog.d/roadmap-sync.md"],
+      "verdict": "pass",
+      "violations": [],
+      "reason": "Every flip has its PR fact, the counts match and the changelog line lists the flipped rows."
+    },
+    "refute": {
+      "head": "4444444",
+      "files": ["roadmap.md", "changelog.d/roadmap-sync.md"],
+      "verdict": "pass",
+      "violations": [],
+      "reason": "No flip lacks its PR fact and no other line changed."
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "facts-failed": {
+      "tier": 1,
+      "agents": { "facts:roadmap": null },
+      "expect": {
+        "labels": ["facts:roadmap"],
+        "return": {
+          "status": "failed",
+          "reason": "the facts stage failed for the plan repo",
+          "remaining": ["facts:roadmap"]
+        }
+      }
+    }
+  }
+}
