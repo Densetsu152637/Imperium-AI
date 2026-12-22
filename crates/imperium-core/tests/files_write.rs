@@ -41,14 +41,21 @@ fn folder() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn fixture() -> Fixture {
+    fixture_with("")
+}
+
+/// [`fixture`] with more of the user's configuration.
+fn fixture_with(config: &str) -> Fixture {
     let settings = imperium_config::Config::from_layers([
         imperium_config::Layer::defaults(),
         imperium_config::Layer::new(
             imperium_config::Source::User("test".into()),
-            "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"http://127.0.0.1:9/v1\"\n\
-             [workflow]\nenabled = false"
-                .parse()
-                .unwrap(),
+            format!(
+                "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\n\
+                 base_url = \"http://127.0.0.1:9/v1\"\n[workflow]\nenabled = false\n{config}"
+            )
+            .parse()
+            .unwrap(),
         ),
     ])
     .settings()
@@ -1430,6 +1437,48 @@ async fn each_refusal_has_its_code_and_data() {
     assert!(matches!(saved, Outcome::Result(_)), "{saved:?}");
     assert_eq!(f.bytes("coded.txt"), b"x");
     assert_eq!(*gate.1.lock().unwrap(), 1, "asked once per connection");
+}
+
+/// With `files.write_enabled` off the app itself saves nothing, whatever it confirms, and the
+/// reads say so before anyone types.
+#[tokio::test]
+async fn no_save_is_taken_while_the_setting_is_off() {
+    let f = fixture_with("[files]\nwrite_enabled = false\n");
+    f.put("off.txt", "one\n");
+    f.put(".env", "KEY=1\n");
+    for path in ["off.txt", ".env"] {
+        let read = read_in(&f.daemon, &f.session, 0, path).await;
+        assert_eq!(
+            read.text.as_deref().map(str::len),
+            Some(f.bytes(path).len())
+        );
+        assert!(!read.writable, "{path}");
+        assert!(read.write_refusal.unwrap().contains("files.write_enabled"));
+        assert_eq!(read.needs, None, "{path}: no confirmation would help");
+    }
+    let gate = Arc::new(Gate(Ok(()), Mutex::new(0)));
+    let connection = Connection::new(Arc::clone(&f.daemon)).with_terminal_gate(gate);
+    let mut app = connect(connection).await;
+    let confirmed = FilesWriteParams {
+        confirmed: vec![FileNeeds::Secret, FileNeeds::Harness],
+        ..f.params(".env", Some(f.base(".env").await), "x")
+    };
+    for params in [
+        f.params("off.txt", Some(f.base("off.txt").await), "x"),
+        f.params("new.txt", None, "x"),
+        confirmed,
+    ] {
+        let path = params.path.clone();
+        let params = serde_json::to_value(params).unwrap();
+        let (code, message, data) = error(call(&mut app, "files.write", params).await);
+        assert_eq!((code, data), (FORBIDDEN, None), "{path}");
+        assert!(message.contains("files.write_enabled"), "{message}");
+    }
+    assert_eq!(f.bytes("off.txt"), b"one\n");
+    assert_eq!(f.bytes(".env"), b"KEY=1\n");
+    assert!(!f.project.join("new.txt").exists());
+    // An agent may not turn it on or off.
+    assert!(imperium_policy::settings::user_only("files.write_enabled"));
 }
 
 /// Whoever the desktop gate turns away saves nothing: a client on loopback TCP, a process that

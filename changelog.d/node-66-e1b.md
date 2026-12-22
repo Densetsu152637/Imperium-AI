@@ -7,3 +7,7 @@ section: Added
   session's folders, and for files in git folders or the daemon's own folders; secret files and files
   that change what agents run need the user's confirmation. Linux replaces the file whole; Windows
   and macOS write it in place, and the save's note says so.
+- `files.write_enabled` (on by default, your own `config.toml` only) turns saving from the desktop app
+  off; files are then shown read-only.
+- A release daemon answers terminals and saves only to a release build of the desktop app, not to a
+  development build beside it.

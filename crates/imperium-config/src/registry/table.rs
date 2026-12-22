@@ -255,5 +255,6 @@ pub static SETTINGS: &[SettingDef] = &[
     def("attachments.describe_max_chars", "Description budget (characters)", Integer, "Most characters of image descriptions one message may carry in all."),
     live(def("terminal.enabled", "Terminals", Bool, "Let the desktop app open terminals in a session's working folder. Off refuses new terminals. Only this file is read for it, never a project's.")),
     live(def("terminal.shell", "Terminal shell", StringList, "The shell terminals run, as the program and its arguments. Empty: your account's login shell on macOS and Linux (when /etc/shells lists it), PowerShell on Windows. A bare name is looked up on PATH, skipping relative folders and the session's own folders. Only this file is read for it, never a project's.")),
+    live(def("files.write_enabled", "Save files from the editor", Bool, "Let the desktop app's editor save files in a session's folders. Off refuses every save and shows files read-only. Only this file is read for it, never a project's.")),
     live(def("sessions.attachment_max_mib", "Largest attachment (MiB)", Integer, "The largest file that can be attached to a message. Files pasted or dropped from outside the session's folders are copied into its attachments folder; uploads from the app travel over its connection to imperium-core, which takes about 12 MiB at most.")),
 ];

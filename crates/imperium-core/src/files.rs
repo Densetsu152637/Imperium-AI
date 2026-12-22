@@ -116,6 +116,9 @@ pub enum FilesError {
     /// A save that could never be written: too much text, an encoding the editor does not save.
     #[error("{0}")]
     BadSave(String),
+    /// `files.write_enabled` is off.
+    #[error("{}", SAVES_OFF)]
+    SavesOff,
     /// A guarded file, whatever the user confirms.
     #[error("{0}")]
     Refused(String),
@@ -126,6 +129,9 @@ pub enum FilesError {
     #[error("the file is being changed or held by something else; nothing was saved, try again")]
     Busy,
 }
+
+/// Why nothing is saved, and files are read as not writable, while `files.write_enabled` is off.
+const SAVES_OFF: &str = "saving files is turned off (files.write_enabled)";
 
 fn conflict_text(now: &FilesWriteConflict) -> &'static str {
     if now.deleted {
@@ -660,11 +666,16 @@ impl DaemonState {
                 })
             }
         };
-        let (content, rerecorded) = tokio::task::spawn_blocking(work)
+        let (mut content, rerecorded) = tokio::task::spawn_blocking(work)
             .await
             .map_err(|error| FilesError::Join(error.to_string()))??;
         if rerecorded {
             self.record_root_ids(&files.id, &files.records());
+        }
+        if content.writable && !self.settings().files.write_enabled {
+            content.writable = false;
+            content.write_refusal = Some(SAVES_OFF.to_owned());
+            content.needs = None;
         }
         Ok(content)
     }

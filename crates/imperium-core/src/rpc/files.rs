@@ -9,8 +9,9 @@
 //! offered to agents as a tool.
 //!
 //! `files.write` has the narrower gate of `terminal.*` ([`Connection::terminal_admitted`]): the
-//! installed desktop app run by a person, asked once per connection, and nobody on a server. It
-//! runs before the params are read.
+//! installed desktop app run by a person (a release build, for a release daemon), asked once per
+//! connection, and nobody on a server. It runs before the params are read. `files.write_enabled`
+//! turns saving off for the app too.
 
 use imperium_protocol::methods::{
     FILE_BUSY, FILE_CONFLICT, FileContent, FilesBaseline, FilesBaselineParams, FilesBaselineResult,
@@ -43,7 +44,7 @@ fn files_error(error: FilesError) -> ErrorObject {
         | FilesError::TooMany(_)
         | FilesError::BadSave(_)
         | FilesError::Open(_) => codes::INVALID_PARAMS,
-        FilesError::Refused(_) | FilesError::Needs(_) => codes::FORBIDDEN,
+        FilesError::SavesOff | FilesError::Refused(_) | FilesError::Needs(_) => codes::FORBIDDEN,
         FilesError::Conflict(_) => FILE_CONFLICT,
         FilesError::Busy => FILE_BUSY,
     };

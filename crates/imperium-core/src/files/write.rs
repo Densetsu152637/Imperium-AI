@@ -64,12 +64,15 @@ impl DaemonState {
     ///
     /// # Errors
     /// [`FilesError::Conflict`] when it is not, [`FilesError::Refused`] or [`FilesError::Needs`]
-    /// for a guarded file, [`FilesError::Busy`] when something else held it for too long. Nothing
-    /// was written then.
+    /// for a guarded file, [`FilesError::Busy`] when something else held it for too long,
+    /// [`FilesError::SavesOff`] while `files.write_enabled` is off. Nothing was written then.
     pub async fn files_write(
         &self,
         params: FilesWriteParams,
     ) -> Result<FilesWriteResult, FilesError> {
+        if !self.settings().files.write_enabled {
+            return Err(FilesError::SavesOff);
+        }
         let files = self.session_files(&params.session_id)?;
         let root = params.root;
         let save = Arc::new(Save::checked(params)?);
