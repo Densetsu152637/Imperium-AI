@@ -1869,7 +1869,7 @@ any other) started by the project agent or directly by the event.
 
 ```toml
 [[github.watch]]
-repo = "Densetsu152637/Imperium-AI"
+repo = "Densetsu152637/Imperium-App"
 branches = ["main"]                 # workflow failures on these branches
 pull_requests = "mine"              # mine | labelled | all
 issues = { labels = ["auto-triage"] }

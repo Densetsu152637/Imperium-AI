@@ -10,8 +10,9 @@
 #      request into BASE_REF was merged as this commit, and that pull request's `CI gate` on its
 #      head completed with success. Every commit on experimental is a pull request merged after
 #      its gate passed.
-# Only `CI gate` and `CI gate (experimental)` count, so an informational check cannot force a full run. A gate that completed
-# with any other conclusion than success or cancelled answers `false`, even beside a passed one.
+# Only `CI gate` and `CI gate (experimental)` count. Staging pushes use `CI gate (staging)`.
+# A gate that completed with any other conclusion than success, skipped or cancelled answers
+# `false`, even beside a passed one.
 # Anything else, including an API error, a missing token or input, a pull request gate that was
 # cancelled or still runs, or no single matching pull request, prints `false`, so the full checks
 # run. Never fails: the answer is the output.
@@ -28,7 +29,8 @@ repo=''
 gates() {
   local name
   for name in 'CI%20gate' 'CI%20gate%20%28experimental%29'; do
-    "$gh_bin" api --paginate "repos/$repo/commits/$1/check-runs?check_name=$name&per_page=100"       --jq '.check_runs[] | "\(.status) \(.conclusion)"' || return 1
+    "$gh_bin" api --paginate "repos/$repo/commits/$1/check-runs?check_name=$name&per_page=100" \
+      --jq '.check_runs[] | select(.name == "CI gate" or .name == "CI gate (experimental)") | "\(.status) \(.conclusion)"' || return 1
   done
 }
 
