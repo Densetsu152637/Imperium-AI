@@ -86,29 +86,61 @@ pub(crate) fn holds_control(value: &Value) -> bool {
 /// digit: `if x:` with an indented line after it is a script.
 fn splits_a_windows_path(command: &str) -> bool {
     let chars: Vec<char> = command.chars().collect();
-    let mut token = 0;
+    let mut line = 0;
     for (index, &c) in chars.iter().enumerate() {
         if c.is_control() {
             let runs_on = chars.get(index + 1).is_some_and(|c| c.is_alphanumeric());
-            if (c != '\n' || runs_on) && ends_in_a_drive_path(&chars[token..index]) {
+            if (c != '\n' || runs_on) && ends_in_a_drive_path(&chars[line..index]) {
                 return true;
             }
-        }
-        if c.is_control() || c.is_whitespace() {
-            token = index + 1;
+            line = index + 1;
         }
     }
     false
 }
 
-/// Whether `token` holds a drive that runs to its end: `D:`, `D:\Git`, `--out="D:\Git`.
-fn ends_in_a_drive_path(token: &[char]) -> bool {
-    token.windows(2).enumerate().any(|(at, pair)| {
-        pair[0].is_ascii_alphabetic()
-            && pair[1] == ':'
-            && (at == 0 || !token[at - 1].is_alphanumeric())
-            && token.get(at + 2).is_none_or(|c| *c == '\\')
-    })
+/// Whether a drive path runs to the end of `line`: `D:`, `D:\Git`, `--out="D:\My Files`. As `sh`
+/// reads it, a space ends the path unless it is quoted or follows a backslash. A quote opened on
+/// an earlier line is not known here.
+fn ends_in_a_drive_path(line: &[char]) -> bool {
+    let mut quote: Option<char> = None;
+    // Whether a path is being read, and the quote that ends it (none: an unquoted path).
+    let mut open = false;
+    let mut end: Option<char> = None;
+    for (at, &c) in line.iter().enumerate() {
+        let before = at.checked_sub(1).map(|i| line[i]);
+        let escaped = before == Some('\\');
+        if open {
+            open = match end {
+                Some(q) => c != q || (q == '"' && escaped),
+                None => escaped || !(c.is_whitespace() || "\"'`;|&<>()".contains(c)),
+            };
+        }
+        match quote {
+            Some(q) if c == q && !(q == '"' && escaped) => quote = None,
+            // Not the apostrophe of a word (`it's`).
+            None if matches!(c, '"' | '\'')
+                && !escaped
+                && !before.is_some_and(char::is_alphanumeric) =>
+            {
+                quote = Some(c);
+            }
+            _ => {}
+        }
+        let two_before = at.checked_sub(2).map(|i| line[i]);
+        let drive = c == ':'
+            && before.is_some_and(|letter| letter.is_ascii_alphabetic())
+            && !two_before.is_some_and(char::is_alphanumeric)
+            && line.get(at + 1).is_none_or(|next| *next == '\\');
+        if drive && !open {
+            open = true;
+            end = match two_before {
+                Some(q @ ('"' | '\'')) => Some(q),
+                _ => quote,
+            };
+        }
+    }
+    open
 }
 
 fn refusal(what: &str, text: &str, advice: &str) -> ToolError {
@@ -180,6 +212,31 @@ mod tests {
             "grep foo \\\n  bar",
             "curl http://host\nls",
             r"ls D:\new",
+        ] {
+            assert_eq!(check_for(Shell::Posix, command), Ok(()), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_or_escaped_space_stays_in_the_path() {
+        for c in CONTROLS {
+            for start in [
+                "echo \"D:\\My Files",
+                "echo 'D:\\My Files",
+                r"echo D:\My\ Files",
+                "echo \"D:\\Ann's Files\\a",
+                "sh -c 'echo \"D:\\My Files",
+                "sh -c \"echo D:\\My Files",
+            ] {
+                let command = format!("{start}{c}ew");
+                assert!(check_for(Shell::Posix, &command).is_err(), "{command:?}");
+            }
+        }
+        for command in [
+            "echo \"one two\"\necho 'three four'\necho it's\necho five",
+            "ls \"D:\\My Files\"\nls 'D:\\My Files'\nls D:\\My\\ Files; ls\necho done",
+            "echo D:\\Git and more\necho done",
+            "echo \"\n  D:\\Git\n  \"\necho done",
         ] {
             assert_eq!(check_for(Shell::Posix, command), Ok(()), "{command:?}");
         }
