@@ -5,12 +5,12 @@
   "tiers": [1, 2, 3],
   "phases": ["Facts", "Classify", "Route"],
   "roles": {
-    "explorer": { "profile": "doctrine:explorer", "phases": ["Facts"] },
-    "critic": { "profile": "doctrine:critic", "phases": ["Route"] }
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Facts"] }
   },
   "args": {
     "type": "object",
     "properties": {
+      "triageRecords": { "type": "object" },
       "repos": {
         "type": "array",
         "items": {
@@ -57,6 +57,7 @@
   "returns": {
     "type": "object",
     "properties": {
+      "triageHandoffs": { "type": "array", "items": { "type": "object" } },
       "prs": {
         "type": "array",
         "items": {
@@ -99,9 +100,9 @@
     "required": ["prs", "chains", "closeCandidates", "ownerDecisions", "unverified", "verified", "pushed"]
   },
   "tierRules": {
-    "1": "Inspect one repository. If checks fail, tier 1 of triage-ci adds one agent. Skip dependency verdicts.",
-    "2": "Inspect all repositories and run one tier 2 triage for failures. In deps mode judge each bump.",
-    "3": "Also refute close and merge verdicts."
+    "1": "Inspect one repository. If checks fail, partitioned triage-ci submits a PR handoff. Skip dependency verdicts.",
+    "2": "Inspect all repositories and run one tier 2 triage for failures. Dependency verdicts use the recorded critic.",
+    "3": "Require root to corroborate recorded close and merge verdicts."
   },
   "maxAgents": { "1": 2 },
   "childBudget": { "triage-ci": "tier" },

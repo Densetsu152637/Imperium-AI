@@ -42,7 +42,7 @@ test("a valid file is parsed by the preset rules into a shape", async () => {
   assert.equal(result.kind, "found");
   if (result.kind === "found") {
     assert.equal(result.name, "Team");
-    assert.deepEqual(result.shape, { ...REPO, hidden: [...REPO.hidden, "files"] });
+    assert.deepEqual(result.shape, { ...REPO, hidden: [...REPO.hidden, "files", "terminal"] });
   }
 });
 
@@ -68,7 +68,7 @@ test("a repository file cannot hide the approvals panel, but may hide others", a
   const hiding = { ...REPO, hidden: ["usage", "approvals", "telemetry"] };
   const result = await readProjectLayout(caller(text(presetText(makePreset(hiding, "Team")))), "s1");
   assert.equal(result.kind, "found");
-  if (result.kind === "found") assert.deepEqual(result.shape.hidden, ["usage", "telemetry", "files"]);
+  if (result.kind === "found") assert.deepEqual(result.shape.hidden, ["usage", "telemetry", "files", "terminal"]);
 });
 
 test("the open session is used when it belongs to the environment, else the latest of it", () => {

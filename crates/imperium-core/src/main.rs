@@ -1,7 +1,8 @@
 use std::fs::{File, TryLockError};
-use std::io::IsTerminal;
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -21,6 +22,94 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const IDLE_GRACE: Duration = Duration::from_secs(10);
 /// How long shutdown waits for sessions' background commands to be killed.
 const BACKGROUND_STOP_WAIT: Duration = Duration::from_secs(5);
+/// Set by a client that sends the daemon's stderr into a file, to that file's path: when it is
+/// this daemon's log, a line is not written to both.
+const STDERR_LOG_ENV: &str = "IMPERIUM_STDERR_LOG";
+/// How large the log may grow before a start moves it aside (one earlier file is kept).
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Where the daemon's log goes: stderr and `<data>/imperium-core.log`, which the daemon writes
+/// itself so that it has one however it was started.
+#[derive(Debug, Default)]
+struct DaemonLog {
+    path: Option<PathBuf>,
+    file: Mutex<Option<File>>,
+    stderr_is_file: bool,
+}
+
+impl DaemonLog {
+    /// Opens the log in `paths`' data folder; without one the daemon logs to stderr only.
+    fn open(path: PathBuf, stderr_is_file: bool) -> std::io::Result<Self> {
+        let file = append_to(&path)?;
+        Ok(DaemonLog {
+            path: Some(path),
+            file: Mutex::new(Some(file)),
+            stderr_is_file,
+        })
+    }
+
+    /// Starts a new file when this one is large. Only for the daemon that holds the
+    /// single-instance lock; a client that redirects stderr here has rotated it already.
+    fn rotate(&self) -> std::io::Result<()> {
+        let Some(path) = self.path.as_ref().filter(|_| !self.stderr_is_file) else {
+            return Ok(());
+        };
+        if std::fs::metadata(path)?.len() <= MAX_LOG_BYTES {
+            return Ok(());
+        }
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        std::fs::rename(path, path.with_extension("log.old"))?;
+        *file = Some(append_to(path)?);
+        Ok(())
+    }
+}
+
+fn append_to(path: &std::path::Path) -> std::io::Result<File> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    File::options().create(true).append(true).open(path)
+}
+
+/// One writer on a [`DaemonLog`].
+struct LogWriter(Arc<DaemonLog>);
+
+impl Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut file = self.0.file.lock().unwrap_or_else(PoisonError::into_inner);
+        // A closed stderr must not keep the line out of the file.
+        let stderr = if self.0.stderr_is_file && file.is_some() {
+            Ok(())
+        } else {
+            std::io::stderr().write_all(bytes)
+        };
+        match file.as_mut() {
+            Some(file) => file.write_all(bytes)?,
+            None => stderr?,
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The log of this daemon's home, or stderr alone (with the reason) when it cannot be opened.
+fn open_log() -> (Arc<DaemonLog>, Option<String>) {
+    let opened = Paths::from_env()
+        .map_err(|error| error.to_string())
+        .and_then(|paths| {
+            let path = paths.data_dir().join("imperium-core.log");
+            let stderr_is_file =
+                std::env::var_os(STDERR_LOG_ENV).is_some_and(|file| path.as_os_str() == file);
+            DaemonLog::open(path, stderr_is_file).map_err(|error| error.to_string())
+        });
+    match opened {
+        Ok(log) => (Arc::new(log), None),
+        Err(error) => (Arc::default(), Some(error)),
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     if std::env::args()
@@ -44,14 +133,23 @@ fn main() -> anyhow::Result<()> {
     imperium_core::run_pty_supervisor_if_asked();
     imperium_core::run_limit_if_asked();
     imperium_core::run_runtime_promote_if_asked();
+    let (log, log_error) = open_log();
+    let writer = Arc::clone(&log);
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("IMPERIUM_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
         )
-        .with_ansi(std::io::stderr().is_terminal())
+        // The same text goes to the file, which takes no terminal colours.
+        .with_ansi(false)
         // Every Imperium Cloud key is masked in the log, whoever logged it.
-        .with_writer(imperium_core::Redacting(std::io::stderr))
+        .with_writer(imperium_core::Redacting(move || {
+            LogWriter(Arc::clone(&writer))
+        }))
         .init();
+    imperium_core::log_panics();
+    if let Some(error) = log_error {
+        tracing::warn!(%error, "could not open the log file; logging to stderr only");
+    }
     // One worker per core (Tokio's default): every agent is a task, so busy agents spread
     // across cores while idle ones cost nothing (see docs/02-architecture.md).
     tokio::runtime::Builder::new_multi_thread()
@@ -59,10 +157,11 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("could not start the I/O runtime")?
-        .block_on(run())
+        .block_on(run(&log))
+        .inspect_err(|error| tracing::error!("imperium-core stopped with an error: {error:#}"))
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run(log: &DaemonLog) -> anyhow::Result<()> {
     let idle_grace = exit_when_idle(std::env::args().skip(1))?;
     let paths = Paths::from_env()?;
     // Once: writes `models.local.enabled` explicitly (on for a setup that had local models, else
@@ -90,6 +189,15 @@ async fn run() -> anyhow::Result<()> {
     std::fs::create_dir_all(paths.data_dir())
         .with_context(|| format!("could not create {}", paths.data_dir().display()))?;
     let _lock = acquire_single_instance_lock(&paths)?;
+    if let Err(error) = log.rotate() {
+        tracing::warn!(%error, "could not start a new log file");
+    }
+    // Says so when the last run crashed or was killed.
+    let marker = imperium_core::RunMarker::begin(paths.data_dir())
+        .inspect_err(
+            |error| tracing::warn!(%error, "a crash or kill of this run will not be reported"),
+        )
+        .ok();
     if let Some(limits) = imperium_core::limits::LimitsState::start(&paths, limits_outcome) {
         imperium_core::limits::install(limits);
     }
@@ -333,6 +441,11 @@ async fn run() -> anyhow::Result<()> {
     match tokio::time::timeout(SHUTDOWN_GRACE, both).await {
         Ok(result) => result?,
         Err(_) => tracing::warn!("connections still open after the grace period; exiting"),
+    }
+    if let Some(marker) = marker
+        && let Err(error) = marker.finish()
+    {
+        tracing::warn!(%error, "could not record that the daemon stopped cleanly");
     }
     Ok(())
 }

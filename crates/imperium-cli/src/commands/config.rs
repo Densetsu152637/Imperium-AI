@@ -11,6 +11,7 @@ use crate::{changes, settings};
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
     /// Show a setting's effective value and which layer set it.
+    #[command(visible_alias = "get")]
     Explain {
         /// Dotted key, for example `daemon.port`.
         key: String,
@@ -87,4 +88,36 @@ fn explain(key: &str, project: Option<PathBuf>) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::ConfigCommand;
+
+    #[derive(Debug, Parser)]
+    struct Harness {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    }
+
+    /// `get` is `explain` under another name, so a set, an unset and an unknown key all give the
+    /// same output and exit status.
+    #[test]
+    fn get_parses_as_explain() {
+        for rest in [
+            &["daemon.port"][..],
+            &["policy.personality"],
+            &["no.such.key"],
+            &["daemon.port", "--project", "project-dir"],
+        ] {
+            let parse = |verb: &str| {
+                let args = ["config", verb].into_iter().chain(rest.iter().copied());
+                let parsed = Harness::try_parse_from(args).expect("parses");
+                format!("{:?}", parsed.command)
+            };
+            assert_eq!(parse("get"), parse("explain"), "{rest:?}");
+        }
+    }
 }

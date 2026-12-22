@@ -17,6 +17,8 @@ export type ShortcutId =
   | "panel.models.toggle"
   | "panel.usage.toggle"
   | "panel.files.toggle"
+  | "panel.terminal.toggle"
+  | "terminal.leave"
   | "panel.approvals.focus"
   | "panel.agents.toggle"
   | "panel.telemetry.toggle"
@@ -43,6 +45,7 @@ export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
   preview: "panel.preview.toggle",
   browser: "panel.browser.toggle",
   files: "panel.files.toggle",
+  terminal: "panel.terminal.toggle",
 };
 
 export type ShortcutAction = {
@@ -64,6 +67,8 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "panel.models.toggle", label: "Models panel", description: "Show or hide the Models panel.", default: "Mod+Shift+M" },
   { id: "panel.usage.toggle", label: "Usage panel", description: "Show or hide the Usage panel.", default: "Mod+Shift+U" },
   { id: "panel.files.toggle", label: "Toggle files", description: "Show or hide the Files panel.", default: "Mod+Shift+F" },
+  { id: "panel.terminal.toggle", label: "Toggle terminal", description: "Show or hide the Terminal panel.", default: "Mod+`" },
+  { id: "terminal.leave", label: "Leave terminal", description: "In a terminal, move the keyboard to the next panel; every other key goes to the shell.", default: "F6" },
   { id: "panel.approvals.focus", label: "Approvals", description: "Go to the first approval waiting for your answer, showing the Approvals panel.", default: "Mod+Shift+A" },
   { id: "panel.agents.toggle", label: "Agents panel", description: "Show or hide the Agents panel (G for aGents).", default: "Mod+Shift+G" },
   { id: "panel.telemetry.toggle", label: "Telemetry panel", description: "Show or hide the Telemetry panel (L for teLemetry).", default: "Mod+Shift+L" },

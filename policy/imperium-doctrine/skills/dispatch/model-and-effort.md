@@ -40,7 +40,7 @@ Below Economy, a local model may take read-only, low-risk text work when a harne
 ### Escalation and reporting
 
 - Escalate one tier on a demonstrated capability gap or a failed/low-quality attempt, not on importance, size, or the preset alone. A wide goal is not hard by width alone.
-- Downgrade on reuse: for a follow-up round whose work is mechanical (a delta critic round, a CI fix round), prefer a fresh lower-tier agent over keeping an expensive one, unless the follow-up needs the earlier agent's context. A reused agent keeps its model only when the round needs the same capability.
+- Downgrade on reuse: Keep the assigned PR pair for mechanical deltas and CI fixes. Pick a fresh lower-tier agent for mechanical standalone work when continuity is unnecessary. A reused standalone agent keeps its model only when the round needs the same capability.
 - Split mixed assignments so only the hard part uses the stronger tier.
 - State the reason for every choice above Economy, and for any leaf on the same model as root, in the routing checkpoint, which reports the model.
 - Workflow-specific model/effort rules override this table. When effort controls are exposed, use low for routine edits/extraction, medium for ordinary implementation/debugging, deeper for difficult uncertain analysis; honor explicit settings and host controls, using only documented controls.
