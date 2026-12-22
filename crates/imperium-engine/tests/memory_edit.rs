@@ -9,7 +9,7 @@ use axum::routing::post;
 use imperium_config::{MemorySettings, MemoryWrite, WritePolicy};
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionMemory};
 use imperium_memory::environment::EnvironmentMemory;
-use imperium_memory::{NewEntry, Scope, Store};
+use imperium_memory::{Confidence, NewEntry, Scope, Store};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{PermissionDecision, SessionEvent};
 use imperium_tools::Workspace;
@@ -54,6 +54,16 @@ fn start(
     environment: Option<&std::path::Path>,
     policy: WritePolicy,
 ) -> Session {
+    start_with(url, dir, environment, policy, Vec::new())
+}
+
+fn start_with(
+    url: &str,
+    dir: &std::path::Path,
+    environment: Option<&std::path::Path>,
+    policy: WritePolicy,
+    pre_approved: Vec<String>,
+) -> Session {
     Session::spawn(SessionConfig {
         id: "s".into(),
         workspace: Workspace::new(dir).unwrap(),
@@ -90,7 +100,7 @@ fn start(
         }),
         context: None,
         enforce: imperium_config::Enforce::Warn,
-        pre_approved: Vec::new(),
+        pre_approved,
         launcher: None,
         resume: false,
         resume_policy: imperium_engine::default_resume_policy(),
@@ -126,6 +136,14 @@ fn going_on(answer: &PermissionDecision) -> PermissionDecision {
 
 /// Runs one turn, answering permission requests with `decision`.
 async fn turn(session: &Session, decision: PermissionDecision) -> Vec<SessionEvent> {
+    turn_answered(session, |id| {
+        session.respond(id, going_on(&decision)).unwrap();
+    })
+    .await
+}
+
+/// Runs one turn, passing the id of each permission request to `answer`.
+async fn turn_answered(session: &Session, answer: impl Fn(u64)) -> Vec<SessionEvent> {
     let mut events = session.subscribe();
     session.send("Tidy the memory.".into()).unwrap();
     let mut seen = Vec::new();
@@ -136,7 +154,7 @@ async fn turn(session: &Session, decision: PermissionDecision) -> Vec<SessionEve
             .unwrap()
             .event;
         if let SessionEvent::PermissionRequested { request_id, .. } = &event {
-            session.respond(*request_id, going_on(&decision)).unwrap();
+            answer(*request_id);
         }
         let done = matches!(event, SessionEvent::TurnCompleted { .. });
         if let SessionEvent::TurnFailed { message } = &event {
@@ -376,5 +394,162 @@ async fn environment_memory_is_edited_and_forgotten_keeping_the_rest() {
         .collect();
     for tool in ["memory_edit", "memory_forget"] {
         assert!(names.contains(&tool), "{names:?}");
+    }
+}
+
+/// How a write came to be allowed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Allowed {
+    /// `memory.write = ask`, and the user said yes.
+    Asked,
+    /// The user said "for this session" to the first request.
+    ForSession,
+    /// `ask`, and the program that started the session said yes.
+    ByProgram,
+    /// `ask`, and the session was started with the tools pre-approved.
+    PreApproved,
+    /// `memory.write = auto`.
+    Auto,
+}
+
+/// Runs `steps` in a turn of a new session whose writes are `allowed` that way.
+async fn write(
+    dir: &std::path::Path,
+    environment: &std::path::Path,
+    allowed: Allowed,
+    steps: Vec<(&'static str, Value)>,
+) -> Vec<SessionEvent> {
+    let calls = steps.len();
+    let url = model(steps, Default::default()).await;
+    let policy = if allowed == Allowed::Auto {
+        WritePolicy::Auto
+    } else {
+        WritePolicy::Ask
+    };
+    let pre_approved = if allowed == Allowed::PreApproved {
+        vec!["memory_remember".into(), "memory_edit".into()]
+    } else {
+        Vec::new()
+    };
+    let session = start_with(&url, dir, Some(environment), policy, pre_approved);
+    let events = turn_answered(&session, |id| {
+        let answered = match allowed {
+            Allowed::ByProgram => session.respond_for_program(id, PermissionDecision::Allow),
+            Allowed::ForSession => session.respond(id, PermissionDecision::AllowForSession),
+            _ => session.respond(id, PermissionDecision::Allow),
+        };
+        answered.unwrap();
+    })
+    .await;
+    // A memory tool has no session allowance: each write is asked about, so each is read.
+    let asked = events
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::PermissionRequested { .. }))
+        .count();
+    let expected = match allowed {
+        Allowed::PreApproved | Allowed::Auto => 0,
+        _ => calls,
+    };
+    assert_eq!(asked, expected, "{allowed:?}");
+    events
+}
+
+fn remember(name: &str, scope: &str, body: &str) -> (&'static str, Value) {
+    (
+        "memory_remember",
+        json!({"name": name, "description": "d", "type": "project", "scope": scope, "body": body}),
+    )
+}
+
+#[tokio::test]
+async fn a_write_is_confirmed_only_when_the_user_read_and_approved_it() {
+    for (allowed, expected) in [
+        (Allowed::Asked, Confidence::Confirmed),
+        (Allowed::ForSession, Confidence::Confirmed),
+        (Allowed::ByProgram, Confidence::Inferred),
+        (Allowed::PreApproved, Confidence::Inferred),
+        (Allowed::Auto, Confidence::Inferred),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("env/Memory.md");
+        let store = Store::new(&dir.path().join("data"));
+        let environment = EnvironmentMemory::new(file.clone());
+        let section = || imperium_memory::environment::entries(&environment.read()).remove(0);
+
+        let steps = vec![
+            remember("tools", "global", "Use pnpm."),
+            remember("db", "environment", "Reset on Monday."),
+        ];
+        write(dir.path(), &file, allowed, steps).await;
+        assert_eq!(
+            store.get("tools").unwrap().confidence,
+            expected,
+            "{allowed:?}"
+        );
+        assert_eq!(section().confidence, expected, "{allowed:?}");
+
+        // An edit of confirmed entries.
+        let confirmed = NewEntry {
+            name: "tools".into(),
+            description: "d".into(),
+            kind: "project".into(),
+            scope: Scope::Global,
+            body: "Use pnpm.".into(),
+            source: "test".into(),
+        };
+        store.save_as(confirmed, Confidence::Confirmed).unwrap();
+        environment
+            .remember_as(
+                "db",
+                "d",
+                "project",
+                "Reset on Monday.",
+                Confidence::Confirmed,
+            )
+            .unwrap();
+        let steps = vec![
+            (
+                "memory_edit",
+                json!({"name": "tools", "old_string": "pnpm", "new_string": "bun"}),
+            ),
+            (
+                "memory_edit",
+                json!({"name": "db", "old_string": "Monday", "new_string": "Sunday"}),
+            ),
+        ];
+        write(dir.path(), &file, allowed, steps).await;
+        let tools = store.get("tools").unwrap();
+        assert_eq!(
+            (tools.body.as_str(), tools.confidence),
+            ("Use bun.", expected),
+            "{allowed:?}"
+        );
+        let db = section();
+        assert_eq!(
+            (db.body.as_str(), db.confidence),
+            ("Reset on Sunday.", expected),
+            "{allowed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_body_the_request_did_not_show_whole_stays_inferred() {
+    for (chars, expected) in [
+        (2_000, Confidence::Confirmed),
+        (2_001, Confidence::Inferred),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("env/Memory.md");
+        let body = "x".repeat(chars);
+        let steps = vec![remember("long", "global", &body)];
+        let events = write(dir.path(), &file, Allowed::Asked, steps).await;
+        let cut = events.iter().any(|e| {
+            matches!(e,
+            SessionEvent::PermissionRequested { summary, .. } if summary.contains("truncated"))
+        });
+        assert_eq!(cut, expected == Confidence::Inferred, "{chars}");
+        let saved = Store::new(&dir.path().join("data")).get("long").unwrap();
+        assert_eq!((saved.body, saved.confidence), (body, expected), "{chars}");
     }
 }

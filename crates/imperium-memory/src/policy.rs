@@ -77,6 +77,15 @@ impl Confidence {
     }
 }
 
+/// `name` as Imperium spells it when it names `share` or `confidence`, whatever its case and
+/// quotes: a mark spelled another way is still the user's mark. `None` for any other field.
+pub(crate) fn key(name: &str) -> Option<&'static str> {
+    let name = name.trim().trim_matches(['"', '\'']).trim();
+    [SHARE, CONFIDENCE]
+        .into_iter()
+        .find(|key| name.eq_ignore_ascii_case(key))
+}
+
 /// `value` without a trailing ` # comment`, quotes and case.
 fn plain(value: &str) -> String {
     let value = value.split(" #").next().unwrap_or_default();
@@ -88,17 +97,19 @@ fn plain(value: &str) -> String {
 }
 
 /// `share` and `confidence` among `fields`, (name, value) pairs. When one is repeated, the
-/// careful value wins.
+/// careful value wins. Names are read as [`key`] reads them.
 pub(crate) fn read<'a>(
     fields: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> (Share, Confidence) {
     let mut share = Share::default();
     let mut confidence = Confidence::default();
     for (name, value) in fields {
-        if name == SHARE && Share::parse(value) == Share::LocalOnly {
-            share = Share::LocalOnly;
-        } else if name == CONFIDENCE && Confidence::parse(value) == Confidence::Inferred {
-            confidence = Confidence::Inferred;
+        match key(name) {
+            Some(SHARE) if Share::parse(value) == Share::LocalOnly => share = Share::LocalOnly,
+            Some(CONFIDENCE) if Confidence::parse(value) == Confidence::Inferred => {
+                confidence = Confidence::Inferred;
+            }
+            _ => {}
         }
     }
     (share, confidence)
@@ -204,5 +215,9 @@ mod tests {
         }
         let repeated = [(SHARE, "local-only"), (SHARE, "default")];
         assert_eq!(read(repeated).0, Share::LocalOnly);
+        for name in ["Share", "SHARE", " share ", "\"share\"", "'Share'"] {
+            assert_eq!(read([(name, "local-only")]).0, Share::LocalOnly, "{name:?}");
+        }
+        assert_eq!(read([("shared", "local-only")]).0, Share::Default);
     }
 }

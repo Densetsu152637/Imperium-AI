@@ -188,6 +188,9 @@ pub(crate) struct PermissionBroker {
     /// The latest requests taken back unanswered ([`PermissionBroker::cancel`]), oldest first and
     /// at most [`WITHDRAWN_KEPT`]: an answer to one is expired.
     pub(super) withdrawn: Mutex<std::collections::VecDeque<u64>>,
+    /// Requests the program that started the session answers, not the user
+    /// ([`PermissionBroker::note_program`]).
+    pub(super) by_program: Mutex<std::collections::HashSet<u64>>,
 }
 
 /// How many withdrawn requests the broker remembers, to refuse a late answer as expired. An
@@ -227,6 +230,20 @@ impl PermissionBroker {
             pending.insert(id, answer);
         }
         (id, receiver)
+    }
+
+    /// Notes that the answer about to come for a pending request is a program's. Called before the
+    /// answer is sent, so it is never taken for the user's; one of theirs that is on its way at
+    /// that moment counts as the program's.
+    pub(super) fn note_program(&self, id: u64) {
+        if self.is_pending(id) {
+            lock(&self.by_program).insert(id);
+        }
+    }
+
+    /// Whether a program answered the request; forgets it.
+    pub(crate) fn take_by_program(&self, id: u64) -> bool {
+        lock(&self.by_program).remove(&id)
     }
 
     pub(super) fn resolve(&self, id: u64, decision: PermissionDecision) -> Resolved {

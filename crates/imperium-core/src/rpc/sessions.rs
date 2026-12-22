@@ -769,7 +769,12 @@ impl Connection {
             }
             decision => decision,
         };
-        session.respond(request_id, decision).map_err(stopped)?;
+        let answered = if caller_key.is_some() {
+            session.respond_for_program(request_id, decision)
+        } else {
+            session.respond(request_id, decision)
+        };
+        answered.map_err(stopped)?;
         Ok(Accepted {})
     }
 

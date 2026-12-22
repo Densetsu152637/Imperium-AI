@@ -101,6 +101,7 @@ struct Document {
 
 /// One key of the front matter, or a comment or blank line.
 struct Block {
+    /// As the file spells it, but `share` and `confidence` as [`policy::key`] does.
     key: Option<String>,
     /// Its lines, line ends included.
     raw: String,
@@ -238,6 +239,12 @@ impl Document {
             self.set(policy::SHARE, entry.share.as_str());
         }
         if confidence != entry.confidence {
+            // Of a repeated field the careful value counts, so only one may stay.
+            let mut seen = false;
+            self.blocks.retain(|block| {
+                block.key.as_deref() != Some(policy::CONFIDENCE)
+                    || !std::mem::replace(&mut seen, true)
+            });
             self.set(policy::CONFIDENCE, entry.confidence.as_str());
         }
     }
@@ -302,7 +309,7 @@ fn blocks(text: &str) -> Vec<Block> {
         let key = line
             .split_once(':')
             .filter(|_| !line.starts_with([' ', '\t', '#', '-']))
-            .map(|(key, _)| key.trim().to_string());
+            .map(|(key, _)| policy::key(key).unwrap_or(key.trim()).to_string());
         let goes_on = key.is_none() && !blank(line) && !line.starts_with('#');
         let above = blocks.iter().rposition(|block| !blank(&block.raw));
         if let Some(above) = above.filter(|_| goes_on) {
@@ -478,12 +485,8 @@ impl Store {
         }
     }
 
-    /// Replaces the one occurrence of `old` in the body of the global entry `name` with `new`
-    /// (the rules of `edit_file`: `old` must match exactly and be unique). The description, type
-    /// and creation date stay, and so do the front matter keys Imperium does not know and every
-    /// other byte of the body; `source` becomes the editor's, and the entry is marked
-    /// [`Confidence::Inferred`]. Refuses text that looks like a secret. The scope's `INDEX.md` is
-    /// rewritten.
+    /// [`edit_as`](Self::edit_as) for a passage nobody approved: the entry is marked
+    /// [`Confidence::Inferred`].
     pub fn edit(
         &self,
         name: &str,
@@ -491,9 +494,29 @@ impl Store {
         new: &str,
         source: &str,
     ) -> Result<Entry, MemoryError> {
+        self.edit_as(name, old, new, source, Confidence::Inferred)
+    }
+
+    /// Replaces the one occurrence of `old` in the body of the global entry `name` with `new`
+    /// (the rules of `edit_file`: `old` must match exactly and be unique). The description, type
+    /// and creation date stay, and so do the front matter keys Imperium does not know and every
+    /// other byte of the body; `source` becomes the editor's. `confidence` is
+    /// [`Confidence::Confirmed`] only when the user wrote or approved this edit; the entry then
+    /// keeps the confidence it has, since they were shown the passage and not the rest. Refuses
+    /// text that looks like a secret. The scope's `INDEX.md` is rewritten.
+    pub fn edit_as(
+        &self,
+        name: &str,
+        old: &str,
+        new: &str,
+        source: &str,
+        confidence: Confidence,
+    ) -> Result<Entry, MemoryError> {
         let (mut entry, mut document) = self.edited(name, old, new)?;
         entry.source = source.to_string();
-        entry.confidence = Confidence::Inferred;
+        if confidence == Confidence::Inferred {
+            entry.confidence = Confidence::Inferred;
+        }
         document.set_fields(&entry);
         std::fs::write(&entry.path, document.to_text()).map_err(|error| io(&entry.path, error))?;
         self.write_index(entry.scope)?;
@@ -894,6 +917,57 @@ mod tests {
         );
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("share: local-only # mine\n"), "{text}");
+    }
+
+    #[test]
+    fn an_approved_edit_keeps_the_confidence_the_entry_has() {
+        let (_data, store, _path) = store_with(FOREIGN);
+        let approved = |old: &str, new: &str| {
+            let edited = store.edit_as("tools", old, new, "s", Confidence::Confirmed);
+            assert_eq!(
+                store.get("tools").unwrap().confidence,
+                edited.as_ref().unwrap().confidence
+            );
+            edited.unwrap().confidence
+        };
+        assert_eq!(approved("pnpm", "bun"), Confidence::Confirmed);
+        store.edit("tools", "vitest", "jest", "s").unwrap();
+        // The user saw the passage, not the rest of what an agent concluded.
+        assert_eq!(approved("bun", "pnpm"), Confidence::Inferred);
+    }
+
+    #[test]
+    fn a_policy_key_spelled_another_way_is_read_and_replaced() {
+        for mark in [
+            "Share: local-only",
+            "\"share\": local-only",
+            "'SHARE' : local-only # do not upload",
+            "share: local-only; do not upload",
+        ] {
+            let text = FOREIGN.replacen("name: tools\n", &format!("name: tools\n{mark}\n"), 1);
+            let (_data, store, path) = store_with(&text);
+            assert_eq!(store.get("tools").unwrap().share, Share::LocalOnly);
+            store.edit("tools", "pnpm", "bun", "s").unwrap();
+            assert_eq!(store.get("tools").unwrap().share, Share::LocalOnly);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("name: tools\n{mark}\n")), "{text}");
+        }
+
+        // The confidence is changed where it stands, and said once.
+        let twice = "name: tools\nConfidence: inferred\nconfidence: confirmed\n";
+        let (_data, store, path) = store_with(&FOREIGN.replacen("name: tools\n", twice, 1));
+        assert_eq!(store.get("tools").unwrap().confidence, Confidence::Inferred);
+        let new = entry("tools", Scope::Global, "Tools", "Ask first.");
+        store.save_as(new, Confidence::Confirmed).unwrap();
+        assert_eq!(
+            store.get("tools").unwrap().confidence,
+            Confidence::Confirmed
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("name: tools\nconfidence: confirmed\ntags:"),
+            "{text}"
+        );
     }
 
     #[test]
