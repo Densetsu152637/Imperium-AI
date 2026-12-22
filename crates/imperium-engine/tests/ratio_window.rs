@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use imperium_api::Usage;
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, Usage};
 use imperium_engine::ratio::{
     ConvCall, ConvMessage, HarnessTurn, HarnessWatch, HostConfig, LastUsage, ModelEntry, RatioHost,
     SafePoints, chain,
@@ -131,6 +131,21 @@ impl ChatClient for Endpoint {
     }
 }
 
+/// A runtime that has every local model loaded.
+#[derive(Debug)]
+struct Loaded;
+
+impl LocalModels for Loaded {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Loaded
+    }
+
+    fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
+        let url = "http://unreachable.invalid/v1".to_owned();
+        Box::pin(async move { Ok(LocalLease::new(url, Some(0), None, ())) })
+    }
+}
+
 fn entry(client: &Arc<Endpoint>) -> ModelEntry {
     let mut clients = imperium_engine::ChatClients::default();
     let served: Arc<dyn imperium_engine::ChatClient> = client.clone();
@@ -138,7 +153,9 @@ fn entry(client: &Arc<Endpoint>) -> ModelEntry {
     let runtime = Arc::new(imperium_engine::ModelRuntime::new(
         clients,
         reqwest::Client::new(),
-        None,
+        client
+            .local
+            .then(|| Arc::new(Loaded) as Arc<dyn LocalModels>),
     ));
     let model = imperium_engine::ResolvedModel {
         spec: "eval:m".to_owned(),
