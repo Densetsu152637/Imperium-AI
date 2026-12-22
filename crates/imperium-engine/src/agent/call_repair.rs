@@ -136,14 +136,11 @@ pub(crate) fn repair_arguments(arguments: &str) -> Option<String> {
     }
     let stripped = strip_fences(arguments);
     let fixed = remove_trailing_commas(stripped);
-    if let Ok(value) = serde_json::from_str::<Value>(&fixed) {
-        return Some(value.to_string());
-    }
-    // Kept as written, not written anew: a tool that takes only a path reads its escapes again.
-    let literal = imperium_tools::with_literal_backslashes(&fixed);
-    serde_json::from_str::<Value>(&literal)
-        .is_ok()
-        .then_some(literal)
+    // Written compactly, as Ratio writes a call's arguments again when it dispatches them.
+    serde_json::from_str::<Value>(&fixed)
+        .or_else(|_| serde_json::from_str(&imperium_tools::with_literal_backslashes(&fixed)))
+        .ok()
+        .map(|value| value.to_string())
 }
 
 /// The one key of the object that stands for arguments no repair made JSON.
@@ -154,12 +151,15 @@ const UNREADABLE: &str = "unreadable_arguments";
 /// so the reply joins the conversation and the call is answered with an error.
 pub(crate) fn vet_as_json(call: ToolCall) -> ToolCall {
     let mut call = vet(call);
-    let arguments = &mut call.function.arguments;
-    if arguments.trim().is_empty() {
-        *arguments = "{}".to_owned();
+    let arguments = call.function.arguments.as_str();
+    let fixed = if arguments.trim().is_empty() {
+        "{}".to_owned()
     } else if unreadable(arguments) {
-        *arguments = serde_json::json!({ UNREADABLE: arguments.as_str() }).to_string();
-    }
+        serde_json::json!({ UNREADABLE: arguments }).to_string()
+    } else {
+        return call;
+    };
+    call.function.arguments = fixed;
     call
 }
 
@@ -471,6 +471,15 @@ and that is all it said."
         let fixed = vet(call("read_file", path)).function.arguments;
         let value: Value = serde_json::from_str(&fixed).unwrap();
         assert_eq!(value["path"], r"D:\Git Repositories\a.rs");
+        // Backslashes that happen to form an escape (`\n`, `\t`) are read again by the tool.
+        let path = r#"{"path": "D:\Git\notes\todo.md"}"#;
+        let fixed = vet_as_json(call("read_file", path)).function.arguments;
+        let Ok(imperium_tools::Invocation::ReadFile { path, .. }) =
+            imperium_tools::Invocation::parse("read_file", &fixed)
+        else {
+            panic!("{fixed}");
+        };
+        assert_eq!(path, r"D:\Git\notes\todo.md");
         // Together with a fence and a trailing comma.
         let all = "```json\n{\"path\": \"D:\\Git\", }\n```";
         let fixed = vet(call("read_file", all)).function.arguments;
