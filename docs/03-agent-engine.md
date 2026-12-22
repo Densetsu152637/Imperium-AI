@@ -391,20 +391,28 @@ the client (`crates/imperium-engine/src/agent/call_repair.rs`), without a model 
   fence or right after a quote mark or a blockquote marker; and only whitespace follows the
   last block (text before the first one is kept as the reply). An answer that quotes the
   format, or a tool output echoed back, is therefore left alone. Calls read from text get ids
-  that are unique across the process.
+  that are unique across the process. Both loops read them this way, from the text of the
+  model's own reply only: a block in a tool's result, a file or a user's message is never a
+  call. A call read from text then passes the same checks as any other.
 - **Unknown tool.** When a call fails because no such tool exists (a result that starts with
   `error: unknown tool`, built-in or MCP/plugin form), its error result gains
   up to three close tool names from the offered list (a small edit distance, or one name
   containing the other), or some offered tool names when none is close. Refusals by a profile,
   hook or permission keep their own messages. With `harness.tool_loading` on nothing is added,
-  since other tools are reached through `call_tool`.
+  since other tools are reached through `call_tool`. The loop guard counts calls to tools that do
+  not exist as one entry, whatever the name.
 - **Invalid arguments.** Arguments that do not parse as JSON get one repair attempt (a code
-  fence removed, trailing commas before `}` or `]` removed outside strings). Arguments that
-  stay unparseable are left as they are, for the tool's own lenient reader to accept or answer
-  with its own error (a Windows path with unescaped backslashes is read that way). Empty
+  fence removed, trailing commas before `}` or `]` removed outside strings, then backslashes that
+  start no JSON escape read as themselves, as in an unescaped Windows path; not when a string
+  would then hold a control character, since the text is unclear). Arguments that
+  stay unparseable are left as they are, for the tool to answer with its own error; the loop
+  guard counts such a call whatever its tool and its text, since it ran nothing. Commands and
+  paths with control characters are refused in the same way
+  ([control characters](05-tools-and-isolation.md#control-characters-in-commands-and-paths)). Empty
   arguments stay an empty object, and valid arguments are untouched. The repair runs on every
-  model's calls, hosted ones included, before the assistant message is stored, so the history
-  keeps the repaired arguments.
+  model's calls, hosted ones included, before the assistant message is stored, so the history,
+  the permission checks, the hooks and the tool all read the repaired arguments. A Ratio
+  profile's turn uses the same repair.
 
 ## Parallel reads (implemented)
 
@@ -1103,7 +1111,9 @@ count:
 The same call with a different result is progress, not a loop (polling a build, re-reading a
 file that changed). A call that changes things (anything but a tool whose metadata says it is read-only; a tool nothing is known about counts as changing things)
 and differs from the one before starts the count again, so edit, test, edit, test is never a
-loop; `await_tasks` and `command_output` are never counted. A result that carries a changing
+loop; `await_tasks` and `command_output` are never counted. A call that ran nothing
+(its arguments could not be used, its tool does not exist, or the harness's frame does not have
+it) is no progress and is counted whatever its text. A result that carries a changing
 value (a timestamp, an elapsed time) is a new result each time, so such a loop is not seen. The first detection in a turn puts a `<loop-notice>` in the agent's context,
 naming what repeated and telling it to change approach or finish, and shows the user a `notice`
 event. The counting starts again, and a second detection in the same turn ends it, unless
@@ -1431,7 +1441,10 @@ wait, or join the running turn when the user asks.
   show as tool calls in the transcript.
 - **Persistence:** queue events are journalled. A resumed session restores the root agent's
   queue from the latest `queue_changed` and delivers it (after reporting a turn the restart cut
-  off as failed); ids continue from the highest journalled one. A subagent's queue is not
+  off as failed); ids continue from the highest journalled one. A review wake's message that
+  still waited is the exception (its id starts with `capped-`): its
+  [permission limit](05-tools-and-isolation.md) ended with the daemon, so it is removed from the
+  queue, with a notice. A subagent's queue is not
   kept: a subagent the restart cut off is marked interrupted and resumed with a new follow-up
   ([agent state](#agent-state)).
 
@@ -1463,8 +1476,8 @@ outside the session's folders or one a permission rule guards is reported and no
   (`permission_withdrawn`, not denied: the model is not told the user refused) and the call
   waits for the resume, where it is asked again; the session shows as stopped, not asking. A
   tool call in flight finishes first (reads running together in a
-  [parallel run](#parallel-reads-implemented) are dropped and read again in order, with the
-  same results). A model request in
+  [parallel run](#parallel-reads-implemented) are dropped and read again in order on resume, with
+  the same results), and the other calls of the same answer wait for the resume. A model request in
   flight is cancelled (a notice says so) and sent again on resume. While halted, an agent
   holds no local-model slot: it is asleep to the runtime (`waiting`), which may swap the model
   out and save the slot. `hold_while_stopped` in the engine is the single place where an
@@ -1545,6 +1558,12 @@ already explored it.
   subagent not yet collected must be collected before it is resumed). No per-task budgets
   exist yet ([budgets](#budgets-and-limits)); when they do, a resume counts like a spawn.
   A running subagent, the root, an unknown id, or an empty follow-up is refused.
+- **Limited subagents.** The record notes (`turn_capped`) whether the subagent ever ran while
+  the session was capped by a [review wake](05-tools-and-isolation.md). One that did is
+  continued only while the session is capped; otherwise the call is refused and says to start a
+  new subagent. That holds for the user and the root agent, after a cancel and after a restart.
+  A record written before the note was kept does not tell, so it is treated the same way: it
+  still loads and is listed, and is not continued outside a cap.
 - **From clients.** `session.agents` (`session_id`) returns every agent's summary
   (`AgentSummary`: the fields above, `resumable`, and `updated_at_ms`), the root first, and
   `session.agent_resume` (`session_id`, `agent_id`, `text`) resumes a subagent for the user,
@@ -1924,8 +1943,12 @@ model's own call id.
   tool set (from Imperium's record of the frame) allows, met with the call's `tools` argument
   when it gives one; `model.chat_as` offers none. The reply's tool calls are handed to the
   program in the model's order, labelled as the reply is, and join the conversation with it,
-  pending until each is answered. A reply with an empty or repeated call id, arguments that are
-  not JSON or more than 1,024 calls fails the call (`ModelFailed`) and joins nothing.
+  pending until each is answered. A call a local model wrote as text is read first, and arguments
+  that are not JSON are repaired, as in the native loop ([tool-call repair](#tool-call-repair-implemented)). Ones that stay
+  unparseable reach the program as the object `{"unreadable_arguments": "<their text>"}`:
+  dispatching such a call runs nothing and gives the model an error, and the loop guard counts
+  it. A reply with an empty or repeated call id or more than 1,024 calls fails the call
+  (`ModelFailed`) and joins nothing.
 - **A model's calls.** `tools.dispatch` and `tools.dispatch_all` take only calls pending on the
   conversation (any other is `Invalid`). Each is run in order, under its own class, and its
   result is appended to the conversation as a `tool` message paired with the call by id, then

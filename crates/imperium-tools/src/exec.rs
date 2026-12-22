@@ -92,6 +92,7 @@ pub(crate) async fn run_command(
     // A workspace without host processes runs commands only in its throwaway sandbox, and none
     // at all in a remote runtime (its client is a process on this machine).
     crate::sandbox::check_commands(workspace)?;
+    crate::control_text::check_command(workspace, command)?;
     if workspace.runtime().is_some() {
         if workspace.is_read_only() {
             return Err(ToolError::Io(

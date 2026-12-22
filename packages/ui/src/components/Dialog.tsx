@@ -12,6 +12,7 @@ import { X, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
+import { returnFocus } from "../focusHome.ts";
 import { viewTransition } from "../motion.ts";
 import { IconButton } from "./IconButton.tsx";
 import { Tooltip } from "./Tooltip.tsx";
@@ -79,16 +80,21 @@ function useDialogKeys(panel: RefObject<HTMLDivElement | null>, onKeyDown: ((eve
   }, [panel]);
 }
 
-/** Focus moves into the dialog, and back to what had it when the dialog goes (unless that is gone too). */
+/** Moves focus into `root`: to its first control, else to the dialog itself. */
+const enter = (root: HTMLElement): void => (focusable(root)[0] ?? root).focus();
+
+/**
+ * Focus moves into the dialog, and back to what had it when the dialog goes. When that is gone too,
+ * or was the page and not a control, focus goes to the dialog still open under this one, else to
+ * the window's focus home (focusHome.ts), so it is never left on the document's body.
+ */
 function useFocusReturn(panel: RefObject<HTMLDivElement | null>): void {
   // Read while rendering, before anything in the dialog (an autofocused field) takes focus.
   const [opener] = useState(() => (typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null));
   useEffect(() => {
     const root = panel.current;
-    if (root && !root.contains(document.activeElement)) (focusable(root)[0] ?? root).focus();
-    return () => {
-      if (opener?.isConnected) opener.focus();
-    };
+    if (root && !root.contains(document.activeElement)) enter(root);
+    return () => returnFocus(opener, enter);
   }, [opener, panel]);
 }
 

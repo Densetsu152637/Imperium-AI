@@ -2233,7 +2233,8 @@ struct SubHarness {
 }
 
 /// Ends a paused (or otherwise finished) subagent without resuming it: it reports as cancelled
-/// and is no longer listed as paused. Its conversation stays, so it can still be resumed.
+/// and is no longer listed as paused. Its conversation stays, so it can still be resumed (by the
+/// rules of [`AgentStore::claim`](crate::agents::AgentStore::claim)).
 ///
 /// A harness subagent whose turn runs now is cancelled where it is: its evaluation stops (a
 /// tool call in flight finishes first), it takes no further turn, and it reports as cancelled
@@ -2288,7 +2289,9 @@ pub(crate) fn resume_subagent_as(
     if text.trim().is_empty() {
         return Err("the follow-up must not be empty".into());
     }
-    let before = shared.agents.claim(agent_id)?;
+    // One that worked under a review wake's permission limit is not continued without it.
+    let capped = shared.workspace.permissions().is_capped();
+    let before = shared.agents.claim(agent_id, capped)?;
     // A writer goes back to its worktrees (kept for the session, and recorded for a restart);
     // one whose worktrees are gone is not resumed in the delegator's folders instead.
     let mut tree = None;

@@ -613,12 +613,15 @@ enum StopAt {
     Approval,
 }
 
+/// Puts a session under a limit, or under none.
+type Restrict = fn(&Session);
+
 /// Runs a turn on a session `restrict` was applied to and stops it at `at`. Returns the session's
 /// folder, its model's address and the requests it was sent, once the engine has decided whether to
 /// keep the turn and the daemon is gone.
 async fn stop_restricted(
     at: StopAt,
-    restrict: fn(&Session),
+    restrict: Restrict,
 ) -> (tempfile::TempDir, String, Arc<Mutex<Vec<Value>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let url = match at {
@@ -678,7 +681,7 @@ async fn a_stopped_turn_under_a_cap_of_its_own_is_not_kept() {
 /// back with it.
 #[tokio::test]
 async fn a_stopped_turn_under_no_cap_or_a_lifelong_one_is_kept() {
-    let restrictions: [(&str, fn(&Session)); 2] = [
+    let restrictions: [(&str, Restrict); 2] = [
         ("no cap", |_| {}),
         ("a lifelong cap", |session| {
             session.workspace().permissions().cap_for_life();

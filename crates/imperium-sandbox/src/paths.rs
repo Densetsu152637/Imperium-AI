@@ -8,7 +8,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use imperium_policy::permissions::{floor_path_patterns, glob, refused_access};
+use imperium_api::glob::exact;
+use imperium_policy::permissions::{floor_path_patterns, refused_access};
 
 use crate::{
     SandboxError,
@@ -237,7 +238,7 @@ pub fn check_workspace(host: &HostPaths, workspace: &Path) -> Result<PathBuf, Sa
 pub(crate) fn is_secret_name(name: &str) -> bool {
     floor_path_patterns()
         .iter()
-        .any(|pattern| glob(pattern, name, FOLDS_CASE))
+        .any(|pattern| exact(pattern, name, FOLDS_CASE))
 }
 
 /// Checks a read grant after canonicalising it, and returns the canonical form. It is refused

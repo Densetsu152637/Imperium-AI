@@ -445,11 +445,11 @@ impl DaemonState {
                 () = self.until_archived(session.id()) => Err("the session was archived".to_string()),
             }
         };
-        let outcome = tokio::time::timeout(timeout, ended).await;
+        let outcome = crate::autofix::review::in_time(session.id(), timeout, ended).await;
         match outcome {
-            Ok(Ok(())) => Ok(reply.trim().to_string()),
-            Ok(Err(message)) => Err(message),
-            Err(_) => Err(format!(
+            Some(Ok(())) => Ok(reply.trim().to_string()),
+            Some(Err(message)) => Err(message),
+            None => Err(format!(
                 "timed out after {} s (an approval may be waiting)",
                 timeout.as_secs()
             )),

@@ -1356,6 +1356,20 @@ async fn a_tool_outside_a_narrowed_frames_set_is_refused() {
     }
 }
 
+/// A name no tool of the session has gets the close names of the frame's own tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_tool_in_a_narrowed_frame_is_pointed_at_the_frames_tools() {
+    let mut c = case("frame hint", "read_fil", json!({"path": "a.txt"}), "");
+    c.mode = PermissionMode::Full;
+    c.frame = Some("tools: [read_file]");
+    let seen = framed_refuses(&c, &[Runner::Loop], "attenuation").await;
+    let sent = seen[0].bodies.last().unwrap()["messages"].to_string();
+    assert!(
+        sent.contains("Closest valid names: read_file."),
+        "the model was told: {sent}"
+    );
+}
+
 /// The fake interpreter's program: it writes `a.txt` through the agent's `write_file`.
 fn writing_script() -> FakeRunner {
     FakeRunner::new().script(vec![

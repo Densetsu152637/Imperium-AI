@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 
 use imperium_api::{PermissionRule, RuleAction};
 
-use crate::permissions::{glob, over_broad_command};
+use crate::permissions::{action_glob, over_broad_command};
 use crate::rules::{Canonical, Rule, RuleKind, canonical_tool};
 
 /// Whose rules are being converted, which decides what a relative path pattern means.
@@ -281,9 +281,10 @@ fn wildcard_tool(source: &Source<'_>, pattern: &str, out: &mut Conversion) {
 }
 
 fn tool_glob(source: &Source<'_>, tool: &str, pattern: &str, out: &mut Conversion) {
+    let matches = action_glob(source.rule.action);
     let matched: Vec<&str> = KNOWN_TOOLS
         .into_iter()
-        .filter(|known| glob(tool, known, false))
+        .filter(|known| matches(tool, known, false))
         .collect();
     for known in &matched {
         let rule = PermissionRule {

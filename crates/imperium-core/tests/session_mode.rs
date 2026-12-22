@@ -82,6 +82,9 @@ async fn summary(connection: &mut Connection, id: &str) -> Value {
 
 const RATIO_ON: &str = "[ratio]\nenabled = true";
 
+/// Ratio is on unless the user turns it off.
+const RATIO_OFF: &str = "[ratio]\nenabled = false\n";
+
 async fn create(
     connection: &mut Connection,
     project: &Path,
@@ -149,7 +152,7 @@ async fn a_custom_environment_code_mode_runs_the_selected_harness() {
 #[tokio::test]
 async fn a_custom_environment_stays_in_chat_while_ratio_is_off() {
     let home = tempfile::tempdir().unwrap();
-    let state = daemon(home.path(), "");
+    let state = daemon(home.path(), RATIO_OFF);
     let project = tempfile::tempdir().unwrap();
     let mut user = connect(&state);
     let id = create(&mut user, project.path(), json!({})).await.unwrap();
@@ -177,7 +180,7 @@ async fn a_named_mode_overrides_the_environment_default() {
 #[tokio::test]
 async fn code_mode_asked_for_by_name_is_refused_while_ratio_is_off() {
     let home = tempfile::tempdir().unwrap();
-    let state = daemon(home.path(), "");
+    let state = daemon(home.path(), RATIO_OFF);
     let mut user = connect(&state);
     let refused = rpc(&mut user, "session.create", json!({"mode": "code"}))
         .await
@@ -257,7 +260,7 @@ async fn set_mode_switches_between_chat_and_code_and_reports_both() {
 #[tokio::test]
 async fn set_mode_code_is_refused_while_ratio_is_off() {
     let home = tempfile::tempdir().unwrap();
-    let state = daemon(home.path(), "");
+    let state = daemon(home.path(), RATIO_OFF);
     let mut user = connect(&state);
     let id = create_home(&mut user, json!({})).await;
     let refused = rpc(

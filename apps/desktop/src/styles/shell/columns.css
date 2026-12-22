@@ -1,4 +1,5 @@
-/* Columns and stacks. Columns meet at hairlines; dividers show an accent line while hovered. */
+/* Columns and stacks. Each column is a sheet of its own on the backdrop, with a gutter between it and
+   its neighbours and round the window's edge; dividers show an accent line while hovered. */
 .split {
   display: flex;
   width: 100%;
@@ -43,6 +44,23 @@
 /* Below 600 px the session fills the window, whatever its minimum. */
 .app[data-narrow] .split-row > .split-cell {
   min-width: 0;
+}
+
+/* The gutter (docs/22, Layout and density): half of --pane-gap on each side of a column and a whole
+   one where a column meets the window's edge (Columns.tsx marks those cells), so every sheet has
+   --pane-gap round it. It is the cell's padding, inside the cell's minimum width: the gutter comes
+   out of the panes, and the column minimums (layout/fold.ts) stay what they are. A column the
+   window folded away draws nothing, and its sheet (sheets.css) lies against the window's edge. */
+.split-row > .split-cell:not(.away) {
+  padding: var(--pane-gap) calc(var(--pane-gap) / 2);
+}
+
+.split-row > .split-cell[data-edge~="start"]:not(.away) {
+  padding-left: var(--pane-gap);
+}
+
+.split-row > .split-cell[data-edge~="end"]:not(.away) {
+  padding-right: var(--pane-gap);
 }
 
 /* One column of the workspace (Columns.tsx): a spanning panel, a stack, or (in the editor) an empty column. */
@@ -160,11 +178,12 @@
   transition: opacity var(--dur-fast) var(--ease-standard);
 }
 
+/* A column's divider is the gutter between it and the next column. */
 .divider-row {
-  top: 0;
-  bottom: 0;
-  right: calc(-4 * var(--px));
-  width: calc(8 * var(--px));
+  top: var(--pane-gap);
+  bottom: var(--pane-gap);
+  right: calc(var(--pane-gap) / -2);
+  width: var(--pane-gap);
   cursor: col-resize;
 }
 
@@ -189,17 +208,19 @@
   opacity: var(--opacity-rest);
 }
 
-/* Side rails: flat surfaces; panels are open sections rather than boxes. */
+/* Side rails: each is one sheet (tier 1 in glass.css) with a pane's corners and edge, clipped to
+   them; its panels are open sections of it rather than boxes. A pane has an edge, not a shadow
+   (docs/22, Surfaces and elevation). */
 .rail {
+  overflow: hidden;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-lg);
   background: var(--surface);
 }
 
-.rail-left {
-  border-right: 1px solid var(--border);
-}
-
-.rail-right {
-  border-left: 1px solid var(--border);
+/* In a sheet the rail is part of the sheet, which has its own edge (sheets.css). */
+.sheet-cell .rail {
+  border-radius: 0;
 }
 
 /* Panels */
@@ -279,9 +300,69 @@ button.icon-only.panel-tool .lucide {
   outline-offset: calc(-2 * var(--px));
 }
 
-/* The session is the canvas: no header bar, edge to edge. Its title stays for screen readers. */
+/* Whole things or none (docs/22: nothing is clipped). An empty state, and a bar or card beside
+   one, are not content to scroll to: in a stacked panel too low for them, a line cut through its
+   letters or half a button says nothing. So an empty state that is a body's child, and a body's
+   child that holds one, is a wrapping column as tall as the body: what does not fit whole (a
+   title, a hint with all its lines, a bar, an action) moves to a second column, outside the clip,
+   in order, so what comes first shows first. The empty ::before is the first item, so the real
+   first one can go too. The column is tight (no padding of its own, 2 px between items): a
+   default window's stacked panel then holds a title and a one-line hint. A body with content (a list, a table, a diff) is not touched: it scrolls.
+   While something inside holds focus the body scrolls as usual, so focus is never on a hidden
+   control. */
+.panel-body > .empty-state.compact,
+.panel-body > :has(> .empty-state.compact) {
+  display: flex;
+  flex-flow: column wrap;
+  align-content: flex-start;
+  gap: calc(2 * var(--px)) 0;
+  max-height: 100%;
+  padding-block: 0;
+  overflow: hidden;
+}
+
+.panel-body > .empty-state.compact::before,
+.panel-body > :has(> .empty-state.compact)::before {
+  content: "";
+  width: 100%;
+  height: 0;
+  margin-bottom: calc(-2 * var(--px));
+}
+
+/* Beside a bar or card the empty state gives its own parts to that column, each whole or absent. */
+.panel-body > :has(> .empty-state.compact) > .empty-state.compact {
+  display: contents;
+}
+
+.panel-body > .empty-state.compact > :not(.lucide),
+.panel-body > :has(> .empty-state.compact) > :not(.lucide),
+.panel-body > :has(> .empty-state.compact) > .empty-state.compact > :not(.lucide) {
+  flex: none;
+  width: 100%;
+  max-width: 100%;
+}
+
+/* So does a body that holds a notice or a command beside its empty state: the only copy of an
+   error or a command is never left out (docs/22), it is scrolled to. */
+.panel-body > .empty-state.compact:focus-within,
+.panel-body > :has(> .empty-state.compact):focus-within,
+.panel-body > :has(> .empty-state.compact):has(> .notice-box, > .review-command) {
+  flex-wrap: nowrap;
+  max-height: none;
+  overflow: visible;
+}
+
+/* The session is the canvas: no header bar. Its title stays for screen readers. */
 .panel[data-panel="session"] {
   background: var(--bg);
+}
+
+/* Alone in its column it is that column's sheet (tier 0 in glass.css), with a pane's corners and
+   edge; stacked with other panels it is a section of their rail. */
+.layout-column > .panel[data-panel="session"] {
+  overflow: hidden;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-lg);
 }
 
 .panel[data-panel="session"] > .panel-body {
@@ -299,4 +380,23 @@ button.icon-only.panel-tool .lucide {
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+/* That hidden header holds a Tab stop, the panel's ⋯ menu. While a control in it holds focus or
+   has its menu open, the header shows as a small raised bar over the pane's top corner, so focus
+   is never on something unseen (docs/22, Accessibility: focus is visible). */
+.panel[data-panel="session"] > .panel-header:focus-within,
+.panel[data-panel="session"] > .panel-header:has(.panel-menu-button.open) {
+  top: var(--sp-2);
+  right: var(--sp-2);
+  z-index: var(--z-sticky);
+  gap: var(--sp-2);
+  width: auto;
+  height: var(--panel-header-h);
+  padding: 0 var(--sp-2) 0 var(--sp-3);
+  overflow: visible;
+  clip-path: none;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
 }
