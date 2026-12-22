@@ -46,10 +46,10 @@ async fn fake_model(calls: Vec<(&'static str, String)>) -> String {
     url
 }
 
-fn daemon(home: &std::path::Path, base_url: &str) -> Arc<DaemonState> {
+fn daemon(home: &std::path::Path, base_url: &str, ratio: bool) -> Arc<DaemonState> {
     let config = format!(
         "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{base_url}\"\n\
-         [workflow]\nenabled = false\n[memory]\nenabled = false"
+         [workflow]\nenabled = false\n[memory]\nenabled = false\n[ratio]\nenabled = {ratio}"
     );
     let settings = imperium_config::Config::from_layers([
         imperium_config::Layer::defaults(),
@@ -81,6 +81,17 @@ fn path_args(path: &str) -> String {
 
 #[tokio::test]
 async fn the_first_folder_of_an_environment_is_listable_and_readable_however_it_is_spelled() {
+    every_spelling_reaches_the_first_folder(false).await;
+}
+
+/// The same under the default Ratio profile, except for arguments that are not JSON: there such a
+/// call fails the model's reply (docs/03, "Tools offered") before any tool reads it.
+#[tokio::test]
+async fn a_ratio_profile_reaches_the_first_folder_however_it_is_spelled() {
+    every_spelling_reaches_the_first_folder(true).await;
+}
+
+async fn every_spelling_reaches_the_first_folder(ratio: bool) {
     let home = tempfile::tempdir().unwrap();
     let base = tempfile::tempdir().unwrap();
     let project = base.path().join("Git Repositories").join("Imperium AI");
@@ -114,8 +125,10 @@ async fn the_first_folder_of_an_environment_is_listable_and_readable_however_it_
         ("read_file", path_args(&format!("{forward}/docs/notes.md"))),
     ];
     if cfg!(windows) {
-        // A JSON string with the backslashes left unescaped, as small models write it.
-        calls.push(("list_dir", format!("{{\"path\": \"{written}\"}}")));
+        if !ratio {
+            // A JSON string with the backslashes left unescaped, as small models write it.
+            calls.push(("list_dir", format!("{{\"path\": \"{written}\"}}")));
+        }
         // Unescaped, `\notes\todo.md` reads as a newline and a tab: valid JSON, wrong path.
         calls.push((
             "read_file",
@@ -131,7 +144,7 @@ async fn the_first_folder_of_an_environment_is_listable_and_readable_however_it_
     let count = calls.len();
     let url = fake_model(calls).await;
 
-    let state = daemon(home.path(), &url);
+    let state = daemon(home.path(), &url, ratio);
     // These tests drive the daemon as the user would: answers, rules, profiles and modes are
     // the user's own calls now, so every caller here stands in for the user's own process.
     imperium_core::treat_every_caller_as_the_user_for_tests(true);
