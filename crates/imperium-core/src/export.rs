@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use imperium_api::secrets::{self, Certainty};
 use imperium_protocol::methods::{ExportFormat, SessionExportParams, SessionExportResult};
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, TokenUsage};
 use serde::Serialize;
@@ -627,70 +628,47 @@ fn collect_text(agent: &Agent, out: &mut String) {
     }
 }
 
-/// What credential `text` seems to hold, judged by the shapes real ones have (a known prefix
-/// and a long enough body, a private key header, a JWT). Anything else, a git commit hash
-/// included, does not count; a clean result is not a promise that nothing secret is there.
-pub(crate) fn credential_in(text: &str) -> Option<&'static str> {
-    /// Which bytes the body after the prefix may hold.
-    #[derive(Clone, Copy)]
-    enum Body {
-        /// Letters, digits, `_` and `-`.
-        Any,
-        /// Letters and digits only, so identifiers with underscores do not match.
-        Alnum,
-        /// Capital letters and digits only, as AWS key ids are.
-        Upper,
-    }
-    // (prefix, reason, shortest body, body shape, exact body length when the format has one)
-    const PREFIXES: &[(&str, &str, usize, Body, Option<usize>)] = &[
-        ("sk-ant-", "an Anthropic API key", 16, Body::Any, None),
-        ("sk-", "an API key", 16, Body::Any, None),
-        ("sk_live_", "a Stripe key", 16, Body::Alnum, None),
-        ("sk_test_", "a Stripe key", 16, Body::Alnum, None),
-        ("rk_live_", "a Stripe key", 16, Body::Alnum, None),
-        ("ghp_", "a GitHub token", 16, Body::Any, None),
-        ("gho_", "a GitHub token", 16, Body::Any, None),
-        ("ghs_", "a GitHub token", 16, Body::Any, None),
-        ("ghu_", "a GitHub token", 16, Body::Any, None),
-        ("ghr_", "a GitHub token", 16, Body::Any, None),
-        ("github_pat_", "a GitHub token", 16, Body::Any, None),
-        ("glpat-", "a GitLab token", 16, Body::Any, None),
-        ("xoxb-", "a Slack token", 16, Body::Any, None),
-        ("xoxp-", "a Slack token", 16, Body::Any, None),
-        ("xoxa-", "a Slack token", 16, Body::Any, None),
-        ("xoxs-", "a Slack token", 16, Body::Any, None),
-        ("AKIA", "an AWS key", 16, Body::Upper, Some(16)),
-        ("ASIA", "an AWS key", 16, Body::Upper, Some(16)),
-        ("AIza", "a Google API key", 16, Body::Any, None),
-        ("hf_", "a Hugging Face token", 30, Body::Alnum, None),
-        ("npm_", "an npm token", 36, Body::Alnum, Some(36)),
-    ];
-    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----") {
-        return Some("a private key");
-    }
-    for word in text.split(|c: char| c.is_whitespace() || "\"'`=:,;()[]{}<>".contains(c)) {
-        for &(prefix, reason, shortest, shape, exact) in PREFIXES {
-            if let Some(body) = word.strip_prefix(prefix)
-                && body.len() >= shortest
-                && exact.is_none_or(|len| body.len() == len)
-                && body.bytes().all(|b| match shape {
-                    Body::Any => b.is_ascii_alphanumeric() || b == b'_' || b == b'-',
-                    Body::Alnum => b.is_ascii_alphanumeric(),
-                    Body::Upper => b.is_ascii_uppercase() || b.is_ascii_digit(),
-                })
-            {
-                return Some(reason);
-            }
-        }
-        // A JWT: three base64url parts, the first a JSON header ("eyJ").
-        if word.starts_with("eyJ") {
-            let parts: Vec<&str> = word.trim_end_matches('.').split('.').collect();
-            if parts.len() == 3 && parts.iter().all(|part| part.len() >= 8) {
-                return Some("a JSON web token");
-            }
+/// The warning for an export of `text`: it names the kinds of the certain findings and counts
+/// the heuristic ones that are not part of a certain one. `None` when there is neither; that is
+/// not a promise that nothing secret is there.
+fn secret_warning(text: &str) -> Option<String> {
+    let (certain, heuristic): (Vec<_>, Vec<_>) = secrets::find(text)
+        .into_iter()
+        .partition(|f| f.certainty == Certainty::Certain);
+    let mut named: Vec<&str> = Vec::new();
+    for finding in &certain {
+        if !named.contains(&finding.what) {
+            named.push(finding.what);
         }
     }
-    None
+    // Both lists are ordered by start, so one pass tells which heuristics overlap a certain one.
+    let mut others = 0;
+    let (mut next, mut covered) = (0, 0);
+    for finding in &heuristic {
+        while next < certain.len() && certain[next].span.start < finding.span.end {
+            covered = covered.max(certain[next].span.end);
+            next += 1;
+        }
+        if covered <= finding.span.start {
+            others += 1;
+        }
+    }
+    let counted = match others {
+        0 => None,
+        1 => Some("1 other string that could be a secret".to_string()),
+        n => Some(format!("{n} other strings that could be secrets")),
+    };
+    let holds = match (named.is_empty(), counted) {
+        (true, None) => return None,
+        (true, Some(counted)) => counted.replace("other ", ""),
+        (false, None) => named.join(", "),
+        (false, Some(counted)) => format!("{}, and {counted}", named.join(", ")),
+    };
+    Some(format!(
+        "This transcript looks like it contains {holds}. Exports are verbatim, including \
+         everything the agents read and ran, so check it before sharing. A transcript without \
+         this warning can still hold secrets."
+    ))
 }
 
 /// Renders events as `format`. Public to the crate for tests; the daemon calls [`export`].
@@ -706,13 +684,7 @@ pub(crate) fn render(
     // would break up a multi-line key).
     let mut text = String::new();
     collect_text(&transcript.root, &mut text);
-    let warning = credential_in(&text).map(|reason| {
-        format!(
-            "This transcript looks like it contains {reason}. Exports are verbatim, including \
-             everything the agents read and ran, so check it before sharing. A transcript \
-             without this warning can still hold secrets."
-        )
-    });
+    let warning = secret_warning(&text);
     let content = match format {
         ExportFormat::Markdown => render_markdown(&transcript),
         ExportFormat::Json => {
@@ -721,7 +693,7 @@ pub(crate) fn render(
     };
     // A key in a transcript recorded before keys were masked, or split across pieces of text
     // the transcript joins, is masked here too.
-    let content = imperium_cloud_client::key::redact(&content).into_owned();
+    let content = imperium_api::mask_keys(&content).into_owned();
     SessionExportResult {
         format,
         filename: filename(title, session_id, format),
@@ -940,7 +912,7 @@ mod tests {
         list.push(at(
             "root",
             SessionEvent::TextDelta {
-                text: "the key is ghp_abcdefghijklmnopqrstuvwxyz0123".into(),
+                text: ["the key is ghp_", "abcdefghijklmnopqrstuvwxyz0123"].concat(),
             },
         ));
         let result = render("s1", "t", &list, ExportFormat::Json, true);
@@ -953,22 +925,10 @@ mod tests {
     fn git_hashes_do_not_warn_but_known_credential_shapes_do() {
         let hash = "9fceb02d0ae598e95dc970b74767f19372d61af8";
         assert_eq!(
-            credential_in(&format!("commit {hash} and {hash}12345678")),
+            secrets::certain(&format!("commit {hash} and {hash}12345678")),
             None
         );
-        for (text, reason) in [
-            ("key sk-ant-abcdefghijklmnop1234", "Anthropic"),
-            ("AKIAABCDEFGHIJKLMNOP", "AWS"),
-            ("token=glpat-abcdefghij0123456789", "GitLab"),
-            ("-----BEGIN RSA PRIVATE KEY-----\nMIIE", "private key"),
-            (
-                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r",
-                "web token",
-            ),
-        ] {
-            assert!(credential_in(text).unwrap().contains(reason), "{text}");
-        }
-        assert_eq!(credential_in("sk-short"), None);
+        assert_eq!(secrets::certain("sk-short"), None);
         // Ordinary identifiers that share a prefix are not credentials.
         for text in [
             "npm_config_registry_url_value_here",
@@ -977,10 +937,28 @@ mod tests {
             "AKIA_is_a_prefix_only",
             "ASIAPACIFICREGION",
         ] {
-            assert_eq!(credential_in(text), None, "{text}");
+            assert_eq!(secrets::certain(text), None);
         }
-        for (text, reason) in [
-            // Built from parts so secret scanners do not flag the test file.
+        // Built from parts so secret scanners do not flag the test file.
+        for (case, (text, reason)) in [
+            (
+                ["key sk-ant-", "abcdefghijklmnop1234"].concat(),
+                "Anthropic",
+            ),
+            (["AKIA", "ABCDEFGHIJKLMNOP"].concat(), "AWS"),
+            (["token=glpat-", "abcdefghij0123456789"].concat(), "GitLab"),
+            (
+                ["-----BEGIN RSA ", "PRIVATE KEY-----\nMIIE"].concat(),
+                "private key",
+            ),
+            (
+                [
+                    "Authorization: Bearer eyJ",
+                    "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r",
+                ]
+                .concat(),
+                "web token",
+            ),
             (["sk_live_", "abcdefghijklmnop1234"].concat(), "Stripe"),
             (["ASIA", "ABCDEFGHIJKLMNOP"].concat(), "AWS"),
             (
@@ -991,9 +969,31 @@ mod tests {
                 ["hf_", "abcdefghijklmnopqrstuvwxyzABCDEFGH"].concat(),
                 "Hugging Face",
             ),
-        ] {
-            assert!(credential_in(&text).unwrap().contains(reason), "{text}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                secrets::certain(&text).is_some_and(|what| what.contains(reason)),
+                "case {case}"
+            );
         }
+    }
+
+    #[test]
+    fn the_warning_names_certain_findings_and_counts_the_others() {
+        let github = ["ghp_", "abcdefghijklmnopqrstuvwxyz0123"].concat();
+        let token = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let both = secret_warning(&format!("{github} {github} {token}")).unwrap_or_default();
+        assert!(both.starts_with(
+            "This transcript looks like it contains a GitHub token, and 1 other string that \
+             could be a secret. "
+        ));
+        let only = secret_warning(&format!("{token} {token}")).unwrap_or_default();
+        assert!(only.starts_with(
+            "This transcript looks like it contains 2 strings that could be secrets. "
+        ));
+        assert!(secret_warning("nothing here").is_none());
     }
 
     #[test]
@@ -1004,7 +1004,7 @@ mod tests {
             SessionEvent::ToolFinished {
                 call_id: "c9".into(),
                 ok: true,
-                output: "cat .env\nTOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123\n".into(),
+                output: ["cat .env\nTOKEN=ghp_", "abcdefghijklmnopqrstuvwxyz0123\n"].concat(),
                 tool: Some("run_command".into()),
                 duration_ms: None,
             },
