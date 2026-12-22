@@ -36,7 +36,7 @@ impl Agent {
                 text.push_str(&status);
                 listed = paused.clone();
             }
-            self.note_user_request(&message.text);
+            self.note_message(Some(&message.id), &message.text);
             let rendered = self.render_attachments(&message.attachments).await;
             self.emit(SessionEvent::Steered {
                 id: message.id,
