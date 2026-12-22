@@ -1004,6 +1004,23 @@ async fn declassify_asks_the_user_every_time() {
     assert!(!seen.reply.contains("token-1"), "{seen:?}");
 }
 
+/// The frames hold no mode of their own, so the answer is the session's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_reads_the_sessions_mode() {
+    let body = r#"  { text: "mode {session.mode()}", status: ReplyStatus.done }"#;
+    for (mode, name) in [
+        (PermissionMode::Default, "mode default"),
+        (PermissionMode::Plan, "mode plan"),
+    ] {
+        let setup = Setup {
+            mode,
+            ..Setup::default()
+        };
+        let seen = run(setup, body).await;
+        assert_eq!(seen.reply, name, "{seen:?}");
+    }
+}
+
 // ---- checkpoints, rewinds and branches ----
 
 const RISKY: &str = r#"  let cp = session.checkpoint(label: "before")
