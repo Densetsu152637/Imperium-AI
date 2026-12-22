@@ -73,9 +73,10 @@ pub use permissions::{
     AutoPermissionSettings, PermissionSettings, save_permission_lists, save_permissions,
 };
 pub use registry::{
-    LegacyWorktreeDir, SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe,
-    describe_key, migrate_local_switch, move_legacy_worktree_dir, set_user_setting,
-    set_user_settings, setting,
+    LegacyWorktreeDir, NEVER_SYNC_ROOTS, SETTINGS, SYNC_UNITS, SetError, SettingDef, SettingKind,
+    SettingState, SyncChange, SyncClass, SyncScope, SyncUnit, describe, describe_key,
+    migrate_local_switch, move_legacy_worktree_dir, set_user_setting, set_user_settings, setting,
+    sync_class, sync_direction, sync_unit, team_unit,
 };
 pub use secret_owners::{
     CLOUD_KEY_SECRET, RESERVED_SECRET_PREFIX, SecretUser, cloud_secret, connector_owns,

@@ -20,12 +20,14 @@ use crate::{Paths, SecretName};
 
 mod legacy;
 mod state;
+mod sync;
 mod table;
 mod types;
 mod write;
 
 pub use legacy::*;
 pub use state::*;
+pub use sync::*;
 pub use table::*;
 pub use types::*;
 pub use write::*;

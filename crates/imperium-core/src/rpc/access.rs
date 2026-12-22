@@ -382,6 +382,20 @@ mod tests {
     use imperium_config::{Config, Layer, Paths};
     use imperium_protocol::jsonrpc::Outcome;
 
+    /// A personal setting applies on import without a review, so it may be none of the settings
+    /// that widen agents or open the machine; nothing that opens the machine syncs at all.
+    #[test]
+    fn no_personal_sync_unit_widens_agents_and_no_access_setting_syncs() {
+        use imperium_config::{SYNC_UNITS, SyncScope};
+        for unit in SYNC_UNITS {
+            assert!(!user_only_setting(unit.key), "{}", unit.key);
+            if unit.scope == SyncScope::Personal {
+                assert!(!widening_setting(unit.key), "{}", unit.key);
+                assert!(!opt_in_setting(unit.key), "{}", unit.key);
+            }
+        }
+    }
+
     /// `phone.public_url` is where a pairing QR code sends a phone, so only the user sets or
     /// unsets it: a loopback token holder and a paired phone get `-32005`, and nothing is saved.
     #[test]
