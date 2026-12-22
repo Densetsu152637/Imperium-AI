@@ -35,7 +35,12 @@ impl Agent {
             self.emit(SessionEvent::Notice {
                 message: format!(
                     "{again} of the workflow's required references did not fit beside the task; \
-                     the agent has to load them again before it writes or runs commands"
+                     the agent has to load them again{}",
+                    if self.shared.enforce == Enforce::RequiredBeforeAction {
+                        " before it writes or runs commands"
+                    } else {
+                        ""
+                    }
                 ),
             });
         }
