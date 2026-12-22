@@ -22,6 +22,7 @@ Steps
 | 12 | Binary | Open a binary file | "Binary file" with the reason and size; no viewer |
 | 13 | File changed on disk | Edit the open file outside the app, use "Refresh" | New content shown; if the file vanished, "Could not read the file again" with "Try again" |
 | 14 | Comment on a selection | Select text in the viewer or in a Markdown preview | "Comment on selection" popover (textarea "Comment", placeholder "Comment on this..."); saving adds a comment above the session composer (SES-02 step 9) |
+| 15 | Present | Open a `.md` file, press F5 (or the "Present" button); Right, Left, Space, Page Down, Home, End, a number then Enter; F; Tab; Esc | A slide at a time over the whole window, announced "Slide 1 of 3"; split at `---`, `***`, `___`, or before level 1 and 2 headings when there is none; Tab stays inside; "Full screen" (desktop app) fills the screen and leaving restores it; Esc returns focus to the source with the slide's first line marked; editing the file keeps the current slide |
 
 Success criteria
 
