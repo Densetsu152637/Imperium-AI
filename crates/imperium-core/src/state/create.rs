@@ -647,6 +647,12 @@ impl DaemonState {
                     .without_grants()
                     .with_permissions(permissions)
                     .with_sandbox(imperium_tools::Sandbox::Throwaway(tier));
+            } else {
+                // `--sandbox none` (and a prompt preview) makes no copy, so the session is in the
+                // caller's own folders: read-only, whatever the user's rules allow, and without
+                // the grants, whose folders are the host's too. The path stays the same for every
+                // run, which a replayed tape needs.
+                workspace = workspace.without_grants().with_read_only();
             }
             // A remote runtime's folders are reached only through its client, a process on
             // this machine, so every tool would fail mid-run: refused before the session starts.

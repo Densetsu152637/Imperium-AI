@@ -561,7 +561,7 @@ impl Prepared {
 
 /// The mode a run is held to: one that allows more than `default` becomes `default`, a stricter
 /// one stays. So a call that would ask is denied, whatever the request named.
-fn at_most_default(mode: PermissionMode) -> PermissionMode {
+pub(crate) fn at_most_default(mode: PermissionMode) -> PermissionMode {
     match mode {
         PermissionMode::Plan | PermissionMode::Ask | PermissionMode::Default => mode,
         PermissionMode::Auto | PermissionMode::AcceptEdits | PermissionMode::Full => {
@@ -834,7 +834,8 @@ impl EvalRun {
 
     /// Makes the run's throwaway sandbox for a session over `workspace` (none: an empty copy),
     /// and returns the tier its commands run under (one that refuses them all where there is no
-    /// backend). `Ok(None)`: the run asked for no sandbox, so the session's commands stay refused.
+    /// backend). `Ok(None)`: the run asked for no sandbox, so the session's commands stay refused
+    /// and the caller's folders are read-only to it.
     /// An error refuses the run. A prompt preview runs no command and makes none.
     pub(crate) fn make_sandbox(
         &self,

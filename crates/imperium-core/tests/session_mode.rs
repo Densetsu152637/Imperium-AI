@@ -498,6 +498,45 @@ async fn eval_harness(connection: &mut Connection, mut params: Value) -> Value {
     result["harness"]["name"].clone()
 }
 
+/// An evaluation session is held to `default` while it runs too: a wider mode set on it becomes
+/// `default`, a stricter one applies, and an ordinary session takes whatever the user sets.
+#[tokio::test]
+async fn a_running_evaluation_session_is_never_raised_above_the_default_mode() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "");
+    let mut cli = connect_cli(&state);
+    let evaluation = rpc(
+        &mut cli,
+        "session.eval_create",
+        json!({"project_dir": project.path().to_string_lossy(),
+            "options": eval_options(json!({}))}),
+    )
+    .await
+    .expect("the run starts")["session_id"]
+        .clone();
+    let mut user = connect(&state);
+    let other = tempfile::tempdir().unwrap();
+    let ordinary = json!(create(&mut user, other.path(), json!({})).await.unwrap());
+    for (session, asked, applied) in [
+        (&evaluation, "full", "default"),
+        (&evaluation, "plan", "plan"),
+        (&evaluation, "accept_edits", "default"),
+        (&evaluation, "auto", "default"),
+        (&ordinary, "full", "full"),
+    ] {
+        let set = rpc(
+            &mut user,
+            "session.control",
+            json!({"session_id": session, "action": "set_permission_mode",
+                "permission_mode": asked}),
+        )
+        .await
+        .expect("the mode is set");
+        assert_eq!(set["permission_mode"], applied, "{asked}: {set:#}");
+    }
+}
+
 /// A harness that acts on `eval.is_headless`, which must not decide whether it is confined.
 const CLAIMS_HEADLESS: &str = r#"meta { name: "claims", version: "0.1.0", description: "Asks whether it is headless" }
 

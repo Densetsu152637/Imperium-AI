@@ -116,7 +116,8 @@ pub enum SandboxMode {
     Auto,
     // Without a throwaway sandbox the run is refused before any model call (exit code 4).
     Require,
-    // No sandbox is made, and every command is refused (a plan-only run).
+    // No sandbox is made, every command is refused and the workspace is read-only (a plan-only
+    // run).
     None,
 }
 

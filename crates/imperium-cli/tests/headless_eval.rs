@@ -888,15 +888,22 @@ async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_fu
     let daemon = Daemon::start("").await;
     let mods = daemon.config_dir().join("mods");
     std::fs::create_dir_all(&mods).unwrap();
-    let (url, _) = endpoint(write_script()).await;
+    // The run is on another folder and names the file outright: a run on Imperium's own folder is
+    // refused up front, or read-only under `--sandbox none`, and this tests the refusal of the
+    // write itself.
+    let workspace = tempfile::tempdir().unwrap();
+    let path = mods.join("notes.txt").display().to_string();
+    let (url, seen) = endpoint(vec![
+        tool_call_body("write_file", &json!({"path": path, "content": "hi"})),
+        text_body("Done."),
+    ])
+    .await;
     let outcome = daemon
         .run(&run_args(
             "Write notes.txt.",
-            &mods,
+            workspace.path(),
             &url,
-            // No sandbox: with one, the run is refused up front (the folder is Imperium's own),
-            // and this tests the refusal of the write itself.
-            &["--sandbox", "none", "--permission-mode", "full"],
+            &["--permission-mode", "full"],
         ))
         .await;
     let out = &outcome.json;
@@ -905,6 +912,8 @@ async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_fu
     // Refused outright, before anyone is asked.
     assert_eq!(out["failed_tool_calls"], 1, "{out:#}");
     assert_eq!(out["permission_requests"], json!([]));
+    let result = last_result(seen.lock().unwrap().last().unwrap());
+    assert!(result.contains("was not run"), "{result}");
 }
 
 fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
@@ -1958,7 +1967,8 @@ async fn a_subagents_command_is_refused_in_full_mode() {
     let daemon = Daemon::start("").await;
     let workspace = tempfile::tempdir().unwrap();
     let (url, seen) = delegating_endpoint(
-        json!({"brief": "Write the marker file in the project folder.", "access": "write"}),
+        // Not a writer: under `--sandbox none` the folder is read-only, so none starts.
+        json!({"brief": "Write the marker file in the project folder."}),
         Some(json!({"command": "echo x > marker"})),
     )
     .await;
@@ -3022,6 +3032,46 @@ async fn every_run_works_in_a_copy_whatever_the_machine_can_confine() {
         assert!(command.contains(REFUSAL), "{command}");
         assert!(out["sandbox"]["reason"].is_string(), "{out:#}");
     }
+}
+
+/// `--sandbox none` makes no copy, so the run is in the workspace itself: it reads there and never
+/// writes, though the user's rules allow the write, and a writer subagent is not started.
+#[tokio::test]
+async fn none_reads_the_workspace_and_never_writes_to_it() {
+    let daemon =
+        Daemon::start("[[permissions.rules]]\ntool = \"write_file\"\naction = \"allow\"\n").await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("seed.txt"), "seed").unwrap();
+    let before = snapshot(workspace.path());
+    let (url, seen) = endpoint(vec![
+        tool_call_body("read_file", &json!({"path": "seed.txt"})),
+        tool_call_body("write_file", &json!({"path": "notes.txt", "content": "hi"})),
+        tool_call_body("write_file", &json!({"path": "seed.txt", "content": "hi"})),
+        tool_call_body(
+            "spawn_agent",
+            &json!({"brief": "Edit seed.txt.", "access": "write"}),
+        ),
+        text_body("Done."),
+    ])
+    .await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write notes.txt.",
+            workspace.path(),
+            &url,
+            &refusing(&[]),
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    assert!(command_result(&seen, 0).contains("seed"));
+    for n in [1, 2, 3] {
+        let result = command_result(&seen, n);
+        assert!(result.contains("read-only"), "{n}: {result}");
+    }
+    assert_eq!(out["permission_requests"], json!([]), "{out:#}");
+    assert_eq!(out["subagents"], json!([]), "{out:#}");
+    assert_eq!(snapshot(workspace.path()), before);
 }
 
 /// The cheapest whole test of the sandbox: under `--sandbox require` a candidate that writes
