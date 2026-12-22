@@ -29,7 +29,7 @@ use crate::instructions;
 
 mod notices;
 
-pub(crate) use notices::{inlined_references, notices_block};
+pub(crate) use notices::notices_block;
 
 /// The most tokens the user's current task keeps, and the share of the budget (one part in this
 /// many) it never exceeds. A longer one is shortened in the middle, with a mark.

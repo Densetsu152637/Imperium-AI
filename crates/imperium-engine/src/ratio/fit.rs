@@ -17,8 +17,8 @@
 //! When nothing useful can be done the request goes out whole, and the endpoint's own error ends
 //! the call.
 //!
-//! The references the turn requires are kept before every other text. When a request has to go out
-//! without one of them all the same, the agent is told before the model answers
+//! The references the turn requires ([`super::SafePoints::required_references`]) are kept before
+//! every other text. When a request has to go out without one of them all the same, the agent is told before the model answers
 //! ([`super::SafePoints::references_left_out`]), and its gate holds the next write.
 
 use std::collections::{HashMap, HashSet};
@@ -334,17 +334,33 @@ impl Draft {
         }
     }
 
-    /// The `required` references a request with summarised messages does not hold.
-    fn lacks(&self, required: Vec<String>) -> Vec<String> {
-        if self.covers == 0 || required.is_empty() {
+    /// The references whose loaded text the messages hold.
+    fn held(&self) -> HashSet<String> {
+        let pinned = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
+        kept::held_references(&pinned)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The required references a request with summarised messages does not hold. The main
+    /// conversation has to hold every one; another one, only those it held before it was shortened
+    /// (a program may give a conversation of its own none).
+    fn lacks(&self, call: &ChatCall) -> Vec<String> {
+        if self.covers == 0 {
             return Vec::new();
         }
-        let pinned = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
-        let held = kept::held_references(&pinned);
+        let mut required = required_references(call);
+        if required.is_empty() {
+            return required;
+        }
+        let held = self.held();
+        required.retain(|name| !held.contains(name));
+        if !call.main && !required.is_empty() {
+            let before = Draft::whole(&call.snapshot).held();
+            required.retain(|name| before.contains(name));
+        }
         required
-            .into_iter()
-            .filter(|name| !held.contains(&name.as_str()))
-            .collect()
     }
 
     /// Tells the watch when the text that stands for older messages is labelled as they were.
@@ -411,18 +427,14 @@ fn first_cut(messages: &[ChatMessage], measured: &Measured, room: u64) -> usize 
         .map_or(cut, |last| cut.min(last))
 }
 
-/// The references the turns of the call's conversation require, as their messages carry them. Read
-/// from the stored messages: a summary's block holds the names no more.
+/// The references the turn requires, as the agent has them on record. The messages do not say it: a
+/// rule an earlier compaction kept stands there like any other loaded text.
 fn required_references(call: &ChatCall) -> Vec<String> {
-    let Snapshot { view, spans, .. } = &call.snapshot;
-    kept::inlined_references(
-        view.messages
-            .iter()
-            .enumerate()
-            .filter(|(_, message)| message.role == "user")
-            // The system message is the first of the request.
-            .map(|(at, message)| (message.text.as_str(), spans.get(&(at + 1)))),
-    )
+    call.host
+        .safe_points
+        .as_ref()
+        .map(|points| points.required_references())
+        .unwrap_or_default()
 }
 
 /// The conversation as the call's request carries it ([`fit`]). The agent is told which required
@@ -433,7 +445,7 @@ fn required_references(call: &ChatCall) -> Vec<String> {
 /// As [`fit`].
 pub(super) async fn fitted(call: &ChatCall) -> Result<Draft, HostError> {
     let draft = fit(call).await?;
-    let lacking = draft.lacks(required_references(call));
+    let lacking = draft.lacks(call);
     if !lacking.is_empty()
         && let Some(points) = &call.host.safe_points
     {

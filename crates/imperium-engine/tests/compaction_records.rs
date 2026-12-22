@@ -434,11 +434,14 @@ async fn a_stopped_turn_without_a_record_of_the_gate_is_asked_for_every_required
     stopped_after_the_rules_were_dropped(true).await;
 }
 
-/// Reads files while the request holds the rules, which the turn's message carries. Then it
-/// writes, loads them and writes again.
+/// Answers "ok" until it is `busy`. Then it reads files while the request holds the rules, writes,
+/// loads them and writes again.
 #[derive(Debug, Default)]
 struct RatioWorker {
     rules: String,
+    busy: AtomicBool,
+    /// The messages of the first request while it is busy.
+    first: Mutex<Option<Value>>,
     reads: AtomicUsize,
     after: AtomicUsize,
 }
@@ -454,7 +457,11 @@ impl ChatClient for RatioWorker {
             if asks_for_summary(&messages) {
                 return Ok(answer("Some files were read."));
             }
+            if !self.busy.load(Ordering::SeqCst) {
+                return Ok(answer("ok"));
+            }
             let holds = messages.to_string().contains(RULE.trim());
+            self.first.lock().unwrap().get_or_insert(messages);
             let read = self.reads.load(Ordering::SeqCst);
             if self.after.load(Ordering::SeqCst) == 0 && holds && read < 40 {
                 self.reads.fetch_add(1, Ordering::SeqCst);
@@ -546,6 +553,7 @@ async fn a_ratio_turn_shortened_without_a_required_rule_is_held_at_once() {
     let rules = setup.rules();
     let worker = Arc::new(RatioWorker {
         rules: rules.clone(),
+        busy: AtomicBool::new(true),
         ..RatioWorker::default()
     });
     let config = setup.config(Arc::clone(&worker) as Arc<dyn ChatClient>, 200_000);
@@ -562,6 +570,48 @@ async fn a_ratio_turn_shortened_without_a_required_rule_is_held_at_once() {
         worker.reads.load(Ordering::SeqCst) > 0,
         "the rules were there"
     );
+    assert!(events.iter().any(told_to_reload));
+    assert_held_then_let_go(&events, &rules);
+}
+
+/// The rules came with an early turn, which a compaction between turns then summarised: they stand in
+/// the kept-context block, and the next turn's message does not repeat them. When that turn's
+/// requests are shortened without them, it is held as the first turn is.
+#[tokio::test]
+async fn a_ratio_turn_is_held_when_a_rule_an_earlier_compaction_kept_is_left_out() {
+    let setup = Setup::new(1_200);
+    let rules = setup.rules();
+    let worker = Arc::new(RatioWorker {
+        rules: rules.clone(),
+        ..RatioWorker::default()
+    });
+    let config = setup.config(Arc::clone(&worker) as Arc<dyn ChatClient>, 200_000);
+    let options = SessionOptions {
+        ratio_harness: Some(loop_harness(40_000)),
+        ..SessionOptions::default()
+    };
+    let session = spawn(config, options);
+    let mut events = session.subscribe();
+    // A compaction asked for keeps the last two turns as they are.
+    for text in ["Hello.", "Which lexer is it?", "Where are its tests?"] {
+        session.send_typed(text.into()).unwrap();
+        finish(&session, &mut events).await;
+    }
+    let fit = session.compact().await.unwrap();
+    assert!(fit.compaction.is_some(), "{fit:?}");
+    worker.busy.store(true, Ordering::SeqCst);
+    session.send_typed(TASK.into()).unwrap();
+    let events = finish(&session, &mut events).await;
+
+    let first = worker.first.lock().unwrap().take().expect("a request");
+    let kept = first[1]["content"].as_str().unwrap();
+    assert!(
+        kept.contains("<context-manifest kept=\"true\">") && kept.contains(RULE.trim()),
+        "{kept}"
+    );
+    let latest = first.as_array().and_then(|all| all.last()).unwrap();
+    assert!(latest["content"].as_str().unwrap().contains(TASK));
+    assert!(!latest.to_string().contains(RULE.trim()), "{latest}");
     assert!(events.iter().any(told_to_reload));
     assert_held_then_let_go(&events, &rules);
 }

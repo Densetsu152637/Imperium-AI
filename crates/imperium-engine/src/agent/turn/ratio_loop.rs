@@ -12,6 +12,8 @@ use crate::loop_guard::{Detection, LoopGuard, LoopGuardConfig, nudge_body, stop_
 pub(crate) struct RatioLoopWatch {
     state: Mutex<State>,
     cancel: CancelToken,
+    /// What the turn's manifest requires, as the agent's gate has it.
+    required: Vec<String>,
 }
 
 struct State {
@@ -37,7 +39,7 @@ pub(crate) fn turn_token(outer: &CancelToken) -> (CancelToken, tokio::task::Join
 }
 
 impl RatioLoopWatch {
-    pub(crate) fn new(config: LoopGuardConfig, cancel: CancelToken) -> Self {
+    pub(crate) fn new(config: LoopGuardConfig, cancel: CancelToken, required: Vec<String>) -> Self {
         Self {
             state: Mutex::new(State {
                 guard: LoopGuard::new(config),
@@ -46,6 +48,7 @@ impl RatioLoopWatch {
                 left_out: Vec::new(),
             }),
             cancel,
+            required,
         }
     }
 
@@ -114,6 +117,10 @@ impl crate::ratio::SafePoints for RatioLoopWatch {
         state.pending = true;
     }
 
+    fn required_references(&self) -> Vec<String> {
+        self.required.clone()
+    }
+
     fn references_left_out(&self, references: &[String]) {
         lock(&self.state)
             .left_out
@@ -129,7 +136,7 @@ mod tests {
     async fn a_loop_stop_ends_the_turn_token_and_not_the_runs() {
         let outer = CancelToken::new();
         let (turn, forward) = turn_token(&outer);
-        let watch = RatioLoopWatch::new(LoopGuardConfig::default(), turn.clone());
+        let watch = RatioLoopWatch::new(LoopGuardConfig::default(), turn.clone(), Vec::new());
         for _ in 0..2 {
             for _ in 0..3 {
                 watch.record("read_file", "{}", "x");

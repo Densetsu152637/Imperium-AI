@@ -101,6 +101,8 @@ impl Agent {
         let watch = Arc::new(RatioLoopWatch::new(
             self.shared.loop_guard,
             turn_cancel.clone(),
+            // The gate was armed as the turn's parts were built.
+            lock(&self.required).clone(),
         ));
         let mut side = self.ratio_side(
             harness,

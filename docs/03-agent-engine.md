@@ -1327,8 +1327,9 @@ turn. The desktop shows it in the session's *Context and outputs* section
   messages in their place, with the user's requests, the file paths and the app's notices, as far as
   size limits allow; older requests may be dropped, long ones shortened. The summary is a model call of the same model, counts against the same budgets, and is
   reused until the window is full again. A request that cannot be made to fit is sent as it is,
-  and the model's own error ends the call. The references the turn requires are kept before every
-  other text. If one of them still does not fit, the request goes out without it, a notice says so,
+  and the model's own error ends the call. The references the turn requires, by the gate's
+  record, are kept before every other text, also those that an earlier compaction carried over in the
+  kept-context block. If one of them still does not fit, the request goes out without it, a notice says so,
   and the gate closes before the model's answer is acted on: under `required-before-action` the next write or
   command is held until `context_load` has loaded it again. A frame that cannot call `context_load`
   stays held until the next turn. Between turns the same compaction applies to a
