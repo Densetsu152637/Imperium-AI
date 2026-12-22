@@ -1,0 +1,23 @@
+{
+  "1": [
+    {"phase":"Investigate","label":"investigate:1","profile":"doctrine:debugger","tier":1,"isolation":null,"schema":"82e5d6cf48c9","promptHash":"69f1593c63d4f9ce"},
+    {"phase":"Refute","label":"refute:1","profile":"doctrine:critic","tier":1,"isolation":null,"schema":"398e4a58ef5b","promptHash":"8b613b37c0d92a7d"}
+  ],
+  "2": [
+    {"phase":"Locate","label":"locate","profile":"doctrine:explorer","tier":2,"isolation":null,"schema":"2fe68ffa4dbc","promptHash":"4362605e1f541861"},
+    {"phase":"Investigate","label":"investigate:1","profile":"doctrine:debugger","tier":2,"isolation":null,"schema":"82e5d6cf48c9","promptHash":"a02903e86e71452a"},
+    {"phase":"Refute","label":"refute:1","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"398e4a58ef5b","promptHash":"8b613b37c0d92a7d"},
+    {"phase":"Prove","label":"regression-test","profile":"doctrine:tester","tier":2,"isolation":null,"schema":"0ce0968ad5c0","promptHash":"4a47c92b58497a10"},
+    {"phase":"Prove","label":"regression-run","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"9bdf26633f0e","promptHash":"8c819b46364d846f"},
+    {"phase":"Record","label":"incident-record","profile":"doctrine:documenter","tier":2,"isolation":null,"schema":"fd4fe1573fca","promptHash":"11ea7e1587a11e44"}
+  ],
+  "3": [
+    {"phase":"Locate","label":"locate","profile":"doctrine:explorer","tier":3,"isolation":null,"schema":"2fe68ffa4dbc","promptHash":"4362605e1f541861"},
+    {"phase":"Investigate","label":"investigate:1","profile":"doctrine:debugger","tier":3,"isolation":null,"schema":"82e5d6cf48c9","promptHash":"a02903e86e71452a"},
+    {"phase":"Refute","label":"refute:1","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"398e4a58ef5b","promptHash":"b2b80862fc6f0243"},
+    {"phase":"Refute","label":"refute:2","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"398e4a58ef5b","promptHash":"af0d1870cfae956a"},
+    {"phase":"Prove","label":"regression-test","profile":"doctrine:tester","tier":3,"isolation":null,"schema":"0ce0968ad5c0","promptHash":"4a47c92b58497a10"},
+    {"phase":"Prove","label":"regression-run","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"9bdf26633f0e","promptHash":"8c819b46364d846f"},
+    {"phase":"Record","label":"incident-record","profile":"doctrine:documenter","tier":3,"isolation":null,"schema":"fd4fe1573fca","promptHash":"e877351c68c086b2"}
+  ]
+}

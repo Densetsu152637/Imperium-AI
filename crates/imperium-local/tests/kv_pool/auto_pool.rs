@@ -326,3 +326,27 @@ async fn an_auto_initial_pool_starts_at_the_ceiling_and_never_grows() {
     }
     assert_eq!(log.launches("a"), 1);
 }
+
+#[tokio::test]
+async fn a_refused_context_lowers_the_planned_window_for_every_agent() {
+    let (supervisor, _) = start_auto(64);
+    assert_eq!(supervisor.planned_context("a"), Some(262_144));
+    // A limit above the plan, or none, changes nothing.
+    supervisor.note_context_limit("a", 300_000);
+    supervisor.note_context_limit("a", 0);
+    assert_eq!(supervisor.planned_context("a"), Some(262_144));
+    supervisor.note_context_limit("a", 20_736);
+    assert_eq!(supervisor.planned_context("a"), Some(20_736));
+    // A later, larger report does not raise it again.
+    supervisor.note_context_limit("a", 30_000);
+    assert_eq!(supervisor.planned_context("a"), Some(20_736));
+    // A new plan (the settings changed the window) starts afresh.
+    supervisor.set_model_settings(only(
+        "a",
+        LocalModelSettings {
+            context: Some(40_000.into()),
+            ..LocalModelSettings::default()
+        },
+    ));
+    assert_eq!(supervisor.planned_context("a"), Some(40_000));
+}

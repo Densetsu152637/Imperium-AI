@@ -1,0 +1,13 @@
+{
+  "1": [
+    {"phase":"Read","label":"read","profile":"doctrine:explorer","tier":1,"isolation":null,"schema":"be62f6e0f274","promptHash":"8664df746b5c7ade"}
+  ],
+  "2": [
+    {"phase":"Read","label":"read","profile":"doctrine:explorer","tier":2,"isolation":null,"schema":"be62f6e0f274","promptHash":"8664df746b5c7ade"},
+    {"phase":"Pickup","label":"stale:EX/2","profile":"doctrine:explorer","tier":2,"isolation":null,"schema":"b5568dd206b3","promptHash":"b2e01d50fc02611d"}
+  ],
+  "3": [
+    {"phase":"Read","label":"read","profile":"doctrine:explorer","tier":3,"isolation":null,"schema":"be62f6e0f274","promptHash":"8664df746b5c7ade"},
+    {"phase":"Pickup","label":"stale:EX/2","profile":"doctrine:explorer","tier":3,"isolation":null,"schema":"b5568dd206b3","promptHash":"b2e01d50fc02611d"}
+  ]
+}

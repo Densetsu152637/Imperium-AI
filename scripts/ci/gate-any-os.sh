@@ -23,9 +23,10 @@
 #
 # A release train's own pull request (FULL_TRAIN=true) is stricter still, whatever paths changed and
 # with or without the label: the Rust, script-worker and limits families need Linux and Windows, and
-# deny, confine, sandbox-noble and limits-dbus must succeed.
+# deny, confine, sandbox-noble and limits-dbus must succeed, and the Linux presence test when it
+# applies (PRESENCE=true).
 #
-# Env: FAMILIES (`;` separated; empty passes at once), REQUIRED_JOBS (`;` separated exact job names that
+# Env: PRESENCE (`true` when the presence test applies; read with FULL_TRAIN), FAMILIES (`;` separated; empty passes at once), REQUIRED_JOBS (`;` separated exact job names that
 #      must succeed, e.g. a Linux-only end-to-end test), SECURITY (`true` for a security-labelled pull
 #      request), BOTH_OS_FAMILIES (`;` separated, the families that then need Linux and Windows green),
 #      PR_NUMBER (reads the live labels), REPO, RUN_ID, GH_TOKEN (gh reads the jobs and the labels),
@@ -60,7 +61,9 @@ if [ "${FULL_TRAIN:-false}" = true ]; then
   full_families='rust;script-worker;limits'
   families="$(split "${FAMILIES:-};$full_families" | sort -u)"
   both="$(split "${BOTH_OS_FAMILIES:-};$full_families" | sort -u)"
-  required="$(split "${REQUIRED_JOBS:-};deny;confine (ubuntu-24.04);sandbox-noble;limits-dbus" | sort -u)"
+  full_jobs='deny;confine (ubuntu-24.04);sandbox-noble;limits-dbus'
+  if [ "${PRESENCE:-false}" = true ]; then full_jobs+=';presence-e2e / presence e2e (linux)'; fi
+  required="$(split "${REQUIRED_JOBS:-};$full_jobs" | sort -u)"
 fi
 if [ "$security" != true ]; then both=''; fi
 
