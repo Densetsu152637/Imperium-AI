@@ -336,7 +336,8 @@ async fn archiving_a_session_with_a_running_turn_stops_it_and_gives_up_its_call(
     // A model that never answers.
     let url = serve(Router::new().route(
         "/v1/chat/completions",
-        post(move || {
+        // Takes the body: the server does not see that a client left while one is unread.
+        post(move |_: String| {
             let held = CountDrop(Arc::clone(&ends));
             calls.fetch_add(1, Ordering::SeqCst);
             async move {
