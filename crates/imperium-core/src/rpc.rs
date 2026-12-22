@@ -110,6 +110,9 @@ use imperium_protocol::methods::{
     ModelConfig, ModelConfigParams, ModelSetConfig, ModelSetConfigParams,
 };
 use imperium_protocol::methods::{
+    ModelTune, ModelTuneCancel, ModelTuneCancelParams, ModelTuneCancelResult, ModelTuneStatus,
+};
+use imperium_protocol::methods::{
     ModelUnload, ModelUnloadParams, ModelUnloadResult, SystemResources, SystemResourcesParams,
     SystemResourcesSubscribe, SystemResourcesSubscribeParams, SystemResourcesSubscribeResult,
 };
@@ -449,6 +452,7 @@ impl Connection {
         let permitted = match notification.method.as_str() {
             imperium_protocol::methods::RESOURCES_CHANGED => self.watches_resources(),
             imperium_protocol::methods::MODEL_BENCH_PROGRESS => self.allowed.is_none(),
+            imperium_protocol::methods::MODEL_TUNE_PROGRESS => self.allowed.is_none(),
             // Suggestions, reasons and sources are the user's own business, not a phone's.
             imperium_protocol::initiative::INITIATIVE_CHANGED
             | imperium_protocol::initiative::INITIATIVE_NOTICE => self.allowed.is_none(),
@@ -1873,6 +1877,8 @@ mod tests {
     /// The user-only access calls: each hands out or changes a way into this machine.
     fn user_only_calls() -> Vec<(&'static str, Value)> {
         vec![
+            (ModelTune::NAME, json!({"model": "nope"})),
+            (ModelTuneCancel::NAME, json!({"run_id": "tune-1"})),
             (PhonePair::NAME, json!({})),
             (PhoneDevices::NAME, json!({})),
             (PhoneRevoke::NAME, json!({"id": "d1"})),

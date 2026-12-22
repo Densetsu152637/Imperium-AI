@@ -15,6 +15,15 @@ pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
         }),
         // Routing, selection and the listings read it at once; models are not started or
         // stopped here (turning it off stops new use; a loaded model is unloaded when idle).
+        "models.local.tuned_profiles" => {
+            let applied = apply_saved(state, |next, fresh| {
+                next.models.local.tuned_profiles = fresh.models.local.tuned_profiles;
+            });
+            if let Some(local) = state.local_runtime() {
+                local.apply_model_settings(&state.settings());
+            }
+            applied
+        }
         "models.local.enabled" => apply_saved(state, |next, fresh| {
             next.models.local.enabled = fresh.models.local.enabled;
         }),

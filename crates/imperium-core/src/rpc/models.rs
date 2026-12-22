@@ -302,6 +302,21 @@ impl Connection {
                     })
                 })
             }
+            ModelTune::NAME => call::<ModelTune>(c.params.take(), |params| {
+                self.user_only("tune a model")?;
+                crate::local::tune::start(Arc::clone(&self.state), params)
+            }),
+            ModelTuneStatus::NAME => call::<ModelTuneStatus>(c.params.take(), |_| {
+                Ok(crate::local::tune::status(&self.state))
+            }),
+            ModelTuneCancel::NAME => {
+                call::<ModelTuneCancel>(c.params.take(), |params: ModelTuneCancelParams| {
+                    self.user_only("cancel a tuning run")?;
+                    Ok(ModelTuneCancelResult {
+                        found: crate::local::tune::cancel(&self.state, &params.run_id),
+                    })
+                })
+            }
             ModelBench::NAME => call::<ModelBench>(c.params.take(), |params| {
                 self.user_only_widening(false, "benchmark a model")?;
                 crate::bench::start(Arc::clone(&self.state), params)
