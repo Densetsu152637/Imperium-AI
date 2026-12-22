@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { attempt, err, ok } from './result.mjs';
-import { normalizeNode, validateNode, validatePlanDoc } from './schema.mjs';
+import { normalizeNode, renameNodeRepos, renamePlanRepos, validateNode, validatePlanDoc } from './schema.mjs';
 
 const LOCK_STALE_MS = 30000;
 const LOCK_WAIT_MS = 5000;
@@ -45,44 +45,94 @@ function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function deadLockOwner(lock) {
-  const token = fs.readFileSync(lock, 'utf8');
-  const owner = /^(\d+)(?:-[a-z0-9]+)?\n?$/.exec(token);
-  if (!owner || Date.now() - fs.statSync(lock).mtimeMs <= LOCK_STALE_MS) return false;
-  const pid = Number(owner[1]);
+const OWNER_RE = /^(\d+)(?:-[a-z0-9]+)?\n?$/;
+
+/** True when pid names a process that is no longer running. A pid that cannot name a process is not treated as gone. */
+function pidGone(pid) {
   if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
   try {
     process.kill(pid, 0);
     return false;
   } catch (e) {
-    // A holder can release its lock while exiting. After confirming it is gone, ensure the path still names its token.
-    return e.code === 'ESRCH' && fs.readFileSync(lock, 'utf8') === token;
+    return e.code === 'ESRCH';
   }
+}
+
+/**
+ * True when a lock or recovery guard may be removed: it is older than the stale window and its owner is gone. A file
+ * with no readable owner (its creator died before writing the token) is orphaned once it is old. A file whose owner
+ * is alive is never orphaned, however old it is.
+ */
+function orphaned(file, io = fs) {
+  const text = io.readFileSync(file, 'utf8');
+  if (Date.now() - io.statSync(file).mtimeMs <= LOCK_STALE_MS) return false;
+  const owner = OWNER_RE.exec(text);
+  if (!owner) return true;
+  if (!pidGone(Number(owner[1]))) return false;
+  // A holder can release its lock while exiting. After confirming it is gone, ensure the path still names its token.
+  return io.readFileSync(file, 'utf8') === text;
+}
+
+/** What tells one guard file from another written under the same name: its modification time and text. */
+const identity = (file, io) => `${io.statSync(file).mtimeMs}\n${io.readFileSync(file, 'utf8')}`;
+
+/**
+ * Take the exclusive recovery guard and return the guard files to remove afterwards, in order. An orphaned guard is
+ * never removed to take it over, since a slower contender would then remove the replacement. Contenders claim a
+ * successor name derived from that orphan with the exclusive-create flag (and so on while successors are orphaned),
+ * so only one wins. The name hashes the orphan's file name, never its path: contenders may spell the plan directory
+ * differently (drive or directory case, a junction). Throws when the guard is busy, which the caller reports as not
+ * taken. Exported, with the fs functions as io, only so tests can interleave contenders.
+ */
+export function takeGuard(recovery, token, io = fs) {
+  const dead = [];
+  let file = recovery;
+  for (;;) {
+    try {
+      io.writeFileSync(file, token, { flag: 'wx' });
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      const seen = identity(file, io);
+      if (!orphaned(file, io)) throw e;
+      dead.push({ file, seen });
+      const orphan = createHash('sha256').update(`${path.basename(file)}\n${seen}`).digest('hex').slice(0, 16);
+      file = `${recovery}.${orphan}`;
+    }
+  }
+  // An earlier winner removes the orphans before its own successor. If any is gone or replaced, this claim is late.
+  if (!dead.every((d) => attempt(() => identity(d.file, io) === d.seen).value === true)) {
+    io.unlinkSync(file);
+    throw new Error('the recovery guard changed while it was being taken');
+  }
+  return [...dead.map((d) => d.file), file];
 }
 
 function reclaimStaleLock(lock) {
   const recovery = `${lock}.reap`;
-  const stale = attempt(() => deadLockOwner(lock));
+  const stale = attempt(() => orphaned(lock));
   if (!stale.ok || !stale.value) return false;
-  const guard = attempt(() => fs.openSync(recovery, 'wx'));
+  const guardToken = `${process.pid}-${Math.random().toString(36).slice(2)}\n`;
+  const guard = attempt(() => takeGuard(recovery, guardToken));
   if (!guard.ok) return false;
   try {
     // Recheck under exclusive recovery ownership. A competing writer may have already replaced the stale lock.
     const removed = attempt(() => {
-      if (!deadLockOwner(lock)) return false;
+      if (!orphaned(lock)) return false;
       fs.unlinkSync(lock);
       return true;
     });
     return removed.ok && removed.value;
   } finally {
-    fs.closeSync(guard.value);
-    fs.unlinkSync(recovery);
+    // Orphans first and our own last, the order takeGuard's late-claim check relies on.
+    for (const file of guard.value) attempt(() => fs.unlinkSync(file));
   }
 }
 
 /**
  * Run fn (which returns a Result) while holding the plan lock, a file created exclusively in the plan directory.
- * A lock older than 30 s is recovered only after confirming its holder is dead under an exclusive recovery guard.
+ * A lock older than 30 s is recovered only after confirming its holder is dead under an exclusive recovery guard;
+ * a guard or lock left empty or orphaned by a dead process is recovered the same way, so no leftover blocks recovery.
  * A live lock holds a unique token and is removed only by its owner when fn ends or on normal process exit.
  * opts.lockWaitMs: how long to wait for a busy lock (default 5 s).
  */
@@ -240,9 +290,9 @@ export function readPlanDir(dir) {
       continue;
     }
     files.set(raw.id, f);
-    nodes.push(raw);
+    nodes.push(renameNodeRepos(raw));
   }
-  return ok({ plan, nodes, problems });
+  return ok({ plan: renamePlanRepos(plan), nodes, problems });
 }
 
 /** Load a plan that must be sound: { plan, nodes: Map<id, node> }. Any problem is an error pointing at check. */

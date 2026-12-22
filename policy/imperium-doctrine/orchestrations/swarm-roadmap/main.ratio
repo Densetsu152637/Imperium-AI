@@ -10,10 +10,11 @@ obligation before(agents.merge) requires critic_converged(verdicts)
 
 type Node = { id: Str, title: Str, repo: Str, root?: Str, status: Str, deps: [Str], gated: Bool, gate?: Str, acceptance: [Str], brief: Str }
 type Nodes = { nodes: [Node] }
-type Args = { plan?: Str, nodes?: [Node], repos?: Map<Str, Str>, writers?: Map<Str, Int>, maxWriters?: Int, tier?: Int, only?: [Str], stack?: Bool, base?: Str }
-type ChildArgs = { id: Str, brief: Str, acceptance: [Str], repo: Str?, repoKey: Str, base: Str, branch: Str, tier: Int, agentBudget: Int? }
+type Assignment = { owners?: Json, completion?: Json }
+type Args = { handoffOnly?: Bool, assignments?: Map<Str, Assignment>, plan?: Str, nodes?: [Node], repos?: Map<Str, Str>, writers?: Map<Str, Int>, maxWriters?: Int, tier?: Int, only?: [Str], stack?: Bool, base?: Str }
+type ChildArgs = { handoffOnly?: Bool, owners?: Json, completion?: Json, id: Str, brief: Str, acceptance: [Str], repo: Str?, repoKey: Str, base: Str, branch: Str, tier: Int, agentBudget: Int? }
 type Acceptance = { check: Str, pass: Bool }
-type Child = { id: Str, status: Str, branch: Str?, commit: Str?, fixedUnreviewed: Bool, acceptance: [Acceptance] }
+type Child = { id: Str, status: Str, branch: Str?, commit: Str?, fixedUnreviewed: Bool, acceptance: [Acceptance], handoff?: Json }
 type Dispatch = { node: Node, from: Str }
 type Blocked = { id: Str, reason: Str }
 type Size = { ready: Int, dispatched: Int, cap: Int }
@@ -77,7 +78,10 @@ fn child_args(a: Args, tier: Int, choice: Dispatch, used_plan_agent: Bool) -> Ch
   let repo = map.get(a.repos ?? map.from::<Str, Str>([]), node.repo) ?? node.root
   let branch = "node/{re.replace_all("[^a-z0-9]+", text.lower(node.id), "-")}"
   let agent_budget: Int? = if tier <= 1 { if used_plan_agent { 2 } else { 3 } } else { none }
-  {id: node.id, brief: node.brief, acceptance: node.acceptance, repo, repoKey: node.repo, branch, base: choice.from, tier, agentBudget: agent_budget}
+  let assignment = map.get(a.assignments ?? map.from::<Str, Assignment>([]), node.id)
+  let owners = if let entry = assignment { entry.owners } else { none }
+  let completion = if let entry = assignment { entry.completion } else { none }
+  {handoffOnly: a.handoffOnly, owners, completion, id: node.id, brief: node.brief, acceptance: node.acceptance, repo, repoKey: node.repo, branch, base: choice.from, tier, agentBudget: agent_budget}
 }
 
 fn deliver(a: Args, adapter: Host, nodes: [Node]) -> Output {
@@ -107,6 +111,10 @@ fn deliver(a: Args, adapter: Host, nodes: [Node]) -> Output {
       if let response = unwrap(answer) {
         if response.id == node.id {
           delivered = delivered + [response]
+          if response.status != "converged" and not maybe.is_none(response.handoff) {
+            graph.statuses = map.set(graph.statuses, node.id, response.status)
+            continue
+          }
           if critic_converged(response) {
             graph.statuses = map.set(graph.statuses, node.id, "converged")
             graph.branches = map.set(graph.branches, node.id, response.branch ?? "")

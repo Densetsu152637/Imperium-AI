@@ -8,6 +8,9 @@
   "args": {
     "type": "object",
     "properties": {
+      "handoffOnly": { "type": "boolean" },
+      "assignment": { "type": "object" },
+      "audit": { "type": "object" },
       "rule": { "type": "string" },
       "memoryIndex": { "type": "string" },
       "repoKey": { "type": "string", "description": "stable repository identifier for the optional writer cap" },
@@ -19,7 +22,13 @@
       "branch": { "type": "string" },
       "worktree": { "type": "string" },
       "currentVersion": { "type": "string" },
-      "openClaims": { "type": "array", "items": { "type": "string" } },
+      "ownPr": { "type": "string", "description": "Fully qualified capture PR URL or owner/repo#number." },
+      "headRepository": { "type": "string", "description": "Full owner/repo of the capture head branch." },
+      "openClaims": { "type": "array", "items": { "type": ["string", "object"],
+        "properties": { "version": { "type": "string" }, "pr": { "type": "string" },
+          "headRepository": { "type": "string" }, "branch": { "type": "string" } },
+        "required": ["version"] } },
+      "checkpoint": { "type": "object" },
       "implementNode": {
         "type": ["string", "object"],
         "properties": { "scriptPath": { "type": "string" } },
@@ -31,6 +40,8 @@
   "returns": {
     "type": "object",
     "properties": {
+      "handoff": { "type": "object" },
+      "checkpoint": { "type": "object" },
       "status": {
         "type": "string",
         "enum": ["ready", "unconverged", "duplicate", "needs-replaces", "no-target", "violation", "renumber", "failed"]

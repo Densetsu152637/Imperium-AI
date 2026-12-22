@@ -28,9 +28,9 @@ export type Layout = {
   /** The selected environment's id: new sessions start there. */
   environment: string | null;
   session: string | null;
-  /** Whether the Sessions list shows only the selected environment's sessions. */
-  projectView: boolean;
-  /** How the Sessions list is ordered: most recent first, or grouped by environment or status. */
+  /** The ids of the projects folded shut in the Projects panel. */
+  collapsedProjects: string[];
+  /** How sessions are ordered inside a project; "environment" is from before the merged list and reads as "recent". */
   sessionSort: "recent" | "environment" | "status";
   /** Before environments: the selected project folder, read once to pick its environment. */
   project: string | null;
@@ -61,7 +61,7 @@ const EMPTY: Layout = {
   collapsed: [],
   environment: null,
   session: null,
-  projectView: false,
+  collapsedProjects: [],
   sessionSort: "recent",
   project: null,
   folders: [],

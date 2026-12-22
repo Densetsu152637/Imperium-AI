@@ -22,7 +22,7 @@ test.use({ viewport: { width: 1440, height: 900 }, store: { layout: { environmen
 /** Opens the new-session composer; its Profile picker and first-message box. */
 async function newSession(page: Page) {
   await openApp(page);
-  await panel(page, "Sessions").getByRole("button", { name: "New session" }).click();
+  await panel(page, "Projects").getByRole("button", { name: "New session" }).click();
   const session = panel(page, "Session");
   await expect(session.getByRole("heading", { name: "New session" })).toBeVisible();
   return { session, picker: session.getByRole("combobox", { name: "Profile", exact: true }) };

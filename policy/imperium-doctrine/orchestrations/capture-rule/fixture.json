@@ -22,6 +22,26 @@
   },
   "workflows": { "doctrine:implement-node": { "status": "converged", "commit": "abc1234" } },
   "failures": {
+    "worker-recovery": {
+      "tier": 2,
+      "agents": {},
+      "workflows": {
+        "doctrine:implement-node": { "status": "failed", "commit": null, "handoff": { "action": "recover-implementer" } }
+      },
+      "expect": { "labels": ["locate", "workflow:doctrine:implement-node"],
+        "return": { "status": "unconverged", "commit": null, "handoff": { "action": "recover-implementer" },
+          "remaining": ["edit", "diff audit", "version-claims recheck"] } }
+    },
+    "review-pending": {
+      "tier": 2,
+      "agents": {},
+      "workflows": {
+        "doctrine:implement-node": { "status": "unconverged", "commit": "abc1234", "handoff": { "action": "resume-pr-review" } }
+      },
+      "expect": { "labels": ["locate", "workflow:doctrine:implement-node"],
+        "return": { "status": "unconverged", "commit": "abc1234", "handoff": { "action": "resume-pr-review" },
+          "remaining": ["edit review", "diff audit", "version-claims recheck"] } }
+    },
     "unresolved-contradiction": {
       "tier": 2,
       "agents": {

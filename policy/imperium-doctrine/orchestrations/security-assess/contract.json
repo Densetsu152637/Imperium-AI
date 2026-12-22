@@ -1,0 +1,360 @@
+{
+  "name": "security-assess",
+  "source": "workflows/security-assess.js",
+  "description": "A threat review (model, trace per surface, two-lens verify) or agent-tooling vetting (one auditor per component, a critic confirms each non-enable verdict); read-only, installs and enables nothing.",
+  "tiers": [
+    1,
+    2,
+    3
+  ],
+  "phases": [
+    "Model",
+    "Trace",
+    "Verify",
+    "Vet",
+    "Confirm"
+  ],
+  "roles": {
+    "auditor": {
+      "profile": "doctrine:auditor",
+      "phases": [
+        "Model",
+        "Trace",
+        "Vet"
+      ]
+    },
+    "critic": {
+      "profile": "doctrine:critic",
+      "phases": [
+        "Verify",
+        "Confirm"
+      ]
+    }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "review",
+          "vet-tooling"
+        ],
+        "description": "default review"
+      },
+      "repo": {
+        "type": "string",
+        "description": "review: absolute checkout path of the scope"
+      },
+      "scope": {
+        "type": "string",
+        "description": "optional review objective, revision and parts in scope"
+      },
+      "components": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "boundary": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "path"
+          ]
+        },
+        "description": "vet-tooling: each hook, MCP server, skill or plugin"
+      },
+      "authorizedTargets": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "targets and methods active tests may use; absent means source review only"
+      },
+      "securityBoundary": {
+        "type": "boolean",
+        "description": "the scope includes an authorization or sandbox boundary"
+      },
+      "ceiling": {
+        "type": "string",
+        "enum": [
+          "light",
+          "balanced",
+          "heavy"
+        ],
+        "description": "optional model ceiling, default heavy"
+      },
+      "models": {
+        "type": "object",
+        "properties": {
+          "economy": {
+            "type": "string"
+          },
+          "specialist": {
+            "type": "string"
+          },
+          "frontier": {
+            "type": "string"
+          }
+        },
+        "description": "optional host model names"
+      },
+      "tier": {
+        "type": "integer",
+        "description": "intensity 1 to 3, default 2"
+      }
+    },
+    "required": []
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "mode": {
+        "type": "string"
+      },
+      "model": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "assets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "boundaries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "assets",
+          "boundaries"
+        ]
+      },
+      "findings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "surface": {
+              "type": "string"
+            },
+            "severity": {
+              "type": "string"
+            },
+            "confidence": {
+              "type": "string"
+            },
+            "locator": {
+              "type": "string"
+            },
+            "prerequisites": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "impact": {
+              "type": "string"
+            },
+            "fix": {
+              "type": "string"
+            },
+            "verify": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "verified",
+                "unverified"
+              ]
+            },
+            "lenses": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "surface",
+            "severity",
+            "confidence",
+            "locator",
+            "prerequisites",
+            "path",
+            "impact",
+            "fix",
+            "verify",
+            "status",
+            "lenses"
+          ]
+        }
+      },
+      "components": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "kind": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "enable",
+                "enable-with-conditions",
+                "do-not-enable",
+                "unverified"
+              ]
+            },
+            "evidence": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "residual": {
+              "type": "string"
+            },
+            "disputed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "kind",
+            "verdict",
+            "evidence",
+            "residual",
+            "disputed"
+          ]
+        }
+      },
+      "rejected": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "reason"
+          ]
+        }
+      },
+      "coverage": {
+        "type": "object",
+        "properties": {
+          "surfaces": {
+            "type": "number"
+          },
+          "traced": {
+            "type": "number"
+          },
+          "untraced": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "components": {
+            "type": "number"
+          },
+          "audited": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "surfaces",
+          "traced",
+          "untraced",
+          "components",
+          "audited"
+        ]
+      },
+      "notRun": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "residual": {
+        "type": "string"
+      },
+      "models": {
+        "type": "object"
+      },
+      "verified": {
+        "type": "boolean"
+      },
+      "remaining": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "pushed": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "mode",
+      "model",
+      "findings",
+      "components",
+      "rejected",
+      "coverage",
+      "notRun",
+      "residual",
+      "models",
+      "verified",
+      "remaining",
+      "pushed"
+    ]
+  },
+  "tierRules": {
+    "1": "One unit: the model, the first surface and one critic for both lenses, or the first component; at most 3 agents, the rest listed as remaining.",
+    "2": "Review: the model, up to six surfaces and two verification lenses. Vet-tooling: every component, and a critic on each non-enable verdict.",
+    "3": "Review: up to twelve surfaces, two lenses and a coverage critic. Vet-tooling: a critic on every accepted verdict."
+  },
+  "maxAgents": {
+    "1": 3
+  },
+  "effects": {
+    "writes": "none",
+    "pushes": false,
+    "merges": false,
+    "opensPrs": false
+  }
+}

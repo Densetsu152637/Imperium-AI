@@ -97,6 +97,7 @@ pub use endpoint::EndpointFile;
 pub use environments::{EnvironmentError, Environments};
 pub use github_token::{EnvToken, GhThenEnv, SecretToken, daemon_github};
 pub use initiative::{InitiativeBook, Outcome as InitiativeOutcome};
+pub use lifetime::{RunMarker, log_panics};
 pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
 pub use model_config::{

@@ -45,6 +45,102 @@ pub const MIN_DWELL: Duration = Duration::from_secs(10 * 60);
 pub const GROW_DWELL: Duration = Duration::from_secs(60);
 /// A pool does not shrink when its model is due to idle-unload within this long.
 pub const UNLOAD_MARGIN: Duration = Duration::from_secs(3 * 60);
+/// How long the pool a model needed is remembered after it is shrunk or unloaded: the next call
+/// that loads it within this long starts it at that size.
+pub const REMEMBER_POOL_FOR: Duration = Duration::from_secs(60 * 60);
+/// How long a restart's reason is told to the calls waiting for the model to come back.
+const RESTART_NOTE_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Why a model is being restarted, while it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    /// Its KV pool grows.
+    Growing,
+    /// It moves (more of) its layers to the GPU.
+    Promoting,
+}
+
+/// What is kept about models across their restarts and unloads: the pool each recently needed,
+/// when it was last loaded, and why it is restarting.
+#[derive(Debug)]
+pub struct PoolMemory {
+    /// How long a pool is remembered ([`REMEMBER_POOL_FOR`]).
+    pub(crate) remember_for: Duration,
+    /// No restart to the GPU within this long of a load ([`GROW_DWELL`]).
+    pub(crate) promote_dwell: Duration,
+    pools: HashMap<String, (u32, tokio::time::Instant)>,
+    loads: HashMap<String, tokio::time::Instant>,
+    restarts: HashMap<String, (Restart, tokio::time::Instant)>,
+}
+
+impl Default for PoolMemory {
+    fn default() -> Self {
+        PoolMemory {
+            remember_for: REMEMBER_POOL_FOR,
+            promote_dwell: GROW_DWELL,
+            pools: HashMap::new(),
+            loads: HashMap::new(),
+            restarts: HashMap::new(),
+        }
+    }
+}
+
+impl PoolMemory {
+    /// `model` gives up a pool of `tokens`. A larger one still remembered stays, with its age,
+    /// so a pool that shrinks in steps is remembered at its largest and reloading what is
+    /// remembered does not by itself keep it for ever ([`PoolMemory::needed`] does).
+    pub(crate) fn remember(&mut self, model: &str, tokens: u32) {
+        if self.remembered(model).is_none_or(|kept| tokens > kept) {
+            self.pools
+                .insert(model.to_string(), (tokens, tokio::time::Instant::now()));
+        }
+    }
+
+    /// A call of `model` needs `tokens`. More than half the remembered pool needs that pool
+    /// (pools grow by doubling), so its age starts over; a smaller call leaves it to expire.
+    pub(crate) fn needed(&mut self, model: &str, tokens: u32) {
+        if let Some(kept) = self.remembered(model).filter(|&kept| tokens > kept / 2) {
+            self.pools
+                .insert(model.to_string(), (kept, tokio::time::Instant::now()));
+        }
+    }
+
+    /// The pool `model` needed, unless that was longer ago than it is remembered for.
+    pub(crate) fn remembered(&self, model: &str) -> Option<u32> {
+        self.pools
+            .get(model)
+            .filter(|(_, at)| at.elapsed() < self.remember_for)
+            .map(|&(tokens, _)| tokens)
+    }
+
+    pub(crate) fn restarting(&mut self, model: &str, why: Restart) {
+        self.restarts
+            .insert(model.to_string(), (why, tokio::time::Instant::now()));
+    }
+
+    pub(crate) fn restart_of(&self, model: &str) -> Option<Restart> {
+        self.restarts
+            .get(model)
+            .filter(|(_, at)| at.elapsed() < RESTART_NOTE_FOR)
+            .map(|&(why, _)| why)
+    }
+
+    /// A load of `model` ended; `ok` when its server runs.
+    pub(crate) fn load_ended(&mut self, model: &str, ok: bool) {
+        self.restarts.remove(model);
+        if ok {
+            self.loads
+                .insert(model.to_string(), tokio::time::Instant::now());
+        }
+    }
+
+    /// Whether `model` was loaded so lately that it is not restarted to move it to the GPU.
+    pub(crate) fn just_loaded(&self, model: &str) -> bool {
+        self.loads
+            .get(model)
+            .is_some_and(|at| at.elapsed() < self.promote_dwell)
+    }
+}
 
 /// What time it is, as the time since an arbitrary start; a fake one makes timing testable.
 pub trait Clock: Send + Sync + fmt::Debug {

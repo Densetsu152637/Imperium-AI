@@ -47,7 +47,7 @@ const connectionSinks = ({ isDetached, modBus, settingsModel, store, envs, overl
 });
 
 /** What a detached window copies from the main window's layout as it changes. */
-const selectionFollower = ({ envs, store }: AppState) => ({ setEnvId: envs.setEnvId, setEnvView: envs.setEnvView, setSelected: store.setSelected });
+const selectionFollower = ({ envs, store }: AppState) => ({ setEnvId: envs.setEnvId, setSelected: store.setSelected });
 
 /** Connects the window: runs its start-up effects, opens the daemon connection and keeps the saved state current. */
 export function useDaemonLink(state: AppState) {
@@ -62,7 +62,7 @@ export function useDaemonLink(state: AppState) {
   const daemon = useDaemon(() => void connect(), connected, !isDetached);
   usePersistence(
     isDetached,
-    { envId: envs.envId, selected: store.selected, envView: envs.envView, shapes: layout.shapes, detached: layout.detached, sessionSort: state.sessionSort },
+    { envId: envs.envId, selected: store.selected, collapsedProjects: state.collapsedProjects, shapes: layout.shapes, detached: layout.detached, sessionSort: state.sessionSort },
     { sessions: store.sessions, environments: envs.environments, connected },
   );
   useAutoConnect(connection);
