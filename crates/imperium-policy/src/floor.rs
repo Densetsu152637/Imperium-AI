@@ -244,21 +244,24 @@ fn unescape(word: &str) -> String {
 /// there; `!` and `%VAR%`, which `cmd` expands inside quotes too, and the characters the floor
 /// splits a line at or reads as a group, count everywhere. A line that runs `imperium` with a
 /// quoted span holding a character the line is split at (`;`, `&`, `|`, a newline, a bracket or
-/// a backtick) asks as well: the floor would cut the command apart where the shell does not.
+/// a backtick) asks as well: the floor would cut the command apart where the shell does not. So
+/// does one with an escaped `;`, `&` or `|` (`2>a\;b`, `2>a^&b`), for the same reason.
 /// `imperium` hidden inside a quoted word (`bash -c "imperium runtime $(echo install)"`) or a
 /// substitution (`cp "$(command -v imperium)" x`) is found in the line's flattened words
 /// ([`flat_words`]); such a line asks when anything in it is built by a shell, single-quoted
 /// spans included, since the inner shell expands them. A false alarm only asks.
 fn unreadable_imperium(line: &str) -> bool {
     let names_imperium = |word: &String| program_names(word).iter().any(|name| name == "imperium");
-    // More `imperium` among the flattened words than among the plain ones: one is hidden.
+    // More `imperium` among the flattened words than among the plain ones: one is hidden. The
+    // plain ones are compared without quotes too, as the flattened ones are, so that a word only
+    // its quotes tell (`."imperium"`) does not make up for a hidden one.
     if flat_words(line)
         .iter()
         .filter(|word| names_imperium(word))
         .count()
         > words(line)
             .iter()
-            .filter(|word| names_imperium(word))
+            .filter(|word| names_imperium(&word.replace(['"', '\''], "")))
             .count()
         && (line.contains(['$', '`', '(', ')', '{', '}', '*', '?', '[', ']', '!'])
             || line.matches('%').count() >= 2
@@ -269,9 +272,10 @@ fn unreadable_imperium(line: &str) -> bool {
         return true;
     }
     if words(line).iter().any(names_imperium)
-        && quoted_spans(line)
-            .iter()
-            .any(|span| span.contains([';', '&', '|', '\n', '\r', '(', ')', '{', '}', '`']))
+        && (escapes_separator(line)
+            || quoted_spans(line)
+                .iter()
+                .any(|span| span.contains([';', '&', '|', '\n', '\r', '(', ')', '{', '}', '`'])))
     {
         return true;
     }
@@ -293,6 +297,14 @@ fn unreadable_imperium(line: &str) -> bool {
                 .iter()
                 .any(|word| word.starts_with('@') && word.len() > 1)
     })
+}
+
+/// Whether a backslash (POSIX shells) or a `^` (`cmd`) in `line` stands before a character the
+/// floor splits a line at, which the shell then reads as part of a word.
+fn escapes_separator(line: &str) -> bool {
+    line.as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, [b'\\' | b'^', b';' | b'&' | b'|']))
 }
 
 /// `line`'s words with the quotes removed and `( ) { } ; | &` and backticks read as spaces, so a
@@ -376,15 +388,31 @@ fn program(word: &str) -> String {
     name
 }
 
+/// Characters `cmd` skips before a program name (`@rm`, `,rm`, `=rm`, also with a space after).
+const CMD_LEAD: &[char] = &['@', ',', '='];
+
+/// `word` without what a shell reads past before the program's name: [`CMD_LEAD`], and
+/// PowerShell's dot-sourcing `.` glued to a quoted name (`."imperium"`). Any other leading `.` is
+/// part of the name (`.git`, `./x`).
+fn without_lead(word: &str) -> &str {
+    let word = word.trim_start_matches(CMD_LEAD);
+    match word.strip_prefix('.') {
+        Some(quoted) if quoted.starts_with(['"', '\'']) => quoted,
+        _ => word,
+    }
+}
+
 /// The names a program word may stand for: as a path (`/bin/rm`, `C:\bin\rm.exe`), and with
-/// quotes, backslashes, and `^` removed, as shells read them (`r"m"`, `'r'm`, `r\m`, `r^m`).
+/// quotes, backslashes, and `^` removed, as shells read them (`r"m"`, `'r'm`, `r\m`, `r^m`);
+/// both without what may lead the name ([`without_lead`]).
 fn program_names(word: &str) -> Vec<String> {
+    let word = without_lead(word);
     let as_path = program(word);
     let unescaped: String = word
         .chars()
         .filter(|c| !matches!(c, '"' | '\'' | '\\' | '^'))
         .collect();
-    let unescaped = program(&unescaped);
+    let unescaped = program(unescaped.trim_start_matches(CMD_LEAD));
     if unescaped == as_path {
         vec![as_path]
     } else {
@@ -421,13 +449,16 @@ const KEYWORDS: &[&str] = &[
     "do", "then", "else", "elif", "if", "while", "until", "!", "time", "{", "&", ".",
 ];
 
-/// The command's words from its program on: leading assignments, shell keywords, and
-/// redirections (`>out`, `2> err`, `< in`) skipped.
+/// The command's words from its program on: leading assignments, shell keywords, [`CMD_LEAD`]
+/// characters standing alone (`, rm`), and redirections (`>out`, `2> err`, `< in`) skipped.
 fn command_start(words: &[String]) -> &[String] {
     let mut rest = words;
     while let Some(word) = rest.first() {
         let redirect = word.trim_start_matches(|c: char| c.is_ascii_digit());
-        if is_assignment(word) || KEYWORDS.contains(&word.as_str()) {
+        if is_assignment(word)
+            || KEYWORDS.contains(&word.as_str())
+            || word.chars().all(|c| CMD_LEAD.contains(&c))
+        {
             rest = &rest[1..];
         } else if redirect.starts_with('>') || redirect.starts_with('<') {
             // A bare operator (`>`, `2>`, `<<`) takes the next word as its target.
@@ -479,34 +510,66 @@ fn dangerous_words(words: &[String], depth: usize) -> bool {
         .any(|name| dangerous_named(name, args, depth))
 }
 
+/// What is glued to the `cmd` switch in `word` that runs the rest of the line (`/c`, `/k`, and
+/// `/r`, an old name of `/c`), also behind other switches (`/crm`, `/d/crm`); empty when the
+/// command starts with the next word.
+fn cmd_string(word: &str) -> Option<&str> {
+    word.match_indices('/')
+        .find_map(|(at, _)| word[at + 1..].strip_prefix(['c', 'C', 'k', 'K', 'r', 'R']))
+}
+
+/// What is glued to the `env` option in `word` that splits a string into the command: `-S`, also
+/// behind options without a value (`-Srm`, `-iSrm`), and `--split-string=`, also abbreviated;
+/// empty when the string is the next word. `short` is the option's letter, `s` in a lower-cased
+/// line.
+fn env_split_string(word: &str, short: char) -> Option<&str> {
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, value) = long.split_once('=').unwrap_or((long, ""));
+        return (!name.is_empty() && "split-string".starts_with(name)).then_some(value);
+    }
+    word.strip_prefix('-')?
+        .trim_start_matches(['i', '0', 'v'])
+        .strip_prefix(short)
+}
+
 fn dangerous_named(name: &str, args: &[String], depth: usize) -> bool {
     match name {
         // Wrappers that run the rest as a command.
         "env" => {
             // `env -S 'cmd args'` splits a string into the command.
-            if let Some(at) = args
-                .iter()
-                .position(|word| word == "-S" || word.starts_with("--split-string"))
-            {
-                let mut line = args[at]
-                    .split_once('=')
-                    .map(|(_, value)| value.to_string())
-                    .unwrap_or_default();
-                line.push(' ');
-                line.push_str(&args[at + 1..].join(" "));
-                return dangerous_line(&line, depth + 1);
-            }
+            let runs_string = |at: usize, glued: &str| {
+                let rest = &args[at + 1..];
+                let string = if glued.is_empty() {
+                    rest.first().map_or("", String::as_str)
+                } else {
+                    glued
+                };
+                // `env` splits the string at escapes of its own (`rm\_-rf`): ask.
+                string.contains('\\')
+                    || dangerous_line(&format!("{glued} {}", rest.join(" ")), depth + 1)
+            };
             let mut skip = 0;
             while let Some(word) = args.get(skip) {
                 if is_assignment(word) {
                     skip += 1;
                 } else if matches!(word.as_str(), "-u" | "-C" | "--unset" | "--chdir") {
                     skip += 2;
+                } else if let Some(glued) = env_split_string(word, 'S') {
+                    return runs_string(skip, glued);
                 } else if word.starts_with('-') {
                     skip += 1;
                 } else {
                     break;
                 }
+            }
+            // Also behind an option whose value was just taken for the program.
+            if let Some((at, glued)) = args
+                .iter()
+                .enumerate()
+                .filter(|(_, word)| *word == "-S" || word.starts_with("--split-string"))
+                .find_map(|(at, word)| env_split_string(word, 'S').map(|glued| (at, glued)))
+            {
+                return runs_string(at, glued);
             }
             dangerous_words(args.get(skip..).unwrap_or_default(), depth)
         }
@@ -565,20 +628,15 @@ fn dangerous_named(name: &str, args: &[String], depth: usize) -> bool {
                 None => false,
             }
         }
-        "cmd" => match args.iter().position(|word| {
-            let word = word.to_ascii_lowercase();
-            word.starts_with("/c") || word.starts_with("/k")
-        }) {
-            Some(at) => {
-                // `/c` may be glued to the command (`/crm`); keep what follows it.
-                let glued = &args[at][2..];
-                let mut line = glued.to_string();
-                line.push(' ');
-                line.push_str(&args[at + 1..].join(" "));
+        "cmd" => args
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| word.starts_with('/'))
+            .find_map(|(at, word)| cmd_string(word).map(|glued| (at, glued)))
+            .is_some_and(|(at, glued)| {
+                let line = format!("{glued} {}", args[at + 1..].join(" "));
                 dangerous_line(&line, depth + 1)
-            }
-            None => false,
-        },
+            }),
         "powershell" | "pwsh" => powershell_dangerous(args, depth),
         _ => dangerous_program(name, args),
     }
@@ -1007,10 +1065,7 @@ pub(crate) fn cloud_account_command(line: &str) -> bool {
         .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'')))
         .filter(|word| !word.is_empty())
         .collect();
-    if !words
-        .iter()
-        .any(|word| program_names(word).iter().any(|name| name == "imperium"))
-    {
+    if !words.iter().any(|word| runs_imperium(word)) {
         return false;
     }
     let after = |group: &str, subs: &[&str]| {
@@ -1068,19 +1123,49 @@ fn names_sharing_verb(args: &[&str]) -> bool {
 /// in one command, so `imperium team status && git push` is not refused; text that quotes such a
 /// command is, which is the safe side.
 fn shares_or_syncs(line: &str) -> bool {
-    // A line continuation joins two words or stands between them, and a backtick is an escape in
-    // PowerShell but encloses a command in a POSIX shell: the line is read both ways.
-    ["", " "].iter().any(|joint| {
-        let mut text = line.to_ascii_lowercase().replace("\r\n", "\n");
-        for mark in ["\\\n", "^\n", "`\n", "`"] {
-            text = text.replace(mark, joint);
-        }
-        let mut budget = MAX_BRACE_VARIANTS;
-        runs_sharing_verb(&text, 0)
-            || expand_braces(&text, &mut budget)
-                .iter()
-                .any(|variant| runs_sharing_verb(variant, 0))
+    let line = line.to_ascii_lowercase().replace("\r\n", "\n");
+    // An escaped separator is part of a word, but a backslash before one also ends a Windows
+    // path: the line is read both ways.
+    [join_escaped(&line), line].iter().any(|line| {
+        // A line continuation joins two words or stands between them, and a backtick is an
+        // escape in PowerShell but encloses a command in a POSIX shell: both ways again.
+        ["", " "].iter().any(|joint| {
+            let mut text = line.clone();
+            for mark in ["\\\n", "^\n", "`\n", "`"] {
+                text = text.replace(mark, joint);
+            }
+            let mut budget = MAX_BRACE_VARIANTS;
+            runs_sharing_verb(&text, 0)
+                || expand_braces(&text, &mut budget)
+                    .iter()
+                    .any(|variant| runs_sharing_verb(variant, 0))
+        })
     })
+}
+
+/// `text` with each escaped separator, bracket, redirection, quote or space made a plain `_`, so
+/// the word around it stays whole (`2>a\;b`, `2>a^&b`, and `` 2>a`;b `` in PowerShell). A backtick
+/// that closes a POSIX substitution (`` x=`cmd`; … ``) escapes nothing.
+fn join_escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_backticks = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escape = matches!(c, '\\' | '^') || (c == '`' && !in_backticks);
+        if escape
+            && chars
+                .next_if(|&next| ";&|()<>\"' ".contains(next))
+                .is_some()
+        {
+            out.push('_');
+            continue;
+        }
+        if c == '`' {
+            in_backticks = !in_backticks;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// [`shares_or_syncs`] on normalised text: read with each quoted span as part of one word, with
@@ -1107,7 +1192,7 @@ fn unquoted_runs_sharing_verb(text: &str) -> bool {
         let words: Vec<&str> = spaced.split_whitespace().collect();
         words
             .iter()
-            .position(|word| may_name_imperium(word.trim_end_matches('\\')))
+            .position(|word| runs_imperium(word))
             .is_some_and(|at| names_sharing_verb(&words[at + 1..]))
     })
 }
@@ -1138,9 +1223,7 @@ const MAX_BRACE_VARIANTS: usize = 64;
 
 fn refused_words(flat: &str) -> bool {
     let words: Vec<&str> = flat.split_whitespace().collect();
-    words
-        .iter()
-        .any(|word| program_names(word).iter().any(|name| name == "imperium"))
+    words.iter().any(|word| runs_imperium(word))
         && words.contains(&"config")
         && words.iter().any(|word| matches!(*word, "set" | "unset"))
         && (names_user_only_setting(&words)
@@ -1210,6 +1293,19 @@ fn expand_braces(text: &str, budget: &mut usize) -> Vec<String> {
         ));
     }
     out
+}
+
+/// Whether `word`, lower-cased and without quotes, runs `imperium`: as it stands, or glued to the
+/// switch of a wrapper that runs it (`cmd /cimperium`, `env -Simperium`,
+/// `env --split-string=imperium`). With the quotes gone a dot-sourced `."imperium"` cannot be told
+/// from a file named `.imperium`, so that counts too. Only for lines that are judged by the words
+/// that follow as well, so a false alarm needs those too.
+fn runs_imperium(word: &str) -> bool {
+    let word = word.trim_end_matches('\\');
+    [Some(word), cmd_string(word), env_split_string(word, 's')]
+        .into_iter()
+        .flatten()
+        .any(|word| may_name_imperium(word.trim_start_matches(['@', ',', '=', '.'])))
 }
 
 /// Whether `word` names the `imperium` program, or is a glob that could (`/usr/bin/imperi*`,
@@ -1947,6 +2043,10 @@ mod tests {
             "FOO=1 imperium config set mcp.trusted_projects []",
             "imperium config set {mcp.trusted_projects,} []",
             "imperium config set mcp.trusted_p* []",
+            "@imperium config set mcp.trusted_projects []",
+            ".\"imperium\" config set mcp.trusted_projects []",
+            "cmd /cimperium config set mcp.trusted_projects []",
+            "env -Simperium config set mcp.trusted_projects []",
             "imperium config set mcp.trusted_projec?s []",
             "imperium config set mcp.[t]rusted_projects []",
             "imperium config set mcp.trusted`_projects []",
@@ -2092,6 +2192,37 @@ mod tests {
             format!("bash -c \"imperium --remote 'a;b' {group} {verb}\""),
             format!("cmd /c {plain}"),
             format!("pwsh -Command \"{plain}\""),
+            // Characters `cmd` skips before a program name.
+            format!("@{plain}"),
+            format!(",{plain}"),
+            format!("={plain}"),
+            format!("@ {plain}"),
+            format!(", {plain}"),
+            format!("cmd /c @{plain}"),
+            format!("cmd /c \"@{plain}\""),
+            // PowerShell's dot-sourcing, glued to the name.
+            format!(".\"imperium\" {group} {verb}"),
+            format!(".'imperium' {group} {verb}"),
+            // An escaped separator ends no command.
+            format!("imperium 2>a\\;b {group} {verb}"),
+            format!("imperium 2>a\\&b {group} {verb}"),
+            format!("imperium 2>a^&b {group} {verb}"),
+            format!("imperium 2>a^|b {group} {verb}"),
+            format!("imperium 2>a`;b {group} {verb}"),
+            format!("bash -c 'imperium 2>a\\;b {group} {verb}'"),
+            // Glued to a wrapper's switch.
+            format!("cmd /c{plain}"),
+            format!("cmd /K{plain}"),
+            format!("cmd /r{plain}"),
+            format!("cmd /d/c{plain}"),
+            format!("cmd/c{plain}"),
+            format!("cmd /c@{plain}"),
+            format!("env -S{plain}"),
+            format!("env -iS{plain}"),
+            format!("env -S '{plain}'"),
+            format!("env --split-string={plain}"),
+            format!("env \"--split-string={plain}\""),
+            format!("env --split={plain}"),
         ];
         for mode in PermissionMode::ALL {
             let permissions =
@@ -2181,6 +2312,11 @@ mod tests {
             "imperium config proposals",
             "imperium signing pins",
             "imperium session list",
+            ", imperium team status",
+            ".\"imperium\" team status",
+            "cmd /cimperium team status",
+            "env -Simperium team status",
+            "env --split-string=imperium team status",
         ] {
             assert!(!command_refused(line), "{line}");
             assert!(!dangerous_command(line), "{line}");
@@ -2193,8 +2329,53 @@ mod tests {
             "bash -c 'imperium team status; git push'",
             "git commit -m 'team import'",
             "cargo test -p imperium-core session import",
+            "x=`imperium team status`; git push",
+            "imperium team status 2>a\\;b; git push",
+            "find . -exec imperium team status \\; && git push",
         ] {
             assert!(!command_refused(line), "{line}");
+        }
+    }
+
+    /// What `cmd` or PowerShell reads past before a program name, an escaped separator, and a
+    /// command glued to a wrapper's switch hide nothing from the question either.
+    #[test]
+    fn led_escaped_and_glued_commands_ask() {
+        for line in [
+            "@imperium mods install ./demo",
+            ",imperium mods install ./demo",
+            "=imperium mods install ./demo",
+            ", imperium mods install ./demo",
+            "cmd /c @imperium mods install ./demo",
+            ".\"imperium\" mods install ./demo",
+            ".\"imperium\" ping; bash -c \"imperium runtime $(echo install)\"",
+            "imperium 2>a\\;b mods install ./demo",
+            "imperium 2>a^&b mods install ./demo",
+            "cmd /d/cimperium mods install ./demo",
+            "cmd /rimperium mods install ./demo",
+            "env -Simperium mods install ./demo",
+            "env -iSimperium mods install ./demo",
+            "env --split=imperium mods install ./demo",
+            "env '-Simperium\\_mods\\_install'",
+            "env -S 'imperium\\_mods\\_install'",
+            "@rm -rf x",
+            ", rm -rf x",
+            "cmd /d/crm -rf x",
+            "env -Srm -rf x",
+            "env -Srm -rf x -S y",
+            "env --argv0 x -S 'rm -rf y'",
+        ] {
+            assert!(dangerous_command(line), "{line}");
+        }
+        for line in [
+            "@echo off",
+            "cmd /d/cdir",
+            "cmd /r dir",
+            "env -Scargo test",
+            "ls -d .imperium *",
+            "ls \".imperium\" *",
+        ] {
+            assert!(!dangerous_command(line), "{line}");
         }
     }
 
