@@ -10,6 +10,10 @@
 //! pseudo-tool's name and run here ([`HostTool`](super::HostTool)). Ratio gives a host no way to
 //! build an enum value, so a memory's `scope`, `kind` and `confidence` are their names as text.
 //!
+//! `commitments.*` is answered from the session's [`CommitmentStore`](super::CommitmentStore). The
+//! keys a request carries are met with those Imperium recorded for the frame, the author is the
+//! host's own record of the agent and frame, and every entry is answered as untrusted.
+//!
 //! **Private memories.** While `ratio.secrets` is on, what is read from an entry the user marked
 //! private is labelled ([`PRIVATE_MEMORY`]), and the session's record of the call does not hold
 //! it. The entry is in no index and no recalled block, and a tool call that would read it as
@@ -23,12 +27,16 @@ use ::ratio::frame::FrameCtx;
 use ::ratio::host::{
     DeniedBy, EffectCtx, HostError, HostFuture, Operation, SinkRule, operation_rule,
 };
+use ::ratio::interp::commitments::KeySet;
 use ::ratio::{Labels, Value};
 use imperium_api::framing::ratio::frame_data;
 use imperium_memory::{Entry, Scope as MemoryScope, environment};
 use serde_json::json;
 
-use super::{ConvMessage, HostToolKind, MAIN_CONVERSATION, RatioHost, ready};
+use super::{
+    Commitment, CommitmentKind, CommitmentStatus, ConvMessage, HostToolKind, MAIN_CONVERSATION,
+    Proposal, RatioHost, ready,
+};
 use crate::{CheckpointError, SessionMemory, TurnCheckpoints};
 
 /// The label source of a memory the user marked private.
@@ -410,6 +418,7 @@ impl RatioHost {
                     .map_or_else(Value::none, Value::int))
             }
             "meta.setting" => self.setting(op),
+            name if name.starts_with("commitments.") => self.commitments_operation(frame, op),
             other => Err(HostError::unsupported(format!(
                 "`{other}` is not answered by RatioHost yet"
             ))),
@@ -583,6 +592,152 @@ impl RatioHost {
     fn window_of(&self, frame: &FrameCtx, _op: &Operation) -> Option<u64> {
         self.frame_model(frame).and_then(|e| e.card.window)
     }
+}
+
+/// `commitments.*`.
+impl RatioHost {
+    fn commitments_operation(&self, frame: &FrameCtx, op: &Operation) -> Result<Value, HostError> {
+        let Some(commitments) = &self.commitments else {
+            return Err(HostError::unsupported(format!(
+                "`{}`: this session has no commitments",
+                op.builtin
+            )));
+        };
+        // The interpreter checked the frame's keys; Imperium's own record of the frame decides.
+        let Some(scope) = self.frames.scope_of(&frame.path) else {
+            return Err(HostError::Denied {
+                by: DeniedBy::Attenuation,
+                message: format!("Imperium has no record of the frame `{}`", frame.path),
+            });
+        };
+        let caps = &scope.commitments;
+        let author = commitments.author(&frame.path);
+        let store = &commitments.store;
+        match &*op.builtin {
+            "commitments.read" => {
+                let named = keys_arg(op, "derived_keys")?;
+                let outside: Option<Arc<str>> = match &named {
+                    KeySet::All if caps.reads.is_empty() => Some(Arc::from("*")),
+                    KeySet::All => None,
+                    KeySet::Keys(_) => named.first_outside(&caps.reads),
+                };
+                if let Some(key) = outside {
+                    return Err(HostError::Denied {
+                        by: DeniedBy::Sees,
+                        message: format!("this frame does not see the commitment key `{key}`"),
+                    });
+                }
+                let entries = store.read(&keys_in_both(&named, &caps.reads));
+                let entries: Result<Vec<Value>, HostError> =
+                    entries.iter().map(commitment_value).collect();
+                Value::list(entries?).map_err(too_large)
+            }
+            "commitments.propose" => {
+                let key = required_text(op, "key")?;
+                if !caps.writes.has(&key) {
+                    return Err(HostError::Denied {
+                        by: DeniedBy::Attenuation,
+                        message: format!("this frame may not write the commitment key `{key}`"),
+                    });
+                }
+                let kind = required_text(op, "kind_name")?;
+                let kind = CommitmentKind::parse(&kind)
+                    .ok_or_else(|| invalid(&format!("`{kind}` is no commitment kind")))?;
+                commitment_value(&store.propose(
+                    &author,
+                    Proposal {
+                        key: Arc::from(key),
+                        kind,
+                        statement: required_text(op, "statement")?,
+                        basis: texts_arg(op, "basis")?.unwrap_or_default(),
+                    },
+                )?)
+            }
+            "commitments.cas" => {
+                let status = required_text(op, "status_name")?;
+                let status = CommitmentStatus::parse(&status)
+                    .ok_or_else(|| invalid(&format!("`{status}` is no commitment status")))?;
+                commitment_value(&store.cas(
+                    &author,
+                    &required_text(op, "id")?,
+                    int_arg(op, "expect_epoch")?,
+                    status,
+                    &keys_in_both(&keys_arg(op, "writable")?, &caps.writes),
+                )?)
+            }
+            "commitments.supersede" => commitment_value(&store.supersede(
+                &author,
+                &required_text(op, "id")?,
+                required_text(op, "new")?,
+                &keys_in_both(&keys_arg(op, "writable")?, &caps.writes),
+            )?),
+            other => Err(HostError::unsupported(format!(
+                "`{other}` is not answered by RatioHost yet"
+            ))),
+        }
+    }
+}
+
+fn required_text(op: &Operation, name: &str) -> Result<String, HostError> {
+    text_arg(op, name).ok_or_else(|| invalid(&format!("`{name}` is missing")))
+}
+
+/// A list of texts by its name; `None` when it is absent or none.
+fn texts_arg(op: &Operation, name: &str) -> Result<Option<Vec<String>>, HostError> {
+    let Some(value) = arg(op, name).filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    value
+        .elements()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_text().map(str::to_owned))
+                .collect()
+        })
+        .map(Some)
+        .ok_or_else(|| invalid(&format!("`{name}` is not a list of texts")))
+}
+
+/// The commitment keys a request names: `none` is every key, which the caller meets with the
+/// frame's own.
+fn keys_arg(op: &Operation, name: &str) -> Result<KeySet, HostError> {
+    Ok(texts_arg(op, name)?.map_or(KeySet::All, |keys| {
+        KeySet::of(keys.into_iter().map(Arc::from))
+    }))
+}
+
+fn keys_in_both(a: &KeySet, b: &KeySet) -> KeySet {
+    match (a, b) {
+        (KeySet::All, keys) | (keys, KeySet::All) => keys.clone(),
+        (KeySet::Keys(a), KeySet::Keys(b)) => KeySet::of(a.intersection(b).cloned()),
+    }
+}
+
+/// A commitment as the interpreter reads it. No entry is an authoritative result, so every one is
+/// `untrusted`, whatever taint a request carries.
+fn commitment_value(commitment: &Commitment) -> Result<Value, HostError> {
+    let entry = &commitment.entry;
+    let basis = entry.basis.iter().map(|b| Value::text(b)).collect();
+    Value::record(vec![
+        ("id", Value::text(&entry.id)),
+        ("key", Value::text(&entry.key)),
+        ("kind", Value::text(entry.kind.name())),
+        ("statement", Value::text(&entry.statement)),
+        ("basis", Value::list(basis).map_err(too_large)?),
+        ("author", Value::text(&entry.author)),
+        ("epoch", Value::int(commitment.epoch)),
+        ("status", Value::text(commitment.status.name())),
+        (
+            "supersedes",
+            entry
+                .supersedes
+                .as_deref()
+                .map_or_else(Value::none, Value::text),
+        ),
+        ("taint", Value::text("untrusted")),
+    ])
+    .map_err(too_large)
 }
 
 /// `memory.*`.
