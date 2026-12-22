@@ -1488,7 +1488,8 @@ outside the session's folders or one a permission rule guards is reported and no
   when the session was stopped, also after the daemon restarts. A turn stopped while a call waited
   for approval goes on too: the request does not outlive the restart, the model is told that the
   call did not finish, and a call it makes again is asked again. If the turn could not be kept (for
-  example a tool was still running when the daemon stopped), the session says so and you send the
+  example a tool was still running when the daemon stopped, or the turn ran under a limit that holds
+  for that turn only), the session says so and you send the
   message again. A turn a restart cut off without a stop is reported failed, and subagents that were
   working are marked interrupted
   ([agent state](#agent-state)). If every handle to a stopped session is dropped mid-turn,

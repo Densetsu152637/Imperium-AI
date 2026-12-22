@@ -605,3 +605,89 @@ async fn a_turn_stopped_at_an_approval_asks_again_on_resume() {
     );
     assert!(!holds_file(dir.path(), "root.held"));
 }
+
+/// Where a stop catches the turn.
+#[derive(Clone, Copy, Debug)]
+enum StopAt {
+    ModelCall,
+    Approval,
+}
+
+/// Runs a turn on a session `restrict` was applied to and stops it at `at`. Returns the session's
+/// folder, its model's address and the requests it was sent, once the engine has decided whether to
+/// keep the turn and the daemon is gone.
+async fn stop_restricted(
+    at: StopAt,
+    restrict: fn(&Session),
+) -> (tempfile::TempDir, String, Arc<Mutex<Vec<Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let url = match at {
+        StopAt::ModelCall => scripted(First::Hangs, Arc::clone(&seen)).await,
+        StopAt::Approval => asks_to_write(Arc::clone(&seen)).await,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("sheep.txt"), "seven sheep").unwrap();
+    let session = start(&url, dir.path(), false);
+    restrict(&session);
+    let mut events = session.subscribe();
+    session.send("count the sheep".into()).unwrap();
+    match at {
+        StopAt::ModelCall => called(&seen).await,
+        StopAt::Approval => {
+            until(&mut events, |event| asked(event).is_some()).await;
+        }
+    }
+    session.stop();
+    until(&mut events, |event| match at {
+        StopAt::ModelCall => {
+            matches!(event, SessionEvent::Notice { message } if message.contains("sent again on resume"))
+        }
+        StopAt::Approval => matches!(event, SessionEvent::PermissionWithdrawn { .. }),
+    })
+    .await;
+    // The turn is kept, or not, right after that event.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(session);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    (dir, url, seen)
+}
+
+/// A cap that holds for one turn does not survive a restart, so its turn does not either: it is
+/// reported as lost, and a resume does not send it again without the cap.
+#[tokio::test]
+async fn a_stopped_turn_under_a_cap_of_its_own_is_not_kept() {
+    for at in [StopAt::ModelCall, StopAt::Approval] {
+        let (dir, url, seen) =
+            stop_restricted(at, |session| session.workspace().permissions().cap()).await;
+        assert!(!holds_file(dir.path(), "root.held"), "{at:?}");
+
+        let resumed = start(&url, dir.path(), true);
+        resumed.resume_work();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (history, _) = resumed.subscribe_with_history();
+        assert!(
+            history.iter().any(|event| matches!(&event.event,
+                SessionEvent::TurnFailed { message } if message.contains("could not be kept"))),
+            "{at:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "{at:?}: nothing is sent");
+    }
+}
+
+/// An ordinary turn is kept, and so is one of a session capped for its whole life, whose cap comes
+/// back with it.
+#[tokio::test]
+async fn a_stopped_turn_under_no_cap_or_a_lifelong_one_is_kept() {
+    let restrictions: [(&str, fn(&Session)); 2] = [
+        ("no cap", |_| {}),
+        ("a lifelong cap", |session| {
+            session.workspace().permissions().cap_for_life();
+        }),
+    ];
+    for at in [StopAt::ModelCall, StopAt::Approval] {
+        for (name, restrict) in restrictions {
+            let (dir, _, _) = stop_restricted(at, restrict).await;
+            assert!(holds_file(dir.path(), "root.held"), "{at:?}, {name}");
+        }
+    }
+}

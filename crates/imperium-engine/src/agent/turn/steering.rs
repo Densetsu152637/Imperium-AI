@@ -138,8 +138,7 @@ impl Agent {
             return;
         }
         *attached = None;
-        // The root's turn is kept, to go on if the daemon restarts meanwhile. One under a
-        // skill's tool limit is not: the limit would not survive the restart.
+        // The root's turn is kept, to go on if the daemon restarts meanwhile.
         let keeps = self.id == ROOT_AGENT && self.fork.is_none();
         if keeps {
             self.keep_turn(&self.messages);
@@ -164,9 +163,13 @@ impl Agent {
         self.ensure_resident().await;
     }
 
-    /// Keeps the root's turn as `messages`, unless a skill limits its tools.
+    /// Keeps the root's turn as `messages`, unless it runs under a limit that would not survive a
+    /// restart: a skill's tool limit, or a cap that holds for this turn only. A session capped for
+    /// its whole life is capped again when it comes back, so its turn is kept.
     fn keep_turn(&self, messages: &[ChatMessage]) {
-        if self.shared.skill_limits.is_limited(&self.id) {
+        let permissions = self.workspace.permissions();
+        let capped_turn = permissions.is_capped() && !permissions.is_standing();
+        if capped_turn || self.shared.skill_limits.is_limited(&self.id) {
             self.shared.drop_held_turn();
         } else {
             self.shared.keep_held_turn(messages);
