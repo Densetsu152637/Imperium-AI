@@ -462,14 +462,16 @@ impl Agent {
         let required = lock(&self.required).clone();
         let required_tokens = kept::required_tokens(&pinned_all, &required);
         // Results the user pinned or a later plan step needs stay as they are, in up to half of
-        // the room a compaction aims to free and never in a useful summary's, so that a pin can
-        // never keep a conversation from being compacted.
+        // the room a compaction aims to free and never in that of the required rules or a useful
+        // summary, so that a pin can neither displace a rule nor keep a conversation from being
+        // compacted.
         let useful = kept::useful_summary(budget);
         let mut aim = budget * compact::TARGET_PERCENT / 100;
         if let Some(trigger) = trigger {
             aim = aim.min(trigger * compact::BELOW_TRIGGER_PERCENT / 100);
         }
-        let room = (aim.saturating_sub(base) / 2).min(budget.saturating_sub(base + useful));
+        let room = (aim.saturating_sub(base) / 2)
+            .min(aim.saturating_sub(base + required_tokens + useful));
         self.sync_pins();
         let (keep, keep_tokens) = self.keep_through(&before.messages, room);
         let fixed = base + keep_tokens;

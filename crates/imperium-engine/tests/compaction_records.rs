@@ -16,7 +16,7 @@ use imperium_engine::{
 };
 use imperium_extensions::Extensions;
 use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint};
-use imperium_protocol::session::{AgentEvent, PermissionDecision, SessionEvent};
+use imperium_protocol::session::{AgentEvent, PermissionDecision, ScopePinParams, SessionEvent};
 use imperium_tools::Workspace;
 use imperium_workflow::{ContextIndex, Pack};
 use serde_json::{Value, json};
@@ -740,4 +740,45 @@ async fn what_the_app_sent_is_never_listed_as_the_users_words() {
     let message = client.0.lock().unwrap().clone();
     let (own, _) = requests(&message);
     assert!(own.contains("Use tabs in the new file. (0)"), "{message}");
+}
+
+/// Pins every file the agent reads: the pinned results alone would take all the room a compaction
+/// frees, and the required rules and what the user last said still come before them.
+#[tokio::test]
+async fn a_conversation_full_of_pins_keeps_every_required_rule_and_the_users_words() {
+    // Rules close to the share of the window that required context may take.
+    const WINDOW: u64 = 30_000;
+    const SENTENCES: usize = 480;
+    let setup = Setup::with_role_rules(SENTENCES);
+    let worker = Arc::new(Worker {
+        rules: setup.rules(),
+        ..Worker::default()
+    });
+    let mut config = setup.config(Arc::clone(&worker) as Arc<dyn ChatClient>, WINDOW);
+    config.harness.task_scope = HarnessMode::On;
+    let session = spawn(config, SessionOptions::default());
+    let mut events = session.subscribe();
+    for step in 1..40 {
+        let params = ScopePinParams {
+            session_id: "records".into(),
+            agent_id: None,
+            scope: None,
+            call_id: Some(format!("before-{step}")),
+        };
+        while let Err(error) = session.pin(&params, true) {
+            assert!(error.contains("still starting"), "{error}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    session.send_typed(TASK.into()).unwrap();
+    let events = finish(&session, &mut events).await;
+
+    let shortened = worker.shortened.lock().unwrap().clone();
+    assert_eq!(
+        shortened.matches(RULE.trim()).count(),
+        SENTENCES,
+        "every required rule"
+    );
+    assert!(shortened.contains(TASK), "{TASK}");
+    assert!(!events.iter().any(told_to_reload));
 }
