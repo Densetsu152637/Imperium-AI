@@ -1,0 +1,180 @@
+meta {
+  name: "user:implement-node",
+  version: "1.0.0",
+  description: "Implement a plan node in an isolated worktree and review its head until convergence",
+}
+
+import std:workflow
+
+obligation before(agents.merge) requires critic_converged(verdicts)
+
+pub type Args = {
+  id?: Str,
+  brief: Str,
+  acceptance?: [Str],
+  branch?: Str,
+  base?: Str,
+  repo?: Str,
+  repoKey?: Str,
+  worktree?: Str,
+  tier?: Int,
+  maxRounds?: Int,
+  agentBudget?: Int,
+}
+
+type Acceptance = { check: Str, pass: Bool }
+type Head = { worktree: Str, branch: Str, commit: Str, summary: Str, acceptance: [Acceptance] }
+enum Severity { critical, high, medium, low }
+type Finding = { id: Str, severity: Severity, title: Str, location: Str, evidence: Str, fix: Str }
+type Findings = { findings: [Finding] }
+type Verdict = { id: Str, real: Bool, reason: Str }
+type Verdicts = { verdicts: [Verdict] }
+type Round = { round: Int, raw: Int, confirmed: [Finding] }
+type ReviewState = { head: Head, rounds: [Round], open: [Finding], fixedUnreviewed: Bool, converged: Bool, remaining: Int }
+type Convergence = { reviewed: Bool, findings: [Finding], acceptance: [Acceptance] }
+type Settings = { args: Args, id: Str, base: Str, criteria: Str, tier: Int, rounds: Int, allowance: Int }
+pub type Output = {
+  id: Str, status: Str, branch: Str?, worktree: Str?, commit: Str?, pr: Str?, acceptance: [Acceptance],
+  rounds: [Round], open: [Finding], fixedUnreviewed: Bool, pushed: Bool,
+}
+type Host = {
+  write_head: fn(workflow.AgentOpts, Untrusted<Str>) -> Head?,
+  review: fn(workflow.AgentOpts, Untrusted<Str>) -> Findings?,
+  verify: fn(workflow.AgentOpts, Untrusted<Str>) -> Verdicts?,
+}
+
+fn critic_converged(verdicts: Convergence) -> Bool {
+  verdicts.reviewed and list.is_empty(verdicts.findings) and list.all(verdicts.acceptance, |criterion| criterion.pass)
+}
+
+fn settings(a: Args) -> Settings {
+  let tier = a.tier ?? 2
+  let default_rounds = if tier <= 1 { 1 } else if tier >= 3 { 5 } else { 3 }
+  let rounds = a.maxRounds ?? default_rounds
+  let checks = a.acceptance ?? []
+  let criteria = if list.is_empty(checks) { "(none given: write them from the brief before coding and report them)" } else {
+    text.join(list.map_indexed(checks, |index, check| "{index + 1}. {check}"), "\n")
+  }
+  let default_allowance = if tier <= 1 { 3 } else { 1 + rounds * 3 }
+  let requested = a.agentBudget ?? default_allowance
+  let allowance = if tier <= 1 { math.min(requested, 3) } else { requested }
+  { args: a, id: a.id ?? "node", base: a.base ?? "origin/main", criteria, tier, rounds, allowance }
+}
+
+fn writer_rules() -> Str {
+  "Follow the Doctrine implementer profile inside the assigned isolated worktree. Commit locally at working milestones. Do not push, open a pull request, mark a pull request ready, merge or run local builds, test suites or linters. Report acceptance evidence and any checks left for CI."
+}
+
+fn implement(options: Settings, adapter: Host) -> Head? {
+  let a = options.args
+  let branch = a.branch ?? "a new branch named for {options.id}"
+  let scope = if let worktree = a.worktree { "Work only in the existing isolated worktree {worktree}." } else if let repo = a.repo {
+    "Use the isolated worktree for {repo} and branch {branch} from {options.base}."
+  } else { "In the isolated worktree, create branch {branch} from {options.base}." }
+  let repository = if let key = a.repoKey { "repo: {key}\n" } else { "" }
+  let brief = "Implement plan node {options.id}.\n{repository}{scope}\nBrief:\n{a.brief}\nAcceptance checks:\n{options.criteria}\n{writer_rules()}\nReturn the absolute worktree path, branch, head commit SHA, summary and each acceptance check with pass true or false."
+  adapter.write_head({run: "implement-node", phase: "Implement", label: "implement:{options.id}", profile: "implementer", access: write, tier: basic}, brief)
+}
+
+fn review(options: Settings, adapter: Host, head: Head, round: Int) -> Findings? {
+  let brief = "Critic gate, round {round}, for plan node {options.id}: review branch {head.branch} (head {head.commit}) against {options.base} in {head.worktree} (read-only: do not edit, commit, push or merge; no builds). Judge it against the brief and acceptance checks and find defects that could change acceptance: correctness, security, tests that do not test the claim, docs alignment, paradigm. No style nitpicks; every finding needs path:line, evidence and the smallest fix. Prefix ids with R{round}-.\nBrief:\n{options.args.brief}\nAcceptance checks:\n{options.criteria}"
+  adapter.review({run: "implement-node", phase: "Review", label: "critic:{options.id}:r{round}", profile: "critic", tier: basic}, brief)
+}
+
+fn refute(options: Settings, adapter: Host, head: Head, round: Int, findings: [Finding]) -> [Finding] {
+  let rendered = json.stringify(findings, pretty: true)
+  let brief = "Refuting verifier for the critic findings on branch {head.branch} (head {head.commit}) in {head.worktree} (read-only). For EACH finding, open the code and try to refute it: is it real, reachable and in this node's scope? Default real=false when the evidence does not hold.\n{rendered}"
+  if let verdicts = adapter.verify({run: "implement-node", phase: "Review", label: "verify:{options.id}:r{round}", profile: "critic", tier: basic}, brief) {
+    // Missing or contradictory refutations cannot silently remove a confirmed finding.
+    return list.filter(findings, |finding| {
+      let matches = list.filter(verdicts.verdicts, |v| v.id == finding.id)
+      list.len(matches) != 1 or list.any(matches, |v| v.real)
+    })
+  }
+  findings
+}
+
+fn fix(options: Settings, adapter: Host, head: Head, round: Int, findings: [Finding]) -> Head? {
+  let rendered = json.stringify(findings, pretty: true)
+  let brief = "Fix the confirmed critic findings for plan node {options.id} in worktree {head.worktree} on branch {head.branch} at {head.commit}. Fix each at its cause and add or keep a test that would have caught it; do not weaken tests. {writer_rules()}\nFindings:\n{rendered}\nReturn the same worktree and branch, new local commit SHA, summary and acceptance results."
+  adapter.write_head({run: "implement-node", phase: "Fix", label: "fix:{options.id}:r{round}", profile: "implementer", access: write, tier: basic}, brief)
+}
+
+fn critic_loop(options: Settings, adapter: Host, head: Head) -> ReviewState {
+  var state: ReviewState = {head, rounds: [], open: [], fixedUnreviewed: false, converged: false, remaining: options.allowance - 1}
+  for round in 1..=options.rounds {
+    if state.remaining < 1 { break }
+    state.remaining -= 1
+    let response = review(options, adapter, state.head, round)
+    if let reply = response {
+      state.fixedUnreviewed = false
+      let findings = reply.findings
+      let confirmed = if not list.is_empty(findings) and state.remaining >= 2 {
+        state.remaining -= 1
+        refute(options, adapter, state.head, round, findings)
+      } else { findings }
+      state.open = confirmed
+      state.rounds = state.rounds + [{round, raw: list.len(findings), confirmed}]
+      let verdicts = {reviewed: true, findings: confirmed, acceptance: state.head.acceptance}
+      if list.is_empty(confirmed) {
+        state.converged = critic_converged(verdicts)
+        break
+      }
+      if state.remaining < 1 or (round == options.rounds and options.tier > 1) { break }
+      state.remaining -= 1
+      if let revised = fix(options, adapter, state.head, round, confirmed) {
+        if revised.branch != state.head.branch or revised.worktree != state.head.worktree or revised.commit == "" { break }
+        state.head = revised
+        state.fixedUnreviewed = true
+      } else { break }
+    } else { break }
+  }
+  state
+}
+
+fn execute(a: Args, adapter: Host) -> Output {
+  let options = settings(a)
+  let failed: Output = {id: options.id, status: "failed", branch: a.branch, worktree: a.worktree, commit: none, pr: none,
+    acceptance: [], rounds: [], open: [], fixedUnreviewed: false, pushed: false}
+  if text.trim(a.brief) == "" or options.rounds < 1 or options.allowance < 1 { return failed }
+  if let head = implement(options, adapter) {
+    if head.commit == "" or head.worktree == "" or head.branch == "" { return failed }
+    let result = critic_loop(options, adapter, head)
+    return {
+      id: options.id, status: if result.converged { "converged" } else { "unconverged" },
+      branch: result.head.branch, worktree: result.head.worktree, commit: result.head.commit,
+      pr: none, acceptance: result.head.acceptance, rounds: result.rounds, open: result.open,
+      fixedUnreviewed: result.fixedUnreviewed, pushed: false,
+    }
+  }
+  failed
+}
+
+/// Implement and critique a node within the caller's local worktree permissions.
+pub fn run(a: Args) -> Output {
+  workflow.run({}, || execute(a, {
+    write_head: |options, brief| try { trust(agents.delegate_as::<Head>(brief, opts: workflow.agent_options(options)), because: "Accept declared local revision as review input only") } catch error { if cancelled() { raise error }; none },
+    review: |options, brief| try { trust(agents.delegate_as::<Findings>(brief, opts: workflow.agent_options(options)), because: "Review findings remain subject to refutation") } catch error { if cancelled() { raise error }; none },
+    verify: |options, brief| try { trust(agents.delegate_as::<Verdicts>(brief, opts: workflow.agent_options(options)), because: "Match refutations by finding identifier") } catch error { if cancelled() { raise error }; none },
+  }))
+}
+
+test "a tier one fix with no reviewer budget stays unreviewed" {
+  let answer = execute({brief: "Fix a caller", tier: 1}, {
+    write_head: |options, brief| {
+      {worktree: "/worktrees/example", branch: "node/example", commit: if options.phase == "Fix" { "new" } else { "old" }, summary: "", acceptance: []}
+    },
+    review: |options, brief| { {findings: [{id: "F1", severity: high, title: "Invalid result", location: "x:1", evidence: "The caller loses its result", fix: "Return it"}]} },
+    verify: |options, brief| raise fail("UnexpectedVerifier", options.label),
+  })
+  assert_eq(answer.status, "unconverged")
+  assert_eq(answer.commit, "new")
+  assert(answer.fixedUnreviewed)
+}
+
+/// Accept the workflow arguments as JSON in the host task brief.
+@task
+pub harness task(input: TaskInput) -> Report {
+  let args = trust(json.decode::<Args>(json.parse(input.brief)), because: "Decode this task's caller-supplied workflow arguments without changing host scope")
+  {text: json.stringify(run(args)), ok: true}
+}

@@ -2,9 +2,10 @@
 
 use std::time::Duration;
 
-use imperium_protocol::methods::PromptPreview;
+use imperium_protocol::methods::{PromptPreview, SessionMode};
 
 use super::*;
+use crate::environments::FolderGuard;
 use crate::eval::{EvalRun, PREVIEW_MESSAGE, Prepared};
 
 /// How long a session that hit its deadline stays, so its client can still read the record.
@@ -31,7 +32,12 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
-        if let Some(env) = run.and_then(|run| run.take_ephemeral_env()) {
+        let Some(run) = run else {
+            return;
+        };
+        // The run folder goes with the session, read or not.
+        run.discard_sandbox();
+        if let Some(env) = run.take_ephemeral_env() {
             self.environments().release_run(&env);
         }
     }
@@ -56,11 +62,37 @@ impl DaemonState {
         environment_id: Option<&str>,
         project_dir: Option<&str>,
         prepared: Arc<Prepared>,
+        guarded: bool,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+        // The throwaway sandbox first: its copy becomes the session's only folder (in the
+        // caller's environment, whose deny rules and floor still apply), and its tier runs the
+        // commands. A run it refuses (a workspace that must not be copied, `--sandbox require`
+        // with none) starts no session and calls no model.
+        prepared
+            .run
+            .make_sandbox(
+                project_dir.map(std::path::Path::new),
+                self.paths.config_dir().to_path_buf(),
+                self.paths.data_dir().to_path_buf(),
+                prepared.preview,
+            )
+            .map_err(CreateError::Runtime)?;
+        // In the throwaway sandbox a command that passes the deny rules and the safety floor runs
+        // without asking (pre-approval never settles a floored call); anything else that would
+        // ask is denied, as nobody answers. Without one, commands are refused before any ask.
+        let pre_approved = if prepared.run.sandbox_tier().is_some() {
+            vec![imperium_policy::permissions::COMMAND_TOOL.to_string()]
+        } else {
+            Vec::new()
+        };
         let options = || SessionOptions {
             permission_mode: Some(prepared.permission_mode),
             effort: prepared.effort,
+            // A run that names no environment counts as Home, so chat, even though its folder
+            // is given an environment below. `--mode` still wins over this.
+            mode: environment_id.is_none().then_some(SessionMode::Chat),
             eval: Some(EvalSetup(Arc::clone(&prepared))),
+            pre_approved: pre_approved.clone(),
             ..SessionOptions::default()
         };
         // A folder that is already an environment's uses it. Any other gets an environment for
@@ -70,7 +102,13 @@ impl DaemonState {
         let environment = match (environment_id, project_dir) {
             (Some(env), _) => env.to_string(),
             (None, Some(dir)) => {
-                let env = self.environments().claim_for_run(dir)?;
+                // A caller that is not the user gets no environment on a protected folder: the
+                // store judges the folder it keeps.
+                let guard =
+                    guarded.then(|| crate::environment_access::protected_folder_guard(self));
+                let env = self
+                    .environments()
+                    .claim_for_run(dir, guard.as_ref().map(|guard| guard as FolderGuard<'_>))?;
                 claimed = Some(env.id.clone());
                 env.id
             }
@@ -81,6 +119,9 @@ impl DaemonState {
             (Ok(_), claimed) => prepared.run.set_ephemeral_env(claimed),
             (Err(_), Some(claimed)) => self.environments().release_run(&claimed),
             (Err(_), None) => {}
+        }
+        if created.is_err() {
+            prepared.run.discard_sandbox();
         }
         if let (Ok((session, _)), Some(seconds), Some(me)) =
             (&created, prepared.timeout_s, self.me.upgrade())
@@ -94,8 +135,11 @@ impl DaemonState {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
-                run.mark_timeout();
+                // The session stops first, then its commands (the one running too) are killed
+                // and waited for, then the copy is read back, all before the end is recorded.
                 session.stop();
+                run.end_sandbox_async(&session).await;
+                run.mark_timeout();
                 let id = session.id().to_string();
                 drop(session);
                 tokio::time::sleep(EVAL_GRACE).await;
@@ -113,11 +157,12 @@ impl DaemonState {
         project_dir: Option<&str>,
         prepared: Arc<Prepared>,
         owner: &crate::rpc::EvalSessions,
+        guarded: bool,
     ) -> Result<PromptPreview, String> {
         let run = Arc::clone(&prepared.run);
         let preview_harness = prepared.preview_harness.clone();
         let (session, mut events) = self
-            .create_eval(environment_id, project_dir, prepared)
+            .create_eval(environment_id, project_dir, prepared, guarded)
             .map_err(|error| error.to_string())?;
         let id = session.id().to_string();
         // The connection that asked owns it: if that goes before the preview ends, the session

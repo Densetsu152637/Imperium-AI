@@ -27,7 +27,7 @@ import { ProjectIcon, projectName, type ProjectIcons } from "../environments/pro
 import { entryForEvent } from "../sessions/sessionSearch";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 
-import { Badge, ToolGroup } from "@imperium/ui";
+import { Badge, Notice, ToolGroup } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 
 import { Switch } from "../components/Switch";
@@ -56,6 +56,7 @@ import {
 } from "@imperium/client";
 
 import { reasoningAvailable } from "../sessions/effort";
+import { sessionModeOf, type SessionMode } from "../sessions/sessionMode";
 import { Composer } from "./Composer";
 import { CommentLayer, useSessionComments } from "./CommentLayer";
 import { comments as commentStore } from "../sessions/comments";
@@ -65,6 +66,7 @@ import { ModelSuggestionCard } from "./ModelSuggestionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import {
   EffortSelect,
+  SessionModeSelect,
   PermissionModeSelect,
   SessionModelSelect,
   type Effort,
@@ -115,6 +117,8 @@ type Props = {
   onSetModel: (model: string) => Promise<SessionControlResult>;
   /** Sets the session's reasoning effort; rejects with the daemon's reason. */
   onSetEffort?: (effort: Effort) => Promise<SessionControlResult>;
+  /** Switches the session between chat and code; rejects with the daemon's reason. */
+  onSetSessionMode?: (mode: SessionMode) => Promise<SessionControlResult>;
   /** Sets the session's permission mode; rejects with the daemon's reason. */
   onSetPermissionMode?: (mode: PermissionMode) => Promise<SessionControlResult>;
   /** For answering model download suggestions and following their downloads. */
@@ -172,6 +176,7 @@ export function SessionPanel({
   onOpenLocalModels,
   onSetModel,
   onSetEffort,
+  onSetSessionMode,
   onSetPermissionMode,
   client = null,
   onUnarchive,
@@ -308,6 +313,13 @@ export function SessionPanel({
           )}
         </div>
       </header>
+
+      {session.summary.isolation_notice && !archived && (
+        // The default tier fell back to policy: commands run with the user's own rights.
+        <Notice tone="warn" className="isolation-notice">
+          {session.summary.isolation_notice}
+        </Notice>
+      )}
 
       {session.summary.branched_from && (
         <p className="branch-note muted">
@@ -532,6 +544,15 @@ export function SessionPanel({
           <Badge className="session-profile" title="The Ratio profile this session runs, chosen when it was started. A new session can run another.">
             {`${profileName} profile`}
           </Badge>
+        )}
+        {onSetSessionMode && (
+          <SessionModeSelect
+            key={`session-mode-${session.summary.session_id}`}
+            current={sessionModeOf(session.summary)}
+            busy={session.busy}
+            disabled={archived}
+            onChange={onSetSessionMode}
+          />
         )}
         {onSetEffort && (
           <EffortSelect

@@ -22,6 +22,7 @@ import {
   type MainLoad,
 } from "./mainContext";
 import { messagesFor, petList, petStrip, REQUEST_PERMISSION, storageSet, storedFor, type ModBus, type ModHost } from "./ModFrame";
+import { isUserGesture, recordGesture, selectSession, userIsActing } from "./selectRequest";
 
 /** The app's own loader: the daemon's check through `mod_load_trusted`, then an import from the protocol. */
 const appLoader = (): LoaderDeps => ({
@@ -55,6 +56,8 @@ function appHost(mod: ModInfo, bus: ModBus, latest: { current: ModHost }, change
           return sessions;
         case "sessions.selected":
           return selected;
+        case "sessions.select":
+          return selectSession(latest.current, params, mod.id, userIsActing());
         case "pets.list":
           return petList(daemon());
         case "pets.strip":
@@ -160,6 +163,20 @@ export function MainContextPanel({ modId, panelId, load }: { modId: string; pane
     if (load.state !== "running" || !target.current) return;
     return panelHosts.mount(modId, panelId, target.current);
   }, [modId, panelId, load.state]);
+  // The user's own presses inside this panel, each good for one `sessions.select`.
+  useEffect(() => {
+    const element = target.current;
+    if (!element) return;
+    const gesture = (event: Event) => {
+      if (isUserGesture(event as PointerEvent & KeyboardEvent)) recordGesture(modId);
+    };
+    element.addEventListener("pointerup", gesture, true);
+    element.addEventListener("keydown", gesture, true);
+    return () => {
+      element.removeEventListener("pointerup", gesture, true);
+      element.removeEventListener("keydown", gesture, true);
+    };
+  }, [modId, load.state]);
   if (load.state === "loading") return <p className="mod-main-status">Checking this mod with Imperium Core…</p>;
   if (load.state === "refused") return <p className="mod-main-status">This trusted mod was not loaded: {load.reason}</p>;
   return <div ref={target} className="mod-main" />;

@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use crate::backend::{LLAMA_CPP, NCM, VLLM};
+use crate::caps::{self, Process, Setup};
 use crate::supervisor::{
     KvTokensFuture, LaunchError, LaunchFuture, LaunchSpec, Launcher, Server, SlotFuture,
     SlotTransfer, SpeculatingFuture, StopFuture,
@@ -261,7 +262,7 @@ impl ProcessLauncher {
         // A container is named so it can be removed; its client process is what is supervised.
         // The same goes for a `vllm` inside WSL2: `wsl.exe` is what is supervised.
         let mut in_wsl = None;
-        let (program, args, container) = match (docker, wsl) {
+        let (program, mut args, container) = match (docker, wsl) {
             (Some((docker, image, scope)), _) => {
                 let name = crate::vllm_env::fresh_container_name(port);
                 let args =
@@ -295,7 +296,33 @@ impl ProcessLauncher {
         let exec = ncm
             .as_ref()
             .map_or_else(|| program.to_path_buf(), |verified| verified.exec_path());
-        let mut command = Command::new(&exec);
+        // The server starts in a cap unit of the `model` class when the daemon has caps for
+        // models ([`caps`]); `enforce` mode refuses to start one it cannot cap.
+        let mut setup =
+            Setup::new(&exec, &spec.model_id, spec.estimate_bytes).map_err(LaunchError::refused)?;
+        if let Some(cap) = setup.enforced_cap() {
+            if let Some((docker, _)) = &container {
+                if caps::runtime_enforces(docker).await {
+                    args = caps::with_container_flags(args, &caps::container_flags(cap));
+                } else {
+                    setup.gap(format!(
+                        "{}: the container runtime does not enforce memory or process limits (rootless without cgroup delegation), so the container runs without them and is polled instead",
+                        spec.model_id
+                    ));
+                }
+            }
+            if let Some((wsl, distro, _)) = &in_wsl {
+                let systemd = caps::wsl_has_systemd(wsl, distro).await;
+                let status = caps::wsl_status(systemd, caps::wsl_vm_bound_here());
+                if systemd {
+                    args = caps::wsl_scope_args(args, cap);
+                    tracing::info!(model = %spec.model_id, "{status}");
+                } else {
+                    setup.gap(format!("{}: {status}", spec.model_id));
+                }
+            }
+        }
+        let command = setup.command();
         command
             .args(&args)
             .stdin(Stdio::null())
@@ -327,7 +354,7 @@ impl ProcessLauncher {
         if let Some(verified) = &ncm {
             command.current_dir(&verified.dir);
         } else if container.is_none() && in_wsl.is_none() {
-            library_path(&mut command, program);
+            library_path(command, program);
         }
         if spec.backend.id() == VLLM {
             // vLLM reports usage to its maintainers unless told not to.
@@ -335,12 +362,23 @@ impl ProcessLauncher {
                 .env("VLLM_NO_USAGE_STATS", "1")
                 .env("DO_NOT_TRACK", "1");
         }
-        let mut child = command
+        let mut child = setup
             .spawn()
             .map_err(|error| format!("could not start {}: {error}", program.display()))?;
+        // In `warn` mode a container and the WSL2 VM hold their memory outside the unit: they
+        // are polled instead, and a crossing is reported.
+        if let Some((docker, name)) = &container {
+            child.poll(
+                "docker stats",
+                caps::container_reader(docker.clone(), name.clone()),
+            );
+        }
+        if in_wsl.is_some() {
+            child.poll("the WSL2 VM's memory", caps::vm_reader());
+        }
         // Written down so a daemon that dies without stopping it does not leave it running.
         if let Some(pid) = child.id() {
-            crate::ledger::record(&self.logs, pid);
+            crate::ledger::record(&self.logs, pid, child.started());
         }
         // From here on the container is ours to remove: by `stop`, on a failed start, or when
         // this future is dropped (a cancelled start) or the server is.
@@ -419,9 +457,9 @@ impl ProcessLauncher {
     }
 
     /// Polls `/health` until the server reports ready (it answers 503 while loading).
-    async fn wait_ready(&self, base: &str, child: &mut Child) -> Result<(), String> {
+    async fn wait_ready(&self, base: &str, child: &mut Process) -> Result<(), String> {
         loop {
-            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            if let Some(status) = child.exit() {
                 return Err(format!("the model server exited while loading ({status})"));
             }
             let health = self.http.get(format!("{base}/health")).send().await;
@@ -455,7 +493,7 @@ struct ProcessServer {
     /// The `/health` watch of an `ncm-server` ([`watch_health`]).
     watch: Option<HealthWatch>,
     /// Killed on drop if [`Server::stop`] has not taken it.
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<Process>>,
     /// The process id, for resource readings; kept after [`Server::stop`] takes the child.
     pid: Option<u32>,
     base_url: String,
@@ -598,11 +636,8 @@ impl Server for ProcessServer {
             .take();
         Box::pin(async move {
             // One that has exited on its own (see `exited`) is already gone.
-            if let Some(mut child) = child
-                && !matches!(child.try_wait(), Ok(Some(_)))
-                && let Err(error) = child.kill().await
-            {
-                tracing::warn!(%error, "could not stop a model server");
+            if let Some(mut child) = child {
+                child.kill().await;
             }
             // Killing `docker run` leaves its container running.
             if let Some(guard) = &self.container {
@@ -633,11 +668,11 @@ impl Server for ProcessServer {
             return Some(why);
         }
         let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
-        match child.as_mut()?.try_wait() {
-            Ok(Some(status)) => Some(format!("the server exited ({status})")),
-            // Not knowing is not a crash: calls to it still say whether it serves.
-            Ok(None) | Err(_) => None,
-        }
+        // Not knowing is not a crash: calls to it still say whether it serves.
+        child
+            .as_mut()?
+            .exit()
+            .map(|status| format!("the server exited ({status})"))
     }
 }
 
@@ -1082,6 +1117,7 @@ mod tests {
             PathBuf::from("."),
         );
         let spec = LaunchSpec {
+            estimate_bytes: 0,
             cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
@@ -1457,6 +1493,7 @@ mod tests {
         )
         .with_wsl_vllm(wsl, "Ubuntu".into(), WSL_PROGRAM.into());
         let spec = LaunchSpec {
+            estimate_bytes: 0,
             draft: None,
             backend: Arc::new(crate::backend::Vllm::default()),
             format: crate::scan::Format::Safetensors,
@@ -1513,6 +1550,7 @@ mod tests {
         )
         .with_wsl_vllm(wsl, "Ubuntu".into(), WSL_PROGRAM.into());
         let spec = LaunchSpec {
+            estimate_bytes: 0,
             draft: None,
             backend: Arc::new(crate::backend::Vllm::default()),
             format: crate::scan::Format::Safetensors,

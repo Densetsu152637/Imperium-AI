@@ -1,0 +1,39 @@
+meta {
+  name: "user:wf_support",
+  version: "1.0.0",
+  description: "Typed delegation and branch settlement for Doctrine workflow packages",
+}
+
+import std:workflow
+
+/// Ask a Doctrine agent for a typed report. A missing report leaves the stage unverified.
+pub fn ask<T>(opts: workflow.AgentOpts, answer: fn(SpawnOpts) -> T) -> T? {
+  try {
+    workflow.agent(opts, answer)
+  } catch error {
+    if cancelled() { raise error }
+    workflow.log(opts.run, "Agent did not return a valid report: {opts.label}")
+    none
+  }
+}
+
+/// Unwrap an independent branch after the settlement barrier, propagating cancellation.
+pub fn settled<T>(branch: Result<T?>) -> T? {
+  match branch {
+    Ok { value } => value,
+    Err { error } => {
+      if cancelled() { raise error }
+      none
+    },
+  }
+}
+
+/// Format array rows for briefs using the one-space indentation of the Claude Code adapter.
+pub fn pretty(value: Json) -> Untrusted<Str> {
+  let rows = text.lines(json.stringify(value, pretty: true))
+  text.join(list.map(rows, |row| {
+    let trimmed = text.trim_start(row)
+    let depth = (text.len(row) - text.len(trimmed)) / 2
+    text.slice(row, depth)
+  }), "\n")
+}

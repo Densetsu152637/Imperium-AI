@@ -8,6 +8,7 @@ import type { Entry, Kind, Nursery } from "./nursery.ts";
 import { resolveAnimation } from "./pet.ts";
 import { follow, grab, inRoom, nudge } from "./drag.ts";
 import type { Drag } from "./drag.ts";
+import { enterKey, mayOpen } from "./open.ts";
 import { angleTo } from "./play.ts";
 import { busyOf, busySubs } from "./route.ts";
 import { fitSize, frameAt } from "./render.ts";
@@ -45,6 +46,7 @@ body { margin: 0; padding: 0; }
   .bar select, .bar input:not([type="checkbox"]), .bar button { width: 100%; }
 }
 .summary { color: var(--muted); }
+.hint { color: var(--muted); font-size: 0.85em; }
 .empty { color: var(--muted); padding: 4px 0; text-align: center; }
 .empty:empty { display: none; }
 .room { position: relative; flex: 1 0 auto; min-height: 160px; overflow: hidden; border-radius: var(--radius, 6px); background: linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--panel) 80%, transparent) 100%); border: 1px solid var(--border); }
@@ -76,6 +78,8 @@ export type RoomOptions = {
   /** Show the count of busy subagents on session pets. */
   badges: boolean;
   onPat(key: string): void;
+  /** A double-click (or Enter) on a pet: show its session in the app. */
+  onOpen?(key: string): void;
   onTake?(key: string): void;
 };
 
@@ -246,7 +250,8 @@ export class Room {
         cell.text = entry.label;
         cell.label.textContent = entry.label;
         cell.el.title = entry.label;
-        cell.el.querySelector("button")?.setAttribute("aria-label", `Pat ${entry.label}`);
+        cell.el.querySelector("button")?.setAttribute("aria-label", this.opts.onOpen && entry.kind !== "extra" ? `${entry.label}: Enter opens its session, Space pats` : `Pat ${entry.label}`);
+        if (this.opts.onOpen && entry.kind !== "extra") cell.el.querySelector("button")?.setAttribute("aria-keyshortcuts", "Enter");
       }
     }
     if (this.width === 0) this.resize(this.el.clientWidth, this.el.clientHeight);
@@ -302,6 +307,13 @@ export class Room {
     hit.addEventListener("keydown", (e) => {
       const cell = this.cells.get(key);
       if (!cell?.placed || e.altKey || e.ctrlKey || e.metaKey) return;
+      const enter = enterKey(e);
+      if (enter && this.opts.onOpen) {
+        // Enter would also click the button (a pat), on every repeat too; here it opens once instead.
+        e.preventDefault();
+        if (enter === "open") this.opts.onOpen(key);
+        return;
+      }
       const feet = nudge(e.key, cell.r, this.bounds(), e.shiftKey);
       if (!feet) return;
       e.preventDefault();
@@ -320,6 +332,10 @@ export class Room {
       const cell = this.cells.get(key);
       if (cell?.swallow) cell.swallow = false;
       else this.opts.onPat(key);
+    });
+    hit.addEventListener("dblclick", () => {
+      const cell = this.cells.get(key);
+      if (cell && mayOpen(cell.droppedAt, Date.now())) this.opts.onOpen?.(key);
     });
     this.dragging(key, hit);
     const stage = make("div", "stage");

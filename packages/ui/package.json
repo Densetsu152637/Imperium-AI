@@ -2,7 +2,7 @@
   "name": "@imperium/ui",
   "version": "0.1.0",
   "description": "The presentational React components, markdown rendering and style tokens shared by the desktop and phone apps",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "exports": {

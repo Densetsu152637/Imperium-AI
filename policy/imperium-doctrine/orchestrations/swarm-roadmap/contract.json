@@ -1,0 +1,81 @@
+{
+  "name": "swarm-roadmap",
+  "source": "workflows/swarm-roadmap.js",
+  "description": "Works a dependency-graph plan: computes the ready set in code, runs one implement-node child per ready node within the writer caps, and recomputes readiness as nodes converge; never pushes or merges.",
+  "tiers": [1, 2, 3],
+  "phases": ["Plan", "Deliver"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Plan"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "plan": { "type": "string", "description": "absolute path of the plan document with the node table" },
+      "nodes": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "title": { "type": "string" },
+            "repo": { "type": "string" },
+            "root": { "type": "string" },
+            "status": { "type": "string", "enum": ["done", "in-progress", "pending", "blocked"] },
+            "deps": { "type": "array", "items": { "type": "string" } },
+            "acceptance": { "type": "array", "items": { "type": "string" } },
+            "gated": { "type": "boolean", "description": "true when the node needs an owner decision, review or external event first" },
+            "gate": { "type": "string", "description": "the gate text; read only when gated is true" },
+            "brief": { "type": "string" }
+          },
+          "required": ["id", "title", "repo", "status", "deps", "gated", "acceptance", "brief"]
+        },
+        "description": "optional; when given, the plan read is skipped"
+      },
+      "repoKeys": { "type": "object", "description": "stable writer-cap identifiers keyed by repository name" },
+      "repos": { "type": "object", "description": "map from the table's repo names to absolute checkout paths" },
+      "writers": { "type": "object", "description": "writers per repo by name, with a default key" },
+      "maxWriters": { "type": "integer", "description": "writers at once across repos, default 4" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" },
+      "model": { "type": "string", "description": "model for each node's implementer, fixer and documenter, passed to implement-node" },
+      "criticModel": { "type": "string", "description": "model for each node's critic" },
+      "only": { "type": "array", "items": { "type": "string" }, "description": "node ids to restrict dispatch to" },
+      "stack": { "type": "boolean", "description": "start a dependent on its single converged input's branch" },
+      "noBuilds": { "type": "boolean", "description": "nodes skip builds and rely on CI" },
+      "base": { "type": "string", "description": "base ref, default origin/main" },
+      "implementNode": { "type": ["string", "object"], "description": "child workflow name, or { scriptPath }" }
+    }
+  },
+  "argsShorthand": "a string is read as the plan path",
+  "returns": {
+    "type": "object",
+    "properties": {
+      "size": {
+        "type": "object",
+        "properties": { "ready": { "type": "integer" }, "dispatched": { "type": "integer" }, "cap": { "type": "integer" } },
+        "required": ["ready", "dispatched", "cap"]
+      },
+      "delivered": { "type": "array", "items": { "type": "object" } },
+      "failed": { "type": "array", "items": { "type": "string" } },
+      "readyAfterMerge": { "type": "array", "items": { "type": "string" } },
+      "blocked": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "reason": { "type": "string" } },
+          "required": ["id", "reason"]
+        }
+      },
+      "skippedByCap": { "type": "array", "items": { "type": "string" } },
+      "error": { "type": "string" }
+    },
+    "required": ["size", "delivered", "failed", "readyAfterMerge", "blocked", "skippedByCap"]
+  },
+  "tierRules": {
+    "1": "One node in at most three agents in total: the plan explorer (only when nodes are not given) and one child implement-node at tier 1 with the remaining budget. One dispatch per run; ready nodes beyond it are reported as skipped by the cap.",
+    "2": "Every ready node, within the writer caps per repo and the pool cap; each node is one implement-node child at tier 2, and readiness is recomputed as nodes converge.",
+    "3": "As tier 2, with each child implement-node at tier 3."
+  },
+  "maxAgents": { "1": 3 },
+  "childBudget": { "implement-node": "agentBudget" },
+  "effects": { "writes": "worktree", "pushes": false, "merges": false, "opensPrs": false }
+}

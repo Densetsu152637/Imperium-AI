@@ -15,7 +15,7 @@ import type {
 
 import type { NoticeTone } from "@imperium/ui";
 import type { DaemonClient } from "@imperium/client";
-import { type Caller, userCaller } from "../../daemon/userCall";
+import { type Caller, userCaller, callGated } from "../../daemon/userCall";
 import { checkpointLabel } from "../../review/review";
 
 /** The text of a failure, whatever was thrown. */
@@ -110,14 +110,18 @@ export function useHunkAction(client: DaemonClient | null, sessionId: string | n
   const { review, setReview } = state;
   return (file: ReviewFile, hunk: string, action: "accept" | "reject") =>
     run(async () => {
-      const result = await client!.call<SessionReviewHunkResult>("session.review_hunk", {
+      const params = {
         session_id: sessionId,
         since: review?.since ?? null,
         repo: file.repo,
         path: file.path,
         hunk,
         action,
-      });
+      };
+      // Rejecting reverts files, the user's own call; accepting is not.
+      const result = await (action === "reject"
+        ? callGated<SessionReviewHunkResult>(client!, "session.review_hunk", params)
+        : client!.call<SessionReviewHunkResult>("session.review_hunk", params));
       setReview((current) => {
         if (!current) return current;
         const others = current.files.filter((f) => !(f.repo === file.repo && f.path === file.path));
@@ -204,11 +208,11 @@ export function useRewind(
   const { setNotice, load } = state;
   return (checkpoint: number, mode: RewindMode) =>
     run(async () => {
-      const result = await client!.call<SessionRewindResult>("session.rewind", {
-        session_id: sessionId,
-        checkpoint,
-        mode,
-      });
+      const params = { session_id: sessionId, checkpoint, mode };
+      // Rewinding files is the user's own call; rewinding only the conversation is not.
+      const result = await (mode === "conversation"
+        ? client!.call<SessionRewindResult>("session.rewind", params)
+        : callGated<SessionRewindResult>(client!, "session.rewind", params));
       const parts: string[] = [];
       if (result.undo_checkpoint != null) {
         parts.push(

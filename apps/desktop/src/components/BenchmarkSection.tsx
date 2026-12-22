@@ -13,6 +13,7 @@ import type {
   ModelBenchResultsResult,
 } from "@imperium/protocol";
 
+import { callGated } from "../daemon/userCall";
 import { activeRun, gibibytes, history, latestHere, mergeRun, millis, seconds, tokensPerSecond } from "../models/bench";
 import type { DaemonClient } from "@imperium/client";
 import { Notice } from "@imperium/ui";
@@ -127,7 +128,7 @@ export function BenchmarkSection({ client }: { client: DaemonClient }) {
     setBusy(true);
     setError(null);
     try {
-      const run = await client.call<BenchRun>("models.bench", { model: model === ALL ? null : model, cold: !warm });
+      const run = await callGated<BenchRun>(client, "models.bench", { model: model === ALL ? null : model, cold: !warm });
       setRuns((current) => mergeRun(current, run));
     } catch (failure) {
       setError(message(failure));

@@ -8,6 +8,7 @@ import { Director } from "./behaviour/director.ts";
 import { wanderModule } from "./behaviour/wander.ts";
 import { PetLibrary } from "./library.ts";
 import { Nursery } from "./nursery.ts";
+import { openSession } from "./open.ts";
 import type { Deps, Kind } from "./nursery.ts";
 import { MINE, MIX, count, pickPet, sessionPet } from "./pick.ts";
 import { allDrawn } from "./pet.ts";
@@ -47,7 +48,8 @@ function shell(ctx: ModContext, room: Room): { bar: HTMLElement; summary: HTMLEl
   const bar = el("div", "bar");
   const summary = el("div", "summary");
   const empty = el("div", "empty");
-  root.append(style, bar, summary, empty, room.el);
+  const hint = el("div", "hint", "Double-click a pet, or focus it and press Enter, to open its session.");
+  root.append(style, bar, summary, hint, empty, room.el);
   ctx.panel(ctx.panelId).render(root);
   return { bar, summary, empty };
 }
@@ -145,7 +147,7 @@ async function sessionPanel(ctx: ModContext): Promise<void> {
     assign: ({ key, root }) => pickPet(lib.ids(), setting, key, root),
   };
   const nursery = new Nursery("session", deps);
-  const room = new Room(nursery, lib, { size: SIZE, takeable: false, badges: false, onPat: (key) => nursery.pat(key, Date.now()) });
+  const room = new Room(nursery, lib, { size: SIZE, takeable: false, badges: false, onPat: (key) => nursery.pat(key, Date.now()), onOpen: (key) => void openSession(ctx, nursery, key) });
   const { bar, summary, empty } = shell(ctx, room);
 
   let sessions: SessionSnapshot[] = [];
@@ -219,6 +221,7 @@ async function nurseryPanel(ctx: ModContext): Promise<void> {
     takeable: true,
     badges: true,
     onPat: (key) => nursery.pat(key, Date.now()),
+    onOpen: (key) => void openSession(ctx, nursery, key),
     onTake: (key) => {
       nursery.take(key);
       save();

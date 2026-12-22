@@ -55,7 +55,8 @@ async fn call(connection: &mut Connection, method: &str, params: Value) -> Respo
 }
 
 async fn connect(state: &Arc<DaemonState>) -> Connection {
-    let mut connection = Connection::new(Arc::clone(state));
+    // The user's own process: installing a plugin and its marketplace are the user's calls.
+    let mut connection = Connection::new(Arc::clone(state)).as_desktop_app_for_tests();
     let handshake = json!({"client": {"name": "test", "version": "0"},
                            "protocol": imperium_protocol::PROTOCOL_VERSION});
     let shaken = call(&mut connection, "system.handshake", handshake).await;

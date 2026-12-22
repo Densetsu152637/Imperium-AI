@@ -1,0 +1,17 @@
+{
+  "1": [
+    {"phase":"Research","label":"notes","profile":"doctrine:researcher","tier":1,"isolation":null,"schema":"362df6095683","promptHash":"5227cc3e6d7f015d"},
+    {"phase":"Upgrade","label":"workflow:doctrine:migrate","profile":null,"tier":1,"isolation":null,"schema":null,"promptHash":"8e331fba0eeb79f4"},
+    {"phase":"Validate","label":"lockfile","profile":"doctrine:validator","tier":1,"isolation":null,"schema":"362df6095683","promptHash":"355fc97c489c5ccd"}
+  ],
+  "2": [
+    {"phase":"Research","label":"notes","profile":"doctrine:researcher","tier":2,"isolation":null,"schema":"362df6095683","promptHash":"1f3bf8648fbdbe39"},
+    {"phase":"Upgrade","label":"workflow:doctrine:migrate","profile":null,"tier":2,"isolation":null,"schema":null,"promptHash":"392cc9ded77cb5c0"},
+    {"phase":"Validate","label":"lockfile","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"362df6095683","promptHash":"f12a73bbdd0b6158"}
+  ],
+  "3": [
+    {"phase":"Research","label":"notes","profile":"doctrine:researcher","tier":3,"isolation":null,"schema":"362df6095683","promptHash":"1f3bf8648fbdbe39"},
+    {"phase":"Upgrade","label":"workflow:doctrine:migrate","profile":null,"tier":3,"isolation":null,"schema":null,"promptHash":"a3019a398568d3c1"},
+    {"phase":"Validate","label":"lockfile","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"362df6095683","promptHash":"f12a73bbdd0b6158"}
+  ]
+}

@@ -776,6 +776,9 @@ impl DaemonState {
             .get(session.id())
             .cloned()
             .unwrap_or_default();
+        let harness = self
+            .session_harness_info(session.id())
+            .unwrap_or_else(imperium_protocol::methods::HarnessInfo::native);
         SessionSummary {
             environment_id: placement.environment_id,
             folders: placement.folders,
@@ -794,16 +797,15 @@ impl DaemonState {
                 .then_some(true),
             created_at: created_at(&self.journal_path(session.id())),
             reaches_further: self.session_reaches_further(session.id()),
-            harness: Some(
-                self.session_harness_info(session.id())
-                    .unwrap_or_else(imperium_protocol::methods::HarnessInfo::native),
-            ),
+            harness: Some(harness.clone()),
+            mode: Some(harness.mode()),
             title: placement
                 .title
                 .unwrap_or_else(|| titles::from_first_message(&session.title())),
             reasoning: session
                 .model()
                 .is_some_and(|model| self.model_reasons(&model)),
+            isolation_notice: self.isolation_notice(session.workspace()),
             ..summary(session)
         }
     }

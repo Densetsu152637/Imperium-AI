@@ -151,6 +151,8 @@ impl DaemonState {
             // An archived session calls no model.
             reasoning: false,
             isolation: meta["isolation"].as_str().unwrap_or_default().to_string(),
+            // An archived session runs no command.
+            isolation_notice: None,
             title,
             status: serde_json::from_value(meta["status"].clone()).unwrap_or(SessionStatus::Idle),
             status_detail: meta["status_detail"].as_str().map(str::to_string),
@@ -173,6 +175,11 @@ impl DaemonState {
             // starter count too, so the client unarchives it on the user's own connection
             // whenever the daemon might ask for that.
             harness: None,
+            // What the session's record says it ran: a Ratio harness is code, else chat.
+            mode: Some(match meta["harness"]["name"].as_str() {
+                Some(name) if name != "native" => imperium_protocol::methods::SessionMode::Code,
+                _ => imperium_protocol::methods::SessionMode::Chat,
+            }),
             reaches_further: self.session_reaches_further(id)
                 || meta["started_by"].is_object()
                 || meta["environment_id"]
@@ -710,7 +717,9 @@ impl DaemonState {
     /// call ([`crate::rpc`]'s widening gate).
     pub(crate) fn session_reaches_further(&self, id: &str) -> bool {
         let placement = self.placement(id);
-        placement.persistent
+        self.session(id)
+            .is_some_and(|session| session.has_permission_envelope())
+            || placement.persistent
             || placement.project_agent
             || placement.agent_id.is_some()
             || placement

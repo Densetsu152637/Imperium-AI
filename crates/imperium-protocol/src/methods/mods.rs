@@ -28,7 +28,7 @@ pub struct ModInfo {
     pub id: String,
     pub name: String,
     pub version: String,
-    /// `telemetry:read`, `sessions:read`, `pets:read`, `storage`; the desktop app grants only these.
+    /// `telemetry:read`, `sessions:read`, `sessions:select`, `pets:read`, `storage`; the desktop app grants only these.
     pub permissions: Vec<String>,
     pub panels: Vec<ModPanel>,
     /// Shipped with Imperium (opt-in in the desktop app) rather than installed by the user.

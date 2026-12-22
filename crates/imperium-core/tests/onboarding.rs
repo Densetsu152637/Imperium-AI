@@ -26,8 +26,10 @@ static USER_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The calls these tests make as the user's own process (a TCP caller stands in for it): they
 /// write `models.default`, `models.folders` or saved model settings, which only the user changes.
-const AS_THE_USER: [&str; 5] = [
+const AS_THE_USER: [&str; 7] = [
     "models.add_folder",
+    "models.test",
+    "models.download",
     "models.remove_folder",
     "models.use",
     "models.add_endpoint",

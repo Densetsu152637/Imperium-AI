@@ -41,8 +41,9 @@ remote_proto_paths+=')'
 # - the CAS sidecar's checks (three OS legs of Python) run when the sidecar, the scripts it runs
 #   through, this script or the workflow change;
 # - the web job (lint, typecheck, unit tests and the end-to-end journeys in Chromium and WebKit) runs
-#   when the interface, the shared packages, the workspace's package files, its script, this script
-#   or the workflow change (the generated protocol types live in packages/).
+#   when the interface, the shared packages, the workspace's package files, its script, this script,
+#   the workflow or any JavaScript or TypeScript file (the lint's scope) change (the generated
+#   protocol types live in packages/).
 python_cas_exists="$(has sidecars/cas/pyproject.toml)"
 python_cas_paths='^('
 python_cas_paths+='sidecars/cas/|scripts/check-python\.sh|scripts/limited\.sh|'
@@ -51,7 +52,9 @@ python_cas_paths+=')'
 web_exists="$(has package.json)"
 web_paths='^('
 web_paths+='apps/desktop/|packages/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|'
-web_paths+='scripts/check-web\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml'
+web_paths+='scripts/check-web\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml|'
+# The paradigm lint covers JavaScript and TypeScript anywhere, not only under the folders above.
+web_paths+='.*\.[cm]?[jt]sx?$'
 web_paths+=')'
 
 # The Windows legs of the rust, limits and script-worker families. Everywhere but a pull request

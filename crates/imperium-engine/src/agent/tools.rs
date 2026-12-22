@@ -116,20 +116,25 @@ impl Agent {
         // The outside tools (MCP servers', activated plugins') come last, MCP first, so a
         // server that connects or lists more tools and a plugin that is activated add to the
         // end of the list and leave the prefix before them as it was.
+        // With task scopes on, their tools' names are the agent's own: no other tool of one of
+        // those names is offered (a call runs the agent's tool), so no name is listed twice.
+        let scoped = self.scopes.enabled();
+        let own_name = |tool: &ToolSpec| {
+            scoped && crate::scope_recall::SCOPE_TOOLS.contains(&tool.name.as_str())
+        };
         let mut outside = Vec::new();
         for provider in self.providers(ToolGroup::External) {
-            outside.extend(
-                provider
-                    .specs()
-                    .into_iter()
-                    .filter(|tool| profile.allows_mcp(provider.server_of(&tool.name).as_deref())),
-            );
+            outside.extend(provider.specs().into_iter().filter(|tool| {
+                !own_name(tool) && profile.allows_mcp(provider.server_of(&tool.name).as_deref())
+            }));
         }
         let mcp_count = outside.len();
         let lazy = &self.shared.extensions.plugins;
         outside.extend(lazy.specs().into_iter().filter(|tool| {
-            lazy.plugin_of(&tool.name)
-                .is_some_and(|plugin| profile.allows_plugin(&plugin))
+            !own_name(tool)
+                && lazy
+                    .plugin_of(&tool.name)
+                    .is_some_and(|plugin| profile.allows_plugin(&plugin))
         }));
         tools.push(update_plan_spec());
         if !self.shared.extensions.skills.is_empty() {
@@ -200,6 +205,11 @@ impl Agent {
         {
             tools.extend([list_knowledge_agents_spec(), ask_agent_spec()]);
         }
+        // Task scopes' tools: none unless `harness.task_scope` is on, so the list is otherwise
+        // what it was. On, a built-in integration's tool of one of their names is dropped too
+        // (MCP and plugin tools, named `mcp__<server>__<tool>`, were filtered above).
+        tools.retain(|tool| !own_name(tool));
+        tools.extend(self.scope_tool_specs());
         let outside_start = tools.len();
         tools.extend(outside);
         // One category per tool, in step with the list.
@@ -260,7 +270,8 @@ impl Agent {
         let tracker = self
             .instructions
             .get_or_insert_with(|| instructions::Tracker::from_messages(&self.messages));
-        let loaded = instructions::discover(&self.workspace, &context, touched, tracker);
+        let loaded =
+            instructions::discover(&self.workspace, &context, &self.role, touched, tracker);
         if loaded.is_empty() {
             return;
         }
@@ -573,33 +584,27 @@ impl Agent {
         // of `allowed-tools` (see `skill_invocation`).
         crate::skill_invocation::model_loads(&self.shared, &self.id, skill, &key)?;
         let file = args.file.as_deref().filter(|file| !file.is_empty());
-        // A workflow pack the user also enabled as a plugin offers its skills here too: an agent
-        // other than the root is served them as context_load serves the pack's reference, so
-        // what is for the root agent only is withheld whichever way the skill is asked for.
-        if self.role != imperium_workflow::ROOT
-            && let Some(index) = &self.shared.context
-            && let Some(reference) = index.pack_skill(&skill.full_name(), &skill.dir)
-        {
-            let reference = match file {
-                Some(file) => format!("{reference}/{file}"),
-                None => reference,
-            };
-            return index
-                .load_as(&self.role, &reference)
-                .map_err(|error| error.to_string());
-        }
+        let context = self.shared.context.as_deref();
         if file.is_some() {
-            return imperium_extensions::skills::load(skill, file);
+            return crate::skill_invocation::load(context, &self.role, skill, file);
         }
         // Each skill's instructions enter a conversation once.
-        if skill.eager || lock(&self.shared.loaded_skills).contains(&key) {
-            return Ok(format!(
+        let already = || {
+            format!(
                 "The {} skill is already loaded: its instructions are earlier in this \
                  conversation. Follow them.",
                 skill.full_name()
-            ));
+            )
+        };
+        if lock(&self.shared.loaded_skills).contains(&key) {
+            return Ok(already());
         }
-        let text = imperium_extensions::skills::load(skill, None)?;
+        // A skill of a workflow pack is served under this role's rules, which may refuse it,
+        // eager or not.
+        let text = crate::skill_invocation::load(context, &self.role, skill, None)?;
+        if skill.eager {
+            return Ok(already());
+        }
         lock(&self.shared.loaded_skills).insert(key);
         self.emit(SessionEvent::ExtensionLoaded {
             kind: ExtensionKind::Skill,
@@ -1144,9 +1149,16 @@ impl Agent {
     /// through the frame.
     fn scope_verdict(&self, call: &crate::ratio::DispatchCall) -> ScopeVerdict {
         // A frame whose tool set is narrower than the session's cannot hold a tool that runs
-        // other tools to it: their calls would never be checked against its set.
-        if call.tools_narrowed && FAN_OUT.contains(&call.name.as_str()) {
-            return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
+        // other tools to it: their calls would never be checked against its set. Nor can it hold
+        // a recall, whose stored results may be those of tools its set leaves out. A tool a
+        // variant renamed is looked up by the engine's name, the one that will run.
+        if call.tools_narrowed {
+            let engine = self.engine_name(&call.name);
+            let name = engine.as_deref().unwrap_or(&call.name);
+            let recall = self.scopes.enabled() && name == crate::scope_recall::RECALL_TOOL;
+            if recall || FAN_OUT.contains(&name) {
+                return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
+            }
         }
         let mut scope = crate::ratio::call_scope(&call.scope);
         // A frame in the session's own mode adds nothing to it: the session's judge decides
@@ -1171,7 +1183,10 @@ impl Agent {
             // Any other tool asks unless it only reads or plans, here.
             Err(_) => (
                 CallKind::Other {
-                    asks: !HARNESS_READS.contains(&call.name.as_str()),
+                    // With task scopes off their names are ordinary tools, which ask.
+                    asks: !HARNESS_READS.contains(&call.name.as_str())
+                        || (!self.scopes.enabled()
+                            && crate::scope_recall::SCOPE_TOOLS.contains(&call.name.as_str())),
                 },
                 Target::Other,
             ),
@@ -1398,6 +1413,10 @@ impl Agent {
     pub(super) fn profile_refusal(&self, name: &str) -> Option<String> {
         let profile = self.shared.workspace.profile();
         if profile.is_unrestricted() {
+            return None;
+        }
+        // With task scopes on these are the agent's own tools, whatever provider shares the name.
+        if self.scopes.enabled() && crate::scope_recall::SCOPE_TOOLS.contains(&name) {
             return None;
         }
         if SHELL_TOOLS.contains(&name) {
@@ -1628,6 +1647,9 @@ impl Agent {
             "memory_forget" if self.shared.memory.is_some() && self.can_delegate => {
                 AgentTool::MemoryForget
             }
+            crate::scope_recall::RECALL_TOOL if self.scopes.enabled() => AgentTool::RecallScope,
+            crate::scope_recall::BEGIN_TASK_TOOL if self.scopes.enabled() => AgentTool::BeginTask,
+            crate::scope_recall::END_TASK_TOOL if self.scopes.enabled() => AgentTool::EndTask,
             _ => {
                 return match self.provider_for(name) {
                     Some(provider) => self.run_provider(provider.as_ref(), call).await,
@@ -1659,6 +1681,9 @@ impl Agent {
             AgentTool::MemoryRemember => "save a memory",
             AgentTool::MemoryEdit => "edit a memory",
             AgentTool::MemoryForget => "forget a memory",
+            AgentTool::RecallScope => "recall finished work",
+            AgentTool::BeginTask => "begin a task",
+            AgentTool::EndTask => "end a task",
         };
         // Plan mode only reads: starting a session (which would not be in plan mode) or saving
         // a memory changes things.
@@ -1687,16 +1712,24 @@ impl Agent {
         // conversation, and the other agent tools only read or wait, so they run.
         // The plan and the state notes are read again at the top of later turns (and after a
         // compaction), where they would be trusted: a turn woken by text other people wrote
-        // writes neither, so nothing it plants outlives it.
+        // writes neither, so nothing it plants outlives it. A task's title and summary go to the
+        // scope index, which compaction carries on in the same way, and ending a task moves out
+        // results an earlier turn gathered: such a turn begins and ends none.
         if self.workspace.permissions().is_capped()
-            && matches!(tool, AgentTool::UpdatePlan | AgentTool::UpdateState)
+            && matches!(
+                tool,
+                AgentTool::UpdatePlan
+                    | AgentTool::UpdateState
+                    | AgentTool::BeginTask
+                    | AgentTool::EndTask
+            )
         {
             return self.tool_finished(
                 call,
                 name,
                 false,
                 format!(
-                    "error: {name} is not available in a turn woken by review comments, because what it writes is read again in later turns; put the plan in your reply instead. It was not run."
+                    "error: {name} is not available in a turn woken by review comments, because what it writes is read again in later turns; put it in your reply instead. It was not run."
                 ),
                 None,
             );
@@ -1756,6 +1789,9 @@ impl Agent {
             AgentTool::MemoryRemember => self.memory_remember(arguments).await,
             AgentTool::MemoryEdit => self.memory_edit(arguments).await,
             AgentTool::MemoryForget => self.memory_forget(arguments).await,
+            AgentTool::RecallScope => self.recall_scope(arguments),
+            AgentTool::BeginTask => self.begin_task(arguments),
+            AgentTool::EndTask => self.end_task(arguments),
         };
         let (ok, output) = match result {
             Ok(output) => (true, output),
@@ -1807,10 +1843,8 @@ impl Agent {
         {
             return finish(false, format!("error: {error}"));
         }
-        // A file tool does not hand an agent other than the root a workflow pack's file that
-        // context_load would withhold from it, in whole or in part.
+        // A file tool skips any workflow pack file withheld in whole or in part by context_load.
         if invocation.access() == Access::Read
-            && self.role != imperium_workflow::ROOT
             && let Some(index) = &self.shared.context
             && let Some(path) = invocation.path()
             && let Ok(resolved) = self.workspace.resolve(path)
@@ -1849,8 +1883,26 @@ impl Agent {
             self.forget_prefetched(&call.id);
             // In auto mode a classifier may settle a call that would ask; what it leaves
             // open (or a floored call) is asked as before, with its reason.
-            let gate = self
-                .auto_gate(
+            let gate = if self.id == ROOT_AGENT
+                && !self.bridged.load(Ordering::SeqCst)
+                && sticky
+                && !floored
+                && !self.halted()
+                && self
+                    .shared
+                    .permission_envelope
+                    .as_ref()
+                    .is_some_and(|envelope| envelope.permits(&self.workspace, &invocation, &target))
+            {
+                self.emit(SessionEvent::Notice {
+                    message: format!(
+                        "Permission envelope {}:envelope approved {tool}",
+                        self.shared.session_id
+                    ),
+                });
+                AutoGate::Allowed
+            } else {
+                self.auto_gate(
                     decision,
                     floored,
                     tool,
@@ -1859,7 +1911,8 @@ impl Agent {
                     invocation.access() == Access::Read,
                     &|| builtin_input(&invocation),
                 )
-                .await;
+                .await
+            };
             if gate == AutoGate::Stopped {
                 return finish(false, STOPPED_BEFORE_RUNNING.into());
             }
@@ -1968,6 +2021,9 @@ pub(super) enum AgentTool {
     KeepAsKnowledge,
     AskAgent,
     ListKnowledgeAgents,
+    RecallScope,
+    BeginTask,
+    EndTask,
 }
 
 /// What a call a hook rewrote starts its result with.
@@ -2020,7 +2076,9 @@ pub(super) fn manifest_event(manifest: &LoadManifest) -> SessionEvent {
 /// The tools outside the file and command tools that only read or plan and run no other
 /// tool: a frame's mode lets them run, and a narrowed frame does not refuse them as unchecked.
 /// `context_load` is not one: it reads project files, which a frame's folders could not
-/// confine. None of them may be in [`FAN_OUT`].
+/// confine. Nor is `recall_scope`: it hands back what the agent read or ran outside the frame,
+/// which the frame's mode, rules or folders might have refused, so every narrowed frame refuses
+/// it. None of them may be in [`FAN_OUT`].
 const HARNESS_READS: &[&str] = &[
     "update_plan",
     "list_agents",
@@ -2030,6 +2088,8 @@ const HARNESS_READS: &[&str] = &[
     "memory_search",
     "memory_read",
     crate::turn_changes::TOOL,
+    crate::scope_recall::BEGIN_TASK_TOOL,
+    crate::scope_recall::END_TASK_TOOL,
 ];
 
 /// The tools that run other tools (a program's calls, a subagent's, the wrapped call), or
