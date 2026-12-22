@@ -68,7 +68,7 @@ for (const release of ["after", "before"] as const) {
     await expect.poll(() => fromEnd(transcript)).toBe(20);
     live.say("Below the reader.");
     await expect(session.getByText("Below the reader.")).toBeVisible();
-    await expect(session.getByText("Below the reader.")).not.toBeInViewport();
+    expect(await fromEnd(transcript)).toBeGreaterThan(20);
     await expect(session.getByRole("button", { name: /Jump to latest/ })).toBeVisible();
   });
 }
@@ -133,5 +133,5 @@ test("content that grows above the view does not resume following", async ({ pag
   );
   live.say("Below the reader.");
   await expect(session.getByText("Below the reader.")).toBeVisible();
-  await expect(session.getByText("Below the reader.")).not.toBeInViewport();
+  expect(await fromEnd(transcript)).toBeGreaterThan(20);
 });
