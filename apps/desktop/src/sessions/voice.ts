@@ -2,9 +2,9 @@
 // composer (`voice.transcribe`); Esc cancels. The state machine and the shortcut matching are
 // pure so they can be tested; `Recorder` wraps the browser's MediaRecorder.
 
-/** The push-to-talk shortcuts Settings offers; "off" turns the key off (the mic button stays). */
-export const PTT_KEYS = ["Ctrl+Space", "Alt+Space", "Ctrl+Shift+Space", "F8", "off"] as const;
-export type PttKey = (typeof PTT_KEYS)[number];
+import { chordFromEvent, matchesChord, parseChord, pttChord, pttEvent, type PttKey } from "../settings/shortcuts.ts";
+
+export type { PttKey };
 
 export type PttState =
   | { phase: "idle" }
@@ -55,34 +55,21 @@ type KeyLike = Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "alt
 
 /** Whether a keydown starts push-to-talk under `shortcut` (Ctrl also matches Cmd on macOS). */
 export function isPttPress(event: KeyLike, shortcut: PttKey): boolean {
-  const ctrl = event.ctrlKey || event.metaKey;
-  switch (shortcut) {
-    case "Ctrl+Space":
-      return event.code === "Space" && ctrl && !event.altKey && !event.shiftKey;
-    case "Alt+Space":
-      return event.code === "Space" && event.altKey && !ctrl && !event.shiftKey;
-    case "Ctrl+Shift+Space":
-      return event.code === "Space" && ctrl && event.shiftKey && !event.altKey;
-    case "F8":
-      return event.key === "F8";
-    case "off":
-      return false;
-  }
+  const chord = pttChord(shortcut);
+  return chord !== null && matchesChord(pttEvent(event), chord);
 }
 
-/** Whether a keyup ends push-to-talk: letting go of the key or of its modifier. */
+/** Whether a keyup ends push-to-talk: letting go of the key or of one of its modifiers. */
 export function isPttRelease(event: KeyLike, shortcut: PttKey): boolean {
-  switch (shortcut) {
-    case "Ctrl+Space":
-    case "Ctrl+Shift+Space":
-      return event.code === "Space" || event.key === "Control" || event.key === "Meta";
-    case "Alt+Space":
-      return event.code === "Space" || event.key === "Alt";
-    case "F8":
-      return event.key === "F8";
-    case "off":
-      return false;
-  }
+  const text = pttChord(shortcut);
+  const chord = text === null ? null : parseChord(text);
+  if (!chord) return false;
+  if (chord.mod && (event.key === "Control" || event.key === "Meta")) return true;
+  if (chord.alt && event.key === "Alt") return true;
+  if (chord.shift && event.key === "Shift") return true;
+  // The key alone: a modifier may already be up, so the event's flags are left out.
+  const released = chordFromEvent({ ...pttEvent(event), ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, getModifierState: undefined });
+  return released !== null && parseChord(released)?.key === chord.key;
 }
 
 /** The composer's text with `spoken` inserted at the caret, separated by spaces as needed. */
