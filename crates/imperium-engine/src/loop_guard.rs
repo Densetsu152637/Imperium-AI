@@ -326,7 +326,8 @@ impl LoopGuard {
 
 /// The tell-the-model notice for a first detection.
 pub(crate) fn nudge_text(what: &str) -> String {
-    format!("<loop-notice>{}</loop-notice>", nudge_body(what))
+    let body = imperium_api::framing::defuse_harness_tags(&nudge_body(what));
+    format!("<loop-notice>{body}</loop-notice>")
 }
 
 /// The words of [`nudge_text`] without its tag, for a caller that frames the notice itself.

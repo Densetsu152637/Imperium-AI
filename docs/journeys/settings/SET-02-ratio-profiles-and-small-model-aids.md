@@ -18,7 +18,7 @@ Effects to confirm
 
 - `ratio.enabled` off: the New session profile picker is inert (PRF-01 step 6).
 - `harness.select` is edited by the special "Default profile" row (PRF-01 step 4), not a plain field.
-- `harness.dereference`, `harness.state`, `harness.hints`, `harness.clarify`, `harness.tool_loading`, `harness.task_scope` (each auto, on or off): with "on" the session shows the aid (rewritten message, state block, clarifying question, tool-search, scoped context); with "off" it never does; "auto" depends on the model size.
+- `harness.dereference`, `harness.state`, `harness.hints`, `harness.clarify`, `harness.tool_loading`, `harness.task_scope` (each auto, on or off): with "on" the session shows the aid (rewritten message, state block, clarifying question, tool-search, scoped context); with "off" it never does; "auto" depends on the model; for `harness.tool_loading`, the default "auto" shows tool-search for a model on this machine with a context of at most 65,536 tokens.
 - Numeric limits (`*_tokens`, `*_chars`, `*_timeout_s`, `*_mib`, `clear_after_turns`): change and observe in the Context drawer (SES-10) that regions grow or shrink accordingly.
 - `harness.result_spill`, `harness.clear_stale_results`, `harness.parallel_reads`, `harness.adaptive_effort`: confirm via the tool log (large results saved to a file, stale results cleared first, read-only calls run in parallel, effort lowered on easy turns).
 - `harness.code_mode` On or Auto with the `imperium-script` worker missing: the row description ends with the reason ("Not available: ..."). New sessions use a change at once, without a restart.

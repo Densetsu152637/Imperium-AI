@@ -43,8 +43,8 @@ pub struct HarnessSettings {
     pub clarify_below: f64,
     /// Offer a small fixed tool list (the core file and command tools, `tool_search` and
     /// `call_tool`) and reach every other tool on demand, instead of sending every tool's
-    /// schema on every call. `auto` is on for an agent whose
-    /// own model runs on this machine. It stays `off` by default.
+    /// schema on every call. `auto`, the default, is on for an agent whose own model runs on
+    /// this machine with a context of at most 65,536 tokens (or an unknown one).
     pub tool_loading: HarnessMode,
     /// Tag the material each unit of work (a plan step, a finished subagent task) loads, so it
     /// can leave the conversation when the unit ends. `auto` is on for an agent whose own model
@@ -140,7 +140,7 @@ impl Default for HarnessSettings {
             hints: HarnessMode::Auto,
             clarify: HarnessMode::Auto,
             clarify_below: 0.7,
-            tool_loading: HarnessMode::Off,
+            tool_loading: HarnessMode::Auto,
             task_scope: HarnessMode::Off,
             task_scope_summary_tokens: 300,
             task_scope_min_tokens: 1_500,

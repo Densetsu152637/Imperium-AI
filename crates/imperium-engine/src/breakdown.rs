@@ -68,13 +68,16 @@ pub(crate) enum Category {
     Memories,
     Attachments,
     User,
+    /// What the engine tells the agent in a user message: a finished background command, a
+    /// change the user made to a file, the loop guard, the subagents a message stopped.
+    Notice,
     Assistant,
     ToolResults,
     Overhead,
 }
 
 impl Category {
-    const ALL: [Category; 17] = [
+    const ALL: [Category; 18] = [
         Category::SystemBase,
         Category::SystemSkills,
         Category::SkillsLoaded,
@@ -89,6 +92,7 @@ impl Category {
         Category::Memories,
         Category::Attachments,
         Category::User,
+        Category::Notice,
         Category::Assistant,
         Category::ToolResults,
         Category::Overhead,
@@ -110,6 +114,7 @@ impl Category {
             Category::Memories => "memories",
             Category::Attachments => "attachments",
             Category::User => "user",
+            Category::Notice => "notices",
             Category::Assistant => "assistant",
             Category::ToolResults => "tool_results",
             Category::Overhead => "overhead",
@@ -132,6 +137,7 @@ impl Category {
             Category::Memories => "Recalled memories",
             Category::Attachments => "Attachments",
             Category::User => "User messages",
+            Category::Notice => "Notices from the app",
             Category::Assistant => "Assistant messages",
             Category::ToolResults => "Tool results",
             Category::Overhead => "Chat template and formatting",
@@ -165,6 +171,9 @@ pub(crate) fn join_parts(parts: Vec<(Category, String)>) -> (String, Spans) {
 /// may hold manifests of their own, so it closes only at its own marker.
 pub(crate) const KEPT_OPEN: &str = "<context-manifest kept=\"true\">";
 pub(crate) const KEPT_CLOSE: &str = "\n[end of kept context]\n</context-manifest>";
+/// The part of a Ratio turn's message that holds the text of the references it requires.
+pub(crate) const INLINED_OPEN: &str = "<loaded-references>";
+pub(crate) const INLINED_CLOSE: &str = "</loaded-references>";
 
 /// The preamble of a user message the agent did not build in this process (a conversation
 /// restored after a restart): the summary, manifest, and recalled memories it wrote are
@@ -201,12 +210,19 @@ pub(crate) fn restored_spans(content: &str) -> Spans {
             "<context-manifest",
             "</context-manifest>",
         ),
+        (Category::Manifest, INLINED_OPEN, INLINED_CLOSE),
         (
             Category::Memories,
             "<relevant-memories>",
             "</relevant-memories>",
         ),
         (Category::Attachments, "<attachments>", "</attachments>"),
+        (
+            Category::Notice,
+            "<background-notice>",
+            "</background-notice>",
+        ),
+        (Category::Notice, "<loop-notice>", "</loop-notice>"),
     ] {
         // A tag may repeat (compaction keeps instruction files before newer ones).
         loop {
@@ -221,6 +237,54 @@ pub(crate) fn restored_spans(content: &str) -> Spans {
     }
     spans.push((Category::User, start..content.len()));
     spans
+}
+
+/// Records `block`, put into a message whose parts are `spans`, as a part of its own (recalled
+/// context), so what follows keeps its origin. `None` when `new` is not `old` with something put
+/// before one of its parts (an older block was replaced): the parts are then not known.
+pub(crate) fn spans_with_block(old: &str, new: &str, spans: &Spans) -> Option<Spans> {
+    let added = new
+        .len()
+        .checked_sub(old.len())
+        .filter(|added| *added > 0)?;
+    let at = spans.iter().map(|(_, range)| range.start).find(|&at| {
+        old.get(..at)
+            .is_some_and(|head| new.starts_with(head) && new[at..].ends_with(&old[at..]))
+    })?;
+    let end = at + added;
+    let block = new.get(at..end)?;
+    let block = at..at + block.strip_suffix(PART_SEPARATOR).unwrap_or(block).len();
+    let mut out: Spans = spans
+        .iter()
+        .filter(|(_, range)| range.start < at)
+        .cloned()
+        .collect();
+    out.push((Category::Memories, block));
+    out.extend(
+        spans
+            .iter()
+            .filter(|(_, range)| range.start >= at)
+            .map(|(category, range)| (*category, range.start + added..range.end + added)),
+    );
+    Some(out)
+}
+
+/// Replaces the content of message `index` by `new`, which adds a block to it, and its recorded
+/// parts to match; they are forgotten when they cannot be told ([`spans_with_block`]).
+pub(crate) fn put_block(
+    content: &mut String,
+    new: String,
+    spans: &mut HashMap<usize, Spans>,
+    index: usize,
+) {
+    match spans
+        .get(&index)
+        .and_then(|parts| spans_with_block(content, &new, parts))
+    {
+        Some(parts) => spans.insert(index, parts),
+        None => spans.remove(&index),
+    };
+    *content = new;
 }
 
 /// The tool definitions as sent, one JSON array per category: built-in tools, then MCP

@@ -23,7 +23,7 @@ enum OneOrMany {
 impl Agent {
     /// Whether this agent's tool list is the file and command tools with the two loader
     /// tools, which the setting and the model decide at each turn (`auto` is on for a model
-    /// that runs on this machine). A named agent whose file lists its tools is offered exactly
+    /// that runs on this machine with a small context). A named agent whose file lists its tools is offered exactly
     /// those, and a single-call agent has no tools.
     fn loading_mode(&self) -> bool {
         !self.single_call
@@ -31,7 +31,26 @@ impl Agent {
                 .named
                 .as_ref()
                 .is_some_and(|named| named.tools.is_some())
-            && mode_on(self.shared.harness.tool_loading, self.model.local)
+            && match self.shared.harness.tool_loading {
+                HarnessMode::On => true,
+                HarnessMode::Off => false,
+                HarnessMode::Auto => self.model.local && self.small_context(),
+            }
+    }
+
+    /// Whether the agent's model has a small context ([`is_small_context`]). Decided once for
+    /// each model the agent has, so a window the runtime plans anew, or a server's refusal that
+    /// reports a smaller one, does not change the tool list in the middle of a session.
+    fn small_context(&self) -> bool {
+        let mut decided = lock(&self.small_context);
+        if let Some((model, small)) = decided.as_ref()
+            && *model == self.model.spec
+        {
+            return *small;
+        }
+        let small = is_small_context(self.known_window(&self.model));
+        *decided = Some((self.model.spec.clone(), small));
+        small
     }
 
     /// Whether the agent is offered the loader list now: the mode is on, and its catalog of

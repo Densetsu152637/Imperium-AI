@@ -1,0 +1,557 @@
+//! A session on a small context: compaction keeps the user's task word for word, the files'
+//! paths and the open steps while loaded reference text gives way; tools are loaded on demand up
+//! to a threshold; and the prompt names the shell that runs commands. The models are scripts.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use imperium_api::{
+    AcquireFuture, Availability, FunctionCall, LocalLease, LocalModels, LocalRequest,
+    PermissionMode, ToolCall, ToolSpec, Usage,
+};
+use imperium_config::{Enforce, HarnessMode, HarnessSettings};
+use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
+use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint};
+use imperium_protocol::session::{AgentEvent, SessionEvent};
+use imperium_tools::{CommandShell, Workspace};
+use imperium_workflow::{ContextIndex, Pack};
+use serde_json::{Value, json};
+
+/// More than a line long, so a paraphrase would not pass for it.
+const TASK: &str = "Port the number parser to the new lexer: keep `1_000` and `0x1F` working, \
+                    keep the message \"digit expected\", and leave src/generated.rs alone.";
+const REFERENCE: &str = "workflows/AGENTS.debugging.md";
+/// A sentence of the reference's text, repeated to about 4,000 tokens.
+const RULE: &str = "Reproduce the failure before you change anything. ";
+
+fn completion(text: &str, call: Option<(String, &str, Value)>) -> Completion {
+    Completion {
+        text: text.into(),
+        tool_calls: call
+            .into_iter()
+            .map(|(id, name, arguments)| ToolCall {
+                id,
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                },
+            })
+            .collect(),
+        finish_reason: Some("stop".into()),
+        ..Completion::default()
+    }
+}
+
+/// Loads the reference, sets a plan, then reads one file after another until it was summarised
+/// twice (at most 35 files), and ends.
+#[derive(Debug, Default)]
+struct Worker {
+    /// The reference as the pack serves it.
+    reference: String,
+    /// The messages of each call but the summaries', as JSON.
+    turns: Mutex<Vec<Value>>,
+    summaries: Mutex<usize>,
+}
+
+impl ChatClient for Worker {
+    fn stream<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        _on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(async move {
+            let messages = serde_json::to_value(request.messages).unwrap();
+            if messages[0]["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("You summarise"))
+            {
+                let mut summaries = self.summaries.lock().unwrap();
+                *summaries += 1;
+                // As little as a small model wrote: no task, no path.
+                return Ok(completion("Some files were read.", None));
+            }
+            let mut turns = self.turns.lock().unwrap();
+            turns.push(messages);
+            let step = turns.len();
+            let call = match step {
+                1 => ("context_load", json!({"references": [self.reference]})),
+                2 => (
+                    "update_plan",
+                    json!({"goal": "port the parser", "steps": [
+                        {"title": "read the old parser", "status": "in_progress"},
+                        {"title": "write the port", "status": "pending"},
+                    ]}),
+                ),
+                _ if *self.summaries.lock().unwrap() < 2 && step < 38 => (
+                    "read_file",
+                    json!({"path": format!("src/part_{}.rs", step - 3)}),
+                ),
+                _ => return Ok(completion("Done.", None)),
+            };
+            Ok(completion(
+                "",
+                Some((format!("call-{step}"), call.0, call.1)),
+            ))
+        })
+    }
+}
+
+fn model(local: bool, window: Option<u64>) -> ResolvedModel {
+    ResolvedModel {
+        spec: if local { "llamacpp:m" } else { "cloud:m" }.into(),
+        endpoint: Endpoint {
+            base_url: if local { "" } else { "http://hosted/v1" }.into(),
+            api_key: None,
+        },
+        model: "m".into(),
+        pricing: None,
+        local,
+        context_window: window,
+        kind: "scripted".into(),
+        reasoning: None,
+    }
+}
+
+fn config(
+    dir: &std::path::Path,
+    client: Arc<dyn ChatClient>,
+    model: ResolvedModel,
+    tool_loading: HarnessMode,
+) -> SessionConfig {
+    let mut clients = ChatClients::default();
+    clients.register("scripted", move |_http, _endpoint| Arc::clone(&client));
+    SessionConfig {
+        id: "small".into(),
+        workspace: Workspace::new(dir).unwrap(),
+        model: Some(model),
+        catalog: Vec::new(),
+        clients,
+        routing: imperium_config::RoutingSettings::default(),
+        local: None,
+        tools: Vec::new(),
+        notices: Vec::new(),
+        extensions: Default::default(),
+        memory: None,
+        context: None,
+        enforce: imperium_config::Enforce::Warn,
+        pre_approved: Vec::new(),
+        launcher: None,
+        resume: false,
+        resume_policy: imperium_engine::default_resume_policy(),
+        instructions: None,
+        personality: None,
+        max_steps: 40,
+        loop_guard: imperium_engine::LoopGuardConfig::off(),
+        background: None,
+        checkpoints: None,
+        budget_gate: None,
+        auto_compact: false,
+        auto_compact_at: Some(0.85),
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: HarnessSettings {
+            dereference: HarnessMode::Off,
+            state: HarnessMode::Off,
+            hints: HarnessMode::Off,
+            clarify: HarnessMode::Off,
+            tool_loading,
+            ..HarnessSettings::default()
+        },
+        keep_agent_state: true,
+        effort: Default::default(),
+        knowledge: Default::default(),
+        journal_path: dir.join(".journal/small.jsonl"),
+    }
+}
+
+/// Runs one turn and returns its events.
+async fn turn(session: &Session, text: &str) -> Vec<SessionEvent> {
+    let mut events = session.subscribe();
+    session.send(text.into()).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let AgentEvent { event, .. } = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("an event within 20 s")
+            .unwrap();
+        assert!(
+            !matches!(event, SessionEvent::TurnFailed { .. }),
+            "turn failed: {event:?}"
+        );
+        let done = matches!(event, SessionEvent::TurnCompleted { .. });
+        seen.push(event);
+        if done {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_small_context_compacted_twice_still_holds_the_task_the_paths_and_the_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(pack.path().join("workflows")).unwrap();
+    std::fs::write(
+        pack.path().join("AGENTS.md"),
+        format!("- Incorrect behavior or incidents: [Debugging]({REFERENCE}).\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        pack.path().join(REFERENCE),
+        format!("# Debugging\n\n{}\n", RULE.repeat(370)),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    for part in 0..36 {
+        let path = dir.path().join(format!("src/part_{part}.rs"));
+        std::fs::write(path, "word ".repeat(1_000)).unwrap();
+    }
+    let pack_name = pack.path().file_name().unwrap().to_string_lossy();
+    let worker = Arc::new(Worker {
+        reference: format!("{pack_name}:{REFERENCE}"),
+        ..Worker::default()
+    });
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], dir.path());
+    let session = Session::spawn(SessionConfig {
+        context: Some(Arc::new(index)),
+        ..config(
+            dir.path(),
+            Arc::clone(&worker) as Arc<dyn ChatClient>,
+            model(false, Some(20_000)),
+            HarnessMode::Off,
+        )
+    })
+    .unwrap();
+
+    let events = turn(&session, TASK).await;
+
+    let compacted = events
+        .iter()
+        .filter(|event| matches!(event, SessionEvent::ContextCompacted { .. }))
+        .count();
+    assert_eq!((*worker.summaries.lock().unwrap(), compacted), (2, 2));
+    let turns = worker.turns.lock().unwrap();
+    // The reference was read whole before the first compaction.
+    assert!(turns[1].to_string().contains(RULE.trim()));
+    let last = turns.last().unwrap();
+    let kept = last[1]["content"].as_str().unwrap();
+    // The task word for word and once, though the model's summaries never mention it.
+    assert_eq!(kept.matches(TASK).count(), 1, "{kept}");
+    // The full paths, from before the first compaction on.
+    for path in ["src/part_0.rs", "src/part_1.rs"] {
+        assert!(kept.contains(&format!("- read: {path}\n")), "{kept}");
+    }
+    // The open steps.
+    assert!(
+        kept.contains("write the port") && kept.contains("read the old parser"),
+        "{kept}"
+    );
+    // The reference text gave way first; its name says how to load it again.
+    assert!(!last.to_string().contains(RULE.trim()), "{kept}");
+    assert!(
+        kept.contains(&format!("- context_load: {}", worker.reference)),
+        "{kept}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::Notice { message } if message.contains("can load them again")
+    )));
+}
+
+/// Loads the required rules, reads files until the conversation was summarised, then writes: once
+/// as it is, and once after it loaded the rules again (`stubborn`: over and over).
+#[derive(Debug, Default)]
+struct Gated {
+    stubborn: bool,
+    rules: String,
+    calls: Mutex<usize>,
+    /// The step at which the first summary was seen; 0 before.
+    summarised: Mutex<usize>,
+}
+
+impl ChatClient for Gated {
+    fn stream<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        _on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(async move {
+            let messages = serde_json::to_value(request.messages).unwrap();
+            let mut calls = self.calls.lock().unwrap();
+            let mut summarised = self.summarised.lock().unwrap();
+            if messages[0]["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("You summarise"))
+            {
+                if *summarised == 0 {
+                    *summarised = *calls;
+                }
+                return Ok(completion("Some files were read.", None));
+            }
+            *calls += 1;
+            let load = ("context_load", json!({"references": [self.rules]}));
+            let write = (
+                "write_file",
+                json!({"path": "out.txt", "content": "ported ".repeat(285)}),
+            );
+            let call = match (*calls, *summarised) {
+                (1, _) => load,
+                (step, 0) if step < 30 => {
+                    ("read_file", json!({"path": format!("src/part_{step}.rs")}))
+                }
+                (step, at) if self.stubborn => {
+                    if (step - at) % 2 == 1 {
+                        write
+                    } else {
+                        load
+                    }
+                }
+                (step, at) => match step - at {
+                    1 | 3 => write,
+                    2 => load,
+                    _ => return Ok(completion("Done.", None)),
+                },
+            };
+            Ok(completion(
+                "",
+                Some((format!("call-{calls}"), call.0, call.1)),
+            ))
+        })
+    }
+}
+
+/// A session whose pack requires rules of `sentences` sentences, on a window of `window` tokens
+/// that is compacted from the share `at` on. The pack's folder has to outlive it.
+fn gated_session(
+    dir: &std::path::Path,
+    window: u64,
+    at: f64,
+    sentences: usize,
+    stubborn: bool,
+) -> (Session, String, tempfile::TempDir) {
+    let pack = tempfile::tempdir().unwrap();
+    std::fs::write(
+        pack.path().join("AGENTS.md"),
+        format!("# Rules\n\n{}\n", RULE.repeat(sentences)),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    for part in 0..30 {
+        let path = dir.join(format!("src/part_{part}.rs"));
+        std::fs::write(path, "word ".repeat(1_000)).unwrap();
+    }
+    let pack_name = pack.path().file_name().unwrap().to_string_lossy();
+    let rules = format!("{pack_name}:AGENTS.md");
+    let gated = Gated {
+        stubborn,
+        rules: rules.clone(),
+        ..Gated::default()
+    };
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], dir);
+    let session = Session::spawn(SessionConfig {
+        context: Some(Arc::new(index)),
+        enforce: Enforce::RequiredBeforeAction,
+        auto_compact_at: Some(at),
+        ..config(
+            dir,
+            Arc::new(gated) as Arc<dyn ChatClient>,
+            model(false, Some(window)),
+            HarnessMode::Off,
+        )
+    })
+    .unwrap();
+    session
+        .workspace()
+        .permissions()
+        .set_mode(PermissionMode::Full);
+    (session, rules, pack)
+}
+
+/// The rules take about a quarter of the window: more than fits beside the task after a
+/// compaction, and loading them again passes the trigger while the budget still holds them.
+#[tokio::test]
+async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_loaded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, rules, _pack) = gated_session(dir.path(), 21_000, 0.75, 390, false);
+
+    let events = turn(&session, TASK).await;
+
+    let writes: Vec<(bool, &str)> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::ToolFinished {
+                tool, ok, output, ..
+            } if tool.as_deref() == Some("write_file") => Some((*ok, output.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert!(!writes[0].0 && writes[0].1.contains("load the required context first"));
+    assert!(writes[0].1.contains(&rules), "{writes:?}");
+    assert!(writes[1].0, "{writes:?}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::Notice { message } if message.contains("has to load them again")
+    )));
+}
+
+#[tokio::test]
+async fn a_turn_whose_required_rules_never_fit_ends_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _, _pack) = gated_session(dir.path(), 16_000, 0.85, 315, true);
+    let mut events = session.subscribe();
+    session.send(TASK.into()).unwrap();
+    let message = loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("an event within 20 s")
+            .unwrap()
+            .event;
+        match event {
+            SessionEvent::TurnFailed { message } => break message,
+            SessionEvent::TurnCompleted { .. } => panic!("the turn went on without the rules"),
+            _ => {}
+        }
+    };
+    assert!(message.contains("required rules do not fit"), "{message}");
+}
+
+/// A runtime that plans its one model with a given context.
+#[derive(Debug)]
+struct Runtime(Option<u64>);
+
+impl LocalModels for Runtime {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Fits
+    }
+
+    fn has_model(&self, model: &str) -> bool {
+        model == "m"
+    }
+
+    fn planned_context(&self, _model: &str) -> Option<u64> {
+        self.0
+    }
+
+    fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
+        self.acquire_with(model, holder, LocalRequest::default())
+    }
+
+    fn acquire_with<'a>(
+        &'a self,
+        _model: &'a str,
+        _holder: &'a str,
+        _request: LocalRequest,
+    ) -> AcquireFuture<'a> {
+        Box::pin(async { Ok(LocalLease::new("http://fake/v1".into(), Some(0), None, ())) })
+    }
+}
+
+/// Answers "done" and records the tools and the system prompt of each call.
+#[derive(Debug, Default)]
+struct Recorder {
+    seen: Mutex<Vec<(Vec<ToolSpec>, String)>>,
+}
+
+impl ChatClient for Recorder {
+    fn stream<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        _on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(async move {
+            let messages = serde_json::to_value(request.messages).unwrap();
+            let system = messages[0]["content"].as_str().unwrap_or_default();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.tools.to_vec(), system.to_string()));
+            Ok(Completion {
+                usage: Some(Usage {
+                    prompt_tokens: 100,
+                    completion_tokens: 1,
+                    ..Usage::default()
+                }),
+                ..completion("done", None)
+            })
+        })
+    }
+}
+
+/// The tools and the system prompt of a session's first call.
+async fn first_call(
+    local: bool,
+    planned: Option<u64>,
+    tool_loading: HarnessMode,
+) -> (Vec<ToolSpec>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let runtime: Arc<dyn LocalModels> = Arc::new(Runtime(planned));
+    let session = Session::spawn(SessionConfig {
+        local: Some(runtime),
+        ..config(
+            dir.path(),
+            Arc::clone(&recorder) as Arc<dyn ChatClient>,
+            model(local, if local { None } else { planned }),
+            tool_loading,
+        )
+    })
+    .unwrap();
+    turn(&session, "hello").await;
+    let first = recorder.seen.lock().unwrap()[0].clone();
+    first
+}
+
+#[tokio::test]
+async fn tools_are_loaded_on_demand_by_default_up_to_the_small_context_threshold() {
+    let default = HarnessSettings::default().tool_loading;
+    assert_eq!(default, HarnessMode::Auto);
+    for (local, window, mode, on_demand) in [
+        (true, Some(43_008), default, true),
+        (true, Some(65_536), default, true),
+        (true, Some(65_537), default, false),
+        (true, Some(131_072), default, false),
+        // Nobody knows the window: the safe side.
+        (true, None, default, true),
+        (false, Some(43_008), default, false),
+        // What the user set wins on every window.
+        (true, Some(43_008), HarnessMode::Off, false),
+        (true, Some(131_072), HarnessMode::On, true),
+    ] {
+        let case = format!("local {local}, window {window:?}, {mode:?}");
+        let (tools, system) = first_call(local, window, mode).await;
+        let offers = |name: &str| tools.iter().any(|tool| tool.name == name);
+        // What the agent sees: two loader tools and a sentence about them, or every tool.
+        assert_eq!(offers("tool_search"), on_demand, "{case}");
+        assert_eq!(offers("call_tool"), on_demand, "{case}");
+        assert_eq!(offers("spawn_agent"), !on_demand, "{case}");
+        assert!(offers("read_file") && offers("run_command"), "{case}");
+        assert_eq!(
+            system.contains("Tools that are not in your tool list are used in two steps"),
+            on_demand,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_prompt_and_the_tool_name_the_shell_of_this_system() {
+    let (tools, system) = first_call(false, None, HarnessMode::Off).await;
+    let run_command = tools
+        .iter()
+        .find(|tool| tool.name == "run_command")
+        .unwrap();
+    assert!(
+        system.contains(CommandShell::HOST.prompt_sentence()),
+        "{system}"
+    );
+    let shell = if cfg!(windows) { "cmd.exe" } else { "sh -c" };
+    assert!(
+        run_command.description.contains(shell),
+        "{}",
+        run_command.description
+    );
+    assert!(system.contains("Find files with glob and search their text with grep"));
+}

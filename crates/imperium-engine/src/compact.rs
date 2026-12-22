@@ -17,6 +17,8 @@ use crate::breakdown::{
 };
 use crate::instructions;
 
+pub(crate) mod kept;
+
 /// Share of a context window held back for the model's reply (no per-model output limit is
 /// configured, so a fixed share stands in for one).
 pub(crate) const REPLY_RESERVE_PERCENT: u64 = 15;
@@ -35,7 +37,7 @@ pub(crate) const MIN_TRIGGER: f64 = 0.5;
 pub(crate) const BELOW_TRIGGER_PERCENT: u64 = 80;
 /// The longest summary asked for, in tokens.
 pub(crate) const MAX_SUMMARY_TOKENS: u64 = 2_048;
-/// The shortest summary worth keeping, in tokens.
+/// The shortest summary on the smallest window, in tokens (see [`kept::useful_summary`]).
 pub(crate) const MIN_SUMMARY_TOKENS: u64 = 32;
 /// The formatting a chat template adds around one message (as the measurement counts it).
 pub(crate) const MESSAGE_FORMATTING: u64 = 4;
@@ -60,9 +62,10 @@ pub enum SwitchError {
     #[error("a turn is running; switch models or compact when it finishes")]
     Busy,
     #[error(
-        "the conversation cannot fit {model}'s context window: the system prompt and tool \
-         definitions alone need {needed} tokens, and {budget} are available after leaving room \
-         for the reply"
+        "the conversation cannot fit {model}'s context window: the system prompt, the tool \
+         definitions and the current task need {needed} tokens, which leaves no room for a useful \
+         summary in the {budget} available after leaving room for the reply; use a model with a \
+         larger context or start a new session"
     )]
     TooLarge {
         model: String,
@@ -97,8 +100,8 @@ pub(crate) fn trigger_tokens(window: u64, at: f64, headroom: u64) -> u64 {
     share.min(window.saturating_sub(headroom)).max(floor)
 }
 
-/// Whether a mid-turn compaction can help: not when the system prompt, tools, and carried
-/// context (`fixed`) already take 80% of the trigger, since the conversation could not get
+/// Whether a mid-turn compaction can help: not when what never gives way (`fixed`: the system
+/// prompt, the tools, the current task and the paths) already takes 80% of the trigger, since the conversation could not get
 /// under it however much is summarised.
 pub(crate) fn worth_compacting(fixed: u64, trigger: u64) -> bool {
     fixed * 100 < trigger * 80
@@ -183,7 +186,8 @@ pub(crate) fn summary_request(older: &[ChatMessage], words: u64) -> Vec<ChatMess
          findings);\n\
          - open tasks, unanswered questions, and the next steps.\n\
          Leave out pleasantries and anything later superseded. If the conversation starts with \
-         an earlier summary, fold it in.\n\n<conversation>\n{}</conversation>",
+         an earlier summary, fold it in, but do not repeat its <current-task> and \
+         <working-files> blocks: they are kept word for word.\n\n<conversation>\n{}</conversation>",
         transcript(older)
     );
     vec![
@@ -267,7 +271,8 @@ const PINNED_TOOLS: [&str; 2] = ["context_load", "load_skill"];
 /// summarising: the latest context manifest, the references `context_load` returned, and
 /// the instructions `load_skill` returned (the system prompt, which holds the policy index,
 /// project instruction files, and eager skills, is never summarised at all). Context carried
-/// over by an earlier compaction is carried again, each item once: a manifest replaces the
+/// over by an earlier compaction is carried again, each item once ([`kept::fit_references`] then
+/// leaves out what a small window has no room for): a manifest replaces the
 /// one before it, and a result that holds an earlier one replaces it. Empty when there is
 /// none.
 pub(crate) fn pinned_context(

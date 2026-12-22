@@ -320,12 +320,20 @@ pub(crate) fn user_text(content: &str) -> String {
         .rev()
         .find(|(category, _)| *category == Category::User)
         .map_or(content, |(_, range)| &content[range.clone()]);
-    if let (Some(open), Some(close)) = (own.rfind(ORIGINAL_OPEN), own.rfind(ORIGINAL_CLOSE))
+    original_message(own).to_string()
+}
+
+/// The message in a turn's user text ([`resolved_text`]); all of it when it was not rewritten.
+pub(crate) fn original_message(own: &str) -> &str {
+    let own = own.trim();
+    if own.starts_with(RESOLVED_OPEN)
+        && let Some(open) = own.find(ORIGINAL_OPEN)
+        && let Some(close) = own.rfind(ORIGINAL_CLOSE)
         && open < close
     {
-        return own[open + ORIGINAL_OPEN.len()..close].trim().to_string();
+        return own[open + ORIGINAL_OPEN.len()..close].trim();
     }
-    own.trim().to_string()
+    own
 }
 
 /// The first `max` characters of `text` on one line, with an ellipsis when cut, and the
