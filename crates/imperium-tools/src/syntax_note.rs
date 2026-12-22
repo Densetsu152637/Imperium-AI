@@ -26,6 +26,8 @@ const BEFORE_REGEX: [&[u8]; 14] = [
     b"do",
     b"instanceof",
 ];
+/// Bytes after which a `/` in JSX is code, so it cannot be a tag's or a path's in the text.
+const CODE_BEFORE_REGEX: &[u8] = b"(,=:[!&|?{;";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Language {
@@ -290,7 +292,8 @@ impl Scanner<'_> {
     fn until(&mut self, end: &[u8], escapes: bool, single_line: bool) -> bool {
         while let Some(byte) = self.peek(0) {
             if escapes && byte == b'\\' {
-                self.skip(2);
+                // A backslash before CRLF continues the line, so both bytes go with it.
+                self.skip(if self.starts(b"\\\r\n") { 3 } else { 2 });
             } else if self.starts(end) {
                 self.skip(end.len());
                 return true;
@@ -424,9 +427,24 @@ impl Scanner<'_> {
         }))
     }
 
+    /// Whether the last byte that is not white space is one that only code puts before a `/`.
+    fn follows_code(&self) -> bool {
+        self.text
+            .iter()
+            .take(self.at)
+            .rev()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .is_none_or(|byte| CODE_BEFORE_REGEX.contains(byte))
+    }
+
     /// Consumes a regular expression that closes on this line, when one starts here.
     fn regex(&mut self) -> bool {
         if self.after_value || self.previous() == Some(b'<') {
+            return false;
+        }
+        // The `/` of `/>` or `</` belongs to a tag, unless code leads up to the first one.
+        let tags = self.language == Language::Jsx && !self.follows_code();
+        if tags && self.peek(1) == Some(b'>') {
             return false;
         }
         let mut ahead = 1;
@@ -438,6 +456,11 @@ impl Scanner<'_> {
                 b'[' => class = true,
                 b']' => class = false,
                 b'/' if !class => {
+                    let tag =
+                        self.peek(ahead - 1) == Some(b'<') || self.peek(ahead + 1) == Some(b'>');
+                    if tags && tag {
+                        return false;
+                    }
                     self.skip(ahead + 1);
                     return true;
                 }
@@ -571,6 +594,27 @@ mod tests {
         let toml = "a = '\\'\nb = \"\"\"\n[\n\"\"\"\n# {\n[t]\nc = [1, { d = 2 }]\n";
         assert_eq!(broken("a.toml", toml), None);
         assert_eq!(broken("a.json", "// {\n{\"a\": \"}\\\"\"}\n"), None);
+        for path in ["a.ts", "a.py"] {
+            assert_eq!(broken(path, "s = 'a\\\r\nb'\r\n"), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_slash_of_a_jsx_tag_or_text_does_not_start_a_regular_expression() {
+        for line in [
+            "<p>{a && <I n={a} />}</p>",
+            "<p>{a ? <I n={a} /> : \"x\"}</p>",
+            "<p>{a && <I of />}</p>",
+            "{on && <p>{a} /{b && <i>x</i>}</p>}",
+            "<code>/{a && <I n={a} />}</code>",
+            "s.split(/>}/);",
+            "s.replace(/{</g, \"\");",
+        ] {
+            let before = format!("function f() {{\n  {line}\n}}\n");
+            assert_eq!(broken("a.tsx", &before), None, "{line}");
+            let after = format!("function f() {{\n  {line}\n");
+            assert!(syntax_note("a.tsx", &before, &after).is_some(), "{line}");
+        }
     }
 
     #[test]
