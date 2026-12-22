@@ -329,9 +329,16 @@ impl Scanner<'_> {
 
     /// In JSX a quote in the text between tags is an apostrophe, not a string.
     fn jsx_quote(&mut self, quote: u8) {
-        let apostrophe = self
-            .previous()
-            .is_some_and(|byte| byte.is_ascii_alphabetic());
+        // Code never puts a string right after these; the `>` of `=>` is not a tag's.
+        let apostrophe = self.previous().is_some_and(|byte| match byte {
+            b'}' | b')' | b']' | b'.' | b'%' | b'"' => true,
+            b'>' => !self
+                .text
+                .get(..self.at)
+                .unwrap_or_default()
+                .ends_with(b"=>"),
+            _ => is_word(byte),
+        });
         let saved = (self.at, self.line, self.line_start, self.indent);
         self.bump();
         if apostrophe || !self.until(&[quote], true, true) {
@@ -427,14 +434,21 @@ impl Scanner<'_> {
         }))
     }
 
-    /// Whether the last byte that is not white space is one that only code puts before a `/`.
-    fn follows_code(&self) -> bool {
+    /// The text before this place, without the white space that ends it.
+    fn before(&self) -> &[u8] {
         self.text
-            .iter()
-            .take(self.at)
-            .rev()
-            .find(|byte| !byte.is_ascii_whitespace())
-            .is_none_or(|byte| CODE_BEFORE_REGEX.contains(byte))
+            .get(..self.at)
+            .unwrap_or_default()
+            .trim_ascii_end()
+    }
+
+    /// Whether the text before is one that only code puts before a `/`.
+    fn follows_code(&self) -> bool {
+        let before = self.before();
+        before.ends_with(b"=>")
+            || before
+                .last()
+                .is_none_or(|byte| CODE_BEFORE_REGEX.contains(byte))
     }
 
     /// Consumes a regular expression that closes on this line, when one starts here.
@@ -442,10 +456,16 @@ impl Scanner<'_> {
         if self.after_value || self.previous() == Some(b'<') {
             return false;
         }
-        // The `/` of `/>` or `</` belongs to a tag, unless code leads up to the first one.
+        // In JSX, unless code leads up to it, a `/` after `}`, a tag or punctuation is text or
+        // a tag: only a keyword or a comment may stand before a regular expression there.
         let tags = self.language == Language::Jsx && !self.follows_code();
-        if tags && self.peek(1) == Some(b'>') {
-            return false;
+        if tags {
+            let before = self.before();
+            let code = before.ends_with(b"*/") || before.last().copied().is_some_and(is_word);
+            // The `/` of `/>` belongs to a tag.
+            if !code || self.peek(1) == Some(b'>') {
+                return false;
+            }
         }
         let mut ahead = 1;
         let mut class = false;
@@ -609,6 +629,30 @@ mod tests {
             "<code>/{a && <I n={a} />}</code>",
             "s.split(/>}/);",
             "s.replace(/{</g, \"\");",
+            "<p>{used} / {limit ?? \"n/a\"}</p>",
+            "<p>{used}/{limit ? limit : \"n/a\"}</p>",
+            "<p>{a} / {`${b}/s`}</p>",
+            "<p>50% / {limit ?? \"n/a\"}</p>",
+            "<p>approx. / {limit ?? \"n/a\"}</p>",
+            "<p>used<br/> / {limit ?? \"n/a\"}</p>",
+            "const g = () => /}/.test(s);",
+            "const g = () => />}/.test(s);",
+        ] {
+            let before = format!("function f() {{\n  {line}\n}}\n");
+            assert_eq!(broken("a.tsx", &before), None, "{line}");
+            let after = format!("function f() {{\n  {line}\n");
+            assert!(syntax_note("a.tsx", &before, &after).is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_apostrophe_after_a_jsx_tag_or_expression_does_not_start_a_string() {
+        for line in [
+            "<p>{name}'s {n === 1 ? 'file' : 'files'}</p>",
+            "<p><b>{name}</b>'s {n === 1 ? 'file' : 'files'}</p>",
+            "<p>the 1990's {n === 1 ? 'file' : 'files'}</p>",
+            "<p>({name})'s {n === 1 ? 'file' : 'files'}</p>",
+            "const g = () =>'{';",
         ] {
             let before = format!("function f() {{\n  {line}\n}}\n");
             assert_eq!(broken("a.tsx", &before), None, "{line}");
