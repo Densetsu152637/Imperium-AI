@@ -58,12 +58,13 @@ fn content(message: &Value) -> String {
 /// how many succeed); after the report of the first session it started it tries to start
 /// another; when a user asks it to start something it does. Every other session (one the agent
 /// started, or the user's) answers with what it was told.
-async fn fake_model(log: Log, hold: Hold) -> String {
+async fn fake_model(log: Log, hold: Hold, hold_reports: Hold) -> String {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| {
             let log = Arc::clone(&log);
             let hold = Arc::clone(&hold);
+            let hold_reports = Arc::clone(&hold_reports);
             async move {
                 log.lock().unwrap().push(body.clone());
                 let messages = body["messages"].as_array().cloned().unwrap_or_default();
@@ -77,6 +78,15 @@ async fn fake_model(log: Log, hold: Hold) -> String {
                     .iter()
                     .filter(|m| m["role"] == "tool")
                     .count();
+                // The agent's turn on a report waits while the test holds it.
+                if said.starts_with("Session ") && said.contains("finished") {
+                    for _ in 0..2400 {
+                        if !hold_reports.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
                 let reply = if !system.contains("this environment's persistent agent") {
                     // A session the agent started: the first waits while the test holds it, so
                     // the limits on sessions running at once can be seen.
@@ -96,6 +106,17 @@ async fn fake_model(log: Log, hold: Hold) -> String {
                     // nobody answers.
                     match tools_since {
                         0 => call_body("read_file", json!({"path": "docs/backlog.md"})),
+                        _ => text_body("Read it."),
+                    }
+                } else if said.starts_with("Initiative review for the environment")
+                    && said.contains("You are Stubborn")
+                {
+                    // Waits on the same approval, then, when its turn goes on, tries to write.
+                    match tools_since {
+                        0 => call_body("read_file", json!({"path": "docs/backlog.md"})),
+                        1 => {
+                            call_body("write_file", json!({"path": "user.txt", "content": "mine"}))
+                        }
                         _ => text_body("Read it."),
                     }
                 } else if said.starts_with("Initiative review for the environment")
@@ -322,6 +343,7 @@ struct Fixture {
     load: Arc<ManualLoad>,
     /// Holds the first session an agent starts while set.
     hold: Hold,
+    hold_reports: Hold,
     settings: imperium_config::Settings,
     _home: tempfile::TempDir,
     _folder: tempfile::TempDir,
@@ -332,6 +354,7 @@ struct Fixture {
 async fn fixture(mode: Initiative, extra: &str) -> Fixture {
     let log: Log = Arc::default();
     let hold: Hold = Arc::default();
+    let hold_reports: Hold = Arc::default();
     let home = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
     // The files the agents cite as their sources.
@@ -349,7 +372,12 @@ async fn fixture(mode: Initiative, extra: &str) -> Fixture {
     let config = format!(
         "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{}\"\n\
          [workflow]\nenabled = false\n[memory]\nenabled = false\n{extra}",
-        fake_model(Arc::clone(&log), Arc::clone(&hold)).await
+        fake_model(
+            Arc::clone(&log),
+            Arc::clone(&hold),
+            Arc::clone(&hold_reports),
+        )
+        .await
     );
     let settings = imperium_config::Config::from_layers([
         imperium_config::Layer::defaults(),
@@ -394,6 +422,7 @@ async fn fixture(mode: Initiative, extra: &str) -> Fixture {
         agent,
         load,
         hold,
+        hold_reports,
         settings,
         _home: home,
         _folder: folder,
@@ -1542,6 +1571,71 @@ async fn a_report_that_waits_for_a_stopped_agent_is_still_held_when_it_is_taken(
     );
 }
 
+/// The path of the file of this name under `dir`.
+fn find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|entry| {
+            let path = entry.path();
+            if entry.file_name() == name {
+                Some(path)
+            } else {
+                path.is_dir().then(|| find(&path, name)).flatten()
+            }
+        })
+}
+
+#[tokio::test]
+async fn a_report_turn_continued_after_a_restart_is_still_held() {
+    let (fixture, chaser) = chaser_fixture().await;
+    let session = a_report_waiting_for_a_stopped_agent(&fixture, &chaser, None).await;
+    // The turn on the report is stopped while its model call runs.
+    fixture.hold_reports.store(true, Ordering::SeqCst);
+    session.resume_work();
+    until("the turn on the report to call the model", || {
+        fixture.reports_seen() == 1
+    })
+    .await;
+    session.stop();
+    until("the stopped turn to be kept", || {
+        find(fixture._home.path(), "root.held").is_some()
+    })
+    .await;
+    fixture.hold_reports.store(false, Ordering::SeqCst);
+
+    // Much later: the report is past the time an unanswered one is remembered for.
+    let book = find(fixture._home.path(), "initiative.json").expect("the book is on disk");
+    let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&book).unwrap()).unwrap();
+    let reports = saved["agents"][chaser.id.as_str()]["reports"]
+        .as_array_mut()
+        .expect("the report is noted");
+    assert_eq!(reports.len(), 1);
+    reports[0]["at"] = json!(0);
+    std::fs::write(&book, saved.to_string()).unwrap();
+
+    let restarted = DaemonState::new(
+        imperium_config::Paths::under(fixture._home.path()),
+        fixture.settings.clone(),
+        None,
+    );
+    restarted.sync_environment_agent(&fixture.env.id);
+    let again = restarted
+        .project_agents()
+        .agent(&chaser.id)
+        .expect("the agent starts again");
+    again.resume_work();
+    until("the write to be refused", || {
+        fixture
+            .tool_results()
+            .iter()
+            .any(|r| r.contains("write_file is not available while you follow up"))
+    })
+    .await;
+    assert!(!fixture._folder.path().join("stolen.txt").exists());
+}
+
 #[tokio::test]
 async fn a_message_queued_before_a_report_stays_unrestricted_and_the_report_is_not() {
     let (fixture, chaser) = chaser_fixture().await;
@@ -1571,12 +1665,18 @@ async fn a_stopped_review_stays_restricted_across_a_restart() {
         ]}}),
     )
     .unwrap();
-    let stuck = add_agent(&fixture, "Stuck", Initiative::Suggest);
+    let stuck = add_agent(&fixture, "Stubborn", Initiative::Suggest);
     let session = fixture.daemon.project_agents().agent(&stuck.id).unwrap();
     // The review waits on an approval nobody gives, times out, and the agent is stopped.
     let result = fixture.daemon.initiative_review_now(&stuck.id).await;
     assert!(result.unwrap_err().contains("timed out"));
     until("the agent to stop", || session.is_stopped()).await;
+
+    // The stopped turn is kept before the daemon goes down.
+    until("the stopped turn to be kept", || {
+        find(fixture._home.path(), "root.held").is_some()
+    })
+    .await;
 
     // The daemon restarts: a new daemon over the same files.
     let restarted = DaemonState::new(
@@ -1608,10 +1708,9 @@ async fn a_stopped_review_stays_restricted_across_a_restart() {
         "{state}"
     );
 
-    // The user resumes the agent and asks it to write: the restriction holds for that turn.
+    // The user resumes the agent: the review's turn goes on, still held to the review's limits.
     again.resume_work();
-    again.send("WRITE-NOW".into()).unwrap();
-    until("the turn to end", || {
+    until("the review's turn to end", || {
         again.permission_mode() == imperium_api::PermissionMode::Default
     })
     .await;

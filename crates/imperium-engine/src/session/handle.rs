@@ -97,6 +97,11 @@ impl Session {
         if config.resume {
             reset_after_restart(&emitter, &history);
         }
+        let restart = if config.resume {
+            emitter.restart(&crate::scope_store::scopes_dir(&config.journal_path))
+        } else {
+            Restart::default()
+        };
         let inboxes = Arc::new(Inboxes::new(Arc::clone(&emitter), &history.lock()));
         let shared = SharedSlot::default();
         let bridge = Arc::new(BridgeResults::default());
@@ -125,6 +130,7 @@ impl Session {
                 read_gate: options.read_gate,
             },
             Arc::clone(&model),
+            restart,
         ));
         Ok(Session {
             id,
