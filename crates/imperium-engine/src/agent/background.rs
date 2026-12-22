@@ -13,7 +13,7 @@ impl Agent {
         // What the daemon reported about the session's files (`Session::report`): the root's.
         if self.id == ROOT_AGENT {
             for framed in self.shared.controls.take_reports() {
-                let (content, spans) = join_parts(vec![(Category::User, framed)]);
+                let (content, spans) = join_parts(vec![(Category::Notice, framed)]);
                 self.spans.insert(self.messages.len(), spans);
                 self.messages.push(ChatMessage::User {
                     content,
@@ -31,7 +31,7 @@ impl Agent {
                 message: finished.summary(),
             });
             let (content, spans) = join_parts(vec![(
-                Category::User,
+                Category::Notice,
                 // Command output may not pose as a scope's summary, stub or index.
                 self.defang_incoming(finished.framed()),
             )]);

@@ -436,8 +436,11 @@ impl Agent {
             + compact::MESSAGE_FORMATTING
             + estimate_tokens(&notes_all)
             + plan_tokens;
-        let Some(shares) = kept::shares(budget, trigger, base, |room| {
-            kept::fit_references(&pinned_all, room).tokens()
+        // What the workflow requires is kept before every other reference.
+        let required = lock(&self.required).clone();
+        let required_tokens = kept::required_tokens(&pinned_all, &required);
+        let Some(shares) = kept::shares(budget, trigger, base, required_tokens, |room| {
+            kept::fit_references(&pinned_all, room, &required).tokens()
         }) else {
             // Without room for a useful summary the agent would go on blind: say so instead.
             return Err(SwitchError::TooLarge {
@@ -474,6 +477,7 @@ impl Agent {
             let references = kept::fit_references(
                 &compact::pinned_context(&self.messages, &self.spans, cut),
                 shares.references,
+                &required,
             );
             let (mut messages, mut spans) =
                 compact::rebuild(&self.messages, &self.spans, cut, &block, &references.text);
@@ -565,33 +569,6 @@ impl Agent {
             model: target.spec.clone(),
             budget,
         })
-    }
-
-    /// After a compaction that left loaded reference text out: what it was may be loaded again,
-    /// and a notice says so. The workflow gate stays as it was, since the agent has read what it
-    /// required; asking for it again would fill the context it was taken out of.
-    fn give_up(&mut self, references: &kept::References) {
-        if references.dropped_skill {
-            let loaded = lock(&self.shared.loaded_skills);
-            lock(&self.skills_left_out).extend(
-                loaded
-                    .iter()
-                    .filter(|(agent, _)| *agent == self.id)
-                    .cloned(),
-            );
-        }
-        if references.dropped_instructions {
-            self.instructions = None;
-        }
-        if !references.dropped.is_empty() {
-            self.emit(SessionEvent::Notice {
-                message: format!(
-                    "left {} loaded reference(s) out of the conversation to keep room for the task; \
-                     the agent can load them again",
-                    references.dropped.len()
-                ),
-            });
-        }
     }
 
     /// Summarises the messages before `cut` (after the system prompt) in about `allowance`

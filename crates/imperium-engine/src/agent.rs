@@ -48,6 +48,7 @@ mod edits;
 mod effort_policy;
 mod ejection;
 mod fork;
+mod left_out;
 mod memory;
 mod parallel;
 mod prompts;
@@ -219,9 +220,10 @@ pub(crate) struct Agent {
     unloaded: Mutex<Vec<String>>,
     /// References this agent loaded with `context_load`. A later turn's manifest asks again only
     /// for the ones not in here: a compaction keeps what was loaded verbatim while there is room
-    /// (`compact::kept`) and names what it left out, so what the agent has read stays read for
-    /// the agent's life.
+    /// (`compact::kept`), and takes what it left out off this list, so the gate asks for it again.
     loaded: Mutex<HashSet<String>>,
+    /// The references the latest manifest requires, in its order.
+    required: Mutex<Vec<String>>,
     /// Skills (as `Shared::loaded_skills` holds them) loaded before a compaction left skill
     /// instructions out: `load_skill` gives their text again.
     skills_left_out: Mutex<HashSet<(String, String)>>,
@@ -628,6 +630,7 @@ impl Agent {
             role: "leaf".into(),
             unloaded: Mutex::new(Vec::new()),
             loaded: Mutex::new(HashSet::new()),
+            required: Mutex::new(Vec::new()),
             skills_left_out: Mutex::new(HashSet::new()),
             small_context: Mutex::new(None),
             inline_pending: Mutex::new(Vec::new()),
@@ -825,10 +828,11 @@ impl Agent {
             })
             .collect();
         format!(
-            "\n\nThe subagents you were running stopped for this message:\n{}\n\nA paused \
+            "{}\n{}\n\nA paused \
              subagent keeps its conversation. resume_agent continues it (its text can re-brief \
              it in light of this message), and resume_agent with cancel: true ends it. If you \
              decide nothing, paused subagents stay paused for the user.",
+            crate::queue::STOPPED_STATUS,
             lines.join("\n")
         )
     }

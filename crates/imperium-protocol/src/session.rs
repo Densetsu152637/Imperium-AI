@@ -740,7 +740,7 @@ pub struct ContextCategory {
     /// `skills_loaded` (skill instructions loaded on use, or eagerly), `system_memory`,
     /// `system_citations`, `system_project`, `tools_builtin`, `tools_mcp`, `tools_plugins`
     /// (tools of activated plugins), `summary` (a compacted conversation's
-    /// summary), `manifest`, `memories`, `user`, `assistant`, `tool_results`, or `overhead`.
+    /// summary), `manifest`, `memories`, `user`, `notices`, `assistant`, `tool_results`, or `overhead`.
     /// Clients show unknown keys by their label.
     pub key: String,
     pub label: String,

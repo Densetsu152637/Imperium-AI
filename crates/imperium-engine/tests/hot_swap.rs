@@ -353,7 +353,10 @@ async fn a_small_window_compacts_older_turns_and_keeps_the_latest_verbatim() {
     assert!(said[1].starts_with("<conversation-summary>"));
     assert!(said[1].contains(SUMMARY));
     assert!(said[1].ends_with("now read a.txt"));
-    assert!(!said.iter().any(|text| text.contains("alpha alpha")));
+    // The last report is a request the next message may refer to: it is kept, but shortened.
+    assert!(!said.iter().any(|text| text.contains(&report)));
+    assert!(said[1].contains("second report: alpha"));
+    assert!(said[1].contains("left out to fit the context window"));
     assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");
     assert_eq!(messages[3]["role"], "tool");
     assert_eq!(messages[3]["tool_call_id"], "call-1");
@@ -602,7 +605,10 @@ async fn a_long_lived_session_compacts_itself_when_a_turn_starts_over_budget() {
         "{:?}",
         said[1]
     );
-    assert!(!said.iter().any(|text| text.contains("alpha alpha")));
+    // The last report is a request the next message may refer to: it is kept, but shortened.
+    assert!(!said.iter().any(|text| text.contains(&report)));
+    assert!(said[1].contains("second report: alpha"));
+    assert!(said[1].contains("left out to fit the context window"));
     assert_eq!(said.last().unwrap(), "anything new?");
 
     // Under the budget, nothing more is summarised.

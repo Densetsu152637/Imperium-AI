@@ -6,6 +6,10 @@
 //! [`useful_summary`]. The user's current task, the paths of the files read and changed and the
 //! plan never give way: a compaction that cannot keep them with a useful summary is refused.
 //!
+//! What counts as the user's is decided by origin: the parts recorded for each message say who
+//! wrote them. Only a conversation restored after a restart has its text alone, and is read by
+//! the tags the engine leads a message with ([`written_text`]).
+//!
 //! The task and the paths travel inside the `<conversation-summary>` block, in blocks of their
 //! own, so a later compaction (also after a restart) reads them back from the text alone.
 
@@ -19,7 +23,7 @@ use super::{
     PINNED_HEAD, TARGET_PERCENT,
 };
 use crate::agent::effective_call;
-use crate::breakdown::{Category, Spans, estimate_tokens, restored_spans};
+use crate::breakdown::{Category, PART_SEPARATOR, Spans, estimate_tokens, restored_spans};
 use crate::instructions;
 
 /// The most tokens the user's current task keeps, and the share of the budget (one part in this
@@ -33,19 +37,20 @@ const FILE_SHARE: u64 = 32;
 /// (one part in this many) it is on a smaller one.
 const USEFUL_SUMMARY_TOKENS: u64 = 256;
 const USEFUL_SUMMARY_SHARE: u64 = 50;
-/// A request shorter than this ("yes, go on") may only make sense with the one before it, so that
-/// one is kept too.
-const SHORT_REQUEST_CHARS: usize = 80;
 /// What one request costs besides its text (its separator), and what the mark of a shortened one
 /// takes, in tokens.
 const REQUEST_OVERHEAD: u64 = 4;
 const MARK_TOKENS: u64 = 24;
+/// The least room a shortened request is worth.
+const PIECE_TOKENS: u64 = 64;
+const MARK_START: &str = "\n[... ";
+const MARK_END: &str = " characters of this request left out to fit the context window ...]\n";
 /// Longest path listed, and most names in the note about left-out references.
 const MAX_PATH_CHARS: usize = 400;
 const MAX_NAMES: usize = 40;
 
-const SUMMARY_OPEN: &str = "<conversation-summary>";
 const SUMMARY_CLOSE: &str = "</conversation-summary>";
+const ATTACHMENTS_CLOSE: &str = "</attachments>";
 const TASK_OPEN: &str = "<current-task>";
 const TASK_CLOSE: &str = "</current-task>";
 const TASK_INTRO: &str = "What the user asked for, in the user's own words, oldest first. The \
@@ -94,12 +99,14 @@ pub(crate) struct Shares {
 
 /// The shares of a compaction to `budget` (started by `trigger`, mid-turn), when `fixed` tokens
 /// never give way and `references` says how many tokens of loaded reference text fit a given
-/// room. References take at most half of the room, a third of the rest goes to the summary and
-/// what remains to the recent messages. `None` when not even a useful summary fits.
+/// room. References take at most half of the room, or what the `required` ones among them need
+/// when that is more (a useful summary's room aside); a third of the rest goes to the summary
+/// and what remains to the recent messages. `None` when not even a useful summary fits.
 pub(crate) fn shares(
     budget: u64,
     trigger: Option<u64>,
     fixed: u64,
+    required: u64,
     references: impl FnOnce(u64) -> u64,
 ) -> Option<Shares> {
     let useful = useful_summary(budget);
@@ -117,7 +124,7 @@ pub(crate) fn shares(
         most
     };
     let room = aim.saturating_sub(fixed);
-    let limit = room / 2;
+    let limit = (room / 2).max(required.min(room.saturating_sub(useful)));
     let free = room.saturating_sub(references(limit).min(limit));
     let summary = (free / 3).clamp(useful, MAX_SUMMARY_TOKENS);
     Some(Shares {
@@ -137,29 +144,33 @@ struct Request {
     steering: bool,
 }
 
-/// The user's requests in `messages`, oldest first.
+/// The user's requests in `messages`, oldest first. What the engine wrote is not among them: its
+/// notices are parts of their own ([`Category::Notice`]).
 fn requests(messages: &[ChatMessage], spans: &HashMap<usize, Spans>) -> Vec<Request> {
     let mut found = Vec::new();
     for (index, message) in messages.iter().enumerate().skip(1) {
         let ChatMessage::User { content, .. } = message else {
             continue;
         };
-        if instructions::is_message(message) || crate::queue::is_background_notice(message) {
+        if instructions::is_message(message) {
             continue;
         }
-        found.extend(carried_requests(content).into_iter().map(|text| Request {
-            steering: is_steering(&text),
-            text,
-            index,
-        }));
-        let text = user_text(content, spans.get(&index));
-        if !text.trim().is_empty() {
-            found.push(Request {
-                steering: crate::queue::is_steering_message(message),
-                text: text.trim().to_string(),
-                index,
-            });
-        }
+        let recorded = spans.get(&index);
+        let own = match recorded {
+            Some(spans) => parts(content, spans, Category::User).join("\n\n"),
+            None => written_text(content).to_string(),
+        };
+        found.extend(
+            carried_requests(summary_part(index, content, recorded))
+                .into_iter()
+                .chain([own.trim().to_string()])
+                .filter(|text| !text.is_empty())
+                .map(|text| Request {
+                    steering: is_steering(&text),
+                    text,
+                    index,
+                }),
+        );
     }
     found
 }
@@ -168,42 +179,75 @@ fn is_steering(text: &str) -> bool {
     crate::queue::is_steering_message(&ChatMessage::user(text))
 }
 
-/// The part of a user message the user wrote, without what the engine put before it. A message
-/// without recorded parts may hold a compaction's blocks followed by the preamble of the message
-/// they were merged into, so the preamble is taken off until none is left.
-fn user_text(content: &str, spans: Option<&Spans>) -> String {
-    if let Some(spans) = spans {
-        return spans
-            .iter()
-            .filter(|(category, _)| *category == Category::User)
-            .filter_map(|(_, range)| content.get(range.clone()))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-    }
+/// The recorded parts of `content` of one origin.
+fn parts<'a>(content: &'a str, spans: &Spans, origin: Category) -> Vec<&'a str> {
+    spans
+        .iter()
+        .filter(|(category, _)| *category == origin)
+        .filter_map(|(_, range)| content.get(range.clone()))
+        .collect()
+}
+
+/// What the user wrote in a message whose parts are not recorded (a conversation restored after a
+/// restart, which stores text only): the tags the engine leads with are all there is to go by. A
+/// message may hold a compaction's blocks followed by the preamble of the message they were
+/// merged into, so the preamble is taken off until none is left. Attached files end at the last
+/// closing tag, so a file that holds one of its own cannot pass for the user's text.
+fn written_text(content: &str) -> &str {
     let mut text = content;
     loop {
-        let start = restored_spans(text)
-            .last()
-            .map_or(0, |(_, range)| range.start);
+        let parts = restored_spans(text);
+        if parts
+            .iter()
+            .any(|(category, _)| *category == Category::Attachments)
+            && let Some((_, rest)) = text.rsplit_once(ATTACHMENTS_CLOSE)
+        {
+            text = rest.strip_prefix(PART_SEPARATOR).unwrap_or(rest);
+            break;
+        }
+        let start = parts.last().map_or(0, |(_, range)| range.start);
         if start == 0 {
-            return text.to_string();
+            break;
         }
         text = &text[start..];
     }
+    match text.split_once(crate::queue::STOPPED_STATUS) {
+        Some((steering, _)) if is_steering(text) => steering,
+        _ => text,
+    }
 }
 
-/// The inside of the block `open`..`close` that an earlier compaction put into the summary
-/// `content` holds. The last one in the summary: the engine writes its blocks after the model's
-/// text, whose own tags are broken ([`defang`]).
-fn carried<'a>(content: &'a str, open: &str, close: &str) -> Option<&'a str> {
-    let summary = &content[content.find(SUMMARY_OPEN)?..];
-    let summary = &summary[..summary.find(SUMMARY_CLOSE)?];
+/// The summary an earlier compaction wrote, if message `index` holds it: always the first message
+/// after the system prompt, as a part of its own. A block of that name anywhere else (an attached
+/// file, the user's text) is only text.
+fn summary_part<'a>(index: usize, content: &'a str, recorded: Option<&Spans>) -> &'a str {
+    if index != 1 {
+        return "";
+    }
+    let restored;
+    let spans = match recorded {
+        Some(spans) => spans,
+        None => {
+            restored = restored_spans(content);
+            &restored
+        }
+    };
+    parts(content, spans, Category::Summary)
+        .first()
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The inside of the block `open`..`close` that an earlier compaction put into its `summary`. The
+/// last one: the engine writes its blocks after the model's text, whose own tags are broken
+/// ([`defang`]).
+fn carried<'a>(summary: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let inner = &summary[summary.rfind(open)? + open.len()..];
     Some(&inner[..inner.find(close)?])
 }
 
-fn carried_requests(content: &str) -> Vec<String> {
-    carried(content, TASK_OPEN, TASK_CLOSE)
+fn carried_requests(summary: &str) -> Vec<String> {
+    carried(summary, TASK_OPEN, TASK_CLOSE)
         .map(|inner| {
             inner
                 .strip_suffix('\n')
@@ -236,34 +280,66 @@ fn escape(text: &str) -> String {
         .replace(REQUEST, "\n\\[request]\n")
 }
 
-/// Collects the requests to keep, by their place in the conversation, within `room` tokens.
-struct Picked {
-    room: u64,
+/// The requests a compaction keeps, by their place among `all`.
+struct Picked<'a> {
+    all: &'a [Request],
+    /// Where the kept messages start: a request in them needs no copy.
     cut: usize,
     texts: Vec<(usize, String)>,
+    left_out: usize,
 }
 
-impl Picked {
-    /// Keeps `request` whole; false when it does not fit. One the conversation still holds word
-    /// for word (at or after the cut) needs no copy.
-    fn whole(&mut self, at: usize, request: &Request) -> bool {
-        if request.index >= self.cut {
-            return true;
+impl Picked<'_> {
+    /// The text to copy for request `at` and its tokens; `None` when the conversation keeps it.
+    fn copy(&self, at: usize) -> Option<(String, u64)> {
+        let request = &self.all[at];
+        (request.index < self.cut).then(|| {
+            let text = escape(&request.text);
+            let tokens = estimate_tokens(&text) + REQUEST_OVERHEAD;
+            (text, tokens)
+        })
+    }
+
+    fn cost(&self, at: usize) -> u64 {
+        self.copy(at).map_or(0, |(_, tokens)| tokens)
+    }
+
+    /// Keeps request `at` whole and returns what it took; `None` when it is over `room`.
+    fn whole(&mut self, at: usize, room: u64) -> Option<u64> {
+        let Some((text, tokens)) = self.copy(at) else {
+            return Some(0);
+        };
+        (tokens <= room).then(|| {
+            self.texts.push((at, text));
+            tokens
+        })
+    }
+
+    /// Keeps request `at` in `room` tokens, shortened when it is longer, and returns what it
+    /// took. With less room than a piece of use it is left out, and counted.
+    fn fitted(&mut self, at: usize, room: u64) -> u64 {
+        if let Some(tokens) = self.whole(at, room) {
+            return tokens;
         }
-        let text = escape(&request.text);
+        if room < PIECE_TOKENS {
+            self.left_out += 1;
+            return 0;
+        }
+        let text = shorten_request(&escape(&self.all[at].text), room - REQUEST_OVERHEAD);
         let tokens = estimate_tokens(&text) + REQUEST_OVERHEAD;
-        if tokens > self.room {
-            return false;
-        }
-        self.room -= tokens;
         self.texts.push((at, text));
-        true
+        tokens
     }
 }
 
-/// The `<current-task>` block for a compaction that summarises `messages[1..cut]`: the user's
-/// latest request word for word, what they added while the agent worked, and the request before a
-/// very short one, in at most about `limit` tokens. Empty when the kept messages still hold them.
+/// The `<current-task>` block for a compaction that summarises `messages[1..cut]`, in at most
+/// about `limit` tokens; empty when the kept messages still hold every request.
+///
+/// Later words win: what the user added while the agent worked gets its room first (all that the
+/// requests before it leave, and at least half of the limit), the newest first. Then comes the
+/// latest request, less up to a third held for the ones before it, which it may only add to or
+/// correct; then the request before it. Each of these is shortened when its room is too small.
+/// Older requests follow whole while there is room.
 pub(crate) fn task_block(
     messages: &[ChatMessage],
     spans: &HashMap<usize, Spans>,
@@ -278,61 +354,69 @@ pub(crate) fn task_block(
     else {
         return String::new();
     };
+    let before = all[..current].iter().rposition(|request| !request.steering);
     let mut picked = Picked {
-        room: limit,
+        all: &all,
         cut,
         texts: Vec::new(),
+        left_out: 0,
     };
-    if !picked.whole(current, &all[current]) {
-        let text = shorten_request(&escape(&all[current].text), limit);
-        picked.texts.push((current, text));
-        picked.room = 0;
-    }
-    let mut left_out = 0;
+    let earlier = picked.cost(current) + before.map_or(0, |at| picked.cost(at));
+    let for_later = limit.saturating_sub(earlier).max(limit / 2);
+    let mut room = for_later;
     for at in (current + 1..all.len()).rev() {
-        if !picked.whole(at, &all[at]) {
-            left_out += 1;
-        }
+        room = room.saturating_sub(picked.fitted(at, room));
     }
-    let mut at = current;
-    while at > 0 && all[at].text.chars().count() < SHORT_REQUEST_CHARS {
-        at -= 1;
-        if !picked.whole(at, &all[at]) {
+    let mut room = limit.saturating_sub(for_later - room);
+    let held = (0..current).map(|at| picked.cost(at)).sum::<u64>();
+    let held = held.min(room / 3);
+    room = room.saturating_sub(picked.fitted(current, room - held));
+    if let Some(at) = before {
+        room = room.saturating_sub(picked.fitted(at, room));
+    }
+    for at in (0..current).rev().filter(|at| Some(*at) != before) {
+        let Some(tokens) = picked.whole(at, room) else {
             break;
-        }
+        };
+        room -= tokens;
     }
-    if picked.texts.is_empty() {
+    let Picked {
+        mut texts,
+        left_out,
+        ..
+    } = picked;
+    if texts.is_empty() {
         return String::new();
     }
-    picked.texts.sort_by_key(|(at, _)| *at);
-    let texts: String = picked
-        .texts
+    texts.sort_by_key(|(at, _)| *at);
+    let texts: String = texts
         .iter()
         .map(|(_, text)| format!("{REQUEST}{text}"))
         .collect();
     let note = if left_out == 0 {
         String::new()
     } else {
-        format!("\n({left_out} later messages of the user's were left out to fit.)")
+        format!("\n({left_out} of the user's messages were left out to fit.)")
     };
     format!("{TASK_OPEN}\n{TASK_INTRO}{note}{texts}\n{TASK_CLOSE}")
 }
 
 /// `text` in at most about `limit` tokens: its start and its end, with a mark between them that
-/// says how much is missing.
+/// says how much is missing, what an earlier compaction took out of it included.
 fn shorten_request(text: &str, limit: u64) -> String {
-    let total = text.chars().count();
+    let (start, end, gone) = split_mark(text);
+    let (starts, ends) = (start.chars().count(), end.chars().count());
+    let total = if gone == 0 { starts } else { starts + ends };
     let tokens = estimate_tokens(text).max(1);
     let share = total as u64 * limit.saturating_sub(MARK_TOKENS) / tokens;
     let mut keep = usize::try_from(share).unwrap_or(total).min(total);
     loop {
-        let tail = keep / 3;
-        let head: String = text.chars().take(keep - tail).collect();
-        let end: String = text.chars().skip(total - tail).collect();
-        let short = format!(
-            "{head}\n[... {} characters of this request left out to fit the context window ...]\n{end}",
-            total - keep
-        );
+        let tail = (keep / 3).min(ends);
+        let head = (keep - tail).min(starts);
+        let missing = gone + total - head - tail;
+        let first: String = start.chars().take(head).collect();
+        let last: String = end.chars().skip(ends - tail).collect();
+        let short = format!("{first}{MARK_START}{missing}{MARK_END}{last}");
         if keep == 0 || estimate_tokens(&short) <= limit {
             return short;
         }
@@ -340,9 +424,20 @@ fn shorten_request(text: &str, limit: u64) -> String {
     }
 }
 
+/// The start and the end of a request around the mark an earlier compaction left in it, and how
+/// many characters that one took out; the whole text twice and 0 without a mark.
+fn split_mark(text: &str) -> (&str, &str, usize) {
+    text.split_once(MARK_END)
+        .and_then(|(before, end)| {
+            let (start, count) = before.rsplit_once(MARK_START)?;
+            Some((start, end, count.parse().ok()?))
+        })
+        .unwrap_or((text, text, 0))
+}
+
 /// The files `messages` read and changed, oldest use first: from the calls that worked, and from
 /// the list an earlier compaction kept.
-fn files(messages: &[ChatMessage]) -> Vec<(String, bool)> {
+fn files(messages: &[ChatMessage], spans: &HashMap<usize, Spans>) -> Vec<(String, bool)> {
     let mut found: Vec<(String, bool)> = Vec::new();
     let mut note = |path: &str, changed: bool| {
         let path = path.trim();
@@ -357,10 +452,11 @@ fn files(messages: &[ChatMessage]) -> Vec<(String, bool)> {
         found.push((path.to_string(), changed || before));
     };
     let mut calls: HashMap<&str, (String, bool)> = HashMap::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         match message {
             ChatMessage::User { content, .. } => {
-                let lines = carried(content, FILES_OPEN, FILES_CLOSE).unwrap_or_default();
+                let summary = summary_part(index, content, spans.get(&index));
+                let lines = carried(summary, FILES_OPEN, FILES_CLOSE).unwrap_or_default();
                 for line in lines.lines().rev() {
                     if let Some(path) = line.strip_prefix(CHANGED) {
                         note(path, true);
@@ -403,8 +499,12 @@ fn files(messages: &[ChatMessage]) -> Vec<(String, bool)> {
 
 /// The `<working-files>` block: the files read and changed in `messages`, the changed ones first
 /// and each kind newest first, in at most about `limit` tokens. Empty when there are none.
-pub(crate) fn files_block(messages: &[ChatMessage], limit: u64) -> String {
-    let files = files(messages);
+pub(crate) fn files_block(
+    messages: &[ChatMessage],
+    spans: &HashMap<usize, Spans>,
+    limit: u64,
+) -> String {
+    let files = files(messages, spans);
     if files.is_empty() {
         return String::new();
     }
@@ -442,7 +542,7 @@ pub(crate) fn notes(
 ) -> String {
     join(&[
         &task_block(messages, spans, cut, limits.task),
-        &files_block(messages, limits.files),
+        &files_block(messages, spans, limits.files),
     ])
 }
 
@@ -463,6 +563,8 @@ pub(crate) struct References {
     pub text: String,
     /// The names of what this compaction left out, as the note in the block lists them.
     pub dropped: Vec<String>,
+    /// The `context_load` references among them.
+    pub dropped_references: Vec<String>,
     /// Whether a skill's instructions, or an instruction file, were among them: they may be
     /// loaded again.
     pub dropped_skill: bool,
@@ -475,74 +577,144 @@ impl References {
     }
 }
 
-/// The kinds of item in the kept-context block, the last to give way first.
+/// The kinds of piece in the kept-context block, the last to give way first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Manifest,
     /// A project's instruction file.
     Instructions,
     Skill,
-    /// What `context_load` returned.
+    /// One reference `context_load` returned.
     Reference,
 }
 
 const LOADED_OPEN: &str = "<loaded reference=\"";
+const LOADED_CLOSE: &str = "\n</loaded>\n";
 const FILE_OPEN: &str = "<instruction-file path=\"";
 
-fn kind(item: &str) -> Kind {
-    if item.starts_with("<context-manifest") {
+fn kind(piece: &str) -> Kind {
+    if piece.starts_with("<context-manifest") {
         Kind::Manifest
-    } else if item.starts_with(FILE_OPEN) {
+    } else if piece.starts_with(FILE_OPEN) {
         Kind::Instructions
-    } else if item.starts_with(LOADED_OPEN) {
+    } else if piece.starts_with(LOADED_OPEN) {
         Kind::Reference
     } else {
         Kind::Skill
     }
 }
 
-/// The lines that name `item` in the note, with the tool that loads each again.
-fn names(item: &str) -> Vec<String> {
-    let attributes = |open: &str, tool: &str| -> Vec<String> {
-        item.split(open)
-            .skip(1)
-            .filter_map(|rest| rest.split_once('"'))
-            .map(|(name, _)| format!("- {tool}: {name}"))
-            .collect()
-    };
-    match kind(item) {
-        Kind::Manifest => Vec::new(),
-        Kind::Instructions => attributes(FILE_OPEN, "read_file"),
-        Kind::Reference => attributes(LOADED_OPEN, "context_load"),
+/// The value of the attribute that `open` ends in, at the start of `piece`.
+fn attribute<'a>(piece: &'a str, open: &str) -> Option<&'a str> {
+    piece.strip_prefix(open)?.split('"').next()
+}
+
+/// The reference a piece holds, when `context_load` returned it.
+fn reference(piece: &str) -> Option<&str> {
+    attribute(piece, LOADED_OPEN)
+}
+
+/// The line that names `piece` in the note, with the tool that loads it again.
+fn name(piece: &str) -> Option<String> {
+    match kind(piece) {
+        Kind::Manifest => None,
+        Kind::Instructions => {
+            attribute(piece, FILE_OPEN).map(|path| format!("- read_file: {path}"))
+        }
+        Kind::Reference => reference(piece).map(|name| format!("- context_load: {name}")),
         Kind::Skill => {
-            let first = item.lines().find(|line| !line.trim().is_empty());
+            let first = piece.lines().find(|line| !line.trim().is_empty());
             let title = first.unwrap_or_default().trim_start_matches(['#', ' ']);
             let title = title.strip_prefix("Skill: ").unwrap_or(title);
-            vec![format!("- load_skill: {}", truncate_chars(title, 80))]
+            Some(format!("- load_skill: {}", truncate_chars(title, 80)))
         }
     }
 }
 
-/// `pinned` (a [`super::pinned_context`] block) cut to about `room` tokens. Whole items give
-/// way: what `context_load` returned first, then skills, then instruction files, and the manifest
-/// last; within a kind the oldest first. The block names what was left out, now or by an earlier
-/// compaction, so the agent can load it again; a name goes once its text is back.
-pub(crate) fn fit_references(pinned: &str, room: u64) -> References {
-    let Some(inner) = pinned
+/// The items of a [`super::pinned_context`] block.
+fn items(pinned: &str) -> Vec<&str> {
+    pinned
         .strip_prefix(PINNED_HEAD)
         .and_then(|inner| inner.strip_suffix(PINNED_CLOSE))
+        .map(|inner| inner.split(ITEM_SEP).collect())
+        .unwrap_or_default()
+}
+
+/// The parts of an item that can give way on their own: each reference of a `context_load`
+/// result, or of the ones a Ratio turn placed in its message. The words around those (which say
+/// that they are there, or that one could not be loaded) are left out. Any other item is one.
+fn pieces(item: &str) -> Vec<&str> {
+    let Some(first) = item
+        .starts_with(LOADED_OPEN)
+        .then_some(0)
+        .or_else(|| item.find(&format!("\n{LOADED_OPEN}")).map(|at| at + 1))
+        .filter(|_| !item.starts_with("<context-manifest") && !item.starts_with(FILE_OPEN))
     else {
-        return References::default();
+        return vec![item];
     };
-    let (notes, items): (Vec<&str>, Vec<&str>) = inner
-        .split(ITEM_SEP)
+    let mut found = Vec::new();
+    let mut rest = &item[first..];
+    while rest.starts_with(LOADED_OPEN) {
+        let end = rest
+            .find(LOADED_CLOSE)
+            .map_or(rest.len(), |at| at + LOADED_CLOSE.len());
+        found.push(&rest[..end]);
+        rest = &rest[end..];
+        if !rest.starts_with(LOADED_OPEN)
+            && let Some(at) = rest.find(&format!("\n{LOADED_OPEN}"))
+        {
+            rest = &rest[at + 1..];
+        }
+    }
+    found
+}
+
+/// The references whose text a [`super::pinned_context`] block holds.
+pub(crate) fn held_references(pinned: &str) -> Vec<&str> {
+    items(pinned)
+        .into_iter()
+        .flat_map(pieces)
+        .filter_map(reference)
+        .collect()
+}
+
+/// The tokens the `required` references take in `pinned`.
+pub(crate) fn required_tokens(pinned: &str, required: &[String]) -> u64 {
+    items(pinned)
+        .into_iter()
+        .flat_map(pieces)
+        .filter(|piece| reference(piece).is_some_and(|name| required.iter().any(|r| r == name)))
+        .map(|piece| estimate_tokens(piece) + REQUEST_OVERHEAD)
+        .sum()
+}
+
+/// `pinned` (a [`super::pinned_context`] block) cut to about `room` tokens. The `required`
+/// references are kept before everything else, in the order the manifest lists them. Of the rest,
+/// what `context_load` returned gives way first, then skills, then instruction files, and the
+/// manifest last; within a kind the oldest first. The block names what was left out, now or by an
+/// earlier compaction, so the agent can load it again; a name goes once its text is back.
+pub(crate) fn fit_references(pinned: &str, room: u64, required: &[String]) -> References {
+    let (notes, items): (Vec<&str>, Vec<&str>) = items(pinned)
+        .into_iter()
         .partition(|item| item.starts_with(NOTE_HEAD));
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&at| (kind(items[at]), Reverse(at)));
+    if notes.is_empty() && estimate_tokens(pinned) <= room {
+        return References {
+            text: pinned.to_string(),
+            ..References::default()
+        };
+    }
+    let pieces: Vec<&str> = items.into_iter().flat_map(pieces).collect();
+    let rank = |piece: &str| {
+        reference(piece)
+            .and_then(|name| required.iter().position(|wanted| wanted == name))
+            .unwrap_or(usize::MAX)
+    };
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    order.sort_by_key(|&at| (rank(pieces[at]), kind(pieces[at]), Reverse(at)));
     let mut left = room;
-    let mut keep = vec![false; items.len()];
+    let mut keep = vec![false; pieces.len()];
     for at in order {
-        let tokens = estimate_tokens(items[at]) + REQUEST_OVERHEAD;
+        let tokens = estimate_tokens(pieces[at]) + REQUEST_OVERHEAD;
         if tokens <= left {
             left -= tokens;
             keep[at] = true;
@@ -550,16 +722,18 @@ pub(crate) fn fit_references(pinned: &str, room: u64) -> References {
     }
     let mut out = References::default();
     let mut kept: Vec<&str> = Vec::new();
-    for (item, keep) in items.iter().zip(keep) {
+    for (piece, keep) in pieces.iter().zip(keep) {
         if keep {
-            kept.push(item);
+            kept.push(piece);
             continue;
         }
-        out.dropped.extend(names(item));
-        out.dropped_skill |= kind(item) == Kind::Skill;
-        out.dropped_instructions |= kind(item) == Kind::Instructions;
+        out.dropped.extend(name(piece));
+        out.dropped_references
+            .extend(reference(piece).map(str::to_string));
+        out.dropped_skill |= kind(piece) == Kind::Skill;
+        out.dropped_instructions |= kind(piece) == Kind::Instructions;
     }
-    let back: Vec<String> = kept.iter().flat_map(|item| names(item)).collect();
+    let back: Vec<String> = kept.iter().filter_map(|piece| name(piece)).collect();
     let mut missing: Vec<&str> = Vec::new();
     let earlier = notes.iter().flat_map(|note| note.lines().skip(1));
     for name in out.dropped.iter().map(String::as_str).chain(earlier) {

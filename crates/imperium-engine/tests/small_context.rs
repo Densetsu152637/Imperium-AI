@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use imperium_api::{
-    AcquireFuture, Availability, FunctionCall, LocalLease, LocalModels, LocalRequest, ToolCall,
-    ToolSpec, Usage,
+    AcquireFuture, Availability, FunctionCall, LocalLease, LocalModels, LocalRequest,
+    PermissionMode, ToolCall, ToolSpec, Usage,
 };
-use imperium_config::{HarnessMode, HarnessSettings};
+use imperium_config::{Enforce, HarnessMode, HarnessSettings};
 use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
 use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint};
 use imperium_protocol::session::{AgentEvent, SessionEvent};
@@ -257,6 +257,118 @@ async fn a_small_context_compacted_twice_still_holds_the_task_the_paths_and_the_
     assert!(events.iter().any(|event| matches!(
         event,
         SessionEvent::Notice { message } if message.contains("can load them again")
+    )));
+}
+
+/// Loads the required rules, reads files until the conversation was summarised, then writes: once
+/// as it is, and once after it loaded the rules again.
+#[derive(Debug, Default)]
+struct Gated {
+    rules: String,
+    calls: Mutex<usize>,
+    /// The step at which the first summary was seen; 0 before.
+    summarised: Mutex<usize>,
+}
+
+impl ChatClient for Gated {
+    fn stream<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        _on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> ChatFuture<'a> {
+        Box::pin(async move {
+            let messages = serde_json::to_value(request.messages).unwrap();
+            let mut calls = self.calls.lock().unwrap();
+            let mut summarised = self.summarised.lock().unwrap();
+            if messages[0]["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("You summarise"))
+            {
+                if *summarised == 0 {
+                    *summarised = *calls;
+                }
+                return Ok(completion("Some files were read.", None));
+            }
+            *calls += 1;
+            let load = ("context_load", json!({"references": [self.rules]}));
+            let write = (
+                "write_file",
+                json!({"path": "out.txt", "content": "ported"}),
+            );
+            let call = match (*calls, *summarised) {
+                (1, _) => load,
+                (step, 0) if step < 30 => {
+                    ("read_file", json!({"path": format!("src/part_{step}.rs")}))
+                }
+                (step, at) => match step - at {
+                    1 | 3 => write,
+                    2 => load,
+                    _ => return Ok(completion("Done.", None)),
+                },
+            };
+            Ok(completion(
+                "",
+                Some((format!("call-{calls}"), call.0, call.1)),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_loaded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = tempfile::tempdir().unwrap();
+    // About a quarter of the window: required, and more than fits beside the task afterwards.
+    std::fs::write(
+        pack.path().join("AGENTS.md"),
+        format!("# Rules\n\n{}\n", RULE.repeat(400)),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    for part in 0..30 {
+        let path = dir.path().join(format!("src/part_{part}.rs"));
+        std::fs::write(path, "word ".repeat(1_000)).unwrap();
+    }
+    let pack_name = pack.path().file_name().unwrap().to_string_lossy();
+    let gated = Arc::new(Gated {
+        rules: format!("{pack_name}:AGENTS.md"),
+        ..Gated::default()
+    });
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], dir.path());
+    let session = Session::spawn(SessionConfig {
+        context: Some(Arc::new(index)),
+        enforce: Enforce::RequiredBeforeAction,
+        ..config(
+            dir.path(),
+            Arc::clone(&gated) as Arc<dyn ChatClient>,
+            model(false, Some(20_000)),
+            HarnessMode::Off,
+        )
+    })
+    .unwrap();
+    session
+        .workspace()
+        .permissions()
+        .set_mode(PermissionMode::Full);
+
+    let events = turn(&session, TASK).await;
+
+    let writes: Vec<(bool, &str)> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::ToolFinished {
+                tool, ok, output, ..
+            } if tool.as_deref() == Some("write_file") => Some((*ok, output.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert!(!writes[0].0 && writes[0].1.contains("load the required context first"));
+    assert!(writes[0].1.contains(&gated.rules), "{writes:?}");
+    assert!(writes[1].0, "{writes:?}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::Notice { message } if message.contains("has to load them again")
     )));
 }
 

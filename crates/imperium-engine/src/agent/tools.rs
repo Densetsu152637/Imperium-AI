@@ -430,10 +430,13 @@ impl Agent {
 
     /// Arms the context gate for a manifest's `required` references: only those this agent has
     /// not loaded yet hold its next write or command. A reference it read in an earlier turn is
-    /// still in its conversation (a compaction keeps loaded context), so it is not asked for
-    /// again. The one place that sets the gate; every path that resolves a manifest calls it.
+    /// still in its conversation (a compaction takes what it leaves out off the list,
+    /// [`Self::forget_loaded`]), so it is not asked for again. The one place that sets the gate; every path that resolves a manifest calls it.
     pub(super) fn arm_gate<'a>(&self, required: impl Iterator<Item = &'a str>) {
-        *lock(&self.unloaded) = still_unloaded(required, &lock(&self.loaded));
+        let required: Vec<String> = required.map(str::to_string).collect();
+        *lock(&self.unloaded) =
+            still_unloaded(required.iter().map(String::as_str), &lock(&self.loaded));
+        *lock(&self.required) = required;
     }
 
     /// For a turn whose conversation holds only `history` (a Ratio turn; see
@@ -2395,6 +2398,8 @@ fn stop_payload(
 /// The references of `required` that are not in `loaded`, in order and once each.
 /// A loaded reference as the model reads it, from `context_load` or served inline.
 fn loaded_block(reference: &str, text: &str) -> String {
+    // A file cannot close its block or open another in it.
+    let text = imperium_api::framing::escape_wrapper_tag(text, "loaded");
     format!("<loaded reference=\"{reference}\">\n{text}\n</loaded>\n")
 }
 
