@@ -234,7 +234,8 @@ pub fn is_reopenable_registered(path: &Path) -> bool {
 
 /// The grants that stay readable inside a hidden folder: read-only, and a folder directly
 /// inside one registered with [`reopen_read_grants_under`], both resolved, so a link cannot
-/// stand in for either.
+/// stand in for either. A folder no file tool may read (a session's scope store) is never
+/// reopened, whatever was granted.
 fn reopened_grants(grants: &[GrantedPath]) -> Vec<PathBuf> {
     let folders: Vec<PathBuf> = HIDDEN
         .lock()
@@ -249,6 +250,7 @@ fn reopened_grants(grants: &[GrantedPath]) -> Vec<PathBuf> {
         .filter(|grant| {
             std::fs::canonicalize(&grant.path).is_ok_and(|resolved| {
                 resolved == grant.path
+                    && !imperium_policy::permissions::refused_access(&resolved.to_string_lossy())
                     && resolved
                         .parent()
                         .is_some_and(|parent| folders.iter().any(|folder| folder == parent))
@@ -1341,43 +1343,9 @@ fn displayed(roots: &[&Path]) -> Vec<String> {
         .collect()
 }
 
-/// Where bubblewrap is looked for: fixed system locations only, never `PATH`, which a command
-/// or a session's environment could point at a program of its own.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) const BWRAP_PATHS: [&str; 3] = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"];
-
 /// Where `sandbox-exec` is: the system's own copy, never one found through `PATH`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const SANDBOX_EXEC_PATHS: [&str; 1] = ["/usr/bin/sandbox-exec"];
-
-/// The first of `candidates` that is a regular file owned by root, in folders owned by root, none
-/// of them writable by group or others: a program no other user could have put or changed there.
-/// Its resolved path, so no link is followed again at spawn.
-#[cfg(unix)]
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
-pub(crate) fn trusted_program(candidates: &[&str]) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    let root_owned = |path: &Path, file: bool| {
-        std::fs::metadata(path).is_ok_and(|metadata| {
-            metadata.uid() == 0
-                && metadata.mode() & 0o022 == 0
-                && if file {
-                    metadata.is_file()
-                } else {
-                    metadata.is_dir()
-                }
-        })
-    };
-    candidates.iter().find_map(|candidate| {
-        let resolved = std::fs::canonicalize(candidate).ok()?;
-        (root_owned(&resolved, true)
-            && resolved
-                .ancestors()
-                .skip(1)
-                .all(|folder| root_owned(folder, false)))
-        .then_some(resolved)
-    })
-}
 
 /// Runs `command` in `cwd` with writes allowed only in `writable` (and temporary files), and
 /// never in `protected`, even where a writable path covers it. The `readable` folders are bound
@@ -1401,7 +1369,7 @@ fn os_command(
             "bubblewrap (bwrap) was not found as a root-owned program at {}, so the OS sandbox \
              tier cannot run commands; install bubblewrap, or set isolation.tier = \"container\" \
              or \"policy\"",
-            BWRAP_PATHS.join(", ")
+            imperium_sandbox::BWRAP_FIXED_PATHS.join(", ")
         ))
     })?;
     let mut process = Command::new(bwrap);
@@ -1436,6 +1404,26 @@ fn os_command(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn probe_bwrap_args() -> Vec<String> {
     bwrap_args(&[], &[], &Guards::default(), &[], "/", false)
+}
+
+/// Runs `true` under the Landlock backend as a command would be ([`landlock_command`]), with no
+/// folder, grant or hidden path: whether this kernel enforces what every command needs, the
+/// denial of TCP (`network` false) and of the user's session sockets included.
+pub(crate) fn probe_landlock(network: bool, limit: std::time::Duration) -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let sockets = sandbox_landlock::session_sockets(&runtime_dirs(), home.as_deref());
+    let plan = sandbox_landlock::Plan {
+        cwd: Path::new("/"),
+        writable: &[],
+        readable: &[],
+        hidden: &[],
+        home: home.as_deref(),
+        network,
+        sockets: &sockets,
+    };
+    sandbox_landlock::probe(&plan, limit)
 }
 
 /// How many of [`bwrap_args`]' arguments mount the root, /dev, /proc and /tmp.
@@ -2600,6 +2588,61 @@ mod tests {
         assert!(args.contains("--tmpfs /data/attachments/2"), "{args}");
     }
 
+    /// A session's scope store and the daemon's keys: neither is among a container's mounts, not
+    /// even for a session granted one, and such a grant reopens nothing in the OS tier.
+    #[test]
+    fn a_scope_store_and_the_keys_are_never_mounted_or_reopened() {
+        let data = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(data.path()).unwrap();
+        let sessions = data.join("sessions");
+        let (store, results) = (sessions.join("a.scopes"), sessions.join("a.results"));
+        let keys = data.join("keys");
+        for folder in [&store, &results, &keys] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        imperium_policy::permissions::refuse_access_with(
+            &sessions.join("*.scopes"),
+            imperium_policy::permissions::SCOPE_STORE_ADVICE,
+        );
+        reopen_read_grants_under([sessions.clone()]);
+        let grants = [&store, &results, &keys].map(|path| GrantedPath {
+            path: path.clone(),
+            writable: false,
+        });
+        let reopened = reopened_grants(&grants);
+        forget_daemon_paths([sessions]);
+        assert_eq!(reopened, std::slice::from_ref(&results));
+    }
+
+    #[test]
+    fn a_container_mounts_a_sessions_results_and_not_its_scope_store_or_the_keys() {
+        let hidden = [Mask::dir("/data/sessions"), Mask::dir("/data/keys")];
+        let (store, results) = ("/data/sessions/a.scopes", "/data/sessions/a.results");
+        let grants = [store, results, "/data/keys"].map(|path| GrantedPath {
+            path: path.into(),
+            writable: false,
+        });
+        let args = container_args_guarding(
+            &[Path::new("/p")],
+            &grants,
+            "img",
+            true,
+            "x",
+            false,
+            &Guards::default(),
+            &hidden,
+            &[results.into()],
+        )
+        .join(" ");
+        assert!(
+            args.contains(&format!("-v {results}:{results}:ro")),
+            "{args}"
+        );
+        for never in [store, "/data/keys"] {
+            assert!(!args.contains(&format!("-v {never}")), "{never}: {args}");
+        }
+    }
+
     #[test]
     fn a_grant_inside_a_hidden_folder_is_an_empty_folder_and_no_mount_point_repeats() {
         let remotes = "/home/me/.local/share/imperium/remotes";
@@ -2718,9 +2761,9 @@ mod tests {
             network: true,
         }];
         #[cfg(target_os = "linux")]
-        let os_tier = trusted_program(&BWRAP_PATHS).is_some();
+        let os_tier = imperium_sandbox::bubblewrap_program().is_some();
         #[cfg(target_os = "macos")]
-        let os_tier = trusted_program(&SANDBOX_EXEC_PATHS).is_some();
+        let os_tier = imperium_sandbox::trusted_program(&SANDBOX_EXEC_PATHS).is_some();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let os_tier = false;
         if os_tier {
@@ -2877,32 +2920,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn sandbox_programs_are_taken_only_from_fixed_root_owned_paths() {
-        use std::os::unix::fs::PermissionsExt;
-        assert!(
-            BWRAP_PATHS
-                .iter()
-                .chain(&SANDBOX_EXEC_PATHS)
-                .all(|path| Path::new(path).is_absolute())
-        );
-        assert_eq!(trusted_program(&["/nonexistent/imperium/bwrap"]), None);
-        // A program anyone may change, or one in a folder anyone may write (`/tmp`), is refused.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let fake = dir.path().join("bwrap");
-        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let fake = fake.display().to_string();
-        assert_eq!(trusted_program(&[fake.as_str()]), None);
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(trusted_program(&[fake.as_str()]), None);
-        // The system's shell passes, by its resolved path.
-        let shell = trusted_program(&[fake.as_str(), "/bin/sh"]);
-        assert!(shell.is_some_and(|shell| shell.is_absolute() && !shell.starts_with(dir.path())));
-    }
-
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_os_tier_never_finds_its_sandbox_program_through_path() {
@@ -2911,9 +2928,12 @@ mod tests {
             Ok(process) => {
                 let program = Path::new(process.as_std().get_program());
                 assert!(program.is_absolute(), "{program:?}");
-                let fixed = BWRAP_PATHS.iter().chain(&SANDBOX_EXEC_PATHS).any(|path| {
-                    std::fs::canonicalize(path).is_ok_and(|resolved| resolved == program)
-                });
+                let fixed = imperium_sandbox::BWRAP_FIXED_PATHS
+                    .iter()
+                    .chain(&SANDBOX_EXEC_PATHS)
+                    .any(|path| {
+                        std::fs::canonicalize(path).is_ok_and(|resolved| resolved == program)
+                    });
                 assert!(fixed, "{program:?}");
             }
             Err(error) => {

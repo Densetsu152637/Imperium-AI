@@ -1,0 +1,146 @@
+/* The phone's own layout: the computer switcher on top, one view, and the tabs at the thumb. */
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+.titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+}
+
+.app > main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-height: 0;
+  padding: var(--sp-4);
+  overflow-y: auto;
+  background: var(--surface);
+}
+
+.app > .notice-box {
+  margin: var(--sp-2) var(--sp-4);
+}
+
+.view-tabs {
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.stack,
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+/* A row: its name and a status on the first line, the detail under them. */
+.row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  width: 100%;
+  text-align: left;
+}
+
+.row-title {
+  font-weight: var(--fw-medium);
+}
+
+.row-detail,
+.meta {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+/* A session: its header stays, the transcript scrolls. */
+.session-reader {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-height: 0;
+}
+
+.reader-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.reader-head > h2 {
+  flex: 1;
+  min-width: 0;
+}
+
+.transcript {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.message.user {
+  align-self: flex-end;
+  max-width: 90%;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-raised);
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+}
+
+.prose {
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
+}
+
+.prose > * + * {
+  margin-top: var(--sp-3);
+}
+
+.prose pre,
+.table-scroll {
+  overflow-x: auto;
+}
+
+.prose pre {
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--code-bg);
+  border-radius: var(--radius-sm);
+  white-space: pre;
+}
+
+.table th,
+.table td {
+  padding: var(--sp-1) var(--sp-2);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.image-text {
+  color: var(--text-muted);
+  font-style: italic;
+}

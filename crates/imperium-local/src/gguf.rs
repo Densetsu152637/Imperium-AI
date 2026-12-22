@@ -61,6 +61,9 @@ pub struct GgufInfo {
     pub template_reasons: Option<bool>,
     /// `tokenizer.ggml.model`, the tokenizer family (`llama`, `gpt2`, ...).
     pub tokenizer_model: Option<String>,
+    /// `tokenizer.ggml.pre`, how text is split before it is tokenized (`qwen2`, `llama-bpe`, ...):
+    /// a llama.cpp that does not know the type refuses the file ([`crate::preflight`]).
+    pub pre_tokenizer: Option<String>,
     /// Entries in the vocabulary (`tokenizer.ggml.tokens`); the entries themselves are not read.
     pub vocab_size: Option<u64>,
     /// What the model card fields of the header say (`general.*`), for the model's card.
@@ -68,7 +71,8 @@ pub struct GgufInfo {
     /// The shape of an NCM weight file ([`crate::ncm`]), read from its `ncm_config`.
     pub ncm: Option<crate::ncm::NcmShape>,
     /// Why the model is listed but cannot load (an NCM header too large to read, a number out
-    /// of range, no `tokenizer.json`), shown with it; `None` when nothing stops it.
+    /// of range, no `tokenizer.json`; for a GGUF file, a llama.cpp too old for it, which the
+    /// supervisor puts here), shown with it; `None` when nothing stops it.
     pub load_problem: Option<String>,
 }
 
@@ -308,6 +312,7 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
                     "general.description" => about.description = Some(text),
                     "general.license" => about.license = Some(text),
                     "tokenizer.ggml.model" => info.tokenizer_model = Some(text),
+                    "tokenizer.ggml.pre" => info.pre_tokenizer = Some(text),
                     "tokenizer.chat_template" => {
                         info.template_reasons = Some(imperium_api::template_reasons(&text));
                     }
@@ -846,11 +851,13 @@ mod tests {
         let bytes = header(&[
             ("general.architecture", V::Str("qwen3")),
             ("tokenizer.ggml.model", V::Str("gpt2")),
+            ("tokenizer.ggml.pre", V::Str("qwen2")),
             ("tokenizer.ggml.tokens", V::StrArray(&["a", "b", "c"])),
             ("qwen3.block_count", V::U32(48)),
         ]);
         let info = read(&mut Cursor::new(bytes)).unwrap();
         assert_eq!(info.tokenizer_model.as_deref(), Some("gpt2"));
+        assert_eq!(info.pre_tokenizer.as_deref(), Some("qwen2"));
         assert_eq!(info.vocab_size, Some(3));
         // The key after the vocabulary is still read: the array was skipped whole.
         assert_eq!(info.block_count, Some(48));

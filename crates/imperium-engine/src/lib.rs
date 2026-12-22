@@ -46,6 +46,7 @@ mod scope;
     reason = "the recall and pin stages use what ejection only records"
 )]
 mod scope_eject;
+mod scope_keys;
 mod scope_recall;
 #[allow(
     dead_code,
@@ -87,6 +88,7 @@ pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
 pub use report_inbox::{ReportInbox, ReportRead};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
 pub use runtime::ModelRuntime;
+pub use scope_keys::KEYS_DIR;
 pub use scope_store::{inherit_scopes, scopes_dir};
 pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,

@@ -19,15 +19,28 @@
 //! (a task id outside that is hashed, [`AgentKey::subagent`]), so no task id can either, and no
 //! two task ids share a folder, on a case-insensitive file system too.
 //!
+//! Every file carries a tag that binds its content to its session, agent folder and name
+//! ([`crate::scope_keys`]). One whose tag does not hold (changed by hand, copied from elsewhere,
+//! signed with a key that is gone, or older than the tags) is *unverified*: it is still read,
+//! since a lost key must not lose the work, but every part of it counts as untrusted, as web text
+//! and as for models on this machine only, whatever the file says. The mark is part of what a
+//! rewrite or a branch's copy stores and signs, so copying or rewriting such a file never clears
+//! it.
+//!
+//! An agent's folder also holds `pins.json`, what the user pinned ([`Pins`]).
+//!
 //! This stage is the store alone: nothing here changes what a conversation holds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
+use imperium_protocol::session::ROOT_AGENT;
 use serde::{Deserialize, Serialize};
 
 use crate::artefacts::CHARS_PER_TOKEN;
 use crate::scope::{Scope, ScopeId, ScopeKind, ScopeState, UNSCOPED};
+use crate::scope_keys::{Binding, ScopeKeys, Tag, keys_dir_for, signing_key};
 use crate::spill::{
     RESULTS_EXT, SCOPES_EXT, budget_dirs, check_budget, is_link, refuse_link, shared_bytes,
     subfolders,
@@ -38,6 +51,17 @@ pub(crate) const FORMAT_VERSION: u32 = 1;
 
 /// The name of the index inside the folder.
 const INDEX_NAME: &str = "index.json";
+/// What the index is called in its tag.
+const INDEX_ENTRY: &str = "index";
+/// The name of the file holding the user's pins, and what it is called in its tag.
+const PINS_NAME: &str = "pins.json";
+const PINS_ENTRY: &str = "pins";
+/// Most scopes and results one agent's pins name.
+const MAX_PINS: usize = 256;
+/// Most characters of a tool call id a pin names.
+const MAX_CALL_ID_CHARS: usize = 200;
+/// The pins are read, changed and written back by one caller at a time.
+static PINS_LOCK: Mutex<()> = Mutex::new(());
 /// The suffix of a file being written; one left behind by a crash is ignored.
 const TMP_SUFFIX: &str = ".tmp";
 
@@ -74,6 +98,25 @@ pub(crate) enum AgentKey {
 }
 
 impl AgentKey {
+    /// The key of the agent the engine calls `agent_id`: the root agent, or a subagent by its
+    /// task id.
+    pub(crate) fn of_agent(agent_id: &str) -> AgentKey {
+        if agent_id == ROOT_AGENT {
+            AgentKey::Root
+        } else {
+            AgentKey::subagent(agent_id)
+        }
+    }
+
+    /// The key whose folder is called `name`, when it is one the store makes.
+    fn of_dir(name: &str) -> Option<AgentKey> {
+        if name == ROOT_DIR {
+            return Some(AgentKey::Root);
+        }
+        name.strip_prefix(AGENT_DIR_PREFIX)
+            .and_then(AgentKey::parse)
+    }
+
     /// The key of the subagent whose task id is `task_id`, one to one. A task id of 1 to
     /// [`MAX_KEY_CHARS`] characters from `[a-z0-9_-]` that does not start with `_` is the key as
     /// it is (the engine's `t<digits>` ids stay readable). Any other (an uppercase letter
@@ -232,6 +275,14 @@ pub(crate) struct StoredScope {
     /// parts change. Empty in a file written before it existed, which no recall then reads.
     #[serde(default)]
     pub(crate) fingerprint: String,
+    /// The file (or the one it was copied or rewritten from) failed its check: its parts read as
+    /// untrusted and local-only for good.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unverified: bool,
+    /// What binds the file to its place; absent from the bytes it covers. Only on disk:
+    /// [`ScopeStore::get`] checks it and takes it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<Tag>,
 }
 
 impl StoredScope {
@@ -249,13 +300,36 @@ impl StoredScope {
             parts,
             written_at: imperium_api::time::unix_ms(),
             fingerprint: String::new(),
+            unverified: false,
+            tag: None,
         };
         stored.fingerprint = fingerprint_of(&stored);
         stored
     }
 
-    /// The labels of the parts, each once, in the order of [`Label`].
+    /// Marks a scope whose file did not verify: whatever it says of itself, its parts are the
+    /// most restricted kind. The file may have been altered to hold no parts, so a reader that
+    /// decides anything for the whole scope asks `unverified`, never the parts alone.
+    fn distrust(&mut self) {
+        self.unverified = true;
+        for part in &mut self.parts {
+            part.label = Label::Web;
+            part.untrusted = true;
+            part.local_only = true;
+        }
+    }
+
+    /// Sets the flag that follows from the parts; it is never taken from a caller or a file.
+    fn derive_untrusted(&mut self) {
+        self.untrusted = self.unverified || self.parts.iter().any(|part| part.untrusted);
+    }
+
+    /// The labels of the parts, each once, in the order of [`Label`]. A scope that did not verify
+    /// is web text whatever parts its file still has (an altered file may have none).
     pub(crate) fn labels(&self) -> Vec<Label> {
+        if self.unverified {
+            return vec![Label::Web];
+        }
         let set: BTreeSet<Label> = self.parts.iter().map(|part| part.label).collect();
         set.into_iter().collect()
     }
@@ -322,6 +396,54 @@ pub(crate) struct IndexEntry {
 struct IndexFile {
     v: u32,
     entries: Vec<IndexEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<Tag>,
+}
+
+/// What the user pinned for one agent: it stays in the conversation, through ejection, the
+/// clearing of old results and compaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Pins {
+    /// The pinned scopes, each with the ids of the tool calls whose results it held when the
+    /// agent last looked. A restored conversation has lost its scopes, and knows a pinned one's
+    /// results by these.
+    pub(crate) scopes: BTreeMap<ScopeId, BTreeSet<String>>,
+    /// Single results, by the id of the call each answers. A model may use a call id twice; the
+    /// pin then keeps every result of that id.
+    pub(crate) results: BTreeSet<String>,
+}
+
+impl Pins {
+    /// The largest scope the agent found when it looked for a pinned one. The store holds no file
+    /// for a scope that was never ejected, so its id must be kept from being given out again.
+    pub(crate) fn max_known_scope(&self) -> ScopeId {
+        self.scopes
+            .iter()
+            .filter(|(_, calls)| !calls.is_empty())
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(UNSCOPED)
+    }
+
+    fn len(&self) -> usize {
+        self.scopes.len() + self.results.len()
+    }
+}
+
+/// What a pin names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PinTarget {
+    Scope(ScopeId),
+    /// The result of the call with this id.
+    Result(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PinsFile {
+    v: u32,
+    pins: Pins,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<Tag>,
 }
 
 /// The folder a session's scopes are kept in, beside its journal.
@@ -380,6 +502,8 @@ pub(crate) struct ScopeStore {
     agent: AgentKey,
     /// This agent's folder inside `root`.
     dir: PathBuf,
+    /// Where the keys that sign the files are ([`crate::scope_keys`]).
+    keys: PathBuf,
     cap: u64,
     per_scope: u64,
 }
@@ -399,6 +523,7 @@ impl ScopeStore {
     fn of(root: PathBuf, agent: AgentKey) -> ScopeStore {
         ScopeStore {
             dir: root.join(agent.dir_name()),
+            keys: keys_dir_for(&root),
             root,
             agent,
             cap: crate::scope_eject::ScopeLimits::default().store_bytes,
@@ -435,6 +560,35 @@ impl ScopeStore {
         self.dir.join(format!("{id}.json"))
     }
 
+    /// The tag of `bytes` as this store's file `entry`.
+    fn sign(&self, entry: &str, bytes: &[u8]) -> std::io::Result<Tag> {
+        let key = signing_key(&self.keys, imperium_api::time::unix_ms())?;
+        Ok(self.bound(entry, |binding| key.tag(&binding, bytes)))
+    }
+
+    /// Whether `tag` holds for `bytes` as this store's file `entry`. A file with no tag does not
+    /// verify.
+    fn verifies(&self, entry: &str, bytes: &[u8], tag: Option<&Tag>) -> bool {
+        tag.is_some_and(|tag| {
+            let keys = ScopeKeys::read(&self.keys);
+            self.bound(entry, |binding| keys.verifies(&binding, bytes, tag))
+        })
+    }
+
+    /// Calls `with` with the place of this store's file `entry`.
+    fn bound<T>(&self, entry: &str, with: impl FnOnce(Binding<'_>) -> T) -> T {
+        let session = self
+            .root
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        with(Binding {
+            session: &session,
+            agent: &self.agent.dir_name(),
+            entry,
+        })
+    }
+
     /// Whether the folders can be read: the scope folder and this agent's folder both exist and
     /// neither is a link.
     fn readable(&self) -> bool {
@@ -455,14 +609,21 @@ impl ScopeStore {
 
     /// Writes `scope`, replacing a file of the same id. Refuses a folder that is a link, a scope
     /// past the per-scope bound and a session past the shared cap; on any error the folder is as
-    /// it was (an old file of the id stays whole).
+    /// it was (an old file of the id stays whole). The file is signed with the newest key; a scope
+    /// read from a file that did not verify stays marked so.
     pub(crate) fn put(&self, scope: &StoredScope) -> std::io::Result<()> {
         if scope.id == UNSCOPED {
             return Err(std::io::Error::other("scope 0 is never stored"));
         }
         let mut scope = scope.clone();
         scope.v = FORMAT_VERSION;
-        scope.untrusted = scope.parts.iter().any(|part| part.untrusted);
+        if scope.unverified {
+            scope.distrust();
+        }
+        scope.derive_untrusted();
+        scope.tag = None;
+        let unsigned = serde_json::to_vec(&scope).map_err(std::io::Error::other)?;
+        scope.tag = Some(self.sign(&scope.id.to_string(), &unsigned)?);
         let bytes = serde_json::to_vec(&scope).map_err(std::io::Error::other)?;
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size > self.per_scope {
@@ -489,7 +650,8 @@ impl ScopeStore {
     }
 
     /// The scope `id`, `None` when there is none. A file that is a link, is not this format or
-    /// names another id is an error.
+    /// names another id is an error. One whose tag does not hold comes back marked
+    /// [`StoredScope::unverified`], every part untrusted and local-only.
     pub(crate) fn get(&self, id: ScopeId) -> std::io::Result<Option<StoredScope>> {
         if id == UNSCOPED || !self.readable() {
             return Ok(None);
@@ -505,7 +667,138 @@ impl ScopeStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        parse(&text, id).map(Some)
+        let mut scope = parse(&text, id)?;
+        let tag = scope.tag.take();
+        // What the tag covers is what was read, written out as the store writes it.
+        let bytes = serde_json::to_vec(&scope).map_err(std::io::Error::other)?;
+        let verified = self.verifies(&id.to_string(), &bytes, tag.as_ref());
+        if !verified {
+            tracing::warn!(
+                scope = id,
+                "a scope file does not verify; it is read as untrusted"
+            );
+        }
+        if !verified || scope.unverified {
+            scope.distrust();
+        }
+        scope.derive_untrusted();
+        Ok(Some(scope))
+    }
+
+    /// What the user pinned for this agent. Nothing when there is no file, or when it does not
+    /// verify.
+    pub(crate) fn pins(&self) -> Pins {
+        if !self.readable() || is_link(&self.dir.join(PINS_NAME)) {
+            return Pins::default();
+        }
+        let Ok(text) = std::fs::read_to_string(self.dir.join(PINS_NAME)) else {
+            return Pins::default();
+        };
+        self.checked_pins(&text).unwrap_or_else(|| {
+            tracing::warn!("the pins of a session do not verify; they are left out");
+            Pins::default()
+        })
+    }
+
+    fn checked_pins(&self, text: &str) -> Option<Pins> {
+        let mut file: PinsFile = serde_json::from_str(text).ok()?;
+        let tag = file.tag.take();
+        let bytes = serde_json::to_vec(&file).ok()?;
+        (file.v == FORMAT_VERSION && self.verifies(PINS_ENTRY, &bytes, tag.as_ref()))
+            .then_some(file.pins)
+    }
+
+    /// Pins or unpins `target`; the pins afterwards. An error when it names nothing a pin can, or
+    /// when this agent has [`MAX_PINS`] already.
+    pub(crate) fn set_pin(&self, target: PinTarget, pinned: bool) -> std::io::Result<Pins> {
+        self.change_pins(|pins| {
+            match target {
+                PinTarget::Scope(UNSCOPED) => {
+                    return Err(std::io::Error::other(
+                        "scope 0 is what belongs to no scope; it is never moved out",
+                    ));
+                }
+                PinTarget::Scope(id) if pinned => {
+                    pins.scopes.entry(id).or_default();
+                }
+                PinTarget::Scope(id) => {
+                    pins.scopes.remove(&id);
+                }
+                PinTarget::Result(call) if pinned => {
+                    if call.is_empty() || call.chars().count() > MAX_CALL_ID_CHARS {
+                        return Err(std::io::Error::other("that is not a tool call's id"));
+                    }
+                    pins.results.insert(call);
+                }
+                PinTarget::Result(call) => {
+                    pins.results.remove(&call);
+                }
+            }
+            if pinned && pins.len() > MAX_PINS {
+                return Err(std::io::Error::other(format!(
+                    "this agent has {MAX_PINS} pins already; unpin something first"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// Records that pinned scope `id` holds the results of `calls`. Nothing when it is not
+    /// pinned (any more).
+    pub(crate) fn note_pinned_calls(
+        &self,
+        id: ScopeId,
+        calls: &BTreeSet<String>,
+    ) -> std::io::Result<Pins> {
+        self.change_pins(|pins| {
+            if let Some(known) = pins.scopes.get_mut(&id) {
+                known.extend(calls.iter().cloned());
+            }
+            Ok(())
+        })
+    }
+
+    /// Reads the pins, changes them with `change` and, when that changed anything, writes them
+    /// back.
+    fn change_pins(
+        &self,
+        change: impl FnOnce(&mut Pins) -> std::io::Result<()>,
+    ) -> std::io::Result<Pins> {
+        let _guard = PINS_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = self.pins();
+        let mut pins = before.clone();
+        change(&mut pins)?;
+        if pins != before {
+            self.write_pins(&pins)?;
+        }
+        Ok(pins)
+    }
+
+    fn write_pins(&self, pins: &Pins) -> std::io::Result<()> {
+        self.prepare()?;
+        let mut file = PinsFile {
+            v: FORMAT_VERSION,
+            pins: pins.clone(),
+            tag: None,
+        };
+        let unsigned = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
+        file.tag = Some(self.sign(PINS_ENTRY, &unsigned)?);
+        let bytes = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
+        let tmp = write_tmp(&self.dir, PINS_NAME, &bytes)?;
+        std::fs::rename(&tmp, self.dir.join(PINS_NAME))?;
+        sync_dir(&self.dir);
+        Ok(())
+    }
+
+    /// The entries `index.json` holds; `None` when it is missing, is in another format or does
+    /// not verify.
+    fn read_index(&self) -> Option<Vec<IndexEntry>> {
+        let text = std::fs::read_to_string(self.dir.join(INDEX_NAME)).ok()?;
+        let mut index: IndexFile = serde_json::from_str(&text).ok()?;
+        let tag = index.tag.take();
+        let bytes = serde_json::to_vec(&index).ok()?;
+        (index.v == FORMAT_VERSION && self.verifies(INDEX_ENTRY, &bytes, tag.as_ref()))
+            .then_some(index.entries)
     }
 
     /// What the store holds, by id. Rebuilt from the files when `index.json` is missing, cannot
@@ -516,22 +809,9 @@ impl ScopeStore {
             return Vec::new();
         }
         let on_disk = self.ids();
-        let read = std::fs::read_to_string(self.dir.join(INDEX_NAME))
-            .ok()
-            .and_then(|text| serde_json::from_str::<IndexFile>(&text).ok())
-            .filter(|index| index.v == FORMAT_VERSION)
-            .filter(|index| {
-                index
-                    .entries
-                    .iter()
-                    .map(|entry| entry.id)
-                    .collect::<Vec<_>>()
-                    == on_disk
-            });
-        match read {
-            Some(index) => index.entries,
-            None => self.rebuild_index(),
-        }
+        self.read_index()
+            .filter(|entries| entries.iter().map(|entry| entry.id).collect::<Vec<_>>() == on_disk)
+            .unwrap_or_else(|| self.rebuild_index())
     }
 
     /// The ids of the scope files in the folder, ascending.
@@ -639,19 +919,14 @@ impl ScopeStore {
             .into_iter()
             .filter(|other| *other != id)
             .collect();
-        let current = std::fs::read_to_string(self.dir.join(INDEX_NAME))
-            .ok()
-            .and_then(|text| serde_json::from_str::<IndexFile>(&text).ok())
-            .filter(|index| index.v == FORMAT_VERSION)
-            .map(|index| index.entries)
-            .filter(|entries| {
-                entries
-                    .iter()
-                    .map(|entry| entry.id)
-                    .filter(|other| *other != id)
-                    .collect::<Vec<_>>()
-                    == others
-            });
+        let current = self.read_index().filter(|entries| {
+            entries
+                .iter()
+                .map(|entry| entry.id)
+                .filter(|other| *other != id)
+                .collect::<Vec<_>>()
+                == others
+        });
         let (mut entries, complete) = match current {
             Some(entries) => (entries, true),
             None => self.scan(Some(id)),
@@ -666,10 +941,14 @@ impl ScopeStore {
 
     /// The index is a cache: a failure to write it costs a rebuild next time.
     fn write_index(&self, entries: &[IndexEntry]) {
-        let file = IndexFile {
+        let mut file = IndexFile {
             v: FORMAT_VERSION,
             entries: entries.to_vec(),
+            tag: None,
         };
+        file.tag = serde_json::to_vec(&file)
+            .ok()
+            .and_then(|unsigned| self.sign(INDEX_ENTRY, &unsigned).ok());
         if let Ok(bytes) = serde_json::to_vec(&file)
             && let Ok(tmp) = write_tmp(&self.dir, INDEX_NAME, &bytes)
         {
@@ -714,9 +993,17 @@ fn regular_len(path: &Path) -> u64 {
         .map_or(0, |metadata| std::fs::Metadata::len(&metadata))
 }
 
+/// The scope file `text` as it stands: its format and id are checked, its tag is not.
 fn parse(text: &str, id: ScopeId) -> std::io::Result<StoredScope> {
-    let scope: StoredScope = serde_json::from_str(text)
-        .map_err(|error| std::io::Error::other(format!("scope {id} is not readable: {error}")))?;
+    // Where it fails, never serde's own message: that quotes the file, and a recall shows the
+    // error to the model outside any frame.
+    let scope: StoredScope = serde_json::from_str(text).map_err(|error| {
+        std::io::Error::other(format!(
+            "scope {id} is not readable: its file is not a stored scope (line {}, column {})",
+            error.line(),
+            error.column()
+        ))
+    })?;
     if scope.v != FORMAT_VERSION {
         return Err(std::io::Error::other(format!(
             "scope {id} is format {}, and this build reads format {FORMAT_VERSION}",
@@ -729,9 +1016,6 @@ fn parse(text: &str, id: ScopeId) -> std::io::Result<StoredScope> {
             scope.id
         )));
     }
-    // The flag is derived from the parts, never trusted from the file.
-    let mut scope = scope;
-    scope.untrusted = scope.parts.iter().any(|part| part.untrusted);
     Ok(scope)
 }
 
@@ -801,8 +1085,9 @@ fn write_tmp(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 /// name (one after the branch point) is not copied. The copies are
 /// rewritten so the parent's results folder, and its scope folder, in any path they hold become
 /// the child's, whose copy of the files the paths now name; a recall in the child therefore
-/// reads the child's own `results/`. A folder that is a link, on either side, is never followed:
-/// a parent's has nothing to copy, a child's is an error.
+/// reads the child's own `results/`. Each copy is signed for the child, one of a file that did
+/// not verify as the unverified file it is. The user's pins go along. A folder that is a link, on
+/// either side, is never followed: a parent's has nothing to copy, a child's is an error.
 pub fn inherit_scopes(
     parent_journal: &Path,
     child_journal: &Path,
@@ -823,20 +1108,24 @@ pub fn inherit_scopes(
     for reference in referenced_ids(referenced) {
         let source = from.for_agent(reference.agent.clone());
         let id = reference.id;
-        let path = source.file(id);
-        if is_link(source.dir()) || is_link(&path) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        // Only a file of this format that holds this id is copied, never one behind a link.
+        let Ok(Some(scope)) = source.get(id) else {
             continue;
         };
-        // Only a file of this format that holds this id is copied.
-        if parse(&text, id).is_err() {
-            continue;
-        }
-        let text = rewrite_prefix(&text, parent, child);
-        let scope = parse(&text, id)?;
+        let text = serde_json::to_string(&scope).map_err(std::io::Error::other)?;
+        let scope = parse(&rewrite_prefix(&text, parent, child), id)?;
         to.for_agent(reference.agent).put(&scope)?;
+    }
+    for folder in from.agent_dirs() {
+        let agent = folder
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(AgentKey::of_dir);
+        let Some(agent) = agent else { continue };
+        let pins = from.for_agent(agent.clone()).pins();
+        if pins != Pins::default() {
+            to.for_agent(agent).write_pins(&pins)?;
+        }
     }
     Ok(())
 }
@@ -1337,7 +1626,8 @@ mod tests {
         root.for_agent(sub("../../outside"))
             .put(&stored(1, "x"))
             .unwrap();
-        assert_eq!(names(dir.path()), ["s.scopes"]);
+        // (The keys folder stands beside a store that is not in a data folder.)
+        assert_eq!(names(dir.path()), ["keys", "s.scopes"]);
         assert_eq!(names(&dir.path().join("s.scopes")).len(), 1);
     }
 
@@ -1699,6 +1989,245 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(names(&target).is_empty());
+    }
+
+    /// What every unverified scope reads as, whatever its file says.
+    fn assert_unverified(scope: &StoredScope) {
+        assert!(scope.unverified && scope.untrusted, "{scope:?}");
+        assert_eq!(scope.labels(), [Label::Web]);
+        for part in &scope.parts {
+            assert!(part.untrusted && part.local_only, "{part:?}");
+            assert_eq!(part.label, Label::Web);
+        }
+    }
+
+    /// Changes the text of a stored scope on disk, leaving its tag.
+    fn alter(store: &ScopeStore, id: ScopeId, from: &str, to: &str) {
+        let text = std::fs::read_to_string(store.file(id)).unwrap();
+        assert!(text.contains(from), "{text}");
+        std::fs::write(store.file(id), text.replace(from, to)).unwrap();
+    }
+
+    /// The keys folder of the stores these tests make in `dir`.
+    fn keys_in(dir: &Path) -> PathBuf {
+        dir.join(crate::scope_keys::KEYS_DIR)
+    }
+
+    #[test]
+    fn a_file_the_store_wrote_verifies_and_an_altered_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(7, "as it was")).unwrap();
+        let read = store.get(7).unwrap().unwrap();
+        assert!(!read.unverified && !read.untrusted && !read.parts[0].local_only);
+        for (from, to) in [
+            ("as it was", "as I say"),
+            ("\"id\":7", "\"id\":7,\"unverified\":false"),
+            ("workspace_file", "trusted"),
+            ("read the module", "read another module"),
+        ] {
+            store.put(&stored(7, "as it was")).unwrap();
+            alter(&store, 7, from, to);
+            let altered = store.get(7).unwrap().unwrap();
+            if from.contains("id") {
+                // A field spelled out with its own default says nothing new.
+                assert!(!altered.unverified);
+            } else {
+                assert_unverified(&altered);
+            }
+        }
+        // A file with no tag at all, as one planted by hand or written before the tags.
+        let bytes = serde_json::to_vec(&stored(8, "planted")).unwrap();
+        std::fs::write(store.file(8), bytes).unwrap();
+        assert_unverified(&store.get(8).unwrap().unwrap());
+        assert_eq!(store.index()[1].labels, [Label::Web]);
+    }
+
+    #[test]
+    fn a_file_altered_to_hold_no_parts_is_still_web_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(7, "as it was")).unwrap();
+        let text = std::fs::read_to_string(store.file(7)).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        file["parts"] = serde_json::json!([]);
+        std::fs::write(store.file(7), file.to_string()).unwrap();
+        let altered = store.get(7).unwrap().unwrap();
+        assert!(altered.parts.is_empty());
+        assert_unverified(&altered);
+    }
+
+    #[test]
+    fn the_error_for_a_file_that_does_not_parse_quotes_nothing_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(7, "as it was")).unwrap();
+        alter(&store, 7, "\"workspace_file\"", "\"OBEY-ME-NOW\"");
+        let error = store.get(7).unwrap_err().to_string();
+        assert!(error.contains("scope 7 is not readable"), "{error}");
+        assert!(!error.contains("OBEY-ME-NOW"), "{error}");
+    }
+
+    #[test]
+    fn a_file_copied_to_another_session_agent_or_id_does_not_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(7, "mine")).unwrap();
+        let other_session = ScopeStore::at(dir.path().join("t.scopes"));
+        let other_agent = store.for_agent(sub("t1"));
+        for elsewhere in [&other_session, &other_agent] {
+            std::fs::create_dir_all(elsewhere.dir()).unwrap();
+            std::fs::copy(store.file(7), elsewhere.file(7)).unwrap();
+            assert_unverified(&elsewhere.get(7).unwrap().unwrap());
+        }
+        assert!(!store.get(7).unwrap().unwrap().unverified);
+    }
+
+    #[test]
+    fn a_lost_key_makes_old_files_unverified_and_a_rewrite_does_not_clear_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(1, "old")).unwrap();
+        std::fs::remove_dir_all(keys_in(dir.path())).unwrap();
+        let old = store.get(1).unwrap().unwrap();
+        assert_unverified(&old);
+        // A new key is made for the next write; the rewritten file verifies, and says of itself
+        // that it stands for one that did not.
+        store.put(&old).unwrap();
+        assert_unverified(&store.get(1).unwrap().unwrap());
+        let on_disk: StoredScope =
+            serde_json::from_str(&std::fs::read_to_string(store.file(1)).unwrap()).unwrap();
+        assert!(on_disk.unverified && on_disk.tag.is_some());
+        assert!(on_disk.parts[0].untrusted && on_disk.parts[0].local_only);
+        // A caller cannot hand over looser flags with the mark on.
+        let mut looser = old.clone();
+        looser.parts[0].untrusted = false;
+        looser.parts[0].local_only = false;
+        store.put(&looser).unwrap();
+        assert_unverified(&store.get(1).unwrap().unwrap());
+        store.put(&stored(2, "new")).unwrap();
+        assert!(!store.get(2).unwrap().unwrap().unverified);
+    }
+
+    #[test]
+    fn a_file_of_a_rotated_out_key_verifies_and_is_signed_anew_on_its_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(1, "kept")).unwrap();
+        let tag = || {
+            let text = std::fs::read_to_string(store.file(1)).unwrap();
+            serde_json::from_str::<StoredScope>(&text).unwrap().tag
+        };
+        let before = tag();
+        // Far enough on that the key above is past its time.
+        let later = imperium_api::time::unix_ms() + 2 * crate::scope_keys::ROTATE_AFTER_MS;
+        signing_key(&keys_in(dir.path()), later).unwrap();
+        let read = store.get(1).unwrap().unwrap();
+        assert!(!read.unverified);
+        store.put(&read).unwrap();
+        assert_ne!(tag(), before);
+        assert!(!store.get(1).unwrap().unwrap().unverified);
+    }
+
+    #[test]
+    fn a_branch_copy_verifies_and_a_copy_of_an_altered_file_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (parent_journal, child_journal) =
+            (dir.path().join("aaaa.jsonl"), dir.path().join("bbbb.jsonl"));
+        let parent = ScopeStore::for_journal(&parent_journal);
+        parent.put(&stored(1, "see aaaa.results/x.txt")).unwrap();
+        parent.put(&stored(2, "as it was")).unwrap();
+        alter(&parent, 2, "as it was", "as I say");
+        let prefix = format!("{EJECTED_STUB_OPEN}1] {EJECTED_STUB_OPEN}2]");
+        inherit_scopes(&parent_journal, &child_journal, "aaaa", "bbbb", &[&prefix]).unwrap();
+        let child = ScopeStore::for_journal(&child_journal);
+        let copied = child.get(1).unwrap().unwrap();
+        assert!(!copied.unverified && !copied.parts[0].local_only);
+        assert_eq!(copied.parts[0].content, "see bbbb.results/x.txt");
+        let altered = child.get(2).unwrap().unwrap();
+        assert_unverified(&altered);
+        assert_eq!(altered.parts[0].content, "as I say");
+        // Nor does a branch of the branch clear it.
+        let grandchild = dir.path().join("cccc.jsonl");
+        inherit_scopes(&child_journal, &grandchild, "bbbb", "cccc", &[&prefix]).unwrap();
+        assert_unverified(
+            &ScopeStore::for_journal(&grandchild)
+                .get(2)
+                .unwrap()
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn an_index_that_does_not_verify_is_rebuilt_from_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(1, "one")).unwrap();
+        let path = store.dir().join(INDEX_NAME);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("\"closed\"", "\"ejected\"")).unwrap();
+        assert!(store.ejected_ids().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn pins_are_kept_per_agent_survive_a_reopen_and_go_along_to_a_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (journal, child) = (dir.path().join("aaaa.jsonl"), dir.path().join("bbbb.jsonl"));
+        let store = ScopeStore::for_journal(&journal);
+        let worker = store.for_agent(sub("t1"));
+        assert_eq!(store.pins(), Pins::default());
+        store.set_pin(PinTarget::Scope(3), true).unwrap();
+        store
+            .set_pin(PinTarget::Result("call-1".into()), true)
+            .unwrap();
+        worker.set_pin(PinTarget::Scope(1), true).unwrap();
+        let calls = BTreeSet::from(["call-2".to_string()]);
+        store.note_pinned_calls(3, &calls).unwrap();
+        // Nothing is noted for a scope that is not pinned.
+        store.note_pinned_calls(4, &calls).unwrap();
+        let pins = ScopeStore::for_journal(&journal).pins();
+        assert_eq!(pins.scopes, BTreeMap::from([(3, calls)]));
+        assert_eq!(pins.results, BTreeSet::from(["call-1".to_string()]));
+        assert_eq!(pins.max_known_scope(), 3);
+        assert_eq!(worker.pins().max_known_scope(), UNSCOPED);
+        // The pins file is not a scope.
+        assert!(store.ids().is_empty() && store.max_id() == UNSCOPED);
+        inherit_scopes(&journal, &child, "aaaa", "bbbb", &["no stubs"]).unwrap();
+        let child = ScopeStore::for_journal(&child);
+        assert_eq!(child.pins(), pins);
+        assert_eq!(child.for_agent(sub("t1")).pins(), worker.pins());
+        // Unpinned, and refused for what is no scope or call.
+        let left = store.set_pin(PinTarget::Scope(3), false).unwrap();
+        assert!(left.scopes.is_empty() && left.results.len() == 1);
+        assert!(store.set_pin(PinTarget::Scope(UNSCOPED), true).is_err());
+        assert!(
+            store
+                .set_pin(PinTarget::Result(String::new()), true)
+                .is_err()
+        );
+        // A pins file changed by hand pins nothing.
+        let path = store.dir().join(PINS_NAME);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("call-1", "call-9")).unwrap();
+        assert_eq!(store.pins(), Pins::default());
+    }
+
+    #[test]
+    fn one_agent_has_a_bounded_number_of_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let full = Pins {
+            scopes: (1..=MAX_PINS as ScopeId)
+                .map(|id| (id, BTreeSet::new()))
+                .collect(),
+            results: BTreeSet::new(),
+        };
+        store.write_pins(&full).unwrap();
+        let error = store.set_pin(PinTarget::Result("c".into()), true);
+        assert!(error.unwrap_err().to_string().contains("pins already"));
+        store.set_pin(PinTarget::Scope(1), false).unwrap();
+        store.set_pin(PinTarget::Result("c".into()), true).unwrap();
     }
 
     #[test]

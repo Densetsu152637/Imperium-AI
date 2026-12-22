@@ -1,10 +1,13 @@
 // The daemon's file methods for the Files panel's browser checks: `files.roots`, `files.read`
 // (text in pages, binary and image kinds, an etag that changes with the content), `files.list`
 // (the folders the set files imply, ignored paths hidden unless `show_ignored`, and extra entries
-// such as links and special files) and `session.files` (quick open). A test sets files with `set`,
+// such as links and special files), `files.locate` and `files.stat` (where a path lies once its links
+// are followed, and whether a file is there) and `session.files` (quick open). A test sets files with `set`,
 // and changes one with `set` again; the reads and listings the app made are in `reads` and `lists`.
 
-import type { FileContent, FileEntry, FileRoot, FilesListParams, FilesListResult, FilesReadParams, SessionFile, SessionFilesParams, SessionFilesResult } from "@imperium/protocol";
+import { posix } from "node:path";
+
+import type { FileContent, FileEntry, FileRoot, FilesListParams, FilesListResult, FilesLocateParams, FilesLocateResult, FilesReadParams, FilesStatParams, FilesStatResult, SessionFile, SessionFilesParams, SessionFilesResult } from "@imperium/protocol";
 
 import { type FakeDaemon, INVALID_PARAMS, RpcFailure } from "./fake-daemon.ts";
 
@@ -29,11 +32,15 @@ export class FakeFiles {
   private readonly ignored = new Set<string>();
   /** Entries that are not set files (links, special files), by the folder that holds them. */
   private readonly extras = new Map<string, FileEntry[]>();
+  /** Links, by full path, with the full path each leads to. */
+  private readonly links = new Map<string, string>();
 
   constructor(daemon: FakeDaemon) {
     daemon.on("files.roots", () => ({ roots: this.roots }));
     daemon.on("files.read", (params) => this.read(params as FilesReadParams));
     daemon.on("files.list", (params) => this.list(params as FilesListParams));
+    daemon.on("files.locate", (params) => this.locate(params as FilesLocateParams));
+    daemon.on("files.stat", (params) => this.stat(params as FilesStatParams));
     daemon.on("session.files", (params) => this.search(params as SessionFilesParams));
   }
 
@@ -54,6 +61,25 @@ export class FakeFiles {
   entry(folder: string, entry: Omit<FileEntry, "size" | "modified_ms">): this {
     this.extras.set(folder, [...(this.extras.get(folder) ?? []), { size: 0, modified_ms: 0, ...entry }]);
     return this;
+  }
+
+  /** Makes `path` a link to the full path `target`. */
+  link(path: string, target: string): this {
+    this.links.set(`${ROOT.path}/${path}`, target);
+    return this;
+  }
+
+  /** As the daemon places a path: judged by where it leads, links followed, not by its spelling. */
+  private locate({ path }: FilesLocateParams): FilesLocateResult {
+    const spelled = posix.resolve(ROOT.path, path);
+    const resolved = this.links.get(spelled) ?? spelled;
+    const inside = (one: string) => one === ROOT.path || one.startsWith(`${ROOT.path}/`);
+    if (!inside(spelled) || !inside(resolved)) throw new RpcFailure(INVALID_PARAMS, `"${path}" is not inside any folder of this session`);
+    return { root: ROOT.index, path: resolved.slice(ROOT.path.length + 1) };
+  }
+
+  private stat({ files }: FilesStatParams): FilesStatResult {
+    return { files: files.map(({ root, path }) => ({ root, path, exists: this.files.has(path) })) };
   }
 
   /** A text file of `size` bytes of numbered lines. */

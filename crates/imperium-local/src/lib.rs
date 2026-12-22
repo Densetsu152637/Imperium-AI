@@ -24,6 +24,7 @@ pub mod monitor;
 pub mod ncm;
 pub mod ncm_runtime;
 pub mod planner;
+pub mod preflight;
 pub mod process;
 pub mod residency;
 pub mod runtime;

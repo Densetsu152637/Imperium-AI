@@ -31,11 +31,12 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use crate::{
-    Backend, Probe, ProbeReason, Run, RunRoot, SandboxError, SandboxSpec,
+    Backend, PROBE_TIME_LIMIT, Probe, ProbeReason, Run, RunRoot, SandboxError, SandboxSpec,
+    output_within,
     paths::{canonical, key, within},
     system_program_folders,
 };
@@ -421,14 +422,12 @@ impl Seatbelt {
             ],
         );
         spec.disk_cap_bytes = 1 << 20;
-        let output = self
-            .command(&spec)
-            .map_err(|error| match error {
-                SandboxError::Unavailable(reason) => reason,
-                error => ProbeReason::Other(error.to_string()),
-            })?
-            .stdin(Stdio::null())
-            .output()
+        let mut command = self.command(&spec).map_err(|error| match error {
+            SandboxError::Unavailable(reason) => reason,
+            error => ProbeReason::Other(error.to_string()),
+        })?;
+        // A probe that hangs has failed, as on Linux.
+        let output = output_within(&mut command, PROBE_TIME_LIMIT)
             .map_err(|error| other("cannot start it", &error))?;
         if output.status.success() {
             return Ok(());

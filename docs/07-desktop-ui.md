@@ -283,6 +283,15 @@ It uses `session.review`, `session.review_hunk`, `session.review_commit`,
 ([review pane](14-projects-and-automation.md#review-pane-implemented)). Sessions outside git say
 why there is nothing to review.
 
+A file a reply names with its line (`src/lib.rs:12`, also with a column or a range, in prose,
+inline code or a Markdown link) opens in the Files panel at that line. Imperium Core resolves the
+path first and judges where it leads: one outside the session's folders does not open, and its
+tooltip says why. A name with no such file stays text. *Open file* on a Review row opens the file at
+its first changed line. A file the session changed says *Changed in this session* in the Files
+panel, and *Show diff* opens the Review panel at it, counted from the session's start. The window's
+`files.*` calls go through the app's own connection (`runtime_user_call`); a window attached to
+another daemon makes them on its own connection, and that daemon decides.
+
 ### Preview and Browser panels (implemented)
 
 Two panels show pages beside the chat. Both are closable and detachable like

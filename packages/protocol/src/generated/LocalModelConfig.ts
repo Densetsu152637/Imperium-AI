@@ -30,7 +30,7 @@ kv_pool_bytes: number,
 /**
  * How it would load on this machine when nothing else is loaded.
  */
-placement: "gpu" | "partial" | "cpu" | "none", loaded: boolean, 
+placement: "gpu" | "gpu (experts in RAM)" | "partial" | "cpu" | "none", loaded: boolean, 
 /**
  * Loaded with other settings: the new ones apply once no session is using it.
  */

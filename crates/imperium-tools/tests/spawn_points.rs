@@ -54,27 +54,15 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "confine/linux.rs",
-        ".output()",
-        1,
-        "run_probe: the availability probe runs `bwrap -- /usr/bin/true` with an empty environment and no workspace; it is reached only from confine::available, which no workspace path calls yet",
-    ),
-    (
-        "confine/linux.rs",
         "Command::new(",
         1,
-        "run_probe, as above",
-    ),
-    (
-        "confine/macos.rs",
-        ".output()",
-        1,
-        "run_probe: the availability probe runs `sandbox-exec` on `/usr/bin/true` under a deny-network profile with an empty environment and no workspace; reached only from confine::available",
+        "run_probe: the availability probe runs `bwrap -- /usr/bin/true` (imperium_sandbox::output_within, which stops it after ten seconds) with an empty environment and no workspace; it is reached only from confine::available, which no workspace path calls yet",
     ),
     (
         "confine/macos.rs",
         "Command::new(",
         1,
-        "run_probe, as above",
+        "run_probe: the availability probe runs `sandbox-exec` on `/usr/bin/true` (through output_within, as above) under a deny-network profile with an empty environment and no workspace; reached only from confine::available",
     ),
     (
         "confine/mod.rs",
@@ -84,17 +72,18 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "os_probe.rs",
-        ".output()",
+        "Command::new(",
         2,
-        "probe (Linux, macOS; one per OS): the default tier's probe runs the sandbox program at its fixed path (`bwrap ... true`, `sandbox-exec ... /usr/bin/true`) with an empty environment in `/` and no workspace; reached only from probe_os_tier, which the daemon calls once at start before any session",
+        "probe (Linux, macOS; one per OS): the default tier's probe runs the sandbox program at its fixed path (`bwrap ... true`, `sandbox-exec ... /usr/bin/true`), through output_within as above, with an empty environment in `/` and no workspace; reached only from probe_os_tier, which the daemon calls once at start before any session",
     ),
-    ("os_probe.rs", "Command::new(", 2, "probe, as above"),
     (
         "exec.rs",
         "Command::new(",
         4,
         "shell(): builds `cmd /C` or `sh -c` for a tier or a daemon helper; tool calls reach it \
-         only through Sandbox::workspace_command, which checks the flag. program(): an argument \
+         only through Sandbox::workspace_command, which checks the flag. The default tier's \
+         Landlock probe (sandbox_landlock::probe) runs `sh -c true` with it, confined and with no \
+         workspace, once at the daemon's start. program(): an argument \
          list with no shell, called only by the daemon's hook runner (imperium-extensions \
          hooks.rs) for a hook the user configured or approved; no tool call reaches it",
     ),

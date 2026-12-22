@@ -6,7 +6,9 @@
 # agent (pkttyagent, answered by drive.py through a terminal) for a throwaway password given to the
 # runner's own user. Then drive.py runs the release daemon and the release desktop app (through
 # tauri-driver, WebKit's WebDriver) and approves plugins through the app's native dialog, which it
-# answers through the accessibility bus. Run after build.sh. Logs go to $E2E_LOGS.
+# answers through the accessibility bus. panes.py then runs the terminal and Files panes on the same
+# display, with a mod frame and a Preview page that try to open a terminal. Run after build.sh. Logs
+# go to $E2E_LOGS.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -58,3 +60,7 @@ export E2E_ACTION_FILE="$action_file" E2E_INSTALLED_ACTION="$installed_action"
 export GNOME_ACCESSIBILITY=1
 unset NO_AT_BRIDGE
 dbus-run-session -- /usr/bin/python3 "$root/scripts/ci/presence-e2e/drive.py"
+# The live run (presence-live.yml) covers the official marketplace only.
+if [ "${E2E_LIVE:-}" != 1 ]; then
+  dbus-run-session -- /usr/bin/python3 "$root/scripts/ci/presence-e2e/panes.py"
+fi

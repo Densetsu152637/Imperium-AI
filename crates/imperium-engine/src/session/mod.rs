@@ -1,5 +1,6 @@
 mod emitter;
 mod handle;
+mod pins;
 mod run;
 mod shared;
 #[cfg(test)]

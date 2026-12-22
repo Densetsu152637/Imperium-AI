@@ -66,6 +66,34 @@ pub struct RuntimeCheck {
     pub summary: String,
 }
 
+/// The most models named in a check's problem.
+const MODELS_NAMED: usize = 3;
+
+impl RuntimeCheck {
+    /// This check of a server that runs, with the models it is too old for, each an id and its
+    /// problem ([`crate::preflight::Need::problem`]). A problem of the server itself comes first.
+    pub fn with_unsupported(mut self, models: &[(String, String)]) -> Self {
+        if !self.runs || self.problem.is_some() || models.is_empty() {
+            return self;
+        }
+        let named: Vec<String> = models
+            .iter()
+            .take(MODELS_NAMED)
+            .map(|(id, problem)| format!("{id} {problem}"))
+            .collect();
+        let more = match models.len().saturating_sub(MODELS_NAMED) {
+            0 => String::new(),
+            more => format!("; and {more} more"),
+        };
+        self.problem = Some(format!(
+            "This llama.cpp is too old for {} of your models: {}{more}.",
+            models.len(),
+            named.join("; ")
+        ));
+        self
+    }
+}
+
 /// Runs `server --version` and `server --list-devices`.
 pub async fn probe(server: &Path) -> ProbeOutcome {
     if !server.is_file() {
@@ -121,6 +149,23 @@ async fn run(server: &Path, arg: &str) -> Result<(Option<i32>, String), ProbeOut
             Ok((output.status.code(), text))
         }
     }
+}
+
+/// The llama.cpp build number `server --version` reports; `None` when it does not run or names
+/// none.
+pub async fn installed_build(server: &Path) -> Option<u64> {
+    let (code, text) = run(server, "--version").await.ok()?;
+    (code == Some(0))
+        .then(|| crate::runtime::build_number(version_line(&text).as_deref()))
+        .flatten()
+}
+
+/// The `version: ...` line of `--version` output.
+fn version_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("version"))
+        .map(str::to_string)
 }
 
 /// Probes `server` and explains the outcome against `hardware`.
@@ -326,11 +371,7 @@ pub fn explain(
     if let Some(problem) = bad_exit_problem(*code, version, cuda_build) {
         return failed(problem);
     }
-    let version_line = version
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("version"))
-        .map(str::to_string);
+    let version_line = version_line(version);
     let Some(devices_text) = devices else {
         return RuntimeCheck {
             runs: true,
@@ -466,6 +507,26 @@ mod tests {
         assert_eq!(verdict.problem, None);
         assert_eq!(verdict.version.as_deref(), Some("version: 6000 (58670d1)"));
         assert!(verdict.summary.contains("CUDA0"), "{}", verdict.summary);
+    }
+
+    #[test]
+    fn models_the_build_is_too_old_for_are_its_problem_with_the_remedy() {
+        let need = "needs llama.cpp b12969 (commit 74e7f4465) or newer with the qwen4 tokenizer; \
+                    run `imperium runtime update`";
+        let models = |count: usize| -> Vec<(String, String)> {
+            (0..count).map(|n| (format!("m{n}"), need.into())).collect()
+        };
+        let ready = check(&ran(0, Some(LIST)), true, true);
+        assert_eq!(ready.clone().with_unsupported(&[]), ready);
+        let problem = ready.clone().with_unsupported(&models(1)).problem.unwrap();
+        assert!(problem.contains("m0 needs llama.cpp b12969"), "{problem}");
+        assert!(problem.contains("imperium runtime update"), "{problem}");
+        let problem = ready.with_unsupported(&models(5)).problem.unwrap();
+        assert!(problem.contains("5 of your models"), "{problem}");
+        assert!(problem.ends_with("; and 2 more."), "{problem}");
+        // The server's own problem is told first.
+        let blind = check(&ran(0, Some("Available devices:\n")), true, true);
+        assert_eq!(blind.clone().with_unsupported(&models(1)), blind);
     }
 
     #[test]

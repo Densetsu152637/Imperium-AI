@@ -99,12 +99,12 @@ pub(crate) fn env_args(profile: &Profile, program: &Path, args: &[OsString]) -> 
 pub(crate) fn run_probe(sandbox_exec: &Path) -> Result<(), String> {
     // The import too, so a system without it is unavailable rather than failing each launch.
     let profile = format!("(version 1)(allow default)(deny network*){DYLD_SUPPORT}");
-    let output = std::process::Command::new(sandbox_exec)
+    let mut command = std::process::Command::new(sandbox_exec);
+    command
         .args(["-p", profile.as_str(), "/usr/bin/true"])
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("{} could not be started: {error}", sandbox_exec.display()))?;
+        .env_clear();
+    let output = imperium_sandbox::output_within(&mut command, imperium_sandbox::PROBE_TIME_LIMIT)
+        .map_err(|error| format!("{} could not be run: {error}", sandbox_exec.display()))?;
     if output.status.success() {
         return Ok(());
     }

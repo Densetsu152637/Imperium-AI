@@ -254,6 +254,54 @@ fn sweep_stale_temp_folders() {
     }
 }
 
+/// Runs `true` under `plan`'s ruleset, for at most `limit`; why it could not be, if so. A kernel
+/// that lacks Landlock or a right the plan depends on, a ruleset the child could not apply and a
+/// probe that hangs are all failures.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe(plan: &Plan<'_>, limit: std::time::Duration) -> Result<(), String> {
+    let temp = make_temp_folder()
+        .map_err(|error| format!("cannot make a command's temporary folder: {error}"))?;
+    let result = probe_with(plan, &temp, limit);
+    let _ = std::fs::remove_dir_all(&temp);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn probe_with(plan: &Plan<'_>, temp: &Path, limit: std::time::Duration) -> Result<(), String> {
+    let ruleset = confinement(plan, temp)
+        .ruleset()
+        .map_err(|error| error.to_string())?;
+    let mut process = crate::exec::shell("true");
+    let process = process.as_std_mut();
+    process
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(plan.cwd);
+    imperium_ipc::confine_before_exec(process, ruleset);
+    let output = imperium_sandbox::output_within(process, limit).map_err(|error| {
+        if error.raw_os_error() == Some(imperium_ipc::LANDLOCK_NOT_ENFORCED) {
+            "Landlock did not enforce the ruleset on this kernel".to_owned()
+        } else {
+            error.to_string()
+        }
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(if error.is_empty() {
+        output.status.to_string()
+    } else {
+        error
+    })
+}
+
+/// Landlock is a Linux kernel feature.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn probe(_plan: &Plan<'_>, _limit: std::time::Duration) -> Result<(), String> {
+    Err("Landlock needs Linux".to_owned())
+}
+
 /// The process that runs `command` in `plan.cwd` under a Landlock ruleset built from `plan`
 /// (the tests' entry; commands start through [`confined_command`]).
 #[cfg(all(target_os = "linux", test))]
@@ -712,6 +760,37 @@ mod tests {
             );
             assert!(error.contains("isolation.tier = \"policy\""), "{error}");
             assert!(!world.workspace.join("ran").exists());
+        }
+
+        /// The probe says yes exactly where a command with the same plan can be built, and gives a
+        /// reason, not a panic or a yes, where this kernel cannot enforce the plan.
+        #[test]
+        fn the_probe_agrees_with_what_a_command_gets() {
+            let limit = imperium_sandbox::PROBE_TIME_LIMIT;
+            for (network, sockets) in [
+                (true, Vec::new()),
+                (false, Vec::new()),
+                (true, vec![PathBuf::from("/tmp/.X11-unix")]),
+            ] {
+                let plan = Plan {
+                    cwd: Path::new("/"),
+                    writable: &[],
+                    readable: &[],
+                    hidden: &[],
+                    home: None,
+                    network,
+                    sockets: &sockets,
+                };
+                let probed = probe(&plan, limit);
+                match command(&plan, "true") {
+                    Ok(_) => assert_eq!(probed, Ok(())),
+                    Err(error) => {
+                        // Only the session sockets need more than the kernels CI requires.
+                        assert!(!landlock_required() || !sockets.is_empty(), "{error}");
+                        assert!(probed.is_err_and(|reason| !reason.is_empty()), "{error}");
+                    }
+                }
+            }
         }
 
         #[tokio::test]

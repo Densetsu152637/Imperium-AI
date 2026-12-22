@@ -191,6 +191,38 @@ async fn on_windows_a_fresh_configuration_runs_in_policy_with_one_notice() {
     }
 }
 
+/// Every OS: with the Landlock backend chosen and the tier unset, Landlock is probed rather than
+/// bubblewrap; where it does not work the default is `policy` with the reason in the notice.
+#[tokio::test]
+async fn the_landlock_backend_is_probed_in_place_of_bubblewrap() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "[isolation]\nos_backend = \"landlock\"");
+    state.resolve_isolation_default(|| panic!("bubblewrap is not probed for the Landlock backend"));
+    let mut connection = connect(&state);
+    let created = create(&mut connection, project.path());
+    let isolation = created["isolation"].as_str().unwrap();
+    match state.isolation_fallback() {
+        None => {
+            assert_eq!(std::env::consts::OS, "linux", "Landlock needs Linux");
+            assert_eq!(state.settings().isolation.tier, "os");
+            assert!(isolation.contains("Landlock"), "{created}");
+        }
+        Some(reason) => {
+            assert!(
+                matches!(
+                    reason,
+                    imperium_tools::OsTierUnavailable::LandlockUnavailable(_)
+                ),
+                "{reason:?}"
+            );
+            assert_eq!(state.settings().isolation.tier, "policy");
+            assert!(isolation.starts_with("tier 0"), "{created}");
+            assert_eq!(created["isolation_notice"], reason.notice());
+        }
+    }
+}
+
 /// Every OS: `isolation.tier = "policy"` set by the user is kept, nothing is probed, and no
 /// notice is shown.
 #[tokio::test]
