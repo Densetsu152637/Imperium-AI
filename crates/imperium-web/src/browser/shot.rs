@@ -4,7 +4,8 @@
 //! - **Secrets are black before the image leaves the browser.** What a read masks (credential
 //!   fields, card numbers, keys; [`page_model::Hidden`]) and every embedded frame are measured
 //!   before and after the picture is taken, painted over in the picture at its full size, and
-//!   only then is it scaled. If the page changes which nodes those are, the picture is thrown
+//!   only then is it scaled. A pseudo-element that draws a secret is measured by the browser, as
+//!   no script can; without a box for it there is no picture. If the page changes which nodes those are, the picture is thrown
 //!   away and taken again; if it keeps changing, there is no picture.
 //! - **An image fits what models take**: at most [`MAX_SIDE`] a side, [`MAX_PIXELS`] in all and
 //!   [`MAX_TOOL_IMAGE_CHARS`] of base64, so no provider scales it again.
@@ -22,7 +23,7 @@ use imperium_api::{MAX_TOOL_IMAGE_CHARS, ToolContext, ToolEvent, ToolImage};
 use serde_json::{Value, json};
 
 use super::Browser;
-use super::page_model::{self, Hidden};
+use super::page_model::{self, Hidden, Reach};
 
 /// The longest side of an image, in pixels: above it Anthropic scales an image down itself, and
 /// a coordinate the model reads would no longer be one of ours.
@@ -122,10 +123,43 @@ fn covering(before: &[Rect], after: &[Rect]) -> Vec<Rect> {
         .collect()
 }
 
+/// The box around `quads` (a `DOM.getContentQuads` reply); `None` unless it has an area.
+fn quads_box(quads: &Value) -> Option<Rect> {
+    let mut boxes = Vec::new();
+    for quad in quads["quads"].as_array()? {
+        let [x1, y1, x2, y2, x3, y3, x4, y4] = numbers::<8>(quad)?;
+        boxes.push([
+            x1.min(x2).min(x3).min(x4),
+            y1.min(y2).min(y3).min(y4),
+            x1.max(x2).max(x3).max(x4),
+            y1.max(y2).max(y3).max(y4),
+        ]);
+    }
+    hull(&boxes, &[]).filter(|[left, top, right, bottom]| right > left && bottom > top)
+}
+
+/// What a pseudo-element draws in: its box, and as far past it as either snapshot says on a page
+/// whose root element is `root` CSS pixels wide. `None` when that is not known.
+fn reaching(own: Rect, reaches: [Option<Reach>; 2], root: f64) -> Option<Rect> {
+    let [first, second] = reaches;
+    let (first, second) = (first?, second?);
+    let past = |side: usize| first[side].max(second[side]) * root;
+    (root > 0.0).then(|| {
+        [
+            own[0] - past(0),
+            own[1] - past(1),
+            own[2] + past(2),
+            own[3] + past(3),
+        ]
+    })
+}
+
 /// Where the nodes to hide are, by node, and the window they were measured in.
 #[derive(Debug, Clone, PartialEq)]
 struct Measured {
     window: Window,
+    /// How wide the page's root element is, in CSS pixels.
+    root: f64,
     boxes: Vec<Vec<Rect>>,
 }
 
@@ -191,8 +225,8 @@ impl Browser {
             }
         }
         Err(
-            "the page kept changing while its picture was taken, so what has to be hidden in it \
-             (passwords, card numbers) could not be placed; wait for it to settle, or read it \
+            "what has to be hidden in the page's picture (passwords, card numbers) could not be \
+             placed: the page kept changing, or its styles draw a number without a box; wait for it to settle, or read it \
              with browser_read_page"
                 .into(),
         )
@@ -207,6 +241,9 @@ impl Browser {
         let Some(before) = self.measure(&objects).await? else {
             return Ok(None);
         };
+        let Some(generated_before) = self.measure_generated(&page.hidden).await? else {
+            return Ok(None);
+        };
         let picture = self
             .call(
                 "Page.captureScreenshot",
@@ -216,20 +253,45 @@ impl Browser {
         let Some(after) = self.measure(&objects).await? else {
             return Ok(None);
         };
+        let Some(generated_after) = self.measure_generated(&page.hidden).await? else {
+            return Ok(None);
+        };
         let later = self.capture().await?;
         if later.document != page.document
             || before.window != after.window
             || !later.hidden.secrets.is_subset(&page.hidden.secrets)
             || !later.hidden.frames.is_subset(&page.hidden.frames)
+            || later
+                .hidden
+                .generated
+                .keys()
+                .any(|id| !page.hidden.generated.contains_key(id))
         {
             return Ok(None);
         }
-        let boxes: Vec<Rect> = before
+        let mut generated = Vec::with_capacity(page.hidden.generated.len());
+        let measured = generated_before.into_iter().zip(generated_after);
+        for ((id, reach), (first, second)) in page.hidden.generated.iter().zip(measured) {
+            let reaches = [
+                *reach,
+                later.hidden.generated.get(id).copied().unwrap_or(*reach),
+            ];
+            let root = before.root.max(after.root);
+            let place = |own| {
+                reaching(own, reaches, root).ok_or(
+                    "text the page's styles draw has to be hidden in the picture and could not \
+                     be measured; read the page with browser_read_page",
+                )
+            };
+            generated.push(covering(&[place(first)?], &[place(second)?]));
+        }
+        let mut boxes: Vec<Rect> = before
             .boxes
             .iter()
             .zip(&after.boxes)
             .flat_map(|(before, after)| covering(before, after))
             .collect();
+        boxes.extend(generated.iter().flatten());
         let window = before.window;
         let scale = window.scale();
         let whole = [0.0, 0.0, window.width * scale, window.height * scale];
@@ -272,7 +334,7 @@ impl Browser {
             tab: self.active_tab(),
             url: page.url,
             title: page.title,
-            secrets: secrets.iter().any(shown),
+            secrets: secrets.iter().chain(&generated).any(shown),
             frames: frames.iter().filter(|node| shown(node)).count(),
         }))
     }
@@ -280,7 +342,7 @@ impl Browser {
     /// The nodes to hide as objects of the isolated world: the secrets, then the frames. `None`
     /// when one is gone already.
     async fn objects(&mut self, hidden: &Hidden) -> Result<Option<Objects>, String> {
-        let count = hidden.secrets.len() + hidden.frames.len();
+        let count = hidden.secrets.len() + hidden.generated.len() + hidden.frames.len();
         if count > MAX_HIDDEN {
             return Err(format!(
                 "the page has {count} fields, numbers and frames that must not be in a picture, \
@@ -348,6 +410,22 @@ impl Browser {
         measured(&reply["result"]["value"], objects.handles.len()).map(Some)
     }
 
+    /// Where the pseudo-elements of `hidden` are now, in its order. `None` when one is gone or
+    /// has no box.
+    async fn measure_generated(&mut self, hidden: &Hidden) -> Result<Option<Vec<Rect>>, String> {
+        let mut boxes = Vec::with_capacity(hidden.generated.len());
+        for backend in hidden.generated.keys() {
+            let quads = self
+                .call("DOM.getContentQuads", json!({"backendNodeId": backend}))
+                .await;
+            let Some(own) = quads.ok().as_ref().and_then(quads_box) else {
+                return Ok(None);
+            };
+            boxes.push(own);
+        }
+        Ok(Some(boxes))
+    }
+
     /// The picture with `boxes` (CSS pixels) black, cut to `source` (CSS pixels) and scaled to
     /// `size`, as base64 JPEG.
     async fn render(
@@ -385,7 +463,7 @@ struct Objects {
     handles: Vec<Value>,
 }
 
-/// The nodes of `hidden` in the order they are measured.
+/// The nodes of `hidden` a script can measure, in the order it does.
 fn all(hidden: &Hidden) -> impl Iterator<Item = i64> + '_ {
     let ids = |set: &'_ BTreeSet<i64>| set.iter().copied().collect::<Vec<_>>();
     ids(&hidden.secrets).into_iter().chain(ids(&hidden.frames))
@@ -401,8 +479,12 @@ fn measured(value: &Value, count: usize) -> Result<Measured, String> {
             .map(|node| node.as_array()?.iter().map(numbers::<4>).collect())
             .collect()
     });
-    match boxes {
-        Some(boxes) if boxes.len() == count => Ok(Measured { window, boxes }),
+    match (boxes, value["root"].as_f64()) {
+        (Some(boxes), Some(root)) if boxes.len() == count => Ok(Measured {
+            window,
+            root,
+            boxes,
+        }),
         _ => Err("the fields to hide in the picture could not be measured".into()),
     }
 }
@@ -426,7 +508,8 @@ const MEASURE: &str = "function (...nodes) {
     return found;
   });
   const zoom = visualViewport ? visualViewport.scale : 1;
-  return { window: [innerWidth, innerHeight, zoom], boxes };
+  const root = document.documentElement.getBoundingClientRect().width;
+  return { window: [innerWidth, innerHeight, zoom], root, boxes };
 }";
 
 /// Paints the boxes black at the picture's own size, then cuts and scales it. Fails (throws) when
@@ -580,12 +663,37 @@ mod tests {
 
     #[test]
     fn a_measurement_that_misses_a_node_or_a_number_fails() {
-        let reply = |boxes: Value| json!({"window": [800, 600, 1], "boxes": boxes});
+        let reply = |boxes: Value| json!({"window": [800, 600, 1], "root": 800, "boxes": boxes});
         assert!(measured(&reply(json!([[[1, 2, 3, 4]], []])), 2).is_ok());
         assert!(measured(&reply(json!([[[1, 2, 3, 4]]])), 2).is_err());
         assert!(measured(&reply(json!([[[1, 2, 3]], []])), 2).is_err());
         assert!(measured(&reply(json!([[[1, 2, 3, null]], []])), 2).is_err());
-        let zoomed = json!({"window": [800, 600, 2], "boxes": []});
+        assert!(measured(&json!({"window": [800, 600, 1], "boxes": []}), 0).is_err());
+        let zoomed = json!({"window": [800, 600, 2], "root": 800, "boxes": []});
         assert!(measured(&zoomed, 0).unwrap_err().contains("pinch-zoomed"));
+    }
+
+    #[test]
+    fn a_pseudo_element_without_a_box_or_a_known_reach_has_no_place() {
+        let quads = json!({"quads": [
+            [10, 10, 30, 10, 30, 20, 10, 20], [5, 20, 15, 20, 15, 30, 5, 30]
+        ]});
+        assert_eq!(quads_box(&quads), Some([5.0, 10.0, 30.0, 30.0]));
+        for none in [
+            json!({}),
+            json!({"quads": []}),
+            json!({"quads": [[1, 1, 1, 1, 1, 1, 1, 1]]}),
+            json!({"quads": [[1, 2, 3]]}),
+        ] {
+            assert_eq!(quads_box(&none), None, "{none}");
+        }
+        let own = [10.0, 10.0, 20.0, 20.0];
+        let (near, far) = (Some([0.0, 0.0, 0.1, 0.0]), Some([0.01, 0.0, 0.2, 0.0]));
+        assert_eq!(
+            reaching(own, [near, far], 1000.0),
+            Some([0.0, 10.0, 220.0, 20.0])
+        );
+        assert_eq!(reaching(own, [near, None], 1000.0), None);
+        assert_eq!(reaching(own, [near, far], 0.0), None);
     }
 }

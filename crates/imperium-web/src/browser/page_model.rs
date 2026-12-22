@@ -25,7 +25,7 @@ use crate::tabs::one_line;
 
 mod secrets;
 
-pub(crate) use secrets::Hidden;
+pub(crate) use secrets::{Hidden, Reach};
 
 /// The most characters a tree or a page's text returns.
 pub(crate) const MAX_OUTPUT: usize = 50_000;

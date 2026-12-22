@@ -200,15 +200,27 @@ async fn secrets_and_frames_are_black_in_the_pixels() {
         };
         let (text, images) = look(&tools, "browser_screenshot", json!({})).await.unwrap();
         let at = format!("{width} by {height} at {density}\n{text}");
-        let ids = ["password", "card", "saved", "split", "pay", "name"];
+        // The `-drawn` ones are empty boxes where a pseudo-element of another element draws.
+        let ids = [
+            "password",
+            "card",
+            "saved",
+            "split",
+            "pay",
+            "flex",
+            "tip-drawn",
+            "boxless-drawn",
+            "badge-drawn",
+        ];
         let found = brightest(&tools, &images[0], &ids).await;
-        for (id, most) in ids.iter().zip(&found).take(5) {
+        for (id, most) in ids.iter().zip(&found) {
             assert!(*most <= 8.0, "#{id} shows up to {most}, {at}");
         }
-        assert!(found[5] > 200.0, "an ordinary field stays visible, {at}");
+        let plain = brightest(&tools, &images[0], &["name"]).await;
+        assert!(plain[0] > 200.0, "an ordinary field stays visible, {at}");
         assert!(text.contains("card numbers are blacked out"), "{at}");
         assert!(text.contains("1 embedded frame is blacked out"), "{at}");
-        for secret in ["hunter2", "4111", "5500", "4012"] {
+        for secret in ["hunter2", "4111", "5500", "4012", "5105", "6011", "3782"] {
             assert!(!text.contains(secret), "{at}");
         }
     }

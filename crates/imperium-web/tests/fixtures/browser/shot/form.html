@@ -15,6 +15,24 @@
   #pay { left: 40px; top: 440px; }
   #name { left: 540px; top: 40px; }
   #target { right: 60px; bottom: 50px; width: 40px; height: 30px; border: 0; background: #f00; }
+  /* A number in the pieces of a flex box: each is a block of its own. */
+  #flex { display: flex; gap: 8px; left: 540px; top: 240px; width: 420px; height: 70px; border: 0;
+    background: #ffd; font: inherit; }
+  /* Numbers that styles draw: away from their element and wider than their own box, for an
+     element that has no box, and in a flex box. Each .drawn box is where one of them is. */
+  .drawn { width: 280px; height: 70px; }
+  #tip { left: 540px; top: 340px; }
+  #tip::after { content: attr(data-full); position: absolute; left: 160px; top: 0; width: 40px;
+    height: 70px; line-height: 70px; white-space: nowrap; }
+  #tip-drawn { left: 700px; top: 340px; }
+  #boxless { display: contents; }
+  #boxless::after { content: "6011 1111 1111 1117"; position: absolute; left: 540px; top: 440px;
+    width: 420px; height: 70px; background: #ffd; }
+  #boxless-drawn { left: 540px; top: 440px; }
+  #badge { left: 540px; top: 540px; }
+  #badge::before { content: "3782 822463 10005"; display: flex; width: 420px; height: 70px;
+    background: #ffd; }
+  #badge-drawn { left: 540px; top: 540px; }
   #count { left: 540px; top: 140px; }
 </style>
 </head>
@@ -26,6 +44,13 @@
 <p id="split"><span>4012</span> <span>8888</span> <span>8888</span> <span>1881</span></p>
 <iframe id="pay" title="Payment" srcdoc="<body style='background:#ffd'>4000 0000 0000 0002</body>"></iframe>
 <input id="name" value="Ada Lovelace">
+<button id="flex"><span>4111</span><span>1111</span><span>1111</span><span>1111</span></button>
+<div id="tip" data-full="5105 1051 0510 5100">Card 5100</div>
+<div id="boxless"></div>
+<div id="badge"></div>
+<div id="tip-drawn" class="drawn"></div>
+<div id="boxless-drawn" class="drawn"></div>
+<div id="badge-drawn" class="drawn"></div>
 <p id="count">clicks=0</p>
 <button id="target" aria-label="Target"></button>
 <script>
