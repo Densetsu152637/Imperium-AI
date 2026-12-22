@@ -1,10 +1,11 @@
 // The first-run path to a usable model, shown while none is set up (the new-session composer and
 // the model dialog's Local models page when nothing is set up): add a folder of models already on disk, download one
 // from Hugging Face, or connect a hosted API endpoint. Nothing here needs a config file edit or a
-// daemon restart.
+// daemon restart. An action that cannot run yet says why in words under its button (docs/22: a
+// disabled control shows its reason as visible text).
 
 import { Cloud, Download, FolderPlus, type LucideIcon } from "lucide-react";
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent } from "react";
 
 import type { LocalModelListResult, ModelAddEndpointResult } from "@imperium/protocol";
 
@@ -16,6 +17,12 @@ import { pickFolder } from "../daemon/connection";
 import { callAsUser } from "../daemon/userCall";
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** Why an action that needs the daemon, and maybe local models, cannot run now; null when it can. */
+function blockedReason(connected: boolean, localOff: boolean): string | null {
+  if (!connected) return "Imperium Core is not connected";
+  return localOff ? "Turn on local models first" : null;
+}
 
 /** Picks a folder and adds it to the model folders; resolves to the new listing, or null. */
 export async function addModelFolder(client: DaemonClient): Promise<LocalModelListResult | null> {
@@ -79,30 +86,31 @@ export function ModelSetup({
         </>
       )}
       <div className="setup-actions">
-        <SetupCard icon={FolderPlus} title="Add a model folder" body="GGUF files, LM Studio or Hugging Face cache folders on this computer">
-          <button className="setup-action" onClick={addFolder} disabled={!client || busy || localOff} title={localOff ? "Turn on local models first" : undefined}>
-            Add folder
-          </button>
-        </SetupCard>
-        <SetupCard icon={Download} title="Download from Hugging Face" body="Pick a quantisation that fits this machine">
-          <button className="setup-action" onClick={onDownload} disabled={!client || localOff} title={localOff ? "Turn on local models first" : undefined}>
-            Download
-          </button>
-        </SetupCard>
+        <SetupCard
+          icon={FolderPlus}
+          title="Add a model folder"
+          body="GGUF files, LM Studio or Hugging Face cache folders on this computer"
+          action="Add folder"
+          onAction={addFolder}
+          reason={blockedReason(client !== null, localOff) ?? (busy ? "A folder is being added" : null)}
+        />
+        <SetupCard
+          icon={Download}
+          title="Download from Hugging Face"
+          body="Pick a quantisation that fits this machine"
+          action="Download"
+          onAction={onDownload}
+          reason={blockedReason(client !== null, localOff)}
+        />
         <SetupCard
           icon={Cloud}
           title="Connect an API endpoint"
           body="OpenRouter, OpenAI, a server on your network — anything OpenAI-compatible"
-        >
-          <button
-            className="setup-action"
-            onClick={() => setEndpointOpen((open) => !open)}
-            aria-expanded={endpointOpen}
-            disabled={!client}
-          >
-            Connect
-          </button>
-        </SetupCard>
+          action="Connect"
+          onAction={() => setEndpointOpen((open) => !open)}
+          expanded={endpointOpen}
+          reason={blockedReason(client !== null, false)}
+        />
       </div>
       {busy && (
         <p className="muted setup-status" role="status">
@@ -133,9 +141,32 @@ export function ModelSetup({
   );
 }
 
-/** One of the three choices: an icon, what it does, and one large action. */
-function SetupCard({ icon: Icon, title, body, children }: { icon: LucideIcon; title: string; body: string; children: ReactNode }) {
+/**
+ * One of the three choices: an icon, what it does, and one large action. While the action cannot
+ * run it is disabled and `reason` says why under it, as the button's description too.
+ */
+function SetupCard({
+  icon: Icon,
+  title,
+  body,
+  action,
+  onAction,
+  reason,
+  expanded,
+}: {
+  icon: LucideIcon;
+  title: string;
+  body: string;
+  /** The button's label. */
+  action: string;
+  onAction: () => void;
+  /** Why the action cannot run now; null when it can. */
+  reason: string | null;
+  /** For an action that opens a form below the cards: whether it shows. */
+  expanded?: boolean;
+}) {
   const titleId = useId();
+  const reasonId = useId();
   return (
     <div className="card setup-card" role="group" aria-labelledby={titleId}>
       <Icon className="setup-icon" aria-hidden="true" />
@@ -143,7 +174,21 @@ function SetupCard({ icon: Icon, title, body, children }: { icon: LucideIcon; ti
         <strong id={titleId}>{title}</strong>
         <span className="muted">{body}</span>
       </div>
-      {children}
+      <button
+        type="button"
+        className="setup-action"
+        onClick={onAction}
+        aria-expanded={expanded}
+        disabled={reason !== null}
+        aria-describedby={reason === null ? undefined : reasonId}
+      >
+        {action}
+      </button>
+      {reason !== null && (
+        <span id={reasonId} className="setup-reason muted">
+          {reason}
+        </span>
+      )}
     </div>
   );
 }
@@ -155,6 +200,8 @@ function EndpointForm({ client, onAdded }: { client: DaemonClient; onAdded: (res
   const [model, setModel] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const missing = !id.trim() || !baseUrl.trim();
+  const missingId = useId();
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -207,8 +254,13 @@ function EndpointForm({ client, onAdded }: { client: DaemonClient; onAdded: (res
       </Field>
       <p className="muted">With a model, it becomes the default for new sessions.</p>
       {error && <Notice tone="danger">{error}</Notice>}
-      <button type="submit" className="primary" disabled={busy || !id.trim() || !baseUrl.trim()}>
-        Connect
+      {missing && (
+        <p className="muted" id={missingId}>
+          Enter a name and a base URL to connect.
+        </p>
+      )}
+      <button type="submit" className="primary" disabled={busy || missing} aria-describedby={missing ? missingId : undefined}>
+        {busy ? "Connecting…" : "Connect"}
       </button>
     </form>
   );

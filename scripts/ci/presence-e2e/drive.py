@@ -918,7 +918,7 @@ def main() -> None:
                 if plugin_list().get("uix") == ("on", "counted"):
                     break
                 time.sleep(0.5)
-            check(plugin_list().get("uix") == ("on", "counted"), f"on again: {plugin_list()}")
+            check(plugin_list().get("uix") == ("on", "counted"), f"on again: {plugin_list()}; window: {driver.page()}")
 
             # Update: the marketplace changes the hook; the trust view shows the new command, and
             # updating without approving leaves it withheld until it is approved again.

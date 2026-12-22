@@ -139,7 +139,15 @@ export function trustActions(s: PluginsState, { act, reloadAfter }: PluginsRunne
 
 /** Turning plugins on and off, uninstalling and undoing, saving secrets, and choosing the scope. */
 export function installedActions(s: PluginsState, { act, reloadAfter, applyReloaded }: PluginsRunner) {
-  const { api, scope, scopeEnv, setInstalled, setTold, setError, setScope } = s;
+  const { api, claimList, scope, scopeEnv, setInstalled, setTold, setError, setScope } = s;
+  /** Shows the list an action read, unless a newer request (a scope change, say) has been made since. */
+  const showList = () => {
+    const newest = claimList();
+    return (list: Parameters<typeof setInstalled>[0]) => {
+      if (newest()) setInstalled(list);
+    };
+  };
+
   const toggle = (plugin: InstalledPlugin, enabled: boolean) =>
     act(
       plugin.name,
@@ -147,19 +155,21 @@ export function installedActions(s: PluginsState, { act, reloadAfter, applyReloa
         await api!.setEnabled(plugin.name, enabled, scopeEnv(scope));
         return api!.installed(scopeEnv(scope));
       },
-      setInstalled,
+      showList(),
     );
 
-  const uninstall = (plugin: InstalledPlugin, deleteSecrets: boolean) =>
-    act(
+  const uninstall = (plugin: InstalledPlugin, deleteSecrets: boolean) => {
+    const show = showList();
+    return act(
       plugin.name,
       () => uninstallSequence(api!, plugin.name, deleteSecrets, scopeEnv(scope)),
       (result) => {
-        setInstalled(result.installed);
+        show(result.installed);
         setTold({ tone: "info", text: `Uninstalled ${result.name}.`, undo: result.changeId });
         void reload(api!).then(applyReloaded, (failure: unknown) => setError(message(failure)));
       },
     );
+  };
 
   const undo = (id: number) =>
     act(
@@ -171,23 +181,25 @@ export function installedActions(s: PluginsState, { act, reloadAfter, applyReloa
       },
     );
 
-  const withSecret = (plugin: InstalledPlugin, run: () => Promise<unknown>, text: string) =>
-    act(
+  const withSecret = (plugin: InstalledPlugin, run: () => Promise<unknown>, text: string) => {
+    const show = showList();
+    return act(
       plugin.name,
       async () => {
         await run();
         return api!.installed(scopeEnv(scope));
       },
       (list) => {
-        setInstalled(list);
+        show(list);
         setTold({ tone: "ok", text });
       },
     );
+  };
 
   const chooseScope = (value: Scope) => {
     setScope(value);
     setInstalled(null);
-    void act("scope", () => api!.installed(scopeEnv(value)), setInstalled);
+    void act("scope", () => api!.installed(scopeEnv(value)), showList());
   };
   return { toggle, uninstall, undo, withSecret, chooseScope };
 }

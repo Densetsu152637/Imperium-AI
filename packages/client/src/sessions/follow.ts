@@ -48,7 +48,7 @@ export const FOLLOWING: FollowState = { following: true, leftAt: null, fresh: fa
 export type FollowEvent =
   /** The reader scrolled up (wheel, key, touch, or dragging the scroll bar): stop following now. */
   | { type: "up"; count: number }
-  /** The view scrolled: back at the bottom resumes following, moving up stops it. */
+  /** The view scrolled: coming back to the bottom resumes following, moving up stops it. */
   | { type: "scrolled"; metrics: ScrollMetrics; previousTop: number; count: number; threshold?: number }
   /** The transcript gained output (an entry or streamed text). */
   | { type: "output" }
@@ -59,13 +59,23 @@ function leave(state: FollowState, count: number): FollowState {
   return state.following ? { following: false, leftAt: count, fresh: false } : state;
 }
 
+/**
+ * Whether a scroll that ended near the bottom means the reader came back to it: the view moved down,
+ * or it sits at the very end because the content got shorter. A view that moved up is on its way
+ * out: browsers scroll in steps, and the first ones are still within the threshold.
+ */
+const cameBack = (metrics: ScrollMetrics, previousTop: number): boolean =>
+  metrics.scrollTop > previousTop || (metrics.scrollTop < previousTop && distanceFromBottom(metrics) < 1);
+
 /** The next follow state after an event. */
 export function nextFollow(state: FollowState, event: FollowEvent): FollowState {
   switch (event.type) {
     case "up":
       return leave(state, event.count);
     case "scrolled":
-      if (atBottom(event.metrics, event.threshold)) return state.following ? state : FOLLOWING;
+      if (atBottom(event.metrics, event.threshold)) {
+        return !state.following && cameBack(event.metrics, event.previousTop) ? FOLLOWING : state;
+      }
       // A view that moved up without reaching the bottom was scrolled by the reader (or to a
       // search hit); growth while following never moves it up, since it is pinned to the end.
       return event.metrics.scrollTop < event.previousTop - 1 ? leave(state, event.count) : state;
