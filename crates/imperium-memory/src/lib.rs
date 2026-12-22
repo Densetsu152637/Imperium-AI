@@ -95,7 +95,8 @@ struct Document {
     tail: String,
     /// The line end of the front matter.
     newline: &'static str,
-    /// The file starts like front matter that never ends, so its fields cannot be read.
+    /// The file starts like front matter that cannot be read: it never ends, or its `---` is not
+    /// the whole first line.
     unclosed: bool,
 }
 
@@ -156,7 +157,7 @@ impl Document {
             // No front matter: all of it is body, under front matter of its own from now on.
             return Document {
                 tail: format!("\n\n{unmarked}"),
-                unclosed: opened.is_some(),
+                unclosed: unmarked.trim_start().starts_with("---"),
                 ..Document::empty()
             };
         };
@@ -193,7 +194,15 @@ impl Document {
             .blocks
             .iter()
             .filter_map(|block| Some((block.key.as_deref()?, block.value())));
-        let (share, confidence) = policy::read(fields);
+        // An indented `share` is part of another key's lines, so it may not be meant as the mark.
+        // Of a repeated field the careful value counts, so here it can only keep the entry local.
+        let indented = self
+            .blocks
+            .iter()
+            .flat_map(|block| block.raw.lines())
+            .filter_map(|line| line.trim_start_matches([' ', '\t', '-']).split_once(':'))
+            .filter(|(name, _)| policy::key(name) == Some(policy::SHARE));
+        let (share, confidence) = policy::read(fields.chain(indented));
         // A mark may be among the fields that cannot be read.
         let share = if self.unclosed {
             Share::LocalOnly
@@ -228,16 +237,13 @@ impl Document {
     /// a new one goes after the last known one, so the unknown keys keep their order. `private` is
     /// only the user's to write.
     fn set_fields(&mut self, entry: &Entry) {
-        let (share, confidence) = self.policy();
+        let (_, confidence) = self.policy();
         self.set("name", &entry.name);
         self.set("description", &entry.description.replace(['\r', '\n'], " "));
         self.set("type", &entry.kind);
         self.set("scope", entry.scope.as_str());
         self.set("created", &entry.created);
         self.set("source", &entry.source);
-        if share != entry.share || self.unclosed {
-            self.set(policy::SHARE, entry.share.as_str());
-        }
         if confidence != entry.confidence {
             // Of a repeated field the careful value counts, so only one may stay.
             let mut seen = false;
@@ -246,6 +252,10 @@ impl Document {
                     || !std::mem::replace(&mut seen, true)
             });
             self.set(policy::CONFIDENCE, entry.confidence.as_str());
+        }
+        // Last: a field set above may have held an indented mark among its lines.
+        if self.policy().0 != entry.share || self.unclosed {
+            self.set(policy::SHARE, entry.share.as_str());
         }
     }
 
@@ -971,6 +981,33 @@ mod tests {
     }
 
     #[test]
+    fn an_indented_share_key_keeps_the_entry_on_the_machine() {
+        // Under a key an edit and a save rewrite, under one they do not, and under none.
+        for (above, mark) in [
+            ("source: import\n", "  share: local-only\n"),
+            ("description: >\n  Tool choices\n", "\tShare: local-only\n"),
+            ("model: \"x: y\"\n", " share: local-only # mine\n"),
+            ("  - js\n", "  - share: local-only\n"),
+            ("---\n# kept by hand\n", "  share: local-only\n"),
+        ] {
+            let text = FOREIGN.replacen(above, &format!("{above}{mark}"), 1);
+            assert_ne!(text, FOREIGN);
+            let (_data, store, _path) = store_with(&text);
+            let share = || store.get("tools").unwrap().share;
+            assert_eq!(share(), Share::LocalOnly, "{mark}");
+            store.edit("tools", "pnpm", "bun", "s").unwrap();
+            assert_eq!(share(), Share::LocalOnly, "{mark}");
+            let new = entry("tools", Scope::Global, "Tools", "Ask first.");
+            store.save_as(new, Confidence::Confirmed).unwrap();
+            assert_eq!(share(), Share::LocalOnly, "{mark}");
+        }
+        // It never loosens the mark that stands in its place.
+        let text = "name: tools\nshare: local-only\nmetadata:\n  share: default\n";
+        let (_data, store, _path) = store_with(&format!("---\n{text}---\n\nUse pnpm.\n"));
+        assert_eq!(store.get("tools").unwrap().share, Share::LocalOnly);
+    }
+
+    #[test]
     fn an_approved_new_entry_is_written_as_before_the_fields_existed() {
         let data = tempfile::tempdir().unwrap();
         let store = Store::new(data.path());
@@ -997,6 +1034,16 @@ mod tests {
             text.ends_with("---\n\n---\nshare: local-only\n\nUse bun.\n"),
             "{text}"
         );
+        // So does front matter that does not start on the first line, or not with a bare `---`.
+        for text in [
+            "\n---\nshare: local-only\n---\n\nUse pnpm.\n",
+            "--- \nshare: local-only\n---\n\nUse pnpm.\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(store.get("tools").unwrap().share, Share::LocalOnly);
+            store.edit("tools", "pnpm", "bun", "s").unwrap();
+            assert_eq!(store.get("tools").unwrap().share, Share::LocalOnly);
+        }
         // Text with no front matter at all has no mark to miss.
         std::fs::write(&path, "Use pnpm.\n").unwrap();
         assert_eq!(store.get("tools").unwrap().share, Share::Default);

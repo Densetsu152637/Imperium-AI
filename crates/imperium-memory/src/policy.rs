@@ -1,8 +1,8 @@
 //! What a memory entry says about its own use (`share`, `confidence`), and the one guard for
 //! sending an entry off this machine ([`may_send_off_machine`]).
 //!
-//! A global entry holds the two fields in its front matter, a section of `Memory.md` in a comment
-//! directly under its heading and description line:
+//! A global entry holds the two fields in its front matter, a section of `Memory.md` in comments
+//! directly under its heading and description line, one a line:
 //!
 //! ```markdown
 //! ## staging-reset
@@ -11,7 +11,9 @@
 //! ```
 //!
 //! Both are optional, and an entry without them is as it was before they existed. A value nobody
-//! defined reads as the careful one: `share` as local-only, `confidence` as inferred.
+//! defined reads as the careful one: `share` as local-only, `confidence` as inferred. A mark
+//! written in another place (a later comment of the section, an indented front matter key) can
+//! only make an entry more careful, never less.
 
 use crate::Entry;
 
