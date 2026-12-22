@@ -209,6 +209,7 @@ async fn an_approved_write_changes_the_file_and_the_turn_reports_cost() {
         usage,
         cost_usd,
         steps,
+        ..
     } = next(&mut events).await
     else {
         panic!("expected the turn to complete");

@@ -383,6 +383,9 @@ impl Agent {
                     usage: token_usage(&usage),
                     cost_usd: self.cost(&usage),
                     steps: 1,
+                    no_file_changed: sub.is_none()
+                        && self.model.local
+                        && self.shared.activity.wrote_nothing(),
                 });
                 // A subagent's report succeeded only when its harness said so (`Report.ok`, or
                 // a `done` reply); the root's turn completed whatever its status.

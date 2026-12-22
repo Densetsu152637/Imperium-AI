@@ -1929,6 +1929,9 @@ pub(super) async fn run_escalating(
     report
 }
 
+/// The engine's fact at the head of a report whose task ran nothing that could write a file.
+const NO_FILE_CHANGED_IN_TASK: &str = "[engine: no file was changed in this task]";
+
 pub(super) async fn run_subagent(
     mut agent: Agent,
     text: String,
@@ -1973,6 +1976,8 @@ pub(super) async fn run_subagent(
             budget_stopped: false,
         };
     }
+    // What had been written when the task began, to tell the parent when nothing was.
+    let noted = shared.activity.noted();
     // A harness subagent can be cancelled from now until it reports: before its first turn,
     // during any, and between its queued turns. The entry goes when the run does, however.
     let cancel = agent.ratio.is_some().then(::ratio::CancelToken::new);
@@ -2123,6 +2128,11 @@ pub(super) async fn run_subagent(
             let room = REPORT_CHARS.saturating_sub(note.chars().count() + 2);
             outcome.text = format!("{note}\n\n{}", truncate(&outcome.text, room));
         }
+    }
+    // A local model can report an edit it never made. Another agent reads this report, so it
+    // gets the engine's fact beside it (a helper with no tools has nothing to say it about).
+    if agent.model.local && !agent.single_call && shared.activity.noted() == noted {
+        outcome.text = format!("{NO_FILE_CHANGED_IN_TASK}\n\n{}", outcome.text);
     }
     // A finished subagent can no longer read or stop its background commands, so the ones still
     // running are stopped and all its entries leave the session's table.

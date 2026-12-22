@@ -55,6 +55,7 @@ fn a_key_streamed_in_pieces_never_reaches_the_record() {
             usage: Default::default(),
             cost_usd: None,
             steps: 1,
+            no_file_changed: false,
         },
     )));
     let text = shown(&out);

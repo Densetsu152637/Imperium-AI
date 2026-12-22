@@ -7,6 +7,7 @@
 mod caps;
 pub mod confine;
 mod edit_match;
+mod edit_result;
 mod exec;
 pub mod file_locks;
 mod files;

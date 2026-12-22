@@ -584,6 +584,9 @@ impl Agent {
             usage: token_usage(&run.total),
             cost_usd: self.turn_cost.total(self.cost(&run.total)),
             steps: step,
+            no_file_changed: self.id == ROOT_AGENT
+                && self.model.local
+                && self.shared.activity.wrote_nothing(),
         });
         self.outcome(std::mem::take(&mut run.reply), true, run.total)
     }

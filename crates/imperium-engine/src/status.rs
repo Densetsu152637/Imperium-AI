@@ -448,6 +448,7 @@ mod tests {
             usage: Default::default(),
             cost_usd: None,
             steps: 1,
+            no_file_changed: false,
         }));
         assert_eq!(controls.status().0, SessionStatus::Idle);
         let watching = controls.set_overlay(Some((SessionStatus::Watching, "o/r#7".into())));
