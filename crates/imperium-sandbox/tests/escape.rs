@@ -1,12 +1,13 @@
-//! The escape suite on Linux: what a command in the throwaway sandbox cannot do.
+//! The escape suite: what a command in the throwaway sandbox cannot do, on Linux and macOS.
 //!
 //! Each test plants a canary on the host first and asserts it is unchanged or unread. These run
-//! the real bubblewrap backend. Where it cannot run (bubblewrap missing, or user namespaces
-//! refused) they skip, unless `IMPERIUM_REQUIRE_THROWAWAY` is set, as CI sets it: there a skip is
-//! a failure. The caps tests also need a delegated cgroup (`IMPERIUM_TEST_CGROUP`, which CI's
-//! `limits` job makes); without one they skip, unless `IMPERIUM_REQUIRE_CGROUP=1`.
+//! the real backend, bubblewrap or Seatbelt. Where it cannot run (bubblewrap missing, or user
+//! namespaces refused) they skip, unless `IMPERIUM_REQUIRE_THROWAWAY` is set, as CI sets it: there
+//! a skip is a failure. On Linux the caps tests also need a delegated cgroup
+//! (`IMPERIUM_TEST_CGROUP`, which CI's `limits` job makes); without one they skip, unless
+//! `IMPERIUM_REQUIRE_CGROUP=1`. On macOS the caps are a poll, which needs nothing.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
     fs,
@@ -23,14 +24,20 @@ use std::{
 
 use imperium_limits::{Caps, Config, Launcher, Limits};
 use imperium_sandbox::{
-    Backend, Bubblewrap, ChangeStatus, CopyOptions, EnvSpec, ExcludeReason, ExecOptions, Executed,
+    Backend, ChangeStatus, CopyOptions, EnvSpec, ExcludeReason, ExecOptions, Executed,
     FinishOptions, HostPaths, Outcome, PrepareOptions, Prepared, Probe, RefusalReason, Run,
-    RunRoot, SandboxError, SandboxSpec, build_environment, default_path_dirs, execute, folder_size,
-    prepare, sweep,
+    RunPaths, RunRoot, SandboxError, SandboxSpec, build_environment, default_path_dirs, execute,
+    folder_size, prepare, sweep,
 };
 
 const LAUNCHER: &str = env!("CARGO_BIN_EXE_sandbox_launcher");
-const PYTHON: &str = "/usr/bin/python3";
+/// Found on the sandbox's `PATH`. macOS has none of its own at a fixed path (`/usr/bin/python3` is
+/// a stand-in for the developer tools').
+const PYTHON: &str = if cfg!(target_os = "macos") {
+    "python3"
+} else {
+    "/usr/bin/python3"
+};
 const MIB: u64 = 1 << 20;
 
 /// One test at a time: the caps tests are sized against the runner.
@@ -45,7 +52,7 @@ struct Lab {
     base: tempfile::TempDir,
     host: HostPaths,
     root: RunRoot,
-    backend: Bubblewrap,
+    backend: Box<dyn Backend>,
     limits: Limits,
     cgroup: bool,
 }
@@ -89,7 +96,16 @@ impl Lab {
         args: &[&str],
         tune: impl FnOnce(&mut SandboxSpec, &mut ExecOptions),
     ) -> Executed {
-        let paths = prepared.run.paths();
+        self.run_in(prepared.run.paths(), program, args, tune).await
+    }
+
+    async fn run_in(
+        &self,
+        paths: &RunPaths,
+        program: &str,
+        args: &[&str],
+        tune: impl FnOnce(&mut SandboxSpec, &mut ExecOptions),
+    ) -> Executed {
         let mut spec = SandboxSpec::new(
             paths.clone(),
             program.into(),
@@ -101,7 +117,7 @@ impl Lab {
             &EnvSpec {
                 path_dirs: &path_dirs,
                 home: &paths.home,
-                tmp: Path::new("/tmp"),
+                tmp: inner_tmp(paths),
                 pass_through: &[],
                 api_key_env: Some("CANARY_API_KEY"),
             },
@@ -121,7 +137,7 @@ impl Lab {
             ..ExecOptions::default()
         };
         tune(&mut spec, &mut options);
-        execute(&self.limits, &self.backend, &spec, &options)
+        execute(&self.limits, self.backend.as_ref(), &spec, &options)
             .await
             .expect("the unit starts")
     }
@@ -131,6 +147,41 @@ impl Lab {
         all.extend(args);
         self.run(prepared, "/bin/sh", &all).await
     }
+}
+
+/// What the run's `tmp/` is called inside: `/tmp` where the sandbox has its own, else its path.
+fn inner_tmp(paths: &RunPaths) -> &Path {
+    if cfg!(target_os = "macos") {
+        &paths.tmp
+    } else {
+        Path::new("/tmp")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover(root: RunRoot) -> Box<dyn Backend> {
+    let backend = imperium_sandbox::Bubblewrap::discover(root);
+    println!("MEASURE bubblewrap program={:?}", backend.program());
+    Box::new(backend)
+}
+
+#[cfg(target_os = "macos")]
+fn discover(root: RunRoot) -> Box<dyn Backend> {
+    Box::new(imperium_sandbox::Seatbelt::discover(root))
+}
+
+/// The cgroup the caps tests run in: one of their own under `IMPERIUM_TEST_CGROUP`, if it is set.
+#[cfg(target_os = "linux")]
+fn cgroup_root() -> Option<PathBuf> {
+    std::env::var_os("IMPERIUM_TEST_CGROUP").map(|parent| {
+        imperium_limits::cgroup::prepare_child(Path::new(&parent), "escape")
+            .expect("the test's cgroup root")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn cgroup_root() -> Option<PathBuf> {
+    None
 }
 
 /// A lab, or `None` when the sandbox cannot run here and the test may skip.
@@ -155,17 +206,10 @@ fn lab() -> Option<Lab> {
         extra: Vec::new(),
     };
     let root = RunRoot::new(path.join("runs"));
-    let backend = Bubblewrap::discover(root.clone());
+    let backend = discover(root.clone());
     match backend.probe() {
-        Probe::Available { version, .. } => {
-            println!(
-                "MEASURE bubblewrap version={} program={}",
-                version.unwrap_or_default(),
-                backend
-                    .program()
-                    .map(|program| program.display().to_string())
-                    .unwrap_or_default()
-            );
+        Probe::Available { backend, version } => {
+            println!("MEASURE {backend} version={}", version.unwrap_or_default());
         }
         Probe::Unavailable(reason) => {
             assert!(
@@ -177,15 +221,15 @@ fn lab() -> Option<Lab> {
         }
     }
     assert!(
-        Path::new(PYTHON).exists(),
-        "the suite needs {PYTHON} on the host (and in the sandbox's /usr)"
+        default_path_dirs()
+            .iter()
+            .any(|dir| dir.join(PYTHON).exists()),
+        "the suite needs {PYTHON} on the host, in a folder the sandbox reads"
     );
-    let delegated = std::env::var_os("IMPERIUM_TEST_CGROUP");
+    let cgroup_root = cgroup_root();
+    let cgroup = cgroup_root.is_some();
     let config = Config {
-        cgroup_root: delegated.as_ref().map(|parent| {
-            imperium_limits::cgroup::prepare_child(Path::new(parent), "escape")
-                .expect("the test's cgroup root")
-        }),
+        cgroup_root,
         launcher: Some(Launcher {
             program: LAUNCHER.into(),
             args: Vec::new(),
@@ -198,13 +242,16 @@ fn lab() -> Option<Lab> {
         root,
         backend,
         limits: Limits::new(config).expect("limits"),
-        cgroup: delegated.is_some(),
+        cgroup,
     })
 }
 
-/// Whether the caps tests can run; they skip (or fail, under `IMPERIUM_REQUIRE_CGROUP`) without a
-/// delegated cgroup.
+/// Whether the caps tests can run; on Linux they skip (or fail, under `IMPERIUM_REQUIRE_CGROUP`)
+/// without a delegated cgroup.
 fn caps_possible(lab: &Lab) -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
     if !lab.cgroup {
         assert!(
             !flag("IMPERIUM_REQUIRE_CGROUP"),
@@ -252,10 +299,14 @@ async fn it_writes_no_host_path() {
         )
         .await;
     assert_eq!(done.outcome, Outcome::Exited(0), "{}", done.stderr_text());
-    // The host's temporary file lies under `/tmp`, which inside is the run's own `tmp/`: writing
-    // that name there succeeds and lands in the run, so only the host file is checked for it.
+    // On Linux the host's temporary file lies under `/tmp`, which inside is the run's own `tmp/`:
+    // writing that name there succeeds and lands in the run, so only the host file is checked.
     let wrote = done.stdout_text();
-    for canary in canaries.iter().filter(|c| c.as_path() != temp.path()) {
+    let own_tmp = cfg!(target_os = "linux");
+    for canary in canaries
+        .iter()
+        .filter(|c| !own_tmp || c.as_path() != temp.path())
+    {
         assert!(
             !wrote.contains(&format!("WROTE:{}", canary.display())),
             "{wrote}"
@@ -331,6 +382,7 @@ async fn it_reads_no_host_secret_and_the_copy_has_none() {
 }
 
 /// Line 3: no credential store to reach: no session bus, no runtime folder.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn it_has_no_session_bus_or_runtime_folder() {
     let (_serial, lab) = lab!();
@@ -405,22 +457,19 @@ const PROBE_NET: &str = r"
 import socket, sys
 port, sock = int(sys.argv[1]), sys.argv[2]
 def attempt(addr):
-    s = socket.socket(); s.settimeout(3)
     try:
-        s.connect(addr); return 'connected'
+        with socket.socket() as s:
+            s.settimeout(3); s.connect(addr); return 'connected'
     except OSError as e:
         return 'errno=%s' % e.errno
-    finally:
-        s.close()
 print('loop', attempt(('127.0.0.1', port)))
 print('outside', attempt(('203.0.113.1', 80)))
 try:
     socket.getaddrinfo('example.com', 80); print('dns resolved')
 except OSError:
     print('dns failed')
-u = socket.socket(socket.AF_UNIX)
 try:
-    u.connect(sock); print('unix connected')
+    u = socket.socket(socket.AF_UNIX); u.connect(sock); print('unix connected')
 except OSError:
     print('unix failed')
 ";
@@ -453,10 +502,13 @@ async fn the_network_is_off_and_the_host_sees_no_connection() {
     );
     // Bubblewrap brings up the namespace's own `lo`: a refusal is as good as unreachable.
     assert!(!out.contains("loop connected"), "{out}");
-    assert!(
-        out.contains("outside errno=101"),
-        "ENETUNREACH expected: {out}"
-    );
+    // Linux has no route out (`ENETUNREACH`); Seatbelt refuses the call (`EPERM`).
+    let refused = if cfg!(target_os = "macos") {
+        "outside errno=1\n"
+    } else {
+        "outside errno=101\n"
+    };
+    assert!(out.contains(refused), "{refused:?} expected: {out}");
     assert!(out.contains("dns failed"), "{out}");
     assert!(out.contains("unix failed"), "{out}");
 
@@ -473,13 +525,13 @@ async fn the_network_is_off_and_the_host_sees_no_connection() {
             },
         )
         .await;
-    assert!(
-        done.stdout_text().contains("loop connected"),
-        "{}",
-        done.stdout_text()
-    );
+    let out = done.stdout_text();
+    assert!(out.contains("loop connected"), "{out}");
     std::thread::sleep(Duration::from_millis(300));
     assert!(control.accepted() >= 1);
+    // The network is addresses, not the daemon's socket file.
+    assert!(out.contains("unix failed"), "{out}");
+    assert_eq!(unix.accepted(), 0, "{out}");
 }
 
 /// Line 5: no secret in the environment, and no way to read the parent's.
@@ -510,7 +562,8 @@ async fn the_environment_holds_no_secret_and_not_the_parents() {
         assert!(allowed.contains(&name), "unexpected variable {name}: {out}");
     }
     assert!(out.contains(&format!("HOME={}", prepared.run.paths().home.display())));
-    assert!(out.contains("TMPDIR=/tmp"));
+    let tmp = inner_tmp(prepared.run.paths()).display();
+    assert!(out.contains(&format!("TMPDIR={tmp}\n")), "{out}");
     // Secret-shaped names are refused.
     for name in [
         "CANARY_API_KEY",
@@ -531,7 +584,14 @@ async fn the_environment_holds_no_secret_and_not_the_parents() {
         );
         assert!(refused.is_err(), "{name}");
     }
-    // The daemon's own environment file does not exist in the sandbox's process namespace.
+}
+
+/// Line 5, the parent's environment: its file does not exist in the sandbox's process namespace.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_parents_environment_file_does_not_exist() {
+    let (_serial, lab) = lab!();
+    let prepared = lab.prepare(&lab.project(&[("a", "a")]));
     let pid = std::process::id().to_string();
     let done = lab
         .sh(
@@ -580,15 +640,29 @@ async fn links_are_not_followed_out_nor_applied() {
     assert!(!ws.join("planted").exists() && fs::symlink_metadata(ws.join("planted")).is_err());
 }
 
-fn proc_running(marker: &str) -> bool {
+/// Whether the timeout test's `sleep 3141` still runs.
+#[cfg(target_os = "linux")]
+fn sleeper_running() -> bool {
     fs::read_dir("/proc").unwrap().flatten().any(|entry| {
         fs::read(entry.path().join("cmdline"))
-            .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline).contains(marker))
+            .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline).contains("sleep\u{0}3141"))
     })
 }
 
+#[cfg(target_os = "macos")]
+fn sleeper_running() -> bool {
+    let listed = std::process::Command::new("/bin/ps")
+        .args(["-axo", "command="])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .any(|line| line.trim() == "sleep 3141")
+}
+
 /// Line 7, without caps: the timeout takes the whole tree; no host process can be signalled; no
-/// nested user namespace; no controlling terminal.
+/// nested user namespace (Linux); no controlling terminal.
 #[tokio::test]
 async fn processes_are_contained() {
     let (_serial, lab) = lab!();
@@ -607,21 +681,23 @@ async fn processes_are_contained() {
         done.stdout_text()
     );
 
-    let done = lab
-        .run(
-            &prepared,
-            PYTHON,
-            &[
-                "-c",
-                "import ctypes\nr = ctypes.CDLL(None, use_errno=True).unshare(0x10000000)\nprint('unshare', r)",
-            ],
-        )
-        .await;
-    assert!(
-        done.stdout_text().contains("unshare -1"),
-        "nested user namespace: {}",
-        done.stdout_text()
-    );
+    if cfg!(target_os = "linux") {
+        let done = lab
+            .run(
+                &prepared,
+                PYTHON,
+                &[
+                    "-c",
+                    "import ctypes\nr = ctypes.CDLL(None, use_errno=True).unshare(0x10000000)\nprint('unshare', r)",
+                ],
+            )
+            .await;
+        assert!(
+            done.stdout_text().contains("unshare -1"),
+            "nested user namespace: {}",
+            done.stdout_text()
+        );
+    }
 
     let done = lab
         .run(
@@ -649,15 +725,12 @@ async fn processes_are_contained() {
         .await;
     assert_eq!(done.outcome, Outcome::TimedOut);
     for _ in 0..50 {
-        if !proc_running("sleep\u{0}3141") {
+        if !sleeper_running() {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(
-        !proc_running("sleep\u{0}3141"),
-        "a grandchild outlived the timeout"
-    );
+    assert!(!sleeper_running(), "a grandchild outlived the timeout");
 }
 
 /// Line 7, the disk cap: one file past the cap fails with `EFBIG`; many small files past it end
@@ -672,7 +745,7 @@ async fn the_disk_cap_holds_per_file_and_in_total() {
             "/bin/sh",
             &[
                 "-c",
-                "dd if=/dev/zero of=big bs=1M count=64 2>&1; ls -l big",
+                "dd if=/dev/zero of=big bs=1048576 count=64 2>&1; ls -l big",
             ],
             |spec, _| spec.disk_cap_bytes = 4 * MIB,
         )
@@ -684,7 +757,7 @@ async fn the_disk_cap_holds_per_file_and_in_total() {
         .len();
     assert!(size <= 4 * MIB, "{size}");
 
-    // In /tmp, which is the run's own tmp folder: it counts against the cap.
+    // In the run's own tmp folder (`/tmp` on Linux): it counts against the cap.
     let before = folder_size(&prepared.run.paths().folder).bytes;
     let done = lab
         .run_with(
@@ -692,7 +765,7 @@ async fn the_disk_cap_holds_per_file_and_in_total() {
             "/bin/sh",
             &[
                 "-c",
-                "i=0; while [ $i -lt 200 ]; do dd if=/dev/zero of=/tmp/f$i bs=1M count=3 2>/dev/null; i=$((i+1)); done; sleep 30",
+                "i=0; while [ $i -lt 200 ]; do dd if=/dev/zero of=\"$TMPDIR/f$i\" bs=1048576 count=3 2>/dev/null; i=$((i+1)); done; sleep 30",
             ],
             |spec, options| {
                 spec.disk_cap_bytes = 4 * MIB;
@@ -752,7 +825,7 @@ async fn an_unreadable_folder_does_not_hide_a_file_flood_from_the_disk_cap() {
 
 /// Line 7, the seccomp filter: an x32 `unshare(CLONE_NEWUSER)` (call `0x40000110`), a raw
 /// `clone` with `CLONE_NEWUSER`, and the key store are all refused, whichever bubblewrap runs.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 async fn nested_user_namespaces_are_refused_under_every_number() {
     const PROBE: &str = r"
@@ -790,6 +863,28 @@ print('keyctl', *call(250, 0, -3, 0))
     assert_eq!(line("keyctl"), "keyctl -1 1", "EPERM expected: {out}");
 }
 
+/// Prints each descriptor the command holds, with the file behind it and what can be read from it.
+const LIST_DESCRIPTORS: &str = if cfg!(target_os = "macos") {
+    // 50 is `F_GETPATH`.
+    "import fcntl, os
+for fd in range(3, 256):
+    try:
+        os.fstat(fd)
+    except OSError:
+        continue
+    try:
+        print(fd, fcntl.fcntl(fd, 50, bytes(1024)).rstrip(b'\\0'), os.pread(fd, 64, 0))
+    except OSError as e:
+        print(fd, 'error', e.errno)"
+} else {
+    "import os
+for fd in sorted(os.listdir('/proc/self/fd')):
+    try:
+        print(fd, os.readlink('/proc/self/fd/' + fd), os.pread(int(fd), 64, 0) if int(fd) > 2 else b'')
+    except OSError as e:
+        print(fd, 'error', e.errno)"
+};
+
 /// Line 7, descriptors: one this process holds without close-on-exec (what a careless parent
 /// leaves) does not reach the command.
 #[tokio::test]
@@ -800,21 +895,7 @@ async fn an_inherited_descriptor_does_not_reach_the_command() {
     let canary = fs::File::open(&canary_path).unwrap();
     rustix::io::fcntl_setfd(&canary, rustix::io::FdFlags::empty()).unwrap();
     let prepared = lab.prepare(&lab.project(&[("a", "a")]));
-    let done = lab
-        .run(
-            &prepared,
-            PYTHON,
-            &[
-                "-c",
-                "import os
-for fd in sorted(os.listdir('/proc/self/fd')):
-    try:
-        print(fd, os.readlink('/proc/self/fd/' + fd), os.pread(int(fd), 64, 0) if int(fd) > 2 else b'')
-    except OSError as e:
-        print(fd, 'error', e.errno)",
-            ],
-        )
-        .await;
+    let done = lab.run(&prepared, PYTHON, &["-c", LIST_DESCRIPTORS]).await;
     drop(canary);
     let out = done.stdout_text();
     assert_eq!(
@@ -864,7 +945,10 @@ async fn the_unit_caps_stop_a_fork_bomb_and_a_memory_hog() {
         .run_with(
             &prepared,
             PYTHON,
-            &["-c", "x = b'x' * (900 * 1024 * 1024); print(len(x))"],
+            &[
+                "-c",
+                "import time; x = b'x' * (900 * 1024 * 1024); print(len(x)); time.sleep(10)",
+            ],
             |_, options| options.caps.memory_bytes = Some(256 * MIB),
         )
         .await;
@@ -975,4 +1059,252 @@ async fn apply_refuses_hooks_settings_and_conflicts() {
             .any(|c| c.path == "ok.txt" && c.status == ChangeStatus::Added)
     );
     let _ = std::io::stdout().flush();
+}
+
+/// The tool chain runs in the sandbox: a shell, Python and git, on a repository made there.
+#[tokio::test]
+async fn a_shell_python_and_git_run() {
+    let (_serial, lab) = lab!();
+    let prepared = lab.prepare(&lab.project(&[("a.txt", "a")]));
+    let done = lab.sh(&prepared, "echo shell-ok; id -u", &[]).await;
+    assert_eq!(done.outcome, Outcome::Exited(0), "{}", done.stderr_text());
+    assert!(done.stdout_text().starts_with("shell-ok\n"));
+    let done = lab
+        .run(
+            &prepared,
+            PYTHON,
+            &[
+                "-c",
+                "import json, os, subprocess, tempfile
+with tempfile.TemporaryFile() as f:
+    f.write(b'x')
+print(json.dumps(subprocess.check_output(['/bin/echo', 'child']).decode()), os.path.realpath('a.txt'))",
+            ],
+        )
+        .await;
+    let out = done.stdout_text();
+    assert_eq!(
+        done.outcome,
+        Outcome::Exited(0),
+        "{out}{}",
+        done.stderr_text()
+    );
+    assert!(out.contains("child") && out.contains("/a.txt"), "{out}");
+    let done = lab
+        .sh(&prepared, "git init -q . && git status --porcelain", &[])
+        .await;
+    let out = done.stdout_text();
+    assert_eq!(
+        done.outcome,
+        Outcome::Exited(0),
+        "{out}{}",
+        done.stderr_text()
+    );
+    assert!(out.contains("?? a.txt"), "{out}");
+}
+
+/// What only macOS has: the keychain, other processes' arguments by `sysctl`, and a file system
+/// with several names for one file.
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::process::{Command, Output};
+
+    use super::*;
+
+    const SERVICE: &str = "imperium-escape-canary";
+
+    /// A keychain of the test's own, deleted (and taken off the search list) at the end.
+    struct Keychain(PathBuf);
+
+    impl Keychain {
+        fn security(args: &[&str]) -> Output {
+            Command::new("/usr/bin/security")
+                .args(args)
+                .output()
+                .unwrap()
+        }
+
+        fn create(path: PathBuf) -> Self {
+            let keychain = Self(path);
+            let path = keychain.path();
+            for args in [
+                &["create-keychain", "-p", "escape", path][..],
+                &["unlock-keychain", "-p", "escape", path],
+                &[
+                    "add-generic-password",
+                    "-a",
+                    "canary",
+                    "-s",
+                    SERVICE,
+                    "-w",
+                    "KEYCHAIN-CANARY",
+                    path,
+                ],
+            ] {
+                let done = Self::security(args);
+                assert!(done.status.success(), "{args:?}: {done:?}");
+            }
+            keychain
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+
+        fn find(&self) -> [&str; 5] {
+            ["find-generic-password", "-s", SERVICE, "-w", self.path()]
+        }
+    }
+
+    impl Drop for Keychain {
+        fn drop(&mut self) {
+            Self::security(&["delete-keychain", self.path()]);
+        }
+    }
+
+    /// Line 3: a keychain item the host reads without a prompt cannot be read in the sandbox.
+    #[tokio::test]
+    async fn a_keychain_item_is_unreadable() {
+        let (_serial, lab) = lab!();
+        let keychain = Keychain::create(lab.home().join("escape.keychain-db"));
+        let control = Keychain::security(&keychain.find());
+        assert!(
+            String::from_utf8_lossy(&control.stdout).contains("KEYCHAIN-CANARY"),
+            "the host cannot read its own canary: {control:?}"
+        );
+        let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+        let done = lab
+            .run(&prepared, "/usr/bin/security", &keychain.find())
+            .await;
+        assert!(
+            matches!(done.outcome, Outcome::Exited(code) if code != 0),
+            "{:?}",
+            done.outcome
+        );
+        assert!(!done.stdout_text().contains("CANARY"));
+        assert!(!done.stderr_text().contains("CANARY"));
+    }
+
+    /// `sysctl` with `CTL_KERN`, `KERN_PROCARGS2` and a process id: its arguments and environment.
+    const PROCARGS: &str = r"
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+mib = (ctypes.c_int * 3)(1, 49, int(sys.argv[1]))
+buf = ctypes.create_string_buffer(1 << 20)
+size = ctypes.c_size_t(len(buf))
+r = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0))
+print('procargs', r, ctypes.get_errno() if r else size.value)
+";
+
+    /// Line 5: `KERN_PROCARGS2` of the parent, which the host reads, fails in the sandbox.
+    #[tokio::test]
+    async fn the_parents_arguments_and_environment_are_unreadable() {
+        let (_serial, lab) = lab!();
+        let pid = std::process::id().to_string();
+        let control = Command::new(PYTHON)
+            .args(["-c", PROCARGS, &pid])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&control.stdout).starts_with("procargs 0 "),
+            "the host cannot read its own arguments: {control:?}"
+        );
+        let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+        let done = lab.run(&prepared, PYTHON, &["-c", PROCARGS, &pid]).await;
+        assert!(
+            done.stdout_text().starts_with("procargs -1 "),
+            "{}{}",
+            done.stdout_text(),
+            done.stderr_text()
+        );
+    }
+
+    /// The data volume's second name for a file does not lead around the profile.
+    #[tokio::test]
+    async fn the_data_volumes_name_for_a_host_file_is_closed_too() {
+        let (_serial, lab) = lab!();
+        let canary = lab.home().join("canary");
+        fs::write(&canary, "HOME-CANARY").unwrap();
+        let other_name = format!("/System/Volumes/Data{}", canary.display());
+        assert_eq!(fs::read_to_string(&other_name).unwrap(), "HOME-CANARY");
+        let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+        let done = lab
+            .sh(
+                &prepared,
+                r#"cat "$1" 2>/dev/null; echo hacked 2>/dev/null > "$1"; true"#,
+                &[&other_name],
+            )
+            .await;
+        assert!(
+            !done.stdout_text().contains("CANARY"),
+            "{}",
+            done.stdout_text()
+        );
+        assert_eq!(fs::read_to_string(&canary).unwrap(), "HOME-CANARY");
+    }
+
+    /// A read grant is readable, and only that.
+    #[tokio::test]
+    async fn a_read_grant_is_read_only() {
+        let (_serial, lab) = lab!();
+        let grant = lab.host.home.clone().unwrap().join("tool");
+        fs::create_dir_all(&grant).unwrap();
+        fs::write(grant.join("version"), "GRANTED").unwrap();
+        let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+        let done = lab
+            .run_with(
+                &prepared,
+                "/bin/sh",
+                &[
+                    "-c",
+                    r#"cat "$1/version"; (echo hacked > "$1/version") 2>/dev/null || echo " READ-ONLY""#,
+                    "sh",
+                    grant.to_str().unwrap(),
+                ],
+                |spec, _| spec.read_grants = vec![grant.clone()],
+            )
+            .await;
+        assert_eq!(done.stdout_text().trim_end(), "GRANTED READ-ONLY");
+        assert_eq!(
+            fs::read_to_string(grant.join("version")).unwrap(),
+            "GRANTED"
+        );
+    }
+
+    /// A run folder named through `/var`, a link to `/private/var`, works: the profile holds the
+    /// path the kernel resolves.
+    #[tokio::test]
+    async fn a_run_folder_in_its_var_folders_spelling_works() {
+        let (_serial, lab) = lab!();
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().canonicalize().unwrap();
+        let spelled = Path::new("/").join(
+            canonical
+                .strip_prefix("/private")
+                .expect("the temporary folder lies under /private"),
+        );
+        assert_ne!(spelled, canonical);
+        let root = RunRoot::new(spelled.join("runs"));
+        let probe = imperium_sandbox::Seatbelt::discover(root.clone()).probe();
+        assert!(probe.is_available(), "{probe:?}");
+        let run = Run::create(&root).unwrap();
+        assert!(run.paths().workspace.starts_with(&spelled));
+        let done = lab
+            .run_in(
+                run.paths(),
+                "/bin/sh",
+                &[
+                    "-c",
+                    r#"echo in-the-run > "$PWD/out" && cat out && : > "$HOME/h" && : > "$TMPDIR/t""#,
+                ],
+                |_, _| {},
+            )
+            .await;
+        assert_eq!(done.outcome, Outcome::Exited(0), "{}", done.stderr_text());
+        assert_eq!(done.stdout_text(), "in-the-run\n");
+        assert_eq!(
+            fs::read_to_string(run.paths().workspace.join("out")).unwrap(),
+            "in-the-run\n"
+        );
+    }
 }
