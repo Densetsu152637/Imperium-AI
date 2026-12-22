@@ -17,6 +17,8 @@ pub(super) struct LoopSettings {
 pub(super) enum Next {
     /// A message to run a turn for.
     Message(QueuedMessage),
+    /// The stopped turn kept across the restart goes on: the session is resumed.
+    Held,
     /// Look again: a command was served, or the session was stopped or resumed meanwhile.
     Again,
     /// The session ends, for this reason.
@@ -51,10 +53,15 @@ impl Loop<'_> {
         root: &mut Agent,
         queue: &crate::queue::Inbox,
         stop: &mut tokio::sync::watch::Receiver<bool>,
+        held: bool,
     ) -> Next {
         // Messages that waited for the last turn run first, in order; while the user has the
         // session stopped they keep waiting, and new ones join them.
         let stopped = *stop.borrow_and_update();
+        // It goes before every waiting message.
+        if held && !stopped {
+            return Next::Held;
+        }
         let next = if stopped { None } else { queue.pop() };
         if let Some(message) = next {
             return Next::Message(message);
@@ -183,6 +190,9 @@ impl Loop<'_> {
         };
         let Some(text) = prepared else {
             shared.controls.set_turn_message(None);
+            if let Some(event) = shared.controls.turn_dropped() {
+                shared.emitter.emit_raw(ROOT_AGENT, event);
+            }
             return Ok(());
         };
         // A task's rejections are counted within one root turn (escalation).
@@ -302,20 +312,49 @@ impl Loop<'_> {
             .clone()
             .map(|checkpoints| shared.snapshot_in_background(checkpoints, text.clone()));
         let recalled = shared.recall(&text);
-        {
-            let turn = root.run_turn_with(text, attachments, recalled);
-            tokio::pin!(turn);
-            loop {
-                tokio::select! {
-                    _ = &mut turn => break,
-                    command = self.commands.recv(), if *handles_open => {
-                        if serve_busy(command, shared, self.bridge, handles_open) {
-                            return Err("stopped");
-                        }
-                    }
-                }
-            }
+        let turn = root.run_turn_with(text, attachments, recalled);
+        self.drive(turn, handles_open).await?;
+        self.end_turn(root, checkpoints, snapshot).await;
+        Ok(())
+    }
+
+    /// Finishes the turn a stop held across a daemon restart: its message is already in the
+    /// conversation, and its checkpoint was taken when it began.
+    pub(super) async fn finish_held_turn(&mut self, root: &mut Agent) -> Result<(), &'static str> {
+        let shared = self.shared;
+        shared.drop_held_turn();
+        shared.activity.reset();
+        shared.escalation.begin_turn();
+        let mut handles_open = true;
+        self.drive(root.continue_turn(), &mut handles_open).await?;
+        let checkpoints = self.settings.checkpoints.clone();
+        self.end_turn(root, checkpoints, None).await;
+        if !handles_open {
+            return Err("closed");
         }
+        Ok(())
+    }
+
+    /// Runs a turn, answering the commands that arrive meanwhile.
+    async fn drive<T>(
+        &mut self,
+        turn: impl std::future::Future<Output = T>,
+        handles_open: &mut bool,
+    ) -> Result<(), &'static str> {
+        busy_wait(turn, self.shared, self.bridge, self.commands, handles_open)
+            .await
+            .map(drop)
+            .map_err(|()| "stopped")
+    }
+
+    /// What follows every turn: it is saved and what it changed is recorded.
+    async fn end_turn(
+        &mut self,
+        root: &mut Agent,
+        checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+        snapshot: Option<tokio::task::JoinHandle<()>>,
+    ) {
+        let shared = self.shared;
         shared.controls.set_turn_message(None);
         self.save(root, false);
         if let Some(checkpoints) = checkpoints {
@@ -332,6 +371,5 @@ impl Loop<'_> {
             None,
             json!({"session_id": self.settings.id, "harness": harness_name(shared)}),
         );
-        Ok(())
     }
 }

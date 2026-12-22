@@ -1,3 +1,4 @@
+use ::ratio::host::DeniedBy;
 use imperium_protocol::subagent_result::ResultLesson;
 
 use super::*;
@@ -149,7 +150,8 @@ impl Agent {
         }
         match memory.policy(scope) {
             WritePolicy::Off => {
-                return Err(format!("saving {} memories is turned off", scope.as_str()));
+                let text = format!("saving {} memories is turned off", scope.as_str());
+                return Err(self.denied(DeniedBy::Rule, text));
             }
             WritePolicy::Ask => {
                 let summary = format!(
@@ -160,7 +162,8 @@ impl Agent {
                     truncate(&args.body, 600)
                 );
                 if !self.approve("memory_remember", &summary).await {
-                    return Err("The user declined to save this memory.".into());
+                    let text = "The user declined to save this memory.".into();
+                    return Err(self.denied(DeniedBy::User, text));
                 }
             }
             WritePolicy::Auto => {}
@@ -365,15 +368,17 @@ impl Agent {
             memory.policy(scope)
         };
         match policy {
-            WritePolicy::Off => Err(format!(
-                "changing {} memories is turned off (cannot {verb})",
-                scope.as_str()
-            )),
+            WritePolicy::Off => {
+                let scope = scope.as_str();
+                let text = format!("changing {scope} memories is turned off (cannot {verb})");
+                Err(self.denied(DeniedBy::Rule, text))
+            }
             WritePolicy::Ask => {
                 if self.approve(tool, summary).await {
                     Ok(())
                 } else {
-                    Err(format!("The user declined to {verb} this memory."))
+                    let text = format!("The user declined to {verb} this memory.");
+                    Err(self.denied(DeniedBy::User, text))
                 }
             }
             WritePolicy::Auto => Ok(()),
@@ -396,7 +401,8 @@ impl Agent {
             .map_err(|error| error.to_string())?;
         match memory.environment_policy() {
             WritePolicy::Off => {
-                return Err("saving environment memories is turned off".into());
+                let text = "saving environment memories is turned off".into();
+                return Err(self.denied(DeniedBy::Rule, text));
             }
             WritePolicy::Ask => {
                 // The whole entry, so what is approved is what is written.
@@ -405,7 +411,8 @@ impl Agent {
                     args.name, args.description, args.body
                 );
                 if !self.approve("memory_remember", &summary).await {
-                    return Err("The user declined to save this memory.".into());
+                    let text = "The user declined to save this memory.".into();
+                    return Err(self.denied(DeniedBy::User, text));
                 }
             }
             WritePolicy::Auto => {}

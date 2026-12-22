@@ -1,6 +1,6 @@
 // Shared readers for the structured tables and checklists in an ecosystem roadmap.
 import { err, ok } from './result.mjs';
-import { ID_RE, REF_RE, STATUSES } from './schema.mjs';
+import { ID_RE, REF_RE, STATUSES, currentRef, currentRepo } from './schema.mjs';
 import { normStatus } from './ops.mjs';
 
 /** Split a Markdown section into lines while keeping its original line numbers. */
@@ -32,7 +32,7 @@ export function tableRows(lines, headings) {
 }
 
 const DEFAULT_REPOS = {
-  ai: 'Imperium-AI', cloud: 'Imperium-Cloud', doctrine: 'Imperium-Doctrine', hwlock: 'Hardware-Lock',
+  ai: 'Imperium-App', cloud: 'Imperium-Cloud', doctrine: 'Imperium-Doctrine', hwlock: 'Hardware-Lock',
   models: 'Imperium-Models', nursery: 'Imperium-Nursery', ratio: 'Ratio', research: 'Imperium-Research',
 };
 
@@ -41,11 +41,11 @@ const bare = (text) => text.replace(/\x60/g, '').trim();
 export function githubRef(text) {
   const value = bare(text);
   const route = /github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|issues)\/([1-9]\d*)/.exec(value);
-  if (route) return route[1] + '#' + route[2];
-  if (REF_RE.test(value)) return value;
+  if (route) return currentRef(route[1] + '#' + route[2]);
+  if (REF_RE.test(value)) return currentRef(value);
   const short = /^([A-Za-z-]+)#([1-9]\d*)$/.exec(value);
   if (!short) return null;
-  const repo = DEFAULT_REPOS[short[1].toLowerCase()] ?? Object.values(DEFAULT_REPOS).find((x) => x.toLowerCase() === short[1].toLowerCase());
+  const repo = DEFAULT_REPOS[short[1].toLowerCase()] ?? Object.values(DEFAULT_REPOS).find((x) => x.toLowerCase() === currentRepo(short[1]).toLowerCase());
   return repo ? 'Densetsu152637/' + repo + '#' + short[2] : null;
 }
 

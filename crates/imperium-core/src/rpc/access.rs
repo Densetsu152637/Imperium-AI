@@ -221,6 +221,38 @@ impl Connection {
         self.user_or_phone(phone_may, what)
     }
 
+    /// [`Self::user_only_widening`] for the options of an evaluation session, which a person logged
+    /// in over SSH from another machine may give too ([`crate::peer::is_remote_ssh`]). No other
+    /// call has this exception.
+    pub(super) fn evaluation_options_gate(&self) -> Result<(), ErrorObject> {
+        let refused = match self.user_only_widening(
+            false,
+            "start an evaluation session with its own mode, harness, agent or plugins",
+        ) {
+            Ok(()) => return Ok(()),
+            Err(refused) => refused,
+        };
+        let Some((pid, accepted_at)) = self.peer.filter(|_| self.may_eval()) else {
+            return Err(refused);
+        };
+        if crate::peer::is_remote_ssh(&self.state, pid, accepted_at) {
+            return Ok(());
+        }
+        Err(forbidden(
+            "only you may start an evaluation session with its own mode, harness, agent or \
+             plugins: run the `imperium` command from your own terminal on this machine, or in an \
+             SSH session from another machine. Refused: a process an agent ran (a command, a \
+             hook, an MCP server), the app's Terminal pane, a client forwarded over SSH, a process \
+             with more privileges than the daemon, such as an administrator's SSH session on \
+             Windows (use an account that is not an administrator, or this machine's own \
+             unelevated terminal), and an SSH session that comes from this machine (a container \
+             or virtual machine on it included; on Windows every SSH session is refused while one \
+             from this machine is open), from an IPv6 link-local address (connect to another \
+             address), or whose client the system does not show, as on macOS or on Linux without \
+             systemd-logind. Without these options the run starts from here too",
+        ))
+    }
+
     /// Whether this connection may be given the caller key of a session it creates
     /// (`session.create` `caller_key`, see `crate::state::caller_keys`): never on a server, and
     /// otherwise only when it passes the person check of [`Self::user_only`] (a process of the

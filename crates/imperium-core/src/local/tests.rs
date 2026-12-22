@@ -188,7 +188,7 @@ async fn cpu_lane_listing_reports_the_lane_and_the_measured_speed() {
     assert_eq!(
         (coder.context, coder.pool_tokens, coder.pool_reserved_tokens),
         (
-            imperium_local::context::UNKNOWN_TRAINED_CONTEXT,
+            Some(imperium_local::context::UNKNOWN_TRAINED_CONTEXT),
             imperium_local::context::UNKNOWN_TRAINED_CONTEXT,
             0
         )

@@ -90,6 +90,32 @@ impl Agent {
                 ControlFlow::Continue(kept) => kept,
             };
         self.start_native_turn(text, attachments, context).await;
+        self.run_steps().await
+    }
+
+    /// Goes on with a turn a stop halted before the daemon restarted: its message and finished
+    /// work are in the conversation, so the request is sent again as it stands.
+    pub(crate) async fn continue_turn(&mut self) -> TurnOutcome {
+        let _skill_turn = crate::skill_invocation::SkillTurn::begin(&self.shared, &self.id);
+        self.budget_stopped = false;
+        self.turn_cost = TurnCost::default();
+        self.labelled |= self.shared.labels_of(&self.id);
+        if self.labelled != 0 && !self.model.local {
+            return self.fail_turn(
+                format!(
+                    "this conversation holds labelled (secret) data an earlier turn read, so it \
+                     is never sent to the hosted model {}; use a local model for this session",
+                    self.model.spec
+                ),
+                Usage::default(),
+            );
+        }
+        self.refresh_loader_text();
+        self.run_steps().await
+    }
+
+    /// The turn's model calls and their tool calls, to its end.
+    async fn run_steps(&mut self) -> TurnOutcome {
         let mut run = self.begin_run();
         // 0 is no cap: the turn runs until the model ends it, a budget stops it, or the loop
         // guard does.

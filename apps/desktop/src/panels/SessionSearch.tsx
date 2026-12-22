@@ -1,4 +1,4 @@
-// The search box at the top of the Sessions panel and its results: one row per matching session
+// The search box at the top of the Projects panel and its results: one row per matching session
 // with the best excerpt, matches marked. Choosing a result opens the session at the match.
 
 import { Archive, Search, X } from "lucide-react";
@@ -16,13 +16,10 @@ const DEBOUNCE_MS = 250;
 
 export function SessionSearch({
   client,
-  environmentId,
   onOpen,
   onActiveChange,
 }: {
   client: SearchClient | null;
-  /** Search this environment only; every session when null. */
-  environmentId: string | null;
   onOpen: (sessionId: string, eventIndex: number) => void;
   /** Whether a query is entered, so the panel can show results instead of its list. */
   onActiveChange: (active: boolean) => void;
@@ -45,7 +42,7 @@ export function SessionSearch({
     const attempt = ++latest.current;
     setState("searching");
     const timer = window.setTimeout(() => {
-      searchSessions(client, trimmed, { environment_id: environmentId ?? undefined, limit: 30 })
+      searchSessions(client, trimmed, { limit: 30 })
         .then((result) => {
           if (attempt !== latest.current) return;
           setHits(result.hits);
@@ -60,7 +57,7 @@ export function SessionSearch({
         });
     }, DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [trimmed, client, environmentId]);
+  }, [trimmed, client]);
 
   return (
     <div className="session-search">
@@ -68,7 +65,7 @@ export function SessionSearch({
         <Search aria-hidden="true" />
         <input
           type="search"
-          placeholder={environmentId ? "Search this environment's sessions" : "Search sessions"}
+          placeholder="Search sessions"
           aria-label="Search sessions"
           value={query}
           disabled={!client}
