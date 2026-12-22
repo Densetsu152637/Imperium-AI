@@ -1017,10 +1017,10 @@ impl Permissions {
 
     /// The rules "don't ask again" would save for a call that asks. A command line gets one per
     /// command in it that would still ask on its own ([`suggest`]), at most
-    /// [`MAX_SUGGESTED_RULES`]; a command that gets no rule (an interpreter, a shell, a wrapper, a
-    /// runner or one that launches another) is left out, so a line holding one keeps asking. Nothing is suggested for a line
-    /// that could not be read, substitutes commands or redirects to a file. Any other call gets the
-    /// one rule [`suggest`] makes.
+    /// [`MAX_SUGGESTED_RULES`]; a command that gets no rule (its program is not in
+    /// [`SUGGESTED_PROGRAMS`]) is left out, so a line holding one keeps asking. Nothing is
+    /// suggested for a line that could not be read, substitutes commands or redirects to a file.
+    /// Any other call gets the one rule [`suggest`] makes.
     pub fn suggest_rules(&self, tool: &str, target: &Target) -> Vec<PermissionRule> {
         let Target::Command(line) = target else {
             return suggest(tool, target).into_iter().collect();
@@ -2037,13 +2037,11 @@ const BROWSER_TOOLS: &str = "browser_";
 
 /// The rule "always allow" would add for a call: the program and its subcommand for a simple
 /// command line (none for a line with several commands, substitution, or redirection), the
-/// file's folder for a file tool, and the whole tool otherwise. No rule is offered for a
-/// command whose rule would run any code: an interpreter, a shell, a runner such as `npx` or
-/// `cargo run`, or a wrapper such as `env` or `sudo` that runs whatever follows it
-/// ([`over_broad_command`]), nor for one that launches another command or can when an argument
-/// says so ([`LAUNCH_BY_ARGUMENT`]). None is offered either for a browser tool, nor for
-/// `web_fetch`: the call does not carry its host here, and a rule for the whole tool would allow
-/// every one.
+/// file's folder for a file tool, and the whole tool otherwise. A command gets a rule only when
+/// its program and subcommand are in [`SUGGESTED_PROGRAMS`]: any other may be an interpreter, a
+/// wrapper or a runner, whose rule would allow any code. None is offered either for a browser
+/// tool, nor for `web_fetch`: the call does not carry its host here, and a rule for the whole
+/// tool would allow every one.
 pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
     if tool.starts_with(BROWSER_TOOLS) || canonical_tool(tool) == Some(Canonical::WebFetch) {
         return None;
@@ -2053,35 +2051,24 @@ pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
             if risky(line) || split_command(line).len() != 1 {
                 return None;
             }
-            // A program word that hides its name (`$SHELL`, `py''thon`) gets no rule, nor one
-            // that would run any code.
-            let raw = raw_program(line)?;
-            if obfuscated(raw, false) || over_broad_command(line).is_some() {
+            // A program word that hides its name (`$SHELL`, `py''thon`) gets no rule.
+            if obfuscated(raw_program(line)?, false) {
                 return None;
             }
             let words = command_words(line);
             let first = words.first()?;
-            let launches = LAUNCH_BY_ARGUMENT.contains(&first.to_ascii_lowercase().as_str())
-                || analyse(line, Dialect::Posix)
-                    .parts
-                    .iter()
-                    .any(|part| part.embedded);
-            if launches {
-                return None;
-            }
+            let second = words.get(1).map(String::as_str);
+            let (_, subcommands) = SUGGESTED_PROGRAMS.iter().find(|(name, _)| name == first)?;
             let mut pattern = first.clone();
-            if let Some(second) = words.get(1)
-                && second.len() <= 30
-                && second
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
-                && !second.starts_with('-')
-            {
+            if subcommands.is_empty() {
+                if let Some(second) = second.filter(|word| is_plain_word(word)) {
+                    pattern.push(' ');
+                    pattern.push_str(second);
+                }
+            } else {
+                let subcommand = second.filter(|word| subcommands.contains(word))?;
                 pattern.push(' ');
-                pattern.push_str(second);
-            }
-            if over_broad_command(&pattern).is_some() {
-                return None;
+                pattern.push_str(subcommand);
             }
             pattern
         }
@@ -2100,6 +2087,48 @@ pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
         action: RuleAction::Allow,
     })
 }
+
+/// Whether an argument reads as a plain word (not an option, a path or a file name), so that a
+/// suggested rule may name it.
+fn is_plain_word(word: &str) -> bool {
+    word.len() <= 30
+        && !word.starts_with('-')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+}
+
+/// The programs a rule is suggested for, each with the subcommands it is suggested for (none
+/// listed: the program takes no subcommand). This is an allow list on purpose: a program missing
+/// from it only keeps asking, while one missing from a deny list would be offered a rule that
+/// runs anything.
+///
+/// The build, test and install subcommands run the project's own code, which is what approving
+/// them means. Before adding an entry, check that no argument after it runs a command the user
+/// did not see: that rules out `git fetch --upload-pack`, `git grep -O`, `go vet -vettool`,
+/// `sort --compress-program`, `rg --pre`, `find -exec` and `yarn run <any program>`. The list
+/// does not limit the rules a user writes; [`over_broad_command`] does.
+const SUGGESTED_PROGRAMS: &[(&str, &[&str])] = &[
+    ("ls", &[]),
+    ("cat", &[]),
+    ("grep", &[]),
+    ("echo", &[]),
+    ("pwd", &[]),
+    ("head", &[]),
+    ("tail", &[]),
+    ("wc", &[]),
+    ("git", &["status", "add", "log", "diff", "commit", "show"]),
+    ("cargo", &["test", "build", "check", "clippy", "fmt"]),
+    ("npm", &["run", "test", "install", "ci"]),
+    ("pnpm", &["run", "test", "install"]),
+    ("yarn", &["test", "install"]),
+    ("pip", &["install"]),
+    ("pip3", &["install"]),
+    ("uv", &["pip"]),
+    ("poetry", &["install"]),
+    ("bundle", &["install"]),
+    ("docker", &["ps", "images", "logs"]),
+];
 
 /// Programs that run whatever command follows them, so a rule naming one allows every command.
 const WRAPPERS: &[&str] = &[
@@ -2137,12 +2166,6 @@ const WRAPPERS: &[&str] = &[
     "invoke-expression",
     "iex",
 ];
-
-/// Programs that only read or filter as a rule, but run any command when an argument says so
-/// (`find -exec`, `fd -x`, `awk 'BEGIN {system(...)}'`) or on another machine (`ssh`). A rule
-/// naming one covers those arguments too, and an allow rule is not checked against the command
-/// launched, so none is suggested. One the user writes is theirs: it is not refused.
-const LAUNCH_BY_ARGUMENT: &[&str] = &["find", "fd", "fdfind", "awk", "gawk", "mawk", "nawk", "ssh"];
 
 /// Interpreters and shells: a rule naming one allows any code they are given.
 const INTERPRETERS: &[&str] = &[
@@ -3195,7 +3218,8 @@ mod tests {
         // Ordinary programs still get their rule.
         assert_eq!(suggested("cargo test -p x"), Some("cargo test".into()));
         assert_eq!(suggested("uv pip list"), Some("uv pip".into()));
-        assert_eq!(suggested("go vet ./..."), Some("go vet".into()));
+        // `go vet -vettool=<program>` runs that program, so its rule is not offered.
+        assert_eq!(suggested("go vet ./..."), None);
         assert_eq!(suggested("git status"), Some("git status".into()));
     }
 
@@ -3372,12 +3396,13 @@ mod tests {
         }
         assert_eq!(suggested("poetry install"), Some("poetry install".into()));
         assert_eq!(suggested("bundle install"), Some("bundle install".into()));
-        assert_eq!(suggested("kubectl get pods"), Some("kubectl get".into()));
         assert_eq!(suggested("docker compose"), None);
         assert_eq!(suggested("docker ps"), Some("docker ps".into()));
         assert_eq!(suggested("npm run build"), Some("npm run".into()));
         assert_eq!(suggested("pnpm install"), Some("pnpm install".into()));
-        assert_eq!(suggested("mise install"), Some("mise install".into()));
+        // Not in the list of programs a rule is suggested for.
+        assert_eq!(suggested("kubectl get pods"), None);
+        assert_eq!(suggested("mise install"), None);
         for pattern in [
             "docker exec",
             "docker",
@@ -3555,7 +3580,8 @@ mod tests {
         );
         assert_eq!(patterns(&some, "cargo test && npm run build"), ["npm run"]);
         // At most five.
-        let seven = "git add a && git tag b && git log && git show && git diff && git fetch && ls";
+        let seven =
+            "git add a && git status && git log && git show && git diff && git commit && ls";
         assert_eq!(patterns(&none, seven).len(), MAX_SUGGESTED_RULES);
         // Interpreters, shells, wrappers and runners get none, alone or in a line.
         for line in [
@@ -3580,6 +3606,31 @@ mod tests {
             r"find . -name x -exec sh -c 'ls; id' \;",
             "find . -name x -exec sh -c ls {} +",
             "find . -delete",
+            // Interpreters, wrappers and subcommand runners that no deny list names.
+            "tsx scripts/gen.ts",
+            "ts-node x.ts",
+            "Rscript x.R",
+            "julia x.jl",
+            "cross-env NODE_ENV=test npm test",
+            "flock /tmp/l make",
+            "strace -f ls",
+            "xvfb-run npm test",
+            "chroot /srv ls",
+            "nodemon x.js",
+            "git submodule update --init",
+            "git bisect start",
+            "git -c core.pager=x log",
+            "git fetch origin",
+            "git",
+            "rbenv exec ruby x.rb",
+            "pyenv exec python x.py",
+            "asdf exec ruby x.rb",
+            "volta run node x.js",
+            "fnm exec node x.js",
+            "rustup run nightly cargo test",
+            "yarn run node x.js",
+            "tar -xf a.tar",
+            "a-program-nobody-listed x",
         ] {
             assert!(patterns(&none, alone).is_empty(), "{alone}");
             let line = format!("{alone} && pip install x");
@@ -3606,6 +3657,28 @@ mod tests {
             none.suggest_rules("set_model_card", &Target::Other).len(),
             1
         );
+    }
+
+    #[test]
+    fn every_suggested_program_makes_a_rule_that_may_be_saved() {
+        for (program, subcommands) in SUGGESTED_PROGRAMS {
+            let lines = if subcommands.is_empty() {
+                vec![(*program).to_string()]
+            } else {
+                subcommands
+                    .iter()
+                    .map(|subcommand| format!("{program} {subcommand}"))
+                    .collect()
+            };
+            for line in lines {
+                let suggested = suggest(COMMAND_TOOL, &command(&format!("{line} --flag")));
+                assert_eq!(suggested, Some(rule(COMMAND_TOOL, &line, Allow)), "{line}");
+                assert!(
+                    validate_rule(&rule(COMMAND_TOOL, &line, Allow)).is_ok(),
+                    "{line}"
+                );
+            }
+        }
     }
 
     #[test]
