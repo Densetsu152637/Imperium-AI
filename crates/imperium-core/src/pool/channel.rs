@@ -1,0 +1,204 @@
+//! The connection between two paired computers: a Noise session inside one WebSocket. It says
+//! that both are there, and that a right was taken back. A message is data for this module alone;
+//! none of it reaches the daemon's dispatcher.
+
+use std::future::Future;
+use std::time::Duration;
+
+use axum::extract::ws::{self, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use imperium_remote_proto::noise::Channel;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::time::{Instant, MissedTickBehavior, timeout, timeout_at};
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::{WebSocketStream, tungstenite};
+
+use super::TELL;
+
+/// How often each side says it is there.
+const PING: Duration = Duration::from_secs(10);
+/// How long a side may say nothing before the channel is given up.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// The connecting side's WebSocket.
+pub(super) type Client = WebSocketStream<TlsStream<TcpStream>>;
+
+/// One WebSocket's binary messages, on either side of it.
+pub(super) trait Frames: Send + 'static {
+    /// Whether the frame was sent.
+    fn send_frame(&mut self, frame: Vec<u8>) -> impl Future<Output = bool> + Send;
+    /// The next frame, `None` when the connection ended or sent anything else.
+    fn next_frame(&mut self) -> impl Future<Output = Option<Vec<u8>>> + Send;
+}
+
+impl Frames for WebSocket {
+    async fn send_frame(&mut self, frame: Vec<u8>) -> bool {
+        self.send(ws::Message::Binary(frame.into())).await.is_ok()
+    }
+
+    async fn next_frame(&mut self) -> Option<Vec<u8>> {
+        loop {
+            match self.recv().await? {
+                Ok(ws::Message::Binary(frame)) => return Some(frame.to_vec()),
+                Ok(ws::Message::Ping(_) | ws::Message::Pong(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+}
+
+impl Frames for Client {
+    async fn send_frame(&mut self, frame: Vec<u8>) -> bool {
+        self.send(tungstenite::Message::Binary(frame.into()))
+            .await
+            .is_ok()
+    }
+
+    async fn next_frame(&mut self) -> Option<Vec<u8>> {
+        loop {
+            match self.next().await? {
+                Ok(tungstenite::Message::Binary(frame)) => return Some(frame.to_vec()),
+                Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum Message {
+    /// The connecting computer, first of all.
+    Hello {
+        name: String,
+    },
+    /// The answer: the pairing is recorded.
+    Paired {
+        name: String,
+    },
+    Ping,
+    /// The sender took back the right this channel stands for.
+    Revoked,
+    /// The answer: the receiver dropped its half.
+    Dropped,
+}
+
+/// A WebSocket with the Noise session in it.
+pub(super) struct Link<S> {
+    pub(super) socket: S,
+    pub(super) noise: Channel,
+}
+
+impl<S: Frames> Link<S> {
+    /// Sends `message`; `false` when it could not be sent within [`TELL`].
+    pub(super) async fn say(&mut self, message: &Message) -> bool {
+        let sealed = serde_json::to_vec(message)
+            .ok()
+            .and_then(|text| self.noise.seal(&text).ok());
+        let Some(frames) = sealed else {
+            return false;
+        };
+        let socket = &mut self.socket;
+        let sending = async move {
+            for frame in frames {
+                if !socket.send_frame(frame).await {
+                    return false;
+                }
+            }
+            true
+        };
+        timeout(TELL, sending).await.unwrap_or(false)
+    }
+
+    /// The next message, `None` when the connection ended or did not hold to the protocol.
+    pub(super) async fn hear(&mut self) -> Option<Message> {
+        loop {
+            let frame = self.socket.next_frame().await?;
+            if let Some(text) = self.noise.open(&frame).ok()? {
+                return serde_json::from_slice(&text).ok();
+            }
+        }
+    }
+
+    /// Tells the other computer that the right is gone; whether it dropped its half.
+    async fn say_revoked(&mut self) -> bool {
+        if !self.say(&Message::Revoked).await {
+            return false;
+        }
+        let answer = async {
+            loop {
+                match self.hear().await {
+                    // Both sides may take it back at once.
+                    Some(Message::Dropped | Message::Revoked) => return true,
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        };
+        timeout(TELL, answer).await.unwrap_or(false)
+    }
+}
+
+/// Why a channel closed.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum End {
+    Revoked,
+    RevokedByPeer,
+    Replaced,
+    Lost,
+}
+
+impl End {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            End::Revoked => "revoked here",
+            End::RevokedByPeer => "revoked by the other computer",
+            End::Replaced => "replaced by a new pairing",
+            End::Lost => "the connection ended",
+        }
+    }
+}
+
+/// Holds `link` open until `closing` says to close it, the other side does, or it falls silent.
+/// It is closed when this returns. `drop_half` runs when the other side takes the right back, and
+/// says whether this side's half is gone for good, which is what the other side is then told.
+pub(super) async fn hold<S: Frames>(
+    mut link: Link<S>,
+    mut closing: oneshot::Receiver<oneshot::Sender<bool>>,
+    drop_half: impl FnOnce() -> bool + Send,
+) -> End {
+    let mut ping = tokio::time::interval(PING);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut heard = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            close = &mut closing => {
+                let Ok(answer) = close else {
+                    return End::Replaced;
+                };
+                let told = link.say_revoked().await;
+                drop(link);
+                let _ = answer.send(told);
+                return End::Revoked;
+            }
+            message = timeout_at(heard + IDLE, link.hear()) => match message {
+                Ok(Some(Message::Ping)) => heard = Instant::now(),
+                Ok(Some(Message::Revoked)) => {
+                    if drop_half() {
+                        link.say(&Message::Dropped).await;
+                    }
+                    return End::RevokedByPeer;
+                }
+                _ => return End::Lost,
+            },
+            _ = ping.tick() => {
+                if !link.say(&Message::Ping).await {
+                    return End::Lost;
+                }
+            }
+        }
+    }
+}

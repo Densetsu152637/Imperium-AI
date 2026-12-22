@@ -157,6 +157,97 @@ impl Connection {
                 self.secret_write_gate(params.rotate, "read or rotate the API token")?;
                 crate::openai::token(&self.state, params)
             }),
+            #[cfg(feature = "pool")]
+            _ => return self.dispatch_pool(c),
+            #[cfg(not(feature = "pool"))]
+            _ => return None,
+        })
+    }
+
+    /// The `pool.*` methods: `None` for any other. Each says who may send work to this machine or
+    /// take it from here, or lists that, so each is the user's own call ([`Self::user_only`]).
+    #[cfg(feature = "pool")]
+    fn dispatch_pool(&self, c: &mut Dispatch<'_>) -> Option<Result<Value, ErrorObject>> {
+        use std::net::{AddrParseError, SocketAddr};
+
+        use crate::pool::{self, PoolError};
+        use imperium_protocol::methods::{
+            PoolPairAccept, PoolPairAcceptResult, PoolPairBegin, PoolPairBeginResult, PoolPeers,
+            PoolPeersParams, PoolPeersResult, PoolRevoke, PoolRevokeResult,
+        };
+        let refused = |error: PoolError| {
+            let code = if error.is_the_callers() {
+                codes::INVALID_PARAMS
+            } else {
+                codes::INTERNAL_ERROR
+            };
+            ErrorObject::new(code, error.to_string())
+        };
+        let state = Arc::clone(&self.state);
+        Some(match c.method {
+            PoolPairBegin::NAME => {
+                call_later::<PoolPairBegin, _>(c.params.take(), c.later, |params| {
+                    let admitted = self.user_only("pair a computer");
+                    async move {
+                        admitted?;
+                        let not_an_address = |_: AddrParseError| {
+                            let message =
+                                "listen is not an address and port such as 192.168.1.20:7700";
+                            ErrorObject::new(codes::INVALID_PARAMS, message)
+                        };
+                        let listen = match params.listen {
+                            Some(listen) => Some(
+                                listen
+                                    .trim()
+                                    .parse::<SocketAddr>()
+                                    .map_err(not_an_address)?,
+                            ),
+                            None => None,
+                        };
+                        let code = pool::begin(&state, listen, pool::CODE_LIFETIME)
+                            .await
+                            .map_err(refused)?;
+                        Ok(PoolPairBeginResult {
+                            code: code.to_string(),
+                            expires_in_s: pool::CODE_LIFETIME.as_secs(),
+                            addresses: code.addresses.iter().map(ToString::to_string).collect(),
+                        })
+                    }
+                })
+            }
+            PoolPairAccept::NAME => {
+                call_later::<PoolPairAccept, _>(c.params.take(), c.later, |params| {
+                    let admitted = self.user_only("pair a computer");
+                    async move {
+                        admitted?;
+                        let peer = pool::accept(&state, &params.code).await.map_err(refused)?;
+                        Ok(PoolPairAcceptResult { peer })
+                    }
+                })
+            }
+            PoolPeers::NAME => call::<PoolPeers>(c.params.take(), |_: PoolPeersParams| {
+                self.user_only("list the paired computers")?;
+                let pool = pool::of(&state).map_err(refused)?;
+                Ok(PoolPeersResult {
+                    peers: pool.peers(),
+                    pairing_open: pool.pairing_open(),
+                })
+            }),
+            PoolRevoke::NAME => call_later::<PoolRevoke, _>(c.params.take(), c.later, |params| {
+                let admitted = self.user_only("unpair a computer");
+                async move {
+                    admitted?;
+                    let pool = pool::of(&state).map_err(refused)?;
+                    let revoked = pool
+                        .revoke(&params.id, params.right)
+                        .await
+                        .map_err(refused)?;
+                    Ok(PoolRevokeResult {
+                        found: revoked.found,
+                        peer_told: revoked.peer_told,
+                    })
+                }
+            }),
             _ => return None,
         })
     }

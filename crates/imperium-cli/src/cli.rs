@@ -140,6 +140,12 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: PhoneCommand,
     },
+    /// The machine pool: pair your own computers on your local network, list them and revoke them.
+    #[cfg(feature = "pool")]
+    Pool {
+        #[command(subcommand)]
+        command: crate::pool::PoolCommand,
+    },
     /// Imperium Cloud: one key and one prepaid balance for hosted models (optional).
     Cloud {
         #[command(subcommand)]

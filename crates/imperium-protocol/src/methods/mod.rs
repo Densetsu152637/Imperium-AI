@@ -41,6 +41,8 @@ mod permission_envelopes;
 mod pets;
 mod phone;
 mod plugins;
+#[cfg(any(test, feature = "pool"))]
+mod pool;
 mod pull_requests;
 mod resources;
 mod review;
@@ -72,6 +74,8 @@ pub use mods::*;
 pub use pets::*;
 pub use phone::*;
 pub use plugins::*;
+#[cfg(any(test, feature = "pool"))]
+pub use pool::*;
 pub use pull_requests::*;
 pub use resources::*;
 pub use review::*;

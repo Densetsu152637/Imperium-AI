@@ -101,6 +101,14 @@ for package in imperium-core imperium-cli imperium-desktop; do
     echo "$package enables imperium-core's testing feature in a normal build." >&2
     exit 1
   fi
+  # Nor the machine pool, which is not in a release yet: neither through a dependency, nor as the
+  # package's own feature, which the tree does not list.
+  own="$(cargo tree --locked -p "$package" --edges normal --depth 0 --format '{p} [{f}]')"
+  if grep -F 'imperium-protocol feature "pool"' <<<"$tree" ||
+    grep -E '\[(.*,)?pool(,.*)?\]' <<<"$own"; then
+    echo "$package enables the pool feature in a normal build." >&2
+    exit 1
+  fi
 done
 # The tree does not list the features of the package it is asked about, so the daemon's own are
 # read here (`default = ["testing"]` would pass above).
@@ -123,6 +131,10 @@ grep -qF 'imperium-web feature "test-support"' <<<"$tree" || {
 }
 grep -qF 'imperium-core feature "testing"' <<<"$tree" || {
   echo "cargo tree no longer lists imperium-core's testing feature; fix the leak check." >&2
+  exit 1
+}
+grep -qF 'imperium-protocol feature "pool"' <<<"$tree" || {
+  echo "cargo tree no longer lists imperium-protocol's pool feature; fix the leak check." >&2
   exit 1
 }
 cargo clippy --workspace --all-targets --locked -- -D warnings
