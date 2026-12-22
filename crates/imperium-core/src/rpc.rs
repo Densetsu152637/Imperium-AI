@@ -2245,7 +2245,11 @@ mod tests {
             ),
         ] {
             for params in [params.clone(), json!({})] {
-                assert_eq!(code(&mut connection, params).await, codes::FORBIDDEN, "{who}");
+                assert_eq!(
+                    code(&mut connection, params).await,
+                    codes::FORBIDDEN,
+                    "{who}"
+                );
             }
         }
         let mut app = handshaken().as_desktop_app_for_tests();

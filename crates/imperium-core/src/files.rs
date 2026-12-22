@@ -41,9 +41,9 @@ use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
 use imperium_protocol::methods::{
-    FILES_STAT_MAX, FileContent, FileRoot, FileRootKind, FilesBaselineParams, FilesBaselineResult,
-    FilesListParams, FilesListResult, FilesLocateParams, FilesLocateResult, FilesReadParams,
-    FileNeeds, FilesStatParams, FilesStatResult, FilesWriteConflict, SessionWorktree,
+    FILES_STAT_MAX, FileContent, FileNeeds, FileRoot, FileRootKind, FilesBaselineParams,
+    FilesBaselineResult, FilesListParams, FilesListResult, FilesLocateParams, FilesLocateResult,
+    FilesReadParams, FilesStatParams, FilesStatResult, FilesWriteConflict, SessionWorktree,
 };
 use imperium_tools::Workspace;
 use serde::{Deserialize, Serialize};
@@ -138,7 +138,9 @@ fn conflict_text(now: &FilesWriteConflict) -> &'static str {
 fn needs_text(needs: &FileNeeds) -> &'static str {
     match needs {
         FileNeeds::Secret => "this file holds secrets; confirm to save it",
-        FileNeeds::Harness => "this file changes what agents in this project run; confirm to save it",
+        FileNeeds::Harness => {
+            "this file changes what agents in this project run; confirm to save it"
+        }
     }
 }
 

@@ -380,9 +380,8 @@ fn open_no_follow(parent: &Dir, name: &str) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(
-        (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
-    );
+    options
+        .custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32);
     // FILE_FLAG_OPEN_REPARSE_POINT
     #[cfg(windows)]
     options.custom_flags(0x0020_0000);
@@ -397,10 +396,9 @@ fn identity_at(parent: &Dir, name: &str) -> Option<String> {
 
 /// Whether the target's name is still the file that was judged.
 fn still_named(opened: &Opened) -> bool {
-    opened
-        .meta
-        .as_ref()
-        .is_some_and(|meta| identity_at(&opened.parent, &opened.name).as_ref() == Some(&meta.file_id))
+    opened.meta.as_ref().is_some_and(|meta| {
+        identity_at(&opened.parent, &opened.name).as_ref() == Some(&meta.file_id)
+    })
 }
 
 /// Writes `bytes` over the whole file; the old end is cut off last, so a crash before that
@@ -455,9 +453,9 @@ fn open_for_writing(opened: &Opened) -> Result<std::fs::File, FilesError> {
 fn open_for_writing(opened: &Opened) -> Result<std::fs::File, FilesError> {
     use cap_std::fs::OpenOptionsExt;
     let mut options = OpenOptions::new();
-    options.write(true).custom_flags(
-        (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
-    );
+    options
+        .write(true)
+        .custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32);
     let file = opened
         .parent
         .open_with(&opened.name, &options)
@@ -481,7 +479,11 @@ fn open_for_writing(opened: &Opened) -> Result<std::fs::File, FilesError> {
     for wait in [50, 100, 200, 400, 800, 0] {
         match file_locks::reopen_for_write(&judged) {
             Ok(file) => return Ok(file),
-            Err(error) if error.raw_os_error().is_some_and(|code| HELD.contains(&code)) => {
+            Err(error)
+                if error
+                    .raw_os_error()
+                    .is_some_and(|code| HELD.contains(&code)) =>
+            {
                 std::thread::sleep(Duration::from_millis(wait));
             }
             Err(error) => return Err(not_writable(&error)),
@@ -591,11 +593,7 @@ mod beside {
         }
     }
 
-    pub(super) fn stage(
-        target: &Opened,
-        bytes: &[u8],
-        shown: &Path,
-    ) -> Result<Staged, FilesError> {
+    pub(super) fn stage(target: &Opened, bytes: &[u8], shown: &Path) -> Result<Staged, FilesError> {
         use cap_std::fs::OpenOptionsExt;
         let old = target.file.as_ref().ok_or(FilesError::Missing)?;
         let old = old.try_clone().map_err(FilesError::Io)?.into_std();
