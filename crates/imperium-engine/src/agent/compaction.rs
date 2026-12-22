@@ -695,8 +695,10 @@ impl Agent {
     ) -> Result<T, SwitchError> {
         let mut stop = self.shared.controls.stop_signal();
         tokio::select! {
-            output = work => Ok(output),
+            // The stop first: work that comes up after it is not begun.
+            biased;
             Ok(_) = stop.wait_for(|stopped| *stopped) => Err(SwitchError::Summary("stopped".into())),
+            output = work => Ok(output),
         }
     }
 

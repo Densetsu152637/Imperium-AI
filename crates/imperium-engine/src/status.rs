@@ -23,6 +23,9 @@ struct Tracker {
     base: Option<SessionStatus>,
     /// Agents waiting for a permission answer.
     asking: HashMap<String, usize>,
+    /// The session's subagents, at any depth, and whether each is working: one may go on after
+    /// the root's turn ended.
+    subagents: HashMap<String, bool>,
     paused: bool,
     /// The user stopped the session; it stays paused until they resume it.
     stopped: bool,
@@ -42,6 +45,14 @@ struct Tracker {
 }
 
 impl Tracker {
+    /// The root's turn ended, and with it what waited for an answer, except the requests of
+    /// subagents that go on working.
+    fn clear_asking(&mut self) {
+        let subagents = &self.subagents;
+        self.asking
+            .retain(|agent, _| subagents.get(agent).is_some_and(|working| *working));
+    }
+
     fn current(&self) -> (SessionStatus, Option<String>) {
         if self.asking.values().any(|count| *count > 0) {
             return (SessionStatus::NeedsAttention, None);
@@ -56,6 +67,10 @@ impl Tracker {
             return (SessionStatus::NeedsModel, None);
         }
         let base = self.base.unwrap_or(SessionStatus::Idle);
+        // Before the overlay: a session that watches or merged is not done while one works.
+        if base == SessionStatus::Idle && self.subagents.values().any(|working| *working) {
+            return (SessionStatus::Working, Some("a subagent is working".into()));
+        }
         match (&base, &self.overlay) {
             (SessionStatus::Idle, Some((status, detail))) => (*status, Some(detail.clone())),
             (SessionStatus::NeedsAttention, _) => (base, self.unusable.clone()),
@@ -168,7 +183,7 @@ impl Controls {
             SessionEvent::TurnCompleted { .. } if root => {
                 tracker.base = Some(SessionStatus::Idle);
                 tracker.awaiting_turn = false;
-                tracker.asking.clear();
+                tracker.clear_asking();
                 tracker.unusable = None;
             }
             SessionEvent::TurnFailed { message } if root => {
@@ -177,7 +192,7 @@ impl Controls {
                     .contains(imperium_api::UNUSABLE_MODEL_MARKER)
                     .then(|| message.clone());
                 tracker.awaiting_turn = false;
-                tracker.asking.clear();
+                tracker.clear_asking();
                 tracker.paused = false;
                 tracker.hold = None;
             }
@@ -210,6 +225,21 @@ impl Controls {
             SessionEvent::Resumed {} => {
                 tracker.paused = false;
                 tracker.hold = None;
+            }
+            SessionEvent::TaskSpawned { task_id, .. }
+            | SessionEvent::TaskResumed { task_id, .. } => {
+                tracker.subagents.insert(task_id.clone(), true);
+            }
+            SessionEvent::TaskFinished { task_id, .. }
+            | SessionEvent::TaskPaused { task_id, .. } => {
+                tracker.asking.remove(task_id);
+                tracker.subagents.insert(task_id.clone(), false);
+            }
+            // A task that is tried again on another model reports first, then starts a turn.
+            SessionEvent::TurnStarted { .. } => {
+                if let Some(working) = tracker.subagents.get_mut(&event.agent_id) {
+                    *working = true;
+                }
             }
             SessionEvent::WorkStopped {} if root => {
                 tracker.stopped = true;
@@ -490,6 +520,69 @@ mod tests {
             attachments: Vec::new(),
         }));
         assert_eq!(controls.status(), (SessionStatus::Working, None));
+    }
+
+    #[test]
+    fn a_subagent_that_outlives_the_roots_turn_keeps_the_session_working() {
+        let controls = Controls::new(policy("stop"));
+        let by = |agent: &str, event| {
+            controls.observe(&AgentEvent {
+                agent_id: agent.into(),
+                event,
+            });
+            controls.status().0
+        };
+        let completed = || SessionEvent::TurnCompleted {
+            usage: Default::default(),
+            cost_usd: None,
+            steps: 1,
+        };
+        let started = || SessionEvent::TurnStarted {
+            text: "x".into(),
+            attachments: Vec::new(),
+        };
+        let spawned = |id: &str| SessionEvent::TaskSpawned {
+            task_id: id.into(),
+            brief: "b".into(),
+            model: "m".into(),
+            title: String::new(),
+            at_ms: None,
+        };
+        let finished = |id: &str| SessionEvent::TaskFinished {
+            task_id: id.into(),
+            ok: false,
+            report: String::new(),
+            usage: Default::default(),
+            cost_usd: None,
+            result: None,
+            at_ms: None,
+        };
+        by("root", started());
+        by("root", spawned("t1"));
+        // A subagent of the subagent, which outlives it too.
+        by("t1", spawned("t2"));
+        assert_eq!(by("root", completed()), SessionStatus::Working);
+        // Its question outlives the root's turn as well.
+        let asked = SessionEvent::PermissionRequested {
+            request_id: 1,
+            tool: "write_file".into(),
+            summary: String::new(),
+            suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
+            user_only: None,
+        };
+        assert_eq!(by("t2", asked), SessionStatus::NeedsAttention);
+        assert_eq!(by("root", completed()), SessionStatus::NeedsAttention);
+        assert_eq!(by("t1", finished("t1")), SessionStatus::NeedsAttention);
+        assert_eq!(by("t2", finished("t2")), SessionStatus::Idle);
+        // Tried again on another model: the task's agent starts a turn with no new spawn.
+        assert_eq!(by("t2", started()), SessionStatus::Working);
+        // Stopped is shown before the subagent that halted.
+        assert_eq!(
+            by("root", SessionEvent::WorkStopped {}),
+            SessionStatus::Paused
+        );
     }
 
     #[test]
