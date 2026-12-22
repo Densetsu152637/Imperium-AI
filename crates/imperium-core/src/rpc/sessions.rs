@@ -1,5 +1,5 @@
 use imperium_protocol::jsonrpc::server_features;
-use imperium_protocol::methods::SessionPrepareEnvelope;
+use imperium_protocol::methods::{SessionMove, SessionMoveParams, SessionPrepareEnvelope};
 
 use super::pull_requests::forbidden;
 
@@ -479,6 +479,19 @@ impl Connection {
                     crate::suggestions::respond(Arc::clone(&self.state), params)
                 })
             }
+            // Another project's folders, rules and grants: the user's own process only.
+            SessionMove::NAME => call_later::<SessionMove, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionMoveParams| {
+                    let admitted = self.user_only("move a session to another project");
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        blocking(move || state.move_session(&params)).await
+                    }
+                },
+            ),
             // The user's own process only (see `Connection::delete_gate`): an agent's command, a
             // mod, a phone or a plain token holder cannot delete sessions.
             SessionDelete::NAME => {
@@ -1199,6 +1212,13 @@ impl Connection {
     }
 
     pub(super) fn session(&self, id: &str) -> Result<Arc<Session>, ErrorObject> {
+        // What is sent to a session on its way to another project would run under the old one.
+        if self.state.is_moving(id) {
+            return Err(ErrorObject::new(
+                codes::SESSION_BUSY,
+                "the session is being moved to another project; try again in a moment",
+            ));
+        }
         self.state
             .session(id)
             .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, format!("no session {id:?}")))

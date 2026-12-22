@@ -16,7 +16,7 @@ use imperium_policy::permissions::{
 use imperium_policy::{AgentProfile, Allowlist, ProfileRules};
 use imperium_protocol::agents::{AgentPermissions, ToolAccess};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
-use imperium_protocol::methods::EnvironmentUpdateParams;
+use imperium_protocol::methods::{EnvironmentUpdateParams, UNSORTED_ENVIRONMENT};
 use imperium_protocol::permissions as wire;
 
 use crate::state::DaemonState;
@@ -362,7 +362,10 @@ pub(crate) fn add_rule(
             let session = state
                 .session(session_id)
                 .ok_or_else(|| invalid(format!("no session {session_id:?}")))?;
-            state.summary(&session).environment_id
+            state
+                .summary(&session)
+                .environment_id
+                .filter(|id| id != UNSORTED_ENVIRONMENT)
         }
         (None, None) => None,
     };

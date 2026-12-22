@@ -1,5 +1,7 @@
 use super::*;
 
+use imperium_protocol::methods::UNSORTED_ENVIRONMENT;
+
 /// How long `erase_session` waits for a stopped session to end its turn before it deletes.
 const ERASE_STOP_WAIT: Duration = Duration::from_secs(10);
 /// How many times `erase_session` sweeps for files a halting agent wrote, and how long it lets
@@ -149,7 +151,7 @@ impl DaemonState {
                 Some(env) if self.environments.get(env).is_some() => {
                     self.create_in_environment(env, model, options)
                 }
-                Some(_) => {
+                Some(env) => {
                     let recorded: Vec<String> = meta["folders"]
                         .as_array()
                         .map(|folders| {
@@ -162,6 +164,9 @@ impl DaemonState {
                         .unwrap_or_default();
                     let options = SessionOptions {
                         folders: recorded,
+                        // Moved out of every project by the user: it stays out, where a session
+                        // with no environment recorded would get one for its folder.
+                        environment_id: (env == UNSORTED_ENVIRONMENT).then(|| env.to_string()),
                         ..options
                     };
                     self.create_session_with(project, model, options)
@@ -340,6 +345,11 @@ impl DaemonState {
             .workspaces_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.is_moving(id) {
+            return Err(format!(
+                "session {id} is being moved to another project; try again in a moment"
+            ));
+        }
         let placement = self
             .placements
             .lock()

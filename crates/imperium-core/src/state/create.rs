@@ -1,5 +1,5 @@
 use super::*;
-use imperium_protocol::methods::SessionMode;
+use imperium_protocol::methods::{SessionMode, UNSORTED_ENVIRONMENT};
 
 /// A session's harness request as [`DaemonState::early_harness`] answers it.
 pub(super) struct EarlyHarness {
@@ -1264,6 +1264,8 @@ impl DaemonState {
                             .environment_id
                             .clone()
                             .filter(|environment| crate::workspaces::safe_id(environment))
+                            // Sessions outside every project share no memory.
+                            .filter(|environment| environment != UNSORTED_ENVIRONMENT)
                             .map(|environment| {
                                 let me = self.me.clone();
                                 let fallback = self.workspaces_root();
