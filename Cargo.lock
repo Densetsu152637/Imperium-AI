@@ -3075,6 +3075,7 @@ dependencies = [
  "imperium-limits",
  "imperium-local",
  "imperium-memory",
+ "imperium-pets",
  "imperium-phone-link",
  "imperium-policy",
  "imperium-protocol",

@@ -88,7 +88,7 @@ pub(super) fn usable(daemon: &DaemonState, name: Option<&str>) -> Result<Resolve
 
 /// Puts a running agent's session on `model` from its next turn, telling clients once the
 /// session has taken it.
-fn switch_from_next_turn(daemon: &Arc<DaemonState>, session: Arc<Session>, model: ResolvedModel) {
+pub(super) fn switch_from_next_turn(daemon: &Arc<DaemonState>, session: Arc<Session>, model: ResolvedModel) {
     let spec = model.spec.clone();
     match session.set_model_from_next_turn(model) {
         Ok(applied) => {

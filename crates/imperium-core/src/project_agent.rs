@@ -732,7 +732,7 @@ fn start_environment_agent(
         if let Some(chosen) = chosen
             && recorded.is_some_and(|recorded| recorded != chosen.spec)
         {
-            model::switch_from_next_turn(daemon, &env.id, agent, Arc::clone(&session), chosen);
+            model::switch_from_next_turn(daemon, Arc::clone(&session), chosen);
         }
     }
     daemon.project_agents().lock_environments().insert(
