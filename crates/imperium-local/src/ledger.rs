@@ -6,10 +6,16 @@
 //! GPU, until the next daemon starts. So every server's process id, start time and name is
 //! written here when it starts, and the next daemon sweeps what is still running under the
 //! same id, start time and name before it loads anything of its own.
+//!
+//! A server started through a cap unit is matched by id and start time alone: on Linux the unit's
+//! launcher `exec`s it, which keeps both and changes the name, usually after it was written down.
 
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "children.txt";
+/// Written in place of the name of a server started through a cap unit: any name matches it.
+/// No process name holds a `/`.
+const ANY_NAME: &str = "/";
 /// How far a process's start time may differ from the one written down, in seconds: the
 /// process table's start times are rounded and, on Linux, move when the clock is stepped.
 const START_SLACK_SECS: u64 = 2;
@@ -21,6 +27,15 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
     LEDGER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How a server was started, which decides what [`sweep`] can know it by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Started {
+    /// Spawned as itself: its name is the one it keeps.
+    Directly,
+    /// Spawned through a cap unit: its name may still be the launcher's when it is written down.
+    InUnit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,12 +94,13 @@ fn identity(system: &mut sysinfo::System, pid: u32) -> Option<(u64, String)> {
 
 fn is_running(system: &mut sysinfo::System, entry: &Entry) -> bool {
     identity(system, entry.pid).is_some_and(|(started, name)| {
-        started.abs_diff(entry.started) <= START_SLACK_SECS && name == entry.name
+        started.abs_diff(entry.started) <= START_SLACK_SECS
+            && (entry.name == ANY_NAME || name == entry.name)
     })
 }
 
 /// Writes down a server the daemon just started, and forgets the ones that have ended.
-pub fn record(dir: &Path, pid: u32) {
+pub fn record(dir: &Path, pid: u32, how: Started) {
     let _exclusive = exclusive();
     let mut system = sysinfo::System::new();
     let Some((started, name)) = identity(&mut system, pid) else {
@@ -94,12 +110,17 @@ pub fn record(dir: &Path, pid: u32) {
         .into_iter()
         .filter(|entry| is_running(&mut system, entry))
         .collect();
+    let name = match how {
+        Started::Directly => name,
+        Started::InUnit => ANY_NAME.to_string(),
+    };
     entries.push(Entry { pid, started, name });
     write(dir, &entries);
 }
 
 /// Ends the servers an earlier daemon left running, and empties the ledger. Returns how many
-/// were ended. Only a process with the recorded id, start time and name is touched.
+/// were ended. Only a process with the recorded id and start time is
+/// touched, and, unless it was started in a unit, the recorded name.
 pub fn sweep(dir: &Path) -> usize {
     let _exclusive = exclusive();
     let mut system = sysinfo::System::new();
@@ -110,7 +131,7 @@ pub fn sweep(dir: &Path) -> usize {
         }
         let pid = sysinfo::Pid::from_u32(entry.pid);
         if let Some(process) = system.process(pid) {
-            tracing::warn!(pid = entry.pid, name = %entry.name, "ending a server an earlier daemon left running");
+            tracing::warn!(pid = entry.pid, name = %process.name().to_string_lossy(), "ending a server an earlier daemon left running");
             process.kill();
             ended += 1;
         }
@@ -148,7 +169,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut left = child();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        record(dir.path(), left.id());
+        record(dir.path(), left.id(), Started::Directly);
         assert_eq!(read(dir.path()).len(), 1);
 
         assert_eq!(sweep(dir.path()), 1);
@@ -161,7 +182,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut left = child();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        record(dir.path(), left.id());
+        record(dir.path(), left.id(), Started::Directly);
         let mut entries = read(dir.path());
         // The table's start time moved by a second since it was written down.
         entries[0].started += 1;
@@ -171,20 +192,48 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_server_is_ended_whatever_name_it_was_written_down_under() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut left = child();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        record(dir.path(), left.id(), Started::InUnit);
+        assert_eq!(read(dir.path())[0].name, ANY_NAME);
+        assert_eq!(sweep(dir.path()), 1);
+        assert!(left.wait().is_ok(), "the server was ended");
+    }
+
+    #[test]
+    fn a_direct_server_under_another_name_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = child();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        record(dir.path(), other.id(), Started::Directly);
+        let mut entries = read(dir.path());
+        entries[0].name = "another".into();
+        write(dir.path(), &entries);
+        assert_eq!(sweep(dir.path()), 0);
+        assert!(other.try_wait().unwrap().is_none(), "still running");
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    #[test]
     fn a_reused_process_id_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mut other = child();
         std::thread::sleep(std::time::Duration::from_millis(300));
         // The ledger names this id with another start time: the process is not that server.
-        write(
-            dir.path(),
-            &[Entry {
-                pid: other.id(),
-                started: 1,
-                name: "ping".into(),
-            }],
-        );
-        assert_eq!(sweep(dir.path()), 0);
+        for name in ["ping", ANY_NAME] {
+            write(
+                dir.path(),
+                &[Entry {
+                    pid: other.id(),
+                    started: 1,
+                    name: name.into(),
+                }],
+            );
+            assert_eq!(sweep(dir.path()), 0);
+        }
         assert!(other.try_wait().unwrap().is_none(), "still running");
         let _ = other.kill();
         let _ = other.wait();

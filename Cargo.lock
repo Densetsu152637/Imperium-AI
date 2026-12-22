@@ -3377,6 +3377,7 @@ dependencies = [
  "imperium-config",
  "imperium-engine",
  "imperium-ipc",
+ "imperium-limits",
  "imperium-models",
  "imperium-protocol",
  "imperium-tools",
