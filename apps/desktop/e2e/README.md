@@ -1,7 +1,7 @@
 # End-to-end checks
 
 The desktop interface driven in Chromium and WebKit against a fake daemon. Run with
-`pnpm --filter @imperium/desktop e2e` (the `web` job of CI does, through `scripts/check-web.sh`).
+`pnpm --filter @imperium/desktop e2e` (the `web-e2e` jobs of CI do, in four parts, through `scripts/check-web.sh e2e`).
 
 ## The harness
 
@@ -30,7 +30,7 @@ After a journey's last step, in reduced-transparency mode:
 3. `matrix.ts`: a screenshot in dark, light and reduced transparency at 1440 × 900, 1024 × 700 and
    560 × 800, under `test-results/matrix/<browser>/<journey>/`. A journey may name more sizes
    (`extraSizes`): J13 adds 860 × 900, the window that exactly fits the column minimums. CI keeps
-   them as the `e2e-matrix` artefact. Nothing compares them with a baseline.
+   them as the `e2e-matrix-<part>` artefacts. Nothing compares them with a baseline.
 
 `forced-colours.spec.ts` is J18: J3, J5, J10 and J13 again under emulated forced colours
 (Chromium only), with computed-style checks that each state differs from its neighbour.
