@@ -6,7 +6,7 @@
 | ----------- | --------------------------------------------------------- | ------------------------------------------------ |
 | Files       | `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep` (implemented) | Exact-match edits (`old_string` must be unique, or `replace_all` changes every occurrence); reads numbered, capped at 2,000 lines and a window-sized character budget by default and paged with `offset`/`limit`; `list_dir` capped at 500 entries and paged with `offset`; [searches](#glob-and-grep-implemented) honour `.gitignore` and page with `offset` |
 | Execution   | `run_command`, `command_output`, `command_stop` (implemented) | Runs in the project root via `cmd /C` (the line passed verbatim) or `sh -c`; default timeout 120 s; returns exit code, stdout, stderr; `background: true` [returns a process id at once](#background-commands-implemented) |
-| Web         | `web.search`, `web.fetch`                                 | Search providers: SearXNG (self-hosted), Brave, Tavily, Kagi, Exa; pluggable. Pages are [cached](#fetch-cache-and-robotstxt-implemented) and `robots.txt` is honoured |
+| Web         | `web.search`, `web.fetch`                                 | Search providers: [local search](#local-search-implemented) (the default), SearXNG (self-hosted), Brave, Tavily, Kagi, Exa; pluggable. Pages are [cached](#fetch-cache-and-robotstxt-implemented) and `robots.txt` is honoured |
 | Browser     | `browser.open`, `browser.read`, `browser.act`, `browser.screenshot` | Chromium over CDP; visible or headless |
 | Agents      | `spawn_agent`, `await_tasks`, `send_to_task`, `cancel_task` | See [agent engine](03-agent-engine.md)        |
 | Media       | `media.generate`, `media.transcribe`                      | See [media](09-media-generation.md)              |
@@ -17,7 +17,7 @@
 Implemented in phase 8 (`imperium-web`): `web_fetch` reads an http(s) page as text (title,
 final URL, scripts and markup removed, long pages in chunks via `offset` and `limit`; non-text
 content is refused) and `web_search` queries the configured provider (`web.search` =
-`searxng` with `web.searxng_url`, or `brave`, `tavily`, `kagi` or `exa` with a key from the
+`local`, the default, `searxng` with `web.searxng_url`, or `brave`, `tavily`, `kagi` or `exa` with a key from the
 keychain, never from the settings file; `web.search_fallback` names more providers to try in
 order, see [resilience](#blocked-pages-and-search-fallbacks-implemented))
 and returns numbered results. Each provider implements the `SearchProvider` trait and is built
@@ -32,7 +32,7 @@ into a `web_search` query, and so to the search provider; a `web_fetch` to an al
 carry data in its URL the same way. Domain rules limit where fetches go, not what queries say.
 This applies to every agent with the web tools, including [knowledge-agent](21-knowledge-agents.md)
 forks, which may use the web by the user's decision. Mitigations available today: turn search
-off (`web.search` unset), a [permission profile](#agent-permission-profiles-implemented) with
+off (`web.search = "none"`), a [permission profile](#agent-permission-profiles-implemented) with
 local files only, or an ask rule on `web_search`; query screening is not built.
 
 ### Blocked pages and search fallbacks (implemented)
@@ -83,6 +83,23 @@ request carries the same honest `User-Agent` (`Imperium/<version> (AI agent web 
   write to `config.toml` is not checked. For real protection use the OS or container
   isolation tier, or an ask rule on `run_command`. Turning a provider on stays the user's
   decision.
+
+### Local search (implemented)
+
+`web.search = "local"`, the default, is a SearXNG that the daemon runs on this computer. Install it
+from Settings, Web and browser or with `imperium search local install`; both show each download with
+its source, size and digest, and the licence (AGPL-3.0; Imperium does not ship SearXNG). Until it is
+installed, `web_search` says so and tells the agent to ask the user.
+
+Searches go from this computer's address straight to the engines that are on, which see the address
+and the search but no cookies or account. SearXNG presents itself as a web browser; the honest
+`User-Agent` above is that of Imperium's own requests. An engine that shows a CAPTCHA or refuses
+searches is paused for the time SearXNG sets, also across restarts; Imperium does not try to get
+around it.
+
+`local_search.install`, `.update`, `.use` and `.remove` are answered only to a process of the user's
+own; the command floor asks for the same commands of an agent. The settings are `web.local.*`
+([10](10-configuration.md)).
 
 ### Fetch cache and robots.txt (implemented)
 
@@ -1016,6 +1033,9 @@ open. SSH stays refused on macOS, on Linux without systemd-logind, under WSL, an
 with `UsePAM no` or `UseDNS yes`. A process with the spawn mark is refused whatever its ancestors
 are, and so are the app's Terminal pane and a client forwarded with `imperium --remote`. A login that
 passes through another machine and comes back looks like any other login from that machine.
+On Windows, an administrator's SSH session is elevated. A daemon that is not elevated cannot read its
+environment, so it cannot rule out that an agent started the command, and refuses the options. Use the
+machine's own terminal, or log in as a standard user.
 Everything else that only the user may do (session modes, settings, rules, grants, answering
 requests) still needs the machine's own terminal or the desktop app.
 
