@@ -21,10 +21,13 @@ use imperium_protocol::methods::{
 };
 use tokio::sync::mpsc;
 
-use crate::client::{Caller, Client, Notifications};
+use crate::client::{Caller, Client};
 
 /// How long the terminal has to say what it can draw.
 const ATTRIBUTES_TIMEOUT: Duration = Duration::from_millis(300);
+/// How far behind `pet.list`, in time sent and in time received, a `pet.state` that was on its
+/// way while the list was answered may be.
+const IN_FLIGHT_MS: u64 = 5_000;
 
 #[derive(Debug, Args)]
 pub struct PetArgs {
@@ -85,9 +88,15 @@ pub async fn run(client: Client, args: PetArgs) -> anyhow::Result<()> {
     }
 }
 
-async fn show(mut client: Client, args: PetArgs) -> anyhow::Result<()> {
+async fn show(client: Client, args: PetArgs) -> anyhow::Result<()> {
     let mut out = io::stdout();
-    let listing = client.call::<PetList>(PetListParams {}).await?;
+    let Opening {
+        clock,
+        caller,
+        listing,
+        first,
+        states,
+    } = open(client).await?;
     if let Some(PetCommand::List) = args.command {
         return Ok(write_list(&mut out, &listing)?);
     }
@@ -101,16 +110,16 @@ async fn show(mut client: Client, args: PetArgs) -> anyhow::Result<()> {
     }
     // Only to be spared the other notifications: a daemon that refuses sends them all.
     let topics = vec![PET_STATE.to_string()];
-    let _ = client
+    let _ = caller
         .call::<EventsSubscribe>(EventsSubscribeParams { topics })
         .await;
-    let (caller, notifications) = client.into_split();
     let drawing = drawing_without_asking(args.graphics, out.is_terminal(), &variable);
     if drawing == Drawing::Text {
-        return follow_in_text(&mut out, listing.state, notifications).await;
+        return follow_in_text(&mut out, first, states).await;
     }
 
-    let mut keys = Keys::open();
+    // `stty` runs in there: on this thread it would hold up the states that arrive meanwhile.
+    let mut keys = tokio::task::spawn_blocking(Keys::open).await?;
     let drawing = match drawing {
         Drawing::Blocks(_) if args.graphics == Graphics::Auto && keys.unbuffered() => {
             let reply = keys.ask_attributes(&mut out).await?;
@@ -130,7 +139,7 @@ async fn show(mut client: Client, args: PetArgs) -> anyhow::Result<()> {
         }),
         last: None,
     };
-    viewer.follow(listing.state, notifications, keys).await
+    viewer.follow(clock, first, states, keys).await
 }
 
 fn write_list(out: &mut impl Write, listing: &PetListResult) -> io::Result<()> {
@@ -401,10 +410,26 @@ impl<W: Write> Drop for Screen<W> {
 // ----------------------------------------------------------------------------------------------
 // Following the pet
 
+/// This process's clock, in milliseconds: one that nobody sets while the pet is shown.
+#[derive(Debug, Clone, Copy)]
+struct Clock(Instant);
+
+impl Clock {
+    fn start() -> Self {
+        Clock(Instant::now())
+    }
+
+    fn now(self) -> u64 {
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
 /// A `pet.state` and how the daemon's clock relates to this process's.
 #[derive(Debug, Clone)]
 struct Showing {
     state: PetStateInfo,
+    /// When it arrived, on this process's clock.
+    received: u64,
     since: u64,
     offset: i64,
 }
@@ -419,6 +444,7 @@ impl Showing {
         };
         Showing {
             state,
+            received: local,
             since,
             offset,
         }
@@ -443,17 +469,95 @@ impl Showing {
     }
 }
 
-/// The state in `notification`, unless it is of another kind or older than `current` (one that
-/// was on its way while `pet.list` answered).
-fn newer(notification: Notification, current: Option<&PetStateInfo>) -> Option<PetStateInfo> {
-    if notification.method != PET_STATE {
-        return None;
+/// The connection once `pet.list` was answered.
+struct Opening {
+    clock: Clock,
+    caller: Caller,
+    listing: PetListResult,
+    /// The state in `listing`.
+    first: Option<Showing>,
+    states: States,
+}
+
+/// Asks for the pets. Every state, the listed one too, is tied to the clock as it arrives, so
+/// nothing done before it is drawn puts the animation behind the daemon's.
+async fn open(client: Client) -> anyhow::Result<Opening> {
+    let clock = Clock::start();
+    let (caller, notifications) = client.into_split();
+    let receiver = received(notifications.into_receiver(), clock);
+    let listing = caller.call::<PetList>(PetListParams {}).await?;
+    let answered = clock.now();
+    let first = listing
+        .state
+        .clone()
+        .map(|state| Showing::new(state, answered));
+    Ok(Opening {
+        clock,
+        caller,
+        listing,
+        states: States::new(receiver, first.as_ref()),
+        first,
+    })
+}
+
+/// Reads the `pet.state` notifications in a task of their own, so each gets the time it arrived
+/// and not the time somebody looked at it.
+fn received(
+    mut notifications: mpsc::UnboundedReceiver<Notification>,
+    clock: Clock,
+) -> mpsc::UnboundedReceiver<Showing> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(notification) = notifications.recv().await {
+            if notification.method != PET_STATE {
+                continue;
+            }
+            let Ok(state) = serde_json::from_value(notification.params) else {
+                continue;
+            };
+            if sender.send(Showing::new(state, clock.now())).is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+/// The states that follow the one `pet.list` gave.
+struct States {
+    receiver: mpsc::UnboundedReceiver<Showing>,
+    /// When the listed state was sent and received, until a later one arrives.
+    listed: Option<(u64, u64)>,
+}
+
+impl States {
+    fn new(receiver: mpsc::UnboundedReceiver<Showing>, first: Option<&Showing>) -> Self {
+        let listed = first.and_then(|first| Some((first.state.now_unix_ms?, first.received)));
+        States { receiver, listed }
     }
-    let state: PetStateInfo = serde_json::from_value(notification.params).ok()?;
-    let seen = current.and_then(|current| current.now_unix_ms);
-    match (state.now_unix_ms, seen) {
-        (Some(sent), Some(seen)) if sent < seen => None,
-        _ => Some(state),
+
+    /// The next state to show; `None` once the connection ended.
+    async fn next(&mut self) -> Option<Showing> {
+        loop {
+            let showing = self.receiver.recv().await?;
+            if !self.overtaken(&showing) {
+                self.listed = None;
+                return Some(showing);
+            }
+        }
+    }
+
+    /// Whether `showing` was on its way while `pet.list` answered, and so is older than what the
+    /// list said. Only then can that be: the connection keeps the order. A state sent much
+    /// earlier, or one that arrives later, is a new one from a daemon whose clock was set back.
+    fn overtaken(&self, showing: &Showing) -> bool {
+        let (Some((listed, answered)), Some(sent)) = (self.listed, showing.state.now_unix_ms)
+        else {
+            return false;
+        };
+        sent < listed
+            && listed - sent <= IN_FLIGHT_MS
+            && showing.received.saturating_sub(answered) <= IN_FLIGHT_MS
     }
 }
 
@@ -464,24 +568,20 @@ fn hidden_mark(state: &PetStateInfo) -> &'static str {
 /// Prints `<time> <pet> <animation>[ hidden]` for each change until Ctrl+C.
 async fn follow_in_text(
     out: &mut impl Write,
-    first: Option<PetStateInfo>,
-    mut notifications: Notifications,
+    first: Option<Showing>,
+    mut states: States,
 ) -> anyhow::Result<()> {
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
-    let mut current = first;
-    if let Some(state) = &current {
-        write_change(out, state)?;
+    if let Some(first) = &first {
+        write_change(out, &first.state)?;
     }
     loop {
-        let notification = tokio::select! {
+        let showing = tokio::select! {
             _ = &mut stop => return Ok(()),
-            notification = notifications.next() => notification.context(CLOSED)?,
+            showing = states.next() => showing.context(CLOSED)?,
         };
-        if let Some(state) = newer(notification, current.as_ref()) {
-            write_change(out, &state)?;
-            current = Some(state);
-        }
+        write_change(out, &showing.state)?;
     }
 }
 
@@ -529,32 +629,29 @@ struct Viewer<W: Write> {
 impl<W: Write> Viewer<W> {
     async fn follow(
         mut self,
-        first: Option<PetStateInfo>,
-        mut notifications: Notifications,
+        clock: Clock,
+        first: Option<Showing>,
+        mut states: States,
         mut keys: Keys,
     ) -> anyhow::Result<()> {
-        // This process's clock: one that nobody sets while the pet is shown.
-        let started = Instant::now();
-        let local = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let stop = tokio::signal::ctrl_c();
         tokio::pin!(stop);
-        let mut showing = first.map(|state| Showing::new(state, local()));
+        let mut showing = first;
         loop {
+            let mut wait = None;
             if let Some(showing) = &showing {
-                self.draw(showing, local()).await?;
+                let drawn = self.draw(showing, clock).await?;
+                // Drawing took some of the frame's time.
+                let spent = Duration::from_millis(clock.now().saturating_sub(drawn));
+                wait = showing
+                    .until_next_frame(drawn)
+                    .map(|left| left.saturating_sub(spent));
             }
-            let wait = showing
-                .as_ref()
-                .and_then(|showing| showing.until_next_frame(local()));
             tokio::select! {
                 _ = &mut stop => return Ok(()),
-                notification = notifications.next() => {
-                    let notification = notification.context(CLOSED)?;
-                    let current = showing.as_ref().map(|showing| &showing.state);
-                    if let Some(state) = newer(notification, current) {
-                        showing = Some(Showing::new(state, local()));
-                        self.last = None;
-                    }
+                next = states.next() => {
+                    showing = Some(next.context(CLOSED)?);
+                    self.last = None;
                 }
                 key = keys.next() => {
                     let hidden = showing.as_ref().is_some_and(|showing| showing.state.hidden);
@@ -581,12 +678,15 @@ impl<W: Write> Viewer<W> {
         Ok(())
     }
 
-    async fn draw(&mut self, showing: &Showing, local: u64) -> anyhow::Result<()> {
+    /// Draws the frame of now, and returns when that was on `clock`.
+    async fn draw(&mut self, showing: &Showing, clock: Clock) -> anyhow::Result<u64> {
         let state = &showing.state;
         self.fetch(state).await?;
+        // Read only here: the daemon may have taken a while to send the strip.
+        let local = clock.now();
         let index = showing.frame(local);
         if self.last == Some((showing.since, index)) {
-            return Ok(());
+            return Ok(local);
         }
         let key = (state.pet_id.clone(), state.animation.clone());
         let strip = self.strips.get(&key).and_then(Option::as_ref);
@@ -604,7 +704,7 @@ impl<W: Write> Viewer<W> {
         let label = text_label(&state.pet_id, &state.animation) + hidden_mark(state);
         self.screen.draw(&label, &picture)?;
         self.last = Some((showing.since, index));
-        Ok(())
+        Ok(local)
     }
 
     /// Gets the strip of `state`'s animation, once. A pet need not draw every animation, and
@@ -649,7 +749,10 @@ fn picture(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use imperium_protocol::methods::PetInfo;
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use imperium_protocol::discovery::DaemonEndpoint;
+    use imperium_protocol::methods::{Peer, PetInfo};
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -893,19 +996,183 @@ mod tests {
         assert_eq!(Showing::new(older, 40).frame(139), 0);
     }
 
-    #[test]
-    fn a_state_older_than_the_one_shown_is_skipped() {
-        let current = state("pet", "idle");
-        let sent = |at: u64| {
-            let state = PetStateInfo {
-                now_unix_ms: Some(at),
-                ..state("pet", "working")
-            };
-            Notification::new(PET_STATE, serde_json::to_value(state).unwrap())
+    /// `idle`, 100 ms before its second frame, whose turn then lasts long enough for any machine.
+    fn about_to_change() -> PetStateInfo {
+        PetStateInfo {
+            durations: vec![10_000, 60_000, 60_000],
+            now_unix_ms: Some(1_009_900),
+            ..state("pet", "idle")
+        }
+    }
+
+    /// Longer than [`about_to_change`] has left.
+    const DELAY: Duration = Duration::from_millis(200);
+
+    /// A daemon that shows [`about_to_change`] and answers `pet.strip` after [`DELAY`], with no
+    /// picture.
+    async fn daemon() -> Client {
+        async fn answer(mut socket: WebSocket) {
+            while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                let request: Value = serde_json::from_str(text.as_str()).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "system.handshake" => json!({
+                        "daemon": {"name": "imperium-core", "version": "test"},
+                        "protocol": imperium_protocol::PROTOCOL_VERSION,
+                        "server": false,
+                    }),
+                    "pet.list" => serde_json::to_value(PetListResult {
+                        pets: Vec::new(),
+                        selected: Some("pet".into()),
+                        state: Some(about_to_change()),
+                    })
+                    .unwrap(),
+                    _ => {
+                        tokio::time::sleep(DELAY).await;
+                        json!({})
+                    }
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                if socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+
+        let app = axum::Router::new().route(
+            "/rpc",
+            axum::routing::get(
+                |upgrade: WebSocketUpgrade| async move { upgrade.on_upgrade(answer) },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint {
+            url: format!("ws://{}/rpc", listener.local_addr().unwrap()),
+            token: "token".into(),
+            pid: std::process::id(),
+            socket: None,
+            protocol: imperium_protocol::PROTOCOL_VERSION,
         };
-        assert!(newer(sent(1_000_149), Some(&current)).is_none());
-        assert!(newer(sent(1_000_151), Some(&current)).is_some());
-        let other = Notification::new("session.updated", serde_json::json!({}));
-        assert!(newer(other, None).is_none());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let peer = Peer {
+            name: "test".into(),
+            version: "0".into(),
+        };
+        Client::connect(&endpoint, peer).await.unwrap()
+    }
+
+    /// A viewer on `terminal` of a pet one pixel large, whose `idle` strip is there already.
+    fn viewer(terminal: &Captured, caller: Caller) -> Viewer<Captured> {
+        let cell = Cell {
+            width: 1,
+            height: 1,
+        };
+        let strip = [[10u8, 10, 10, 255], [20, 20, 20, 255], [30, 30, 30, 255]].concat();
+        let strip = Rgba::new(3, 1, strip).unwrap();
+        Viewer {
+            screen: Screen::enter(terminal.clone(), false).unwrap(),
+            cells: HashMap::from([("pet".into(), cell)]),
+            strips: HashMap::from([(("pet".into(), "idle".into()), Some(strip))]),
+            caller,
+            drawing: Drawing::Blocks(Colour::True),
+            scale: 1,
+            last: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn time_between_the_list_and_the_first_frame_does_not_delay_the_animation() {
+        let opening = open(daemon().await).await.unwrap();
+        // The subscription, `stty` and a terminal that does not say what it can draw.
+        tokio::time::sleep(DELAY).await;
+        let (sender, bytes) = mpsc::unbounded_channel();
+        sender.send(b'q').unwrap();
+        let keys = Keys {
+            bytes: Some(bytes),
+            raw: None,
+        };
+        let terminal = Captured::new();
+        viewer(&terminal, opening.caller)
+            .follow(opening.clock, opening.first, opening.states, keys)
+            .await
+            .unwrap();
+        let sent = terminal.text();
+        assert!(sent.contains("38;2;20;20;20m"), "{sent:?}");
+        assert!(!sent.contains("38;2;10;10;10m"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_strip_that_takes_long_does_not_delay_the_animation() {
+        let opening = open(daemon().await).await.unwrap();
+        let mut viewer = viewer(&Captured::new(), opening.caller);
+        viewer.strips.clear();
+        let first = opening.first.unwrap();
+        viewer.draw(&first, opening.clock).await.unwrap();
+        assert_eq!(viewer.last, Some((first.since, 1)));
+    }
+
+    #[tokio::test]
+    async fn a_state_that_waits_to_be_read_does_not_delay_the_animation() {
+        let clock = Clock::start();
+        let (sender, notifications) = mpsc::unbounded_channel();
+        let mut states = States::new(received(notifications, clock), None);
+        let sent = serde_json::to_value(about_to_change()).unwrap();
+        sender
+            .send(Notification::new("session.updated", json!({})))
+            .unwrap();
+        sender.send(Notification::new(PET_STATE, sent)).unwrap();
+        tokio::time::sleep(DELAY).await;
+        assert_eq!(states.next().await.unwrap().frame(clock.now()), 1);
+        drop(sender);
+        assert!(states.next().await.is_none());
+    }
+
+    /// The times sent of the states shown, when `pet.list` gave one sent at 10 000 000 and
+    /// received at 1 000 and then those of `later` (sent, received) arrive.
+    async fn shown_after_the_list(later: &[(u64, u64)]) -> Vec<u64> {
+        let showing = |&(sent, received): &(u64, u64)| {
+            let state = PetStateInfo {
+                now_unix_ms: Some(sent),
+                ..state("pet", "waiting")
+            };
+            Showing::new(state, received)
+        };
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut states = States::new(receiver, Some(&showing(&(10_000_000, 1_000))));
+        for times in later {
+            sender.send(showing(times)).unwrap();
+        }
+        drop(sender);
+        let mut shown = Vec::new();
+        while let Some(showing) = states.next().await {
+            shown.push(showing.state.now_unix_ms.unwrap());
+        }
+        shown
+    }
+
+    #[tokio::test]
+    async fn a_state_on_its_way_while_the_list_was_answered_is_skipped() {
+        let later = [(9_999_990, 999), (9_999_999, 1_001), (10_000_001, 1_002)];
+        assert_eq!(shown_after_the_list(&later).await, [10_000_001]);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_whose_clock_is_set_back_is_still_followed() {
+        // By an hour, right after the list.
+        assert_eq!(
+            shown_after_the_list(&[(6_400_000, 1_100)]).await,
+            [6_400_000]
+        );
+        // By two seconds, a minute later.
+        assert_eq!(
+            shown_after_the_list(&[(9_998_000, 61_000)]).await,
+            [9_998_000]
+        );
+        // By a second, after a state that was newer than the list's.
+        let later = [(10_000_100, 1_100), (9_999_100, 1_200)];
+        assert_eq!(shown_after_the_list(&later).await, [10_000_100, 9_999_100]);
     }
 }
