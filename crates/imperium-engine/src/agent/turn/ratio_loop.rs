@@ -2,6 +2,8 @@
 //! fed by the calls the harness sends back through [`Agent::serve_dispatch`] and told of a round
 //! at each safe point before a model call on the main conversation.
 
+use std::task::{Wake, Waker};
+
 use ::ratio::CancelToken;
 
 use super::*;
@@ -23,15 +25,23 @@ struct State {
 
 /// The token a harness turn runs under: cancelled when `outer` is (a cancelled subagent), and
 /// by the loop watch, which ends only this turn and so must not cancel `outer`, whose lifetime
-/// is the subagent's whole run. The returned task does the forwarding; abort it with the turn.
-pub(crate) fn turn_token(outer: &CancelToken) -> (CancelToken, tokio::task::JoinHandle<()>) {
+/// is the subagent's whole run.
+///
+/// The cancellation is passed on inside `outer.cancel()`, not by a task: a task would see a stop
+/// only once it was scheduled, and a model call started in between would not be cancelled.
+pub(crate) fn turn_token(outer: &CancelToken) -> CancelToken {
     let turn = CancelToken::new();
-    let (from, to) = (outer.clone(), turn.clone());
-    let forward = tokio::spawn(async move {
-        from.cancelled().await;
-        to.cancel();
-    });
-    (turn, forward)
+    outer.register(&Waker::from(Arc::new(Forward(turn.clone()))));
+    turn
+}
+
+/// Woken by the outer token's cancellation, and cancels the turn's token.
+struct Forward(CancelToken);
+
+impl Wake for Forward {
+    fn wake(self: Arc<Self>) {
+        self.0.cancel();
+    }
 }
 
 impl RatioLoopWatch {
@@ -111,10 +121,10 @@ impl crate::ratio::SafePoints for RatioLoopWatch {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_loop_stop_ends_the_turn_token_and_not_the_runs() {
+    #[test]
+    fn a_loop_stop_ends_the_turn_token_and_not_the_runs() {
         let outer = CancelToken::new();
-        let (turn, forward) = turn_token(&outer);
+        let turn = turn_token(&outer);
         let watch = RatioLoopWatch::new(LoopGuardConfig::default(), turn.clone());
         for _ in 0..2 {
             for _ in 0..3 {
@@ -125,15 +135,17 @@ mod tests {
         assert!(watch.stopped().is_some());
         assert!(turn.is_cancelled());
         assert!(!outer.is_cancelled(), "the run's token stays live");
-        forward.abort();
     }
 
-    #[tokio::test]
-    async fn the_runs_cancellation_reaches_the_turn_token() {
+    #[test]
+    fn the_runs_cancellation_reaches_the_turn_token_at_once() {
         let outer = CancelToken::new();
-        let (turn, forward) = turn_token(&outer);
+        let turn = turn_token(&outer);
         outer.cancel();
-        forward.await.unwrap();
         assert!(turn.is_cancelled());
+        assert!(
+            turn_token(&outer).is_cancelled(),
+            "a turn started after the cancellation"
+        );
     }
 }

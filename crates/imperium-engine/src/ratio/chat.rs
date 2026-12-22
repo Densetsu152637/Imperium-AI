@@ -221,6 +221,7 @@ impl ChatCall {
                 turn: Arc::clone(&self.host.requests),
                 max_steps: self.host.info.max_steps,
                 gate: self.host.gate.clone(),
+                stopped: self.host.cancel.clone(),
                 ledgers: self.frame.ledgers.clone(),
                 node: self.frame.node,
             }),
