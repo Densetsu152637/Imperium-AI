@@ -398,6 +398,34 @@ test.describe("panes and their gutter (UIX/3)", () => {
     expect((await edges(sheets(page)[2]!)).right).toBeLessThanOrEqual(all - gap + 1);
   });
 
+  test("the layout editor's bar and its Windows strip are sheets with an opaque fill, so their words never sit on the backdrop", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openApp(page);
+    const gap = Number.parseFloat(await tokenValue(page, "--pane-gap", "width"));
+    const near = (actual: number, expected: number, what: string) => expect(Math.abs(actual - expected), `${what}: ${actual}, expected ${expected}`).toBeLessThanOrEqual(1);
+    await page.getByRole("banner").getByRole("button", { name: "Edit layout" }).click();
+    const bar = page.getByRole("region", { name: "Layout editor" });
+    const strip = page.getByRole("group", { name: "Windows" });
+    await expect(strip).toBeVisible();
+
+    const [barBox, stripBox] = [await edges(bar), await edges(strip)];
+    near(stripBox.left, gap, "the strip's left edge");
+    near(stripBox.right, 1440 - gap, "the strip's right edge");
+    near(stripBox.top - barBox.bottom, gap, "the gutter between the editor's bar and the strip");
+    for (const sheet of [bar, strip]) {
+      const drawn = await sheet.evaluate((element) => {
+        const style = getComputedStyle(element);
+        return { fill: style.backgroundColor, radius: Number.parseFloat(style.borderTopLeftRadius), edge: Number.parseFloat(style.borderTopWidth), under: Number.parseFloat(style.borderBottomWidth) };
+      });
+      // An opaque colour is written without an alpha; the glass tints and the washes have one.
+      expect(drawn.fill).toMatch(/^rgb\(/);
+      expect(drawn.radius).toBeGreaterThan(0);
+      // A pane's edge all round, not a rule under a full-width bar.
+      expect(drawn.edge).toBeGreaterThan(0);
+      expect(drawn.under).toBe(drawn.edge);
+    }
+  });
+
   test("below 600 px the session alone is a sheet with the gutter on every side", async ({ page }) => {
     await page.setViewportSize({ width: 560, height: 800 });
     await openApp(page);
@@ -464,5 +492,24 @@ test.describe("the rail's rows (UIX/3)", () => {
     await expect(project).not.toHaveAttribute("title", /.*/);
     await project.hover();
     await expect(page.getByRole("tooltip")).toContainText("/work/demo");
+  });
+
+  test("a session's row says its place and model in a tooltip, not a native title, and keyboard focus shows it too", async ({ page }) => {
+    await openApp(page);
+    const row = panel(page, "Projects").locator("button.session-row-main").filter({ hasText: "Fix the parser" });
+    await expect(row).not.toHaveAttribute("title", /.*/);
+    await row.hover();
+    // One fact to a line: the title first, then the status, the place and the rest.
+    const lines = page.getByRole("tooltip").locator(".tooltip-line");
+    await expect(lines.first()).toHaveText("Fix the parser");
+    expect(await lines.count()).toBeGreaterThan(2);
+
+    // Away, then back by keyboard: the row's ⋯ button takes focus, and Shift+Tab steps onto the row.
+    await page.mouse.move(700, 450);
+    await expect(lines).toHaveCount(0);
+    await panel(page, "Projects").getByRole("button", { name: "More for Fix the parser" }).focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(row).toBeFocused();
+    await expect(lines.first()).toHaveText("Fix the parser");
   });
 });

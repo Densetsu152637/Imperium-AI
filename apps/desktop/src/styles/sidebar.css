@@ -221,8 +221,8 @@
   }
 }
 
-/* A project's folders, one to a line in its row's tooltip. */
-.project-folder {
+/* A row's tooltip says one thing to a line: a project's folders, a session's place, model and worktrees. */
+.tooltip-line {
   display: block;
   overflow-wrap: anywhere;
 }

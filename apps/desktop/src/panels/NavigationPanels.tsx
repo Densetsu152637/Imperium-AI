@@ -133,7 +133,7 @@ function ArchivedSessions({ count, children }: { count: number; children: ReactN
 const envHoverText = (env: EnvironmentInfo): ReactNode =>
   env.folders.length
     ? env.folders.map((folder, index) => (
-        <span key={index} className="project-folder">
+        <span key={index} className="tooltip-line">
           {folder}
         </span>
       ))

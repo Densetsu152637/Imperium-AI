@@ -12,7 +12,7 @@ Steps
 | 2 | Hide and show | Toggle a switch off then on | Panel leaves/returns to the workspace; the command palette shows "Open <panel>" / "Close <panel>" |
 | 3 | Toggle by key | Ctrl+Shift+E/D/M/U/F | Projects, Review, Models, Usage, Files toggle |
 | 4 | Panel menu | A panel's "<title> options" menu | Items: "Collapse/Expand all in this column", "Open in its own window", "Close panel" |
-| 5 | Edit layout | Titlebar "Edit layout" | Edit mode: columns show drag handles and "Drop a panel here"; "Remove column"; "Collapse/Expand <panel>" per panel; modules list "Modules in <panel>" |
+| 5 | Edit layout | Titlebar "Edit layout" | Edit mode: the editor's bar and, under it, the "Windows" strip are rounded sheets of their own with the panes' gutter and a solid fill (their words never lie on the backdrop); columns show drag handles and "Drop a panel here"; "Remove column"; "Collapse/Expand <panel>" per panel; modules list "Modules in <panel>" |
 | 6 | Move and resize | Drag a panel to another column; drag the gutter between two columns | Layout updates live; the title bar and each column stay separate rounded sheets with an 8 px gutter between them and round the window's edge; minimum widths keep text readable; keyboard alternative exists (arrow-key move handles; verify) |
 | 7 | Detach | Menu "Open in its own window" | A separate OS window titled "<panel> - Imperium" with "<title> options", "Keep above other windows" (pressed state) and "Dock" ("Dock: return to the main window"); in the layout editor the main window lists it under "Windows" as a chip, after the words "In their own windows (press one to dock it, or drag it into a column):" |
 | 8 | Dock | "Dock" or Settings -> Panels "Dock" | Panel returns to its column |
@@ -53,3 +53,4 @@ What changed
 - 2026-12-20 UX-REWORK/shell-1: below 600 px "Edit layout" stays focusable (aria-disabled); pressing it shows the toast "Editing the layout needs a window at least 600 px wide. Widen the window, then try again." (F-11).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: step 12 carries the narrow Edit layout result (was a note only).
 - 2026-12-22 UIX/3: the title bar and every column are separate sheets with an 8 px gutter (steps 6 and 12, variants); a detached panel's chip no longer carries a native title: the editor's Windows strip says in words how to dock it (step 7).
+- 2026-12-22 UIX/3/fix-r1: step 5: the editor's bar and its Windows strip are sheets with the gutter, a pane's edge and a solid fill (no text on the backdrop, no full-width rule under the strip). Walk step 5 and 7 in light, dark and reduced. The journey's screenshots now include 860x900.

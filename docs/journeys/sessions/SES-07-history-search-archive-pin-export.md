@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Read the list | Projects panel | One project per environment (Home first, then pinned), its sessions nested under it; sessions with no environment under "Unsorted"; select "Sort sessions" offers "Recent" and "By status" and orders the sessions inside each project; the chevron "Sessions in <name>" folds a project and the choice survives a restart; the open session's row carries an accent wash, a 2 px accent bar at its left edge and a heavier title, and under the pointer the wash gives way to the selected layer; a project's row shows its folders in a tooltip on hover or keyboard focus |
+| 1 | Read the list | Projects panel | One project per environment (Home first, then pinned), its sessions nested under it; sessions with no environment under "Unsorted"; select "Sort sessions" offers "Recent" and "By status" and orders the sessions inside each project; the chevron "Sessions in <name>" folds a project and the choice survives a restart; the open session's row carries an accent wash, a 2 px accent bar at its left edge and a heavier title, and under the pointer the wash gives way to the selected layer; a project's row shows its folders, and a session's row its status, place, model and cost, and worktrees, in a tooltip on hover or keyboard focus |
 | 2 | Open the row menu | Row button "More for <title>", visible at rest (dimmed) at the row's right end beside the time, full under the pointer or with focus | Menu: Rename, Pin/Unpin, Archive/Unarchive, Export as Markdown, Export as JSON, Delete session |
 | 3 | Rename in place | Menu -> Rename (or double-click the title), type, Enter | Field "Session title" edits; Enter keeps; Esc/Escape keeps the old title; a persistent agent's session cannot be renamed by double-click |
 | 4 | Pin | Menu -> Pin | Row gets a "Pinned" marker and moves to the pinned area; Unpin reverses |
@@ -52,3 +52,4 @@ What changed
 - 2026-12-20 UX-REWORK/shell-1: the empty Sessions list offers "Start a session" instead of describing the "+" (F-22, F-12).
 - UX-PROJECTS: sessions are listed under their project in one Projects panel; search covers every session.
 - 2026-12-22 UIX/3: step 1: the selected row is wash, bar and weight, and a project's folders are in a tooltip (no native title); step 2: the row's "More for" button is visible at rest and no longer takes the place of the time, the pin mark or the count.
+- 2026-12-22 UIX/3/fix-r1: step 1: a session row's details (status, place, model and cost, worktrees) are in the shared tooltip, reached by keyboard focus too, not a native title.

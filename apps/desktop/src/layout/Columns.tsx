@@ -52,6 +52,12 @@ export type PanelSpec = {
   module?: boolean;
   /** The panel can host modules: dropping a module on its middle shows it as a section under the panel's own content. */
   host?: boolean;
+  /**
+   * The window's focus home (@imperium/ui focusHome.ts): the pane that takes focus when a dialog
+   * closes and what opened it is gone. One panel at most: the session. It takes focus from script
+   * only (never from Tab or a click) and then draws the focus ring (styles/base.css).
+   */
+  focusHome?: boolean;
   /** The modules shown inside this panel, below its own content. */
   hosted?: PanelSpec[];
 };
@@ -270,6 +276,7 @@ function Panel({ panel, fold, edit }: { panel: PanelSpec; fold?: Fold; edit?: Ed
       data-panel={panel.id}
       data-host={panel.host ? "" : undefined}
       aria-labelledby={`panel-${panel.id}`}
+      data-focus-home={panel.focusHome ? "" : undefined}
     >
       <header className="panel-header" onDoubleClick={onDoubleClick} onPointerDown={edit?.onGrab}>
         {edit && <GripVertical className="panel-grip" aria-hidden="true" />}

@@ -9,7 +9,7 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Open the palette | Ctrl+K | Dialog "Command palette": search "Search commands, sessions, environments, models, settings..."; groups Actions, Sessions, Environments, Models, Panels, Settings; each row shows its shortcut |
-| 2 | Run a command | Type "new sess", Enter | "New session" runs; Up/Down move, Tab jumps to the next group (Shift+Tab previous), Esc closes; "Nothing matches "<query>"" when empty |
+| 2 | Run a command | Type "new sess", Enter | "New session" runs; Up/Down move, Tab jumps to the next group (Shift+Tab previous), Esc closes; "Nothing matches "<query>"" when empty. After a command that changes the view (switching session), focus is in the window, never on the page: on what had it before, or on the session pane (with the focus ring) when that is gone |
 | 3 | Palette scope | Try these | Actions: New session (and "New session in <env>"), New environment, Next/Previous session, Compact conversation, Archive/Unarchive session, Pin/Unpin session, Open Settings, Open Connectors, Open Plugins, Configure models, Open Local models, Open model browser, Switch to light/dark theme, Take the tour, Check for updates; Panels: Open/Close/Detach/Dock <panel>; "Settings: <section>" for every section; "Use <model>" for each model; "Edit environment <name>" |
 | 4 | Open the shortcut list | Settings -> "Keyboard" (or Help -> "Keyboard shortcuts") | Table Action / Shortcut / (Change or reset): Command palette Ctrl+K, Settings Ctrl+, , Stop or resume session Ctrl+., Next session Ctrl+PageDown, Previous session Ctrl+PageUp, Projects panel Ctrl+Shift+E, Review panel Ctrl+Shift+D, Models panel Ctrl+Shift+M, Usage panel Ctrl+Shift+U, Toggle files Ctrl+Shift+F, Approvals Ctrl+Shift+A, Agents panel Ctrl+Shift+G, Telemetry panel Ctrl+Shift+L, Resources panel Ctrl+Shift+H, Worktrees panel Ctrl+Shift+K, Preview panel Ctrl+Shift+Y, Browser panel Ctrl+Shift+B; then "Fixed shortcuts": palette keys, Esc closes Settings, Enter / Ctrl+Enter sends, Shift+Enter newline |
 | 5 | Rebind | Click "Change" on "Usage panel" | The cell shows "Press the new keys..."; press Ctrl+Alt+U; it saves; a "Reset" link appears ("Back to Ctrl+Shift+U") |
@@ -39,7 +39,7 @@ Edge and error branches
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |
-| 1-2 | Fully operable; Esc restores focus to where it was | Palette is a dialog with a labelled list "Commands" | selected row not colour only | search field focused |
+| 1-2 | Fully operable; Esc restores focus to where it was; after a command, and after Settings opened from the palette closes, focus is on the session pane when the element that had it is gone | Palette is a dialog with a labelled list "Commands" | selected row not colour only | search field focused; a ring round the session pane when focus returns to it from the keyboard |
 | 5-6 | The prompt and error are announced (role=status on the status cell) | "Press the new keys..." then the message | Kbd chips 4.5:1 | stays on the Change button |
 
 Variants
@@ -51,3 +51,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: every built-in panel has a shortcut (S-22). Ctrl+Shift+A goes to the first approval waiting (focus on its Allow) or shows the toast "No approvals waiting"; the others show or hide their panel. The palette always lists "Go to approvals", so typing "approv" finds it (F-10). Step 4 changed; walk: Ctrl+Shift+A with and without a request waiting, Ctrl+Shift+T twice.
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: Worktrees moved to Ctrl+Shift+K and Preview to Ctrl+Shift+Y: browsers reserve Ctrl+Shift+T and Ctrl+Shift+P. Still open for shell-2: focus after the palette runs a command (F-10 second half, the J14 known gap).
+- 2026-12-22 UIX/3: step 2 and the accessibility row for steps 1-2: focus is never left on the page after the palette runs a command or a dialog it opened closes; it goes to the session pane, which shows the focus ring (F-10 second half; the J14 known gap is closed). Walk: Ctrl+K, switch session by name, then Ctrl+K "Settings: Appearance" and Esc, keyboard only.

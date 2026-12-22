@@ -151,10 +151,6 @@
     "count": 10,
     "stage": "UIX/4"
   },
-  "apps/desktop/src/panels/SessionRow.tsx": {
-    "count": 1,
-    "stage": "UIX/3"
-  },
   "apps/desktop/src/panels/TelemetryPanel.tsx": {
     "count": 1,
     "stage": "UIX/5"
@@ -194,10 +190,6 @@
   "apps/desktop/src/settings/WorktreeLocationNotice.tsx": {
     "count": 1,
     "stage": "UIX/6"
-  },
-  "apps/desktop/src/shared/UpdateControl.tsx": {
-    "count": 3,
-    "stage": "UIX/3"
   },
   "apps/desktop/src/panels/review/ReviewFiles.tsx": {
     "count": 3,
