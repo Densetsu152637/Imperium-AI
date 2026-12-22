@@ -194,6 +194,9 @@ pub struct LaunchError {
     pub message: String,
     /// It was still loading when the launcher gave up, so trying again would wait as long.
     pub timed_out: bool,
+    /// The server process exited while loading: why, as its log says it. The same cause twice
+    /// running flags the model unusable.
+    pub exit_cause: Option<String>,
 }
 
 impl LaunchError {
@@ -201,17 +204,28 @@ impl LaunchError {
         LaunchError {
             message,
             timed_out: true,
+            exit_cause: None,
         }
     }
 }
 
 impl LaunchError {
+    /// The server process exited while loading, for `cause`.
+    pub fn exited(message: String, cause: String) -> Self {
+        LaunchError {
+            message,
+            timed_out: false,
+            exit_cause: Some(cause),
+        }
+    }
+
     /// The caps refused the start (`limits.models.mode = "enforce"` with nothing to enforce
     /// with): the same start is refused again, so it is not retried.
     pub fn refused(message: String) -> Self {
         LaunchError {
             message,
             timed_out: true,
+            exit_cause: None,
         }
     }
 }
@@ -222,6 +236,7 @@ impl From<String> for LaunchError {
         LaunchError {
             message,
             timed_out: false,
+            exit_cause: None,
         }
     }
 }

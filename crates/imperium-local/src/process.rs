@@ -433,7 +433,15 @@ impl ProcessLauncher {
                 } else {
                     ""
                 };
-                Err(format!("{message}{hint}; see {}", log_path.display()).into())
+                let cause = log_cause(&log_path);
+                let shown = cause
+                    .as_ref()
+                    .map(|cause| format!(": {cause}"))
+                    .unwrap_or_default();
+                Err(LaunchError::exited(
+                    format!("{message}{shown}{hint}; see {}", log_path.display()),
+                    cause.unwrap_or(message),
+                ))
             }
             Err(_) => {
                 if let Some(guard) = &container {
@@ -478,6 +486,75 @@ impl Launcher for ProcessLauncher {
 
     fn slot_dir(&self) -> Option<PathBuf> {
         self.slots.clone()
+    }
+}
+
+/// How much of the end of a server's log is read for the cause of a failed load.
+const CAUSE_TAIL_BYTES: u64 = 64 * 1024;
+/// The longest cause line kept, in characters.
+const CAUSE_MAX_CHARS: usize = 300;
+
+/// The cause line of the server log at `path`, when it has one.
+fn log_cause(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(CAUSE_TAIL_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    load_failure_cause(&String::from_utf8_lossy(&bytes))
+}
+
+/// The line of a model server's log that says why it could not load the model, without its
+/// timestamp and level. llama.cpp's own `error loading model` line wins, then the lines its
+/// loader is known to fail with, then the last line that mentions an error. The generic lines
+/// that only say loading failed are never the cause.
+pub fn load_failure_cause(log: &str) -> Option<String> {
+    const KNOWN: [&str; 4] = [
+        "check_tensor_dims",
+        "unknown model architecture",
+        "wrong number of tensors",
+        "failed to allocate",
+    ];
+    const GENERIC: [&str; 3] = [
+        "exiting due to model loading error",
+        "failed to load model",
+        "failed to load the model",
+    ];
+    let lines: Vec<&str> = log
+        .lines()
+        .map(without_log_prefix)
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !lower.is_empty() && !GENERIC.iter().any(|generic| lower.contains(generic))
+        })
+        .collect();
+    let find = |wanted: &dyn Fn(&str) -> bool| {
+        lines
+            .iter()
+            .rev()
+            .find(|line| wanted(&line.to_ascii_lowercase()))
+    };
+    find(&|line| line.contains("error loading model:"))
+        .or_else(|| find(&|line| KNOWN.iter().any(|known| line.contains(known))))
+        .or_else(|| find(&|line| line.contains("error")))
+        .map(|line| line.chars().take(CAUSE_MAX_CHARS).collect())
+}
+
+/// `line` without the `0.00.123.456 E ` llama.cpp puts before a message.
+fn without_log_prefix(line: &str) -> &str {
+    let line = line.trim();
+    let Some((stamp, rest)) = line.split_once(' ') else {
+        return line;
+    };
+    if !stamp.contains('.') || !stamp.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return line;
+    }
+    let rest = rest.trim_start();
+    match rest.split_once(' ') {
+        Some(("D" | "I" | "W" | "E", message)) => message.trim_start(),
+        _ => rest,
     }
 }
 
@@ -1055,6 +1132,34 @@ pub(crate) fn library_path(command: &mut Command, server: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cause_line_is_read_from_a_llama_log_without_its_prefix() {
+        let log = "0.00.100.000 I srv  load_model: loading model\n\
+                   0.00.200.000 E llama_model_load: error loading model: check_tensor_dims: \
+                   tensor 'per_layer_token_embd.weight' not found\n\
+                   0.00.300.000 E srv  load_model: failed to load model, 'm.gguf'\n\
+                   0.00.400.000 E srv  llama_server: exiting due to model loading error\n";
+        assert_eq!(
+            load_failure_cause(log).as_deref(),
+            Some(
+                "llama_model_load: error loading model: check_tensor_dims: tensor \
+                 'per_layer_token_embd.weight' not found"
+            )
+        );
+        assert_eq!(
+            load_failure_cause("check_tensor_dims: tensor 'x' not found\n").as_deref(),
+            Some("check_tensor_dims: tensor 'x' not found")
+        );
+        assert_eq!(
+            load_failure_cause("ValueError: unsupported\n").as_deref(),
+            Some("ValueError: unsupported")
+        );
+        assert_eq!(
+            load_failure_cause("loading\nexiting due to model loading error\n"),
+            None
+        );
+    }
     use crate::backend::LlamaCpp;
     use crate::scan::Format;
     use std::sync::Arc;
@@ -1478,6 +1583,48 @@ mod tests {
                 format!("-d Ubuntu --exec pgrep -f -- {pattern}"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_exits_on_load_reports_the_cause_line_of_its_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("llama-server");
+        std::fs::write(
+            &server,
+            "#!/bin/sh\necho \"0.00.200.000 E llama_model_load: error loading model: bad tensor\"\n\
+             echo \"exiting due to model loading error\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = ProcessLauncher::new(server, PathBuf::from("vllm"), dir.path().join("logs"));
+        let spec = LaunchSpec {
+            estimate_bytes: 0,
+            draft: None,
+            backend: Arc::new(crate::backend::LlamaCpp::default()),
+            format: crate::scan::Format::Gguf,
+            gpu_memory_utilization: 0.5,
+            model_id: "broken".into(),
+            model_path: dir.path().join("broken.gguf"),
+            mmproj: None,
+            context: 4096,
+            pool_tokens: 4096,
+            slots: 1,
+            gpu_layers: 0,
+            cpu_moe_layers: 0,
+            cpu_only: false,
+            cache_type_k: "f16".into(),
+            cache_type_v: "f16".into(),
+            flash_attn: "auto".into(),
+            cache_ram_mb: 0,
+            slot_save_path: None,
+            extra_args: Vec::new(),
+        };
+        let error = launcher.start(&spec).await.err().unwrap();
+        let cause = "llama_model_load: error loading model: bad tensor";
+        assert_eq!(error.exit_cause.as_deref(), Some(cause), "{error}");
+        assert!(error.message.contains(cause), "{error}");
     }
 
     #[cfg(unix)]
