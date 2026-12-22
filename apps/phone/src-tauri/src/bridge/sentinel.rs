@@ -2,7 +2,6 @@
 //! easy to find, against a computer that repeats it wherever it can; every result, event and
 //! error the page would get is written out as the page gets it and searched.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use imperium_phone_link::fake::FakeListener;
