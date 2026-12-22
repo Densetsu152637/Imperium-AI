@@ -204,7 +204,7 @@ async fn the_landlock_backend_is_probed_in_place_of_bubblewrap() {
     let isolation = created["isolation"].as_str().unwrap();
     match state.isolation_fallback() {
         None => {
-            assert!(cfg!(target_os = "linux"), "Landlock needs Linux");
+            assert_eq!(std::env::consts::OS, "linux", "Landlock needs Linux");
             assert_eq!(state.settings().isolation.tier, "os");
             assert!(isolation.contains("Landlock"), "{created}");
         }

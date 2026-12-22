@@ -523,7 +523,7 @@ impl Agent {
             let written = kept::defang(&self.defang_incoming(summary.clone()));
             let block = compact::summary_block(&written, &after_summary);
             let references = kept::fit_references(
-                &&self.carried_context(cut),
+                &self.carried_context(cut),
                 shares.references,
                 &required,
             );
