@@ -34,7 +34,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Notify;
 
 /// The repository whose releases carry the update feeds.
-const REPOSITORY: &str = "Densetsu152637/Imperium-AI";
+const REPOSITORY: &str = "Densetsu152637/Imperium-App";
 /// How long after startup the first check runs, so it does not compete with opening the window.
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);
 /// How long to wait before trying again after a check failed.

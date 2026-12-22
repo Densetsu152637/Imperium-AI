@@ -10,7 +10,7 @@
 -->
 <policyconfig>
   <vendor>Imperium</vendor>
-  <vendor_url>https://github.com/Densetsu152637/Imperium-AI</vendor_url>
+  <vendor_url>https://github.com/Densetsu152637/Imperium-App</vendor_url>
   <action id="org.imperium.plugins.approve">
     <description>Approve an Imperium plugin</description>
     <message>Authentication is required to approve the Imperium plugin shown in Imperium's dialog, so its hooks and servers can run</message>

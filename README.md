@@ -1,4 +1,4 @@
-# Imperium-AI
+# Imperium-App
 
 A moddable desktop workbench for open-weight models. Imperium runs agents against
 local runtimes (llama.cpp, vLLM) and any hosted endpoint, delegates work across many
@@ -88,7 +88,7 @@ Built in part, and not yet complete:
 ## Install
 
 Download the installer for your platform from the
-[releases page](https://github.com/Densetsu152637/Imperium-AI/releases): `…_x64-setup.exe` on
+[releases page](https://github.com/Densetsu152637/Imperium-App/releases): `…_x64-setup.exe` on
 Windows, the `.dmg` on macOS, or the `.AppImage` or `.deb` on Linux. It installs the desktop app
 together with the `imperium-core` daemon and the `imperium` CLI; the app and every `imperium` command start the daemon when none runs, and a daemon they start
 exits once nothing uses it (`imperium daemon status` shows what does). The app keeps itself up to
