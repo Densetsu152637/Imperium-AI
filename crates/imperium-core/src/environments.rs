@@ -28,7 +28,16 @@ pub enum EnvironmentError {
     /// The saved environments could not be read at start, so nothing is saved over them.
     #[error("{0}")]
     ReadOnly(String),
+    /// A folder the caller may not give an environment (the protected list of
+    /// `environment_access`): answered as a refusal, not as invalid params.
+    #[error("permission denied: {0}")]
+    Refused(String),
 }
+
+/// Why a folder may not be stored, judged on the folder as the caller wrote it and as the store
+/// keeps it (resolved, for a folder on this machine): `None` lets it through. The store applies
+/// it after resolving the folder and before saving anything.
+pub(crate) type FolderGuard<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 
 /// The id of the built-in Home environment: fixed, and valid as a folder name
 /// ([`crate::workspaces::safe_id`]), since its working folder is named after it.
@@ -256,6 +265,16 @@ impl Environments {
         &self,
         params: EnvironmentCreateParams,
     ) -> Result<EnvironmentInfo, EnvironmentError> {
+        self.create_guarded(params, None)
+    }
+
+    /// [`Self::create`], with each folder checked by `guard` (see [`FolderGuard`]) once it is
+    /// resolved: one refused folder refuses the whole environment, and nothing is saved.
+    pub fn create_guarded(
+        &self,
+        params: EnvironmentCreateParams,
+        guard: Option<FolderGuard<'_>>,
+    ) -> Result<EnvironmentInfo, EnvironmentError> {
         let name = valid_name(&params.name)?;
         let runtime = valid_runtime(params.runtime.unwrap_or_default())?;
         let worktree_dir = params
@@ -271,8 +290,10 @@ impl Environments {
             .map_err(EnvironmentError::Invalid)?
             .unwrap_or_default();
         let mut checked: Vec<String> = Vec::new();
-        for folder in &params.folders {
-            let folder = folder_for(&runtime, folder)?;
+        let mut given_as: Vec<(String, String)> = Vec::new();
+        for given in &params.folders {
+            let folder = folder_for(&runtime, given)?;
+            given_as.push((given.clone(), folder.clone()));
             if !checked
                 .iter()
                 .any(|known| same_in(&runtime, known, &folder))
@@ -305,6 +326,13 @@ impl Environments {
         }
         normalize(&mut env);
         self.change(|list| {
+            // The guard runs under the store's lock, as the environment is added: no other
+            // change to the list lies between the judgement and the insert.
+            for (given, folder) in &given_as {
+                if let Some(reason) = guard.and_then(|guard| guard(given, folder)) {
+                    return Err(EnvironmentError::Refused(reason));
+                }
+            }
             list.push(env.clone());
             Ok(())
         })?;
@@ -654,22 +682,30 @@ impl Environments {
 
     /// Adds an existing folder; one already in the environment is left where it is.
     pub fn add_folder(&self, id: &str, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
-        self.add_folder_stored(id, folder).map(|(env, ..)| env)
+        self.add_folder_stored(id, folder, None)
+            .map(|(env, ..)| env)
     }
 
     /// [`Self::add_folder`], also returning the folder as the store resolved it and whether this
     /// call added it (false when the environment already had it), so a caller can tell what its
-    /// own call kept.
+    /// own call kept. With a `guard`, the resolved folder is checked by it before anything is
+    /// saved, and a folder it names a reason for is refused ([`EnvironmentError::Refused`]): the
+    /// check sits beside the write, so no caller that passes one can skip it.
     pub fn add_folder_stored(
         &self,
         id: &str,
         folder: &str,
+        guard: Option<FolderGuard<'_>>,
     ) -> Result<(EnvironmentInfo, String, bool), EnvironmentError> {
         let runtime = self
             .get(id)
             .ok_or_else(|| EnvironmentError::NotFound(id.to_string()))?
             .runtime;
+        let given = folder;
         let folder = folder_for(&runtime, folder)?;
+        if let Some(reason) = guard.and_then(|guard| guard(given, &folder)) {
+            return Err(EnvironmentError::Refused(reason));
+        }
         let stored = folder.clone();
         let mut added = false;
         let env = self.change_one(id, |env| {
@@ -718,7 +754,7 @@ impl Environments {
         if let Some(env) = self.existing_for_folder(folder)? {
             return Ok(env);
         }
-        self.create_for_folder(folder)
+        self.create_for_folder(folder, None)
     }
 
     /// Like [`Self::for_folder`], and says whether the environment was made now: one made now is
@@ -728,22 +764,29 @@ impl Environments {
         &self,
         folder: &str,
         temporary: bool,
+        guard: Option<FolderGuard<'_>>,
     ) -> Result<(EnvironmentInfo, bool), EnvironmentError> {
         if let Some(env) = self.existing_for_folder(folder)? {
+            guard_first_folder(&env, guard)?;
             return Ok((env, false));
         }
-        Ok((self.create_for_folder_as(folder, temporary)?, true))
+        Ok((self.create_for_folder_as(folder, temporary, guard)?, true))
     }
 
     /// Creates an environment named after `folder`, without looking for one first.
-    fn create_for_folder(&self, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
-        self.create_for_folder_as(folder, false)
+    fn create_for_folder(
+        &self,
+        folder: &str,
+        guard: Option<FolderGuard<'_>>,
+    ) -> Result<EnvironmentInfo, EnvironmentError> {
+        self.create_for_folder_as(folder, false, guard)
     }
 
     fn create_for_folder_as(
         &self,
         folder: &str,
         temporary: bool,
+        guard: Option<FolderGuard<'_>>,
     ) -> Result<EnvironmentInfo, EnvironmentError> {
         let folder = existing_folder(folder)?;
         let name = Path::new(&folder)
@@ -751,12 +794,16 @@ impl Environments {
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| folder.clone());
-        self.create(EnvironmentCreateParams {
-            name,
-            folders: vec![folder],
-            temporary: temporary.then_some(true),
-            ..EnvironmentCreateParams::default()
-        })
+        // The guard judges the folder the store keeps, resolved by the call that saves it.
+        self.create_guarded(
+            EnvironmentCreateParams {
+                name,
+                folders: vec![folder],
+                temporary: temporary.then_some(true),
+                ..EnvironmentCreateParams::default()
+            },
+            guard,
+        )
     }
 
     /// The environment whose working directory is `folder`, if there is one: nothing is created.
@@ -784,12 +831,17 @@ impl Environments {
     /// made for the runs only. Runs on the same new folder share the one made (the first
     /// creates it, under the lock the others wait on), and it is deleted when the last of them
     /// releases it.
-    pub fn claim_for_run(&self, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
+    pub fn claim_for_run(
+        &self,
+        folder: &str,
+        guard: Option<FolderGuard<'_>>,
+    ) -> Result<EnvironmentInfo, EnvironmentError> {
         let mut made = self
             .run_made
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(env) = self.existing_for_folder(folder)? {
+            guard_first_folder(&env, guard)?;
             if let Some(users) = made.get_mut(&env.id) {
                 *users += 1;
             }
@@ -798,7 +850,7 @@ impl Environments {
         // Created here, never looked up again: only an environment this call made is marked, so
         // one the user made in between (a lost race gives two, which is harmless) is never
         // taken for the run's and deleted.
-        let env = self.create_for_folder(folder)?;
+        let env = self.create_for_folder(folder, guard)?;
         made.insert(env.id.clone(), 1);
         write_run_made(&self.path, &made.keys().cloned().collect());
         Ok(env)
@@ -983,6 +1035,22 @@ pub(crate) fn narrowed_folder(
             .is_ok_and(|folder| canonical.starts_with(folder))
     });
     if inside { Ok(resolved) } else { Err(outside()) }
+}
+
+/// Judges the folder an existing environment was found by (its first, the working directory)
+/// with `guard`, as a folder the caller is about to be given: a link flipped between the
+/// caller's own check and this lookup cannot hand over an environment on a protected folder.
+fn guard_first_folder(
+    env: &EnvironmentInfo,
+    guard: Option<FolderGuard<'_>>,
+) -> Result<(), EnvironmentError> {
+    match (guard, env.folders.first()) {
+        (Some(guard), Some(first)) => match guard(first, first) {
+            Some(reason) => Err(EnvironmentError::Refused(reason)),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
 }
 
 /// A folder as the environment keeps it: an existing local folder, or for a remote runtime an
@@ -1299,10 +1367,10 @@ mod tests {
         let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let envs = store(data.path());
         let env = new(&envs, "Work", None, &[path(&one)]).unwrap();
-        let (_, _, added) = envs.add_folder_stored(&env.id, &path(&two)).unwrap();
+        let (_, _, added) = envs.add_folder_stored(&env.id, &path(&two), None).unwrap();
         assert!(added);
         let again = format!("{}{}", path(&two), std::path::MAIN_SEPARATOR);
-        let (kept, stored, added) = envs.add_folder_stored(&env.id, &again).unwrap();
+        let (kept, stored, added) = envs.add_folder_stored(&env.id, &again, None).unwrap();
         assert!(!added, "an existing folder is not this call's to roll back");
         // The store keeps the canonical folder (on macOS a temp dir under /var is /private/var).
         let canonical = plain(&two.path().canonicalize().unwrap());
@@ -1318,7 +1386,7 @@ mod tests {
             let envs = store(data.path());
             let kept = new(&envs, "kept", None, &[path(&kept_folder)]).unwrap();
             // A daemon that dies mid-run: the run's environment is saved and marked.
-            let run = envs.claim_for_run(&path(&run_folder)).unwrap();
+            let run = envs.claim_for_run(&path(&run_folder), None).unwrap();
             (kept, run)
         };
         assert!(data.path().join("environments-run-made.json").exists());
@@ -1340,7 +1408,7 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let (envs, folder) = (std::sync::Arc::clone(&envs), folder.clone());
-                std::thread::spawn(move || envs.claim_for_run(&folder).unwrap().id)
+                std::thread::spawn(move || envs.claim_for_run(&folder, None).unwrap().id)
             })
             .collect();
         let claims: Vec<String> = handles
@@ -1364,7 +1432,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let extra = tempfile::tempdir().unwrap();
         let envs = store(data.path());
-        let claimed = envs.claim_for_run(&path(&folder)).unwrap();
+        let claimed = envs.claim_for_run(&path(&folder), None).unwrap();
         envs.add_folder(&claimed.id, &path(&extra)).unwrap();
         assert!(
             !data.path().join("environments-run-made.json").exists(),
@@ -1389,10 +1457,14 @@ mod tests {
         std::fs::write(temp_folder.path().join("keep.txt"), "mine").unwrap();
         let envs = store(data.path());
         let mine = new(&envs, "mine", None, &[path(&mine_folder)]).unwrap();
-        let (temp, made) = envs.for_folder_marked(&path(&temp_folder), true).unwrap();
+        let (temp, made) = envs
+            .for_folder_marked(&path(&temp_folder), true, None)
+            .unwrap();
         assert!(made && temp.temporary);
         // A folder that has an environment gets it back as it is, never marked.
-        let (again, made) = envs.for_folder_marked(&path(&mine_folder), true).unwrap();
+        let (again, made) = envs
+            .for_folder_marked(&path(&mine_folder), true, None)
+            .unwrap();
         assert!(!made && !again.temporary && again.id == mine.id);
         // Marked on disk: a new store reads it back.
         assert_eq!(store(data.path()).temporary_ids(), vec![temp.id.clone()]);
@@ -1415,7 +1487,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let envs = store(data.path());
         let mine = new(&envs, "mine", None, &[path(&folder)]).unwrap();
-        let claimed = envs.claim_for_run(&path(&folder)).unwrap();
+        let claimed = envs.claim_for_run(&path(&folder), None).unwrap();
         assert_eq!(claimed.id, mine.id);
         envs.release_run(&claimed.id);
         assert!(envs.get(&mine.id).is_some());

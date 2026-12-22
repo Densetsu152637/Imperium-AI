@@ -5,7 +5,7 @@ import type { ModPanel } from "./ModPanel";
 
 export type ModInfo = { id: string, name: string, version: string, 
 /**
- * `telemetry:read`, `sessions:read`, `pets:read`, `storage`; the desktop app grants only these.
+ * `telemetry:read`, `sessions:read`, `sessions:select`, `pets:read`, `storage`; the desktop app grants only these.
  */
 permissions: Array<string>, panels: Array<ModPanel>, 
 /**

@@ -1,0 +1,121 @@
+{
+  "args": {
+    "symptom": "Tests fail with a stale lock after a crashed run",
+    "expected": "The lock is released when the crashed process exits",
+    "repro": "Run the suite, kill the second worker with force, then run the suite again",
+    "repo": "C:/example/checkout",
+    "build": "abc1234",
+    "oldRev": "1111aaa",
+    "newRev": "2222bbb",
+    "incident": true
+  },
+  "agents": {
+    "locate": {
+      "files": ["src/lock.js"],
+      "entrypoints": ["acquireLock"],
+      "recentChanges": ["Two commits touched src/lock.js between the revisions."],
+      "reproHints": ["Kill the worker while it holds the lock."]
+    },
+    "investigate:1": {
+      "family": "state and ordering",
+      "reproduced": true,
+      "reproduction": "Killing the worker inside the locked section leaves the lock file behind.",
+      "ledger": [
+        {
+          "hypothesis": "The release runs only on the success path.",
+          "supporting": "The release call follows the awaited work and no finally block exists.",
+          "contradicting": "None found.",
+          "check": "Read the release call and its surrounding control flow.",
+          "result": "confirmed"
+        },
+        {
+          "hypothesis": "The lock age check expires the lock early.",
+          "supporting": "None.",
+          "contradicting": "The age is measured within one process and never compared across hosts.",
+          "check": "Read the age check.",
+          "result": "rejected"
+        }
+      ],
+      "cause": "The release call is skipped when the locked section throws.",
+      "confidence": "high",
+      "causalChain": [
+        "The worker is stopped inside the locked section.",
+        "No finally block runs the release.",
+        "The lock file stays on disk.",
+        "The next run waits until its timeout."
+      ],
+      "evidence": ["src/lock.js: the release is after the await, not in a finally block."],
+      "repair": "Move the release into a finally block.",
+      "unresolved": []
+    },
+    "refute:1": {
+      "refuted": false,
+      "counter": "",
+      "gaps": [],
+      "confidence": "high"
+    },
+    "refute:2": {
+      "refuted": false,
+      "counter": "",
+      "gaps": ["The second revision was not read for an unrelated release path."],
+      "confidence": "medium"
+    },
+    "regression-test": {
+      "test": "releases the lock when the locked section throws",
+      "command": "npm test -- lock",
+      "path": "test/lock.test.js",
+      "patch": "--- /dev/null\n+++ b/test/lock.test.js\n@@ -0,0 +1,3 @@\n+test('releases the lock when the section throws', async () => {\n+  await assert.rejects(withLock(() => { throw new Error('boom'); }));\n+});"
+    },
+    "regression-run": {
+      "failsOnOld": true,
+      "passesOnNew": true,
+      "evidence": "Fails on 1111aaa with the lock still held; passes on 2222bbb."
+    },
+    "incident-record": {
+      "record": "Timeline: not in the evidence (unknown). Causal chain: the release is skipped on the throw path (confirmed by the ledger)."
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "no-investigation": {
+      "tier": 2,
+      "agents": { "investigate:1": null },
+      "expect": {
+        "labels": ["locate", "investigate:1"],
+        "return": { "cause": null, "regressionReason": "no investigation result" }
+      }
+    },
+    "refute-failed": {
+      "tier": 2,
+      "agents": { "refute:1": null },
+      "expect": {
+        "labels": ["locate", "investigate:1", "refute:1", "regression-test", "regression-run", "incident-record"],
+        "return": { "cause": "The release call is skipped when the locked section throws." }
+      }
+    },
+    "tester-failed": {
+      "tier": 2,
+      "agents": { "regression-test": null },
+      "expect": {
+        "labels": ["locate", "investigate:1", "refute:1", "regression-test", "incident-record"],
+        "return": { "regression": null, "regressionReason": "the tester returned nothing" }
+      }
+    },
+    "validator-failed": {
+      "tier": 2,
+      "agents": { "regression-run": null },
+      "expect": {
+        "labels": ["locate", "investigate:1", "refute:1", "regression-test", "regression-run", "incident-record"],
+        "return": { "regression": null, "regressionReason": "the validator returned nothing" }
+      }
+    },
+    "documenter-failed": {
+      "tier": 2,
+      "agents": { "incident-record": null },
+      "expect": {
+        "labels": ["locate", "investigate:1", "refute:1", "regression-test", "regression-run", "incident-record"],
+        "return": { "incidentRecord": null }
+      }
+    }
+  }
+}

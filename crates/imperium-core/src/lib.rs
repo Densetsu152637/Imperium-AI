@@ -58,6 +58,7 @@ mod pr_monitor;
 mod project_agent;
 pub mod ratio_state;
 pub mod remote_tls;
+mod report_inbox;
 pub mod residency;
 mod resources;
 mod review;
@@ -95,6 +96,7 @@ pub use endpoint::EndpointFile;
 pub use environments::{EnvironmentError, Environments};
 pub use github_token::{EnvToken, GhThenEnv, SecretToken, daemon_github};
 pub use initiative::{InitiativeBook, Outcome as InitiativeOutcome};
+pub use lifetime::{RunMarker, log_panics};
 pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
 pub use model_config::{

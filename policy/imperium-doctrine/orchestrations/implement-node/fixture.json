@@ -1,0 +1,45 @@
+{
+  "args": {
+    "id": "EX-NODE/1",
+    "brief": "Add a worked example of the trace harness to the example module.",
+    "acceptance": ["the example check passes", "the example module has no unused export"],
+    "repoKey": "example/example-project",
+    "branch": "node/example-1",
+    "base": "origin/main",
+    "checks": ["the example focused check"],
+    "noBuilds": true
+  },
+  "agents": {
+    "implement:EX-NODE/1": {
+      "worktree": "/example/worktrees/example-1",
+      "branch": "node/example-1",
+      "commit": "aaaaaaa",
+      "pr": "https://example.invalid/pull/1",
+      "summary": "Adds the example module and its check.",
+      "acceptance": [
+        { "check": "the example check passes", "pass": true },
+        { "check": "the example module has no unused export", "pass": true }
+      ]
+    },
+    "critic:EX-NODE/1:r1": {
+      "findings": [
+        {
+          "id": "R1-1",
+          "severity": "medium",
+          "title": "The example check does not assert the output",
+          "location": "example/check.mjs:12",
+          "evidence": "The check only asserts that the call does not throw.",
+          "fix": "Assert the returned value equals the expected string."
+        }
+      ]
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "implementer-failed": {
+      "tier": 2,
+      "agents": { "implement:EX-NODE/1": null },
+      "expect": { "labels": ["implement:EX-NODE/1"], "return": { "id": "EX-NODE/1", "status": "failed", "branch": "node/example-1", "commit": null, "rounds": [], "open": [], "pushed": false } }
+    }
+  }
+}

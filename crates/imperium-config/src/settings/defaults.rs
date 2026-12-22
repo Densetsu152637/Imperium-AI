@@ -67,6 +67,9 @@ expose = []
 # personalities/ folder, such as luxion. "none" (or empty) turns personalities off. An id that
 # is not found falls back to this default.
 personality = "marcus_aurelius"
+# Whether the workflow pack's voice-strength rules (personalities/voice.md) apply to the
+# selected personality: "on" or "off".
+voice_strength = "on"
 
 [agents]
 # Model calls an agent may make in one turn before it stops; 0 is no cap.
@@ -103,7 +106,7 @@ check_updates = true
 # a machine-wide build, once installed by an administrator, serves every account.
 prefer_user_build = false
 # Seconds a loaded model may sit unused before it is unloaded.
-idle_unload_s = 900
+idle_unload_s = 60
 # Most tokens one agent may use on a local model: "auto" (what the model was trained for, capped
 # to what fits in free memory beside its weights) or a number of tokens (per-model override:
 # [runtime.llamacpp.models."<id>"]). The KV pool starts at its ceiling (see initial_pool).

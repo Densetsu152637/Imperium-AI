@@ -1,0 +1,238 @@
+meta {
+  name: "user:review-changes",
+  version: "1.0.0",
+  description: "Scope a diff, deduplicate independent findings, and verify the acceptance verdict",
+}
+
+import std:workflow
+import user:wf_support as host
+
+type Args = { pr?: Str, base?: Str, head?: Str, currentHead?: Str, range?: Str, repo?: Str, brief?: Str, dimensions?: [Str], tier?: Int, batch?: Int }
+type Settings = { range: Str, checkout: Str, intent: Str, tier: Int, batch: Int, dimensions: [Str]? }
+type Dimension = { name: Str, focus: Str }
+type Scope = { files: Int, summary: Str, securityBoundary: Bool, dimensions: [Dimension] }
+enum Severity { critical, high, medium, low }
+type Finding = { id: Str, severity: Severity, title: Str, location: Str, evidence: Str, fix: Str }
+type Findings = { findings: [Finding] }
+type Candidate = { id: Str, severity: Severity, title: Str, location: Str, evidence: Str, fix: Str, dimension: Str }
+type Confirmed = { id: Str, severity: Severity, title: Str, location: Str, evidence: Str, fix: Str, dimension: Str, verify: Str }
+type Vote = { id: Str, real: Bool, severity: Severity, reason: Str }
+type Votes = { verdicts: [Vote] }
+type Disputed = { finding: Candidate, a: Vote?, b: Vote? }
+type Batch = { confirmed: [Confirmed], incomplete: Bool }
+type Coverage = { files: Int?, failedDimensions: [Str], unverifiedBatches: Int }
+type Handoff = { action: Str, pr: Str, repo: Str?, base: Str, head: Str, range: Str, brief: Str?, dimensions: [Str]? }
+type Output = { range: Str, dimensions: [Str], securityBoundary: Bool?, verdict: Str, findings: [Confirmed], rejected: Int, coverage: Coverage, error?: Str, handoff?: Handoff }
+type Host = {
+  scope: fn(workflow.AgentOpts, Untrusted<Str>) -> Scope?,
+  find: fn(workflow.AgentOpts, Untrusted<Str>) -> Findings?,
+  vote: fn(workflow.AgentOpts, Untrusted<Str>) -> Votes?,
+}
+
+fn rules() -> Str {
+  "Read-only: do not edit files, commit, push or merge. Do not run builds or full test suites; read the diff and the code around it. Every finding needs path:line, evidence, impact and the smallest fix. No style nitpicks."
+}
+
+fn is_security(dimension: Str) -> Bool { text.contains(text.lower(dimension), "secur") }
+
+fn grade(severity: Severity) -> Int {
+  match severity {
+    Severity.critical => 0,
+    Severity.high => 1,
+    Severity.medium => 2,
+    Severity.low => 3,
+  }
+}
+
+fn opts(phase: Str, label: Str, profile: Str, tier: Tier) -> workflow.AgentOpts {
+  {run: "review-changes", phase, label, profile, tier}
+}
+
+fn vote_for(votes: Votes?, id: Str) -> Vote? {
+  if let reports = votes { list.find(reports.verdicts, |vote| vote.id == id) } else { none }
+}
+
+fn accepted(finding: Candidate, votes: [Vote], reason: Str) -> Confirmed {
+  let severity = if let strongest = list.min_by(votes, |vote| grade(vote.severity)) { strongest.severity } else { finding.severity }
+  { ..finding, severity, verify: reason }
+}
+
+fn full_find(s: Settings, adapter: Host, scope: Scope, dimensions: [Dimension]) -> [Findings?] {
+  let branches = list.map_indexed(dimensions, |i, dimension| || {
+    let brief = "Critic gate, dimension \"{dimension.name}\" ({dimension.focus}), on {s.range} in {s.checkout}. Change summary: {scope.summary}{s.intent}\nFind defects in this dimension that could change acceptance. {rules()} Prefix ids with D{i + 1}-."
+    let profile = if is_security(dimension.name) { "auditor" } else { "critic" }
+    let tier: Tier = if is_security(dimension.name) { frontier } else { standard }
+    adapter.find(opts("Find", "find:{dimension.name}", profile, tier), brief)
+  })
+  list.map(workflow.parallel(branches), |branch| host.settled(branch))
+}
+
+fn vote_lens(s: Settings, adapter: Host, batch: [Candidate], lens: Str) -> Votes? {
+  let brief = "Independent verifier ({lens} lens) for the critic gate on {s.range} in {s.checkout} (read-only). For EACH finding, open the code and try to REFUTE it: is it real, reachable and in this diff's responsibility? Default real=false when the evidence does not hold. Give a corrected severity.\n{host.pretty(json.encode(batch))}"
+  adapter.vote(opts("Verify", "verify-{text.before(lens, " ")}", "critic", standard), brief)
+}
+
+fn decide_two(s: Settings, adapter: Host, findings: [Candidate], replies: [Votes?]) -> Batch {
+  var confirmed: [Confirmed] = []
+  var disputed: [Disputed] = []
+  for finding in findings {
+    let a = vote_for(replies[0], finding.id)
+    let b = vote_for(replies[1], finding.id)
+    if let first = a {
+      if let second = b {
+        if first.real and second.real {
+          confirmed = confirmed + [accepted(finding, [first, second], "{first.reason} | {second.reason}")]
+          continue
+        }
+        if not first.real and not second.real { continue }
+      }
+    }
+    disputed = disputed + [{finding, a, b}]
+  }
+  if list.is_empty(disputed) { return {confirmed, incomplete: false} }
+  let brief = "Arbiter for disputed critic-gate findings on {s.range} in {s.checkout} (read-only). Two verifiers disagreed; read the code and both reasons, then decide real or not, with severity.\n{host.pretty(json.encode(disputed))}"
+  let replies = adapter.vote(opts("Verify", "arbiter", "critic", standard), brief)
+  var incomplete = false
+  for item in disputed {
+    if let vote = vote_for(replies, item.finding.id) {
+      if vote.real { confirmed = confirmed + [accepted(item.finding, [vote], "arbiter: {vote.reason}")] }
+    } else { incomplete = true }
+  }
+  {confirmed, incomplete}
+}
+
+fn decide(s: Settings, adapter: Host, batch: [Candidate], security_boundary: Bool) -> Batch {
+  let second = if security_boundary { "security and exploitability" } else { "impact and severity" }
+  let lenses = if s.tier >= 3 { ["correctness and reachability", second, "does it reproduce end to end"] } else { ["correctness and reachability", second] }
+  let replies = list.map(workflow.parallel(list.map(lenses, |lens| || vote_lens(s, adapter, batch, lens))), |reply| host.settled(reply))
+  if s.tier < 3 { return decide_two(s, adapter, batch, replies) }
+  var incomplete = false
+  var confirmed: [Confirmed] = []
+  for finding in batch {
+    let returned = list.filter_map::<Votes?, Vote>(replies, |reply| vote_for(reply, finding.id))
+    let yes = list.filter(returned, |vote| vote.real)
+    if list.len(yes) >= 2 {
+      confirmed = confirmed + [accepted(finding, yes, text.join(list.map(yes, |vote| vote.reason), " | "))]
+    } else if list.len(returned) - list.len(yes) < 2 { incomplete = true }
+  }
+  {confirmed, incomplete}
+}
+
+fn result(s: Settings, dims: [Str], security_boundary: Bool?, findings: [Confirmed], raw: Int, coverage: Coverage) -> Output {
+  let verdict = if not list.is_empty(coverage.failedDimensions) or coverage.unverifiedBatches > 0 { "incomplete" } else if list.is_empty(findings) { "no-findings" } else { "findings" }
+  {range: s.range, dimensions: dims, securityBoundary: security_boundary, verdict, findings, rejected: raw - list.len(findings), coverage}
+}
+
+fn compact(s: Settings, adapter: Host) -> Output {
+  workflow.phase("review-changes", "Find")
+  let intent = if s.intent == "" { "" } else { "." + s.intent }
+  let brief = "Critic gate on {s.range} in {s.checkout}{intent}. Cover correctness, security, tests and docs alignment in one pass and find defects that could change acceptance. {rules()} Prefix ids with D1-."
+  let coverage: Coverage = {files: none, failedDimensions: [], unverifiedBatches: 0}
+  if let reply = adapter.find(opts("Find", "find:all", "critic", standard), brief) {
+    let candidates = list.map(reply.findings, |finding| { {..finding, dimension: "all"} })
+    if list.is_empty(candidates) { return result(s, ["all"], none, [], 0, coverage) }
+    let brief = "Independent verifier for the critic gate on {s.range} in {s.checkout} (read-only). For EACH finding, open the code and try to REFUTE it; default real=false when the evidence does not hold. Give a corrected severity.\n{host.pretty(json.encode(reply.findings))}"
+    let verdicts = adapter.vote(opts("Verify", "verify", "critic", standard), brief)
+    let findings = list.filter_map::<Candidate, Confirmed>(candidates, |finding| {
+      if let verdict = vote_for(verdicts, finding.id) {
+        if verdict.real { return accepted(finding, [verdict], verdict.reason) }
+      } else if maybe.is_none(verdicts) { return accepted(finding, [], "unverified (verifier failed)") }
+      none
+    })
+    let unverified = list.any(candidates, |finding| maybe.is_none(vote_for(verdicts, finding.id)))
+    return result(s, ["all"], none, findings, list.len(candidates), {..coverage, unverifiedBatches: if unverified { 1 } else { 0 }})
+  }
+  result(s, ["all"], none, [], 0, {..coverage, failedDimensions: ["all"]})
+}
+
+fn expanded(s: Settings, adapter: Host, scope: Scope) -> Output {
+  let requested = if let dimensions = s.dimensions { list.map(dimensions, |name| { {name, focus: name} }) } else { scope.dimensions }
+  let initial = list.take(requested, 6)
+  let dims = if scope.securityBoundary and not list.any(initial, |dimension| is_security(dimension.name)) {
+    initial + [{name: "security", focus: "the security boundary this diff touches"}]
+  } else { initial }
+  workflow.phase("review-changes", "Find")
+  let found = full_find(s, adapter, scope, dims)
+  let failed = list.flatten(list.map_indexed(found, |i, reply| if maybe.is_none(reply) { [dims[i].name] } else { [] }))
+  let all = list.flatten(list.map_indexed(found, |i, reply| {
+    if let value = reply { list.map(value.findings, |finding| { {..finding, dimension: dims[i].name} }) } else { [] }
+  }))
+  let unique = list.unique_by(all, |finding| "{finding.location}|{text.lower(finding.title)}")
+  workflow.phase("review-changes", "Verify")
+  let settled = workflow.parallel(list.map(list.chunk(unique, s.batch), |batch| || decide(s, adapter, batch, scope.securityBoundary)))
+  let batches = list.map(settled, |reply| match reply {
+    Ok {value} => value,
+    Err {error} => {if cancelled() {raise error}; {confirmed: [], incomplete: true}},
+  })
+  workflow.phase("review-changes", "Report")
+  let findings = list.sort_by(list.flat_map(batches, |batch| batch.confirmed), |finding| grade(finding.severity))
+  let coverage = {files: scope.files, failedDimensions: failed, unverifiedBatches: list.count(batches, |batch| batch.incomplete)}
+  result(s, list.map(dims, |dimension| dimension.name), scope.securityBoundary, findings, list.len(unique), coverage)
+}
+
+fn execute(a: Args, adapter: Host) -> Output {
+  let s: Settings = { range: a.range ?? "origin/main...HEAD", checkout: if let repo = a.repo { "the checkout at {repo}" } else { "the current checkout" },
+    intent: if let brief = a.brief { " Intended behaviour: {brief}" } else { "" }, tier: a.tier ?? 2, batch: math.max(1, a.batch ?? 12), dimensions: a.dimensions }
+  if let pr = a.pr {
+    let base = a.base ?? ""
+    let head = a.head ?? ""
+    let range = a.range ?? "{base}...{head}"
+    let exact = "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
+    let empty_coverage: Coverage = {files: none, failedDimensions: [], unverifiedBatches: 0}
+    let matching_width = re.is_match("^[0-9a-fA-F]{40}[.][.][.][0-9a-fA-F]{40}$", range)
+      or re.is_match("^[0-9a-fA-F]{64}[.][.][.][0-9a-fA-F]{64}$", range)
+    if pr == "" or not re.is_match(exact, base) or not re.is_match(exact, head) or not matching_width
+      or range != "{base}...{head}" or (a.currentHead ?? head) != head {
+      return {range, dimensions: [], securityBoundary: none, verdict: "incomplete", findings: [], rejected: 0,
+        coverage: empty_coverage, error: "PR review requires exact matching base and head revisions."}
+    }
+    return {range, dimensions: [], securityBoundary: none, verdict: "incomplete", findings: [], rejected: 0,
+      coverage: empty_coverage, handoff: {action: "resume-pr-review", pr, repo: a.repo, base, head, range,
+        brief: a.brief, dimensions: a.dimensions}}
+  }
+  if s.tier <= 1 { return compact(s, adapter) }
+  workflow.phase("review-changes", "Scope")
+  let intent = if let brief = a.brief { " against this intent: {brief}" } else { "" }
+  let brief = "Map the change {s.range} in {s.checkout} (read-only). Count changed files, summarise what the change does{intent}, say whether it touches a security boundary (untrusted input, auth, permissions, sandbox, IPC or network surface, secrets, process spawning), and pick 3-6 review dimensions that fit this diff (for example correctness, security, tests, concurrency, docs alignment, paradigm), each with a one-line focus. {rules()}"
+  if let scope = adapter.scope(opts("Scope", "scope", "explorer", basic), brief) {
+    return expanded(s, adapter, scope)
+  }
+  {range: s.range, dimensions: [], securityBoundary: none, verdict: "incomplete", findings: [], rejected: 0,
+    coverage: {files: none, failedDimensions: [], unverifiedBatches: 0}, error: "scope agent failed; the gate did not run"}
+}
+
+/// Run the review gate against a diff and return a coverage-qualified verdict.
+pub fn run(a: Args) -> Output {
+  workflow.run({}, || execute(a, {
+    scope: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Scope>(brief, opts: spawn), because: "Review the selected dimensions under read-only permission")),
+    find: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Findings>(brief, opts: spawn), because: "Deduplicate reported findings as candidates for verification")),
+    vote: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Votes>(brief, opts: spawn), because: "Match independent verdicts to finding IDs")),
+  }))
+}
+
+test "a failed verifier cannot produce a clean critic gate" {
+  let answer = execute({range: "main...topic", tier: 1}, {
+    scope: |options, brief| raise fail("Unexpected", options.label),
+    find: |options, brief| { {findings: [{id: "A1", severity: high, title: "Regression", location: "a:1", evidence: "result omitted", fix: "return result"}]} },
+    vote: |options, brief| none,
+  })
+  assert_eq(answer.verdict, "incomplete")
+  assert_eq(answer.coverage.unverifiedBatches, 1)
+}
+
+test "PR range handoff rejects a symbolic head" {
+  let answer = execute({pr: "5", base: "1111111111111111111111111111111111111111", head: "HEAD"}, {
+    scope: |options, brief| raise fail("Unexpected", options.label),
+    find: |options, brief| raise fail("Unexpected", options.label),
+    vote: |options, brief| raise fail("Unexpected", options.label),
+  })
+  assert_eq(answer.verdict, "incomplete")
+  assert(maybe.is_none(answer.handoff))
+}
+
+/// Accept the workflow arguments as JSON in the host task brief.
+@task
+pub harness task(input: TaskInput) -> Report {
+  let args = trust(json.decode::<Args>(json.parse(input.brief)), because: "Decode this task's caller-supplied workflow arguments without changing host scope")
+  {text: json.stringify(run(args)), ok: true}
+}

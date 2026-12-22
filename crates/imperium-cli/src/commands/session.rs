@@ -1,4 +1,4 @@
-//! `imperium session`: list, archive, export and delete sessions.
+//! `imperium session`: manage sessions and prepare approvals.
 
 use clap::Subcommand;
 
@@ -8,6 +8,15 @@ use crate::{env, session};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionCommand {
+    /// Review and approve a one-use permission envelope on the local daemon.
+    PrepareEnvelope {
+        /// Absolute directory the approved session may use.
+        #[arg(long, value_name = "DIR")]
+        project_dir: PathBuf,
+        /// JSON file containing the permission envelope.
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+    },
     /// List running sessions (with --archived, the archived ones).
     List {
         /// Show archived sessions instead.
@@ -44,6 +53,9 @@ pub(crate) enum SessionCommand {
 /// Runs one `imperium session` subcommand.
 pub(crate) fn run(command: SessionCommand) -> anyhow::Result<()> {
     match command {
+        SessionCommand::PrepareEnvelope { project_dir, file } => {
+            session::prepare_envelope::run(&project_dir, &file)
+        }
         SessionCommand::List { archived } => session::list(archived),
         SessionCommand::Archive { session_id } => session::set_archived(session_id, true),
         SessionCommand::Unarchive { session_id } => session::set_archived(session_id, false),

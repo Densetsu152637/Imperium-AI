@@ -15,7 +15,8 @@
 //! A pool no setting fixes starts small (or at what the call loading the model needs) and grows
 //! on demand: a call whose prompt and reply do not fit makes the model restart with the pool
 //! doubled, once the calls running on it are done, even while agents are mid-turn on it (their
-//! slots are saved and restored). An unloaded model forgets its grown pool.
+//! slots are saved and restored). An unloaded model starts small again, except that a call loading
+//! it soon after starts it with the pool it needed ([`crate::elastic::REMEMBER_POOL_FOR`]).
 //!
 //! The supervisor is the one memory arbiter for every session. Memory is reserved per loaded
 //! model against the budget measured when it started. A model that does not fit beside the
@@ -65,7 +66,7 @@ use crate::arbiter::{self, Decision, Outlook, Policy, Resident, Swaps, Use};
 use crate::backend::{self, RuntimeBackend};
 use crate::calibration::{self, Calibration, Lane};
 use crate::context;
-use crate::elastic::PoolSample;
+use crate::elastic::{PoolMemory, PoolSample, Restart};
 use crate::hardware::Hardware;
 use crate::moe_fit;
 use crate::planner::{self, Budget, Footprint, Placement, prompt_cache_mb};
@@ -153,6 +154,9 @@ pub struct Supervisor {
     settings: LlamaCppSettings,
     /// Per-model settings, replaced when the app saves them.
     model_settings: Mutex<BTreeMap<String, LocalModelSettings>>,
+    /// Per model, the `n_ctx` its server refused a request over and the window planned when it
+    /// did; the limit applies only while the planned window is still that one.
+    refused_context: Mutex<BTreeMap<String, (u64, u64)>>,
     /// In order of preference; a model is served by the first available one accepting it.
     backends: Vec<Arc<dyn RuntimeBackend>>,
     launcher: Arc<dyn Launcher>,
@@ -185,6 +189,9 @@ pub struct Supervisor {
     /// The KV pool each model's calls have asked for beyond the one it starts with; forgotten
     /// when the model is unloaded, so it starts small again.
     grown: Mutex<HashMap<String, u32>>,
+    /// The pools models recently needed, their last loads and why they restart. Taken alone, or
+    /// under `state` and `rebalance`; nothing is locked while it is held.
+    memory: Mutex<PoolMemory>,
     /// GPU upgrades of running models ([`Supervisor::rebalance_gpu`]).
     rebalance: Mutex<Rebalance>,
     /// Per model, the draft model its server failed to start with and why: it loads without

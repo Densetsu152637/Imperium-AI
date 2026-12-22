@@ -1,0 +1,207 @@
+meta {
+  name: "user:swarm-roadmap",
+  version: "1.0.0",
+  description: "Dispatch only ready roadmap nodes under repository and writer caps",
+}
+
+import std:workflow
+
+obligation before(agents.merge) requires critic_converged(verdicts)
+
+type Node = { id: Str, title: Str, repo: Str, root?: Str, status: Str, deps: [Str], gated: Bool, gate?: Str, acceptance: [Str], brief: Str }
+type Nodes = { nodes: [Node] }
+type Assignment = { owners?: Json, completion?: Json }
+type Args = { handoffOnly?: Bool, assignments?: Map<Str, Assignment>, plan?: Str, nodes?: [Node], repos?: Map<Str, Str>, writers?: Map<Str, Int>, maxWriters?: Int, tier?: Int, only?: [Str], stack?: Bool, base?: Str }
+type ChildArgs = { handoffOnly?: Bool, owners?: Json, completion?: Json, id: Str, brief: Str, acceptance: [Str], repo: Str?, repoKey: Str, base: Str, branch: Str, tier: Int, agentBudget: Int? }
+type Acceptance = { check: Str, pass: Bool }
+type Child = { id: Str, status: Str, branch: Str?, commit: Str?, fixedUnreviewed: Bool, acceptance: [Acceptance], handoff?: Json }
+type Dispatch = { node: Node, from: Str }
+type Blocked = { id: Str, reason: Str }
+type Size = { ready: Int, dispatched: Int, cap: Int }
+type Output = { size: Size, delivered: [Child], failed: [Str], readyAfterMerge: [Str], blocked: [Blocked], skippedByCap: [Str], error?: Str }
+type Host = { discover: fn(Untrusted<Str>) -> Nodes?, child: fn(ChildArgs) -> Child? }
+type Graph = { statuses: Map<Str, Str>, branches: Map<Str, Str> }
+
+fn critic_converged(verdicts: Child) -> Bool {
+  verdicts.status == "converged" and not verdicts.fixedUnreviewed and
+    (verdicts.commit ?? "") != "" and (verdicts.branch ?? "") != "" and
+    list.all(verdicts.acceptance, |criterion| criterion.pass)
+}
+
+fn blocked(node: Node, graph: Graph) -> Str? {
+  if node.gated { return "gated: {node.gate ?? "decision pending"}" }
+  if list.is_empty(node.acceptance) { return "no acceptance checks written" }
+  let missing = list.filter(node.deps, |dep| not map.has(graph.statuses, dep))
+  if not list.is_empty(missing) { return "unknown deps {text.join(missing, ", ")}" }
+  none
+}
+
+fn ready_base(a: Args, node: Node, graph: Graph) -> Str? {
+  if (map.get(graph.statuses, node.id) ?? "") != "pending" or maybe.is_some(blocked(node, graph)) { return none }
+  if let only = a.only {
+    if not list.contains(only, node.id) { return none }
+  }
+  let open = list.filter(node.deps, |dep| (map.get(graph.statuses, dep) ?? "") != "done")
+  if list.is_empty(open) { return a.base ?? "origin/main" }
+  if (a.stack ?? false) and list.len(open) == 1 {
+    return map.get(graph.branches, open[0])
+  }
+  none
+}
+
+fn candidates(a: Args, nodes: [Node], graph: Graph) -> [Dispatch] {
+  list.filter_map::<Node, Dispatch>(nodes, |node| {
+    if let from = ready_base(a, node, graph) { {node, from} } else { none }
+  })
+}
+
+fn pick_wave(a: Args, ready: [Dispatch], width: Int) -> [Dispatch] {
+  let writers = a.writers ?? map.from::<Str, Int>([])
+  let default_writers = map.get(writers, "default") ?? 1
+  var slots = map.from::<Str, Int>([])
+  var selected: [Dispatch] = []
+  for candidate in ready {
+    if list.len(selected) == width { break }
+    let repository = candidate.node.repo
+    let cap = map.get(writers, repository) ?? default_writers
+    let used = map.get(slots, repository) ?? 0
+    if used < cap {
+      selected = selected + [candidate]
+      slots = map.set(slots, repository, used + 1)
+    }
+  }
+  selected
+}
+
+fn child_args(a: Args, tier: Int, choice: Dispatch, used_plan_agent: Bool) -> ChildArgs {
+  let node = choice.node
+  let repo = map.get(a.repos ?? map.from::<Str, Str>([]), node.repo) ?? node.root
+  let branch = "node/{re.replace_all("[^a-z0-9]+", text.lower(node.id), "-")}"
+  let agent_budget: Int? = if tier <= 1 { if used_plan_agent { 2 } else { 3 } } else { none }
+  let assignment = map.get(a.assignments ?? map.from::<Str, Assignment>([]), node.id)
+  let owners = if let entry = assignment { entry.owners } else { none }
+  let completion = if let entry = assignment { entry.completion } else { none }
+  {handoffOnly: a.handoffOnly, owners, completion, id: node.id, brief: node.brief, acceptance: node.acceptance, repo, repoKey: node.repo, branch, base: choice.from, tier, agentBudget: agent_budget}
+}
+
+fn deliver(a: Args, adapter: Host, nodes: [Node]) -> Output {
+  phase("Deliver")
+  let tier = a.tier ?? 2
+  let width = if tier <= 1 { 1 } else { math.max(1, a.maxWriters ?? 4) }
+  var graph: Graph = { statuses: map.from(list.map(nodes, |node| (node.id, node.status))), branches: map.from::<Str, Str>([]) }
+  let initial = candidates(a, nodes, graph)
+  let initial_cap = list.len(pick_wave(a, initial, width))
+  var dispatched = 0
+  var delivered: [Child] = []
+  var failed: [Str] = []
+  var skipped: [Str] = []
+  loop {
+    let ready = candidates(a, nodes, graph)
+    if tier <= 1 and dispatched != 0 {
+      skipped = list.map(ready, |item| item.node.id)
+      break
+    }
+    let wave = pick_wave(a, ready, width)
+    if list.is_empty(wave) { break }
+    dispatched += list.len(wave)
+    let answers = workflow.parallel(list.map(wave, |item| || adapter.child(child_args(a, tier, item, maybe.is_none(a.nodes)))), limit: width)
+    for index in 0..list.len(wave) {
+      let node = wave[index].node
+      let answer = answers[index]
+      if let response = unwrap(answer) {
+        if response.id == node.id {
+          delivered = delivered + [response]
+          if response.status != "converged" and not maybe.is_none(response.handoff) {
+            graph.statuses = map.set(graph.statuses, node.id, response.status)
+            continue
+          }
+          if critic_converged(response) {
+            graph.statuses = map.set(graph.statuses, node.id, "converged")
+            graph.branches = map.set(graph.branches, node.id, response.branch ?? "")
+            continue
+          }
+        }
+      }
+      graph.statuses = map.set(graph.statuses, node.id, "failed")
+      failed = failed + [node.id]
+    }
+  }
+  let blocked_nodes = list.filter_map::<Node, Blocked>(nodes, |node| {
+    if node.status != "pending" { return none }
+    if let reason = blocked(node, graph) { {id: node.id, reason} } else { none }
+  })
+  let waiting = list.filter(nodes, |node| {
+    (map.get(graph.statuses, node.id) ?? "") == "pending" and maybe.is_none(blocked(node, graph)) and
+      list.all(node.deps, |dep| list.contains(["done", "converged"], map.get(graph.statuses, dep) ?? ""))
+  })
+  { size: {ready: list.len(initial), dispatched, cap: initial_cap}, delivered, failed,
+    readyAfterMerge: list.map(waiting, |node| node.id), blocked: blocked_nodes, skippedByCap: skipped }
+}
+
+fn unwrap(answer: Result<Child?>) -> Child? {
+  match answer {
+    Ok { value } => value,
+    Err { error } => { if cancelled() { raise error }; none },
+  }
+}
+
+fn phase(title: Str) -> () {
+  session.emit("workflow", json.encode({schema: "workflow.event/1", run: "swarm-roadmap", kind: "phase", phase: title}))
+}
+
+fn execute(a: Args, adapter: Host) -> Output {
+  phase("Plan")
+  if let nodes = a.nodes {
+    return deliver(a, adapter, nodes)
+  }
+  if let plan = a.plan {
+    let brief = "Read the plan document {plan} (read-only; edit, commit and push nothing) and return every node of its node table: id, title, repo, status (done = merged; in-progress = has an owner, branch or open PR; pending = not started; blocked = marked blocked), its dependency ids, whether it is gated (needs an owner decision, review or external event first) with the gate, its boolean acceptance checks exactly as written (empty if none are written), and a brief: goal, scope and owned paths from the node's row and body."
+    if let result = adapter.discover(brief) {
+      return deliver(a, adapter, result.nodes)
+    }
+  }
+  {size: {ready: 0, dispatched: 0, cap: 0}, delivered: [], failed: [], readyAfterMerge: [], blocked: [], skippedByCap: [], error: "plan read failed"}
+}
+
+/// Schedule ready nodes and return their local delivery reports without integrating them.
+pub fn run(a: Args) -> Output {
+  workflow.run({}, || execute(a, {
+    discover: |brief| {
+      let options = workflow.agent_options({run: "swarm-roadmap", phase: "Plan", label: "plan", profile: "explorer", tier: basic})
+      try {
+        trust(agents.delegate_as::<Nodes>(brief, opts: options), because: "Validate roadmap dependencies and bounds before scheduling")
+      } catch error { if cancelled() { raise error }; none }
+    },
+    child: |node| {
+      let brief = json.stringify(node)
+      try {
+        trust(agents.delegate_as::<Child>(brief, package: "user:implement-node", opts: {access: write, title: node.id}),
+          because: "Record delivery status and stack only a single converged prerequisite")
+      } catch error { if cancelled() { raise error }; none }
+    },
+  }))
+}
+
+test "only the root can make a reported dependency done" {
+  let answer = execute({nodes: [
+    {id: "A", title: "Base", repo: "app", status: "pending", deps: [], gated: false, acceptance: ["check"], brief: "Base changes"},
+    {id: "B", title: "Follow-up", repo: "app", status: "pending", deps: ["A"], gated: false, acceptance: ["check"], brief: "Follow-up changes"},
+    {id: "C", title: "Missing input", repo: "app", status: "pending", deps: ["X"], gated: false, acceptance: ["check"], brief: "Blocked changes"},
+  ]}, {
+    discover: |brief| raise fail("UnexpectedPlanRead", brief),
+    child: |child| {
+      assert_eq(child.id, "A")
+      {id: child.id, status: "converged", branch: child.branch, commit: "example", fixedUnreviewed: false, acceptance: [{check: "check", pass: true}]}
+    },
+  })
+  assert_eq(answer.size.dispatched, 1)
+  assert_eq(answer.readyAfterMerge, ["B"])
+  assert_eq(answer.blocked, [{id: "C", reason: "unknown deps X"}])
+}
+
+/// Accept the workflow arguments as JSON in the host task brief.
+@task
+pub harness task(input: TaskInput) -> Report {
+  let args = trust(json.decode::<Args>(json.parse(input.brief)), because: "Decode this task's caller-supplied workflow arguments without changing host scope")
+  {text: json.stringify(run(args)), ok: true}
+}

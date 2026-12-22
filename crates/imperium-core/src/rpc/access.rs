@@ -172,6 +172,14 @@ impl Connection {
         self.user_or_phone(false, what)
     }
 
+    /// Whether this connection passes [`Self::user_only`]: a process of the user's own on the
+    /// local socket. False for every other caller, and for everyone on a server, where nobody can
+    /// be told from a person: the checks kept for callers that are not the user (the protected
+    /// folders, mention semantics for attachments) then apply to every caller.
+    pub(super) fn is_the_user(&self) -> bool {
+        self.user_or_phone(false, "act as the user").is_ok()
+    }
+
     /// [`Self::user_only`] for a call that writes a secret (`writes`), except that while the store
     /// is read-only (a server's Docker secrets) the call is let through to be refused by the
     /// store itself, with `-32010` naming the secret: it can write nothing, and the user-only
@@ -211,6 +219,38 @@ impl Connection {
             return Ok(());
         }
         self.user_or_phone(phone_may, what)
+    }
+
+    /// [`Self::user_only_widening`] for the options of an evaluation session, which a person logged
+    /// in over SSH from another machine may give too ([`crate::peer::is_remote_ssh`]). No other
+    /// call has this exception.
+    pub(super) fn evaluation_options_gate(&self) -> Result<(), ErrorObject> {
+        let refused = match self.user_only_widening(
+            false,
+            "start an evaluation session with its own mode, harness, agent or plugins",
+        ) {
+            Ok(()) => return Ok(()),
+            Err(refused) => refused,
+        };
+        let Some((pid, accepted_at)) = self.peer.filter(|_| self.may_eval()) else {
+            return Err(refused);
+        };
+        if crate::peer::is_remote_ssh(&self.state, pid, accepted_at) {
+            return Ok(());
+        }
+        Err(forbidden(
+            "only you may start an evaluation session with its own mode, harness, agent or \
+             plugins: run the `imperium` command from your own terminal on this machine, or in an \
+             SSH session from another machine. Refused: a process an agent ran (a command, a \
+             hook, an MCP server), the app's Terminal pane, a client forwarded over SSH, a process \
+             with more privileges than the daemon, such as an administrator's SSH session on \
+             Windows (use an account that is not an administrator, or this machine's own \
+             unelevated terminal), and an SSH session that comes from this machine (a container \
+             or virtual machine on it included; on Windows every SSH session is refused while one \
+             from this machine is open), from an IPv6 link-local address (connect to another \
+             address), or whose client the system does not show, as on macOS or on Linux without \
+             systemd-logind. Without these options the run starts from here too",
+        ))
     }
 
     /// Whether this connection may be given the caller key of a session it creates

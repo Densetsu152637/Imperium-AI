@@ -1,0 +1,82 @@
+{
+  "name": "research",
+  "source": "workflows/research.js",
+  "description": "A research sweep: one researcher per search angle, dedupe and rank the sources, deep-read the best, a completeness check that may fill gaps, then one cited synthesis.",
+  "tiers": [1, 2, 3],
+  "phases": ["Sweep", "Read", "Check", "Synthesize"],
+  "roles": {
+    "researcher": { "profile": "doctrine:researcher", "phases": ["Sweep", "Read", "Synthesize"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Check"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "question": { "type": "string", "description": "the research question" },
+      "context": { "type": "string", "description": "why it is asked, constraints, what is already known" },
+      "modalities": { "type": "array", "items": { "type": "string" }, "description": "search angles" },
+      "depth": { "type": "integer", "description": "sources to deep-read" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" },
+      "report": { "type": "string", "description": "absolute path for the Markdown report" },
+      "blindCritic": { "type": "boolean", "description": "blind-first: a second critic reads the finished answer after the ledger-only critic (tiers 2 and 3)" },
+      "record": { "type": "boolean", "description": "also return a paper-research record built in code; nothing is written" }
+    },
+    "required": ["question"]
+  },
+  "argsShorthand": "a string is read as the question",
+  "returns": {
+    "type": "object",
+    "properties": {
+      "question": { "type": "string" },
+      "answer": { "type": ["string", "null"] },
+      "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+      "claims": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "claim": { "type": "string" },
+            "sources": { "type": "array", "items": { "type": "string" } },
+            "strength": { "type": "string" }
+          },
+          "required": ["claim", "sources", "strength"]
+        }
+      },
+      "gaps": { "type": "array", "items": { "type": "string" } },
+      "coverage": {
+        "type": "object",
+        "properties": {
+          "modalities": { "type": "array", "items": { "type": "string" } },
+          "failedModalities": { "type": "array", "items": { "type": "string" } },
+          "sources": { "type": "integer" },
+          "read": { "type": "integer" },
+          "dropped": { "type": "integer" }
+        },
+        "required": ["modalities", "failedModalities", "sources", "read", "dropped"]
+      },
+      "record": {
+        "type": "object",
+        "properties": {
+          "goal": { "type": "string" },
+          "prompt": {
+            "type": "object",
+            "properties": { "question": { "type": "string" }, "context": { "type": ["string", "null"] } },
+            "required": ["question", "context"]
+          },
+          "methods": { "type": "string" },
+          "dates": { "type": "array", "items": { "type": "string" } },
+          "sources": { "type": "array", "items": { "type": "string" } },
+          "limitations": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["goal", "prompt", "methods", "dates", "sources", "limitations"]
+      }
+    },
+    "required": ["question", "confidence", "claims", "gaps", "coverage"]
+  },
+  "tierRules": {
+    "1": "One researcher sweeps the first two angles and deep-reads its own best sources, then one synthesizer: 2 agents, with no completeness check.",
+    "2": "One researcher per angle (five), one reader per kept source, one completeness critic whose gap round runs once, then one synthesizer.",
+    "3": "As tier 2, with the completeness check repeated until it finds no gap (at most 3 rounds)."
+  },
+  "maxAgents": { "1": 2 },
+  "effects": { "writes": "report", "pushes": false, "merges": false, "opensPrs": false }
+}

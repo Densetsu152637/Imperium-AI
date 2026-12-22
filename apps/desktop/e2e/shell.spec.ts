@@ -245,7 +245,7 @@ test.describe("the move to environments in a fresh window", () => {
       if (message.type() === "warning") warnings.push(message.text());
     });
     await openApp(page);
-    await expect(panel(page, "Sessions").getByText("Walk 7")).toBeVisible();
+    await expect(panel(page, "Projects").getByText("Walk 7")).toBeVisible();
     expect(daemon.called("environments.create")).toEqual([]);
     expect(warnings.filter((text) => text.includes("an environment"))).toEqual([]);
   });
@@ -258,7 +258,7 @@ test.describe("panel empty states at 1440x900", () => {
     await openApp(page);
     const hints: [string, string][] = [
       ["Agents", "Subagents appear here when the agent delegates work."],
-      ["Models", "Add one from Imperium Cloud or your config."],
+      ["Models", "Add one in Settings → Models"],
       ["Usage", "No budgets yet. Add them in Settings → Budgets."],
       ["Worktrees", "Git worktrees of your environments appear here."],
     ];

@@ -1546,9 +1546,10 @@ outside the conversation: `spawn_agent`, `start_session`, `steer_agent`, `queue_
 `resume_agent`, `keep_as_knowledge`, `ask_agent`, `delegate_chunks`, `memory_remember`,
 `memory_edit` and `memory_forget`, also when reached through `call_tool`. Deny rules still refuse
 and plan mode still refuses. Reads (`read_file`, `list_dir`, `glob`, `grep`, `memory_search`,
-`memory_read`) run. `update_plan` and `update_state` are **refused** ("not available in a turn
-woken by review comments"): what they write is read again at the top of later turns and after a
-compaction, where it would be trusted, so nothing a capped turn plants outlives it; `await_tasks`,
+`memory_read`, `recall_scope`) run. `update_plan`, `update_state`, `begin_task` and `end_task` are
+**refused** ("not available in a turn woken by review comments"): what they write is read again at
+the top of later turns and after a compaction, where it would be trusted, so nothing a capped turn
+plants outlives it; `await_tasks`,
 `list_agents`, `list_knowledge_agents`, `load_skill`, `context_load` and `ask_user` read or wait.
 The cap also counts as the safety floor, so a tool the session was started with pre-approved still
 asks. A session the daemon starts for a wake (a deleted or archived owner, or a failed checkout) is
@@ -1760,6 +1761,7 @@ the class nor that list.
   gates of the permissions, isolation, phone, API and terminal settings answer first with
   `-32005` (`FORBIDDEN`). On a server the callers cannot be told apart (see
   [server mode](02-architecture.md#server-mode-implemented)).
+- **Other calls that are the user's own (`-32005`):** plugin enable, update and uninstall and marketplace add and remove; model downloads and tests; rewinds and review actions; `environments.add_folder`, `remove_folder` and `delete`; archiving a session the caller did not create or claim. `plugins.install` and a marketplace refresh stay open: a plugin with code waits for the app's approval, a code-free one from a marketplace the user added loads without it. The desktop app makes these through its own connection (`GATED_METHODS` in `userCall.ts`, each listed in `runtime_call.rs`, which a test checks), along with attaching a plain path; a window attached to another daemon sends them on the webview's connection, for that daemon to decide.
 - **The same settings by other names:** `workspaces.move` (which is `config.set` of
   `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
   models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,
@@ -1822,12 +1824,15 @@ scope** of the harness frame that makes the call.
    the session's own, a deny or ask rule, or folders) **refuses every such tool**
    (`attenuation`) unless its own deny rule names it first. The exceptions are the tools that
    only read or plan and run no other tool (`update_plan`, `tool_search`, `load_skill`,
-   `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`), which the
-   frame's mode decides; `context_load` is not among them, as it reads project files. A frame
+   `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`, and
+   `begin_task` and `end_task` with task scopes on), which the frame's mode decides;
+   `context_load` is not among them, as it reads project files, nor is `recall_scope`, as it
+   hands back file text and command output gathered outside the frame. A frame
    narrower only in its tool set refuses the tools that run other tools or start agents that
    do (`run_script`, `call_tool`, `spawn_agent`, `steer_agent`, `queue_agent`, `resume_agent`,
    `delegate_chunks`, `ask_agent`, `keep_as_knowledge`, `start_session`, `activate_plugin`),
-   since their calls would never be checked against its set; any other tool in its set goes on
+   since their calls would never be checked against its set, and `recall_scope`, whose stored
+   results may come from tools outside its set; any other tool in its set goes on
    to the session's checks. Inheriting the frame's scope into the calls a script or a subagent
    makes is the planned way to relax this: once a nested call is checked against the frame,
    `run_script` and subagents can run inside a narrowed frame.
@@ -1849,8 +1854,9 @@ and the session's isolation tier, whose probe writes outside the workspace). The
 checks are tested from a child frame narrower than a session in full mode, which would run
 every call: a write outside the frame's folders, a command its deny rule names, an edit in a
 plan-mode frame, an ask rule the user denies, a model's call to a tool outside the frame's set,
-and `run_script` and an MCP tool in a narrowed frame are each refused with their kind, and
-nothing runs. Still without twins: the safety floor in plan, default and acceptEdits modes, the
+`run_script` and an MCP tool in a narrowed frame, and a recall of what the session read outside
+the frame are each refused with their kind, and nothing runs. Still without twins: the safety
+floor in plan, default and acceptEdits modes, the
 ask and auto modes, agent installs (only an unknown tool's refusal is covered) and bridged
 calls.
 
@@ -2363,7 +2369,8 @@ and close and checks none holds one). Opening the pseudo terminal with close-on-
 would need replacing `portable-pty`'s spawn; it is not done.
 
 The OS sandbox tier hides the device: bubblewrap mounts a fresh `/dev` (`--dev /dev`, with a
-devpts of its own), so the host's `/dev/pts/<n>` is not there, and the
+devpts of its own) and starts the command in a new session (`--new-session`, no controlling
+terminal; the Landlock backend does not open `/dev/tty` either), so the host's `/dev/pts/<n>` is not there, and the
 Seatbelt profile refuses reading, writing and `ioctl` on every `/dev/tty...` but `/dev/tty`
 itself (the command's own controlling terminal), every `/dev/pty...` and `/dev/ptmx`, after every
 allow (`/dev/null`, `/dev/zero` and `/dev/urandom` stay). A test opens a terminal, runs a
@@ -2428,7 +2435,8 @@ commands in bubblewrap, which needs namespaces and mounts that Docker's default 
 AppArmor profiles refuse. With `os_backend = "landlock"` the command's own process restricts
 itself, just before it runs its program, with no namespace and no mount. The ruleset is an
 allow-list: read and execute in `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/opt` and `/proc`;
-read, write and `ioctl` of device files in `/dev`; from `HOME` only `.gitconfig` and
+read, write and `ioctl` of only the harmless device nodes (`/dev/null`, `zero`, `full`, `random`,
+`urandom`, `tty`), not the rest of `/dev`; from `HOME` only `.gitconfig` and
 `.ssh/known_hosts`, read only (so `~/.ssh/id_*`, `~/.config/gh/hosts.yml` and
 `~/.git-credentials` cannot be read, and nothing can be written in `HOME`); read and write in the
 session's folders and writable grants (read only in a read-only mount and for read-only grants);
@@ -2446,17 +2454,29 @@ grant, or one of the system folders above, that contains something the daemon hi
 workspace of `~` that holds the daemon's data folder, a passphrase file under `/etc`) refuses the
 command, where bubblewrap would mask the path. Unlike bubblewrap's masks, the ruleset leaves
 `~/.config/gh` unreadable whatever `github.session_gh` says, since nothing in `HOME` but the two
-files is allowed.
+files is allowed. For the same reason this backend cannot keep a session folder's own `.imperium`,
+`.claude`, `.claude-plugin` and `.mcp.json` read-only, as bubblewrap (for those that exist) and
+Seatbelt (existing or not) do; that gap is known and tracked. The Seatbelt rule covers those names
+at any depth, so a command on macOS cannot write a nested one either (an `npm install` of a package
+that ships a `.claude` folder fails there).
 
-What the backend mediates depends on the kernel, and the ruleset asks for all of it, best effort.
-File rights are enforced from Linux 5.13 (ABI 1), truncation from 6.2 (ABI 3), device `ioctl`
-from 6.10 (ABI 5). TCP `connect` and `bind` are denied with `isolation.network = false` from 6.7
+What the backend mediates depends on the kernel. The ruleset handles exactly the rights the
+kernel has, and only a ruleset the kernel enforces whole counts as confinement: a partly enforced
+one is refused, never used. Truncation (Linux 6.2, ABI 3) is required, so a kernel older than
+6.2 refuses commands; device `ioctl` is mediated from 6.10 (ABI 5). TCP `connect` and `bind` are denied with `isolation.network = false` from 6.7
 (ABI 4), a hard requirement for that setting. From 6.12 (ABI 6) signals to, and abstract Unix
 sockets of, processes outside the command's domain are scoped. Connecting to a pathname Unix
 socket is checked only from ABI 9 (a kernel newer than 6.12): there it needs a rule, and only the
 session's folders and the per-command folder have one; on older kernels a command **can** connect
 to `/run/imperium/daemon.sock` even though it cannot read the folder, and the token that every
-connection needs, which lives in files the ruleset hides, is the protection. UDP is never covered.
+connection needs, which lives in files the ruleset hides, is the protection. Where the user's
+session sockets exist on the host (the runtime folder with the session bus, the systemd user
+manager, the keyring and agents; `SSH_AUTH_SOCK`; `~/.gnupg/S.gpg-agent`; an X11 socket or a
+display), the backend needs ABI 9 and 6 so that it can deny them, and an older kernel **refuses**
+the command (the bubblewrap backend hides the socket files and folders, but with the network on it
+shares the host's network namespace, so abstract sockets such as X11's stay reachable). The variables that name the desktop
+session (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
+`XDG_RUNTIME_DIR` and the like) are removed from every OS-tier command. UDP is never covered.
 A kernel without Landlock (or without the ABI `isolation.network = false` needs) **fails
 closed**: the command is not run, and the message names the two choices, a host with Landlock or
 `isolation.tier = "policy"` set knowingly, which gives agents' commands every secret. On macOS
@@ -2482,7 +2502,53 @@ container tier is refused: configuration validation rejects `isolation.tier = "c
 `config.set` answers `-32010` (`container_tier`), and a session whose commands would run in
 containers (the tier, or an environment's Docker runtime: an image, or a running container
 through `docker exec`) does not start, since a server has no Docker socket to give.
-The file tools stay tier 0 (they run in the daemon, confined to the workspace). Not yet: policy
+The file tools stay tier 0 (they run in the daemon, confined to the workspace).
+
+<a id="the-default-tier"></a>**The default tier (implemented).** With `isolation.tier` unset in
+every configuration layer, the daemon probes the OS tier once when it starts and uses `os` where
+the probe passes: on Linux, bubblewrap (a root-owned program at `/usr/bin/bwrap`, `/bin/bwrap` or
+`/usr/local/bin/bwrap`) running `true` with
+the namespaces and mounts a command gets (its own process and network namespaces, a fresh
+`/proc` and `/dev`, an empty `/tmp`), so a container that refuses one of them fails the probe
+rather than every command; on macOS, `/usr/bin/sandbox-exec` accepting a trivial profile. The
+sandbox program is looked for only at those fixed paths, never through `PATH` or any
+environment (a writable folder early in `PATH` could otherwise put a program that confines
+nothing in its place), and the OS tier's commands run the same program the probe ran.
+Windows has no OS tier yet and resolves to `policy`. A tier set anywhere (the user's
+`config.toml`, the app's settings file, `IMPERIUM_ISOLATION__TIER`) is kept as written, with no
+probe. A session whose commands run in `policy` because the OS tier is not available shows a
+notice in its header (`SessionSummary.isolation_notice`, also on `session.create`'s result) and
+once in its transcript (a `notice` event, so the session's journal records it): *Commands run
+with your own rights: the OS sandbox is not available here (reason)*, where the reason is one of
+`Windows`, `bubblewrap missing`, `namespaces refused`, `sandbox-exec missing`, or `probe failed:
+<error>`. `imperium chat` prints it on stderr as a `warning:` line, and the daemon's log has a
+warning line at start. A user who set `policy` sees the tier as before, without the notice. A
+session whose environment asked for a stricter tier, a remote runtime's, and a headless run's
+(`imperium run --headless`, whose commands run only in the
+[throwaway sandbox](#throwaway-sandbox-implemented-in-part), never at the session tier) show none.
+`isolation.*` is [user-only](#user-only-settings): no agent, rule, mode or repository file
+lowers the tier, and an environment's `.imperium/config.toml` may ask only for a stricter one
+(`container` on the default `os`; asking for `policy` is ignored and listed as refused). What the
+OS tier changes: the filesystem is read-only outside the session's folders, the scratch folder
+and grants, Wayland's socket is hidden, and no tool cache (`~/.cargo`, `~/.npm`, `~/.cache/pip`)
+is writable by default, since a writable shared cache is a way to plant code; a command that
+fails on a read-only path names it, and a path grant (the user's alone) makes it writable.
+A session started on its own worktrees also writes, in each repository's git folder, `objects`,
+`refs`, `logs`, `reftable` and its worktree's own folder, so its commands can commit; `hooks`,
+`config` and everything else there stay read-only (so `git config` and deleting a packed ref
+fail), and the folder is found from the daemon's record, never from the worktree's `.git` file.
+Its commands can therefore move any branch of that repository.
+In the worktree's own folder, `commondir`, `gitdir` and `config.worktree` (the daemon makes an
+empty one where there is none) stay read-only, since they tell git where its repository and config
+are; before the daemon runs git in such a worktree or removes it, it also checks that `commondir`
+still names the repository, and refuses otherwise. **Limit:** Landlock only allows, so it cannot
+keep a file inside a writable folder read-only: with `isolation.os_backend = "landlock"` a command
+can change those files, only the daemon's own checks stand, and `git` run by hand in or on that
+worktree reads whatever they name.
+`isolation.network` keeps its default (`true`). With `isolation.os_backend = "landlock"` the same
+probe decides the default; the backend then runs commands as described above.
+
+Not yet: policy
 forcing tiers per model or agent, GPU flags for containers, Windows AppContainer, and a default
 dev image.
 
@@ -2532,6 +2598,14 @@ The masks are applied after every folder and grant mount, so a writable grant ar
 folder (or a workspace inside it, the default) neither reopens them nor loses its own files; only
 paths that exist when a command starts are masked, and each is also masked under its resolved
 name. The daemon registers them when it starts (`imperium_tools::hide_from_os_sandbox`).
+
+One exception keeps a session's own files usable. The attachments and saved tool results sit in
+hidden folders (`<data>/attachments`, `<data>/sessions`), and each session is granted its own
+folder there read-only. In the OS and container tiers that folder is brought back after the masks,
+read-only, while every other session's files and the transcripts stay hidden. Only a read-only
+grant on a folder directly inside one of these two is reopened
+(`imperium_tools::reopen_read_grants_under`), including one you configure yourself; no grant
+reopens credentials or TLS keys.
 
 Whether a writable grant around the data folder can reopen a hidden file differs by OS:
 
@@ -2949,8 +3023,11 @@ and later restrict unprivileged user namespaces through AppArmor
 (`kernel.apparmor_restrict_unprivileged_userns=1`), so bubblewrap cannot set up its namespaces
 there: `status` reports the backend unavailable with "user namespaces refused", and `exec` exits
 125. Setting that sysctl to 0 (or an AppArmor profile that allows `userns` for `bwrap`) makes it
-available; CI's `sandbox-noble` job runs the suite both ways. Headless runs do not use the
-sandbox yet.
+available; CI's `sandbox-noble` job runs the suite both ways. Headless runs (`imperium run
+--headless`) use it on Linux: the daemon makes one run folder per evaluation session and runs
+every command of the session under `Sandbox::Throwaway`, which builds the bubblewrap command for
+the copy and never falls back to an unconfined one; see docs/03-agent-engine.md, "Headless runs
+start no process on the host".
 
 ## Resource caps (implemented in part)
 
@@ -2961,8 +3038,8 @@ no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limi
 
 **Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
 standalone launcher, **commands**, and **MCP servers, hooks, the browser (Linux and macOS) and
-the daemon's git and `gh` helpers** (below). Not yet applied: the `models` caps (local model
-servers, stage 5), the terminal caps (stage 7), the `browser` caps on **Windows** (the browser
+the daemon's git and `gh` helpers**, and **local model servers** (below). Not yet applied: the
+terminal caps (stage 7), the `browser` caps on **Windows** (the browser
 there has only a kill-on-close job; it follows in node 68/4b, once the `adopt` call of the
 terminal stage exists) and the CAS sidecar's caps (with node 62/5). Those caps are resolved and
 reported, not applied.
@@ -3014,6 +3091,12 @@ reported, not applied.
   both change a count and fail the test; code in a trailing `#[cfg(test)] mod` is not counted.
   It matches on names, so a process started through a path none of them names (a re-export, a
   macro) still needs a reviewer.
+- **Model servers.** llama.cpp, `ncm-server`, whisper and vLLM (native, Docker or WSL2) follow
+  `limits.models.mode` (default `warn`), not `limits.mode`, and their units sit outside the total.
+  The memory cap is one and a half times the planner's estimate plus `limits.models.margin_mb`, at
+  most the machine's memory less the watchdog's reserve. `enforce` does not start a server without
+  cap units or an estimate; a container or WSL2 server the cap cannot be put on is polled against
+  it and a crossing is reported. `warn` enforces nothing and reports a crossing once.
 - **Commands.** A foreground or background `run_command`, a scheduled command and an
   environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
   `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested
@@ -3122,7 +3205,9 @@ host's daemon with `imperium daemon start` if it is not running, then forwards a
 port to the remote daemon's loopback port (`ssh -N -L`, with `ExitOnForwardFailure` and
 keep-alives) until Ctrl+C. The forwarded endpoint, with the remote daemon's per-launch token,
 is recorded in `<data>/remotes/<name>.json` (readable only by the user on Unix) and removed on
-disconnect; `imperium --remote <name> <command>` talks to the remote daemon, which owns the
+disconnect. A name (`--name`, `--remote`, or the destination with every other character made
+`_`) is up to 64 ASCII letters, digits, `.`, `-` and `_`, starting with a letter or digit, with
+no `..`, no trailing `.` and no Windows device name; any other is refused before a path is made; `imperium --remote <name> <command>` talks to the remote daemon, which owns the
 host's files, processes, models, and GPUs (its own `models.folders`, runtimes, and isolation
 apply). With `daemon.socket` on at the host (Unix hosts), `imperium remote connect
 <destination> --socket` forwards the host's Unix socket to a local socket instead of a TCP

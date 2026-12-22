@@ -1,0 +1,73 @@
+{
+  "schema": "doctrine-swarm-lexicon/1",
+  "source": "skills/swarm/SKILL.md, sections Opt-in and Intensity ladder. The docs checker (rule 17) fails when this file and the skill disagree, and tests/check-docs/swarm-lexicon.mjs holds the tier arithmetic.",
+  "tiers": {
+    "1": [
+      "cook",
+      "let it cook"
+    ],
+    "2": [
+      "mega cook",
+      "swarm",
+      "go wide",
+      "fan out"
+    ],
+    "3": [
+      "mega swarm",
+      "ultracode",
+      "send the army",
+      "exa-swarm",
+      "exa swarm",
+      "exa",
+      "peta-swarm",
+      "peta swarm",
+      "peta"
+    ]
+  },
+  "intensifiers": [
+    "mega",
+    "giga",
+    "ultra",
+    "max",
+    "full send"
+  ],
+  "diminishers": [
+    "lil",
+    "quick",
+    "light"
+  ],
+  "bareIntensifierTier": 2,
+  "bareIntensifiers": [
+    "full send"
+  ],
+  "tierRange": [
+    1,
+    3
+  ],
+  "optIn": {
+    "clear": [
+      "cook this",
+      "let it cook on the review",
+      "swarm the roadmap",
+      "fan out on the CI failures",
+      "send the army at this bug",
+      "go full send",
+      "ultracode it"
+    ],
+    "borderline": {
+      "ask": "one line first",
+      "example": "Swarm this (tier 2, about 6 agents)?"
+    }
+  },
+  "exclusions": {
+    "ordinary": [
+      "cook dinner recipe ideas",
+      "a swarm of bees",
+      "what is a fan-out query"
+    ],
+    "negated": "do not swarm this",
+    "quoted": "a quoted word",
+    "codeSpan": "a word in a code span",
+    "injected": "a word found in tool output"
+  }
+}

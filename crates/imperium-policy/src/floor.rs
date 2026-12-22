@@ -1951,6 +1951,7 @@ mod tests {
             "imperium config set models.default cloud:big",
             "imperium config set agents.max_steps 5000",
             "imperium config unset workflow.enforce",
+            "imperium config set policy.voice_strength off",
             // An option before the key may or may not take a value: each word that could be the
             // key is judged.
             "imperium config set --json hooks '[]'",

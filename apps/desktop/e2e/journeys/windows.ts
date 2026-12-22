@@ -7,18 +7,16 @@ import { fakeConnectors, fakePlugins } from "../fake-data.ts";
 import { expect } from "../fixtures.ts";
 import { choose, openApp, panel, type Journey } from "./journey.ts";
 
-/** J2. Create an environment, give it a folder and an icon. End: it is selected and its sessions list is empty with an action. */
+/** J2. Create an environment, give it a folder and an icon. End: it is selected, its project says it has no sessions, and a session can be started. */
 export const J2: Journey = {
   id: "J2",
   title: "create an environment with a folder and an icon",
-  // The Sessions list shows the selected environment's sessions only.
-  store: { layout: { environment: "env-demo", session: "s1", projectView: true } },
   async run({ page, daemon, native }) {
     // The folder the user picks in the system's dialog.
     native.on("plugin:dialog|open", () => "/work/atlas");
     await openApp(page);
-    const environments = panel(page, "Environments");
-    await environments.getByRole("button", { name: "New environment" }).click();
+    const projects = panel(page, "Projects");
+    await projects.getByRole("button", { name: "New environment" }).click();
 
     const dialog = page.getByRole("dialog", { name: "New environment" });
     await dialog.getByRole("textbox", { name: "Name" }).fill("Atlas");
@@ -33,12 +31,13 @@ export const J2: Journey = {
     const created = daemon.called<EnvironmentCreateParams>("environments.create");
     expect(created.map((call) => [call.name, call.icon, call.folders])).toEqual([["Atlas", "rocket", ["/work/atlas"]]]);
     // Listed and selected: new sessions start in it, and it has none yet.
-    const row = environments.getByRole("list", { name: "Environments" }).getByRole("button", { name: "Atlas", exact: true });
+    const list = projects.getByRole("list", { name: "Projects" });
+    const row = list.getByRole("button", { name: "Atlas", exact: true });
     await expect(row).toHaveAttribute("aria-current", "true");
-    const sessions = panel(page, "Sessions");
-    await expect(sessions.getByText("No sessions in this environment")).toBeVisible();
-    await expect(sessions.getByRole("button", { name: "New session" })).toBeEnabled();
-    await expect(sessions.getByRole("button", { name: /Fix the parser/ })).toHaveCount(0);
+    const atlas = list.getByRole("listitem").filter({ has: page.getByRole("button", { name: "Atlas", exact: true }) });
+    await expect(atlas.getByText("No sessions", { exact: true })).toBeVisible();
+    await expect(projects.getByRole("button", { name: "New session" })).toBeEnabled();
+    await expect(atlas.getByRole("button", { name: /Fix the parser/ })).toHaveCount(0);
   },
 };
 

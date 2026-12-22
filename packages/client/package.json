@@ -2,7 +2,7 @@
   "name": "@imperium/client",
   "version": "0.1.0",
   "description": "The Imperium daemon RPC client, its transports and the session logic, shared by the desktop and phone apps",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "exports": {

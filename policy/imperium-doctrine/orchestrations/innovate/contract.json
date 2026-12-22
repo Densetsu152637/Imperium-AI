@@ -1,0 +1,64 @@
+{
+  "name": "innovate",
+  "source": "workflows/innovate.js",
+  "description": "An innovation panel: a fixed set of lenses, each innovator leaning one named way, then one judge that dedupes, tiers and synthesizes; proposes only.",
+  "tiers": [1, 2, 3],
+  "phases": ["Ideate", "Judge"],
+  "roles": {
+    "innovator": { "profile": "doctrine:innovator", "phases": ["Ideate"] },
+    "judge": { "profile": "doctrine:critic", "phases": ["Judge"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "problem": { "type": "string", "description": "the open problem or concept space" },
+      "context": { "type": "string", "description": "constraints, prior work, what is ruled out" },
+      "lenses": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "name": { "type": "string" }, "lean": { "type": "string" } },
+          "required": ["name", "lean"]
+        },
+        "description": "explicit directions; a string entry is read as both name and lean"
+      },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" },
+      "ideas": { "type": "integer", "description": "ideas per innovator, default 4" }
+    },
+    "required": ["problem"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "problem": { "type": "string" },
+      "lenses": { "type": "array", "items": { "type": "string" } },
+      "ideas": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "lens": { "type": "string" },
+            "title": { "type": "string" },
+            "idea": { "type": "string" },
+            "tier": { "type": "string", "enum": ["promising", "speculative", "reject"] },
+            "score": { "type": ["number", "null"] },
+            "reason": { "type": "string" }
+          },
+          "required": ["id", "lens", "title", "idea", "tier", "reason"]
+        }
+      },
+      "synthesis": { "type": ["string", "null"] },
+      "next": { "type": "array", "items": { "type": "string" } },
+      "failedLenses": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["problem", "lenses", "ideas", "next", "failedLenses"]
+  },
+  "tierRules": {
+    "1": "Two lenses and one judge: 3 agents. Lenses beyond the first two are not run, and the log says so.",
+    "2": "A panel of five lenses and one judge.",
+    "3": "A panel of six lenses and one judge."
+  },
+  "maxAgents": { "1": 3 },
+  "effects": { "writes": "none", "pushes": false, "merges": false, "opensPrs": false }
+}

@@ -1,5 +1,5 @@
 // The Ratio profile picker's choices (src/sessions/profiles.ts, PROFILE-PICK): only packages that
-// can be a session's root are offered, plus native; the picker starts on `harness.select`; with
+// can be a session's root are offered, plus native; an untouched picker shows the environment's default; with
 // Ratio off nothing is offered or sent; the open session names the profile the daemon pinned.
 
 import assert from "node:assert/strict";
@@ -91,23 +91,38 @@ test("an inactive or broken package is left out, and harness.offered is not a fi
   );
 });
 
-test("the picker starts on harness.select, by profile, bare or qualified name", () => {
-  for (const select of ["emperor", "user:emperor", " emperor "]) {
-    assert.equal(shownProfile(profileChoices(shipped({ select })), null), "emperor", select);
+test("an untouched picker shows what the environment's default runs: chat in Home, the code harness elsewhere", () => {
+  const std = shipped({ packages: [pkg("std:default", { source: "std" }), pkg("user:emperor")] });
+  const unset = profileChoices(std);
+  assert.equal(shownProfile(unset, null, true), "native");
+  assert.equal(shownProfile(unset, null, false), "std:default");
+  const emperor = profileChoices({ ...std, select: "emperor" });
+  assert.equal(shownProfile(emperor, null, true), "native");
+  assert.equal(shownProfile(emperor, null, false), "emperor");
+  // Untouched still sends nothing, in both; a pick is sent in both.
+  for (const home of [true, false]) {
+    assert.equal(harnessToSend(emperor, null, home), null);
+    assert.equal(harnessToSend(emperor, "emperor", home), "emperor");
   }
-  assert.equal(shownProfile(profileChoices(shipped()), null), "native");
+});
+
+test("in a custom environment the picker starts on harness.select, by profile, bare or qualified name", () => {
+  for (const select of ["emperor", "user:emperor", " emperor "]) {
+    assert.equal(shownProfile(profileChoices(shipped({ select })), null, false), "emperor", select);
+  }
+  assert.equal(shownProfile(profileChoices(shipped()), null, false), "native");
 });
 
 test("a pick for this session wins over the default while it is offered", () => {
   const choices = profileChoices(shipped({ select: "consul" }));
-  assert.equal(shownProfile(choices, "emperor"), "emperor");
+  assert.equal(shownProfile(choices, "emperor", false), "emperor");
   // A pick the daemon no longer offers falls back to the default.
-  assert.equal(shownProfile(choices, "user:gone"), "consul");
+  assert.equal(shownProfile(choices, "user:gone", false), "consul");
 });
 
 test("a default that cannot run a session falls back to native and says so", () => {
   const choices = profileChoices(shipped({ select: "aedile" }));
-  assert.equal(shownProfile(choices, null), "native");
+  assert.equal(shownProfile(choices, null, false), "native");
   assert.equal(defaultUnavailable(choices), true);
   assert.equal(defaultUnavailable(profileChoices(shipped({ select: "emperor" }))), false);
   assert.equal(defaultUnavailable(profileChoices(shipped())), false);
@@ -116,12 +131,12 @@ test("a default that cannot run a session falls back to native and says so", () 
 test("with ratio.enabled false nothing is offered and no harness is sent", () => {
   const choices = profileChoices(shipped({ enabled: false, select: "emperor" }));
   assert.deepEqual(choices, { kind: "off" });
-  assert.equal(shownProfile(choices, "emperor"), null);
+  assert.equal(shownProfile(choices, "emperor", false), null);
 });
 
 test("while loading, or on a daemon without profiles, no harness is sent", () => {
-  assert.equal(shownProfile({ kind: "loading" }, "emperor"), null);
-  assert.equal(shownProfile({ kind: "unavailable" }, "emperor"), null);
+  assert.equal(shownProfile({ kind: "loading" }, "emperor", false), null);
+  assert.equal(shownProfile({ kind: "unavailable" }, "emperor", false), null);
 });
 
 test("the open session names the profile the daemon pinned, and nothing for the native loop", () => {
@@ -135,13 +150,13 @@ test("the open session names the profile the daemon pinned, and nothing for the 
 test("an untouched picker sends no harness, so the daemon applies the default and degrades on its own", () => {
   const choices = profileChoices(shipped({ select: "emperor" }));
   // Shown on Emperor, but not sent: an environment that turned Ratio off still gets a session.
-  assert.equal(shownProfile(choices, null), "emperor");
-  assert.equal(harnessToSend(choices, null), null);
+  assert.equal(shownProfile(choices, null, false), "emperor");
+  assert.equal(harnessToSend(choices, null, false), null);
   // A pick is sent, the default included when the user picked it.
-  assert.equal(harnessToSend(choices, "consul"), "consul");
-  assert.equal(harnessToSend(choices, "emperor"), "emperor");
-  assert.equal(harnessToSend(choices, "native"), "native");
+  assert.equal(harnessToSend(choices, "consul", false), "consul");
+  assert.equal(harnessToSend(choices, "emperor", false), "emperor");
+  assert.equal(harnessToSend(choices, "native", false), "native");
   // Never a value the picker does not offer, and nothing while Ratio is off.
-  assert.equal(harnessToSend(choices, "aedile"), "emperor");
-  assert.equal(harnessToSend({ kind: "off" }, "consul"), null);
+  assert.equal(harnessToSend(choices, "aedile", false), "emperor");
+  assert.equal(harnessToSend({ kind: "off" }, "consul", false), null);
 });

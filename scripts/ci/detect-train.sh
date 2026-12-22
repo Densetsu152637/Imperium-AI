@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
-# Classify release train PRs. A missing diff requires the security checks.
+# Classify release train PRs, from BASE_REF, HEAD_REF and DIFF_BASE, as GitHub Actions step outputs.
+# `detect-train.sh coverage` prints `light` (a pull request into a release train runs the light
+# checks, whatever it touches or is labelled) and `full` (the train's own pull request into
+# experimental or main runs the full suites, whatever changed). It also prints `protocol`: whether a
+# pull request into a release train touches Rust code or the generated protocol types (or the check
+# itself), so CI regenerates them with imperium-protocol's tests and compares; a diff it cannot read
+# counts as touching them. Without an argument it prints
+# `security`: whether the change touches a sensitive path, which only makes the gate say that it
+# needs a security review and a merge by hand. A missing diff counts as sensitive.
 set -euo pipefail
 
 train=false
@@ -8,10 +16,30 @@ if [[ "${BASE_REF:-}" == release/* ]]; then
   train=true
 fi
 
+if [[ "${1:-}" == coverage ]]; then
+  full=false
+  if [[ ( "${BASE_REF:-}" == experimental || "${BASE_REF:-}" == main ) && "${HEAD_REF:-}" == release/* ]]; then
+    full=true
+  fi
+  protocol=false
+  if [[ "$train" == true ]]; then
+    # Rust sources and manifests, the lockfile and toolchain, .cargo/ (where ts-rs writes), the
+    # protocol crate's exported schemas and snapshots, the generated types and the check itself.
+    rust_or_protocol='\.rs$|(^|/)Cargo\.(toml|lock)$|^(rust-toolchain\.toml|scripts/check-rust\.sh)$'
+    rust_or_protocol+='|^(\.cargo|packages/protocol|crates/imperium-protocol)/'
+    if ! [[ "${DIFF_BASE:-}" =~ ^[0-9a-f]{40}$ ]] ||
+      ! changed="$(git -c core.quotePath=false diff --name-only --no-renames "$DIFF_BASE" HEAD)" ||
+      [[ -z "$changed" ]] || grep -qE "$rust_or_protocol" <<< "$changed" || grep -q '^"' <<< "$changed"; then
+      protocol=true
+    fi
+  fi
+  printf 'light=%s\nfull=%s\nprotocol=%s\n' "$train" "$full" "$protocol"
+  exit 0
+fi
+
 if [[ "$train" == true || ( "${BASE_REF:-}" == experimental && "${HEAD_REF:-}" == release/* ) ]]; then
   # Match the checked-out merge result against the base, including deletions and both sides of
-  # renames. Only code that decides or enforces authority is sensitive; the train's own pull request
-  # into experimental runs the full suites whatever changed (gate-any-os.sh).
+  # renames. Only code that decides or enforces authority is sensitive.
   # Build, CI, pins and deny configuration.
   sensitive='^(\.github/(workflows|actions)/|\.cargo/|policy/|scripts/ci/|scripts/(check-rust|limited)\.sh$'
   sensitive+='|deny\.toml$|rust-toolchain\.toml$|harnesses/RATIO_REV$|packs/lookup\.lock$'
@@ -59,8 +87,4 @@ if [[ "$train" == true || ( "${BASE_REF:-}" == experimental && "${HEAD_REF:-}" =
   fi
 fi
 
-case "$train:$security:${SECURITY_LABEL:-false}" in
-  true:false:false) printf 'light=true\n' ;;
-  *) printf 'light=false\n' ;;
-esac
 printf 'security=%s\n' "$security"

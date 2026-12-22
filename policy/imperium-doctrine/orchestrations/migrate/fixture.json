@@ -1,0 +1,90 @@
+{
+  "args": {
+    "transform": "Rename readItem to loadItem in the two packages"
+  },
+  "agents": {
+    "inventory": {
+      "sets": [
+        [
+          "a.js",
+          "a.test.js"
+        ],
+        [
+          "b.js"
+        ]
+      ],
+      "report": "Two independent packages."
+    },
+    "write:1": {
+      "passed": true,
+      "report": "Checked local revision and parity."
+    },
+    "write:2": {
+      "passed": true,
+      "report": "Checked local revision and parity."
+    },
+    "validate:1": {
+      "passed": true,
+      "report": "Checked local revision and parity."
+    },
+    "validate:2": {
+      "passed": true,
+      "report": "Checked local revision and parity."
+    },
+    "residue": {
+      "passed": true,
+      "report": "Checked local revision and parity."
+    },
+    "integration": {
+      "passed": true,
+      "report": "Checked local revision and parity."
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "overlap": {
+      "tier": 2,
+      "agents": {
+        "inventory": {
+          "sets": [
+            [
+              "a"
+            ],
+            [
+              "A"
+            ]
+          ],
+          "report": "collision"
+        }
+      },
+      "expect": {
+        "labels": [
+          "inventory"
+        ],
+        "return": {
+          "verified": false,
+          "partitions": []
+        }
+      }
+    },
+    "failed": {
+      "tier": 2,
+      "agents": {
+        "validate:1": null
+      },
+      "expect": {
+        "labels": [
+          "inventory",
+          "write:1",
+          "write:2",
+          "validate:1",
+          "validate:2",
+          "integration"
+        ],
+        "return": {
+          "verified": false
+        }
+      }
+    }
+  }
+}

@@ -102,6 +102,8 @@ pub(crate) struct Shared {
     pub knowledge: crate::knowledge::Knowledge,
     /// Answers subagents from recordings (an evaluation harness), when set.
     pub replay: Option<Arc<dyn crate::SubagentReplay>>,
+    pub report_inbox: Option<Arc<dyn crate::ReportInbox>>,
+    pub permission_envelope: Option<crate::permission_envelope::BoundEnvelope>,
     /// The Ratio harness the root agent's turns run, when set; replaced only between turns
     /// (`Session::set_harness`).
     pub ratio_harness: Mutex<Option<Arc<crate::ratio::Harness>>>,
@@ -115,7 +117,8 @@ pub(crate) struct Shared {
     pub(crate) subagent_ratio: Mutex<HashMap<String, crate::agent::SubagentRatio>>,
     /// The cancellation of each harness subagent whose run (its turns before it reports) is
     /// under way, by its id, with the sequence number of the entry that registered it
-    /// ([`crate::ratio::CancelEntry`]).
+    /// ([`crate::ratio::CancelEntry`]). The root's running harness turn is here too, under
+    /// [`crate::ratio::ROOT_TURN`]; stopping the session cancels them all.
     pub(crate) ratio_cancels: crate::ratio::RunEntries,
     /// Starts the programs of `run_script`; `None` when code mode is not available.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
@@ -372,7 +375,15 @@ impl Shared {
         // A skill the user invokes by name (`/<skill>`) comes before an MCP server's prompt
         // (`/mcp__<server>__<prompt>`), and both before a command file of the same name, as in
         // Claude Code.
-        let invoked = match crate::skill_invocation::invoked(&self.extensions.skills, &text) {
+        let load = |skill: &imperium_extensions::Skill| {
+            crate::skill_invocation::load(
+                self.context.as_deref(),
+                imperium_workflow::ROOT,
+                skill,
+                None,
+            )
+        };
+        let invoked = match crate::skill_invocation::invoked(&self.extensions.skills, &text, load) {
             Some(Ok(invoked)) => Some(invoked),
             Some(Err(error)) => {
                 notice(error);

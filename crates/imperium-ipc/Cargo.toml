@@ -35,9 +35,12 @@ windows-api = { package = "windows", version = "0.62.2", features = [
     "Win32_System_WinRT",
 ] }
 windows-future = "0.3.2"
-windows-sys = { version = "0.101.0", features = [
+windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    # The owners of TCP sockets (`windows/tcp_table.rs`).
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Isolation",

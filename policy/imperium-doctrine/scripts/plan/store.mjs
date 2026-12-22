@@ -1,0 +1,334 @@
+// Plan directory I/O: layout, stable serialisation, the plan lock, all-or-nothing commits and loading.
+//   <plan>/plan.json                 the plan document
+//   <plan>/nodes/<id-slug>.json      one file per node, so parallel PRs rarely conflict
+//   <plan>/.plan.lock                serialises readers and writers, including render
+// Every function returns a Result and none throws. A write goes to a temp file and is renamed; a command that changes
+// several files stages all of them first and restores the originals if a later step fails.
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { attempt, err, ok } from './result.mjs';
+import { normalizeNode, renameNodeRepos, renamePlanRepos, validateNode, validatePlanDoc } from './schema.mjs';
+
+const LOCK_STALE_MS = 30000;
+const LOCK_WAIT_MS = 5000;
+
+export const planPaths = (dir) => ({
+  dir,
+  plan: path.join(dir, 'plan.json'),
+  nodes: path.join(dir, 'nodes'),
+  lock: path.join(dir, '.plan.lock'),
+});
+
+/** File-name form of an ID: lower case, anything outside a-z 0-9 . _ - becomes a dash. */
+export const slug = (id) => String(id).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
+/** True when the file name for this ID is a Windows device name (con.json cannot be created there, even with an extension). */
+export const isReservedSlug = (id) => WIN_RESERVED.test(slug(id).split('.')[0]);
+export const nodeFile = (dir, id) => path.join(planPaths(dir).nodes, `${slug(id)}.json`);
+
+/** Copy with every object's keys sorted, so output does not depend on insertion order. */
+export function sortKeys(v) {
+  if (Array.isArray(v)) return v.map(sortKeys);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])]));
+  return v;
+}
+/** The text of a plan file: sorted keys, two-space indent, LF, trailing newline. */
+export const stringify = (v) => `${JSON.stringify(sortKeys(v), null, 2)}\n`;
+
+/** Return a SHA-256 hex fingerprint of all loaded plan data. The loader orders nodes by filename. */
+export function planRevision({ plan, nodes }) {
+  return createHash('sha256').update(stringify({ plan, nodes: [...nodes.values()] })).digest('hex');
+}
+
+function sleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+const OWNER_RE = /^(\d+)(?:-[a-z0-9]+)?\n?$/;
+
+/** True when pid names a process that is no longer running. A pid that cannot name a process is not treated as gone. */
+function pidGone(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return e.code === 'ESRCH';
+  }
+}
+
+/**
+ * True when a lock or recovery guard may be removed: it is older than the stale window and its owner is gone. A file
+ * with no readable owner (its creator died before writing the token) is orphaned once it is old. A file whose owner
+ * is alive is never orphaned, however old it is.
+ */
+function orphaned(file, io = fs) {
+  const text = io.readFileSync(file, 'utf8');
+  if (Date.now() - io.statSync(file).mtimeMs <= LOCK_STALE_MS) return false;
+  const owner = OWNER_RE.exec(text);
+  if (!owner) return true;
+  if (!pidGone(Number(owner[1]))) return false;
+  // A holder can release its lock while exiting. After confirming it is gone, ensure the path still names its token.
+  return io.readFileSync(file, 'utf8') === text;
+}
+
+/** What tells one guard file from another written under the same name: its modification time and text. */
+const identity = (file, io) => `${io.statSync(file).mtimeMs}\n${io.readFileSync(file, 'utf8')}`;
+
+/**
+ * Take the exclusive recovery guard and return the guard files to remove afterwards, in order. An orphaned guard is
+ * never removed to take it over, since a slower contender would then remove the replacement. Contenders claim a
+ * successor name derived from that orphan with the exclusive-create flag (and so on while successors are orphaned),
+ * so only one wins. The name hashes the orphan's file name, never its path: contenders may spell the plan directory
+ * differently (drive or directory case, a junction). Throws when the guard is busy, which the caller reports as not
+ * taken. Exported, with the fs functions as io, only so tests can interleave contenders.
+ */
+export function takeGuard(recovery, token, io = fs) {
+  const dead = [];
+  let file = recovery;
+  for (;;) {
+    try {
+      io.writeFileSync(file, token, { flag: 'wx' });
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      const seen = identity(file, io);
+      if (!orphaned(file, io)) throw e;
+      dead.push({ file, seen });
+      const orphan = createHash('sha256').update(`${path.basename(file)}\n${seen}`).digest('hex').slice(0, 16);
+      file = `${recovery}.${orphan}`;
+    }
+  }
+  // An earlier winner removes the orphans before its own successor. If any is gone or replaced, this claim is late.
+  if (!dead.every((d) => attempt(() => identity(d.file, io) === d.seen).value === true)) {
+    io.unlinkSync(file);
+    throw new Error('the recovery guard changed while it was being taken');
+  }
+  return [...dead.map((d) => d.file), file];
+}
+
+function reclaimStaleLock(lock) {
+  const recovery = `${lock}.reap`;
+  const stale = attempt(() => orphaned(lock));
+  if (!stale.ok || !stale.value) return false;
+  const guardToken = `${process.pid}-${Math.random().toString(36).slice(2)}\n`;
+  const guard = attempt(() => takeGuard(recovery, guardToken));
+  if (!guard.ok) return false;
+  try {
+    // Recheck under exclusive recovery ownership. A competing writer may have already replaced the stale lock.
+    const removed = attempt(() => {
+      if (!orphaned(lock)) return false;
+      fs.unlinkSync(lock);
+      return true;
+    });
+    return removed.ok && removed.value;
+  } finally {
+    // Orphans first and our own last, the order takeGuard's late-claim check relies on.
+    for (const file of guard.value) attempt(() => fs.unlinkSync(file));
+  }
+}
+
+/**
+ * Run fn (which returns a Result) while holding the plan lock, a file created exclusively in the plan directory.
+ * A lock older than 30 s is recovered only after confirming its holder is dead under an exclusive recovery guard;
+ * a guard or lock left empty or orphaned by a dead process is recovered the same way, so no leftover blocks recovery.
+ * A live lock holds a unique token and is removed only by its owner when fn ends or on normal process exit.
+ * opts.lockWaitMs: how long to wait for a busy lock (default 5 s).
+ */
+export function withLock(dir, fn, opts = {}) {
+  const lock = planPaths(dir).lock;
+  const waitMs = opts.lockWaitMs ?? LOCK_WAIT_MS;
+  if (!Number.isFinite(waitMs) || waitMs < 0) return err('lock wait must be a finite non-negative number');
+  const token = `${process.pid}-${Math.random().toString(36).slice(2)}\n`;
+  if (!fs.existsSync(dir)) return err(`no plan directory ${dir}`);
+  const got = attempt(() => {
+    const start = Date.now();
+    for (;;) {
+      try {
+        fs.writeFileSync(lock, token, { flag: 'wx' });
+        return;
+      } catch (e) {
+        if (!['EEXIST', 'EPERM', 'EACCES'].includes(e.code)) throw e;
+        if (reclaimStaleLock(lock)) continue;
+        if (Date.now() - start >= waitMs) throw new Error(`another writer holds ${lock}; try again, or delete the file if no plan command is running`);
+        sleep(15 + Math.floor(Math.random() * 25));
+      }
+    }
+  });
+  if (!got.ok) return got;
+  const release = () => {
+    try {
+      if (fs.readFileSync(lock, 'utf8') === token) fs.unlinkSync(lock);
+    } catch {
+      /* already gone or not ours */
+    }
+  };
+  process.once('exit', release);
+  try {
+    const r = fn();
+    return r && typeof r === 'object' && 'ok' in r ? r : ok(r);
+  } catch (e) {
+    return err(e instanceof Error ? e.message : String(e));
+  } finally {
+    process.removeListener('exit', release);
+    release();
+  }
+}
+
+const REAL_IO = {
+  writeFileSync: fs.writeFileSync,
+  renameSync: fs.renameSync,
+  unlinkSync: fs.unlinkSync,
+  mkdirSync: fs.mkdirSync,
+};
+
+/**
+ * Apply file changes all or nothing. changes: [{ file, content }] where content is the new text, or null to delete.
+ * Every new file is first written to a temp file next to it; only when all temps exist are they renamed into place
+ * and the deletions made. A failure at any step restores the originals and removes the temps.
+ * io: the fs functions used (tests inject failures); default is node:fs.
+ */
+export function commitChanges(changes, io = REAL_IO) {
+  const writes = changes.filter((c) => c.content !== null);
+  const deletes = changes.filter((c) => c.content === null);
+  const temps = [];
+  const undo = [];
+  const cleanup = () => {
+    for (const t of temps) {
+      try {
+        fs.unlinkSync(t);
+      } catch {
+        /* never created or already renamed */
+      }
+    }
+  };
+  const rollback = () => {
+    for (const u of undo.reverse()) {
+      try {
+        if (u.before === null) fs.unlinkSync(u.file);
+        else fs.writeFileSync(u.file, u.before);
+      } catch {
+        /* best effort */
+      }
+    }
+    cleanup();
+  };
+  const before = (file) => {
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  try {
+    writes.forEach((c, i) => {
+      io.mkdirSync(path.dirname(c.file), { recursive: true });
+      const temp = `${c.file}.${process.pid}.${i}.tmp`;
+      temps.push(temp);
+      io.writeFileSync(temp, c.content);
+    });
+    writes.forEach((c, i) => {
+      const prev = before(c.file);
+      io.renameSync(temps[i], c.file);
+      undo.push({ file: c.file, before: prev });
+    });
+    for (const c of deletes) {
+      const prev = before(c.file);
+      io.unlinkSync(c.file);
+      undo.push({ file: c.file, before: prev });
+    }
+  } catch (e) {
+    rollback();
+    return err(`write failed, nothing was changed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  cleanup();
+  return ok(changes.length);
+}
+
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\p{Cf}/u, ''));
+
+/**
+ * Read a plan directory without judging it: { plan, nodes: [node], problems: [{ code, message }] }.
+ * An unreadable plan.json is an error; every other fault (bad node file, duplicate ID, wrong file name) is a problem.
+ */
+export function readPlanDir(dir) {
+  const p = planPaths(dir);
+  if (!fs.existsSync(p.plan)) return err(`no plan in ${dir} (run: plan.mjs init --plan ${dir})`);
+  const problems = [];
+  const bad = (code, message) => problems.push({ code, message });
+  let plan;
+  try {
+    plan = readJson(p.plan);
+  } catch (e) {
+    return err(`plan.json is not readable: ${e.message}`);
+  }
+  if (plan === null || typeof plan !== 'object' || Array.isArray(plan)) return err('plan.json must hold an object');
+  for (const m of validatePlanDoc(plan)) bad('schema', `plan.json: ${m}`);
+  let names = [];
+  try {
+    names = fs.readdirSync(p.nodes).filter((f) => f.endsWith('.json')).sort();
+  } catch (e) {
+    if (e.code !== 'ENOENT') return err(`cannot read ${p.nodes}: ${e.message}`);
+  }
+  const files = new Map();
+  const nodes = [];
+  for (const f of names) {
+    let raw;
+    try {
+      raw = readJson(path.join(p.nodes, f));
+    } catch (e) {
+      bad('schema', `nodes/${f}: not valid JSON (${e.message})`);
+      continue;
+    }
+    const msgs = validateNode(raw);
+    msgs.forEach((m) => bad('schema', `nodes/${f}: ${m}`));
+    if (msgs.length) continue;
+    if (f !== `${slug(raw.id)}.json`) bad('schema', `nodes/${f}: the file name does not match id ${raw.id} (expected ${slug(raw.id)}.json)`);
+    if (files.has(raw.id)) {
+      bad('duplicate-id', `duplicate id ${raw.id} in nodes/${files.get(raw.id)} and nodes/${f}`);
+      continue;
+    }
+    files.set(raw.id, f);
+    nodes.push(renameNodeRepos(raw));
+  }
+  return ok({ plan: renamePlanRepos(plan), nodes, problems });
+}
+
+/** Load a plan that must be sound: { plan, nodes: Map<id, node> }. Any problem is an error pointing at check. */
+export function loadPlan(dir) {
+  const read = readPlanDir(dir);
+  if (!read.ok) return read;
+  const { plan, nodes, problems } = read.value;
+  if (problems.length) return err(`the plan has ${problems.length} problem(s); run check. First: ${problems[0].message}`);
+  return ok({ plan, nodes: new Map(nodes.map((n) => [n.id, n])) });
+}
+
+export const cloneState = (s) => ({ plan: structuredClone(s.plan), nodes: new Map([...s.nodes].map(([k, v]) => [k, structuredClone(v)])) });
+
+/**
+ * Write the difference between two states: changed and new node files, deleted node files and plan.json.
+ * Validates every node and the plan document first; nothing is written when anything is invalid.
+ */
+export function saveState(dir, before, after, io) {
+  const planMsgs = validatePlanDoc(after.plan);
+  if (planMsgs.length) return err(`plan.json would be invalid: ${planMsgs[0]}`);
+  const slugs = new Map();
+  const changes = [];
+  for (const [id, raw] of after.nodes) {
+    const node = normalizeNode(raw);
+    const msgs = validateNode(node);
+    if (msgs.length) return err(`${id}: ${msgs[0]}`);
+    if (node.id !== id) return err(`${id}: the node holds a different id (${node.id})`);
+    const s = slug(id);
+    if (slugs.has(s)) return err(`${id} and ${slugs.get(s)} would share the file nodes/${s}.json; choose another id`);
+    slugs.set(s, id);
+    const text = stringify(node);
+    const old = before.nodes.get(id);
+    if (!old || stringify(normalizeNode(old)) !== text) changes.push({ file: nodeFile(dir, id), content: text });
+  }
+  for (const id of before.nodes.keys()) if (!after.nodes.has(id)) changes.push({ file: nodeFile(dir, id), content: null });
+  const planText = stringify(after.plan);
+  if (stringify(before.plan) !== planText) changes.push({ file: planPaths(dir).plan, content: planText });
+  return commitChanges(changes, io);
+}

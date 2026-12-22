@@ -17,6 +17,11 @@
 //! so exactly one of them wins and a withdrawn call never runs. A started `abort` call is
 //! dropped; a started `drain` call runs to its end, its deadline or its bound, and its result
 //! is discarded. After a session stop every call drains.
+//!
+//! **Confinement.** Three calls reach past what the agent's own check of a frame can see, so the
+//! host settles them here: an MCP tool in a frame with fewer tools than the session (its server
+//! may call back into Imperium, past the frame's set), a skill's resource file in a frame with
+//! folders, and the turn's change list, which such a frame gets for its own folders only.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,13 +32,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ::ratio::frame::{Mode, Paths, Scope};
-use ::ratio::host::{CancelOutcome, DeniedBy, HostError, ToolCall, ToolClass, ToolResult};
+use ::ratio::host::{
+    CancelClass, CancelOutcome, DeniedBy, HostError, ToolCall, ToolClass, ToolResult,
+};
 use ::ratio::{CancelToken, Value};
 use imperium_api::{PermissionMode, RuleAction};
 use imperium_policy::scope::{CallScope, rule_of};
 
 use super::approvals::ApprovalDesk;
 use super::models::sleep_until;
+use crate::turn_changes::ChangeReport;
 
 /// The longest a browser tool runs once started (its own page loads time out sooner).
 pub const BROWSER_BOUND: Duration = Duration::from_secs(120);
@@ -133,6 +141,13 @@ impl ClassTable {
             return ToolClass::drain(BROWSER_BOUND);
         }
         ToolClass::UNLISTED
+    }
+
+    /// Whether the user's configuration marks `tool` read-only (an `abort` class of its own).
+    fn marks_read_only(&self, tool: &str) -> bool {
+        self.configured
+            .get(tool)
+            .is_some_and(|class| class.class == CancelClass::Abort)
     }
 
     /// Every tool the table names.
@@ -389,6 +404,71 @@ pub fn check_tools(scope: &Scope, tool: &str) -> Result<(), HostError> {
     }
 }
 
+/// What the names of the tools MCP servers offer start with.
+const MCP_PREFIX: &str = "mcp__";
+
+/// Why the frame refuses a call to a tool in its set whose reach the agent's check of the frame
+/// does not see; `None` when nothing here is against it. `tools_narrowed`: the frame's tool set
+/// is narrower than the session's.
+///
+/// - An MCP tool in a tool-narrowed frame: its server may call back into Imperium and start work
+///   the frame's set never sees. Only one the user's configuration marks read-only runs.
+/// - `load_skill` with a file in a frame with folders: the file lies in the skill's folder, which
+///   the host does not know, so it is taken to be outside. A skill's own instructions still load.
+fn unconfined(
+    scope: &Scope,
+    tools_narrowed: bool,
+    classes: &ClassTable,
+    tool: &str,
+    arguments: &str,
+) -> Option<String> {
+    if tools_narrowed && tool.starts_with(MCP_PREFIX) && !classes.marks_read_only(tool) {
+        return Some(format!(
+            "`{tool}` is an MCP tool not marked read-only, and the frame has fewer tools than the \
+             session: what the server calls in turn could not be held to them"
+        ));
+    }
+    if tool == "load_skill" && scope.paths != Paths::Any && !names_a_skill_only(arguments) {
+        return Some(
+            "`load_skill` with a file reads outside the frame's folders; without one it loads \
+             the skill's instructions"
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// Whether a `load_skill` call's arguments name a skill and no file of it. Arguments that cannot
+/// be read, or hold anything else, are not taken to.
+fn names_a_skill_only(arguments: &str) -> bool {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(arguments) else {
+        return false;
+    };
+    fields.iter().all(|(name, value)| match name.as_str() {
+        "name" => true,
+        "file" => value.is_null() || value.as_str() == Some(""),
+        _ => false,
+    })
+}
+
+/// `report` with only the files in the frame's folders. A listed path is absolute or relative to
+/// `root`, the working folder; one that cannot be placed is left out. `total` counts what is
+/// kept, so the files left out are not hinted at.
+fn within_folders(mut report: ChangeReport, root: Option<&str>, scope: &CallScope) -> ChangeReport {
+    report.changes.retain(|change| {
+        let path = change.path.as_str();
+        let absolute = if std::path::Path::new(path).is_absolute() {
+            Some(path.to_owned())
+        } else {
+            root.map(|root| format!("{}/{path}", root.trim_end_matches('/')))
+        };
+        !path.split('/').any(|part| part == "..")
+            && absolute.is_some_and(|absolute| scope.holds(&absolute))
+    });
+    report.total = report.changes.len();
+    report
+}
+
 /// Whether a call of `builtin` to `tool` is a secrecy sink.
 #[must_use]
 pub fn is_sink(builtin: &str, tool: &str) -> bool {
@@ -457,7 +537,7 @@ pub(super) async fn run_gated(
     if gate.withdraw() {
         return Err(HostError::Cancelled(CancelOutcome::Withdrawn));
     }
-    if stopped.load(Ordering::SeqCst) || class.class == ::ratio::host::CancelClass::Drain {
+    if stopped.load(Ordering::SeqCst) || class.class == CancelClass::Drain {
         // Runs to its end, its deadline or its bound; its result is discarded.
         tokio::select! {
             biased;
@@ -476,7 +556,8 @@ pub(super) async fn run_gated(
 
 /// What a tool call turned into once its checks passed.
 pub(super) enum Begun {
-    /// `turn.changes`, which the host answers itself.
+    /// `turn.changes` in a frame without folders, which the host answers itself. In a frame with
+    /// folders it is a `Dispatch`, whose scope [`super::RatioHost::dispatch_call`] confines it to.
     Changes,
     /// A call for the dispatcher.
     Dispatch(DispatchCall),
@@ -499,8 +580,8 @@ pub(super) struct ModelCalls {
 enum Step {
     /// Refused here, before the agent saw it: its result.
     Refused(ToolResult),
-    /// `turn.changes`, which the host answers itself.
-    Changes(ToolCall),
+    /// `turn.changes`, which the host answers itself for the frame's folders.
+    Changes(ToolCall, Arc<Scope>),
     /// For the agent, through the native loop's path.
     Run(ToolCall, DispatchCall),
 }
@@ -524,7 +605,8 @@ fn result_of(call: &ToolCall, done: Dispatched) -> ToolResult {
 
 impl super::RatioHost {
     /// The checks a call passes before it is dispatched, in order: the frame's record, the
-    /// frame's tool set (its `CallScope`), the secrecy of its arguments; then what runs it.
+    /// frame's tool set (its `CallScope`), the secrecy of its arguments, the calls only the host
+    /// can confine ([`unconfined`]); then what runs it.
     pub(super) fn begin_call(
         &self,
         frame: &::ratio::frame::FrameCtx,
@@ -549,7 +631,8 @@ impl super::RatioHost {
         let tool = &*call.tool;
         check_tools(&scope, tool)?;
         check_secrecy(builtin, tool, &call.args, call.secret)?;
-        if tool == crate::turn_changes::TOOL {
+        let changes = tool == crate::turn_changes::TOOL;
+        if changes && scope.paths == Paths::Any {
             return Ok(Begun::Changes);
         }
         let arguments = match builtin {
@@ -561,11 +644,17 @@ impl super::RatioHost {
                 )));
             }
         };
-        if self.dispatcher.is_none() {
+        let tools_narrowed = scope.tools != self.scope.tools;
+        if let Some(message) = unconfined(&scope, tools_narrowed, &self.classes, tool, &arguments) {
+            return Err(HostError::Denied {
+                by: DeniedBy::Attenuation,
+                message,
+            });
+        }
+        if self.dispatcher.is_none() && !changes {
             return Err(super::no_tools(tool));
         }
         let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
-        let tools_narrowed = scope.tools != self.scope.tools;
         let width = scope.width;
         Ok(Begun::Dispatch(DispatchCall {
             id: format!("ratio-{n}"),
@@ -674,7 +763,21 @@ impl super::RatioHost {
                     }
                 }
                 if name == crate::turn_changes::TOOL && scope.tools.allows(&name) {
-                    return Step::Changes(c);
+                    return Step::Changes(c, Arc::clone(scope));
+                }
+                let tools_narrowed = scope.tools != self.scope.tools;
+                if let Some(why) = unconfined(
+                    scope,
+                    tools_narrowed,
+                    &self.classes,
+                    &name,
+                    &c.arguments.value,
+                ) {
+                    return Step::Refused(ToolResult::denied(
+                        &c,
+                        DeniedBy::Attenuation,
+                        plain(format!("error: {why}; it was not run.")),
+                    ));
                 }
                 let dispatch = DispatchCall {
                     id: c.id.to_string(),
@@ -688,7 +791,7 @@ impl super::RatioHost {
                     },
                     gate: Arc::new(CallGate::default()),
                     desk: Arc::clone(&self.desk),
-                    tools_narrowed: scope.tools != self.scope.tools,
+                    tools_narrowed,
                     turn_appended: *super::lock(&self.turn_appended),
                 };
                 Step::Run(c, dispatch)
@@ -725,7 +828,7 @@ impl super::RatioHost {
             for step in steps {
                 let result = match step {
                     Step::Refused(result) => result,
-                    Step::Changes(call) => match host.turn_changes().await {
+                    Step::Changes(call, scope) => match host.changes_within(&scope).await {
                         Ok(outcome) => ToolResult::ok(
                             &call,
                             plain(
@@ -777,6 +880,37 @@ impl super::RatioHost {
         })
     }
 
+    /// `turn.changes` for a frame: the turn's change list, and in a frame with folders only the
+    /// files in them.
+    fn changes_within(
+        &self,
+        scope: &Scope,
+    ) -> ::ratio::host::HostFuture<Result<::ratio::host::ToolOutcome, HostError>> {
+        let scope = call_scope(scope);
+        let source = match &self.changes {
+            Some(source) if scope.folders.is_some() => Arc::clone(source),
+            _ => return self.turn_changes(),
+        };
+        // The report's relative paths are relative to the working folder, the session's first.
+        let root = self.info.folders.first().map(|folder| {
+            imperium_tools::plain_path(std::path::Path::new(folder)).replace('\\', "/")
+        });
+        self.spawn(async move {
+            let tool = crate::turn_changes::TOOL;
+            let report = source
+                .changes()
+                .await
+                .map_err(|message| HostError::Invalid {
+                    message: format!("`{tool}`: {message}"),
+                })?;
+            let done = Dispatched {
+                text: within_folders(report, root.as_deref(), &scope).to_json(),
+                outcome: CallOutcome::Ok,
+            };
+            outcome_of(done, tool, tool)
+        })
+    }
+
     /// Runs a checked call through the dispatcher under its class, deadline and token, and
     /// turns how it ended into the built-in's result or error. The dispatcher is called before
     /// anything is spawned, so a request it queues (an approval) is pending before the call's
@@ -787,6 +921,10 @@ impl super::RatioHost {
         cx: ::ratio::host::EffectCtx,
         in_defer: bool,
     ) -> ::ratio::host::HostFuture<Result<::ratio::host::ToolOutcome, HostError>> {
+        // A frame with folders asked for the change list: the host's to answer, not the agent's.
+        if call.name == crate::turn_changes::TOOL {
+            return self.changes_within(&call.scope);
+        }
         let Some(dispatcher) = self.dispatcher.clone() else {
             return super::ready(Err(super::no_tools(&call.name)));
         };
@@ -917,6 +1055,84 @@ mod tests {
         assert!(check_secrecy("tools.read_file", "read_file", &args, true).is_ok());
         assert!(check_secrecy("tools.call_tool", "read_file", &[], true).is_err());
         assert!(check_secrecy("tools.write_file", "write_file", &[], false).is_ok());
+    }
+
+    fn in_folder(folder: &str) -> Scope {
+        let mut scope = Scope::session();
+        scope.paths = Paths::Within(
+            [::ratio::frame::Folder::parse(folder).expect("a folder")]
+                .into_iter()
+                .collect(),
+        );
+        scope
+    }
+
+    #[test]
+    fn a_tool_narrowed_frame_runs_only_the_mcp_tools_marked_read_only() {
+        let table = ClassTable::default()
+            .read_only_mcp("mcp__s__lookup")
+            .mcp_timeout("mcp__s__slow", 30);
+        let scope = Scope::session();
+        let why = |narrowed, tool| unconfined(&scope, narrowed, &table, tool, "{}");
+        assert!(why(true, "mcp__s__send").is_some());
+        assert!(why(true, "mcp__s__slow").is_some(), "a timeout is no mark");
+        assert!(why(true, "mcp__s__lookup").is_none());
+        assert!(why(true, "read_file").is_none());
+        assert!(why(false, "mcp__s__send").is_none());
+    }
+
+    #[test]
+    fn a_frame_with_folders_loads_a_skill_but_no_file_of_it() {
+        let table = ClassTable::default();
+        let (confined, open) = (in_folder("/work"), Scope::session());
+        let refused =
+            |scope, arguments| unconfined(scope, false, &table, "load_skill", arguments).is_some();
+        for arguments in [
+            r#"{"name": "s"}"#,
+            r#"{"name": "s", "file": ""}"#,
+            r#"{"name": "s", "file": null}"#,
+        ] {
+            assert!(!refused(&confined, arguments), "{arguments}");
+        }
+        for arguments in [
+            r#"{"name": "s", "file": "a.md"}"#,
+            r#"{"name": "s", "file": ["a.md"]}"#,
+            r#"{"name": "s", "other": "a.md"}"#,
+            "```json\n{\"name\": \"s\", \"file\": \"a.md\"}\n```",
+            "",
+        ] {
+            assert!(refused(&confined, arguments), "{arguments}");
+            assert!(!refused(&open, arguments), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn a_change_list_keeps_only_the_files_in_the_frames_folders() {
+        let change = |path: &str| crate::turn_changes::Change {
+            path: path.to_owned(),
+            status: "modified",
+            before: None,
+            after: None,
+            large: false,
+            source: crate::turn_changes::Source::Command,
+            possible: Vec::new(),
+        };
+        let report = || ChangeReport {
+            changes: ["src/a.rs", "srcs/b.rs", "c.txt", "src/../c.txt"]
+                .map(change)
+                .to_vec(),
+            total: 9,
+            truncated: true,
+            unwatched_folders: 0,
+        };
+        let scope = call_scope(&in_folder("/work/src"));
+        let kept = within_folders(report(), Some("/work"), &scope);
+        let paths: Vec<&str> = kept.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["src/a.rs"]);
+        assert_eq!(kept.total, 1, "what was left out is not counted");
+        assert!(kept.truncated);
+        // Without a working folder a relative path cannot be placed.
+        assert!(within_folders(report(), None, &scope).changes.is_empty());
     }
 
     #[test]

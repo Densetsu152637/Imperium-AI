@@ -17,6 +17,8 @@
 ; at the next install, at uninstall or on reboot. scripts/ci/check-nsis-hooks.sh
 ; fails CI when a shipped binary is missing from this list.
 
+!include "${__FILEDIR__}\path.nsh"
+
 ; Where each sidecar was renamed to: the suffix after ".stale" ("" for the plain name), or "!" when
 ; it was not moved.
 Var ImperiumAside0
@@ -127,6 +129,7 @@ Var ImperiumAside2
   !insertmacro ImperiumVerifyBinary "imperium-core"
   !insertmacro ImperiumVerifyBinary "imperium"
   !insertmacro ImperiumVerifyBinary "imperium-script"
+  !insertmacro ImperiumPathAdd
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
@@ -134,4 +137,5 @@ Var ImperiumAside2
   nsExec::Exec 'taskkill /F /T /IM imperium-script.exe'
   nsExec::Exec 'taskkill /F /T /IM imperium-core.exe'
   nsExec::Exec 'taskkill /F /T /IM imperiumd.exe'
+  !insertmacro ImperiumPathRemove
 !macroend

@@ -14,6 +14,8 @@ export class FakeTerminals {
   private readonly terminals = new Map<string, Held>();
   private next = 1;
   private readonly push: Push;
+  /** Every `terminal_input` the app sent, decoded, in order. */
+  readonly inputs: string[] = [];
   /** What each terminal echoes before the typed text, such as a prompt. */
   prompt = "$ ";
 
@@ -45,7 +47,9 @@ export class FakeTerminals {
       }
       case "terminal_attach": {
         const held = this.need(id);
-        held.channels.add(String(args.onEvent));
+        // One window: its new channel replaces the old one, as in the relay (and a reload's
+        // channel ids start again).
+        held.channels = new Set([String(args.onEvent)]);
         const since = typeof args.since === "number" ? args.since : 0;
         const result: TerminalAttachResult = {
           info: held.info,
@@ -60,6 +64,7 @@ export class FakeTerminals {
         return null;
       case "terminal_input": {
         const typed = Buffer.from(String(args.data), "base64").toString();
+        this.inputs.push(typed);
         await this.print(id, typed.replaceAll("\r", "\r\n") + (typed.includes("\r") ? this.prompt : ""));
         return null;
       }

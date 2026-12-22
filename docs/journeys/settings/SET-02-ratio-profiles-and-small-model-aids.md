@@ -8,10 +8,10 @@ Replaces: none.
 
 Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | # | Intent | Action | Expected visible result |
-| 1 | Find the rows | Ctrl+, then "Agents", or type a row label in "Search settings" | Each row shows its label, a description ending in the key in brackets, and its control. Shares the Agents pane with SET-01 and SET-03; the "Default profile" row is a select of profiles that can run a session. |
-| 2 | Change a value | Edit each row in the table below by its control type | Saved without a button: toggles and selects at once, text/number/list on Enter or blur. No error notice. A "reset" link appears and, when the setting needs a restart, the warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
+| 1 | Find the rows | Ctrl+, then "Agents", or type a row label in "Search settings" | Each row shows its label, a plain description (no key), a "Needs restart" badge when a change applies only after imperium-core restarts, and its control, under the sub-headings "Ratio profiles" and "Small-model aids". Shares the Agents pane with SET-01 and SET-03; the "Default profile" row is a select of profiles that can run a session. |
+| 2 | Change a value | Edit each row in the table below by its control type | Saved without a button: toggles and selects at once, text/number/list on Enter, on blur, or when Esc closes Settings. No error notice. A "Reset" button appears and, for a row marked "Needs restart", the warn notice "Restart to apply" with "Restart now" (desktop app running imperium-core) or the words "Restart it from the desktop app or where it runs" |
 | 3 | Prove the effect | Do the proof for each group (see "Effects to confirm") | The behaviour changes as described |
-| 4 | Reset | Click "reset" on each changed row | The row returns to its default (shown as placeholder or "Default" in a select) and the link disappears |
+| 4 | Reset | Click "Reset" on each changed row | The row returns to its default (shown as placeholder or "Default" in a select) and the button disappears |
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
@@ -49,11 +49,11 @@ Settings in this journey
 | `harness.parallel_reads` | Parallel read-only calls | number | When a model step makes several file reads, listings or searches in a row, run up to this many at the same time (0 or 1 runs them one after another, 8 is the most). Results go back to the model in the order it called them; anything that writes, runs a command or asks for approval keeps its place in the order. | user only |
 | `harness.clear_after_turns` | Keep tool results of the last (turns) | number | How many of the latest user turns keep their tool results when stale ones are cleared; at least 1. | user only |
 | `ratio.enabled` | Ratio profiles | toggle | Let sessions run a Ratio profile (Emperor, Consul, or one of your own) instead of Imperium's own agent loop. On by default; off, every session runs the native loop and the new-session profile picker is disabled. Only your own settings set it, never an environment's or an agent's (an environment's file can only turn it off). New sessions use a change at once. | user only |
-| `harness.select` | Default profile | select (special row: Native plus profiles that can run a session) | The Ratio profile new sessions start on: native (Imperium's own agent loop, also when empty), a profile such as emperor or consul, a package name, or the absolute path of a .ratio file. The new-session picker starts on it, and a pick there is for that session only. Needs Ratio profiles on; only your own settings set it, never an environment's or an agent's. New sessions use a change at once. | user only |
+| `harness.select` | Default profile | select (special row: Native plus profiles that can run a session) | The Ratio profile code mode runs: a profile such as emperor or consul, a package name, or the absolute path of a .ratio file; native or empty means std:default. New sessions in a custom environment start on it; Home sessions start in chat (Imperium's own agent loop). A pick in the new-session picker is for that session only. Needs Ratio profiles on; only your own settings set it, never an environment's or an agent's. New sessions use a change at once. | user only |
 
 Success criteria
 
-- Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
+- Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Config file") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
@@ -75,3 +75,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: step 1: descriptions no longer end in the key (S-20) and rows that apply after a restart carry a "Needs restart" badge (F-03); step 2 notice is "Restart to apply" and Esc saves a typed value; step 4 button reads "Reset"; the config file row is "Config file". Rows now sit under sub-headings (S-19). Not walked.

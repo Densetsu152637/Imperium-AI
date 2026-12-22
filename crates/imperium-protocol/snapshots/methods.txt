@@ -155,6 +155,7 @@ method session.files
 method session.init
 method session.list
 method session.merge
+method session.prepare_envelope
 method session.prompt_preview
 method session.queue
 method session.respond
