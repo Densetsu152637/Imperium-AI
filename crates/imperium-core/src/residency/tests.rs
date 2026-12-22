@@ -37,6 +37,7 @@ fn status(id: &str) -> LoadedStatus {
 fn the_plan_unloads_idle_models_and_restarts_stale_ones_only_when_nobody_uses_them() {
     let idle = LoadedStatus {
         idle_for: Some(Duration::from_secs(900)),
+        unload_in: Some(Duration::ZERO),
         ..status("idle")
     };
     let recent = status("recent");
@@ -59,10 +60,7 @@ fn the_plan_unloads_idle_models_and_restarts_stale_ones_only_when_nobody_uses_th
         queued: 1,
         ..idle.clone()
     };
-    let planned = plan(
-        &[idle, recent, stale, busy_stale, claimed_idle, queued],
-        Duration::from_secs(900),
-    );
+    let planned = plan(&[idle, recent, stale, busy_stale, claimed_idle, queued]);
     assert_eq!(
         planned,
         [
@@ -325,7 +323,7 @@ fn a_crashed_model_is_unloaded_at_once_whoever_holds_it() {
         ..status("crashed")
     };
     assert_eq!(
-        plan(&[crashed, status("running")], Duration::from_secs(900)),
+        plan(&[crashed, status("running")]),
         [Planned {
             action: Action::Unload {
                 model: "crashed".into()
@@ -627,6 +625,61 @@ async fn the_running_controller_unloads_idle_models_on_its_own_loop() {
     })
     .await
     .expect("the controller unloads the idle model");
+}
+
+#[tokio::test]
+async fn a_model_unloads_soon_after_the_last_session_using_it_ends() {
+    let supervisor = start(1);
+    let controller = ResidencyController::new(&supervisor, None);
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    drop(supervisor.acquire("a", "t/root").await.unwrap());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Idle past `idle_unload_s`, but live sessions use it.
+    assert!(controller.tick().await.is_empty());
+    supervisor.end_session("s");
+    assert!(controller.tick().await.is_empty());
+    supervisor.end_session("t");
+    assert_eq!(
+        controller.tick().await,
+        [Planned {
+            action: Action::Unload { model: "a".into() },
+            reason: Reason::Idle,
+        }]
+    );
+    assert!(supervisor.loaded().is_empty());
+}
+
+#[tokio::test]
+async fn a_caller_that_is_no_session_does_not_keep_a_model_loaded() {
+    let supervisor = start(1);
+    let controller = ResidencyController::new(&supervisor, None);
+    drop(supervisor.acquire("a", "api/1").await.unwrap());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(controller.tick().await.len(), 1);
+    assert!(supervisor.loaded().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_on_another_model_evicts_an_idle_resident() {
+    // Room for one of the two models only, and no RAM to offload into.
+    let supervisor = Supervisor::start(
+        vec![model("a"), model("b")],
+        settings(900),
+        Runtimes::default(),
+        &machine(8, 0),
+        Arc::<FakeLauncher>::default(),
+    );
+    let _controller = ResidencyController::new(&supervisor, None);
+    let mut moves = supervisor.moves();
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    drop(supervisor.acquire("b", "t/root").await.unwrap());
+    let loaded: Vec<String> = supervisor
+        .loaded()
+        .into_iter()
+        .map(|status| status.model_id)
+        .collect();
+    assert_eq!(loaded, ["b"]);
+    assert!(drain(&mut moves).iter().any(|(what, _)| what == "unload a"));
 }
 
 #[tokio::test]

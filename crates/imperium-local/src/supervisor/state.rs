@@ -254,6 +254,9 @@ pub(super) struct State {
     pub(super) saving: HashSet<(String, String)>,
     /// Models whose server crashed, and how often in a row, for the reload backoff.
     pub(super) crashes: HashMap<String, Crash>,
+    /// The model each session agent last asked for a slot on, until its session ends. It outlives
+    /// a restart of the model.
+    pub(super) agent_models: HashMap<String, String>,
 }
 
 /// A model's recent crashes.

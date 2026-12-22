@@ -380,6 +380,10 @@ impl DaemonState {
         self.end_session_terminals(id);
         // Its file handles close before its scratch folder is removed below.
         self.end_session_files(id);
+        // The models it used are not held for it any more.
+        if let Some(local) = self.local_supervisor() {
+            local.end_session(id);
+        }
         // An archived session is over for good as far as its own browser profile goes.
         self.forget_browser(id, true);
         self.pr_monitor().forget(self, id);
