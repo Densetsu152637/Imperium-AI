@@ -21,6 +21,10 @@
 # also reads the label live from the pull request, PR_NUMBER, so a label added after the run started
 # is enforced too, and fails the gate if the Windows legs did not run: push again or re-run).
 #
+# A release train's own pull request (FULL_TRAIN=true) is stricter still, whatever paths changed and
+# with or without the label: the Rust, script-worker and limits families need Linux and Windows, and
+# deny, confine, sandbox-noble and limits-dbus must succeed.
+#
 # Env: FAMILIES (`;` separated; empty passes at once), REQUIRED_JOBS (`;` separated exact job names that
 #      must succeed, e.g. a Linux-only end-to-end test), SECURITY (`true` for a security-labelled pull
 #      request), BOTH_OS_FAMILIES (`;` separated, the families that then need Linux and Windows green),
@@ -50,6 +54,13 @@ if [ "$security" != true ] && [ -n "${PR_NUMBER:-}" ] && [ -z "${JOBS_FILE:-}" ]
     security=true
     echo "The pull request is labelled security: Windows and Linux must both be green."
   fi
+fi
+if [ "${FULL_TRAIN:-false}" = true ]; then
+  security=true
+  full_families='rust;script-worker;limits'
+  families="$(split "${FAMILIES:-};$full_families" | sort -u)"
+  both="$(split "${BOTH_OS_FAMILIES:-};$full_families" | sort -u)"
+  required="$(split "${REQUIRED_JOBS:-};deny;confine (ubuntu-24.04);sandbox-noble;limits-dbus" | sort -u)"
 fi
 if [ "$security" != true ]; then both=''; fi
 
