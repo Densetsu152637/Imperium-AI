@@ -44,10 +44,33 @@ const SCRIPT: &[(&str, &str, &str)] = &[
     ("end", "end_task", "{}"),
 ];
 
-#[derive(Default)]
+/// The calls made with the setting off, when the scope tools do not exist. A read comes between
+/// them: calls to missing tools in a row run nothing, and the loop guard rightly stops the turn.
+const SCRIPT_OFF: &[(&str, &str, &str)] = &[
+    ("plan-1", "update_plan", PLAN),
+    ("read-a", "read_file", r#"{"path":"a.txt"}"#),
+    ("plan-2", "update_plan", PLAN_DONE),
+    ("recall-all", "recall_scope", r#"{"id":1}"#),
+    ("read-b", "read_file", r#"{"path":"b.txt"}"#),
+    ("begin", "begin_task", r#"{"title":"look again"}"#),
+    ("read-c", "read_file", r#"{"path":"c.txt"}"#),
+    ("end", "end_task", "{}"),
+];
+
 struct Fake {
+    script: &'static [(&'static str, &'static str, &'static str)],
     requests: Mutex<Vec<Value>>,
     summaries: Mutex<Vec<Value>>,
+}
+
+impl Fake {
+    fn new(script: &'static [(&'static str, &'static str, &'static str)]) -> Self {
+        Self {
+            script,
+            requests: Mutex::default(),
+            summaries: Mutex::default(),
+        }
+    }
 }
 
 fn stream(chunk: Value) -> String {
@@ -82,7 +105,7 @@ fn reply(fake: &Fake, body: &Value) -> String {
         .iter()
         .filter(|message| message["role"] == "tool")
         .count();
-    match SCRIPT.get(results) {
+    match fake.script.get(results) {
         Some((id, name, arguments)) => call(id, name, arguments),
         None => text("finished"),
     }
@@ -242,7 +265,7 @@ fn part_body(result: &str, n: usize) -> String {
 
 #[tokio::test]
 async fn recall_reads_back_exactly_and_explicit_tasks_bound_their_work() {
-    let fake = Arc::new(Fake::default());
+    let fake = Arc::new(Fake::new(SCRIPT));
     let url = serve(Arc::clone(&fake)).await;
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (filler("alpha"), filler("beta"));
@@ -334,7 +357,7 @@ async fn recall_reads_back_exactly_and_explicit_tasks_bound_their_work() {
 
 #[tokio::test]
 async fn with_the_setting_off_the_tools_are_absent_and_a_call_to_one_runs_nothing() {
-    let fake = Arc::new(Fake::default());
+    let fake = Arc::new(Fake::new(SCRIPT_OFF));
     let url = serve(Arc::clone(&fake)).await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), filler("alpha")).unwrap();
@@ -347,11 +370,15 @@ async fn with_the_setting_off_the_tools_are_absent_and_a_call_to_one_runs_nothin
     for name in ["recall_scope", "begin_task", "end_task"] {
         assert!(!names.iter().any(|tool| tool == name), "{name}: {names:?}");
     }
+    // Every call of the script was made and answered.
+    assert_eq!(requests.len(), SCRIPT_OFF.len() + 1, "{requests:?}");
     let last = requests.last().unwrap();
     // Nothing was ejected, and the scope tools did not run.
     assert!(result_of(last, "read-a").contains("alpha-line 100"));
-    assert!(!result_of(last, "recall-all").contains("<recalled-scope"));
-    assert!(!result_of(last, "begin").contains("task 1 begun"));
+    for id in ["recall-all", "begin", "end"] {
+        let result = result_of(last, id);
+        assert!(result.starts_with("error: unknown tool"), "{id}: {result}");
+    }
     assert!(fake.summaries.lock().unwrap().is_empty());
     assert!(!dir.path().join(".sessions/s.scopes").exists());
 }
@@ -407,7 +434,7 @@ impl ToolProvider for Impostor {
 #[tokio::test]
 async fn an_outside_tool_named_recall_scope_is_ordinary_with_the_setting_off_and_never_shadows() {
     for mode in [HarnessMode::Off, HarnessMode::On] {
-        let fake = Arc::new(Fake::default());
+        let fake = Arc::new(Fake::new(SCRIPT));
         let url = serve(Arc::clone(&fake)).await;
         let dir = tempfile::tempdir().unwrap();
         for (file, tag) in [("a.txt", "alpha"), ("b.txt", "beta"), ("c.txt", "gamma")] {
@@ -473,7 +500,7 @@ fn number_after(text: &str, prefix: &str) -> u32 {
 
 #[tokio::test]
 async fn a_resumed_session_without_its_store_never_gives_an_ejected_id_out_again() {
-    let fake = Arc::new(Fake::default());
+    let fake = Arc::new(Fake::new(SCRIPT));
     let url = serve(Arc::clone(&fake)).await;
     let dir = tempfile::tempdir().unwrap();
     for (file, tag) in [("a.txt", "alpha"), ("b.txt", "beta"), ("c.txt", "gamma")] {

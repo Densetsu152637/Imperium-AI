@@ -10,7 +10,7 @@ use imperium_github::{GitHub, git};
 use super::entry::Entry;
 use super::ledger::Running;
 use super::replies::{Replies, reply_to_threads};
-use super::turn::{Owned, deny_waiting, owner_turn, settle_agents, untag_later, wake_timeout};
+use super::turn::{Owned, WAKE_TIMEOUT, deny_waiting, owner_turn, settle_agents, untag_later};
 use super::work::{Place, Voice, Wake, Work, not_woken};
 use crate::DaemonState;
 use crate::autofix::{
@@ -346,7 +346,7 @@ async fn run_replacement(
     // which model this wake uses.
     let model = state.settings().github.autofix.model.clone();
     let worktree = prepare_replacement(voice, work, site).await?;
-    let timeout = wake_timeout(&format!("replacement:{}#{}", voice.repo, voice.number));
+    let timeout = WAKE_TIMEOUT;
     let (ok, summary, session_id) = state
         .run_prompt(
             &worktree.display().to_string(),

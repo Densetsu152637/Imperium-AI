@@ -535,7 +535,9 @@ impl Connection {
                     // them (an agent's own command polling for them) could tell an agent "yes" to
                     // anything it asked, a floor question included.
                     self.user_only_widening(false, "answer an agent's questions")?;
-                    self.session(&params.session_id)?
+                    let session = self.session(&params.session_id)?;
+                    refuse_earlier_run(&session, params.request_id)?;
+                    session
                         .answer(params.request_id, params.answers)
                         .map_err(stopped)?;
                     Ok(Accepted {})
@@ -671,6 +673,21 @@ fn still_waiting(session: &Session, request_id: u64) -> Result<(), ErrorObject> 
     ))
 }
 
+/// An error for an answer to a request or question from before the session was last rebuilt from its
+/// record: what asked it ended with that run.
+fn refuse_earlier_run(session: &Session, request_id: u64) -> Result<(), ErrorObject> {
+    if session.asked_before_start(request_id) {
+        return Err(ErrorObject::new(
+            codes::INVALID_PARAMS,
+            format!(
+                "request {request_id} no longer waits for an answer: it was asked before the \
+                 session was last started"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Why `session.delete` refused a caller.
 const NOT_A_USER: &str = "deleting a session needs a process of your own on the local socket (not one an agent ran, not a mod's page, not over TCP or SSH): run `imperium session delete` from your own terminal, or delete it in the desktop app";
 
@@ -722,6 +739,7 @@ impl Connection {
         {
             self.caller_key_gate(&session, &session_id, request_id, key)?;
         }
+        refuse_earlier_run(&session, request_id)?;
         // A request a program waited too long for was taken back (it was denied and a
         // `permission_withdrawn` event said so): the answer comes too late.
         if session.request_expired(request_id) {
@@ -1311,9 +1329,14 @@ impl Connection {
         self.state
             .release_taken_over(&params.session_id, self.release_id);
         // A message that starts a turn waits on the session's budgets; steering
-        // joins a running turn, which always finishes.
+        // joins a running turn, which always finishes. When only a subagent works,
+        // there is no turn to join: the message starts one.
         let steering = params.mode == Some(imperium_protocol::session::SendMode::Steer)
-            && session.status().0 == imperium_protocol::session::SessionStatus::Working;
+            && session.status().0 == imperium_protocol::session::SessionStatus::Working
+            && session.agents().iter().any(|agent| {
+                agent.agent_id == imperium_protocol::session::ROOT_AGENT
+                    && agent.status == imperium_protocol::session::AgentStatus::Running
+            });
         if !steering {
             crate::budgets::check(
                 &self.state,

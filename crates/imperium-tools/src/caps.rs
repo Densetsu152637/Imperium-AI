@@ -1455,6 +1455,9 @@ pub(crate) async fn run_with(
     if let Some(notified) = notified.as_mut().as_pin_mut() {
         notified.enable();
     }
+    if foreground.is_some_and(crate::processes::Foreground::closed) {
+        return Err(crate::processes::session_over());
+    }
     let mut capped = Capped::spawn(command, spec, stdin.is_some(), container)?;
     let input = capped.stdin.take();
     // The readers run before anything is written: a command that answers while it still reads

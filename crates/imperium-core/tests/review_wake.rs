@@ -53,16 +53,20 @@ fn sse(chunk: &Value) -> String {
 struct Model {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    /// While true, a request of a wake is not answered.
+    hold: tokio::sync::watch::Sender<bool>,
 }
 
 async fn fake_model(wake: Vec<(&'static str, Value)>, later: Vec<(&'static str, Value)>) -> Model {
     let (wake, later) = (Arc::new(wake), Arc::new(later));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
+    let (hold, held) = tokio::sync::watch::channel(false);
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| {
             let (wake, later, seen) = (Arc::clone(&wake), Arc::clone(&later), Arc::clone(&seen));
+            let mut held = held.clone();
             async move {
                 let messages = body["messages"].as_array().cloned().unwrap_or_default();
                 let last_user = messages.iter().rposition(|m| m["role"] == "user");
@@ -86,6 +90,9 @@ async fn fake_model(wake: Vec<(&'static str, Value)>, later: Vec<(&'static str, 
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
                 seen.lock().unwrap().push(body);
+                if is_wake {
+                    let _ = held.wait_for(|held| !*held).await;
+                }
                 if fail {
                     return (
                         axum::http::StatusCode::BAD_REQUEST,
@@ -112,7 +119,11 @@ async fn fake_model(wake: Vec<(&'static str, Value)>, later: Vec<(&'static str, 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
-    Model { url, requests }
+    Model {
+        url,
+        requests,
+        hold,
+    }
 }
 
 /// A bare `origin` with a pushed `feature` branch and a clone on it.
@@ -1224,6 +1235,9 @@ async fn a_turn_the_user_started_first_does_not_let_the_wake_run_uncapped() {
             if kind == "tool" {
                 assert!(summary.contains("write_file"), "{summary}");
                 assert_eq!(owner.permission_mode(), PermissionMode::Ask);
+                // Its message is marked as one that needs the cap, so a restart drops it.
+                let message = owner.turn_message().expect("the wake's turn runs");
+                assert!(message.starts_with("capped-"), "{message}");
             }
             true
         })
@@ -1264,6 +1278,74 @@ async fn subagents_do_not_outlive_the_cap() {
     assert!(waited >= Duration::from_millis(2000), "{waited:?}");
     assert!(!session.workspace().permissions().is_capped());
     assert_eq!(session.permission_mode(), PermissionMode::Full);
+    // Nor is it continued on the session's own permissions afterwards.
+    let refused = session.resume_agent("t1", "go on".into()).unwrap_err();
+    assert!(refused.contains("limited permissions"), "{refused}");
+}
+
+/// Polls until a wake runs, and lets its time run out at the first notification `now` picks. It
+/// runs in `session`, or in the world's only session. Returns that notification's parameters and
+/// the wake's "failed" event.
+async fn run_out_of_time(
+    world: &mut World,
+    session: Option<&str>,
+    now: impl Fn(&Notification) -> bool,
+) -> (Value, Value) {
+    while world.notices.try_recv().is_ok() {}
+    let mut at = None;
+    for _ in 0..8 {
+        if at.is_none() {
+            world.poll().await;
+        }
+        let wait = |started: bool| Duration::from_secs(if started { 60 } else { 5 });
+        while let Some(notice) = world.next(wait(at.is_some())).await {
+            if at.is_none() && now(&notice) {
+                at = Some(notice.params);
+                let only = world.daemon.sessions();
+                let id = session.unwrap_or_else(|| only[0].id());
+                imperium_core::review_testing::turn_expiry(id).notify_one();
+            } else if notice.method == "autofix.event" && notice.params["status"] == "failed" {
+                let at = at.expect("the wake failed before its time ran out");
+                return (at, notice.params);
+            }
+        }
+    }
+    panic!("the wake did not give up");
+}
+
+/// Resumes a session whose wake ran out of time: its next call asks, still under the cap, and
+/// the session is itself again only once the turn has ended.
+async fn resumes_capped(session: &Session) {
+    assert!(session.is_stopped());
+    assert!(session.workspace().permissions().is_capped());
+    assert_eq!(session.permission_mode(), PermissionMode::Ask);
+    let mut events = session.subscribe();
+    session.resume_work();
+    let asked = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let SessionEvent::PermissionRequested {
+                request_id, tool, ..
+            } = events.recv().await.unwrap().event
+            {
+                return (request_id, tool);
+            }
+        }
+    })
+    .await
+    .expect("the resumed turn asked");
+    assert_eq!(asked.1, "run_command");
+    assert!(session.workspace().permissions().is_capped());
+    session
+        .respond(asked.0, PermissionDecision::deny_with("no"))
+        .unwrap();
+    for _ in 0..300 {
+        if !session.workspace().permissions().is_capped() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!session.workspace().permissions().is_capped());
+    assert_eq!(session.permission_mode(), PermissionMode::Default);
 }
 
 #[tokio::test]
@@ -1279,71 +1361,49 @@ async fn a_timed_out_wake_stays_capped_until_its_turn_really_ends() {
     .await;
     let session = world.new_session();
     world.arm(&session).await;
-    imperium_core::review_testing::set_wake_timeout(session.id(), Duration::from_secs(1));
     comment(&world, "Run it.");
-    while world.notices.try_recv().is_ok() {}
-    // Nobody answers the command's approval, so the turn outlasts the wake's time.
-    let mut request = None;
-    let mut summary = None;
-    for _ in 0..8 {
-        world.poll().await;
-        while let Some(notice) = world.next(Duration::from_secs(2)).await {
-            match notice.method.as_str() {
-                "approval.requested" => request = notice.params["id"].as_u64(),
-                "autofix.event" if notice.params["status"] == "failed" => {
-                    summary = notice.params["summary"].as_str().map(str::to_string);
-                }
-                _ => {}
-            }
-            if summary.is_some() {
-                break;
-            }
-        }
-        if summary.is_some() {
-            break;
-        }
-    }
-    let summary = summary.expect("the wake gave up");
-    assert!(summary.contains("timed out"), "{summary}");
-    // Stopped, and still capped: resuming it later does not run the turn uncapped.
-    assert!(session.is_stopped());
-    assert!(session.workspace().permissions().is_capped());
-    assert_eq!(session.permission_mode(), PermissionMode::Ask);
-    let mut events = session.subscribe();
-    session.resume_work();
-    // The approval card of the request the wake gave up on is gone.
-    assert!(
-        !world
-            .daemon
-            .approvals()
-            .respond(request.expect("the command asked"), false)
-    );
-    // The resumed turn is capped: its next call asks as well.
-    let asked = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let SessionEvent::PermissionRequested {
-                request_id, tool, ..
-            } = events.recv().await.unwrap().event
-            {
-                return (request_id, tool);
-            }
-        }
+    // Nobody answers the command's approval, and the wake's time runs out while it waits.
+    let (asked, failed) = run_out_of_time(&mut world, Some(session.id()), |notice| {
+        notice.method == "approval.requested"
     })
-    .await
-    .expect("the resumed turn asked again");
-    assert_eq!(asked.1, "run_command");
-    session
-        .respond(asked.0, PermissionDecision::deny_with("no"))
-        .unwrap();
-    // Only when the turn has ended is the session itself again.
-    for _ in 0..100 {
-        if !session.workspace().permissions().is_capped() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(!session.workspace().permissions().is_capped());
-    assert_eq!(session.permission_mode(), PermissionMode::Default);
+    .await;
+    assert!(
+        failed["summary"].as_str().unwrap().contains("timed out"),
+        "{failed}"
+    );
+    // The approval card of the request the wake gave up on is gone.
+    let request = asked["id"].as_u64().unwrap();
+    assert!(!world.daemon.approvals().respond(request, false));
+    // Resuming it later does not run the turn uncapped.
+    resumes_capped(&session).await;
+}
+
+#[tokio::test]
+async fn a_wake_that_times_out_before_its_call_asks_is_capped_when_the_call_is_decided() {
+    let mut world = World::new(
+        vec![("run_command", json!({"command": "echo hi"}))],
+        vec![],
+        "",
+    )
+    .await;
+    let session = world.new_session();
+    world.arm(&session).await;
+    // The turn runs and its model has not answered, so no call was decided yet.
+    world.model.hold.send_replace(true);
+    comment(&world, "Run it.");
+    let (_, failed) = run_out_of_time(&mut world, Some(session.id()), |notice| {
+        notice.method == "autofix.event" && notice.params["status"] == "started"
+    })
+    .await;
+    assert!(
+        failed["summary"].as_str().unwrap().contains("timed out"),
+        "{failed}"
+    );
+    world.model.hold.send_replace(false);
+    // Stopped, it asks nothing; resumed, its first call asks under the cap.
+    let cards = world.daemon.approvals().list();
+    assert!(cards.iter().all(|card| card.kind != "tool"), "{cards:?}");
+    resumes_capped(&session).await;
 }
 
 #[tokio::test]
@@ -1558,38 +1618,13 @@ async fn a_replacement_wake_that_times_out_on_a_pending_write_stops_and_runs_not
     world.arm(&session).await;
     drop(session);
     world.daemon.delete_session(&id, false).unwrap();
-    // The replacement's timeout also covers starting its session (checkpoints and the
-    // daemon's other git calls), which takes over a second on a slow Windows runner: the
-    // write must have asked before it runs out.
-    imperium_core::review_testing::set_wake_timeout(
-        &format!("replacement:{REPO}#7"),
-        Duration::from_secs(5),
-    );
     comment(&world, "Add a newline.");
-    while world.notices.try_recv().is_ok() {}
-    // Nobody answers the write's approval.
-    let mut request = None;
-    let mut failed = None;
-    for _ in 0..8 {
-        world.poll().await;
-        while let Some(notice) = world.next(Duration::from_secs(2)).await {
-            match notice.method.as_str() {
-                "approval.requested" => request = notice.params["id"].as_u64(),
-                "autofix.event" if notice.params["status"] == "failed" => {
-                    failed = Some(notice.params.clone());
-                }
-                _ => {}
-            }
-            if failed.is_some() {
-                break;
-            }
-        }
-        if failed.is_some() {
-            break;
-        }
-    }
-    let failed = failed.expect("the wake gave up");
-    assert!(request.is_some(), "the write asked");
+    // Nobody answers the write's approval, and the time runs out while it waits.
+    let (asked, failed) = run_out_of_time(&mut world, None, |notice| {
+        notice.method == "approval.requested"
+    })
+    .await;
+    let request = asked["id"].as_u64().unwrap();
     let worker = failed["session_id"]
         .as_str()
         .expect("a replacement session")
@@ -1608,7 +1643,7 @@ async fn a_replacement_wake_that_times_out_on_a_pending_write_stops_and_runs_not
         "a stale approval card was left"
     );
     // A late "allow" runs nothing: the request was denied, so the file is as it was.
-    assert!(!world.daemon.approvals().respond(request.unwrap(), true));
+    assert!(!world.daemon.approvals().respond(request, true));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let worktree = world
         .daemon
@@ -1638,23 +1673,11 @@ async fn a_timed_out_wake_leaves_another_sessions_card_alone() {
         "run_command",
         format!("command `echo in session {}: hi`", session.id()),
     );
-    imperium_core::review_testing::set_wake_timeout(session.id(), Duration::from_secs(1));
     comment(&world, "Run it.");
-    while world.notices.try_recv().is_ok() {}
-    let mut gave_up = false;
-    for _ in 0..8 {
-        world.poll().await;
-        while let Some(notice) = world.next(Duration::from_secs(2)).await {
-            if notice.method == "autofix.event" && notice.params["status"] == "failed" {
-                gave_up = true;
-                break;
-            }
-        }
-        if gave_up {
-            break;
-        }
-    }
-    assert!(gave_up, "the wake gave up");
+    run_out_of_time(&mut world, Some(session.id()), |notice| {
+        notice.method == "approval.requested"
+    })
+    .await;
     // The woken session's own card is gone; the other session's card is still waiting.
     let cards = world.daemon.approvals().list();
     let tag = format!("in session {}:", other.id());

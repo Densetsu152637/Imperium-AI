@@ -17,6 +17,7 @@ import { INITIATIVE_OPTIONS, actLimits, initiativeHeadline, openSuggestions } fr
 import { Field } from "../components/Field";
 import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
+import { Tooltip } from "../components/Tooltip";
 import type { DaemonClient } from "@imperium/client";
 import { userCaller, callGated } from "../daemon/userCall";
 
@@ -105,14 +106,15 @@ export function AgentInitiative({ environmentId, agent, client, disabled, onOpen
       </Field>
       {mode !== "off" && (
         <div className="environment-actions start">
-          <button
-            type="button"
-            disabled={disabled || busy || !client || !!state?.reviewing}
-            title="Ask the agent to review the environment now, without waiting for idle time"
-            onClick={() => void attempt((c) => callGated(c, "initiative.review", ref))}
-          >
-            Review now
-          </button>
+          <Tooltip text="Ask the agent to review the environment now, without waiting for idle time">
+            <button
+              type="button"
+              disabled={disabled || busy || !client || !!state?.reviewing}
+              onClick={() => void attempt((c) => callGated(c, "initiative.review", ref))}
+            >
+              Review now
+            </button>
+          </Tooltip>
         </div>
       )}
       {mode !== "off" && state && (
@@ -128,10 +130,12 @@ export function AgentInitiative({ environmentId, agent, client, disabled, onOpen
                   <div className="agent-suggestion-text">
                     <strong>{suggestion.title}</strong>
                     <span className="muted">{suggestion.reason}</span>
-                    <span className="muted" title="What the agent read">
-                      From {suggestion.source}
+                    {/* What each line is, in words: the source the agent read, and what the new session is told. */}
+                    <span className="muted">The agent read: {suggestion.source}</span>
+                    <span>
+                      <span className="muted">The new session is told: </span>
+                      <em>“{suggestion.prompt}”</em>
                     </span>
-                    <em title="What the new session is told">“{suggestion.prompt}”</em>
                   </div>
                   <div className="environment-actions start">
                     <button

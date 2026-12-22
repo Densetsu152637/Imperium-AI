@@ -19,6 +19,7 @@ path = "src/bin/sandbox_launcher.rs"
 required-features = ["test-support"]
 
 [dependencies]
+imperium-api = { version = "0.2.0", path = "../imperium-api" }
 # Marking inherited descriptors close-on-exec before the sandbox's launcher starts.
 imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
 imperium-limits = { version = "0.2.0", path = "../imperium-limits" }

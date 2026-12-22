@@ -45,3 +45,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 UIX/5: step 8: "Review now" explains itself in a tooltip on hover and keyboard focus; a suggestion says "The agent read: …" and "The new session is told: …" in words. Not yet walked.
