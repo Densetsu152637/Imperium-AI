@@ -395,6 +395,29 @@ async fn a_file_replaced_during_the_save_is_a_conflict() {
     assert!(leftovers(&f.project).is_empty());
 }
 
+/// Another program writes the same file in place after it was compared, before the save opens it
+/// for writing or just before the save lands: its text stays.
+#[tokio::test]
+async fn a_file_rewritten_in_place_during_the_save_is_a_conflict() {
+    let f = fixture();
+    for (point, name) in [
+        ("after_compare", "rewritten-early.txt"),
+        ("before_rename", "rewritten-late.txt"),
+    ] {
+        f.put(name, "one\n");
+        let base = f.base(name).await;
+        let hook = hooks::install(point, name);
+        let save = f.save_later(f.params(name, Some(base), "mine\n"));
+        hook.arrived().await;
+        f.put(name, "theirs\n");
+        hook.release();
+        let now = conflict(save.await.unwrap());
+        assert_eq!(now.hash, Some(sha256(b"theirs\n")), "{point}");
+        assert_eq!(f.bytes(name), b"theirs\n", "{point}");
+    }
+    assert!(leftovers(&f.project).is_empty());
+}
+
 #[tokio::test]
 async fn a_save_waits_five_seconds_for_the_lock_and_no_longer() {
     let f = fixture();
@@ -1217,6 +1240,37 @@ async fn a_file_held_by_another_program_is_busy() {
         .save(f.params("held-open.txt", Some(next), "three\n"))
         .await;
     assert!(saved.unwrap().note.is_some());
+}
+
+/// The save waits for a program that holds the file for writing, and that program changes the
+/// text before it lets go: what it wrote stays.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_changed_by_the_program_the_save_waited_for_is_a_conflict() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = fixture();
+    f.put("held-writing.txt", "one\n");
+    let base = f.base("held-writing.txt").await;
+    // FILE_SHARE_READ alone: the save can read the file and not open it for writing.
+    let mut held = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(1)
+        .open(f.project.join("held-writing.txt"))
+        .unwrap();
+    let hook = hooks::install("after_compare", "held-writing.txt");
+    let save = f.save_later(f.params("held-writing.txt", Some(base), "mine\n"));
+    hook.arrived().await;
+    hook.release();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!save.is_finished(), "the save waits for the file");
+    held.write_all(b"theirs\n").unwrap();
+    drop(held);
+    assert_eq!(
+        conflict(save.await.unwrap()).hash,
+        Some(sha256(b"theirs\n"))
+    );
+    assert_eq!(f.bytes("held-writing.txt"), b"theirs\n");
 }
 
 // ---- Agents and the user ----

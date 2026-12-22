@@ -16,9 +16,10 @@
 //!   where nothing here can carry the access list and the named streams over to a new file.
 //!   The write goes to the file that was judged, whatever its name leads to by then.
 //!
-//! Just before either, the held folder is judged again where it is now, and the name must still
-//! be the file that was compared. A program outside the daemon that writes between that check and
-//! the rename loses its write: that window is not closed.
+//! Just before either, the bytes are compared again (the save may have waited for another program
+//! or for the disk since), the held folder is judged again where it is now, and the name must
+//! still be the file that was compared. A program outside the daemon that writes between that
+//! comparison and the end of the write or the rename loses its write: that window is not closed.
 
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -230,15 +231,12 @@ impl Save {
         verdict: &Verdict,
         base: &FilesWriteBase,
     ) -> Result<FilesWriteResult, FilesError> {
-        let found = read_now(opened, verdict)?;
-        if found.hash.as_ref() != Some(&base.hash) || found.file_id.as_ref() != Some(&base.file_id)
-        {
-            return Err(conflict(&found));
-        }
+        let found = unchanged_since(base, opened, verdict)?;
         if !found.writable {
             return Err(FilesError::Refused(found.write_refusal.unwrap_or_default()));
         }
         let shown = self.shown(context);
+        hooks::park_blocking("after_compare", &shown);
         // Opened before anything is made: a file the user may not write is not replaced either.
         let mut target = open_for_writing(opened)?;
         let staged = stage(opened, &self.bytes, &shown)?;
@@ -246,6 +244,9 @@ impl Save {
             refuse_doubtful_links(&target)?;
         }
         hooks::park_blocking("before_rename", &shown);
+        // Opening waits for a program that holds the file, which may be writing it, and staging
+        // waits for the disk: what was compared before them proves nothing now.
+        unchanged_since(base, opened, verdict)?;
         self.permit(&opened.judge_again(dir, context)?)?;
         if !still_named(opened) {
             return Err(self.conflict_now(dir, context));
@@ -335,6 +336,20 @@ fn read_now(opened: &Opened, verdict: &Verdict) -> Result<FileContent, FilesErro
         file.seek(SeekFrom::Start(0)).map_err(FilesError::Io)?;
     }
     read::read_whole(opened, verdict)
+}
+
+/// The judged file as it is now, or the conflict when it is not the file and bytes of `base`.
+fn unchanged_since(
+    base: &FilesWriteBase,
+    opened: &Opened,
+    verdict: &Verdict,
+) -> Result<FileContent, FilesError> {
+    let found = read_now(opened, verdict)?;
+    if found.hash.as_ref() == Some(&base.hash) && found.file_id.as_ref() == Some(&base.file_id) {
+        Ok(found)
+    } else {
+        Err(conflict(&found))
+    }
 }
 
 fn conflict(found: &FileContent) -> FilesError {
