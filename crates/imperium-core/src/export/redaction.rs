@@ -22,6 +22,7 @@ use crate::state::DaemonState;
 use find::{Field, Finder, Hit, MASK, Places};
 use known::Known;
 
+mod encoding;
 mod find;
 mod known;
 #[cfg(test)]

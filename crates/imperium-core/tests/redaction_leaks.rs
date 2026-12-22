@@ -1,6 +1,6 @@
 //! The known-value rows of the leak test matrix (L18 to L29): each plants a secret through the
-//! source the daemon really reads it from, has a session's tool print it as written, URL-encoded,
-//! in base64 and in base64url, and checks that the redacted session and its dry-run report hold
+//! source the daemon really reads it from, has a session's tool print it as written, URL-encoded
+//! as four common encoders do it, in base64 and in base64url, and checks that the redacted session and its dry-run report hold
 //! none of them.
 //!
 //! Two cases are beside the code instead, in `export/redaction/tests.rs`: a server only the
@@ -19,7 +19,7 @@ use imperium_config::{
     SecretName, SecretStore,
 };
 use imperium_core::{DaemonState, EndpointFile};
-use imperium_protocol::discovery::DaemonEndpoint;
+use imperium_protocol::discovery::{DaemonEndpoint, RemoteRecord};
 use imperium_protocol::methods::{
     EnvironmentCreateParams, RedactionClass, RedactionOptions, RedactionReport, RedactionStrength,
 };
@@ -139,27 +139,35 @@ fn named(name: &str) -> SecretName {
     name.parse().unwrap()
 }
 
-/// A secret with none of the shapes the matcher knows, so only knowing its value finds it.
+/// A secret with none of the shapes the matcher knows, so only knowing its value finds it. Each
+/// encoder of [`spellings`] leaves other characters of it as they are.
 fn secret(tag: &str) -> String {
-    format!("zebra/{tag}+quartz=7?&meadow~lantern")
+    format!("zebra/{tag}+quartz=7?&mea^dow!~lantern")
 }
 
-fn url_encoded(text: &str) -> String {
+/// `text` URL-encoded by an encoder that leaves letters, digits, `-._~` and `kept` as they are.
+fn url_encoded(text: &str, kept: &str) -> String {
     text.bytes()
-        .map(|byte| match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                char::from(byte).to_string()
+        .map(|byte| {
+            let c = char::from(byte);
+            if c.is_ascii_alphanumeric() || "-._~".contains(c) || kept.contains(c) {
+                c.to_string()
+            } else {
+                format!("%{byte:02X}")
             }
-            _ => format!("%{byte:02X}"),
         })
         .collect()
 }
 
 /// `secret` as the matrix has a tool print it.
-fn spellings(secret: &str) -> [String; 4] {
+fn spellings(secret: &str) -> [String; 7] {
     [
         secret.to_string(),
-        url_encoded(secret),
+        url_encoded(secret, ""),
+        // Python's `quote`, then JavaScript's `encodeURIComponent` and `encodeURI`.
+        url_encoded(secret, "/"),
+        url_encoded(secret, "!*'()"),
+        url_encoded(secret, "!*'();/?:@&=+$,#"),
         STANDARD.encode(secret),
         URL_SAFE_NO_PAD.encode(secret),
     ]
@@ -242,7 +250,11 @@ async fn is_redacted(world: &World, secret: &str, beside: &str) {
 
     // Each spelling once in the event, and once in the conversation.
     let certain = count(&report, RedactionClass::Secret, RedactionStrength::Certain);
-    assert!(certain >= 8, "{:?}", report.counts);
+    assert!(
+        certain as usize >= 2 * spellings.len(),
+        "{:?}",
+        report.counts
+    );
     assert!(holds(&events, beside), "{beside} is no secret");
 
     assert_eq!(shared.events.len(), before.len());
@@ -408,6 +420,49 @@ async fn l26_the_connection_token_of_the_running_daemon() {
     is_redacted(&world, &secret, "ws://127.0.0.1:9/rpc").await;
 }
 
+/// Records `remote` in `world` as `imperium remote` does.
+fn record_remote(world: &World, name: &str, url: &str, token: &str) {
+    let record = RemoteRecord {
+        endpoint: DaemonEndpoint {
+            url: url.into(),
+            token: token.into(),
+            pid: 1,
+            socket: None,
+            protocol: imperium_protocol::PROTOCOL_VERSION,
+        },
+        pin: None,
+    };
+    let folder = world.state.data_dir().join("remotes");
+    write(
+        &folder.join(format!("{name}.json")),
+        &serde_json::to_string(&record).unwrap(),
+    );
+}
+
+/// No configuration names it: only the remote's record does.
+#[tokio::test]
+async fn the_token_of_a_remote_reached_over_tls() {
+    let secret = secret("remote");
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets.store(&named("remote.box.token"), &secret).unwrap();
+    let world = World::new(secrets, "").await;
+    let url = "wss://box.example:7443/rpc";
+    record_remote(&world, "box", url, "");
+    is_redacted(&world, &secret, url).await;
+}
+
+/// The other daemon's token is in the record itself. It looks like a hash, so only knowing it
+/// finds it.
+#[tokio::test]
+async fn the_token_of_a_remote_reached_over_ssh() {
+    let token = "4be1d07c".repeat(8);
+    assert_eq!(imperium_api::secrets::find(&token), Vec::new());
+    let world = World::new(Arc::new(MemorySecrets::new()), "").await;
+    let url = "ws://127.0.0.1:9/rpc";
+    record_remote(&world, "User_host.example", url, &token);
+    is_redacted(&world, &token, url).await;
+}
+
 /// Only the token's hash is stored, so it is found by hashing what could be one. A git hash as
 /// long as a token is not one.
 #[tokio::test]
@@ -489,7 +544,12 @@ async fn an_unreadable_source_shares_nothing() {
     let id = world.print("hello").await;
     let share = || world.state.redact_session(&id, Vec::new(), &options);
     assert!(share().is_ok());
-    write(&world.home.path().join("data").join("devices.json"), "[{");
+    let devices = world.home.path().join("data").join("devices.json");
+    write(&devices, "[{");
+    assert!(share().is_err());
+    write(&devices, "[]");
+    assert!(share().is_ok());
+    write(&world.state.data_dir().join("remotes/box.json"), "{");
     assert!(share().is_err());
 }
 

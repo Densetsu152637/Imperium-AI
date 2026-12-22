@@ -3,12 +3,13 @@
 //! set does not depend on what the session used.
 //!
 //! An OS keychain cannot list its entries, so each source is named here: what the configuration
-//! names, the daemon's own fixed names, MCP sign-ins and plugin variables. A store that can list
+//! names, the daemon's own fixed names, MCP sign-ins, plugin variables and the remote daemons this
+//! computer connects to. A store that can list
 //! itself adds every entry it holds. A source that cannot be read fails the call: its value could
 //! be in the text, and nothing would say so.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -51,7 +52,7 @@ const CLOUD_SECRETS: [CloudSecret; 3] = [
 pub(super) struct Known {
     /// Each value as written.
     values: BTreeSet<String>,
-    /// Each value as written and in every encoding a tool may print it in.
+    /// Each value as written, inside JSON and in base64. URL-encoded text is decoded instead.
     forms: BTreeSet<String>,
     /// The hashes of the paired phones' tokens, which are stored no other way.
     phones: BTreeSet<String>,
@@ -73,7 +74,11 @@ impl Known {
                 known.add(name, &value);
             }
         }
-        known.add_endpoint(state)?;
+        let remotes = remote_records(state)?;
+        known.add_endpoint(state.paths().daemon_endpoint_file())?;
+        for record in &remotes {
+            known.add_endpoint(record.clone())?;
+        }
         known.add_phones(state)?;
         let cloud = CloudSecrets::new(Arc::clone(state.secrets()));
         for secret in CLOUD_SECRETS {
@@ -83,7 +88,7 @@ impl Known {
                 Err(_) => return Err(RedactionError::Unreadable(name)),
             }
         }
-        for (name, secret) in names(state, session, mentioned)? {
+        for (name, secret) in names(state, session, mentioned, &remotes)? {
             // The store's error is left out: it is about the store, but it is not ours to vouch for.
             match state.secrets().load(&secret) {
                 Ok(value) => known.add_stored(&name, value.as_deref()),
@@ -93,7 +98,7 @@ impl Known {
         Ok(known)
     }
 
-    /// Every spelling of a known value to look for in text.
+    /// Every spelling of a known value to look for in text, besides the URL-encoded ones.
     pub(super) fn forms(&self) -> impl Iterator<Item = &str> {
         self.forms.iter().map(String::as_str)
     }
@@ -155,13 +160,14 @@ impl Known {
         self.values.insert(value.to_string());
     }
 
-    /// The connection token in the daemon's endpoint file.
-    fn add_endpoint(&mut self, state: &DaemonState) -> Result<(), RedactionError> {
-        if let Some(endpoint) = read_json(state.paths().daemon_endpoint_file())? {
+    /// The connection token in an endpoint file: this daemon's, or a remote one's record.
+    fn add_endpoint(&mut self, file: PathBuf) -> Result<(), RedactionError> {
+        let name = file_name(&file);
+        if let Some(endpoint) = read_json(file)? {
             let mut fields = Vec::new();
             secret_fields(&endpoint, false, &mut fields);
             for field in fields {
-                self.add("daemon.json", field);
+                self.add(&name, field);
             }
         }
         Ok(())
@@ -178,12 +184,35 @@ impl Known {
     }
 }
 
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// The records of the remote daemons `imperium remote` connects to (`<data>/remotes/*.json`).
+fn remote_records(state: &DaemonState) -> Result<Vec<PathBuf>, RedactionError> {
+    let unreadable = |_| RedactionError::Unreadable("the folder of recorded remotes".into());
+    let entries = match std::fs::read_dir(state.data_dir().join("remotes")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unreadable(error)),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(unreadable)?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            records.push(path);
+        }
+    }
+    Ok(records)
+}
+
 /// A JSON file of the daemon's; `None` when there is none.
 fn read_json(path: PathBuf) -> Result<Option<Value>, RedactionError> {
-    let unreadable = || {
-        let name = path.file_name().unwrap_or_default();
-        RedactionError::Unreadable(name.to_string_lossy().into_owned())
-    };
+    let unreadable = || RedactionError::Unreadable(file_name(&path));
     match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -198,8 +227,17 @@ fn names(
     state: &DaemonState,
     session: &str,
     mentioned: &BTreeSet<String>,
+    remotes: &[PathBuf],
 ) -> Result<BTreeMap<String, SecretName>, RedactionError> {
     let mut names: BTreeSet<String> = FIXED_NAMES.map(str::to_string).into();
+    // A remote reached over TLS keeps its token here and not in its record, which alone names it
+    // (`token_secret` in the CLI's `remote/tls.rs`).
+    names.extend(
+        remotes
+            .iter()
+            .filter_map(|record| record.file_stem()?.to_str())
+            .map(|remote| format!("remote.{remote}.token")),
+    );
     let mut servers = mentioned.clone();
     let mut plugin_dirs = vec![state.config_dir().join("plugins")];
 
@@ -263,7 +301,7 @@ fn names(
 }
 
 /// The servers a project's `.mcp.json` names, whether or not the project is trusted now.
-fn project_servers(file: &std::path::Path) -> Vec<String> {
+fn project_servers(file: &Path) -> Vec<String> {
     let document: Option<Value> = std::fs::read(file)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -335,39 +373,18 @@ fn secret_fields<'a>(value: &'a Value, within: bool, found: &mut Vec<&'a str>) {
     }
 }
 
-/// `value` as a tool may print it: as written, inside JSON, URL-encoded, and in base64 and
-/// base64url with and without padding.
+/// `value` as a tool may print it: as written, inside JSON, and in base64 and base64url with and
+/// without padding.
 fn spellings(value: &str) -> BTreeSet<String> {
     let escaped = Value::String(value.to_string()).to_string();
-    let percent = imperium_cloud_client::oauth::percent_encode(value);
-    let form = percent.replace("%20", "+");
-    let lower = |encoded: &str| -> String {
-        // Only the escapes' digits: `%2F` and `%2f` are one byte.
-        let mut out = String::with_capacity(encoded.len());
-        let mut escape = 0;
-        for c in encoded.chars() {
-            escape = if c == '%' { 2 } else { escape };
-            if c != '%' && escape > 0 {
-                out.push(c.to_ascii_lowercase());
-                escape -= 1;
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    };
-    let mut forms = BTreeSet::from([
+    BTreeSet::from([
         value.to_string(),
         escaped[1..escaped.len() - 1].to_string(),
-        lower(&percent),
-        lower(&form),
         STANDARD.encode(value),
         URL_SAFE.encode(value),
         STANDARD_NO_PAD.encode(value),
         URL_SAFE_NO_PAD.encode(value),
-    ]);
-    forms.extend([percent, form]);
-    forms
+    ])
 }
 
 /// The lowercase hexadecimal SHA-256 of `text`, as a paired phone's token is stored.

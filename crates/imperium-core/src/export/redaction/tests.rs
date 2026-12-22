@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use imperium_cloud_client::oauth::percent_encode;
 use imperium_config::{Config, Layer, MemorySecrets, Paths, SecretStore};
 use serde_json::json;
 
@@ -32,6 +33,8 @@ fn state(home: &Path) -> Arc<DaemonState> {
     // A sign-in of a server no configuration names any more.
     let access = "mcp.gone_by.oauth.access".parse().unwrap();
     secrets.store(&access, "heronmarshlagoon").unwrap();
+    let refresh = "mcp.gone_by.oauth.refresh".parse().unwrap();
+    secrets.store(&refresh, "otter den=river!").unwrap();
     DaemonState::with_secrets(Paths::under(home), settings, None, Arc::new(secrets))
 }
 
@@ -134,6 +137,33 @@ fn secrets_are_redacted_known_or_only_shaped_like_one() {
     );
 }
 
+/// Encoders leave different characters as they are, and an address may be inside another one.
+#[test]
+fn a_known_value_is_found_however_it_is_url_encoded() {
+    use base64::Engine as _;
+    let address = "https://x.example/zebra/quartz%2B7%3Fmeadow";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(address);
+    World::new().check(
+        RedactionClass::Secret,
+        &[
+            // Python's `quote`, JavaScript's `encodeURI`, and every character escaped.
+            ("x=zebra/quartz%2B7%3Fmeadow&y=1", "x=[redacted]&y=1"),
+            ("zebra/quartz+7%3Fmeadow, then", "[redacted], then"),
+            ("%7a%65bra%2fquartz%2b7%3fmeadow", "[redacted]"),
+            ("to=zebra%252Fquartz%252B7%253Fmeadow", "to=[redacted]"),
+            // A form's spaces, with and without another escape.
+            ("q=otter+den%3Driver!&r=1", "q=[redacted]&r=1"),
+            ("q=otter+den=river!", "q=[redacted]"),
+            (
+                "caf%C3%A9 %zz %FF zebra%2Fquartz%2B7%3Fmeadow.",
+                "caf%C3%A9 %zz %FF [redacted].",
+            ),
+            (encoded.as_str(), "[redacted]"),
+            ("100%25 sure, 1+1%3D2", "100%25 sure, 1+1%3D2"),
+        ],
+    );
+}
+
 #[test]
 fn credentials_sent_to_a_server_are_redacted() {
     World::new().check(
@@ -187,6 +217,10 @@ fn this_computers_folders_are_redacted_however_they_are_spelled() {
             (
                 format!("{}x", home()).as_str(),
                 format!("{}x", home()).as_str(),
+            ),
+            (
+                format!("dir={}%2Fnotes", percent_encode(home())).as_str(),
+                "dir=~%2Fnotes",
             ),
         ],
     );

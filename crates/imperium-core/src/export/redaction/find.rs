@@ -10,6 +10,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use imperium_api::secrets::{self, Certainty};
 use imperium_protocol::methods::{RedactionClass, RedactionStrength};
 
+use super::encoding::{form_decoded, percent_decoded};
 use super::known::Known;
 
 /// What replaces a secret or a credential.
@@ -17,6 +18,10 @@ pub(super) const MASK: &str = "[redacted]";
 
 /// The shortest base64 run whose decoded text can hold a known value (8 bytes).
 const SHORTEST_RUN: usize = 11;
+
+/// How many times over a text may be URL-encoded, as an address inside an address is, and still be
+/// read.
+const URL_LAYERS: usize = 3;
 
 /// Base64 as tools print it: padded or not, and cut wherever the run around it began.
 const LENIENT: GeneralPurpose = GeneralPurpose::new(
@@ -125,7 +130,7 @@ fn folder_spellings(folder: &str) -> Vec<String> {
     }
     let lower = folder.to_ascii_lowercase();
     let drive = matches!(lower.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
-    let mut spellings = if drive {
+    if drive {
         let slashes = lower.replace('\\', "/");
         let backslashes = lower.replace('/', "\\");
         let mounted = format!("/{}{}", &slashes[..1], &slashes[2..]);
@@ -138,14 +143,7 @@ fn folder_spellings(folder: &str) -> Vec<String> {
         ]
     } else {
         vec![lower]
-    };
-    let encoded: Vec<String> = spellings
-        .iter()
-        .filter(|spelling| spelling.contains(' '))
-        .map(|spelling| spelling.replace(' ', "%20"))
-        .collect();
-    spellings.extend(encoded);
-    spellings
+    }
 }
 
 /// Finds what to redact in one text after another, for one call.
@@ -161,7 +159,11 @@ impl Finder<'_> {
     pub(super) fn hits(&self, text: &str, field: Field) -> Vec<Hit> {
         let mut hits = Vec::new();
         let lower = text.to_ascii_lowercase();
-        self.known_values(text, &mut hits);
+        let certain = |text: &str, hits: &mut Vec<Hit>| {
+            self.known_values(text, hits);
+            self.folders(&text.to_ascii_lowercase(), hits);
+        };
+        find_url_encoded(text, URL_LAYERS, &certain, &mut hits);
         for finding in secrets::find(text) {
             let strength = match finding.certainty {
                 Certainty::Certain => RedactionStrength::Certain,
@@ -170,7 +172,6 @@ impl Finder<'_> {
             };
             hits.push(secret(finding.span, strength, finding.what));
         }
-        self.folders(&lower, &mut hits);
         if field == Field::Text {
             url_credentials(text, &mut hits);
             authorization(text, &lower, &mut hits);
@@ -239,8 +240,17 @@ impl Finder<'_> {
             let whole = aligned.len() - usize::from(aligned.len() % 4 == 1);
             LENIENT
                 .decode(&aligned[..whole])
-                .is_ok_and(|bytes| self.known.is_in(&String::from_utf8_lossy(&bytes)))
+                .is_ok_and(|bytes| self.holds_known(&String::from_utf8_lossy(&bytes)))
         })
+    }
+
+    /// Whether `text` holds a known value, as written or URL-encoded.
+    fn holds_known(&self, text: &str) -> bool {
+        self.known.is_in(text)
+            || [percent_decoded(text), form_decoded(text)]
+                .iter()
+                .flatten()
+                .any(|decoded| self.known.is_in(&decoded.text))
     }
 
     fn folders(&self, lower: &str, hits: &mut Vec<Hit>) {
@@ -280,6 +290,30 @@ impl Finder<'_> {
                     .map(|span| personal(span, marker, what)),
             );
         }
+    }
+}
+
+/// Adds what `find` finds in `text`, and in what `text` says once it is URL-decoded up to `layers`
+/// times.
+fn find_url_encoded(
+    text: &str,
+    layers: usize,
+    find: &dyn Fn(&str, &mut Vec<Hit>),
+    hits: &mut Vec<Hit>,
+) {
+    find(text, hits);
+    let Some(below) = layers.checked_sub(1) else {
+        return;
+    };
+    // A `+` is a space only in the innermost text, so that reading is not decoded further.
+    for (decoded, below) in [(percent_decoded(text), below), (form_decoded(text), 0)] {
+        let Some(decoded) = decoded else { continue };
+        let mut inner = Vec::new();
+        find_url_encoded(&decoded.text, below, find, &mut inner);
+        hits.extend(inner.into_iter().map(|hit| Hit {
+            span: decoded.source(&hit.span),
+            ..hit
+        }));
     }
 }
 
