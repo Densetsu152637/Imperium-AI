@@ -154,10 +154,9 @@ fn stop(mut child: Child) {
         .spawn(move || child.wait());
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
-    #![cfg(unix)]
-
     use super::*;
     use std::path::Path;
 
