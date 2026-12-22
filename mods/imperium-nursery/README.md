@@ -15,6 +15,7 @@ permissions are:
 | Permission     | Why |
 |----------------|-----|
 | `sessions:read`| Session snapshots and the raw session events that drive the pets. |
+| `sessions:select` | Showing a pet's session in the app's session panel when you double-click it or press Enter on it (it reads nothing; the app allows one switch per press). |
 | `pets:read`    | The installed pets and their animation strips. |
 | `storage`      | Your settings, your pet and the extra pets. |
 
@@ -44,7 +45,7 @@ transcript text.
     and fidget, fall asleep after a minute, and play `petted` when clicked. Who is there is
     kept across restarts (the `residents` storage key, as in the former My nursery).
 
-Clicking a pet pats it. Press and drag to pick a pet up and carry it anywhere in the room (it stays inside the walls; releasing drops it there and it roams on from that spot); mouse, touch and pen all work. Every pet is also a focusable button, so the keyboard works too: the arrow keys nudge it (shift for a bigger step).
+Clicking a pet pats it. **Double-click a pet** (or focus it and press **Enter**) to show its session in the app's session panel: a session's pet and its subagents' pets open that session, your pet opens the session it follows, and an extra pet (no session) does nothing. It works from a detached or pinned panel too: the main window switches and comes forward. A double-click that ends a drag does not open, and a session that has gone away is ignored. Enter opens rather than pats; Space still pats. Press and drag to pick a pet up and carry it anywhere in the room (it stays inside the walls; releasing drops it there and it roams on from that spot); mouse, touch and pen all work. Every pet is also a focusable button, so the keyboard works too: the arrow keys nudge it (shift for a bigger step).
 
 ## One shared room
 

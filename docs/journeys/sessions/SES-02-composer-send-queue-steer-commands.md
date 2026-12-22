@@ -28,6 +28,7 @@ Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 1 | Offline | Send disabled, tooltip "Imperium Core is not connected" |
 | 1 | Send fails | Draft and attachment chips are restored; failure toast |
+| 1-8 | Another session is shown before sending | The unsent message and chips stay with their session and are there on return |
 | 1 | Settings "Send with" = Ctrl+Enter | Enter inserts newline; Ctrl+Enter sends; placeholder follows (suspected S-03: send button tooltip still says "(Enter)") |
 | 3 | Session stopped | Message waits in the queue; banner "Stopped..." |
 | 3 | Session archived | Composer hidden; note "This session is archived" with Unarchive |

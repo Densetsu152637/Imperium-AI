@@ -14,7 +14,7 @@ use imperium_protocol::methods::{
 use crate::rpc::{block_on, connect};
 
 /// What each permission lets the mod's frame ask the app for.
-const PERMISSIONS: [(&str, &str); 4] = [
+const PERMISSIONS: [(&str, &str); 5] = [
     (
         "telemetry:read",
         "receive telemetry events (calls, tokens, cost)",
@@ -22,6 +22,10 @@ const PERMISSIONS: [(&str, &str); 4] = [
     (
         "sessions:read",
         "read your sessions, their agents and raw events",
+    ),
+    (
+        "sessions:select",
+        "switch the session the app shows and bring its window forward (it cannot read or send anything)",
     ),
     (
         "pets:read",
@@ -513,7 +517,13 @@ mod tests {
 
     #[test]
     fn every_permission_the_daemon_accepts_is_described() {
-        for permission in ["telemetry:read", "sessions:read", "pets:read", "storage"] {
+        for permission in [
+            "telemetry:read",
+            "sessions:read",
+            "sessions:select",
+            "pets:read",
+            "storage",
+        ] {
             assert_ne!(describe(permission), "(unknown to this version)");
         }
     }

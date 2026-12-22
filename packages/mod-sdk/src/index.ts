@@ -121,7 +121,7 @@ export type Behaviours = {
   readonly shots: readonly string[];
 };
 
-export type Permission = "telemetry:read" | "sessions:read" | "pets:read" | "storage";
+export type Permission = "telemetry:read" | "sessions:read" | "sessions:select" | "pets:read" | "storage";
 
 export type PanelContribution = { id: string; title: string; slot?: string };
 
@@ -148,6 +148,13 @@ export type ModContext = {
     selected(): Promise<string | null>;
     /** Called with the sessions and the selection whenever either changes. */
     onChange(listener: (sessions: SessionSnapshot[], selected: string | null) => void): void;
+    /**
+     * Shows session `sessionId` in the app's main session panel (`sessions:select`; it also
+     * switches from a panel in a window of its own). Resolves true when the app switched, false
+     * for a session that is not listed, or without a press of the user's inside this mod to answer
+     * (one switch per press); nothing changes then. Rejects without the permission.
+     */
+    select(sessionId: string): Promise<boolean>;
   };
   pets: {
     /** Every installed pet, whether or not the daemon's own pet is on. */
