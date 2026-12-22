@@ -25,7 +25,6 @@ export type SessionControlParams = { session_id: string,
  * same switch seen as a mode; added in 0.120).
  */
 action: "set_resume_policy" | "resume_now" | "watch" | "unwatch" | "set_model" | "set_effort" | "set_permission_mode" | "compact" | "set_pinned" | "rename" | "archive" | "unarchive" | "stop" | "resume" | "set_harness" | "release_on_idle" | "set_mode", resume_policy: ResumePolicy | null, repo: string | null, pull_request: number | null, 
-
 /**
  * For `set_model`: a model table id or an `<endpoint>:<model>` spec.
  */
