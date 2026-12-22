@@ -32,7 +32,7 @@ into a `web_search` query, and so to the search provider; a `web_fetch` to an al
 carry data in its URL the same way. Domain rules limit where fetches go, not what queries say.
 This applies to every agent with the web tools, including [knowledge-agent](21-knowledge-agents.md)
 forks, which may use the web by the user's decision. Mitigations available today: turn search
-off (`web.search = "none"`), a [permission profile](#agent-permission-profiles-implemented) with
+off (`web.search = "none"` and no `web.search_fallback`), a [permission profile](#agent-permission-profiles-implemented) with
 local files only, or an ask rule on `web_search`; query screening is not built.
 
 ### Blocked pages and search fallbacks (implemented)
