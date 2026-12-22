@@ -2274,6 +2274,44 @@ async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
     }
 }
 
+/// A run that names only a folder takes the environment that has it: a remote one is refused all
+/// the same. The folder is under Cargo's scratch folder, on the drive the tests run from, so that
+/// its path without the drive names it too.
+#[tokio::test]
+async fn a_folder_of_a_remote_environment_is_refused_before_it_is_copied() {
+    let daemon = Daemon::start("").await;
+    let mut client = daemon.client().await;
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let written = folder.path().to_str().unwrap().replace('\\', "/");
+    let posix = written
+        .split_once(':')
+        .map_or(written.as_str(), |(_, rest)| rest);
+    client
+        .call::<EnvironmentCreate>(EnvironmentCreateParams {
+            name: "Box".into(),
+            folders: vec![posix.into()],
+            runtime: Some(EnvironmentRuntime::Ssh {
+                host: "me@box".into(),
+            }),
+            ..EnvironmentCreateParams::default()
+        })
+        .await
+        .unwrap();
+    let params = eval_params(folder.path());
+    match client.call::<SessionEvalCreate>(params).await.unwrap_err() {
+        imperium_cli::client::ClientError::Rpc(error) => {
+            assert!(
+                error
+                    .message
+                    .contains("an evaluation session starts no process on this machine"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("expected an RPC error, got {other:?}"),
+    }
+}
+
 // ---- Ratio harnesses ----
 
 /// The user's configuration that lets a run take a Ratio harness.
