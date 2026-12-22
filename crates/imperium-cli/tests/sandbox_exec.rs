@@ -82,8 +82,8 @@ fn without_bubblewrap_it_exits_125_and_says_why() {
     let scratch = Scratch::new();
     let ws = scratch.path("ws");
     fs::create_dir_all(&ws).unwrap();
-    // bubblewrap's system paths come before `PATH`, so the seam names a program that is not
-    // there.
+    // bubblewrap is looked for at its system paths, whatever `PATH` is, so the seam names a
+    // program that is not there.
     let out = scratch.imperium_with(
         &ws,
         "/nonexistent-dir",
@@ -211,6 +211,28 @@ fn status_names_the_bubblewrap_it_uses() {
     let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let program = status["program"].as_str().unwrap_or_default();
     assert!(program.ends_with("/bwrap"), "{status}");
+}
+
+/// A `bwrap` in a folder on `PATH` is never the one used, whether or not one is installed.
+#[test]
+fn a_bubblewrap_on_path_is_not_found() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new();
+    let tools = scratch.path("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let planted = tools.join("bwrap");
+    fs::write(&planted, "#!/bin/sh\necho 'bubblewrap 0.9.0'\n").unwrap();
+    fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = scratch.imperium(
+        &scratch.path("home"),
+        tools.to_str().unwrap(),
+        &["sandbox", "status", "--json"],
+    );
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    match status["program"].as_str() {
+        Some(program) => assert!(!program.starts_with(tools.to_str().unwrap()), "{status}"),
+        None => assert_eq!(status["reason"], "bubblewrap missing", "{status}"),
+    }
 }
 
 #[test]

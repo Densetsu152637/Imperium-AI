@@ -31,6 +31,7 @@ mod error;
 mod exec;
 mod extract;
 mod fsx;
+mod host_program;
 mod linux;
 mod manifest;
 mod names;
@@ -53,7 +54,10 @@ pub use extract::{
     ApplyOptions, ApplyReport, Change, ChangeStatus, Conflict, ExtractOptions, Extraction,
     MAX_FILE_BYTES, Refusal, RefusalReason, apply, check_final_path, diff, extract, refuse_reason,
 };
-pub use linux::{BWRAP_ENV, BWRAP_FIXED_PATHS, Bubblewrap, BubblewrapVersion};
+pub use host_program::{
+    BWRAP_FIXED_PATHS, PROBE_TIME_LIMIT, bubblewrap_program, output_within, trusted_program,
+};
+pub use linux::{BWRAP_ENV, Bubblewrap, BubblewrapVersion};
 pub use manifest::{Manifest, ManifestEntry};
 pub use names::HostRules;
 pub use paths::{HostPaths, check_read_grant, check_workspace};
