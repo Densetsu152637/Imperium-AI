@@ -13,6 +13,7 @@ use imperium_protocol::methods::{
 
 use std::collections::BTreeMap;
 
+use super::create::EarlyHarness;
 use super::*;
 use crate::harnesses::{Choice, Selection};
 
@@ -117,10 +118,74 @@ impl DaemonState {
     /// The harness code mode runs: the user's own `harness.select` when it names a Ratio
     /// harness, else [`DEFAULT_WORK_HARNESS`].
     pub(crate) fn code_harness_spec(&self) -> String {
-        match &self.settings().harness.select {
-            Some(spec) if !spec.trim().is_empty() && spec.trim() != "native" => spec.clone(),
-            _ => DEFAULT_WORK_HARNESS.to_owned(),
-        }
+        self.selected_harness_spec()
+            .unwrap_or_else(|| DEFAULT_WORK_HARNESS.to_owned())
+    }
+
+    /// The user's own `harness.select`, when it names anything but the native loop.
+    fn selected_harness_spec(&self) -> Option<String> {
+        self.settings()
+            .harness
+            .select
+            .as_deref()
+            .map(str::trim)
+            .filter(|spec| !spec.is_empty() && *spec != "native")
+            .map(str::to_owned)
+    }
+
+    /// The agent profile the user's `harness.select` names, whether or not its harness can run:
+    /// its tools and instructions hold in every mode.
+    pub(super) fn selected_profile(&self) -> Option<imperium_extensions::AgentDef> {
+        let spec = self.selected_harness_spec()?;
+        crate::harnesses::named_profile(&spec, &self.harness_profiles()).cloned()
+    }
+
+    /// What a new session in chat mode takes from the user's `harness.select`: the native loop
+    /// with the selected profile's model, tools and instructions, so the mode never drops what
+    /// the profile narrows. `None`: nothing is selected, or a package, which carries none.
+    ///
+    /// `instead_of_code`: the environment's default is code and it cannot run, so the refusal of
+    /// the selection is told. A bare name that resolves to nothing is told in any case, since it
+    /// may name a profile that is gone and whose limits are unknown.
+    pub(super) fn chat_harness(
+        &self,
+        settings: &imperium_config::Settings,
+        project: Option<&Path>,
+        environment_id: Option<&str>,
+        instead_of_code: bool,
+    ) -> Option<EarlyHarness> {
+        let spec = self.selected_harness_spec()?;
+        let refusal = || {
+            self.select_harness(&spec, settings, project, environment_id)
+                .err()
+        };
+        let Some(profile) = self.selected_profile() else {
+            if !instead_of_code && !crate::harnesses::is_bare(&spec) {
+                return None;
+            }
+            let choice = Err(refusal()?);
+            return Some(EarlyHarness::new(spec, choice));
+        };
+        let native = matches!(profile.harness.as_deref(), None | Some("native"));
+        let notice = instead_of_code.then(refusal).flatten().map(|error| {
+            format!(
+                "{error}; this session runs the native loop with the tools and instructions of \
+                 the profile {}",
+                profile.name
+            )
+        });
+        let choice = Choice::Native {
+            // The loop is the profile's own choice only when it names the native one.
+            profile: native.then(|| profile.name.clone()),
+            agent: Some(Box::new(profile)),
+        };
+        // A Ratio-backed profile is recorded as `native`, so a resume stays in chat; what the
+        // profile narrows is recorded apart ([`ROOT_PROFILE_KEY`]).
+        let recorded = if native { spec } else { "native".to_owned() };
+        Some(EarlyHarness {
+            notice,
+            ..EarlyHarness::new(recorded, Ok(choice))
+        })
     }
 
     /// The mode a new session starts in when nothing names one (D-mode, decided by the owner):

@@ -700,10 +700,13 @@ impl Connection {
         // answer in it is the user's own, so anyone may start one. A session in an environment
         // whose own permissions allow more (path grants, allow rules) is the user's own call: an
         // agent's command starting one would run under rules wider than its own. The request
-        // itself names no mode or profile (unknown fields are ignored).
+        // itself names no permission mode or profile (unknown fields are ignored).
         // A harness other than the native loop is the user's own choice (RatioHost D8): an
         // agent's command, a mod's page, a paired phone or the MCP bridge cannot pick the loop
-        // a session runs.
+        // a session runs. Its mode is the same choice, so it has the rule `set_mode` has.
+        if params.mode.is_some() {
+            self.user_only("select a session's mode")?;
+        }
         if params
             .harness
             .as_deref()

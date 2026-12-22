@@ -1,13 +1,28 @@
 use super::*;
 use imperium_protocol::methods::SessionMode;
 
-/// A session's harness request as [`DaemonState::early_harness`] answers it: the spec, the hash
-/// a recorded selection pinned, and what selecting it gave.
-pub(super) type EarlyHarness = (
-    String,
-    Option<String>,
-    Result<crate::harnesses::Choice, String>,
-);
+/// A session's harness request as [`DaemonState::early_harness`] answers it.
+pub(super) struct EarlyHarness {
+    /// What is recorded as the session's selection.
+    pub spec: String,
+    /// The hash a recorded selection pinned.
+    pub pinned_hash: Option<String>,
+    /// What selecting it gave.
+    pub choice: Result<crate::harnesses::Choice, String>,
+    /// What to tell the user about a choice that stands in for another.
+    pub notice: Option<String>,
+}
+
+impl EarlyHarness {
+    pub fn new(spec: String, choice: Result<crate::harnesses::Choice, String>) -> EarlyHarness {
+        EarlyHarness {
+            spec,
+            pinned_hash: None,
+            choice,
+            notice: None,
+        }
+    }
+}
 
 impl DaemonState {
     /// The workspace for a session in `project_dir` (plus `folders`) under `runtime`, with the
@@ -482,7 +497,7 @@ impl DaemonState {
         };
         let profile_agent = early_harness
             .as_ref()
-            .and_then(|early| early.2.as_ref().ok())
+            .and_then(|early| early.choice.as_ref().ok())
             .and_then(crate::harnesses::Choice::agent)
             .cloned();
         // A resumed session keeps the tools and instructions of the profile it started with,
@@ -490,7 +505,7 @@ impl DaemonState {
         // selects, never widens it.
         let resumed_profile = match options.resume_id.as_deref() {
             Some(id) if options.eval.is_none() => self
-                .resumed_root_profile(id, early_harness.as_ref().map(|early| &early.2))
+                .resumed_root_profile(id, early_harness.as_ref().map(|early| &early.choice))
                 .map_err(CreateError::Harness)?,
             _ => None,
         };
@@ -1017,6 +1032,11 @@ impl DaemonState {
                             settings.ratio.enabled,
                         )
                     });
+                    // The environment defaults to code: when that cannot run, the run keeps the
+                    // tools and instructions of the profile code mode would have used.
+                    let code_by_default = named.or(options.mode).is_none()
+                        && Self::default_mode(options.environment_id.as_deref(), true)
+                            == SessionMode::Code;
                     if mode == SessionMode::Code && eval.preview_harness.is_none() && !eval.preview
                     {
                         let spec = self.code_harness_spec();
@@ -1039,6 +1059,7 @@ impl DaemonState {
                                     "The default mode for this run is code, but its harness \
                                      {spec} cannot run, so it runs in chat mode: {error}"
                                 ));
+                                profile_agent = self.selected_profile();
                                 None
                             }
                             Err(error) => return Err(error),
@@ -1062,6 +1083,8 @@ impl DaemonState {
                             })?
                             .agent()
                             .cloned();
+                        } else if code_by_default && !eval.preview {
+                            profile_agent = self.selected_profile();
                         }
                         None
                     }
@@ -1580,18 +1603,21 @@ impl DaemonState {
             && options.launcher.is_none();
         let (spec, pinned_hash) = match (&options.harness, options.mode, recorded) {
             (Some(spec), _, _) => (spec.clone(), None),
-            // Chat is the native loop: nothing to select or pin.
-            (None, Some(SessionMode::Chat), _) => return Ok(None),
+            // Chat is the native loop, still under the selected profile's limits. A resumed
+            // session keeps the ones it recorded.
+            (None, Some(SessionMode::Chat), _) => {
+                return Ok(options
+                    .resume_id
+                    .is_none()
+                    .then(|| self.chat_harness(settings, project, environment_id, false))
+                    .flatten());
+            }
             (None, Some(SessionMode::Code), _) => (self.code_harness_spec(), None),
             (None, None, Some((spec, hash))) => (spec, hash),
             // The default mode of the environment: code is `harness.select`, which is the
             // user's own setting, never an environment's.
             (None, None, None) if attended_start => {
-                match Self::default_mode(options.environment_id.as_deref(), settings.ratio.enabled)
-                {
-                    SessionMode::Chat => return Ok(None),
-                    SessionMode::Code => (self.code_harness_spec(), None),
-                }
+                return Ok(self.default_harness(options, settings, project, environment_id));
             }
             (None, None, None) => return Ok(None),
         };
@@ -1615,7 +1641,39 @@ impl DaemonState {
                 )));
             }
         }
-        Ok(Some((spec, pinned_hash, choice)))
+        Ok(Some(EarlyHarness {
+            pinned_hash,
+            ..EarlyHarness::new(spec, choice)
+        }))
+    }
+
+    /// What a session a person starts runs when nothing names a mode or a harness: the
+    /// environment's default mode. Code that cannot run (Ratio is off, or the selection does not
+    /// resolve) falls back to chat, which keeps the selected profile's tools and instructions.
+    fn default_harness(
+        &self,
+        options: &SessionOptions,
+        settings: &imperium_config::Settings,
+        project: Option<&Path>,
+        environment_id: Option<&str>,
+    ) -> Option<EarlyHarness> {
+        let mode =
+            |ratio_enabled| Self::default_mode(options.environment_id.as_deref(), ratio_enabled);
+        let instead_of_code = mode(true) == SessionMode::Code;
+        let chat = || self.chat_harness(settings, project, environment_id, instead_of_code);
+        match mode(settings.ratio.enabled) {
+            SessionMode::Chat => chat(),
+            SessionMode::Code => {
+                let spec = self.code_harness_spec();
+                let choice = self.select_harness(&spec, settings, project, environment_id);
+                if choice.is_err()
+                    && let Some(fallback) = chat()
+                {
+                    return Some(fallback);
+                }
+                Some(EarlyHarness::new(spec, choice))
+            }
+        }
     }
 
     /// Whether the caller named the session's harness or mode, so a selection that does not
@@ -1649,9 +1707,16 @@ impl DaemonState {
         CreateError,
     > {
         use crate::harnesses::Choice;
-        let Some((spec, pinned_hash, choice)) = early else {
+        let Some(EarlyHarness {
+            spec,
+            pinned_hash,
+            choice,
+            notice,
+        }) = early
+        else {
             return Ok(None);
         };
+        notices.extend(notice);
         let choice = match choice {
             Ok(choice) => choice,
             // A resumed session or the default selection that no longer resolves runs the

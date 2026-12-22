@@ -1728,10 +1728,19 @@ resolve is refused. Interactive sessions a person starts take the default (resum
 recorded mode; background, persistent, launcher-made and scheduled ones keep running the native
 loop unless a mode is named), and `harness.select` no longer picks the harness of a Home session.
 
+**A selected profile narrows in every mode.** When `harness.select` names an
+[agent profile](#ratio-harness-selection-implemented), a new chat session (Home's default, `mode:
+"chat"`, or the fallback from code) runs the native loop with that profile's `model`, `tools` and
+body, recorded as `root_profile`. So an environment that turns Ratio off, or a package that no
+longer resolves, changes the loop and never the profile's limits; a fallback from code also says so
+in a notice. A selected name that no longer resolves to anything runs the native loop with a
+notice. Naming `harness: native` explicitly starts a session without the profile.
+
 **Choosing and switching.** `session.create` `mode`; `imperium chat --mode chat|code`; for a
 resumed session, the mode it recorded (each harness record in the session's meta carries the mode
-it was made in). A mode named with a harness must agree with it. `session.control` `set_mode`
-(the user's own call, like `set_harness`), `/mode chat|code` in `imperium chat` (the permission
+it was made in). A mode named with a harness must agree with it. Naming a mode, in `session.create`
+or through `session.control` `set_mode`, is the user's own call, like `set_harness` (`-32005` to any
+other caller). `set_mode`, `/mode chat|code` in `imperium chat` (the permission
 modes keep `/mode <ask|default|...>`; the values never overlap), and the mode control in the
 desktop session footer all switch at the next turn and are refused while a turn runs (`-32006`);
 switching to the mode a session is in changes nothing. `SessionSummary.mode`, the control's
@@ -1742,7 +1751,8 @@ whatever `ratio.enabled` says. A run is in code only when it says so: `--mode co
 `--harness` or else the code harness, and `--harness` alone is code. `--mode chat` is the native
 loop (it takes no `--harness`). A run that names no mode and whose default cannot resolve (an
 environment that defaults to code, with a harness that cannot run) falls back to chat with a
-notice; `--mode code` that cannot run is refused. The result's `harness` reports which ran
+notice, keeping the `tools` and body of the profile `harness.select` names; `--mode code` that cannot
+run is refused. A run in chat for any other reason does not read `harness.select`. The result's `harness` reports which ran
 (`native` is chat); the result gains no key. Scored baselines state `--mode` so a default can
 never change them. A daemon older than protocol 0.117 would drop `--mode` unread, so `imperium
 run --mode` and `imperium chat --mode` refuse it.

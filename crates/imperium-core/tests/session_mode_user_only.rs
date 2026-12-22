@@ -1,5 +1,6 @@
-//! `session.control` `set_mode` is the user's own choice, like `set_harness`: a caller that is
-//! not the user (an agent's command, a mod, a paired phone) is refused. This runs alone in its
+//! A session's mode is the user's own choice, like its harness, through `session.control`
+//! `set_mode` and `session.create` `mode` alike: a caller that is not the user (an agent's
+//! command, a mod, a paired phone) is refused. This runs alone in its
 //! binary because the test switch that treats every caller as the user is process-wide.
 
 use std::sync::Arc;
@@ -23,7 +24,7 @@ async fn call(connection: &mut Connection, method: &str, params: Value) -> Resul
 }
 
 #[tokio::test]
-async fn set_mode_is_for_the_user_alone() {
+async fn a_sessions_mode_is_for_the_user_alone() {
     let home = tempfile::tempdir().unwrap();
     let paths = imperium_config::Paths::under(home.path());
     std::fs::create_dir_all(paths.user_config_file().parent().unwrap()).unwrap();
@@ -69,4 +70,20 @@ async fn set_mode_is_for_the_user_alone() {
         .await
         .unwrap();
     assert_eq!(listed["sessions"][0]["mode"], "chat");
+
+    // Naming a mode for a new session has the same rule, whichever mode it is, and makes nothing.
+    for mode in ["code", "chat"] {
+        let refused = call(&mut connection, "session.create", json!({"mode": mode}))
+            .await
+            .expect_err("not the user");
+        assert!(refused.contains("select a session's mode"), "{refused}");
+    }
+    let listed = call(&mut connection, "session.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    // A session that names none stays open to them.
+    call(&mut connection, "session.create", json!({}))
+        .await
+        .expect("a plain session starts");
 }
