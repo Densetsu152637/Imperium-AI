@@ -1,0 +1,13 @@
+{
+  "1": [
+    {"phase":"Inspect","label":"inspect","profile":"doctrine:validator","tier":1,"isolation":null,"schema":"ae6cf9be432f","promptHash":"3eaaeaa33c4cdc02"}
+  ],
+  "2": [
+    {"phase":"Inspect","label":"inspect","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"ae6cf9be432f","promptHash":"3eaaeaa33c4cdc02"},
+    {"phase":"Debug","label":"debug","profile":"doctrine:debugger","tier":2,"isolation":null,"schema":"9fa3fc169260","promptHash":"8d92cd09d6797b4f"}
+  ],
+  "3": [
+    {"phase":"Inspect","label":"inspect","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"ae6cf9be432f","promptHash":"3eaaeaa33c4cdc02"},
+    {"phase":"Debug","label":"debug","profile":"doctrine:debugger","tier":3,"isolation":null,"schema":"9fa3fc169260","promptHash":"8d92cd09d6797b4f"}
+  ]
+}

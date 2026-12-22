@@ -45,6 +45,10 @@
 //!   `worktrees.remove`, `worktrees.merge`, `worktrees.sync`), and Settings → Worktrees' report
 //!   of where worktrees go with its move of the deprecated folder setting into `[worktrees]`
 //!   (`worktrees.location`, which rewrites the user's `config.toml`);
+//! - what else the daemon keeps for the user (the webview's `GATED_METHODS`): an environment's
+//!   folders, its deletion and its agents', plugins and marketplaces, downloading, testing,
+//!   benchmarking and unloading models, an agent's review, attaching a plain path, archiving,
+//!   rewinding files, rejecting a hunk and acknowledging a pull request's untrusted text;
 //! - `config.set` of every setting that is not one an agent may set ([`AGENT_SETTABLE`]): the
 //!   phone, API, terminal and runtime settings, the ones that widen what agents may do, where
 //!   files are kept, which model runs, and any setting added later, and of no other key.
@@ -59,7 +63,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 58] = [
+const METHODS: [&str; 76] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -118,12 +122,31 @@ const METHODS: [&str; 58] = [
     "worktrees.merge",
     "worktrees.sync",
     "worktrees.location",
+    "environments.add_folder",
+    "environments.remove_folder",
+    "environments.delete",
+    "environments.agent_delete",
+    "plugins.set_enabled",
+    "plugins.update",
+    "plugins.uninstall",
+    "plugins.marketplace_add",
+    "plugins.marketplace_remove",
+    "models.download",
+    "models.test",
+    "models.bench",
+    "models.unload",
+    "initiative.review",
+    "session.attach",
+    "session.rewind",
+    "session.review_hunk",
+    "pull_requests.set_monitor",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
 /// How long a confirmed commit, a push and `gh pr create`, or moving the working folders may
 /// take: the daemon answers when they are done. A mod install, which fetches the source and can
-/// wait on the operating system's prompt, gets the same.
+/// wait on the operating system's prompt, gets the same, as do adding a marketplace and updating
+/// a plugin (both fetch), a model test (it loads the model) and a file rewind.
 const REVIEW_LIMIT: Duration = Duration::from_secs(600);
 
 /// How long `method` with `params` may take to answer. Moving the working folders
@@ -135,7 +158,13 @@ fn limit(method: &str, params: &Value) -> Duration {
     if moves_folders
         || matches!(
             method,
-            "session.review_commit" | "session.review_pull_request" | "mods.install"
+            "session.review_commit"
+                | "session.review_pull_request"
+                | "session.rewind"
+                | "mods.install"
+                | "plugins.marketplace_add"
+                | "plugins.update"
+                | "models.test"
         )
     {
         REVIEW_LIMIT
@@ -305,6 +334,24 @@ mod tests {
         assert!(!policy.is_empty());
         assert_eq!(here, policy, "runtime_call.rs and imperium-policy");
         assert_eq!(webview, policy, "userOnlySettings.ts and imperium-policy");
+    }
+
+    /// Every method the webview sends as gated is one this command makes, and a slow one is
+    /// given the time it needs.
+    #[test]
+    fn every_gated_method_the_app_calls_is_made() {
+        let webview = include_str!("../../src/daemon/userCall.ts");
+        let start = "export const GATED_METHODS = [";
+        let from = webview.find(start).expect("the list") + start.len();
+        let body = &webview[from..from + webview[from..].find(']').expect("its end")];
+        let gated: Vec<&str> = body.split('"').skip(1).step_by(2).collect();
+        assert!(!gated.is_empty());
+        for method in gated {
+            assert!(allowed(method, &serde_json::json!({})), "{method}");
+        }
+        for method in ["plugins.marketplace_add", "models.test", "session.rewind"] {
+            assert_eq!(limit(method, &serde_json::json!({})), REVIEW_LIMIT);
+        }
     }
 
     /// `config.set` goes through the app's connection for every key but the agents', and a key
@@ -509,7 +556,7 @@ mod tests {
         for method in [
             "runtime.status",
             "config.set",
-            "models.download",
+            "models.hf_search",
             "plugins.approve",
             "runtime.check_update",
             "mods.inspect",

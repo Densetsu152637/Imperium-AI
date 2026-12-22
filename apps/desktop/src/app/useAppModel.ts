@@ -62,6 +62,7 @@ export function useAppModel() {
   // An approval waiting is never held up by the tour (useTour).
   const approvalsWaiting = state.data.approvals.length > 0;
   const tour = useAppTour(state, approvalsWaiting);
+  link.selectRef.current = actions.selectSession;
   useAttention(state, actions.selectSession);
   const { layout, overlays } = state;
   // The Files panel's state lives here so its header menu and the palette reach the open file.

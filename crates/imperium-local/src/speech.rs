@@ -26,9 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
+use crate::caps::{Process, Setup};
 use crate::planner::Budget;
 use crate::supervisor::{SideLoad, Supervisor};
 
@@ -257,7 +257,12 @@ impl ProcessSpeechLauncher {
         }
         let log = std::fs::File::create(&spec.log)
             .map_err(|error| SpeechError::Start(format!("{}: {error}", spec.log.display())))?;
-        let mut command = Command::new(&spec.binary);
+        // The server starts in a cap unit of the `model` class when the daemon has caps for
+        // models ([`crate::caps`]); the weights' size stands for the planner's estimate.
+        let estimate = std::fs::metadata(&spec.model).map_or(0, |meta| meta.len());
+        let mut setup =
+            Setup::new(&spec.binary, "whisper-server", estimate).map_err(SpeechError::Setup)?;
+        let command = setup.command();
         command
             .args(spec.args())
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
@@ -268,8 +273,8 @@ impl ProcessSpeechLauncher {
             )
             .stderr(log)
             .kill_on_drop(true);
-        crate::process::library_path(&mut command, &spec.binary);
-        let mut child = command.spawn().map_err(|error| {
+        crate::process::library_path(command, &spec.binary);
+        let mut child = setup.spawn().map_err(|error| {
             SpeechError::Setup(format!(
                 "could not start {}: {error}; set voice.local.binary to a whisper.cpp \
                  whisper-server",
@@ -279,25 +284,22 @@ impl ProcessSpeechLauncher {
         // Written down beside the language-model servers, so a daemon that dies without
         // stopping it does not leave it running: the next one's startup sweep ends it.
         if let (Some(pid), Some(logs)) = (child.id(), spec.log.parent()) {
-            crate::ledger::record(logs, pid);
+            crate::ledger::record(logs, pid, child.started());
         }
         let root = format!("http://127.0.0.1:{port}");
         let ready = tokio::time::timeout(
             spec.start_timeout,
-            self.wait_ready(&root, || match child.try_wait() {
-                Ok(Some(status)) => Err(format!("whisper-server exited while loading ({status})")),
-                Ok(None) => Ok(()),
-                Err(error) => Err(error.to_string()),
+            self.wait_ready(&root, || match child.exit() {
+                Some(status) => Err(format!("whisper-server exited while loading ({status})")),
+                None => Ok(()),
             }),
         )
         .await;
         match ready {
-            Ok(Ok(())) if matches!(child.try_wait(), Ok(Some(_))) => {
-                Err(SpeechError::Start(format!(
-                    "whisper-server exited right after it started; see {}",
-                    spec.log.display()
-                )))
-            }
+            Ok(Ok(())) if child.exit().is_some() => Err(SpeechError::Start(format!(
+                "whisper-server exited right after it started; see {}",
+                spec.log.display()
+            ))),
             Ok(Ok(())) => Ok(Box::new(ProcessSpeech {
                 pid: child.id(),
                 child: Mutex::new(Some(child)),
@@ -342,7 +344,7 @@ impl SpeechLauncher for ProcessSpeechLauncher {
 }
 
 struct ProcessSpeech {
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<Process>>,
     pid: Option<u32>,
     base_url: String,
 }
@@ -358,20 +360,17 @@ impl SpeechProcess for ProcessSpeech {
 
     fn exited(&self) -> Option<String> {
         let mut child = lock(&self.child);
-        match child.as_mut()?.try_wait() {
-            Ok(Some(status)) => Some(format!("whisper-server exited ({status})")),
-            Ok(None) | Err(_) => None,
-        }
+        child
+            .as_mut()?
+            .exit()
+            .map(|status| format!("whisper-server exited ({status})"))
     }
 
     fn stop(&self) -> StopFuture<'_> {
         let child = lock(&self.child).take();
         Box::pin(async move {
-            if let Some(mut child) = child
-                && !matches!(child.try_wait(), Ok(Some(_)))
-                && let Err(error) = child.kill().await
-            {
-                tracing::warn!(%error, "could not stop whisper-server");
+            if let Some(mut child) = child {
+                child.kill().await;
             }
         })
     }

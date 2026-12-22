@@ -1,0 +1,99 @@
+{
+  "name": "walk-journeys",
+  "source": "workflows/walk-journeys.js",
+  "description": "Journey walk: an explorer maps a diff to its journeys (skipped when journeys are given), one navigator walks each journey with its variants, and a critic re-judges only the failing and friction steps; edits journey text only when asked. Pushes nothing.",
+  "tiers": [1, 2, 3],
+  "phases": ["Select", "Walk", "Verify", "Update"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Select"] },
+    "navigator": { "profile": "doctrine:navigator", "phases": ["Walk"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Verify"] },
+    "documenter": { "profile": "doctrine:documenter", "phases": ["Update"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "target": { "type": "string", "description": "the app under test: a URL or the command that starts it" },
+      "revision": { "type": "string", "description": "the revision under test" },
+      "repo": { "type": "string", "description": "absolute checkout path, default the working directory" },
+      "journeysDir": { "type": "string", "description": "journey folder, default docs/journeys" },
+      "diff": { "type": "string", "description": "git range the explorer maps to journeys" },
+      "journeys": { "type": "array", "items": { "type": "string" }, "description": "journey ids or paths, in place of the explorer" },
+      "variants": { "type": "array", "items": { "type": "string" } },
+      "principles": { "type": "string", "description": "project UI principles path" },
+      "accounts": { "type": "array", "items": { "type": "string" } },
+      "externalEffects": { "type": "string", "description": "none (default) or sandbox" },
+      "noBuilds": { "type": "boolean", "description": "default true" },
+      "update": { "type": "boolean", "description": "default false" },
+      "ceiling": { "type": "string", "description": "economy, specialist or frontier" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" }
+    },
+    "required": ["target", "revision"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "revision": { "type": "string" },
+      "journeys": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "result": { "type": "string", "enum": ["pass", "friction", "fail", "blocked", "unverified"] },
+            "steps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "n": { "type": "number" },
+                  "verdict": { "type": "string", "enum": ["pass", "friction", "fail", "blocked", "unverified", "disputed"] },
+                  "observation": { "type": "string" },
+                  "evidence": { "type": "string" }
+                },
+                "required": ["n", "verdict", "observation", "evidence"]
+              }
+            },
+            "variantsCovered": { "type": "array", "items": { "type": "string" } },
+            "variantsNotCovered": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["id", "result", "steps", "variantsCovered", "variantsNotCovered"]
+        }
+      },
+      "findings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "journey": { "type": "string" },
+            "step": { "type": "number" },
+            "heuristic": { "type": "string" },
+            "severity": { "type": "string" },
+            "evidence": { "type": "string" }
+          },
+          "required": ["id", "journey", "step", "heuristic", "severity", "evidence"]
+        }
+      },
+      "journeyEdits": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "journey": { "type": "string" }, "path": { "type": "string" }, "summary": { "type": "string" } },
+          "required": ["journey", "path", "summary"]
+        }
+      },
+      "unverified": { "type": "array", "items": { "type": "string" } },
+      "verified": { "type": "boolean" },
+      "pushed": { "type": "boolean" }
+    },
+    "required": ["revision", "journeys", "findings", "journeyEdits", "unverified", "verified", "pushed"]
+  },
+  "tierRules": {
+    "1": "The explorer only when journeys are not given, then one navigator for every journey and no critic: at most 2 agents, verified false.",
+    "2": "The explorer when needed, one navigator per journey, then one critic per journey with a fail or friction step; update runs only when asked.",
+    "3": "The same pattern as tier 2, with a second, refuting critic per flagged journey; a disagreement becomes disputed."
+  },
+  "maxAgents": { "1": 2 },
+  "effects": { "writes": "worktree", "pushes": false, "merges": false, "opensPrs": false }
+}

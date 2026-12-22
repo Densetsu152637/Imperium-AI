@@ -1,0 +1,92 @@
+{
+  "name": "inspect-media",
+  "source": "workflows/inspect-media.js",
+  "description": "Media inspection: selects the units, inspects the actual media only with verified capability, confirms fail and unable items with a second inspector, and returns verdicts bound to one revision; edits nothing.",
+  "tiers": [1, 2, 3],
+  "phases": ["Select", "Inspect", "Verify"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Select"] },
+    "inspector": { "profile": "doctrine:inspector", "phases": ["Inspect", "Verify"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "repo": { "type": "string", "description": "absolute checkout path" },
+      "artifacts": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string" },
+            "kind": { "type": "string", "enum": ["image", "pdf", "screen", "audio", "video"] },
+            "ranges": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": { "start": { "type": "number" }, "end": { "type": "number" } },
+                "required": ["start", "end"]
+              },
+              "description": "a sample of ranges; a sampled inspection is never complete coverage"
+            }
+          },
+          "required": ["path", "kind"]
+        },
+        "description": "the media to inspect"
+      },
+      "acceptance": { "type": "string", "description": "what each item must satisfy" },
+      "revision": { "type": "string", "description": "stable id of the media revision every pass is bound to" },
+      "deliverable": { "type": "string", "description": "verdict, transcript or digest" },
+      "capabilities": {
+        "type": "object",
+        "properties": { "vision": { "type": "boolean" }, "audio": { "type": "boolean" } },
+        "description": "modalities the host's model table verifies"
+      },
+      "batch": { "type": "number", "description": "units per inspector call for still units, 1 to 12" },
+      "ceiling": { "type": "string", "description": "light, balanced or heavy" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" }
+    },
+    "required": ["artifacts", "acceptance"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "revision": { "type": ["string", "null"] },
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "verdict": { "type": "string", "enum": ["pass", "fail", "unable"] },
+            "locator": { "type": "string" },
+            "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "none"] },
+            "evidence": { "type": "string" },
+            "correction": { "type": "string" }
+          },
+          "required": ["id", "verdict", "locator", "severity", "evidence", "correction"]
+        }
+      },
+      "coverage": {
+        "type": "object",
+        "properties": {
+          "inspected": { "type": "array", "items": { "type": "string" } },
+          "notInspected": { "type": "array", "items": { "type": "string" } },
+          "complete": { "type": "boolean" }
+        },
+        "required": ["inspected", "notInspected", "complete"]
+      },
+      "transcriptOnly": { "type": "boolean" },
+      "verified": { "type": "boolean" },
+      "unverified": { "type": "array", "items": { "type": "string" } },
+      "pushed": { "type": "boolean" }
+    },
+    "required": ["revision", "items", "coverage", "transcriptOnly", "verified", "unverified", "pushed"]
+  },
+  "tierRules": {
+    "1": "One inspector on the first reachable unit, with no Select and no second inspector: 1 agent, and every verdict stays unconfirmed.",
+    "2": "The Select explorer, one inspector per batch of still units or per timed unit, and a second inspector on fail and unable items.",
+    "3": "As tier 2, and the second inspector checks every checked item."
+  },
+  "maxAgents": { "1": 1 },
+  "effects": { "writes": "none", "pushes": false, "merges": false, "opensPrs": false }
+}

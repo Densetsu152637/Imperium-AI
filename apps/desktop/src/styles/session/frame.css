@@ -39,7 +39,7 @@
   min-height: 0;
 }
 
-.session > :is(.plan, .archived-note, .needs-model, .stopped-banner, .queue, .session-drawer, .composer-area, .session-footer, .composer, .new-session-intro, .new-session-error, .branch-note, .pr-card) {
+.session > :is(.plan, .archived-note, .needs-model, .stopped-banner, .queue, .session-drawer, .composer-area, .session-footer, .composer, .new-session-intro, .new-session-error, .branch-note, .pr-card, .isolation-notice) {
   flex: none;
   width: calc(100% - 2 * var(--session-gutter));
   max-width: var(--col-max);
@@ -47,7 +47,7 @@
 }
 
 /* The same gap under each, so stacked components never touch. */
-.session > :is(.archived-note, .needs-model, .stopped-banner, .queue, .session-drawer, .composer-area, .composer) {
+.session > :is(.archived-note, .needs-model, .stopped-banner, .queue, .session-drawer, .composer-area, .composer, .isolation-notice) {
   margin-bottom: var(--sp-2);
 }
 
@@ -123,6 +123,30 @@
 }
 
 .effort-select.unavailable button.select {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+/* Chat or code: as quiet as the effort beside it; greyed out, with the reason, while a turn runs. */
+.session-mode-select {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.session-footer .session-mode-select-button .select-value {
+  color: var(--text-muted);
+}
+
+.session-mode-select.unavailable {
+  opacity: var(--opacity-disabled);
+  cursor: not-allowed;
+}
+
+.session-mode-select.unavailable button.select {
   background: transparent;
   border-color: transparent;
   color: var(--text-muted);

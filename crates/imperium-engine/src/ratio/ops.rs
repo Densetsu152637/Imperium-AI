@@ -125,25 +125,27 @@ impl RatioHost {
             )),
             "context.append_turn" => {
                 let id = self.main_arg(op)?;
-                self.once_per_turn(op)?;
                 let turn = arg(op, "turn").ok_or_else(|| invalid("`turn` is missing"))?;
-                let (text, _) = self.preamble.message(turn_text(turn));
-                self.append_main("user", text, turn.scan());
+                self.once_per_turn(op)?;
+                let (text, spans) = self.preamble.message(turn_text(turn));
+                self.convs.append_turn_message(text, turn.scan(), spans)?;
+                self.note_labelled(id);
                 debug_assert_eq!(id, MAIN_CONVERSATION);
                 Ok(Value::unit())
             }
             "context.append_task" => {
-                self.main_arg(op)?;
-                self.once_per_turn(op)?;
+                let id = self.main_arg(op)?;
                 let task = arg(op, "task").ok_or_else(|| invalid("`task` is missing"))?;
+                self.once_per_turn(op)?;
                 let brief = task
                     .field("brief")
                     .and_then(|b| b.as_text().map(str::to_owned))
                     .unwrap_or_default();
-                let (text, _) = self
+                let (text, spans) = self
                     .preamble
                     .message(imperium_api::framing::ratio::frame_task(&brief));
-                self.append_main("user", text, task.scan());
+                self.convs.append_turn_message(text, task.scan(), spans)?;
+                self.note_labelled(id);
                 Ok(Value::unit())
             }
             "context.append_assistant" => {

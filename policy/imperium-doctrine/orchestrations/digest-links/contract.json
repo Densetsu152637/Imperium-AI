@@ -1,0 +1,88 @@
+{
+  "name": "digest-links",
+  "source": "workflows/digest-links.js",
+  "description": "Digests shared links: fetches each transcript, fits it against the roadmap and prior decisions, and runs research only for a real technique; records and writes nothing.",
+  "tiers": [1, 2, 3],
+  "phases": ["Fetch", "Fit", "Research"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Fetch"] },
+    "researcher": { "profile": "doctrine:researcher", "phases": ["Fit"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "links": { "type": "array", "items": { "type": "string" }, "description": "links to digest" },
+      "records": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "link": { "type": "string" },
+            "decision": { "type": "string", "enum": ["rejected", "watch"] },
+            "reason": { "type": "string" }
+          },
+          "required": ["link", "decision"]
+        },
+        "description": "optional prior decisions; a link matching a rejected record returns priorRejection"
+      },
+      "roadmap": { "type": "string", "description": "optional roadmap text, or an absolute path the fit stage reads" },
+      "ceiling": { "type": "string", "enum": ["light", "balanced", "heavy"], "description": "optional model ceiling, default heavy" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" }
+    },
+    "required": ["links"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "digests": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "link": { "type": "string" },
+            "source": { "type": "string" },
+            "transcript": { "type": "boolean" },
+            "verdict": { "type": "string", "enum": ["adopt", "watch", "reject", "unverified-from-title"] },
+            "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+            "fit": { "type": "string" },
+            "reason": { "type": "string" },
+            "priorRejection": { "type": "string" },
+            "watchEntry": {
+              "type": "object",
+              "properties": { "link": { "type": "string" }, "reason": { "type": "string" } },
+              "required": ["link", "reason"]
+            },
+            "evidence": {
+              "type": "object",
+              "properties": {
+                "answer": { "type": ["string", "null"] },
+                "confidence": { "type": "string" },
+                "gaps": { "type": "array", "items": { "type": "string" } }
+              },
+              "required": ["answer", "confidence", "gaps"]
+            }
+          },
+          "required": ["link", "source", "transcript", "verdict", "confidence", "fit", "reason"]
+        }
+      },
+      "unverified": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "link": { "type": "string" }, "reason": { "type": "string" } },
+          "required": ["link", "reason"]
+        }
+      },
+      "pushed": { "type": "boolean" }
+    },
+    "required": ["digests", "unverified", "pushed"]
+  },
+  "tierRules": {
+    "1": "The first link only: one explorer fetch and one researcher fit, at most 2 agents, with no research child; the other links are listed as unverified.",
+    "2": "Every link: one explorer fetch each and one researcher fit for each link with a transcript; research runs for up to 2 links that show a real technique and fit.",
+    "3": "As tier 2, with research for up to 4 links that show a real technique and fit."
+  },
+  "maxAgents": { "1": 2 },
+  "childBudget": {},
+  "effects": { "writes": "none", "pushes": false, "merges": false, "opensPrs": false }
+}

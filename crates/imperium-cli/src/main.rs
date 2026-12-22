@@ -79,6 +79,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             subfolder,
             read_only,
             show_thinking,
+            mode,
         } => commands::direct::chat(
             env,
             project,
@@ -88,6 +89,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             subfolder,
             read_only,
             show_thinking,
+            mode,
         ),
         Command::Session { command } => commands::session::run(command),
         Command::Workspaces { command } => commands::workspaces::run(command),

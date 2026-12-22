@@ -10,7 +10,8 @@ name: Bundle check
 # request into main, and a manual run, build the full set. Draft pull requests build nothing.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # edited: a base change, such as leaving a release train, builds the bundles the new base needs.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
     paths:
       - .github/workflows/build.yml
       - .github/workflows/bundle-check.yml
@@ -37,8 +38,10 @@ concurrency:
 
 jobs:
   build:
-    # A draft pull request builds nothing; marking it ready for review starts the check.
-    if: ${{ github.event.pull_request.draft != true }}
+    # A pull request into a release train builds nothing: the train's own pull request does.
+    if: >-
+      github.event.pull_request.draft != true &&
+      (github.event_name == 'workflow_dispatch' || !startsWith(github.base_ref, 'release/'))
     uses: ./.github/workflows/build.yml
     with:
       channel: bundle-check

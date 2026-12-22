@@ -27,6 +27,7 @@ needs() {
         override="${override#output:}"
         json="$(jq --arg k "${override%%=*}" --arg v "${override#*=}" '.detect.outputs[$k] = $v' <<< "$json")"
         ;;
+      drop:*) json="$(jq --arg j "${override#drop:}" 'del(.[$j])' <<< "$json")" ;;
       *) json="$(jq --arg j "${override%%=*}" --arg r "${override#*=}" '.[$j] = {result: $r, outputs: {}}' <<< "$json")" ;;
     esac
   done
@@ -36,7 +37,7 @@ needs() {
 expect() {
   local what="$1" want="$2" got
   shift 2
-  if OS_FAMILIES="${OS_FAMILIES:-}" INFORMATIONAL="${INFORMATIONAL:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
+  if TRAIN_PUSH="${TRAIN_PUSH:-false}" TRAIN_NODE="${TRAIN_NODE:-false}" SECURITY_LABEL="${SECURITY_LABEL:-false}" OS_FAMILIES="${OS_FAMILIES:-}" INFORMATIONAL="${INFORMATIONAL:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: got $got, expected $want" >&2
     exit 1
@@ -99,6 +100,59 @@ OS_FAMILIES="$fam" expect "experimental PR, docs failed" fail true false false s
 OS_FAMILIES="$fam" expect "experimental PR, fast path" pass false true true skipped
 expect "main PR, an OS family job failed" fail true false false success limits=failure
 
+# A pull request into a release train gets the light checks, sensitive or not, labelled or not, and
+# they have to actually run.
+for sensitive in false true; do
+  for label in false true; do
+    what="release node (sensitive: $sensitive, security label: $label)"
+    TRAIN_NODE=true SECURITY_LABEL="$label" expect "$what" pass true false false skipped \
+      output:heavy=false output:train_light=true output:train_security="$sensitive" web=success
+    TRAIN_NODE=true SECURITY_LABEL="$label" expect "$what skipped its web check" fail true false false skipped \
+      output:heavy=false output:train_light=true output:train_security="$sensitive"
+    TRAIN_NODE=true SECURITY_LABEL="$label" expect "$what skipped its Rust lint" fail true false false skipped \
+      output:heavy=false output:train_light=true output:train_security="$sensitive" web=success lint=skipped
+    TRAIN_NODE=true SECURITY_LABEL="$label" expect "$what ran a full suite" fail true false false skipped \
+      output:heavy=false output:train_light=true output:train_security="$sensitive" web=success rust=success
+  done
+done
+TRAIN_NODE=true expect "release node has no coverage classification" fail true false false success
+TRAIN_NODE=true SECURITY_LABEL=true expect "release node was not given the light checks" fail true false false success \
+  output:train_light=false output:train_security=true
+
+# The train's own pull request into main, and any change that goes straight there: every job has to
+# succeed, so a missing, skipped or cancelled one fails. test-gate-any-os.sh covers experimental.
+for job in rust deny limits limits-dbus confine-24 sandbox-noble; do
+  for result in skipped cancelled; do
+    expect "full suites, $job $result" fail true false false success "$job=$result"
+  done
+  expect "full suites, $job missing" fail true false false success "drop:$job"
+done
+
+# An unlabelled pull request that touches a sensitive path is told so, in a warning and in the job
+# summary, without failing the gate.
+summary="$(mktemp)"
+trap 'rm -f "$summary"' EXIT
+# told <what> <yes|no> <security label> <train_security>
+told() {
+  local what="$1" want="$2" got=no
+  : > "$summary"
+  if ! GITHUB_STEP_SUMMARY="$summary" TRAIN_NODE=true SECURITY_LABEL="$3" \
+    NEEDS="$(needs true false false skipped output:heavy=false output:train_light=true \
+      output:train_security="$4" web=success)" bash "$gate" > /dev/null 2>&1; then
+    echo "FAILED: $what: the gate failed" >&2
+    exit 1
+  fi
+  if grep -qF 'needs a security review and a merge by hand' "$summary"; then got=yes; fi
+  if [ "$got" != "$want" ]; then
+    echo "FAILED: $what: summary notice $got, expected $want" >&2
+    exit 1
+  fi
+  echo "ok: $what: notice $got"
+}
+told "unlabelled sensitive change" yes false true
+told "labelled sensitive change" no true true
+told "ordinary change" no false false
+
 # The same pull request's informational jobs (supply chain, limits and sandbox jobs, the end-to-end
 # journeys, the relay fuzz, the server image) report but do not gate; the standardised tests, lint,
 # docs and the workflow check still do.
@@ -112,6 +166,17 @@ INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "lint still gates" fail true fal
 INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "the workflow check still gates" fail true false false success workflows=failure
 INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "a draft needs no standardised test" pass true false false skipped   output:heavy=false output:draft=true
 expect "a push still gates on the informational jobs" fail true false false success web-e2e=failure
+
+TRAIN_PUSH=true expect "merge-train push, full suite passed" pass true false false success \
+  output:heavy=true output:draft=false
+TRAIN_PUSH=true expect "merge-train push cannot use the docs fast path" fail false true true skipped \
+  output:heavy=false output:draft=false lint=skipped
+TRAIN_PUSH=true expect "merge-train push cannot use release-node coverage" fail true false false skipped \
+  output:heavy=false output:draft=false output:train_light=true web=success
+TRAIN_PUSH=true expect "merge-train push cannot skip lint" fail true false false success \
+  output:heavy=true output:draft=false lint=skipped
+TRAIN_PUSH=true expect "merge-train push cannot filter out the presence job" fail true false false success \
+  output:heavy=true output:draft=false output:presence=false presence-e2e=skipped
 
 # gate.sh's list of build and test jobs matches ci.yml: every job whose `if:` asks for
 # needs.detect.outputs.code == 'true' is listed, with the other detect output its `if:` asks for.
@@ -127,7 +192,7 @@ from_ci="$(awk '
     while (match(line, /needs\.detect\.outputs\.[a-z_]+ == .true./)) {
       name = substr(line, RSTART + 21, RLENGTH - 21)
       sub(/ == .true.$/, "", name)
-      if (name != "code" && name != "heavy") outputs = outputs (outputs == "" ? "" : ",") name
+      if (name != "code" && name != "heavy" && name != "train_light") outputs = outputs (outputs == "" ? "" : ",") name
       line = substr(line, RSTART + RLENGTH)
     }
     print job ":" outputs

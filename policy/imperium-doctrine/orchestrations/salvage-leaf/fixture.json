@@ -1,0 +1,46 @@
+{
+  "args": {
+    "worktree": "/work/import",
+    "task": "import/7",
+    "preserveDir": "/reports",
+    "resultFile": "/reports/import-7.md",
+    "goals": ["Read the new catalog format"],
+    "acceptance": ["Import the sample catalog"],
+    "expectedHead": "bd15b32",
+    "leafStopped": true
+  },
+  "agents": {
+    "inspect": {
+      "preserved": {"ok": true, "patchPath": "/reports/import-7.patch", "head": "bd15b32"},
+      "snapshot": {"head": "bd15b32", "dirty": ["src/import.js"], "untracked": ["tests/import.js"]},
+      "lastReport": "The sample import stopped before parsing.",
+      "failedAttempts": ["Retried with an explicit catalog path."],
+      "classification": {"cause": "unknown", "evidence": "The report gives no error code."}
+    },
+    "debug": {
+      "cause": "missing-inputs",
+      "evidence": ["The sample references a missing products.csv file."],
+      "findings": ["Supply products.csv beside the sample before repeating the import."]
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "inspection": {
+      "tier": 2,
+      "agents": {"inspect": null},
+      "expect": {
+        "labels": ["inspect"],
+        "return": {"writerStopped": false, "replacementBrief": null, "safeToTransfer": false, "pushed": false}
+      }
+    },
+    "headChanged": {
+      "tier": 1,
+      "args": {"expectedHead": "ace9110"},
+      "agents": {},
+      "expect": {
+        "labels": ["inspect"],
+        "return": {"writerStopped": false, "safeToTransfer": false, "cause": "unknown"}
+      }
+    }
+  }
+}

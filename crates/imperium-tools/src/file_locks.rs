@@ -52,6 +52,14 @@ fn fold(text: &str) -> String {
     }
 }
 
+/// Whether two final paths name the same place, compared the way the platform's volumes compare
+/// names ([`fold`]): exactly on Linux, so two names that differ only in case are two places
+/// there, and folded where the file system folds case.
+#[must_use]
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    fold(&plain(a).to_string_lossy()) == fold(&plain(b).to_string_lossy())
+}
+
 /// The path without Windows' `\\?\` form (`\\?\UNC\server\share` becomes `\\server\share`).
 #[must_use]
 pub fn plain(path: &Path) -> PathBuf {

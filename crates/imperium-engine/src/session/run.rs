@@ -11,6 +11,8 @@ pub(super) struct Started {
     pub(super) slot: SharedSlot,
     pub(super) effort: SessionEffort,
     pub(super) replay: Option<Arc<dyn crate::SubagentReplay>>,
+    pub(super) report_inbox: Option<Arc<dyn crate::ReportInbox>>,
+    pub(super) permission_envelope: Option<crate::permission_envelope::BoundEnvelope>,
     pub(super) root_agent: Option<imperium_extensions::AgentDef>,
     pub(super) tool_edits: imperium_protocol::methods::ToolEdits,
     pub(super) tool_watch: Option<Arc<dyn crate::ToolWatch>>,
@@ -186,6 +188,8 @@ fn build_shared(
         effort: started.effort,
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
         replay: started.replay,
+        report_inbox: started.report_inbox,
+        permission_envelope: started.permission_envelope,
         headless: started.headless,
         ratio_harness: Mutex::new(started.ratio_harness),
         escalation: crate::escalation::Escalation::new(started.escalation),
@@ -254,6 +258,9 @@ fn restore_root(shared: &Shared, root: &mut Agent, messages_path: &std::path::Pa
     shared
         .emitter
         .with_history(|history| root.restore_labels(history));
+    shared
+        .emitter
+        .with_history(|history| root.restore_scope_fingerprints(history));
     // A switch the restart came between and no turn followed is fitted by the next turn.
     if shared.emitter.switched_since_last_turn() {
         root.mark_unfitted();

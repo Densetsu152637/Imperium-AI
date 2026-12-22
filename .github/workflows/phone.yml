@@ -1,0 +1,195 @@
+name: Phone
+
+# The phone app (apps/phone, a Tauri 2 mobile project) builds for Android and for the iOS
+# simulator and launches on an emulator and a simulator. Runs only for changes the app depends on,
+# so other pull requests do not pay for the emulator and macOS jobs. No signing secrets are used.
+# Each smoke job waits for the line the page reports through the native side
+# (IMPERIUM_PHONE_READY, written by apps/phone/src-tauri/src/lib.rs).
+on:
+  pull_request:
+    paths:
+      - .github/workflows/phone.yml
+      - apps/phone/**
+      - packages/client/**
+      - packages/ui/**
+      - packages/protocol/**
+      - crates/imperium-phone-link/**
+      - crates/imperium-phone-harness/**
+      - crates/imperium-core/src/phone.rs
+      - crates/imperium-core/src/phone.html
+      - crates/imperium-core/src/tls_listener.rs
+      - crates/imperium-core/src/state.rs
+      - crates/imperium-core/tests/phone.rs
+      - crates/imperium-protocol/src/methods/phone.rs
+      - crates/imperium-cli/src/phone.rs
+  push:
+    branches: [experimental]
+    paths:
+      - .github/workflows/phone.yml
+      - apps/phone/**
+      - packages/client/**
+      - packages/ui/**
+      - packages/protocol/**
+      - crates/imperium-phone-link/**
+      - crates/imperium-phone-harness/**
+      - crates/imperium-core/src/phone.rs
+      - crates/imperium-core/src/phone.html
+      - crates/imperium-core/src/tls_listener.rs
+      - crates/imperium-core/src/state.rs
+      - crates/imperium-core/tests/phone.rs
+      - crates/imperium-protocol/src/methods/phone.rs
+      - crates/imperium-cli/src/phone.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  android-build:
+    name: Android debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: The app's own checks
+        run: |
+          pnpm --filter @imperium/phone run typecheck
+          pnpm --filter @imperium/phone run test
+      - name: Build the APK (arm64 and x86_64)
+        run: |
+          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          pnpm --filter @imperium/phone exec tauri android build --ci --debug --apk --target aarch64 --target x86_64
+          find apps/phone/src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -exec ls -l {} \;
+      - name: Collect the APK
+        run: |
+          mkdir -p apk
+          cp "$(find apps/phone/src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -1)" apk/imperium-phone-debug.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: imperium-phone-debug-apk
+          path: apk/imperium-phone-debug.apk
+          if-no-files-found: error
+
+  android-smoke:
+    name: Android emulator smoke
+    needs: android-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: imperium-phone-debug-apk
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Launch on the emulator and wait for the ready line
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: bash apps/phone/test/ci/android-smoke.sh apk/imperium-phone-debug.apk smoke-out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: imperium-phone-android-smoke
+          path: smoke-out/
+          if-no-files-found: warn
+
+  ios-sim-build:
+    name: iOS simulator build
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes | grep -i ios
+          command -v xcodegen || brew install xcodegen
+      # The Xcode project is generated here: it can only be generated on macOS, and is not
+      # committed yet (the Android project is).
+      - name: Build the simulator app (no signing)
+        run: |
+          pnpm --filter @imperium/phone exec tauri ios init --ci
+          pnpm --filter @imperium/phone exec tauri ios build --ci --debug --target aarch64-sim
+          app=$(find apps/phone/src-tauri/gen/apple/build -name '*.app' -type d | head -1)
+          echo "app: $app"
+          test -n "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" imperium-phone-sim.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: imperium-phone-ios-sim-app
+          path: imperium-phone-sim.zip
+          if-no-files-found: error
+
+  ios-sim-smoke:
+    name: iOS simulator smoke
+    needs: ios-sim-build
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: imperium-phone-ios-sim-app
+          path: ios-app
+      - name: Launch on the simulator and wait for the ready line
+        run: |
+          ditto -x -k ios-app/imperium-phone-sim.zip ios-app/unzipped
+          app=$(find ios-app/unzipped -maxdepth 1 -name '*.app' -type d | head -1)
+          bash apps/phone/test/ci/ios-smoke.sh "$app" smoke-out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: imperium-phone-ios-smoke
+          path: smoke-out/
+          if-no-files-found: warn

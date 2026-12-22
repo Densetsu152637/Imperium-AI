@@ -55,6 +55,8 @@ pub struct Workspace {
     /// For a writer subagent's workspace: each worktree folder (canonical) and the delegator's
     /// folder it stands in for, so permission rules written for the delegator's paths match.
     path_map: Vec<(PathBuf, PathBuf)>,
+    /// The git folders outside the session's worktrees that its commands may use.
+    worktree_git: Vec<WorktreeGit>,
     /// The persistent agent's profile, when the session belongs to one: it can only narrow what
     /// the workspace allows (see [`AgentProfile`]).
     profile: AgentProfile,
@@ -113,6 +115,23 @@ impl GrantedPath {
     }
 }
 
+/// What git needs outside a session's own worktree: the repository's common git folder, which a
+/// command in the OS tier reads, and the folders inside it that a commit writes. `hooks`, `config`
+/// and the other worktrees' folders are never among them. The daemon fills it from its own record
+/// of the worktree.
+///
+/// The worktree's own folder is writable, but the files in it that tell git where its repository,
+/// worktree and config are (`read_only`) must not be: bubblewrap and Seatbelt keep them read-only.
+/// Landlock cannot keep a file inside a writable folder read-only, so there only the daemon's
+/// own check, before it runs git in or removes the worktree, stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeGit {
+    pub common: PathBuf,
+    pub writable: Vec<PathBuf>,
+    /// Files inside `writable` folders that stay read-only.
+    pub read_only: Vec<PathBuf>,
+}
+
 /// A remote workspace's runtime and folders (POSIX paths inside it, the root first).
 #[derive(Debug, Clone)]
 pub(crate) struct RemoteFolders {
@@ -149,6 +168,7 @@ impl Workspace {
             processes: Processes::default(),
             writers: None,
             path_map: Vec::new(),
+            worktree_git: Vec::new(),
             profile: AgentProfile::default(),
             protected: Vec::new(),
             read_only: false,
@@ -202,6 +222,7 @@ impl Workspace {
             results: None,
             writers: None,
             path_map: Vec::new(),
+            worktree_git: Vec::new(),
             processes: Processes::default(),
             profile: AgentProfile::default(),
             protected: Vec::new(),
@@ -479,6 +500,7 @@ impl Workspace {
             writers: None,
             scratch: None,
             path_map: Vec::new(),
+            worktree_git: Vec::new(),
             ..self.clone()
         };
         moved = moved.with_folders(rest)?;
@@ -521,6 +543,16 @@ impl Workspace {
         full.to_path_buf()
     }
 
+    /// The same workspace with no path grants: only its folders are open to the tools (a
+    /// headless run's throwaway copy, whose commands cannot reach a host grant either).
+    pub fn without_grants(self) -> Self {
+        Workspace {
+            grants: Vec::new(),
+            scratch: None,
+            ..self
+        }
+    }
+
     /// The same workspace with commands run under `sandbox`.
     pub fn with_sandbox(self, sandbox: Sandbox) -> Self {
         Workspace { sandbox, ..self }
@@ -547,6 +579,19 @@ impl Workspace {
             session_gh: on,
             ..self
         }
+    }
+
+    /// The same workspace for a session started on its own worktrees, whose commands may also
+    /// use the git folders those worktrees keep outside themselves.
+    pub fn with_worktree_git(self, worktree_git: Vec<WorktreeGit>) -> Self {
+        Workspace {
+            worktree_git,
+            ..self
+        }
+    }
+
+    pub(crate) fn worktree_git(&self) -> &[WorktreeGit] {
+        &self.worktree_git
     }
 
     /// The same workspace for the agent `owner`: a background command started through it is
@@ -776,9 +821,23 @@ impl Workspace {
             resolved = self.locate_checked(path)?;
         }
         let resolved = resolved.ok_or_else(|| ToolError::OutsideWorkspace(path.to_string()))?;
+        self.check_resolved(&resolved, path, write)?;
+        Ok(resolved)
+    }
+
+    /// The checks [`Workspace::resolve`] and [`Workspace::resolve_writable`] run on a resolved
+    /// path (`path` is what the model wrote, for the message): the browser profile, the refused
+    /// configuration folders, local files only, and the folders and grants. They only read the
+    /// path, so the file tools run them again on the place an open handle reached.
+    pub(crate) fn check_resolved(
+        &self,
+        resolved: &Path,
+        path: &str,
+        write: bool,
+    ) -> Result<(), ToolError> {
         // The signed-in browser profile is neither read nor written by a file tool, in any mode
         // and whatever a rule or an answer says (see `refuse_access_under`).
-        if self.refuses_access(&resolved) {
+        if self.refuses_access(resolved) {
             return Err(ToolError::Invalid(format!(
                 "{path}: {}",
                 imperium_policy::permissions::REFUSED_ACCESS_ADVICE
@@ -787,7 +846,7 @@ impl Workspace {
         // What the daemon loads as the user's own configuration is never written by a file tool,
         // in any mode and whatever a rule or an answer says: it would plant an extension no one
         // approved (see `refuse_writes_under`).
-        if write && refused_write(&plain(&resolved).replace('\\', "/")) {
+        if write && refused_write(&plain(resolved).replace('\\', "/")) {
             return Err(ToolError::Invalid(format!(
                 "{path}: {}",
                 imperium_policy::permissions::REFUSED_WRITE_ADVICE
@@ -795,18 +854,15 @@ impl Workspace {
         }
         // Local files only keeps to the folders and the scratch folder, however the path is
         // spelled and whatever grants or project worktrees would also open it.
-        if self.profile.local_files_only()
-            && (!self.in_local_scope(&resolved)
-                || (cfg!(windows) && has_stream_name(&resolved))
-                || self.in_protected_folder(&resolved)
-                || (write && self.is_configuration_file(&resolved)))
+        if self.withheld_by_local_scope(resolved)
+            || (self.profile.local_files_only() && write && self.is_configuration_file(resolved))
         {
             return Err(ToolError::OutsideWorkspace(path.to_string()));
         }
-        match self.writable(&resolved) {
+        match self.writable(resolved) {
             None => Err(ToolError::OutsideWorkspace(path.to_string())),
             Some(false) if write => Err(ToolError::ReadOnly(path.to_string())),
-            Some(_) => Ok(resolved),
+            Some(_) => Ok(()),
         }
     }
 
@@ -873,6 +929,24 @@ impl Workspace {
                 .protected
                 .iter()
                 .any(|folder| resolved.starts_with(folder))
+    }
+
+    /// Whether local files only keeps an agent from a canonical path: outside the folders and
+    /// the scratch folder, inside a protected folder of the daemon, or (on Windows) naming a
+    /// stream. `false` without that limit.
+    fn withheld_by_local_scope(&self, resolved: &Path) -> bool {
+        self.profile.local_files_only()
+            && (!self.in_local_scope(resolved)
+                || (cfg!(windows) && has_stream_name(resolved))
+                || self.in_protected_folder(resolved))
+    }
+
+    /// Whether a search or listing leaves out a path it walked to: one no file tool may read,
+    /// by the same rules [`Workspace::resolve`] refuses it with (the browser profile, and under
+    /// local files only the daemon's protected folders and anything outside the local scope).
+    /// Every entry is checked, since a walk from an allowed folder can reach a protected one.
+    pub(crate) fn withheld_from_walk(&self, resolved: &Path) -> bool {
+        self.refuses_access(resolved) || self.withheld_by_local_scope(resolved)
     }
 
     /// Whether `resolved` is under a folder no file tool may touch (the browser profile), so a
@@ -953,7 +1027,10 @@ impl Workspace {
         let candidate = self.root.join(path);
         let mut existing = candidate.as_path();
         let mut missing = Vec::new();
-        while !existing.exists() {
+        // `symlink_metadata`, not `exists`: a link whose target is missing is an existing part
+        // of the path, resolved (and refused when it cannot be) rather than taken for a name
+        // still to be created inside the folder.
+        while existing.symlink_metadata().is_err() {
             let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
                 return Ok(None);
             };

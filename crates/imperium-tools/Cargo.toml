@@ -14,6 +14,8 @@ imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
 # The cap units commands run in (`caps`).
 imperium-limits = { path = "../imperium-limits" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
+# The throwaway sandbox a headless run's commands run in (`Sandbox::Throwaway`).
+imperium-sandbox = { path = "../imperium-sandbox" }
 # Walks folders for glob and grep the way ripgrep does, honouring .gitignore and .ignore files.
 ignore = "0.4.23"
 regex = "1.13.1"
@@ -30,6 +32,10 @@ tokio = { version = "1.54.1", features = ["process", "fs", "time", "io-util", "r
 landlock = "0.4.8"
 # (The confinement test probe, `confine-probe`, also restricts itself with it, with the rule the
 # CAS front applies.)
+
+[target.'cfg(unix)'.dependencies]
+# `O_NOFOLLOW` for the file tools' writes (`files::open_checked`).
+libc = "0.2.191"
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The final path of an open file (`F_GETPATH`), the key of its lock (`file_locks`).
