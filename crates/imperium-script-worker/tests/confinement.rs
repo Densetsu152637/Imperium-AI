@@ -200,28 +200,32 @@ fn the_worker_exits_without_reading_when_confinement_fails() {
     );
 }
 
-/// No program runs and the reason names what failed.
+/// Every stage of the worker's own confinement fails closed: no program runs and the reason names
+/// the stage.
 #[cfg(unix)]
 #[tokio::test]
-async fn no_program_runs_when_confinement_is_forced_to_fail() {
-    let stage = if cfg!(target_os = "linux") {
-        "seccomp"
+async fn no_program_runs_when_any_unix_stage_is_forced_to_fail() {
+    let stages: &[&str] = if cfg!(target_os = "linux") {
+        &["fds", "no_new_privs", "rlimit", "landlock", "seccomp"]
     } else {
-        "sandbox_init"
+        &["fds", "rlimit", "sandbox_init"]
     };
-    let launcher = common::launcher().with_args(["--force-confinement-failure", stage]);
-    let error = launcher
-        .start("print(1)", &common::quick_limits())
-        .await
-        .unwrap_err();
-    match error {
-        imperium_script::ScriptError::Unavailable(reason) => {
-            assert!(reason.contains(stage), "{reason}")
+    for stage in stages.iter().copied() {
+        let launcher = common::launcher().with_args(["--force-confinement-failure", stage]);
+        match launcher.start("print(1)", &common::quick_limits()).await {
+            Err(imperium_script::ScriptError::Unavailable(reason)) => {
+                assert!(reason.contains(stage), "{stage}: {reason}");
+            }
+            other => panic!("{stage}: expected Unavailable, got {other:?}"),
         }
-        other => panic!("expected Unavailable, got {other:?}"),
+        let reason = launcher.check().await.unwrap_err();
+        assert!(reason.contains(stage), "{stage}: {reason}");
+        assert_eq!(
+            launcher.free_slots(),
+            8,
+            "{stage}: the slot was not returned"
+        );
     }
-    let reason = launcher.check().await.unwrap_err();
-    assert!(reason.contains(stage), "{reason}");
     assert!(common::launcher().check().await.is_ok());
 }
 
