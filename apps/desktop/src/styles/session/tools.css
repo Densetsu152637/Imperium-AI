@@ -126,6 +126,13 @@
   max-width: none;
 }
 
+/* A program card: its calls are the ordinary rows; the closing line of counts sits under its output. */
+.program-summary {
+  margin-top: var(--sp-2);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---- Thinking: one quiet collapsed row per run of reasoning; the text opens under a hairline ---- */
 .thinking {
   font-size: var(--fs-sm);

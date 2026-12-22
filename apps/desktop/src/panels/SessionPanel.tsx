@@ -28,6 +28,7 @@ import { entryForEvent } from "../sessions/sessionSearch";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 
 import { Badge, Notice, ToolGroup } from "@imperium/ui";
+import { ProgramCard } from "./ProgramCard";
 import { IconButton } from "../components/IconButton";
 
 import { Switch } from "../components/Switch";
@@ -363,6 +364,8 @@ export function SessionPanel({
         {items.map((item) =>
           item.kind === "tools" ? (
             <ToolGroup key={item.index} calls={item.calls} />
+          ) : item.kind === "program" ? (
+            <ProgramCard key={item.index} program={item.program} calls={item.calls} />
           ) : item.entry.kind === "suggestion" ? (
             <ModelSuggestionCard
               key={item.index}

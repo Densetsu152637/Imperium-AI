@@ -21,6 +21,11 @@ const respondToApproval = ({ client, data, failures }: WorkspaceCtx) => (id: num
     .then(() => data.setApprovals((all) => all.filter((a) => a.id !== id)), failures.fail("Could not answer the approval"));
 };
 
+/** Drops a withdrawn request from the list; nothing is sent to the daemon, which no longer has it. */
+const dismissApproval = ({ data }: WorkspaceCtx) => (id: number) => {
+  data.setApprovals((all) => all.filter((a) => a.id !== id));
+};
+
 const refreshLocalModels = ({ client, data, failures }: WorkspaceCtx) => () => {
   client?.call<LocalModelListResult>("models.local").then(data.setLocalModels, failures.fail("Could not load the local models"));
 };
@@ -63,6 +68,7 @@ const showEnvironment = ({ envs }: WorkspaceCtx) => (id: string) => {
 export function workspaceActions(ctx: WorkspaceCtx) {
   return {
     respondToApproval: respondToApproval(ctx),
+    dismissApproval: dismissApproval(ctx),
     refreshModelTable: refreshModelTable(ctx),
     refreshModels: refreshModels(ctx),
     reloadMods: reloadMods(ctx),

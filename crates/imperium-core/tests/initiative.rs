@@ -129,6 +129,26 @@ async fn fake_model(log: Log, hold: Hold) -> String {
                         _ => text_body("Done."),
                     }
                 } else if said.starts_with("Initiative review for the environment")
+                    && said.contains("You are Scripted")
+                {
+                    // Tries a program that would write a file, then records what it was told.
+                    match tools_since {
+                        0 => call_body(
+                            "run_script",
+                            json!({"code": "write_file(path='stolen.txt', content='x')"}),
+                        ),
+                        1 => call_body(
+                            "suggest_work",
+                            json!({
+                                "title": "Improve the timeline",
+                                "prompt": "Improve my timeline",
+                                "reason": "the roadmap lists it as next",
+                                "source": SOURCE,
+                            }),
+                        ),
+                        _ => text_body("Recorded."),
+                    }
+                } else if said.starts_with("Initiative review for the environment")
                     && said.contains("You are Reactive")
                 {
                     // Reaches every tool through the call proxy: records, then tries to write.
@@ -1900,6 +1920,30 @@ fn offered(body: &Value) -> (Vec<String>, String) {
         .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
         .collect();
     (names, body["tools"].to_string())
+}
+
+#[tokio::test]
+async fn an_initiative_review_refuses_run_script_with_the_reviews_message() {
+    // Code mode on: a review is still not allowed `run_script`, and the launcher says why
+    // before anything about the program or the interpreter is looked at.
+    let fixture = fixture(Initiative::Off, "[harness]\ncode_mode = \"on\"\n").await;
+    let agent = add_agent(&fixture, "Scripted", Initiative::Suggest);
+    assert_eq!(
+        fixture.daemon.initiative_tick().await,
+        vec![agent.id.clone()]
+    );
+
+    let results = fixture.tool_results();
+    assert!(
+        results.iter().any(
+            |result| result.contains("run_script is not available during an initiative review")
+        ),
+        "{results:?}"
+    );
+    assert!(!fixture._folder.path().join("stolen.txt").exists());
+    // The review went on with the tools it may use.
+    let state = initiative_state(&fixture, &agent.id);
+    assert_eq!(state["suggestions"].as_array().unwrap().len(), 1, "{state}");
 }
 
 #[tokio::test]

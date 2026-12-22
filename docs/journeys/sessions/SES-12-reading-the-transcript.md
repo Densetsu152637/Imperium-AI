@@ -29,6 +29,7 @@ Edge and error branches
 | 1 | Model emits no reasoning | No row |
 | 2 | Very long reasoning | Scrolls inside the row, page still reachable |
 | 4 | Huge output | Cut with "Show more"; the full output is in the Context drawer's Outputs (SES-10) |
+| 4 | A `run_script` program | One card: the program, the calls it makes nested as rows while it runs, what it printed and a line of counts; open while it runs, closed after unless clicked, and the same after resuming the session |
 | 6 | Plan replaced mid-turn | Updates in place |
 | 8 | Offline during a turn | Banner (ONB-01) and the turn marked failed or paused on return |
 | any | Render Markdown off | Raw text in messages; tool bodies unchanged |
@@ -46,3 +47,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (surface-completeness pass).
+- 2026-12-22 65/3b: program card added to the edge branches; not yet walked.
