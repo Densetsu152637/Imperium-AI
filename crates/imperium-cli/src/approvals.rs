@@ -35,7 +35,7 @@ pub fn respond(id: u64, approve: bool) -> anyhow::Result<()> {
             })
             .await?;
         if !result.found {
-            bail!("no pending approval #{id}");
+            bail!("no pending approval #{id}; `imperium approvals list` shows the ones that wait");
         }
         println!("{} #{id}", if approve { "approved" } else { "declined" });
         Ok(())

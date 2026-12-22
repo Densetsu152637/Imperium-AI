@@ -534,10 +534,21 @@ impl From<String> for Failure {
 }
 
 impl Agent {
-    /// Records what the user typed (the root agent's turn and steering messages), for the
-    /// classifier; the last few are kept.
+    /// Records the text of the message this turn answers for the classifier
+    /// ([`Self::note_message`]).
     pub(super) fn note_user_request(&self, text: &str) {
-        if self.id != ROOT_AGENT || text.trim().is_empty() {
+        self.note_message(self.shared.controls.turn_message().as_deref(), text);
+    }
+
+    /// Records the root agent's message `id` (a turn's or a steering one) as a request, for the
+    /// classifier; the last few are kept. A message the daemon sent under a permission limit
+    /// holds text other people wrote (a review comment), so it is no request and is left out:
+    /// the record outlives the limit, and later calls are judged by it.
+    pub(super) fn note_message(&self, id: Option<&str>, text: &str) {
+        if self.id != ROOT_AGENT
+            || text.trim().is_empty()
+            || id.is_some_and(crate::queue::is_turn_capped)
+        {
             return;
         }
         let mut requests = lock(&self.shared.user_requests);
@@ -549,7 +560,8 @@ impl Agent {
     /// The user's typed requests and the agent-written task texts the classifier reads. What a
     /// turn's message carries besides the user's words (state, hints, manifest, memories,
     /// attachments, instruction files, compaction summaries, the steering wrapper) is never
-    /// part of it: the root agent records the user's text as it arrives (`Shared::user_requests`).
+    /// part of it: the root agent records the user's text as it arrives (`Shared::user_requests`),
+    /// and never the text of a review wake.
     /// A session nobody attends was started with an agent's prompt, so what it records is a task;
     /// a sub-agent's own brief is a task too, and the session's user requests are still shown.
     fn classifier_context(&self) -> (Vec<String>, Vec<String>) {

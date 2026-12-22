@@ -893,6 +893,9 @@ impl DaemonState {
         // So do its terminals, and its file handles (before anything is removed).
         self.end_session_terminals(id);
         self.end_session_files(id);
+        // So do the approval cards that stand for its calls. After the session left the map:
+        // `bridge_permission` queues no card for it from then on, so none is left behind.
+        self.approvals().deny_session(id, "tool");
         if let Some(local) = self.local_supervisor() {
             local.end_session(id);
         }

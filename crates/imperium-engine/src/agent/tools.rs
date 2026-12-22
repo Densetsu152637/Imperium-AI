@@ -11,6 +11,7 @@ pub(super) enum Approval {
     /// its clients.
     TimedOut,
 }
+use ::ratio::frame::Mode;
 use ::ratio::host::DeniedBy;
 use imperium_policy::permissions::session_allowance;
 use imperium_policy::scope::{ScopeRefusal, ScopeVerdict, decide_scope};
@@ -729,8 +730,75 @@ impl Agent {
         }
     }
 
-    /// Asks the user to approve a call to `tool`, unless they allowed it for the session (and
-    /// the session is not in ask-every-time mode). `declined` is what the agent is told when it
+    /// What the permission rules say now of a call to `name`, one of the agent's own tools
+    /// ([`AgentTool`], `run_script` and the loader tools): whether an ask rule has it asked
+    /// first, or the text of its refusal. The rules are read for every call, so one the user
+    /// adds or removes during a turn decides the next call. What a capped turn asks about is
+    /// the caller's: some of these tools only read, or run calls that are judged themselves.
+    pub(super) fn own_tool_rules(
+        &self,
+        name: &str,
+        kind: CallKind,
+        summary: &str,
+    ) -> Result<bool, String> {
+        let judged =
+            self.workspace
+                .permissions()
+                .judge(self.caller(), name, &Target::Other, kind, None);
+        if let Decision::Refuse(why) = judged.decision {
+            return Err(self.refusal(why, refused(why, summary)));
+        }
+        let asks = judged.rule == Some(RuleAction::Ask);
+        if asks && self.fork.is_some() {
+            return Err(fork::ask_refusal(summary));
+        }
+        Ok(asks)
+    }
+
+    /// Asks the user `question` about a call to `name`, one of the agent's own tools: this call
+    /// or no, whatever the session allowed. The finished call's text when it was not approved.
+    pub(super) async fn own_tool_denied(
+        &self,
+        call: &ToolCall,
+        name: &str,
+        question: &str,
+    ) -> Option<String> {
+        let floored = self.workspace.permissions().is_capped();
+        let approval = self
+            .approve_decided(
+                name,
+                &Target::Other,
+                question,
+                Vec::new(),
+                false,
+                floored,
+                false,
+            )
+            .await;
+        (approval != Approval::Allowed).then(|| self.denied_approval(call, name, &approval))
+    }
+
+    /// The rules on a loader tool's call (`tool_search`, `call_tool`), and an ask rule's
+    /// question. The finished call's text when it may not run.
+    async fn loader_denied(
+        &self,
+        call: &ToolCall,
+        name: &str,
+        summary: &str,
+        arguments: &str,
+    ) -> Option<String> {
+        match self.own_tool_rules(name, CallKind::Read, summary) {
+            Ok(false) => None,
+            Ok(true) => {
+                self.own_tool_denied(call, name, &rule_question(summary, arguments))
+                    .await
+            }
+            Err(refusal) => Some(self.tool_finished(call, name, false, refusal, None)),
+        }
+    }
+
+    /// Asks the user to approve a call to `tool`, unless an ask rule already had them approve this
+    /// call, or they allowed it for the session (and the session is not in ask-every-time mode). `declined` is what the agent is told when it
     /// was not approved, followed by the user's comment, if they left one.
     pub(super) async fn approve(
         &self,
@@ -738,6 +806,9 @@ impl Agent {
         summary: &str,
         declined: &str,
     ) -> Result<(), String> {
+        if self.rule_approved.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let sticky = self.workspace.permissions().mode() != PermissionMode::Ask;
         let approval = self
             .approve_decided(
@@ -1299,8 +1370,12 @@ impl Agent {
     /// native loop reads them. A tool outside the file tools and commands has no target a frame
     /// can check (`Target::Other`): in a frame narrower than the session it is refused, since
     /// what it does in turn (a script's or a subagent's calls, an MCP server's) never passes
-    /// through the frame.
-    fn scope_verdict(&self, call: &crate::ratio::DispatchCall) -> ScopeVerdict {
+    /// through the frame. `tool_call` is the same call as `run_tool` takes it.
+    fn scope_verdict(
+        &self,
+        call: &crate::ratio::DispatchCall,
+        tool_call: &ToolCall,
+    ) -> ScopeVerdict {
         // A frame whose tool set is narrower than the session's cannot hold a tool that runs
         // other tools to it: their calls would never be checked against its set. Nor can it hold
         // a recall, whose stored results may be those of tools its set leaves out. A tool a
@@ -1313,22 +1388,34 @@ impl Agent {
                 return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
             }
         }
-        self.frame_verdict(&call.scope, &call.name, &call.arguments, call.host.as_ref())
+        self.frame_verdict(
+            &call.scope,
+            &call.name,
+            &call.arguments,
+            call.host.as_ref(),
+            self.fans_out(tool_call),
+        )
     }
 
     /// What a harness frame's mode, rules and folders say of a call of `name`; `host` is set for a
-    /// built-in the host runs itself.
+    /// built-in the host runs itself, `fans_out` for a call that runs other tools
+    /// ([`Self::fans_out`]).
     pub(super) fn frame_verdict(
         &self,
         frame: &::ratio::frame::Scope,
         name: &str,
         arguments: &str,
         host: Option<&crate::ratio::HostTool>,
+        fans_out: bool,
     ) -> ScopeVerdict {
         let mut scope = crate::ratio::call_scope(frame);
-        // A frame in the session's own mode adds nothing to it: the session's judge decides
-        // that mode's calls, with its own wording.
-        if scope.mode == self.workspace.permissions().mode() {
+        // The frame's mode is a limit the program set (a turn's scope starts without one, see
+        // `ratio::authority`). One that allows all the session's mode allows now adds nothing
+        // to it: the session's judge decides that mode's calls, with its own wording. That holds
+        // for a call that is judged now. A tool that runs other tools makes calls the frame never
+        // sees, and the user may widen the session before them, so there the limit stays.
+        let session = Mode::named(self.workspace.permissions().mode().as_str());
+        if session.is_some_and(|session| session.within(frame.mode)) && !fans_out {
             scope.mode = PermissionMode::Full;
         }
         let (kind, target) = match Invocation::parse(name, arguments) {
@@ -1362,6 +1449,18 @@ impl Agent {
             ),
         };
         decide_scope(&scope, name, kind, &target)
+    }
+
+    /// Whether a call runs other tools, or starts agents that do, which the session's mode
+    /// decides when they are made. `call_tool` counts as the call it stands for, read as
+    /// `run_call` reads it: that one call is judged at once. One that stands for none runs
+    /// nothing.
+    fn fans_out(&self, call: &ToolCall) -> bool {
+        self.unwrap_call(call).is_ok_and(|(inner, _)| {
+            let engine = self.engine_name(&inner.function.name);
+            let name = engine.as_deref().unwrap_or(&inner.function.name);
+            name != crate::agent::catalog::CALL_TOOL && FAN_OUT.contains(&name)
+        })
     }
 
     /// Runs a call of the session's Ratio harness exactly as the native loop runs a model's:
@@ -1419,7 +1518,7 @@ impl Agent {
             });
             return;
         }
-        let verdict = self.scope_verdict(&call);
+        let verdict = self.scope_verdict(&call, &tool_call);
         *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
         // A subagent this call starts is never wider than the frame it was made in.
         self.dispatch_scope = Some(Arc::clone(&call.scope));
@@ -1432,9 +1531,9 @@ impl Agent {
                     ScopeRefusal::Paths => (DeniedBy::Attenuation, "the harness frame's folders"),
                     ScopeRefusal::Unchecked => (
                         DeniedBy::Attenuation,
-                        "the harness's frame, which narrows the session (its mode, rules or \
-                         folders) and can check only a file tool's path or a command, so no \
-                         other tool runs inside it",
+                        "the harness's frame, which has limits of its own (its mode, rules or \
+                         folders) and can check only a file tool's path or a command, not what \
+                         this tool does",
                     ),
                 };
                 let text = format!("{name} was refused by {what}; it did not run.");
@@ -1808,6 +1907,19 @@ impl Agent {
         };
         self.call_started.store(false, Ordering::SeqCst);
         self.call_args_failed.store(false, Ordering::SeqCst);
+        // The rules on `call_tool` itself; the inner call meets those on its own tool.
+        if proxied
+            && let Some(denied) = self
+                .loader_denied(
+                    call,
+                    &call.function.name,
+                    "call a tool",
+                    &call.function.arguments,
+                )
+                .await
+        {
+            return denied;
+        }
         self.report_call(&effective.function.name, proxied);
         let output = self.run_effective(&effective).await;
         self.with_schema_advice(&effective, proxied, output)
@@ -1943,6 +2055,12 @@ impl Agent {
         // `tool_search` only reads the agent's own tool list, so neither a question's fork nor
         // an initiative review limits it (the tools it leads to are limited when they run).
         if name == TOOL_SEARCH && self.reactive() {
+            if let Some(denied) = self
+                .loader_denied(call, name, "search for tools", arguments)
+                .await
+            {
+                return denied;
+            }
             let Some(started) = self.tool_started(call, name, "search for tools".to_string())
             else {
                 return self.tool_finished(call, name, false, WITHDRAWN.into(), None);
@@ -2046,6 +2164,12 @@ impl Agent {
             AgentTool::BeginTask => "begin a task",
             AgentTool::EndTask => "end a task",
         };
+        // Deny rules first, in every mode; an ask rule's question comes after the refusals below.
+        let kind = tool.kind();
+        let by_rule = match self.own_tool_rules(name, kind, summary) {
+            Ok(asks) => asks,
+            Err(refusal) => return self.tool_finished(call, name, false, refusal, None),
+        };
         // Plan mode only reads: starting a session (which would not be in plan mode) or saving
         // a memory changes things.
         let start_allowed = matches!(tool, AgentTool::StartSession)
@@ -2095,42 +2219,24 @@ impl Agent {
                 None,
             );
         }
-        if self.workspace.permissions().is_capped()
-            && matches!(
-                tool,
-                AgentTool::SpawnAgent
-                    | AgentTool::SteerAgent
-                    | AgentTool::QueueAgent
-                    | AgentTool::ResumeAgent
-                    | AgentTool::KeepAsKnowledge
-                    | AgentTool::AskAgent
-                    | AgentTool::DelegateChunks
-                    | AgentTool::ActivatePlugin
-                    | AgentTool::StartSession
-                    | AgentTool::MemoryRemember
-                    | AgentTool::MemoryEdit
-                    | AgentTool::MemoryForget
-            )
-        {
-            if self.fork.is_some() {
-                return self.tool_finished(call, name, false, fork::ask_refusal(summary), None);
+        // An ask rule asks every time, in a capped turn or not: one question for both.
+        let capped = self.workspace.permissions().is_capped() && kind != CallKind::Read;
+        if capped && self.fork.is_some() {
+            return self.tool_finished(call, name, false, fork::ask_refusal(summary), None);
+        }
+        if capped || by_rule {
+            let mut question = summary.to_string();
+            if capped {
+                question.push_str(" (in a turn woken by review comments)");
             }
-            let question = format!("{summary} (in a turn woken by review comments)");
-            let approval = self
-                .approve_decided(
-                    name,
-                    &Target::Other,
-                    &question,
-                    Vec::new(),
-                    false,
-                    true,
-                    false,
-                )
-                .await;
-            if approval != Approval::Allowed {
-                return self.denied_approval(call, name, &approval);
+            if by_rule {
+                question = rule_question(&question, arguments);
+            }
+            if let Some(denied) = self.own_tool_denied(call, name, &question).await {
+                return denied;
             }
         }
+        self.rule_approved.store(by_rule, Ordering::SeqCst);
         let Some(started) = self.tool_started(call, name, summary.to_string()) else {
             return self.tool_finished(call, name, false, WITHDRAWN.into(), None);
         };
@@ -2321,6 +2427,7 @@ impl Agent {
         let readable_before = readable(self);
         // A read that ran with the others of its step already has its output.
         let (result, started) = self.read_result(call, &invocation, started).await;
+        let result = self.unless_stopped(&invocation, result);
         let (ok, output) = match result {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),
@@ -2426,6 +2533,49 @@ pub(super) enum AgentTool {
     EndTask,
 }
 
+impl AgentTool {
+    /// What a call to the tool does, for the permission rules and a capped turn: it reads, waits,
+    /// asks or keeps the agent's own notes ([`CallKind::Read`]), or it changes something outside
+    /// the conversation (agents, sessions, plugins, memory), which a capped turn asks about.
+    /// None asks by default. Every tool is named, so a new one does not compile without a kind.
+    fn kind(&self) -> CallKind {
+        match self {
+            Self::UpdatePlan
+            | Self::UpdateState
+            | Self::BeginTask
+            | Self::EndTask
+            | Self::AwaitTasks
+            | Self::ListAgents
+            | Self::ListKnowledgeAgents
+            | Self::AskUser
+            | Self::RequestClarification
+            | Self::LoadSkill
+            | Self::ContextLoad
+            | Self::MemorySearch
+            | Self::MemoryRead
+            | Self::RecallScope => CallKind::Read,
+            Self::SpawnAgent
+            | Self::SteerAgent
+            | Self::QueueAgent
+            | Self::ResumeAgent
+            | Self::KeepAsKnowledge
+            | Self::AskAgent
+            | Self::DelegateChunks
+            | Self::ActivatePlugin
+            | Self::StartSession
+            | Self::MemoryRemember
+            | Self::MemoryEdit
+            | Self::MemoryForget => CallKind::Other { asks: false },
+        }
+    }
+}
+
+/// An ask rule's question about a call to one of the agent's own tools: what it does and all it
+/// was given, so what is approved is what runs.
+pub(super) fn rule_question(summary: &str, arguments: &str) -> String {
+    format!("{summary}: {arguments}")
+}
+
 /// What a call a hook rewrote starts its result with.
 pub(super) const REWRITE_NOTE: &str = "(A hook rewrote this call's arguments before it ran.)\n";
 
@@ -2493,8 +2643,9 @@ const HARNESS_READS: &[&str] = &[
 ];
 
 /// The tools that run other tools (a program's calls, a subagent's, the wrapped call), or
-/// start agents that do: a frame narrower than the session in its tool set refuses them, as
-/// their calls would not be checked against it.
+/// start agents that do: a frame narrower than the session in its tool set, or with a mode of its
+/// own, refuses them, as their calls would not be checked against it. For the mode, `call_tool`
+/// counts as the call it wraps ([`Agent::fans_out`]).
 const FAN_OUT: &[&str] = &[
     script::RUN_SCRIPT,
     crate::agent::catalog::CALL_TOOL,

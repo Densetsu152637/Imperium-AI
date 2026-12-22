@@ -37,7 +37,7 @@ impl Agent {
             } else {
                 Vec::new()
             };
-            self.note_user_request(&message.text);
+            self.note_message(Some(&message.id), &message.text);
             let rendered = self.render_attachments(&message.attachments).await;
             self.emit(SessionEvent::Steered {
                 id: message.id,
@@ -138,8 +138,7 @@ impl Agent {
         attached: &mut Option<LocalPresence>,
         holder: &str,
     ) {
-        let mut stop = self.shared.controls.stop_signal();
-        if !*stop.borrow_and_update() {
+        if !self.shared.controls.is_stopped() {
             return;
         }
         *attached = None;
@@ -156,7 +155,7 @@ impl Agent {
         if let Some(local) = self.local_models() {
             local.suspend(&self.model.model, holder).await;
         }
-        let _ = stop.wait_for(|stopped| !*stopped).await;
+        self.shared.controls.until_resumed(&self.id).await;
         if keeps {
             self.shared.drop_held_turn();
         }
@@ -211,8 +210,7 @@ impl Agent {
         let _asleep = self
             .local_models()
             .map(|local| local.waiting(&self.model.model, &self.holder()));
-        let mut stop = self.shared.controls.stop_signal();
-        let _ = stop.wait_for(|stopped| !*stopped).await;
+        self.shared.controls.until_resumed(&self.id).await;
         if round.is_some() {
             self.shared.drop_held_turn();
         }

@@ -175,7 +175,7 @@ impl Agent {
         if let Some(frame) = &self.dispatch_scope
             && !(frame.tools.allows(tool)
                 && matches!(
-                    self.frame_verdict(frame, tool, &arguments, None),
+                    self.frame_verdict(frame, tool, &arguments, None, false),
                     imperium_policy::scope::ScopeVerdict::Within
                 ))
         {

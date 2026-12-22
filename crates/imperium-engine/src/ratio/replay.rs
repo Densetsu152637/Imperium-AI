@@ -775,7 +775,6 @@ pub async fn replay_turn(
         .parse::<imperium_api::PermissionMode>()
         .map_err(|error| error.to_string())?;
     let scope = authority(
-        mode,
         setup
             .tools
             .as_ref()
@@ -790,6 +789,8 @@ pub async fn replay_turn(
     config.entry_package.clone_from(&program.name);
     config.entry_may_replace = setup.may_replace;
     config.redact_key = Some(keys.redact());
+    // As in the turn, the mode is the session's and no limit of the frames.
+    config.mode = Some(Arc::new(move || mode));
     let host = RatioHost::new(config);
     let cards = setup
         .models

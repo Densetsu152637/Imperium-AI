@@ -273,7 +273,7 @@ impl Inboxes {
         }
         let mut root_queue: VecDeque<QueuedMessage> = root_queue.unwrap_or_default().into();
         let restored = root_queue.len();
-        root_queue.retain(|message| !message.id.starts_with(TURN_CAPPED));
+        root_queue.retain(|message| !is_turn_capped(&message.id));
         let inboxes = Inboxes {
             emitter,
             next_id: AtomicU64::new(last_id),
@@ -404,6 +404,11 @@ const TURN_CAPPED: &str = "capped-";
 /// the message instead of running it without.
 pub fn turn_capped_id(reserved: &str) -> String {
     format!("{TURN_CAPPED}{reserved}")
+}
+
+/// Whether `id` was made by [`turn_capped_id`].
+pub(crate) fn is_turn_capped(id: &str) -> bool {
+    id.starts_with(TURN_CAPPED)
 }
 
 /// The number in a message id such as `q12`; 0 for anything else.

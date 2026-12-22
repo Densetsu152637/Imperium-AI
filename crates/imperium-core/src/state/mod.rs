@@ -461,6 +461,7 @@ impl DaemonState {
         );
         let initiative =
             crate::initiative::InitiativeBook::load(paths.data_dir().join("initiative.json"));
+        let approvals = Approvals::load(paths.data_dir());
         let cloud =
             crate::cloud::Cloud::new(imperium_config::CloudSecrets::new(Arc::clone(&secrets)));
         let state = Arc::new_cyclic(|me| DaemonState {
@@ -494,7 +495,7 @@ impl DaemonState {
             gh: OnceLock::new(),
             announcements: broadcast::channel(256).0,
             scheduler: OnceLock::new(),
-            approvals: Approvals::default(),
+            approvals,
             trust_presence: RwLock::new(None),
             project_agents: ProjectAgents::default(),
             initiative,

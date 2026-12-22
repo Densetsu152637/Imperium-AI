@@ -106,7 +106,9 @@ function connect() {
     try {
       await call("system.handshake", { client: { name: "imperium-phone", version: "0.2.0" }, protocol: { major: 0, minor: 2 } });
       status("Connected", "ok");
-      for (const approval of (await call("approvals.list")).approvals) approvals.set(approval.id, approval);
+      const pending = (await call("approvals.list")).approvals;
+      approvals.clear();
+      for (const approval of pending) approvals.set(approval.id, approval);
       renderApprovals();
       const sessions = (await call("session.list")).sessions;
       $("sessions").innerHTML = sessions.length

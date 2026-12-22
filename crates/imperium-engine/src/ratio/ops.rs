@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ::ratio::frame::FrameCtx;
+use ::ratio::frame::{FrameCtx, Mode};
 use ::ratio::host::{
     DeniedBy, EffectCtx, HostError, HostFuture, Operation, SinkRule, operation_rule,
 };
@@ -504,10 +504,7 @@ impl RatioHost {
             Value::list(items.iter().map(|t| Value::text(t)).collect())
                 .map_err(|fault| invalid(&format!("`session.info`: {fault:?}")))
         };
-        let mode = self
-            .frames
-            .scope_of(&frame.path)
-            .map_or(self.scope.mode, |s| s.mode);
+        let mode = self.frame_mode(frame);
         Value::record(vec![
             ("id", Value::text(&info.id)),
             ("title", Value::text(&info.title)),
@@ -593,6 +590,20 @@ impl RatioHost {
 
 /// `memory.*`.
 impl RatioHost {
+    /// What holds for the frame's next call: the session's mode now, within the frame's own
+    /// limit. An unknown mode name falls to the strictest.
+    fn frame_mode(&self, frame: &FrameCtx) -> Mode {
+        let limit = self
+            .frames
+            .scope_of(&frame.path)
+            .map_or(self.scope.mode, |s| s.mode);
+        self.mode.as_ref().map_or(limit, |now| {
+            Mode::named(now().as_str())
+                .unwrap_or(Mode::Plan)
+                .meet(limit)
+        })
+    }
+
     pub(super) fn memory_operation(
         self: &Arc<Self>,
         frame: &FrameCtx,
@@ -957,11 +968,7 @@ impl RatioHost {
                     .ok_or_else(|| not_found("this entry was started with a task, not a turn")),
             ),
             "session.attended" => ready(Ok(Value::bool(self.attended(frame)))),
-            "session.mode" => {
-                let scope = self.frames.scope_of(&frame.path);
-                let mode = scope.map_or(self.scope.mode, |s| s.mode);
-                ready(Ok(Value::text(mode.name())))
-            }
+            "session.mode" => ready(Ok(Value::text(self.frame_mode(frame).name()))),
             "session.folders" => ready(texts(&self.info.folders)),
             "session.scratch_folder" => ready(Ok(self
                 .info

@@ -398,7 +398,7 @@ impl DaemonState {
 
     /// Waits for the root agent's turn to end, returning its reply. Permission requests from
     /// any of the session's agents are queued as approval requests, since nobody may be
-    /// watching the session. Archiving the session ends the wait with an error.
+    /// watching the session. Archiving or deleting the session ends the wait with an error.
     pub async fn wait_for_turn(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -434,13 +434,13 @@ impl DaemonState {
                 }
             }
         };
-        // Archiving stops the session, so its turn never ends; the handle held here would keep
-        // that turn waiting for a resume.
+        // Archiving or deleting stops the session, so its turn never ends; the handle held here
+        // would keep that turn waiting for a resume.
         let ended = async {
             tokio::select! {
                 biased;
                 ended = turn => ended,
-                () = self.until_archived(session.id()) => Err("the session was archived".to_string()),
+                why = self.until_gone(session) => Err(why),
             }
         };
         let outcome = crate::autofix::review::in_time(session.id(), timeout, ended).await;
@@ -454,17 +454,39 @@ impl DaemonState {
         }
     }
 
-    /// Waits until the session `id` is archived.
-    pub(crate) async fn until_archived(&self, id: &str) {
-        while !self.is_archived(id) {
+    /// Whether `session` is still what runs under its id: not archived or deleted, nor followed
+    /// by another run of it (unarchived again, moved).
+    pub(crate) fn is_live(&self, session: &Arc<Session>) -> bool {
+        self.session(session.id())
+            .is_some_and(|live| Arc::ptr_eq(&live, session))
+    }
+
+    /// Waits until `session` is gone ([`DaemonState::is_live`]) and says why. A stopped turn of
+    /// it never ends then, so whatever waits for the turn ends its wait with this.
+    pub(crate) async fn until_gone(&self, session: &Arc<Session>) -> String {
+        while self.is_live(session) {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        // Archiving writes the record before the session leaves the map, and lists it as
+        // archived after that: the record tells the two apart at every moment.
+        let archived = || {
+            let record = std::fs::read_to_string(self.meta_path(session.id())).ok()?;
+            let record: serde_json::Value = serde_json::from_str(&record).ok()?;
+            Some(record["archived"] == true)
+        };
+        if self.session(session.id()).is_some() {
+            "the session was started again".to_string()
+        } else if archived() == Some(true) {
+            "the session was archived".to_string()
+        } else {
+            "the session was deleted".to_string()
         }
     }
 
     /// Answers a session's permission request through the approval queue. A request declined there
     /// is denied with a comment: nobody is watching the session to say what to do instead, so its
     /// turn goes on rather than stopping as it does on a bare No. A request of a session archived
-    /// meanwhile is denied without asking, with a bare No: its turn is over.
+    /// or deleted meanwhile is denied without asking, with a bare No: its turn is over.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -481,10 +503,17 @@ impl DaemonState {
             );
             return;
         }
-        // Held while the card is queued: archiving lists the session here and then takes its
-        // cards back, so a card is either taken back there or not queued at all.
-        let archived = self.archived_map();
-        if archived.contains_key(session.id()) {
+        // Held while the card is queued: archiving and deleting take the session out of this map
+        // and then take its cards back, so a card is either taken back there or not queued at all.
+        let live = self
+            .sessions
+            .lock()
+            .expect("session map lock is never poisoned by a panic while held");
+        if !live
+            .get(session.id())
+            .is_some_and(|live| Arc::ptr_eq(live, session))
+        {
+            drop(live);
             let _ = session.respond(request_id, PermissionDecision::Deny);
             return;
         }
@@ -494,7 +523,7 @@ impl DaemonState {
             session.id(),
             format!("{tool} in session {}: {summary}", session.id()),
         );
-        drop(archived);
+        drop(live);
         // Subscribed before the task starts, so a withdrawal from here on is not missed; the task
         // looks for an earlier one itself.
         let mut events = session.subscribe();
