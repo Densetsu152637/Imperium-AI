@@ -16,8 +16,8 @@ const SEARCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub type SearchFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<Hit>, WebError>> + Send + 'a>>;
 
-/// Where `web_search` sends queries; [`Searxng`], [`Brave`], [`Tavily`], [`Kagi`], and [`Exa`]
-/// are built in.
+/// Where `web_search` sends queries; [`Local`], [`Searxng`], [`Brave`], [`Tavily`], [`Kagi`], and
+/// [`Exa`] are built in.
 pub trait SearchProvider: Send + Sync + fmt::Debug {
     /// Results for `query`, asking for `count` (1 to 20). Extra results are dropped by the caller.
     fn search<'a>(
@@ -28,8 +28,39 @@ pub trait SearchProvider: Send + Sync + fmt::Debug {
     ) -> SearchFuture<'a>;
 }
 
+/// Where the search server the daemon runs on this computer answers, and what it wants to see.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalEndpoint {
+    /// `http://127.0.0.1:<port>`.
+    pub base_url: String,
+    /// The `X-Imperium-Search-Token` of this launch of the server.
+    pub token: String,
+}
+
+// The token stays out of logs and error messages.
+impl fmt::Debug for LocalEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalEndpoint")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+pub type LocalEndpointFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<LocalEndpoint, WebError>> + Send + 'a>>;
+
+/// The search server the daemon runs on this computer.
+pub trait LocalInstance: Send + Sync + fmt::Debug {
+    /// Makes sure the server runs, starting it when it does not, and says where it answers.
+    /// An error says why there is none: not installed, or it did not start.
+    fn endpoint(&self) -> LocalEndpointFuture<'_>;
+}
+
 /// What providers may use from `[web]`.
 pub struct SearchConfig<'a> {
+    /// The daemon's own search server, for `local`; `None` where there is no daemon to run one.
+    pub local: Option<&'a Arc<dyn LocalInstance>>,
     /// `web.searxng_url`.
     pub searxng_url: &'a str,
     /// Loads the key for the named provider (its own `web.<name>_key`, else `web.api_key`);
@@ -41,7 +72,8 @@ pub struct SearchConfig<'a> {
 pub type SearchProviderBuilder =
     Box<dyn Fn(&SearchConfig<'_>) -> Option<Arc<dyn SearchProvider>> + Send + Sync>;
 
-/// Provider builders by `web.search` name. The default has `searxng`, `brave`, `tavily`, `kagi`, and `exa`.
+/// Provider builders by `web.search` name. The default has `local`, `searxng`, `brave`,
+/// `tavily`, `kagi`, and `exa`.
 pub struct SearchProviders {
     builders: Vec<(String, SearchProviderBuilder)>,
 }
@@ -51,6 +83,11 @@ impl Default for SearchProviders {
         let mut providers = SearchProviders {
             builders: Vec::new(),
         };
+        providers.register("local", |config| {
+            config.local.map(|instance| {
+                Arc::new(Local::new(Arc::clone(instance))) as Arc<dyn SearchProvider>
+            })
+        });
         providers.register("searxng", |config| {
             (!config.searxng_url.is_empty()).then(|| {
                 Arc::new(Searxng {
@@ -96,6 +133,141 @@ impl SearchProviders {
             .iter()
             .find(|(existing, _)| existing == name)
             .and_then(|(_, builder)| builder(config))
+    }
+}
+
+/// SearXNG on this computer, run by the daemon ([`LocalInstance`]). It is a provider even while
+/// nothing is installed: its searches then say so.
+#[derive(Debug, Clone)]
+pub struct Local {
+    instance: Arc<dyn LocalInstance>,
+    /// A client of its own that never uses a proxy: the shared one follows `HTTP_PROXY`, which
+    /// would be handed the token. `None` when it could not be built.
+    http: Option<reqwest::Client>,
+}
+
+impl Local {
+    pub fn new(instance: Arc<dyn LocalInstance>) -> Self {
+        Local {
+            instance,
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(crate::TIMEOUT)
+                .user_agent(crate::USER_AGENT)
+                .build()
+                .ok(),
+        }
+    }
+
+    /// One query to the running server. `Err(None)` is a failure worth one more try: no
+    /// connection, or a server error.
+    async fn ask(
+        http: &reqwest::Client,
+        endpoint: &LocalEndpoint,
+        query: &str,
+    ) -> Result<Value, Option<WebError>> {
+        let response = http
+            .get(format!("{}/search", endpoint.base_url))
+            .query(&[("q", query), ("format", "json")])
+            .header("X-Imperium-Search-Token", &endpoint.token)
+            .send()
+            .await
+            .map_err(|error| {
+                (!error.is_connect()).then(|| {
+                    WebError::Http(format!(
+                        "local search did not answer: {}",
+                        error.without_url()
+                    ))
+                })
+            })?;
+        let status = response.status();
+        if status.is_server_error() {
+            return Err(None);
+        }
+        if status.as_u16() == 403 {
+            return Err(Some(WebError::Http(
+                "local search is misconfigured (its JSON format is off)".into(),
+            )));
+        }
+        if !status.is_success() {
+            return Err(Some(WebError::Http(format!(
+                "local search refused the request (HTTP {})",
+                status.as_u16()
+            ))));
+        }
+        let body = crate::read_capped(response, SEARCH_BODY_BYTES).await;
+        serde_json::from_str(&body).map_err(|_| {
+            Some(WebError::Http(
+                "local search did not answer with JSON".into(),
+            ))
+        })
+    }
+}
+
+/// The engines that pushed back (`unresponsive_engines`: pairs of a name and a reason), each with
+/// the kind of its reason. SearXNG's own text is not repeated: part of it comes from the engine.
+fn walled_engines(body: &Value) -> Vec<String> {
+    const SHOWN: usize = 10;
+    const NAME_CHARS: usize = 40;
+    body.get("unresponsive_engines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            let reason = pair.get(1)?.as_str()?.to_ascii_lowercase();
+            let kind = if reason.contains("captcha") {
+                "CAPTCHA"
+            } else if reason.contains("too many requests") {
+                "too many requests"
+            } else if reason.contains("access denied") {
+                "access denied"
+            } else {
+                return None;
+            };
+            let name: String = pair
+                .get(0)?
+                .as_str()?
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '+'))
+                .take(NAME_CHARS)
+                .collect();
+            Some(format!("{name}: {kind}"))
+        })
+        .take(SHOWN)
+        .collect()
+}
+
+impl SearchProvider for Local {
+    fn search<'a>(
+        &'a self,
+        _http: &'a reqwest::Client,
+        query: &'a str,
+        _count: usize,
+    ) -> SearchFuture<'a> {
+        Box::pin(async move {
+            let http = self
+                .http
+                .as_ref()
+                .ok_or_else(|| WebError::Http("local search has no HTTP client".into()))?;
+            // A server that crashed since the last search is started again by the second
+            // `endpoint`.
+            for _ in 0..2 {
+                let endpoint = self.instance.endpoint().await?;
+                let body = match Self::ask(http, &endpoint, query).await {
+                    Ok(body) => body,
+                    Err(Some(error)) => return Err(error),
+                    Err(None) => continue,
+                };
+                let hits = parse_hits(body.get("results"));
+                let walled = walled_engines(&body);
+                if hits.is_empty() && !walled.is_empty() {
+                    return Err(blocked("local search".into(), walled.join(", "), None));
+                }
+                return Ok(hits);
+            }
+            Err(WebError::Http("local search failed twice".into()))
+        })
     }
 }
 

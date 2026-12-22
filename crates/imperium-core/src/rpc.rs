@@ -159,6 +159,7 @@ mod environments;
 pub(crate) mod errors;
 mod files;
 mod harnesses;
+mod local_search;
 mod models;
 mod pets;
 mod policy;
@@ -585,6 +586,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_models(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_local_search(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_environments(&mut c) {
@@ -1263,6 +1267,30 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": "web.allow_domains", "value": ["x.example"]}),
             ),
+            // Where searches go, and the engines that see them.
+            (
+                ConfigSet::NAME,
+                json!({"key": "web", "value": {"search": "brave"}}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "web.search", "value": "brave"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "web.local.engines", "value": ["bing"]}),
+            ),
+            // Programs the daemon downloads and runs.
+            (
+                "local_search.install",
+                json!({"commit": "0123456789abcdef0123456789abcdef01234567"}),
+            ),
+            (
+                "local_search.update",
+                json!({"commit": "0123456789abcdef0123456789abcdef01234567"}),
+            ),
+            ("local_search.use", json!({"commit": "0123456789ab"})),
+            ("local_search.remove", json!({})),
             (
                 ConfigSet::NAME,
                 json!({"key": "github.autofix.push", "value": "auto"}),
@@ -2715,12 +2743,11 @@ mod tests {
         // Every other runtime setting is the user's too, and so is a key nobody has classified.
         for (id, key) in [
             (13, "runtime.llamacpp.idle_unload_s"),
-            (14, "web.search"),
+            (14, "models.local.enabled"),
             (15, "hooks"),
             (16, "mcp.servers"),
             (17, "browser.cookies"),
             (18, "extensions.lazy"),
-            (19, "models.local.enabled"),
             (20, "daemon.port"),
             (21, "something.new"),
             // Spelt another way, a key is not the one an agent may set.

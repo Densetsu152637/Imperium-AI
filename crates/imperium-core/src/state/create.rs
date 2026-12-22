@@ -245,7 +245,9 @@ impl DaemonState {
             let name = &own.or(web.api_key.as_ref())?.secret;
             self.secrets.load(name).ok().flatten()
         };
+        let local = self.local_search();
         let config = SearchConfig {
+            local: Some(&local),
             searxng_url: &web.searxng_url,
             api_key: &key,
         };

@@ -113,6 +113,9 @@ fn check_written(written: &[&str], settings: &crate::Settings) -> Result<(), Str
     {
         crate::check_llama_server(path)?;
     }
+    if written.contains(&"web.local.engines") {
+        crate::check_local_search_engines(&settings.web.local.engines)?;
+    }
     Ok(())
 }
 

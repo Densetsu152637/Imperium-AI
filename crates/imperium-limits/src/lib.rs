@@ -79,6 +79,8 @@ pub enum Class {
     Cas,
     Script,
     Browser,
+    /// The managed local search server (SearXNG on loopback).
+    Search,
     Internal,
     Model,
 }
@@ -95,6 +97,7 @@ impl Class {
             Self::Cas => "cas",
             Self::Script => "script",
             Self::Browser => "browser",
+            Self::Search => "search",
             Self::Internal => "internal",
             Self::Model => "model",
         }

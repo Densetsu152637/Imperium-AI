@@ -45,6 +45,132 @@ fn set_writes_the_user_file_and_keeps_comments_and_unknown_keys() {
 }
 
 #[test]
+fn local_is_the_default_search_provider_and_may_be_a_fallback() {
+    let (_home, paths) = home();
+    let web = |paths: &Paths| {
+        load(paths, None, owned(&[]))
+            .unwrap()
+            .settings()
+            .unwrap()
+            .web
+    };
+    let fresh = web(&paths);
+    assert_eq!(fresh.search, "local");
+    assert!(
+        fresh.search_fallback.is_empty(),
+        "nothing hosted is tried unasked"
+    );
+    set_user_setting(&paths, "web.search", &Json::from("local"), []).unwrap();
+    set_user_setting(
+        &paths,
+        "web.search_fallback",
+        &Json::from(vec!["local"]),
+        [],
+    )
+    .unwrap();
+    let saved = web(&paths);
+    assert_eq!(saved.search, "local");
+    assert_eq!(saved.search_fallback, ["local"]);
+}
+
+/// The new default changes nothing a user chose: `none` written out stays off, and every provider
+/// stays as it is, with its URL, key and fallbacks. The file is not rewritten.
+#[test]
+fn a_search_provider_the_user_chose_is_untouched_by_the_new_default() {
+    let chosen: [(&str, &str, &[&str]); 9] = [
+        ("", "local", &[]),
+        ("[web]\nenabled = true\n", "local", &[]),
+        ("[web]\nsearch = \"none\"\n", "none", &[]),
+        (
+            "[web]\nsearch = \"searxng\"\nsearxng_url = \"http://127.0.0.1:8888\"\n",
+            "searxng",
+            &[],
+        ),
+        (
+            "[web]\nsearch = \"searxng\"\nsearxng_url = \"https://search.example\"\n",
+            "searxng",
+            &[],
+        ),
+        ("[web]\nsearch = \"brave\"\n", "brave", &[]),
+        ("[web]\nsearch = \"tavily\"\n", "tavily", &[]),
+        ("[web]\nsearch = \"kagi\"\n", "kagi", &[]),
+        (
+            "[web]\nsearch = \"exa\"\nsearch_fallback = [\"brave\"]\n",
+            "exa",
+            &["brave"],
+        ),
+    ];
+    for (text, search, fallback) in chosen {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.user_config_file(), text).unwrap();
+        let web = load(&paths, None, owned(&[]))
+            .unwrap()
+            .settings()
+            .unwrap()
+            .web;
+        assert_eq!(web.search, search, "{text}");
+        assert_eq!(web.search_fallback, fallback, "{text}");
+        if text.contains("searxng_url") {
+            assert!(text.contains(&web.searxng_url) && !web.searxng_url.is_empty());
+        }
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            text
+        );
+    }
+}
+
+#[test]
+fn local_search_engines_can_be_turned_off_and_refused_ones_never_on() {
+    let (_home, paths) = home();
+    let local = || {
+        load(&paths, None, owned(&[]))
+            .unwrap()
+            .settings()
+            .unwrap()
+            .web
+            .local
+    };
+    let engines = |names: &[&str]| Json::from(names.to_vec());
+    let defaults = local().engines;
+    for on in ["duckduckgo", "google", "bing", "brave"] {
+        assert!(defaults.iter().any(|name| name == on), "{on}: {defaults:?}");
+    }
+
+    let key = "web.local.engines";
+    set_user_setting(&paths, key, &engines(&["duckduckgo", "brave"]), []).unwrap();
+    assert_eq!(local().usable_engines(), ["duckduckgo", "brave"]);
+    let unusable: [(&[&str], &str); 4] = [
+        (&["duckduckgo", "startpage"], "challenge page"),
+        (&["wikipedia"], "contact address"),
+        (&["no such engine"], "each entry must be one of"),
+        (&[], "at least one engine"),
+    ];
+    for (names, why) in unusable {
+        let error = set_user_setting(&paths, key, &engines(names), []).unwrap_err();
+        assert!(error.to_string().contains(why), "{names:?}: {error}");
+        assert_eq!(local().engines, ["duckduckgo", "brave"], "{names:?}");
+    }
+    for (key, value) in [
+        ("web.local.timeout_s", Json::from(0)),
+        ("web.local.timeout_s", Json::from(31)),
+        ("web.local.safe_search", Json::from("on")),
+        ("web.local.idle_stop_s", Json::from(604_801)),
+    ] {
+        set_user_setting(&paths, key, &value, []).unwrap_err();
+    }
+
+    // A name that a later pin no longer has does not stop Imperium: it is left out.
+    std::fs::write(
+        paths.user_config_file(),
+        "[web.local]\nengines = [\"gone\", \"startpage\", \"bing\"]\n",
+    )
+    .unwrap();
+    assert_eq!(local().usable_engines(), ["bing"]);
+}
+
+#[test]
 fn search_fallbacks_and_provider_keys_are_settings_and_keys_are_secret_names() {
     let (_home, paths) = home();
     let web = |paths: &Paths| {
@@ -119,7 +245,7 @@ fn set_null_removes_the_key_so_the_default_applies() {
     let state = set_user_setting(&paths, "web.search", &Json::Null, []).unwrap();
     assert_eq!(
         (state.value.clone(), state.source.kind()),
-        (Json::from("none"), "default")
+        (Json::from("local"), "default")
     );
     let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
     assert!(!text.contains("search"), "{text}");
