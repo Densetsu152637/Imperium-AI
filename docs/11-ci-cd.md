@@ -130,22 +130,33 @@ stability markers still run on their existing events.
 
 ### Node PRs into a release train
 
-A PR targeting `release/<version>` uses `CI gate (release train)`. Ordinary nodes run change
+A PR targeting `release/<version>` uses `CI gate (release train)`. Every one runs the same light
+checks, whether or not it carries the `security` label or touches a sensitive path: change
 detection, Markdown and workflow checks, Rust format and clippy, web lint and typechecking, and
 the dependency-pin checks, as applicable. The Ratio rule still requires the released tag to agree
-with the workspace lock and harness pin. Build, test, bundle, and optional live suites run on the
-outgoing PR to the integration branch under its usual rules. Manual bundle runs remain available.
+with the workspace lock and harness pin. Build, test, bundle and optional live suites run on the
+train's own pull request. Manual bundle runs remain available.
 
-A node with the `security` label or touching a path in the base branch's `scripts/ci/detect-train.sh` runs the full
-applicable CI suite when ready for review, with Linux and Windows both required. Sensitive paths
-require the `security` label on the node and on a train PR into `experimental`. Maintainers merge
-security PRs by hand after the OS checks and critic review pass. Recheck the verdict after a
-label change, which reruns CI. The bundle check also runs for security-labelled nodes when its
-existing path filters match.
+The reason: nothing in a release train reaches `experimental` or `main` except through the train's
+own pull request, which runs and gates the full suites on the combined change. Running them on each
+node as well repeats that work without protecting either branch.
 
-A release train's own pull request (`release/*` into `experimental`) does not take the one-OS rule below:
-whatever paths changed and with or without the `security` label, `rust`, `script-worker` and `limits` need Linux
-and Windows green, and `deny`, `confine (ubuntu-24.04)`, `sandbox-noble` and `limits-dbus` gate.
+`scripts/ci/detect-train.sh` (the base branch's copy) still recognises paths that decide or enforce
+authority. It only tells people: when a pull request into a train, or a train's pull request into
+`experimental`, touches such a path (or its changes cannot be read) and has no `security` label, the
+gate raises a warning and the job summary says that it needs a security review and a merge by hand.
+The gate does not fail and no further suites start. Maintainers merge security PRs by hand after
+critic review.
+
+A release train's own pull request (`release/*` into `experimental` or `main`) runs the full suites
+whatever paths changed and with or without the `security` label, and does not take the one-OS rule
+below: `rust`, `script-worker` and `limits` need Linux and Windows green, `deny`,
+`confine (ubuntu-24.04)`, `sandbox-noble` and `limits-dbus` gate, and so does the Linux presence
+test when it applies. A missing, skipped or cancelled job does not pass. Into `main` every job
+gates, macOS included.
+
+A security change that goes straight to `experimental` or `main`, outside a train, keeps the full
+requirement described below.
 
 ### Merge rule on a pull request into `experimental`
 

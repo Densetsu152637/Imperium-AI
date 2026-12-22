@@ -10,7 +10,7 @@ name: Bundle check
 # request into main, and a manual run, build the full set. Draft pull requests build nothing.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/build.yml
       - .github/workflows/bundle-check.yml
@@ -32,17 +32,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: bundle-check-${{ github.ref }}-${{ !startsWith(github.base_ref, 'release/') && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && 'label' || 'build' }}
+  group: bundle-check-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    # Label events can change a release node's coverage. Elsewhere preserve the existing triggers.
+    # A pull request into a release train builds nothing: the train's own pull request does.
     if: >-
       github.event.pull_request.draft != true &&
-      (github.event_name == 'workflow_dispatch' ||
-       (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) ||
-       (!startsWith(github.base_ref, 'release/') && github.event.action != 'labeled' && github.event.action != 'unlabeled'))
+      (github.event_name == 'workflow_dispatch' || !startsWith(github.base_ref, 'release/'))
     uses: ./.github/workflows/build.yml
     with:
       channel: bundle-check
