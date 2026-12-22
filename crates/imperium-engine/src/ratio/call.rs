@@ -1,10 +1,13 @@
 //! One model call of a Ratio program: the attempts it takes, what each is charged, and how its
 //! stream ends.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use ::ratio::frame::{
+    Admission, Amounts, Ledgers, MIN_REPLY_TOKENS, ModelCall, NodeId, Reservation,
+};
 use ::ratio::host::{
     EffectCtx, Finish, HostError, Labelled, MAX_STREAM_BYTES, MAX_STREAM_DELTAS, StreamEnd,
     StreamItem, Usage,
@@ -18,6 +21,96 @@ use super::models::{Extras, ModelEntry, StreamRequest, UsageSink, cost_of, sleep
 use super::resend::{CallState, at_reply_limit};
 use crate::runtime::{CallError, CallSpec, CallTicket, Held};
 use crate::thinking::{ThinkingWatch, most_tokens};
+use crate::{BudgetGate, BudgetVerdict};
+
+/// What a turn's `model.chat` calls have asked so far.
+#[derive(Debug, Default)]
+pub(super) struct TurnRequests {
+    made: AtomicU32,
+    asked_again: AtomicBool,
+}
+
+impl TurnRequests {
+    /// A `model.chat` sends its request.
+    pub(super) fn count(&self) {
+        self.made.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A new turn.
+    pub(super) fn clear(&self) {
+        self.made.store(0, Ordering::SeqCst);
+        self.asked_again.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The limits a `model.chat` must find room under to ask again after an empty answer.
+#[derive(Clone, Debug)]
+pub(super) struct AskAgain {
+    pub(super) turn: Arc<TurnRequests>,
+    /// `agents.max_steps`; 0 is no cap.
+    pub(super) max_steps: u32,
+    pub(super) gate: Option<Arc<dyn BudgetGate>>,
+    /// The calling frame's ledger.
+    pub(super) ledgers: Ledgers,
+    pub(super) node: NodeId,
+}
+
+impl AskAgain {
+    /// Takes room for the turn's one second request, or `None` when a limit leaves none. A
+    /// budget that would ask the user leaves none: a Ratio turn cannot wait for the answer.
+    fn take(&self, req: &StreamRequest) -> Option<SecondRequest> {
+        if self.max_steps != 0 && self.turn.made.load(Ordering::SeqCst) >= self.max_steps {
+            return None;
+        }
+        if let Some(gate) = &self.gate
+            && gate.check(&req.entry.spec) != BudgetVerdict::Go
+        {
+            return None;
+        }
+        // Admitted as Ratio admitted the first: a call, its input and its whole reply.
+        let call = ModelCall {
+            input: req.input_estimate,
+            max_tokens: req.max_tokens,
+            card: req.entry.card,
+            min_reply: MIN_REPLY_TOKENS,
+        };
+        let Admission::Admitted(reservation) = self.ledgers.admit_model(self.node, &call) else {
+            return None;
+        };
+        let most = req.entry.card.max_output;
+        let asked = req
+            .max_tokens
+            .map(|asked| most.map_or(asked, |most| asked.min(most)));
+        // Less room than the request asks for is no room: it is sent as it was.
+        let short = matches!((asked, reservation.max_tokens), (Some(a), Some(left)) if left < a);
+        if short || self.turn.asked_again.swap(true, Ordering::SeqCst) {
+            let _ = self.ledgers.cancel(&reservation);
+            return None;
+        }
+        self.turn.count();
+        Some(SecondRequest {
+            ledgers: self.ledgers.clone(),
+            reservation,
+        })
+    }
+}
+
+/// A second request's place in the frame's ledger. Its tokens and cost reach the ledger with
+/// the call's reply; the model call is counted when this drops.
+struct SecondRequest {
+    ledgers: Ledgers,
+    reservation: Reservation,
+}
+
+impl Drop for SecondRequest {
+    fn drop(&mut self) {
+        let used = Amounts {
+            model_calls: 1,
+            ..Amounts::default()
+        };
+        let _ = self.ledgers.complete(&self.reservation, used);
+    }
+}
 
 /// How the request's future ended.
 pub(super) enum Ended<T> {
@@ -469,8 +562,8 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
     let counts = Arc::new(Counts::default());
     let mut retried = false;
     let mut state = CallState::default();
-    let mut asked_again = false;
     let mut spent = Usage::default();
+    let mut second = None;
     let item = loop {
         // Charged once per attempt whatever happens next, a dropped request included.
         let mut charged = Charge::new(&req, &counts);
@@ -503,19 +596,24 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
             *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
             continue;
         }
-        // A chat answer with neither text nor a tool call is asked for once more; nothing of
-        // it reached the program. One cut at its length limit has its own resend.
+        // A chat answer with neither text nor a tool call is asked for once more, where the
+        // turn's limits leave room for it; nothing of it reached the program. One cut at its
+        // length limit has its own resend.
         if let Ended::Done(Ok(sent)) = &ended
-            && req.route != crate::runtime::Route::default()
-            && counts.deltas.load(Ordering::SeqCst) == 0
+            && let Some(ask) = &req.ask_again
+            && !counts.delivered()
             && sent.completion.text.trim().is_empty()
             && sent.completion.tool_calls.is_empty()
         {
-            if !asked_again && sent.completion.finish_reason.as_deref() != Some("length") {
-                asked_again = true;
-                let usage = reply_usage(&mut charged, &req, sent.completion.usage);
-                charged.charge(&usage);
-                continue;
+            if sent.completion.finish_reason.as_deref() != Some("length") {
+                // Charged first, so the session's budgets have it when they are asked. With no
+                // second request, the call ends on this attempt and it is not charged again.
+                let used = charged.charge_attempt(&ended);
+                if let Some(taken) = ask.take(&req) {
+                    second = Some(taken);
+                    add_usage(&mut spent, &used);
+                    continue;
+                }
             }
             (req.entry.calls.emit)(SessionEvent::Notice {
                 message: crate::turn_message::NO_ANSWER_NOTICE.to_string(),
@@ -526,6 +624,8 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
     };
     // The program's own budget pays for every attempt that went on.
     let item = with_spent(item, &spent);
+    // Before the program reads the reply, so its ledger counts both requests by then.
+    drop(second);
     tell(&item);
     let _ = tx.send(item);
 }
@@ -573,25 +673,6 @@ fn resend_uncapped(
         state.uncapped = true;
     }
     wanted
-}
-
-/// What a reply that came back is charged: the provider's report, else Imperium's estimate.
-fn reply_usage(
-    charged: &mut Charge,
-    req: &StreamRequest,
-    reported: Option<imperium_api::Usage>,
-) -> Usage {
-    match reported {
-        Some(u) => {
-            charged.reported = Some(u);
-            Usage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cost: cost_of(&req.entry.card, u.prompt_tokens, u.completion_tokens),
-            }
-        }
-        None => charged.estimate(),
-    }
 }
 
 /// The last item of a call whose reply came back: its text (when the client gave it whole),

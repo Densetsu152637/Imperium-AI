@@ -1,7 +1,8 @@
 //! A model answer with neither text nor a tool call (reasoning only, or nothing), in the native
 //! loop and under a Ratio harness: it is asked for once more, a second one is reported to the
 //! user, and the session goes on, after a restart too. The fake server refuses an empty
-//! assistant message, as llama.cpp does.
+//! assistant message, as llama.cpp does. The second request counts against the turn's limits
+//! like any other, and is not sent when one of them leaves no room for it.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -13,11 +14,13 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::post;
 use imperium_engine::ratio::{Harness, Keys, MemoryJournal, Program, compile};
-use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
+use imperium_engine::{
+    BudgetGate, BudgetVerdict, ResolvedModel, Session, SessionConfig, SessionOptions,
+};
 use imperium_models::Endpoint;
 use imperium_protocol::session::SessionEvent;
 use imperium_tools::Workspace;
-use ratio::frame::Card;
+use ratio::frame::{Card, Prices};
 use ratio::{MemoryRegistry, PackageId, RelPath, Source};
 use serde_json::{Value, json};
 
@@ -80,9 +83,11 @@ async fn model(script: Vec<Answer>) -> (String, Requests) {
                         "arguments": "{\"path\":\"a.txt\"}"}}]}),
                 };
                 let chunk = json!({"choices": [{"delta": delta}]});
+                let usage = json!({"choices": [],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 7}});
                 (
                     [("content-type", "text/event-stream")],
-                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
                 )
                     .into_response()
             }
@@ -96,9 +101,7 @@ async fn model(script: Vec<Answer>) -> (String, Requests) {
 
 /// The model is called on the main conversation and its calls dispatched, until it answers with
 /// no call.
-fn model_loop() -> Program {
-    let source = r#"meta { name: "empty_probe", version: "0.1.0", description: "empty answers" }
-
+const MODEL_LOOP: &str = r#"
 @turn
 pub harness turn(turn: Turn) -> Reply
   with { context: main }
@@ -114,6 +117,55 @@ pub harness turn(turn: Turn) -> Reply
   }
 }
 "#;
+
+/// One chat in a block that allows one model call.
+const ONE_CALL: &str = r#"
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let reply = with { budget: { model_calls: 1 } } { model.chat(conv) }
+  { text: reply.text, status: ReplyStatus.done }
+}
+"#;
+
+/// Two chats in a block that allows two model calls.
+const TWO_CALLS: &str = r#"
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let said = with { budget: { model_calls: 2 } } {
+    let reply = model.chat(conv)
+    let again = result(|| model.chat(conv))
+    reply.text
+  }
+  { text: said, status: ReplyStatus.done }
+}
+"#;
+
+/// Answers with what the program was told the chat used, and what its ledger holds.
+const REPORT: &str = r#"
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let reply = model.chat(conv)
+  let used = reply.usage
+  let held = spent()
+  { text: "used {used.prompt_tokens} {used.completion_tokens}; spent {held.tokens} {held.cost} {held.model_calls}", status: ReplyStatus.done }
+}
+"#;
+
+fn program(body: &str) -> Program {
+    let meta = r#"meta { name: "empty_probe", version: "0.1.0", description: "empty answers" }"#;
+    let source = format!("{meta}\n{body}");
     let mut reg = MemoryRegistry::new();
     let pkg = PackageId::new(
         Source::User,
@@ -129,20 +181,47 @@ pub harness turn(turn: Turn) -> Reply
 }
 
 fn start(url: &str, dir: &Path, ratio: bool, resume: bool) -> Session {
+    start_with(url, dir, ratio, resume, Limits::default())
+}
+
+/// What a test limits, and the program a Ratio session runs.
+struct Limits {
+    program: &'static str,
+    token_cap: Option<u64>,
+    gate: Option<Arc<dyn BudgetGate>>,
+    max_steps: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            program: MODEL_LOOP,
+            token_cap: None,
+            gate: None,
+            max_steps: 0,
+        }
+    }
+}
+
+fn start_with(url: &str, dir: &Path, ratio: bool, resume: bool, limits: Limits) -> Session {
     let options = SessionOptions {
         ratio_harness: ratio.then(|| {
             Arc::new(Harness {
-                program: model_loop(),
+                program: program(limits.program),
                 source: "user".into(),
                 aliases: Default::default(),
                 settings: Default::default(),
                 headless: false,
                 cost_cap: None,
-                token_cap: None,
+                token_cap: limits.token_cap,
                 card: Card {
                     max_output: Some(4000),
                     window: Some(32_768),
-                    prices: None,
+                    // One micro-unit a token.
+                    prices: Some(Prices {
+                        input: 1_000_000,
+                        output: 1_000_000,
+                    }),
                     local: false,
                     structured: ::ratio::host::Structured::None,
                     logprobs: false,
@@ -190,11 +269,11 @@ fn start(url: &str, dir: &Path, ratio: bool, resume: bool) -> Session {
         resume_policy: imperium_engine::default_resume_policy(),
         instructions: None,
         personality: None,
-        max_steps: 0,
+        max_steps: limits.max_steps,
         loop_guard: Default::default(),
         background: None,
         checkpoints: None,
-        budget_gate: None,
+        budget_gate: limits.gate,
         auto_compact: false,
         auto_compact_at: None,
         attended: true,
@@ -305,4 +384,123 @@ async fn native_empty_answer_after_a_tool_result() {
 #[tokio::test]
 async fn ratio_empty_answer_after_a_tool_result() {
     an_empty_answer_after_a_tool_result_is_asked_for_again(true).await;
+}
+
+/// A session budget that is used up once the model has been asked once.
+#[derive(Debug)]
+struct UsedUpByOne(Requests);
+
+impl BudgetGate for UsedUpByOne {
+    fn check(&self, _spec: &str) -> BudgetVerdict {
+        if sent(&self.0).is_empty() {
+            BudgetVerdict::Go
+        } else {
+            BudgetVerdict::Blocked("the budget is used up".into())
+        }
+    }
+
+    fn confirm(&self, _key: &str) {}
+}
+
+/// The requests one turn makes under `limits` of a model whose first answer is empty.
+async fn requests_under(ratio: bool, limits: impl FnOnce(&Requests) -> Limits) -> usize {
+    let (url, requests) = model(vec![Answer::Empty, Answer::Text("hello")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start_with(&url, dir.path(), ratio, false, limits(&requests));
+    turn(&session, "go").await;
+    sent(&requests).len()
+}
+
+#[tokio::test]
+async fn a_limit_of_one_model_call_gives_one_request() {
+    let requests = requests_under(true, |_| Limits {
+        program: ONE_CALL,
+        ..Limits::default()
+    })
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn the_second_request_counts_as_a_model_call() {
+    let requests = requests_under(true, |_| Limits {
+        program: TWO_CALLS,
+        ..Limits::default()
+    })
+    .await;
+    assert_eq!(requests, 2, "no room is left for the second chat");
+}
+
+#[tokio::test]
+async fn a_session_budget_used_up_by_the_first_request_stops_the_second() {
+    let requests = requests_under(true, |seen| Limits {
+        gate: Some(Arc::new(UsedUpByOne(Arc::clone(seen)))),
+        ..Limits::default()
+    })
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn a_token_cap_with_no_room_for_a_second_request_stops_it() {
+    // The card's replies are up to 4,000 tokens: a cap of 6,000 holds one such request.
+    for (cap, expected) in [(6_000, 1), (100_000, 2)] {
+        let requests = requests_under(true, |_| Limits {
+            token_cap: Some(cap),
+            ..Limits::default()
+        })
+        .await;
+        assert_eq!(requests, expected, "token cap {cap}");
+    }
+}
+
+#[tokio::test]
+async fn a_step_cap_of_one_gives_one_request() {
+    for ratio in [false, true] {
+        let requests = requests_under(ratio, |_| Limits {
+            max_steps: 1,
+            ..Limits::default()
+        })
+        .await;
+        assert_eq!(requests, 1, "ratio: {ratio}");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_asks_again_only_once() {
+    for ratio in [false, true] {
+        let (url, requests) = model(vec![Answer::Empty, Answer::Read, Answer::Empty]).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "seven\n").unwrap();
+        let session = start(&url, dir.path(), ratio, false);
+        let events = turn(&session, "read it").await;
+        assert!(told_of_no_answer(&events), "{events:?}");
+        assert_eq!(sent(&requests).len(), 3, "ratio: {ratio}");
+    }
+}
+
+#[tokio::test]
+async fn the_reported_usage_holds_both_requests() {
+    let (url, requests) = model(vec![
+        Answer::Empty,
+        Answer::Text("hello"),
+        Answer::Text("bye"),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        program: REPORT,
+        ..Limits::default()
+    };
+    let session = start_with(&url, dir.path(), true, false, limits);
+    turn(&session, "first").await;
+    turn(&session, "second").await;
+    // The first turn's reply, as the second turn's request carries it.
+    let requests = sent(&requests);
+    let reply = "used 200 14; spent 214 $0.000214 2";
+    assert!(
+        requests[2].iter().any(|m| m["content"] == reply),
+        "{:?}",
+        requests[2]
+    );
 }

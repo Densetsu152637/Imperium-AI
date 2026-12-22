@@ -1,5 +1,6 @@
 //! A `model.chat`: the conversation's request, its stream collected into a reply.
 
+use super::call::AskAgain;
 use super::requests::options_of;
 use super::thinking::caps_itself;
 use super::*;
@@ -336,6 +337,14 @@ impl RatioHost {
             main,
             conv: (!main).then_some(id),
         };
+        self.requests.count();
+        let ask_again = Some(AskAgain {
+            turn: Arc::clone(&self.requests),
+            max_steps: self.info.max_steps,
+            gate: self.gate.clone(),
+            ledgers: frame.ledgers.clone(),
+            node: frame.node,
+        });
         let stream = self.start_stream(
             frame,
             cx,
@@ -356,6 +365,7 @@ impl RatioHost {
                 prompt_tokens,
                 route,
                 context,
+                ask_again,
             },
             main,
         );
