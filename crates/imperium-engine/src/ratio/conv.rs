@@ -35,11 +35,13 @@ pub struct ConvCall {
 }
 
 /// One message of a conversation. An assistant message may carry the tool calls its model made
-/// (`calls`); a `tool` message answers one of them (`answers`, the call's id).
+/// (`calls`); a `tool` message answers one of them (`answers`, the call's id); a user message may
+/// carry `images` (`data:` URLs) beside its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConvMessage {
     pub role: &'static str,
     pub text: String,
+    pub images: Vec<String>,
     pub labels: Labels,
     pub calls: Vec<ConvCall>,
     pub answers: Option<String>,
@@ -50,10 +52,17 @@ impl ConvMessage {
         ConvMessage {
             role,
             text: text.into(),
+            images: Vec::new(),
             labels,
             calls: Vec::new(),
             answers: None,
         }
+    }
+
+    /// The message with `images` (`data:` URLs) beside its text.
+    #[must_use]
+    pub fn with_images(self, images: Vec<String>) -> ConvMessage {
+        ConvMessage { images, ..self }
     }
 
     /// A `tool` message: the result of the call `id`.
@@ -65,11 +74,15 @@ impl ConvMessage {
     }
 }
 
-/// The digest of one message, with its labels, its calls and the call it answers. Only a
-/// message with calls or an answer adds to the text digested, so a plain message's digest is
-/// unchanged.
+/// The digest of one message, with its labels, its images, its calls and the call it answers.
+/// Only a message with images, calls or an answer adds to the text digested, so a plain message's
+/// digest is unchanged.
 fn message_digest(m: &ConvMessage) -> Digest {
     let mut text = format!("{}\n{:08x}\n{}", m.role, m.labels.bits(), m.text);
+    for image in &m.images {
+        let digest = ::ratio::tape::value_digest(&Value::text(image));
+        text.push_str(&format!("\n\u{1f}image {}", digest.hex()));
+    }
     for c in &m.calls {
         // Lengths first, so no id, name or arguments can pass for another split.
         text.push_str(&format!(
@@ -538,14 +551,13 @@ impl Conversations {
     /// Appends a turn's user message and its categories in the same conversation update.
     pub(super) fn append_turn_message(
         &self,
-        text: String,
-        labels: Labels,
+        message: ConvMessage,
         spans: Spans,
     ) -> Result<(), HostError> {
         let mut table = self.table();
         let main = Self::writable(&mut table, "", MAIN_CONVERSATION)?;
         main.spans.insert(main.messages.len(), spans);
-        main.push(ConvMessage::new("user", text, labels));
+        main.push(message);
         Ok(())
     }
 
@@ -698,6 +710,30 @@ impl Conversations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image is part of what a conversation's digest names; a message without one digests as
+    /// it did, and a copy carries the image.
+    #[test]
+    fn a_messages_images_are_in_the_digest_and_in_a_fork() {
+        let plain = ConvMessage::new("user", "look", Labels::NONE);
+        let with = |url: &str| plain.clone().with_images(vec![url.to_owned()]);
+        let one = with("data:image/png;base64,AA==");
+        let other = with("data:image/png;base64,AQ==");
+        let digests = [&plain, &one, &other].map(|m| chain(std::slice::from_ref(m)));
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[1], digests[2]);
+        assert_eq!(
+            digests[0],
+            chain(&[plain.clone().with_images(Vec::new())]),
+            "no image adds nothing"
+        );
+
+        let convs = Conversations::new(String::new());
+        convs.append("", MAIN_CONVERSATION, one.clone()).unwrap();
+        let fork = convs.fork("f", MAIN_CONVERSATION, None).unwrap();
+        assert_eq!(convs.digest(fork).unwrap(), digests[1]);
+        assert_eq!(convs.table().convs[&fork].messages, [one]);
+    }
 
     /// Every way to copy a departed conversation gives a departed one; the others stay as they are.
     #[test]

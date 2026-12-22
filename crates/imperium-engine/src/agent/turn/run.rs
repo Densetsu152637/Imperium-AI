@@ -313,6 +313,7 @@ impl Agent {
     ) -> crate::turn_message::TurnPreamble {
         crate::turn_message::TurnPreamble {
             parts,
+            images: Vec::new(),
             defang: self.scopes.enabled(),
         }
     }
