@@ -32,7 +32,7 @@ pub fn newest_installed(plugin: &str, homes: &[PathBuf]) -> Option<String> {
         .map(|(_, name)| name)
 }
 
-fn folders(dir: &Path) -> impl Iterator<Item = PathBuf> {
+fn folders(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     std::fs::read_dir(dir)
         .into_iter()
         .flatten()
