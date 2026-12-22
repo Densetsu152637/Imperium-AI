@@ -314,7 +314,10 @@ pub(crate) struct Agent {
     budget_stopped: bool,
     /// The user answered one of this (root) agent's requests in the running turn with a bare No,
     /// which ends the turn (see [`Agent::turn_declined`]).
-    declined_turn: std::sync::atomic::AtomicBool,
+    /// Shared with the turn's Ratio model calls, which read it before each request they send.
+    declined_turn: Arc<std::sync::atomic::AtomicBool>,
+    /// A program's own question to the user is open: their No is its answer and ends no turn.
+    host_question: std::sync::atomic::AtomicBool,
     /// What the turn running now has cost.
     turn_cost: turn::TurnCost,
     /// Set while a call from the MCP bridge runs: this agent's permission requests then say so
@@ -690,7 +693,8 @@ impl Agent {
             dispatch_gate: Mutex::new(None),
             refused_by: Mutex::new(None),
             budget_stopped: false,
-            declined_turn: std::sync::atomic::AtomicBool::new(false),
+            declined_turn: Arc::default(),
+            host_question: std::sync::atomic::AtomicBool::new(false),
             turn_cost: turn::TurnCost::default(),
             bridged: std::sync::atomic::AtomicBool::new(false),
             pending_rewrite: Mutex::new(None),

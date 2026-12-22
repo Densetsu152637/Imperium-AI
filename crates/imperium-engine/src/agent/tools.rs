@@ -871,6 +871,7 @@ impl Agent {
             && self.fork.is_none()
             && !self.shared.headless
             && !self.bridged.load(Ordering::SeqCst)
+            && !self.host_question.load(Ordering::SeqCst)
         {
             self.declined_turn.store(true, Ordering::SeqCst);
         }
@@ -1702,11 +1703,10 @@ impl Agent {
             }
         }
         *lock(&self.pending_rewrite) = None;
-        let declined = self.declined_turn.load(Ordering::SeqCst);
+        self.host_question
+            .store(tool.is_question(), Ordering::SeqCst);
         let output = self.run_provider(tool, call).await;
-        if tool.is_question() && !declined {
-            self.declined_turn.store(false, Ordering::SeqCst);
-        }
+        self.host_question.store(false, Ordering::SeqCst);
         // What the host runs was fixed before the hook saw the call, so it cannot be rewritten.
         if lock(&self.pending_rewrite).take().is_some() {
             return refuse(
