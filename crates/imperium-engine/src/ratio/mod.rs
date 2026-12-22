@@ -84,7 +84,7 @@ pub use gate::{
     Dispatcher, call_scope, check_secrecy, check_tools, is_sink,
 };
 pub(crate) use harness::{AgentSide, ROOT as HARNESS_ROOT, authority, run as run_harness_turn};
-pub(crate) use harness::{CancelEntry, RunEntries, TurnCarve};
+pub(crate) use harness::{CancelEntry, HarnessRun, RunEntries, TurnCarve};
 pub use harness::{
     Carve, FrameLedger, Harness, HarnessNamer, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL,
     RunFrame, SubagentHarness, SubagentHarnesses, scope_meet, subagent_scope, within_caller,

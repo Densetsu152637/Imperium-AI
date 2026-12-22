@@ -159,6 +159,18 @@ fn read_bounded(file: &Path) -> std::io::Result<(String, usize)> {
 
 /// Reads `file` and the files it imports under `policy`.
 pub fn expand(file: &Path, policy: &Policy<'_>) -> std::io::Result<Expanded> {
+    expand_with_home(file, policy, policy.home.clone().or_else(home_dir))
+}
+
+pub(crate) fn expand_without_home(file: &Path, policy: &Policy<'_>) -> std::io::Result<Expanded> {
+    expand_with_home(file, policy, None)
+}
+
+fn expand_with_home(
+    file: &Path,
+    policy: &Policy<'_>,
+    home: Option<PathBuf>,
+) -> std::io::Result<Expanded> {
     let canonical = std::fs::canonicalize(file)?;
     // A symbolic link must not lead the file out of the allowed folders.
     if !policy.trusted
@@ -194,7 +206,7 @@ pub fn expand(file: &Path, policy: &Policy<'_>) -> std::io::Result<Expanded> {
             .iter()
             .filter_map(|path| std::fs::canonicalize(path).ok())
             .collect(),
-        home: policy.home.clone().or_else(home_dir),
+        home,
         stack: vec![canonical.clone()],
         seen: HashSet::from([canonical.clone()]),
         out: Expanded {

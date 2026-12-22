@@ -1,0 +1,175 @@
+{
+  "args": {
+    "repos": [
+      { "name": "alpha", "root": "/example/alpha" },
+      { "name": "beta", "root": "/example/beta" }
+    ],
+    "known": ["the cache is not invalidated on branch switch"],
+    "noBuilds": true
+  },
+  "agents": {
+    "review:alpha-01": {
+      "coverage": "read src/lock fully (4200 lines)",
+      "findings": [
+        {
+          "id": "alpha-01-1",
+          "severity": "high",
+          "category": "correctness",
+          "title": "Lock is released before the write completes",
+          "location": "src/lock/release.mjs:31",
+          "evidence": "The release call precedes the awaited write.",
+          "impact": "A second writer can enter while the first is still writing.",
+          "fix": "Await the write before releasing."
+        }
+      ]
+    },
+    "review:beta-01": {
+      "coverage": "read src fully (2500 lines)",
+      "findings": []
+    },
+    "review:alpha-02": {
+      "coverage": "read src/auth fully (3100 lines)",
+      "findings": [
+        {
+          "id": "alpha-02-1",
+          "severity": "critical",
+          "category": "security",
+          "title": "Token comparison is not constant time",
+          "location": "src/auth/token.mjs:18",
+          "evidence": "The comparison uses ===, which leaks timing.",
+          "impact": "A remote peer can guess a token byte by byte.",
+          "fix": "Compare with a constant-time function."
+        }
+      ]
+    },
+    "audit:alpha-02": {
+      "coverage": "security pass over src/auth (3100 lines)",
+      "findings": [
+        {
+          "id": "alpha-02-S1",
+          "severity": "high",
+          "category": "security",
+          "title": "Session path accepts parent segments",
+          "location": "src/auth/session.mjs:44",
+          "evidence": "The path is joined without normalising the segments.",
+          "impact": "A crafted session id reads files outside the store.",
+          "fix": "Reject segments that are not plain names."
+        }
+      ]
+    },
+    "verify-correctness:alpha-01": {
+      "verdicts": [{ "id": "alpha-01-1", "real": true, "severity": "high", "reason": "The release is awaited after the write in the cited path." }]
+    },
+    "verify-impact:alpha-01": {
+      "verdicts": [{ "id": "alpha-01-1", "real": true, "severity": "high", "reason": "Concurrent writers reach the store in this path." }]
+    },
+    "verify-correctness:alpha-02": {
+      "verdicts": [
+        { "id": "alpha-02-1", "real": true, "severity": "critical", "reason": "The comparison is reached by the public endpoint." },
+        { "id": "alpha-02-S1", "real": true, "severity": "high", "reason": "The join is reached with untrusted input." }
+      ]
+    },
+    "verify-security:alpha-02": {
+      "verdicts": [
+        { "id": "alpha-02-1", "real": true, "severity": "critical", "reason": "A remote peer can time the comparison." },
+        { "id": "alpha-02-S1", "real": false, "severity": "high", "reason": "The segment is checked before the join in this build." }
+      ]
+    },
+    "arbiter:alpha-02": {
+      "verdicts": [{ "id": "alpha-02-S1", "real": true, "severity": "high", "reason": "The check is in a different function from the join." }]
+    },
+    "verify-correctness:alpha-X1": {
+      "verdicts": [{ "id": "alpha-X1-1", "real": true, "severity": "medium", "reason": "The protocol and the client disagree on the timeout." }]
+    },
+    "verify-security:alpha-X1": {
+      "verdicts": [{ "id": "alpha-X1-1", "real": true, "severity": "medium", "reason": "A stale timeout can keep a session open." }]
+    },
+    "verify-does:alpha-01": {
+      "verdicts": [{ "id": "alpha-01-1", "real": true, "severity": "high", "reason": "The race reproduces from the release path." }]
+    },
+    "verify-does:alpha-02": {
+      "verdicts": [
+        { "id": "alpha-02-1", "real": true, "severity": "critical", "reason": "The endpoint reaches the comparison end to end." },
+        { "id": "alpha-02-S1", "real": true, "severity": "high", "reason": "The crafted id reaches the join end to end." }
+      ]
+    },
+    "verify-does:alpha-X1": {
+      "verdicts": [{ "id": "alpha-X1-1", "real": true, "severity": "medium", "reason": "The mismatch reproduces across the two modules." }]
+    },
+    "scout:alpha": {
+      "partitions": [
+        { "id": "alpha-01", "scope": "src/lock", "sec": false, "lines": 4200 },
+        { "id": "alpha-02", "scope": "src/auth", "sec": true, "lines": 3100 }
+      ],
+      "skipped": ["vendor/ (vendored code)"]
+    },
+    "scout:beta": {
+      "partitions": [{ "id": "beta-01", "scope": "src", "sec": false, "lines": 2500 }],
+      "skipped": []
+    },
+    "complete:alpha:1": {
+      "coverage": "cross-module pass over the protocol and the client",
+      "findings": [
+        {
+          "id": "alpha-X1-1",
+          "severity": "medium",
+          "category": "correctness",
+          "title": "Protocol and client disagree on the timeout",
+          "location": "src/lock/protocol.mjs:12",
+          "evidence": "The client waits longer than the protocol allows.",
+          "impact": "A stale session can hold the lock.",
+          "fix": "Share one timeout constant."
+        }
+      ]
+    },
+    "complete:alpha:2": {
+      "coverage": "cross-module pass, nothing new",
+      "findings": []
+    },
+    "complete:beta:1": {
+      "coverage": "cross-module pass, nothing found",
+      "findings": []
+    },
+    "synthesize": {
+      "summary": "Three confirmed defects across two repos; the security defects come first.",
+      "nodes": [
+        {
+          "id": "NODE-ALPHA-SEC-1",
+          "title": "Constant-time token comparison and safe session paths",
+          "repo": "alpha",
+          "severity": "critical",
+          "security": true,
+          "findings": ["alpha-02-1", "alpha-02-S1"],
+          "acceptance": ["the token comparison is constant time", "session ids with parent segments are rejected"]
+        },
+        {
+          "id": "NODE-ALPHA-LOCK-1",
+          "title": "Await the write before releasing the lock",
+          "repo": "alpha",
+          "severity": "high",
+          "security": false,
+          "findings": ["alpha-01-1"],
+          "acceptance": ["the release follows the awaited write"]
+        }
+      ]
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "reviewer-failed": {
+      "tier": 2,
+      "agents": { "review:alpha-01": null },
+      "expect": { "labels": ["scout:alpha","audit:alpha-02","review:alpha-02","verify-correctness:alpha-02","verify-security:alpha-02","arbiter:alpha-02","review:alpha-01","complete:alpha:1","verify-correctness:alpha-X1","verify-security:alpha-X1","scout:beta","review:beta-01","complete:beta:1","synthesize"], "return": {"perPartition":[{"id":"alpha-01","repo":"alpha","coverage":"review agent failed","raw":0,"confirmed":0},{"id":"alpha-02","repo":"alpha","coverage":"read src/auth fully (3100 lines)","raw":2,"confirmed":2},{"id":"beta-01","repo":"beta","coverage":"read src fully (2500 lines)","raw":0,"confirmed":0}]} }
+    },
+    "scout-failed": {
+      "tier": 2,
+      "agents": { "scout:alpha": null },
+      "expect": { "labels": ["scout:alpha","scout:beta","review:beta-01","complete:beta:1"], "return": {"coverage":{"partitions":1,"reviewed":1,"failed":[],"skipped":["alpha: scout failed"]},"findings":[],"synthesis":null} }
+    },
+    "tier-1-reviewer-failed": {
+      "tier": 1,
+      "agents": { "review:alpha-01": null },
+      "expect": { "labels": ["review:alpha-01","review:beta-01"], "return": {"coverage":{"partitions":2,"reviewed":1,"failed":["alpha-01"],"skipped":[]},"findings":[],"synthesis":null} }
+    }
+  }
+}

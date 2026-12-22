@@ -1,0 +1,20 @@
+{
+  "1": [
+    {"phase":"Fetch","label":"fetch:1","profile":"doctrine:explorer","tier":1,"isolation":null,"schema":"20c18ba96522","promptHash":"87f99bcc72650a20"},
+    {"phase":"Fit","label":"fit:1","profile":"doctrine:researcher","tier":1,"isolation":null,"schema":"f478af89a6dd","promptHash":"b103fea16d79bdd1"}
+  ],
+  "2": [
+    {"phase":"Fetch","label":"fetch:1","profile":"doctrine:explorer","tier":2,"isolation":null,"schema":"20c18ba96522","promptHash":"87f99bcc72650a20"},
+    {"phase":"Fit","label":"fit:1","profile":"doctrine:researcher","tier":2,"isolation":null,"schema":"f478af89a6dd","promptHash":"b103fea16d79bdd1"},
+    {"phase":"Fetch","label":"fetch:2","profile":"doctrine:explorer","tier":2,"isolation":null,"schema":"20c18ba96522","promptHash":"46f74db1b367680a"},
+    {"phase":"Research","label":"workflow:doctrine:research","profile":null,"tier":2,"isolation":null,"schema":null,"promptHash":"eb477ad669e384bf"},
+    {"phase":"Research","label":"workflow:research","profile":null,"tier":2,"isolation":null,"schema":null,"promptHash":"eb477ad669e384bf"}
+  ],
+  "3": [
+    {"phase":"Fetch","label":"fetch:1","profile":"doctrine:explorer","tier":3,"isolation":null,"schema":"20c18ba96522","promptHash":"87f99bcc72650a20"},
+    {"phase":"Fit","label":"fit:1","profile":"doctrine:researcher","tier":3,"isolation":null,"schema":"f478af89a6dd","promptHash":"b103fea16d79bdd1"},
+    {"phase":"Fetch","label":"fetch:2","profile":"doctrine:explorer","tier":3,"isolation":null,"schema":"20c18ba96522","promptHash":"46f74db1b367680a"},
+    {"phase":"Research","label":"workflow:doctrine:research","profile":null,"tier":3,"isolation":null,"schema":null,"promptHash":"f3c1d4247a346747"},
+    {"phase":"Research","label":"workflow:research","profile":null,"tier":3,"isolation":null,"schema":null,"promptHash":"f3c1d4247a346747"}
+  ]
+}

@@ -4541,6 +4541,9 @@ Options:
       --plugin-dir <DIR>
           Give the run the skills of this plugin folder (a plugin, or a folder of plugins); only its skills, none of its hooks, commands, agents or servers. Repeatable. The task can invoke one by name, `/<plugin>:<skill> [arguments]`, as a user would
 
+      --workflow-pack-dir <PATH>
+          Use one trusted local workflow pack for this evaluation
+
   -h, --help
           Print help
 

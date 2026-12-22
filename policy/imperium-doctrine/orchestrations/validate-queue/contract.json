@@ -1,0 +1,97 @@
+{
+  "name": "validate-queue",
+  "source": "workflows/validate-queue.js",
+  "description": "Check branches in order under one lease and report missing results, cleanup and CI fallback.",
+  "tiers": [1, 2, 3],
+  "phases": ["Lease", "Read"],
+  "roles": {
+    "validator": { "profile": "doctrine:validator", "phases": ["Lease"] },
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Read"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "branches": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "repo": { "type": "string" },
+            "ref": { "type": "string" },
+            "commands": { "type": "array", "items": { "type": "string" } },
+            "os": { "type": "string" },
+            "label": { "type": "string" }
+          },
+          "required": ["repo", "ref", "commands", "label"]
+        }
+      },
+      "leaseWaitMin": { "type": "integer" },
+      "cores": { "type": "integer" },
+      "onTimeout": {
+        "type": "string",
+        "enum": ["unverified", "retry-once"],
+        "description": "A retry requires an explicit hardware_lock notification within the original wait limit. Never poll."
+      },
+      "cleanup": { "type": "boolean" },
+      "worktreeRoot": { "type": "string" },
+      "ceiling": { "type": "string", "enum": ["haiku", "sonnet", "opus"] },
+      "tier": { "type": "integer" }
+    },
+    "required": ["branches"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "results": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "label": { "type": "string" },
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "cmd": { "type": "string" },
+                  "exit": { "type": "integer" },
+                  "pass": { "type": "boolean" },
+                  "tail": { "type": "string" }
+                },
+                "required": ["cmd", "exit", "pass"]
+              }
+            },
+            "status": { "type": "string", "enum": ["pass", "fail", "unverified"] },
+            "holder": { "type": "string" },
+            "skipped": { "type": "string" },
+            "digest": { "type": "string" }
+          },
+          "required": ["label", "commands", "status"]
+        }
+      },
+      "relyOnCi": { "type": "boolean" },
+      "worktreesLeft": { "type": "array", "items": { "type": "string" } },
+      "lease": {
+        "type": "object",
+        "properties": {
+          "cpu": { "type": "integer" },
+          "ram": { "type": "integer" },
+          "resources": { "type": "array", "items": { "type": "string" } },
+          "waitMin": { "type": "integer" }
+        },
+        "required": ["cpu", "ram", "resources", "waitMin"]
+      },
+      "verified": { "type": "boolean" },
+      "remaining": { "type": "array", "items": { "type": "string" } },
+      "pushed": { "type": "boolean", "enum": [false] }
+    },
+    "required": ["results", "relyOnCi", "worktreesLeft", "lease", "verified", "remaining", "pushed"]
+  },
+  "tierRules": {
+    "1": "Run the first branch under one holder.",
+    "2": "Run every branch under the same holder.",
+    "3": "Add one log reader per failing branch."
+  },
+  "maxAgents": { "1": 1 },
+  "effects": { "writes": "worktree", "pushes": false, "merges": false, "opensPrs": false }
+}

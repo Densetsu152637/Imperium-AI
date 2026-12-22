@@ -1,0 +1,85 @@
+{
+  "id": "codex",
+  "name": "OpenAI Codex",
+  "doc": "hosts/codex.md",
+  "lane": "codex",
+  "status": "unverified",
+  "entry": {
+    "file": "AGENTS.md",
+    "mode": "agents-md"
+  },
+  "laneLabel": "",
+  "tokens": [],
+  "skills": {
+    "roots": [
+      ".agents/skills"
+    ],
+    "status": "unverified"
+  },
+  "agents": {
+    "format": "toml",
+    "dir": ".codex/agents",
+    "status": "unverified"
+  },
+  "hooks": {
+    "mode": "native",
+    "status": "offline only",
+    "matcher": "^Bash$"
+  },
+  "guards": {
+    "git-guard": "hook",
+    "leaf-guard": "text",
+    "result-gate": "hook",
+    "intake-gate": "command",
+    "skill-guard": "command",
+    "output-trim": "text",
+    "context-hint": "hook",
+    "context-output": "hook",
+    "context-restore": "hook",
+    "prompt-reminder": "text",
+    "lesson-capture": "text"
+  },
+  "package": {
+    "manifest": ".codex-plugin/plugin.json",
+    "include": [
+      "scripts/changelog-assemble.mjs",
+      "scripts/inbox.mjs",
+      "scripts/ledger",
+      "scripts/ledger.mjs",
+      "scripts/plan",
+      "scripts/plan.mjs",
+      "scripts/publish-check",
+      "scripts/publish-check.mjs",
+      "scripts/retire",
+      "scripts/retire.mjs",
+      "scripts/usage-report.mjs",
+      "scripts/week-survey",
+      "scripts/week-survey.mjs",
+      "scripts/hooks/doctrine-check.mjs",
+      "scripts/hooks/lib",
+      "scripts/hooks/skill-guard.mjs",
+      "templates/subagent-result.schema.json",
+      "scripts/hooks/git-guard.mjs",
+      "scripts/hooks/result-gate.mjs",
+      "scripts/hooks/codex-stop.mjs",
+      "scripts/hooks/owner-edit-gate.mjs",
+      "scripts/hooks/writer-cap.mjs",
+      "scripts/hooks/hosts/codex.mjs"
+    ],
+    "exclude": [
+      "scripts/hooks/answer-guard.mjs",
+      "hosts/claude-code.md",
+      "hosts/antigravity.md"
+    ],
+    "installerPlaced": [
+      "AGENTS.md"
+    ]
+  },
+  "tiers": {
+    "mode": "inherit",
+    "overrideFile": "doctrine-tiers.json"
+  },
+  "persona": {
+    "optIn": true
+  }
+}

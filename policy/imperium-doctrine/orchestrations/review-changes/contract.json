@@ -1,0 +1,99 @@
+{
+  "name": "review-changes",
+  "source": "workflows/review-changes.js",
+  "description": "A critic gate on one diff range: pick review dimensions, find per dimension, dedupe, adversarially verify with two lenses (an arbiter on disagreement), then report a verdict.",
+  "tiers": [1, 2, 3],
+  "phases": ["Scope", "Find", "Verify", "Report"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Scope"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Find", "Verify"] },
+    "auditor": { "profile": "doctrine:auditor", "phases": ["Find"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "repo": { "type": "string", "description": "absolute checkout path" },
+      "range": { "type": "string", "description": "git range, default origin/main...HEAD" },
+      "brief": { "type": "string", "description": "what the change is meant to do" },
+      "dimensions": { "type": "array", "items": { "type": "string" }, "description": "overrides the scout's dimensions" },
+      "batch": { "type": "integer", "description": "findings per verifier batch, default 12" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" },
+      "gate": { "type": "string", "description": "implementation (default) or plan; smallDiff applies to the implementation gate only" },
+      "diffKind": { "type": "string", "description": "implementation (default), mechanical, docs or policy; sets the improvement-pass skip rule" },
+      "improve": { "type": ["boolean", "string"], "description": "after convergence, at most 3 ranked improvements; \"force\" overrides the skip rules" },
+      "combined": { "type": "boolean", "description": "needs improve: the find critics return improvements in the same call" },
+      "smallDiff": { "type": "boolean", "description": "a diff of at most 60 lines with boundaryTouched false and checksGreen true is a root self-check" },
+      "boundaryTouched": { "type": "boolean", "description": "unset counts as touched" },
+      "checksGreen": { "type": "boolean", "description": "unset counts as not green" },
+      "agentBudget": { "type": "integer", "description": "agent cap; a tier 1 improvement pass needs at least 4" }
+    }
+  },
+  "argsShorthand": "a string is read as the range in the current checkout",
+  "returns": {
+    "type": "object",
+    "properties": {
+      "range": { "type": "string" },
+      "dimensions": { "type": "array", "items": { "type": "string" } },
+      "securityBoundary": { "type": ["boolean", "null"] },
+      "verdict": { "type": "string", "enum": ["no-findings", "findings", "incomplete", "self-check"] },
+      "findings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "dimension": { "type": "string" },
+            "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+            "title": { "type": "string" },
+            "location": { "type": "string" },
+            "evidence": { "type": "string" },
+            "fix": { "type": "string" },
+            "verify": { "type": "string" }
+          },
+          "required": ["id", "dimension", "severity", "title", "location", "evidence", "fix", "verify"]
+        }
+      },
+      "rejected": { "type": "integer" },
+      "coverage": {
+        "type": "object",
+        "properties": {
+          "files": { "type": ["integer", "null"] },
+          "failedDimensions": { "type": "array", "items": { "type": "string" } },
+          "unverifiedBatches": { "type": "integer" }
+        },
+        "required": ["failedDimensions", "unverifiedBatches"]
+      },
+      "error": { "type": "string" },
+      "gate": { "type": "string", "enum": ["critic", "self-check"] },
+      "mergeGate": { "type": "boolean" },
+      "note": { "type": "string" },
+      "diffLines": { "type": ["integer", "null"] },
+      "improvements": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "rank": { "type": "number" },
+            "title": { "type": "string" },
+            "benefit": { "type": "string" },
+            "cost": { "type": "string" },
+            "risk": { "type": "string" },
+            "change": { "type": "string" },
+            "location": { "type": "string" }
+          },
+          "required": ["rank", "title", "benefit", "cost", "risk", "change", "location"]
+        }
+      },
+      "outOfScope": { "type": "array", "items": { "type": "string" } },
+      "skipped": { "type": "string" }
+    },
+    "required": ["range", "verdict", "findings"]
+  },
+  "tierRules": {
+    "1": "One critic over every dimension, then one verifier: 2 agents, with no scout and no arbiter.",
+    "2": "A scout picks the dimensions; one critic per dimension (an auditor for security); two refuting lenses per verify batch; an arbiter when they disagree.",
+    "3": "As tier 2, with a third verify lens and the majority of three deciding."
+  },
+  "maxAgents": { "1": 2 },
+  "effects": { "writes": "none", "pushes": false, "merges": false, "opensPrs": false }
+}

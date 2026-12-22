@@ -237,6 +237,14 @@ for Claude Code in this layout is read as it is; its files are never edited for 
   `workflow.packs` brings in both, untrusted; `imperium workflow resolve` names each one it
   uses.
 
+## Ratio package metadata
+
+A pack manifest can declare named Ratio entry files under `[ratio.packages]`. Doctrine uses
+this table for its shared `wf_support` package and named orchestration adapters. Each value is
+a relative path from the pack root to an existing `.ratio` file inside the pack. The loader
+normalizes the paths and reports invalid entries as manifest errors. Packs without the table
+supply an empty package map. Loading a pack records these declarations as metadata only.
+
 ## Context retrieval
 
 ### Inputs
@@ -442,6 +450,10 @@ a one-line pointer to `<task-id>.r<N>.md` in that folder. The host checks the na
 The same validated verdicts feed critic escalation. A session can still receive an inline
 result when the leaf cannot use an inbox. An `INVALID RESULT` hand-back ends result
 collection for that attempt and records the task as failed.
+
+Ratio turns and harness tasks carry the same manifest and inline the required references in
+the host-supplied message. Appending that message satisfies the context gate and records
+`context_loaded`, including for a harness turn that finishes without calling a tool.
 
 ### Audit
 
