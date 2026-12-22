@@ -348,8 +348,8 @@ pub fn check_commit(sha: Untrusted<Str>) -> CommitCheck {
 }
 
 /// A path of a result or of git in one form: `/` separators, no leading `./`, no trailing `/`.
-pub fn plain_path(path: Untrusted<Str>) -> Untrusted<Str> {
-  let slashed = text.replace(text.trim(path), "\\", "/")
+pub fn plain_path(raw: Untrusted<Str>) -> Untrusted<Str> {
+  let slashed = text.replace(text.trim(raw), "\\", "/")
   re.replace(r"/+$", re.replace(r"^(\./)+", slashed, ""), "")
 }
 
