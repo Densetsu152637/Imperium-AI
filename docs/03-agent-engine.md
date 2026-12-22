@@ -227,7 +227,9 @@ against the budget until the session is deleted.
 With the setting on the agent also has three tools (with it off they are not in its list).
 `recall_scope { id, part?, range? }` reads one of the agent's own ejected scopes back from its
 own folder of the store; it is the only way in, takes an id and never a path, and needs no
-approval (it reads what the session already held). The id is a number, which names the agent's
+approval (it reads what the session already held). A Ratio frame narrower than the session (its
+mode, rules, folders or tool set) refuses it, since the scope may hold what that frame could not
+have read ([05](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)). The id is a number, which names the agent's
 own scope of that number, or a full name as its summary block writes it (`t1/7` in subagent
 `t1`); a name of another agent's scope is refused, so a subagent never reads the root's scopes,
 nor the root a subagent's, nor one subagent another's. A scope is read only when the agent's
@@ -270,7 +272,8 @@ offered, saved and kept like any other. MCP and plugin tools are named `mcp__<se
 they never clash. `begin_task { title }` and `end_task` let a model that works without a plan
 bound a task itself: what it reads between them is one scope (inside a plan step at most),
 ejected when the task ends, and their replies name it as its blocks do (`3`, or `t1/3` in a
-subagent); `end_task` with no task open is an error.
+subagent); `end_task` with no task open is an error. Both are refused in a turn woken by review
+comments, as `update_plan` is: the title and summary go to the scope index, which later turns read.
 
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each

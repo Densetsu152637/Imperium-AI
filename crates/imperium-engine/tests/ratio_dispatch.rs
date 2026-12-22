@@ -1089,21 +1089,17 @@ async fn a_plan_mode_frame_can_plan_but_not_run_a_script() {
     framed_refuses(&c, &BOTH, "attenuation").await;
 }
 
-/// A narrowed plan-mode frame runs the task scope tools: `recall_scope` only reads what the
-/// session holds, and `begin_task` marks the agent's own work. None of them asks.
+/// A narrowed plan-mode frame runs the tools that bound the agent's own work, without asking.
+/// `recall_scope` is not among them: what it hands back may be a command's output, which a
+/// plan-mode frame could not have got itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_plan_mode_frame_runs_the_task_scope_tools() {
-    // No scope was ejected, so the recall's own answer is that there is none: it ran.
+async fn a_plan_mode_frame_runs_the_task_tools_but_not_a_recall() {
+    // No task is open, so `end_task`'s own answer is that there is none: it ran.
     for (tool, arguments, reply, output) in [
-        (
-            "recall_scope",
-            json!({"id": 1}),
-            "done: failed",
-            "no stored scope 1",
-        ),
         ("begin_task", json!({"title": "look"}), "done: ok", "begun"),
+        ("end_task", json!({}), "done: failed", "no task is open"),
     ] {
-        let mut c = case("a task scope tool in a plan-mode frame", tool, arguments, "");
+        let mut c = case("a task tool in a plan-mode frame", tool, arguments, "");
         c.mode = PermissionMode::Full;
         c.task_scope = true;
         c.frame = Some("permissions: { mode: plan }");
@@ -1112,4 +1108,14 @@ async fn a_plan_mode_frame_runs_the_task_scope_tools() {
         assert!(seen.asked.is_empty(), "{tool}: {seen:?}");
         assert!(seen.finished[0].1.contains(output), "{tool}: {seen:?}");
     }
+    let mut c = case(
+        "recall_scope in a plan-mode frame",
+        "recall_scope",
+        json!({"id": "1"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.task_scope = true;
+    c.frame = Some("permissions: { mode: plan }");
+    framed_refuses(&c, &BOTH, "attenuation").await;
 }

@@ -1154,9 +1154,16 @@ impl Agent {
     /// through the frame.
     fn scope_verdict(&self, call: &crate::ratio::DispatchCall) -> ScopeVerdict {
         // A frame whose tool set is narrower than the session's cannot hold a tool that runs
-        // other tools to it: their calls would never be checked against its set.
-        if call.tools_narrowed && FAN_OUT.contains(&call.name.as_str()) {
-            return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
+        // other tools to it: their calls would never be checked against its set. Nor can it hold
+        // a recall, whose stored results may be those of tools its set leaves out. A tool a
+        // variant renamed is looked up by the engine's name, the one that will run.
+        if call.tools_narrowed {
+            let engine = self.engine_name(&call.name);
+            let name = engine.as_deref().unwrap_or(&call.name);
+            let recall = self.scopes.enabled() && name == crate::scope_recall::RECALL_TOOL;
+            if recall || FAN_OUT.contains(&name) {
+                return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
+            }
         }
         let mut scope = crate::ratio::call_scope(&call.scope);
         // A frame in the session's own mode adds nothing to it: the session's judge decides
@@ -1710,16 +1717,24 @@ impl Agent {
         // conversation, and the other agent tools only read or wait, so they run.
         // The plan and the state notes are read again at the top of later turns (and after a
         // compaction), where they would be trusted: a turn woken by text other people wrote
-        // writes neither, so nothing it plants outlives it.
+        // writes neither, so nothing it plants outlives it. A task's title and summary go to the
+        // scope index, which compaction carries on in the same way, and ending a task moves out
+        // results an earlier turn gathered: such a turn begins and ends none.
         if self.workspace.permissions().is_capped()
-            && matches!(tool, AgentTool::UpdatePlan | AgentTool::UpdateState)
+            && matches!(
+                tool,
+                AgentTool::UpdatePlan
+                    | AgentTool::UpdateState
+                    | AgentTool::BeginTask
+                    | AgentTool::EndTask
+            )
         {
             return self.tool_finished(
                 call,
                 name,
                 false,
                 format!(
-                    "error: {name} is not available in a turn woken by review comments, because what it writes is read again in later turns; put the plan in your reply instead. It was not run."
+                    "error: {name} is not available in a turn woken by review comments, because what it writes is read again in later turns; put it in your reply instead. It was not run."
                 ),
                 None,
             );
@@ -2049,7 +2064,9 @@ pub(super) fn manifest_event(manifest: &LoadManifest) -> SessionEvent {
 /// The tools outside the file and command tools that only read or plan and run no other
 /// tool: a frame's mode lets them run, and a narrowed frame does not refuse them as unchecked.
 /// `context_load` is not one: it reads project files, which a frame's folders could not
-/// confine. None of them may be in [`FAN_OUT`].
+/// confine. Nor is `recall_scope`: it hands back what the agent read or ran outside the frame,
+/// which the frame's mode, rules or folders might have refused, so every narrowed frame refuses
+/// it. None of them may be in [`FAN_OUT`].
 const HARNESS_READS: &[&str] = &[
     "update_plan",
     "list_agents",
@@ -2059,7 +2076,6 @@ const HARNESS_READS: &[&str] = &[
     "memory_search",
     "memory_read",
     crate::turn_changes::TOOL,
-    crate::scope_recall::RECALL_TOOL,
     crate::scope_recall::BEGIN_TASK_TOOL,
     crate::scope_recall::END_TASK_TOOL,
 ];
