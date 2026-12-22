@@ -773,8 +773,7 @@ mod tests {
             .stream(request, &mut |_: &str| {})
             .await
             .unwrap();
-        let body = seen.lock().unwrap().clone();
-        body
+        Value::clone(&seen.lock().unwrap())
     }
 
     #[tokio::test]
