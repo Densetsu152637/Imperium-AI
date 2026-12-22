@@ -669,7 +669,8 @@ twice in JSON and is shown the text it sent, with the control characters named.
 - **Commands on Windows** (`cmd /C`: `run_command`, also in the background, and the preview's
   server) hold none, except line ends at the end. Several commands are joined with `&&`.
 - **Commands in `sh`** (Linux, macOS, a container, WSL, SSH) may be scripts of several lines.
-  Only a control character directly after a drive (`D:`) or a segment of a drive path is refused.
+  Only a control character directly after a drive (`D:`) or a segment of a drive path is refused;
+  quoted and backslash-escaped spaces and the closing quote belong to the path.
 
 A scheduled command is checked in the same way when it runs. Hook commands, which come from the
 configuration and not from a model, are not checked.
