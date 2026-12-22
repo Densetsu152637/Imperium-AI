@@ -1,6 +1,7 @@
 //! Planning and carrying out a load, including the swaps it needs.
 
 use super::*;
+use imperium_api::UNUSABLE_MODEL_MARKER;
 
 impl Supervisor {
     /// Decides, with loads held for this call, whether to load `model` now and what to swap
@@ -259,6 +260,7 @@ impl Supervisor {
             Ok(booted) => booted,
             Err(failure) => return Err(self.fail_load(swapping, &boot, failure)),
         };
+        lock(&self.load_failures).remove(&model.id);
         let key = self
             .slot_files
             .as_ref()
@@ -328,7 +330,97 @@ impl Supervisor {
             )
             .took(failure.seconds, 0),
         );
-        failure.error.message
+        self.note_load_failure(boot.model, failure.error)
+    }
+
+    /// Records a server that exited while loading `model` and returns what the caller is told:
+    /// once the same cause has ended two loads running, that the model is unusable and which
+    /// one to use instead.
+    fn note_load_failure(&self, model: &LocalModel, error: LaunchError) -> String {
+        let LaunchError {
+            message,
+            exit_cause,
+            ..
+        } = error;
+        let Some(cause) = exit_cause else {
+            return message;
+        };
+        {
+            let mut failures = lock(&self.load_failures);
+            let times = match failures.get(&model.id) {
+                Some(last) if last.cause == cause => last.times.saturating_add(1),
+                _ => 1,
+            };
+            failures.insert(
+                model.id.clone(),
+                LoadFailure {
+                    cause,
+                    times,
+                    path: model.path.clone(),
+                    size_bytes: model.size_bytes,
+                },
+            );
+            if times < UNUSABLE_AFTER {
+                return message;
+            }
+        }
+        let next = match self.replacement_for(model) {
+            Some(other) => format!("Switch to the local model `{other}` instead."),
+            None => "No other local model here can take its place; pick a cloud model or \
+                     download another."
+                .to_string(),
+        };
+        format!(
+            "{message}. The model `{}` {UNUSABLE_MODEL_MARKER}: it failed to load twice with \
+             this error. {next}",
+            model.id
+        )
+    }
+
+    /// Why `id` is flagged unusable: the cause that ended its last two loads or more.
+    pub fn unusable_cause(&self, id: &str) -> Option<String> {
+        lock(&self.load_failures)
+            .get(id)
+            .filter(|failure| failure.times >= UNUSABLE_AFTER)
+            .map(|failure| failure.cause.clone())
+    }
+
+    /// The models the user switched off, which are never named as a replacement.
+    pub fn set_not_offered(&self, ids: HashSet<String>) {
+        *lock(&self.not_offered) = ids;
+    }
+
+    /// Another model to use instead of `failed`: a loaded one first, then the one closest to
+    /// it in size. Models that are switched off, have failed to load, cannot be served or
+    /// placed here, or only embed are left out.
+    fn replacement_for(&self, failed: &LocalModel) -> Option<String> {
+        let off = lock(&self.not_offered).clone();
+        let broken: HashSet<String> = lock(&self.load_failures).keys().cloned().collect();
+        let loaded: HashSet<String> = self.loaded().into_iter().map(|m| m.model_id).collect();
+        self.models()
+            .into_iter()
+            .filter(|model| {
+                let architecture = model.info.architecture.as_deref().unwrap_or_default();
+                model.id != failed.id
+                    && !off.contains(&model.id)
+                    && !broken.contains(&model.id)
+                    && model.info.load_problem.is_none()
+                    && !architecture.contains("bert")
+                    && !model.id.to_ascii_lowercase().contains("embed")
+                    && self
+                        .backends
+                        .iter()
+                        .any(|backend| backend.accepts(model.format))
+                    && (loaded.contains(&model.id) || self.placement_when_idle(model).is_some())
+            })
+            .min_by_key(|model| {
+                (
+                    !loaded.contains(&model.id),
+                    model.size_bytes.abs_diff(failed.size_bytes),
+                    model.id.clone(),
+                )
+            })
+            .map(|model| model.id)
     }
 
     /// Starts the server for `boot` with the placement the plan chose and the prompt cache sized
@@ -675,6 +767,19 @@ struct Booted {
     draft_used: Option<String>,
     draft_notice: Option<String>,
     seconds: f64,
+}
+
+/// How many loads running must end the same way for a model to be flagged unusable.
+const UNUSABLE_AFTER: u32 = 2;
+
+/// How the last loads of a model ended when its server exited.
+pub(super) struct LoadFailure {
+    cause: String,
+    /// Loads running that ended with this cause.
+    times: u32,
+    /// The file that failed, so a replaced one is tried afresh.
+    pub(super) path: PathBuf,
+    pub(super) size_bytes: u64,
 }
 
 /// A server that did not start, and how long the attempts took.

@@ -156,6 +156,7 @@ impl LocalRuntime {
             )),
         );
         supervisor.set_cpu_pinned(cpu_pins(settings));
+        supervisor.set_not_offered(switched_off(&supervisor, settings));
         // Memory estimates corrected by what benchmark runs measured on this hardware.
         let (fingerprint, _) = crate::bench::fingerprint(&hardware, "llamacpp", &pack, &server);
         supervisor.set_calibration(Arc::new(imperium_local::calibration::Calibration::open(
@@ -298,6 +299,8 @@ impl LocalRuntime {
     /// Hands the supervisor the per-model settings and CPU-lane pins in `settings`; loaded models
     /// whose launch shape changed restart once nothing is using them.
     pub fn apply_model_settings(&self, settings: &Settings) {
+        self.supervisor
+            .set_not_offered(switched_off(&self.supervisor, settings));
         self.supervisor.set_cpu_pinned(cpu_pins(settings));
         self.supervisor
             .set_model_settings(settings.runtime.llamacpp.models.clone());
@@ -347,6 +350,9 @@ impl LocalRuntime {
 
     /// Why a model cannot load, if it cannot: its own problem, or no vLLM to serve its folder.
     fn model_problem(&self, model: &imperium_local::scan::LocalModel) -> Option<String> {
+        if let Some(cause) = self.supervisor.unusable_cause(&model.id) {
+            return Some(format!("unusable: it failed to load twice with {cause}"));
+        }
         self.ncm_problem(model).or_else(|| {
             (model.format == Format::Safetensors && !self.vllm_available).then(|| {
                 let message = if cfg!(windows) {
@@ -533,6 +539,19 @@ impl LocalRuntime {
             local_enabled: true,
         }
     }
+}
+
+/// The local models the settings keep from running.
+fn switched_off(supervisor: &Supervisor, settings: &Settings) -> std::collections::HashSet<String> {
+    supervisor
+        .models()
+        .into_iter()
+        .filter(|model| {
+            let spec = format!("{}:{}", model.format.endpoint(), model.id);
+            settings.models.is_disabled(&spec)
+        })
+        .map(|model| model.id)
+        .collect()
 }
 
 /// The launcher for the model servers, and whether vLLM can run (inside WSL2 on Windows).
