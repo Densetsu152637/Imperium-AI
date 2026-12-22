@@ -13,8 +13,8 @@ use std::time::Duration;
 use imperium_engine::ratio::{
     AgentStore, Answer, Batch, CallOutcome, ClassTable, DISCARDED, DispatchCall, DispatchFuture,
     Dispatched, Dispatcher, Head, HostConfig, Keys, LastUsage, MAX_SETTING_BYTES, MemoryJournal,
-    ModelEntry, Program, RatioHost, StoreJournal, TapeMode, TurnExtras, TurnInput, UsageSink,
-    compile, run_turn, run_turn_with,
+    ModelEntry, Program, RatioHost, SetupModel, StoreJournal, TapeMode, TurnExtras, TurnInput,
+    TurnOutcome, TurnSetup, UsageSink, compile, replay_turn, run_turn, run_turn_with,
 };
 use imperium_models::{ChatClient, ChatFuture, ChatRequest, Completion, TokenFuture, Tokenizer};
 use ratio::frame::{

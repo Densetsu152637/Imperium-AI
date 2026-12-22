@@ -2279,6 +2279,60 @@ pub harness turn(turn: Turn) -> Reply
         );
     }
 
+    /// `--subagent-harness`: a harness the call or an agent file names still wins, unless the run
+    /// forces its own; `native` forced is the native loop.
+    #[test]
+    fn a_runs_choice_yields_to_a_named_harness_unless_forced() {
+        use imperium_engine::ratio::{RunChoice, SubagentHarnesses};
+        let home = tempfile::tempdir().unwrap();
+        let mut registry = subagents(home.path(), true, &[]);
+        assert!(matches!(registry.of_run(false), Ok(RunChoice::AsNamed)));
+        let resolved = resolve("user:aedile", home.path()).unwrap();
+        let chosen = crate::eval::RunHarness {
+            program: resolved.program,
+            source: resolved.source,
+            settings: BTreeMap::new(),
+        };
+        let mut run = crate::eval::RunSubagents {
+            harness: Some(Box::new(chosen)),
+            force: false,
+        };
+        registry.run = Some(run.clone());
+        assert!(matches!(registry.of_run(true), Ok(RunChoice::AsNamed)));
+        let Ok(RunChoice::Harness(started)) = registry.of_run(false) else {
+            panic!("an unnamed subagent runs the run's harness");
+        };
+        assert_eq!(started.harness.program.name, "user:aedile");
+        run.force = true;
+        registry.run = Some(run.clone());
+        assert!(matches!(registry.of_run(true), Ok(RunChoice::Harness(_))));
+        run.harness = None;
+        registry.run = Some(run);
+        assert!(matches!(registry.of_run(true), Ok(RunChoice::Native)));
+    }
+
+    /// Consul parses a number from its calculator's reply: the site is found through a package
+    /// that ships, and through Emperor, which imports it.
+    #[test]
+    fn a_packages_trust_sites_are_listed_with_its_imports() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["user:consul", "user:emperor"] {
+            let resolved = resolve(name, home.path()).unwrap();
+            let found = trust_sites(&resolved, home.path(), &Sources::none()).unwrap();
+            assert!(
+                found
+                    .sites
+                    .iter()
+                    .any(|site| site.package == "user:consul" && site.kind == "trust"),
+                "{name}: {found:?}"
+            );
+        }
+        let plain = resolve("user:aedile", home.path()).unwrap();
+        let mut changed = plain.clone();
+        changed.program.closure_hash = "00".into();
+        assert!(trust_sites(&changed, home.path(), &Sources::none()).is_err());
+    }
+
     /// RH-9: a project's harnesses load only when its folder is in `ratio.trusted_projects`.
     #[test]
     fn a_projects_package_loads_only_when_its_folder_is_trusted() {
