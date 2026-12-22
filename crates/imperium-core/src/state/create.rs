@@ -842,7 +842,8 @@ impl DaemonState {
             Some(id) => id,
             None => new_session_id().map_err(|error| CreateError::Start(error.to_string()))?,
         };
-        let remember = options.launcher.is_none() && eval.is_none();
+        // A persistent agent has a launcher too, but keeps its session across restarts.
+        let remember = eval.is_none() && (options.launcher.is_none() || options.persistent);
         // The session's commands count against its aggregate cap, and its environment's own
         // command cap applies to them.
         let workspace = workspace.with_cap_scope(Some(id.clone()), options.environment_id.clone());
@@ -1373,8 +1374,8 @@ impl DaemonState {
         } else {
             Vec::new()
         };
-        // Ordinary sessions are remembered so they continue after a restart; project agents
-        // start afresh with the daemon.
+        // Ordinary and persistent agent sessions are remembered so they continue after a
+        // restart; project agents start afresh with the daemon.
         if remember {
             let meta = serde_json::json!({
                 "project_dir": project_dir,
@@ -1396,6 +1397,8 @@ impl DaemonState {
                 "subfolder": options.subfolder,
                 "read_only": placement.read_only,
                 "started_by": placement.started_by,
+                // Only its agent resumes such a session, never `resume_sessions`.
+                "persistent": placement.persistent,
                 "effort": effort.as_str(),
                 "permission_mode": permission_mode.as_str(),
                 "agent_id": options.agent_id,
