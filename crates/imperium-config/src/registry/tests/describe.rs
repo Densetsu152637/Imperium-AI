@@ -147,6 +147,26 @@ shell = [\"./planted\"]
 }
 
 #[test]
+fn saves_are_on_by_default_and_only_the_users_file_turns_them_off() {
+    let (home, paths) = home();
+    let project = home.path().join("project");
+    std::fs::create_dir_all(project.join(".imperium")).unwrap();
+    let project_file = project.join(".imperium/config.toml");
+    let enabled = || {
+        let config = load(&paths, Some(&project), owned(&[])).unwrap();
+        config.settings().unwrap().files.write_enabled
+    };
+    assert!(enabled());
+    std::fs::write(&project_file, "[files]\nwrite_enabled = false\n").unwrap();
+    assert!(enabled(), "a project cannot turn the user's saves off");
+
+    set_user_setting(&paths, "files.write_enabled", &Json::from(false), []).unwrap();
+    assert!(!enabled());
+    std::fs::write(&project_file, "[files]\nwrite_enabled = true\n").unwrap();
+    assert!(!enabled(), "nor on again");
+}
+
+#[test]
 fn automerge_allows_by_default_and_a_project_file_does_not_change_it() {
     let (home, paths) = home();
     let config = load(&paths, None, owned(&[])).unwrap();

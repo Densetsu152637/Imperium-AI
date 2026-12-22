@@ -1,4 +1,4 @@
-//! The file pane's read-only access to a session's folders (`files.*`).
+//! The file pane's access to a session's folders (`files.*`).
 //!
 //! A session's roots are exactly `Workspace::roots()` (its folders, or its worktrees when it
 //! works in them) and `Workspace::scratch()`: not path grants, which are agents' permissions,
@@ -17,9 +17,10 @@
 //! refused for an archived session and for one that runs in a remote runtime.
 //!
 //! Agent deny rules do not apply here: they say what agents may touch, and this is the user's
-//! viewer. Nothing in this module writes and no agent tool reaches it; the protocol methods are
-//! answered only to the user's own process (`rpc/files.rs`), because the files a session can
-//! reach are not all files its agents may read.
+//! viewer and editor. Only the `write` module writes, for the user's saves, and no agent tool reaches any
+//! of it; the protocol methods are answered only to the user's own process, `files.write` only to
+//! the desktop app (`rpc/files.rs`), because the files a session can reach are not all files its
+//! agents may touch.
 
 mod baseline;
 mod judge;
@@ -29,6 +30,7 @@ mod names;
 mod open;
 mod read;
 mod stat;
+mod write;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -39,9 +41,9 @@ use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
 use imperium_protocol::methods::{
-    FILES_STAT_MAX, FileContent, FileRoot, FileRootKind, FilesBaselineParams, FilesBaselineResult,
-    FilesListParams, FilesListResult, FilesLocateParams, FilesLocateResult, FilesReadParams,
-    FilesStatParams, FilesStatResult, SessionWorktree,
+    FILES_STAT_MAX, FileContent, FileNeeds, FileRoot, FileRootKind, FilesBaselineParams,
+    FilesBaselineResult, FilesListParams, FilesListResult, FilesLocateParams, FilesLocateResult,
+    FilesReadParams, FilesStatParams, FilesStatResult, FilesWriteConflict, SessionWorktree,
 };
 use imperium_tools::Workspace;
 use serde::{Deserialize, Serialize};
@@ -111,6 +113,41 @@ pub enum FilesError {
     Join(String),
     #[error("{0} files were named; at most 50 are answered at once")]
     TooMany(usize),
+    /// A save that could never be written: too much text, an encoding the editor does not save.
+    #[error("{0}")]
+    BadSave(String),
+    /// `files.write_enabled` is off.
+    #[error("{}", SAVES_OFF)]
+    SavesOff,
+    /// A guarded file, whatever the user confirms.
+    #[error("{0}")]
+    Refused(String),
+    #[error("{}", needs_text(.0))]
+    Needs(FileNeeds),
+    #[error("{}", conflict_text(.0))]
+    Conflict(Box<FilesWriteConflict>),
+    #[error("the file is being changed or held by something else; nothing was saved, try again")]
+    Busy,
+}
+
+/// Why nothing is saved, and files are read as not writable, while `files.write_enabled` is off.
+const SAVES_OFF: &str = "saving files is turned off (files.write_enabled)";
+
+fn conflict_text(now: &FilesWriteConflict) -> &'static str {
+    if now.deleted {
+        "the file is not there any more; nothing was saved"
+    } else {
+        "the file changed since it was opened; nothing was saved"
+    }
+}
+
+fn needs_text(needs: &FileNeeds) -> &'static str {
+    match needs {
+        FileNeeds::Secret => "this file holds secrets; confirm to save it",
+        FileNeeds::Harness => {
+            "this file changes what agents in this project run; confirm to save it"
+        }
+    }
 }
 
 /// A root as the session record keeps it: the folder as the workspace names it, the canonical
@@ -429,6 +466,7 @@ impl FileService {
             *identity = found;
         }
         drop(state);
+        write::sweep_leftovers(&dir);
         let dir = Arc::new(dir);
         {
             // Checked again under the handles' lock: a close or a pause that began while this
@@ -628,11 +666,16 @@ impl DaemonState {
                 })
             }
         };
-        let (content, rerecorded) = tokio::task::spawn_blocking(work)
+        let (mut content, rerecorded) = tokio::task::spawn_blocking(work)
             .await
             .map_err(|error| FilesError::Join(error.to_string()))??;
         if rerecorded {
             self.record_root_ids(&files.id, &files.records());
+        }
+        if content.writable && !self.settings().files.write_enabled {
+            content.writable = false;
+            content.write_refusal = Some(SAVES_OFF.to_owned());
+            content.needs = None;
         }
         Ok(content)
     }

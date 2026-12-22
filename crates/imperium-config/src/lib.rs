@@ -13,6 +13,7 @@
 #![warn(unreachable_pub)]
 
 mod budgets;
+mod build_profile;
 mod cloud_endpoint;
 mod endpoints;
 mod environment;
@@ -35,6 +36,7 @@ pub use budgets::{
     Budget, BudgetAction, BudgetScope, BudgetSettings, BudgetWindow, DEFAULT_THRESHOLDS, SOURCES,
     WeekStart, save_budgets,
 };
+pub use build_profile::BuildProfile;
 pub use cloud_endpoint::{
     IMPERIUM_ENDPOINT, IMPERIUM_KIND, endpoint_key_secret, is_imperium_kind,
     remove_imperium_endpoint, save_catalog_entry, save_imperium_endpoint,
@@ -95,21 +97,21 @@ pub use settings::{
     ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
     CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, ESCALATION_KINDS,
     ESCALATION_MAX_THRESHOLD, EffectiveWorktreeLocation, EndpointSettings, Enforce,
-    EscalationSettings, ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings,
-    HarnessMode, HarnessSettings, HookSettings, ImageSettings, InitiativeSettings,
-    IsolationSettings, KnowledgeSettings, LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS, ListModelsScope,
-    LlamaCppSettings, LoadSettings, LocalModelsSettings, LocalWhisperSettings, Location,
-    MarketplaceSettings, McpServerSettings, McpSettings, MediaServiceSettings, MediaSettings,
-    MemorySettings, MemoryWrite, ModelPlacement, ModelSettings, NCM_DEFAULT_CONTEXT, NCM_ENDPOINT,
-    NcmSettings, OFFICIAL_MARKETPLACE, OFFICIAL_MARKETPLACE_SOURCE, OpenAiApiSettings, PetSettings,
-    PhoneSettings, PluginSettings, PolicySettings, Preference, ProjectSettings, RatioAuthored,
-    RatioContainedBudget, RatioLimits, RatioSecrets, RatioSettings, RatioTrust, ResumeSettings,
-    RoutingRule, RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope,
-    SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings, VLLM_ENDPOINT,
-    VllmSettings, VoiceSettings, VoiceStrength, VoiceTranscription, WebSettings, WorkflowSettings,
-    WorkspacesSettings, WorktreeCleanup, WorktreeLocation, WorktreeMode, WorktreeSettings,
-    WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
-    same_marketplace_source,
+    EscalationSettings, ExtensionSettings, FilesSettings, GithubSettings, GithubWatch,
+    HardwareSettings, HarnessMode, HarnessSettings, HookSettings, ImageSettings,
+    InitiativeSettings, IsolationSettings, KnowledgeSettings, LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS,
+    ListModelsScope, LlamaCppSettings, LoadSettings, LocalModelsSettings, LocalWhisperSettings,
+    Location, MarketplaceSettings, McpServerSettings, McpSettings, MediaServiceSettings,
+    MediaSettings, MemorySettings, MemoryWrite, ModelPlacement, ModelSettings, NCM_DEFAULT_CONTEXT,
+    NCM_ENDPOINT, NcmSettings, OFFICIAL_MARKETPLACE, OFFICIAL_MARKETPLACE_SOURCE,
+    OpenAiApiSettings, PetSettings, PhoneSettings, PluginSettings, PolicySettings, Preference,
+    ProjectSettings, RatioAuthored, RatioContainedBudget, RatioLimits, RatioSecrets, RatioSettings,
+    RatioTrust, ResumeSettings, RoutingRule, RoutingSettings, RuntimeSettings, ScheduleSettings,
+    SecretRef, SessionSearchScope, SessionSettings, Settings, TerminalSettings, Tier,
+    TriggerSettings, VLLM_ENDPOINT, VllmSettings, VoiceSettings, VoiceStrength, VoiceTranscription,
+    WebSettings, WorkflowSettings, WorkspacesSettings, WorktreeCleanup, WorktreeLocation,
+    WorktreeMode, WorktreeSettings, WritePolicy, default_workspaces_root, is_local_endpoint,
+    moves_listener, same_marketplace_source,
 };
 pub use settings::{
     GITHUB_TOKEN_SECRET, GithubTokenSource, REMOTE_TOKEN_SECRET, RemoteSettings, RemoteTlsInfo,
