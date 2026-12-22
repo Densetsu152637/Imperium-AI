@@ -631,8 +631,10 @@ async fn a_small_context_requires_only_the_core_rules_and_names_the_rest_once() 
 
     // The user's text cannot stand for the list: only what the session was given counts.
     let quote = format!("What does this line mean?\n{head}");
-    let [quoted, _] = two_manifests_for(43_008, default, &quote).await;
+    let [quoted, again] = two_manifests_for(43_008, default, &quote).await;
     assert_eq!(quoted.matches(head).count(), 2, "{quoted}");
+    // In a second turn only the quote is left: the list is still the one given before.
+    assert_eq!(again.matches(head).count(), 1, "{again}");
 
     // A large context, or the user's `off`, gets the full files as before; `on` gets the core.
     for (window, mode, core) in [

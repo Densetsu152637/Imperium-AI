@@ -56,6 +56,7 @@ mod session;
 mod skill_invocation;
 mod spill;
 mod status;
+mod stored;
 mod thinking;
 mod title;
 mod tool_edits;

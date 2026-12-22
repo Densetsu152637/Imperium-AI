@@ -89,11 +89,15 @@ pub(crate) fn notices_block(
     format!("{NOTICES_OPEN}\n{NOTICES_INTRO}{note}{texts}\n{NOTICES_CLOSE}")
 }
 
-/// The references whose text a turn's message carries because the turn requires them.
-pub(crate) fn inlined_references<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<String> {
+/// The references whose text a turn's message carries because the turn requires them. Each message
+/// comes with its recorded parts; one without them is read by its tags.
+pub(crate) fn inlined_references<'a>(
+    messages: impl Iterator<Item = (&'a str, Option<&'a Spans>)>,
+) -> Vec<String> {
     messages
-        .flat_map(|content| {
-            parts(content, &restored_spans(content), Category::Manifest)
+        .flat_map(|(content, recorded)| {
+            let spans = recorded.cloned().unwrap_or_else(|| restored_spans(content));
+            parts(content, &spans, Category::Manifest)
                 .into_iter()
                 .filter(|part| part.starts_with(INLINED_OPEN))
                 .flat_map(pieces)

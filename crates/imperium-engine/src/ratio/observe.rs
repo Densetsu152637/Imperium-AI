@@ -42,4 +42,7 @@ pub trait SafePoints: Send + Sync {
     /// A model's call to `tool` that the host refused before the agent saw it: nothing ran, but
     /// a model that keeps making it must be noticed.
     fn refused(&self, _tool: &str) {}
+    /// A request is about to go out whose shortened conversation lacks these references, which the
+    /// turn requires. Told before the model answers it, each time.
+    fn references_left_out(&self, _references: &[String]) {}
 }

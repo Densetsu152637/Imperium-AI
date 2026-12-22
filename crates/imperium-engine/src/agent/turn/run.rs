@@ -326,6 +326,7 @@ impl Agent {
         crate::turn_message::TurnPreamble {
             parts,
             defang: self.scopes.enabled(),
+            from_app: self.turn_from_app,
         }
     }
 

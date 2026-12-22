@@ -1262,7 +1262,7 @@ turn. The desktop shows it in the session's *Context and outputs* section
   | Share | Size |
   | --- | --- |
   | Never gives way | The system prompt, the tools, the plan (its open steps), the current task and the files' paths |
-  | Current task | The user's requests word for word, up to 4,096 tokens and an eighth of the budget; past that a request keeps its start and end, with a mark that says how many characters are missing |
+  | Current task | The requests word for word, up to 4,096 tokens and an eighth of the budget; past that a request keeps its start and end, with a mark that says how many characters are missing |
   | Files read and changed | Paths only, changed ones first, newest first, up to 512 tokens and a thirty-second of the budget; the block says how many are not listed |
   | Loaded reference text | At most half of the room that is left, or what the required references need when that is more (less a useful summary) |
   | Summary | A third of the rest, at most 2,048 tokens |
@@ -1277,18 +1277,27 @@ turn. The desktop shows it in the session's *Context and outputs* section
   The task is what the user asked for, and later words win. What the user added while the agent
   worked (`<steering>`) gets its room first, at least half of the limit. Then come the latest
   message, less up to a third held for the ones before it, and the message before it, since a
-  follow-up rarely replaces the task it refers to. Older messages follow whole while there is
-  room. The requests stand in a `<current-task>` block, the paths in a `<working-files>` block,
+  follow-up rarely replaces the task it refers to; where the latest messages came from the app, that
+  one is the user's own last request. Older messages follow whole while there is room, the user's
+  first. The requests stand in a `<current-task>` block, the paths in a `<working-files>` block,
   both inside `<conversation-summary>` after the model's text, so a later compaction reads them
   back unchanged. The model's own text cannot open either block (the tags are broken in it). A
   request that is among the kept messages is not repeated. Paths come from `read_file`,
   `write_file` and `edit_file` calls that worked, not from commands or programs.
 
-  Who wrote a part decides what it is: only parts recorded as the user's count as a request, and
-  only the summary part of the first message is read for the blocks. Notices from the app
+  Who wrote a part decides what it is, and only the summary part of the first message is read for
+  the blocks. Notices from the app
   (finished commands, the loop guard, the status of stopped subagents) are parts of their own.
-  After a restart the conversation has its text alone; the tags the app leads a message with are
-  then all there is to go by. So every such part has a tag of its own (the references a Ratio
+  A message to the root that no person typed in one of their own clients (`session.send` without
+  `typed`, a review wake, a schedule's prompt, a report, a message another agent sent) is a request
+  too, since the agent works on it, but it never stands as the user's: the block has it under
+  `[message from the app]`, and what the user typed under `[request]`. A subagent's brief is not
+  told apart this way.
+
+  The recorded parts are stored with the root's conversation (`parts` beside a user message in
+  `<session>.messages.json`), so they hold after a restart and in a branch. A message stored without them (by an earlier version, or a
+  subagent's), or whose text no longer fits them, has its text alone; the tags the app leads a
+  message with are then all there is to go by. So every such part has a tag of its own (the references a Ratio
   turn carries are in `<loaded-references>`), text from files, memories and subagents cannot
   close one, and attached files end where the app closed the last of them. Of a message the app
   rewrote for a small model, only the original is the user's.
@@ -1304,13 +1313,25 @@ turn. The desktop shows it in the session's *Context and outputs* section
   When a compaction had to leave the reloaded reference out twice in a row, the turn ends and
   says that the rules do not fit this context.
 
+  Only a `context_load` result and the part the app places in a Ratio turn's message hold loaded
+  references. A block that looks like one in a skill or a project's instruction file is broken when
+  it is carried over, so it never stands in for a rule that was left out. A turn that a stop kept
+  across a restart keeps the gate's record too (what its manifest requires and what is loaded): a
+  rule that was left out before the restart still holds the next write after it. Without that record
+  (a turn an earlier version kept) every reference the latest manifest requires has to be loaded
+  again.
+
   **In a Ratio turn** the stored conversation is never compacted, because the program's marks and
   rollbacks count its messages (`context.safe_point` answers `compacted: false`). Instead, a
   `model.chat` whose conversation does not fit the model's window sends a summary of the older
   messages in their place, with the user's requests, the file paths and the app's notices, as far as
   size limits allow; older requests may be dropped, long ones shortened. The summary is a model call of the same model, counts against the same budgets, and is
   reused until the window is full again. A request that cannot be made to fit is sent as it is,
-  and the model's own error ends the call. Loaded rules can be left out too; they still count as loaded and hold no write or command. Between turns the same compaction applies to a
+  and the model's own error ends the call. The references the turn requires are kept before every
+  other text. If one of them still does not fit, the request goes out without it, a notice says so,
+  and the gate closes before the model's answer is acted on: under `required-before-action` the next write or
+  command is held until `context_load` has loaded it again. A frame that cannot call `context_load`
+  stays held until the next turn. Between turns the same compaction applies to a
   Ratio session on a model switch, on `compact` and with `auto_compact`.
 - **What compaction never touches:** the system prompt (the policy index and role instructions,
   project instruction files such as `AGENTS.md`, eager skills, memory and web rules) is always

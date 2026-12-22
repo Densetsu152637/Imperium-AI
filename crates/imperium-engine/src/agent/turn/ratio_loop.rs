@@ -19,6 +19,8 @@ struct State {
     /// A call was recorded since the last round ended.
     pending: bool,
     stopped: Option<String>,
+    /// Required references a request went out without, for the agent's gate.
+    left_out: Vec<String>,
 }
 
 /// The token a harness turn runs under: cancelled when `outer` is (a cancelled subagent), and
@@ -41,6 +43,7 @@ impl RatioLoopWatch {
                 guard: LoopGuard::new(config),
                 pending: false,
                 stopped: None,
+                left_out: Vec::new(),
             }),
             cancel,
         }
@@ -63,6 +66,11 @@ impl RatioLoopWatch {
     /// Why the watch ended the turn, as the turn's failure message.
     pub(crate) fn stopped(&self) -> Option<String> {
         lock(&self.state).stopped.clone()
+    }
+
+    /// The required references requests went out without since this was last asked.
+    pub(crate) fn take_left_out(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.state).left_out)
     }
 
     /// Ends the turn, as the user's bare No does: `why` is the turn's failure message.
@@ -104,6 +112,12 @@ impl crate::ratio::SafePoints for RatioLoopWatch {
         let mut state = lock(&self.state);
         state.guard.record_unlisted(tool);
         state.pending = true;
+    }
+
+    fn references_left_out(&self, references: &[String]) {
+        lock(&self.state)
+            .left_out
+            .extend(references.iter().cloned());
     }
 }
 

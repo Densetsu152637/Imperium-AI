@@ -16,6 +16,10 @@
 //! charged for it, and its usage is added to the reply's, which the frame's ledger is charged.
 //! When nothing useful can be done the request goes out whole, and the endpoint's own error ends
 //! the call.
+//!
+//! The references the turn requires are kept before every other text. When a request has to go out
+//! without one of them all the same, the agent is told before the model answers
+//! ([`super::SafePoints::references_left_out`]), and its gate holds the next write.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -330,6 +334,19 @@ impl Draft {
         }
     }
 
+    /// The `required` references a request with summarised messages does not hold.
+    fn lacks(&self, required: Vec<String>) -> Vec<String> {
+        if self.covers == 0 || required.is_empty() {
+            return Vec::new();
+        }
+        let pinned = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
+        let held = kept::held_references(&pinned);
+        required
+            .into_iter()
+            .filter(|name| !held.contains(&name.as_str()))
+            .collect()
+    }
+
     /// Tells the watch when the text that stands for older messages is labelled as they were.
     fn tell(&self, call: &ChatCall) {
         if let Some(ChatMessage::User { content, .. }) = self.messages.get(1) {
@@ -394,6 +411,37 @@ fn first_cut(messages: &[ChatMessage], measured: &Measured, room: u64) -> usize 
         .map_or(cut, |last| cut.min(last))
 }
 
+/// The references the turns of the call's conversation require, as their messages carry them. Read
+/// from the stored messages: a summary's block holds the names no more.
+fn required_references(call: &ChatCall) -> Vec<String> {
+    let Snapshot { view, spans, .. } = &call.snapshot;
+    kept::inlined_references(
+        view.messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.role == "user")
+            // The system message is the first of the request.
+            .map(|(at, message)| (message.text.as_str(), spans.get(&(at + 1)))),
+    )
+}
+
+/// The conversation as the call's request carries it ([`fit`]). The agent is told which required
+/// references the request lacks before it is sent, so nothing the model answers runs without them.
+///
+/// # Errors
+///
+/// As [`fit`].
+pub(super) async fn fitted(call: &ChatCall) -> Result<Draft, HostError> {
+    let draft = fit(call).await?;
+    let lacking = draft.lacks(required_references(call));
+    if !lacking.is_empty()
+        && let Some(points) = &call.host.safe_points
+    {
+        points.references_left_out(&lacking);
+    }
+    Ok(draft)
+}
+
 /// The conversation as the call's request carries it: whole while it fits its model's window,
 /// else with its older messages summarised, else (nothing useful can be done) whole again.
 ///
@@ -401,7 +449,7 @@ fn first_cut(messages: &[ChatMessage], measured: &Measured, room: u64) -> usize 
 ///
 /// A call cancelled or past its deadline while a summary was written, and a budget that is used
 /// up.
-pub(super) async fn fitted(call: &ChatCall) -> Result<Draft, HostError> {
+async fn fit(call: &ChatCall) -> Result<Draft, HostError> {
     let whole = Draft::whole(&call.snapshot);
     let Some(room) = Room::of(call) else {
         return Ok(whole);
@@ -470,15 +518,7 @@ async fn shrink(call: &ChatCall, draft: &Draft, room: &Room) -> Result<Option<Dr
     ]);
     let base = measured.fixed + measured.messages[0] + MESSAGE_TOKENS + estimate_tokens(&notes);
     let pinned = compact::pinned_context(messages, &draft.spans, len);
-    // Read from the stored messages: a summary's block holds the names no more.
-    let required = kept::inlined_references(
-        call.snapshot
-            .view
-            .messages
-            .iter()
-            .filter(|message| message.role == "user")
-            .map(|message| message.text.as_str()),
-    );
+    let required = required_references(call);
     let Some(shares) = kept::shares(
         budget,
         None,

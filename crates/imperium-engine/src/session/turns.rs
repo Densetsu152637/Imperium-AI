@@ -154,6 +154,7 @@ impl Loop<'_> {
             &self.settings.journal_path,
             &self.messages_path,
             root.messages(),
+            root.spans(),
             compacted,
         );
     }
@@ -174,6 +175,7 @@ impl Loop<'_> {
         // From here until the message's turn ends (or is given up on), the message it answers can
         // be told: a message taken off the queue is never out of sight.
         shared.controls.set_turn_message(Some(message_id));
+        root.set_turn_author(user_typed);
         // Until the turn itself runs, the session is just as busy: whatever the steps before it
         // await (hooks, loading the model, compacting for it) must not leave commands unanswered.
         let mut handles_open = true;
