@@ -156,6 +156,7 @@ async fn cpu_lane_listing_reports_the_lane_and_the_measured_speed() {
         launcher: None,
         vllm_available: VLLM_NATIVE,
         ncm_data: None,
+        tuning: Arc::new(tune::Tuning::new(None)),
     };
     let row = |listing: &LocalModelListResult, id: &str| {
         listing
@@ -233,6 +234,7 @@ async fn a_hugging_face_folder_without_vllm_gets_the_exact_unavailable_message()
         launcher: None,
         vllm_available: false,
         ncm_data: None,
+        tuning: Arc::new(tune::Tuning::new(None)),
     };
     let mut folder = model("folder", 6);
     folder.format = Format::Safetensors;

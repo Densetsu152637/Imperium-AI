@@ -1,4 +1,5 @@
 use super::*;
+use crate::scope_eject::hidden;
 use crate::session::Reply;
 
 /// How a request for approval ended without the call being allowed, or that it was allowed.
@@ -1425,12 +1426,7 @@ impl Agent {
                     Access::Write => CallKind::Edit,
                     Access::Execute => CallKind::Execute,
                 };
-                let target = match (&invocation, invocation.path()) {
-                    (Invocation::RunCommand { command, .. }, _) => Target::Command(command.clone()),
-                    (_, Some(path)) => self.workspace.rule_target(path),
-                    (_, None) => Target::Other,
-                };
-                (kind, target)
+                (kind, self.target_of(&invocation))
             }
             // Any other tool asks unless it only reads or plans, here.
             Err(_) => (
@@ -1449,6 +1445,37 @@ impl Agent {
             ),
         };
         decide_scope(&scope, name, kind, &target)
+    }
+
+    /// What a built-in call is about, for the permission rules: its command, or its path as it
+    /// resolves.
+    fn target_of(&self, invocation: &Invocation) -> Target {
+        match (invocation, invocation.path()) {
+            (Invocation::RunCommand { command, .. }, _) => Target::Command(command.clone()),
+            (_, Some(path)) => self.workspace.rule_target(path),
+            (_, None) => Target::Other,
+        }
+    }
+
+    /// What a frame that asks before a call asks about, and the question: the summary the
+    /// session's own question has, and for a file change the change itself. A character that
+    /// could hide or reorder the question is written as an escape.
+    fn frame_question(&self, name: &str, arguments: &str) -> (Target, String) {
+        const WHO: &str = "(the harness's frame asks before it runs)";
+        // A tool outside the file tools and commands is shown with all it was given.
+        let Ok(invocation) = Invocation::parse(name, arguments) else {
+            let summary = format!("{} {WHO}", escaped(name, hidden));
+            let question = rule_question(&summary, &escaped_json(arguments));
+            return (Target::Other, question);
+        };
+        // A command keeps its line breaks and tabs.
+        let summary = escaped(&invocation.summary(), hidden);
+        let summary = format!("{summary} {WHO}");
+        let question = match file_change(&invocation) {
+            Some(change) => rule_question(&summary, &escaped_json(&change.to_string())),
+            None => summary,
+        };
+        (self.target_of(&invocation), question)
     }
 
     /// Whether a call runs other tools, or starts agents that do, which the session's mode
@@ -1542,14 +1569,15 @@ impl Agent {
             }
             ScopeVerdict::Ask { .. } => {
                 // The frame is stricter than the session (its own mode or an ask rule): asked
-                // here, every time, before the session's own checks.
-                let question = format!("{name} (the harness's frame asks before it runs)");
+                // here, every time, before the session's own checks. The answer is for this call
+                // alone: no rule is offered and nothing is remembered.
+                let (target, question) = self.frame_question(&name, &call.arguments);
                 let approval = tokio::select! {
                     biased;
                     () = reply.closed() => Approval::Declined(None),
                     approval = self.approve_decided(
                         &name,
-                        &Target::Other,
+                        &target,
                         &question,
                         Vec::new(),
                         false,
@@ -2292,11 +2320,7 @@ impl Agent {
         let hook_arguments = invocation
             .hook_arguments()
             .unwrap_or_else(|| call.function.arguments.clone());
-        let target = match (&invocation, invocation.path()) {
-            (Invocation::RunCommand { command, .. }, _) => Target::Command(command.clone()),
-            (_, Some(path)) => self.workspace.rule_target(path),
-            (_, None) => Target::Other,
-        };
+        let target = self.target_of(&invocation);
         // An active skill's `allowed-tools` entry with a command or path pattern.
         if let Some(why) = self
             .shared
@@ -2574,6 +2598,48 @@ impl AgentTool {
 /// was given, so what is approved is what runs.
 pub(super) fn rule_question(summary: &str, arguments: &str) -> String {
     format!("{summary}: {arguments}")
+}
+
+/// What a file tool's call changes, from the parsed call: the content it writes, or the text it
+/// replaces. `None` for a call that changes no file. JSON keeps it on one line, but escapes only
+/// the control characters below U+0020: show it through [`escaped_json`].
+fn file_change(invocation: &Invocation) -> Option<serde_json::Value> {
+    match invocation {
+        Invocation::WriteFile { content, .. } => Some(json!({ "content": content })),
+        Invocation::EditFile {
+            old_string,
+            new_string,
+            replace_all,
+            ..
+        } => Some(json!({
+            "old_string": old_string,
+            "new_string": new_string,
+            "replace_all": replace_all,
+        })),
+        _ => None,
+    }
+}
+
+/// `text` with each character that `unsafe_to_show` names written as `\uXXXX` (two of them for one
+/// above U+FFFF), so a terminal or an app shows the character instead of obeying it.
+fn escaped(text: &str, unsafe_to_show: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unsafe_to_show(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The text of a JSON value with every control character and every character that hides or
+/// reorders text escaped. JSON on one line stays valid and keeps its meaning.
+fn escaped_json(text: &str) -> String {
+    escaped(text, |c| c.is_control() || hidden(c))
 }
 
 /// What a call a hook rewrote starts its result with.

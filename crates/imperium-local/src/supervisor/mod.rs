@@ -91,6 +91,7 @@ mod state;
 mod swap;
 #[cfg(test)]
 mod tests;
+mod tuned;
 
 use self::load::LoadFailure;
 use self::presence::*;
@@ -150,6 +151,8 @@ struct Side {
 
 /// Supervises local model servers. Cheap to share: hand out `Arc<Supervisor>`.
 pub struct Supervisor {
+    /// Tuned profiles and the running tuning trial ([`tuned`]).
+    tuned: Mutex<tuned::Tuned>,
     /// Replaced when the folders are scanned again, such as after a download.
     models: Mutex<Vec<LocalModel>>,
     settings: LlamaCppSettings,

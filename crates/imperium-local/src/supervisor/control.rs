@@ -242,7 +242,7 @@ impl Supervisor {
 
     /// Marks the loaded models whose launch shape differs from the settings now. The residency
     /// controller restarts them once nothing is using them ([`Reason::Config`]).
-    fn mark_stale(&self) {
+    pub(super) fn mark_stale(&self) {
         {
             let mut state = lock(&self.state);
             let ids: Vec<String> = state.loaded.keys().cloned().collect();

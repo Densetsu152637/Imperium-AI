@@ -755,7 +755,8 @@ fn dangerous_program(name: &str, args: &[String]) -> bool {
 /// nothing that runs. `imperium runtime install|update|upgrade|remove|uninstall|use|setup …` of any
 /// backend and `config set|unset` of a `runtime.*` key that names a binary, a path, extra
 /// arguments, a version, an image or the update policy install, switch or point at a binary the
-/// daemon will launch; `imperium env set-runtime …` changes an environment's isolation and pulls
+/// daemon will launch; `imperium search local install|update|use|remove` downloads, switches or
+/// deletes the search server the daemon runs; `imperium env set-runtime …` changes an environment's isolation and pulls
 /// images. Arguments are read as a shell reads them (quotes, backslashes and `^` removed), and a
 /// line whose `imperium` arguments are built by the shell asks outright (see
 /// [`unreadable_imperium`]).
@@ -823,6 +824,7 @@ fn changes_agents(args: &[String]) -> bool {
     ) || changes_runtime_setting(args)
         || changes_limits_setting(args)
         || changes_escalation_setting(args)
+        || changes_local_search(args)
     {
         return true;
     }
@@ -839,6 +841,23 @@ fn changes_agents(args: &[String]) -> bool {
             .iter()
             .skip(1)
             .any(|word| matches!(word.as_str(), "add" | "set" | "rm"))
+}
+
+/// `search [--remote x] local install|update|use|remove`: the program behind local web search,
+/// which a person downloads, switches and deletes. A false alarm only asks.
+fn changes_local_search(args: &[String]) -> bool {
+    let after = |words: &[String], name: &str| {
+        words
+            .iter()
+            .position(|word| word == name)
+            .map(|at| words[at + 1..].to_vec())
+    };
+    after(args, "search")
+        .and_then(|rest| after(&rest, "local"))
+        .is_some_and(|rest| {
+            rest.iter()
+                .any(|word| matches!(word.as_str(), "install" | "update" | "use" | "remove"))
+        })
 }
 
 /// `config [--remote x] set|unset <any key>`: an agent's change to any setting asks every time
@@ -2075,6 +2094,20 @@ mod tests {
             "imperium runtime update --yes",
             "imperium --remote box runtime update",
             "imperium.exe runtime update",
+            "imperium search local install",
+            "imperium search local install --yes",
+            "imperium search local update",
+            "imperium search local use 0123456789ab",
+            "imperium search local remove",
+            "imperium --remote box search local install",
+            "imperium search --remote box local remove",
+            "imperium.exe search local update",
+            "FOO=1 imperium search local install",
+            "cd x && imperium search local install",
+            "bash -c 'imperium search local install'",
+            "imperium search local ins\"\"tall",
+            "imperium 'search' \"local\" 'install'",
+            "& \"C:\\Program Files\\Imperium\\imperium.exe\" search local install",
             "imperium config undo 12",
             "imperium config set web.search brave",
             "imperium config set runtime.llamacpp.idle_unload_s 60",
@@ -2139,6 +2172,8 @@ mod tests {
             "imperium models local",
             "imperium config get models.local.enabled",
             "imperium config explain web.search",
+            "imperium search local status",
+            "imperium search local",
             "imperium secret",
             "imperium secret list",
             "imperium run 'why?'",

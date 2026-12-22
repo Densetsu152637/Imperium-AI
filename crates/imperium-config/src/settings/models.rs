@@ -67,7 +67,7 @@ pub struct ModelSettings {
 /// that introduced the switch keeps them on for a user who had set them up before (see
 /// [`Settings::has_local_setup`]). A local model runs only when this and its
 /// own switch (`models.disabled`, or a row's `enabled`) are both on.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LocalModelsSettings {
     /// Whether local models may be routed to, selected or started. Models and runtimes stay
@@ -79,6 +79,18 @@ pub struct LocalModelsSettings {
     /// unset `enabled` means off and is never inferred from other settings. Not a setting a
     /// client can change.
     pub migrated: bool,
+    /// Whether a model loads with the settings `imperium models tune` found for it.
+    pub tuned_profiles: bool,
+}
+
+impl Default for LocalModelsSettings {
+    fn default() -> Self {
+        LocalModelsSettings {
+            enabled: false,
+            migrated: false,
+            tuned_profiles: true,
+        }
+    }
 }
 
 /// Whether `spec` names a local model (`llamacpp:<id>` or `vllm:<id>`).

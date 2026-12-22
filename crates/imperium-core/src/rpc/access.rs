@@ -8,7 +8,8 @@ pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
 
 /// The settings that widen what agents may do without asking: permission modes and the auto
 /// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
-/// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
+/// and the plugins switched off, every web setting (the search provider and its engines, domains
+/// fetched without asking), and the GitHub auto-fix and
 /// auto-merge switches and the Ratio harness keys. A token holder that is not the user (an
 /// agent's command, a mod's page) changing one would widen its own work, so `config.set` of one
 /// passes [`Connection::user_only_widening`]. The worktree keys are the user's through
@@ -22,7 +23,8 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "mcp.trusted_projects",
     "extensions.plugin_dirs",
     "extensions.disabled_plugins",
-    "web.allow_domains",
+    // Where searches and fetches go and what they may reach without asking.
+    "web",
     "github.autofix.push",
     "github.autofix.comment",
     "github.automerge.allowed",

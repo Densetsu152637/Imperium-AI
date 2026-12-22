@@ -120,6 +120,7 @@ Keyboard only: every control reachable by Tab in reading order with a visible fo
 | [SHL-10](shell/SHL-10-terminal-panel.md) | The Terminal panel: shells of the open session, links, paste and leaving by keyboard | developer running a command beside a session | open a terminal in the session's folder, run a command, keep it across a reload, open a link it printed and leave by keyboard | Terminal panel | written, not walked | - |
 | [WEB-01](web/WEB-01-web-and-search-providers.md) | Web tools, search providers and the browser tools (Settings -> Web and browser) | user giving agents web access on their terms | turn web tools on, choose and key a search provider (with fallbacks), set fetch, robots and cache rules, and set up the browser tools | Web and browser | written, not walked | - |
 | [WEB-02](web/WEB-02-browser-and-preview-panels.md) | The Browser panel (take over, hand back) and the Preview panel | user watching and sometimes driving the agent's browser | see pages the agent opens, take over to sign in, hand control back, use tabs; show a local dev server in Preview | Web and browser | written, not walked | - |
+| [WEB-03](web/WEB-03-local-search.md) | Local search on this computer (Settings -> Web and browser, Local search) | user who wants agents to search without an account or a search service | install and use local search | Web and browser | written, not walked | - |
 | [WT-01](worktrees/WT-01-worktree-settings-and-location.md) | Worktree settings: when sessions use worktrees, where they go, and cleanup | developer running parallel sessions on one repository | set the default worktree mode, location, branch naming, base, cleanup and limits, and migrate the older folder setting | Worktrees | written, not walked | - |
 | [WT-02](worktrees/WT-02-worktrees-panel-sync-merge-remove.md) | The Worktrees panel: see, open, sync, merge and remove worktrees | developer cleaning up after parallel sessions | see every worktree of the repositories the environments use, who made them, how far they are from their base, and safely sync, merge or remove them | Worktrees | partly walked | b0ff5314 (changed steps only: method C fake daemon, plain-browser mode for WT-02, Chromium 1440x900 and 560x800, light and dark; UX-REWORK/shell-1) |
 
@@ -127,9 +128,9 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ## Coverage
 
-### Daemon settings (registry): 247 keys, each mapped to one journey
+### Daemon settings (registry): 252 keys, each mapped to one journey
 
-Per journey: EXT-01: 5, POL-02: 10, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 18, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
+Per journey: EXT-01: 5, POL-02: 10, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25, SET-03: 24, SET-04: 2, SET-05: 17, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 18, SHL-06: 1, SHL-07: 3, WEB-01: 24, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
 | Daemon setting key | Settings pane | Journey |
 | --- | --- | --- |
@@ -155,6 +156,7 @@ Per journey: EXT-01: 5, POL-02: 10, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25,
 | `models.default` | Models | SET-05 |
 | `models.folders` | Models | SET-05 |
 | `models.local.enabled` | Models | SET-05 |
+| `models.local.tuned_profiles` | Models | SET-05 |
 | `models.download_dir` | Models | SET-05 |
 | `models.effort` | Models | SET-05 |
 | `models.suggest_downloads` | Models | SET-05 |
@@ -290,6 +292,10 @@ Per journey: EXT-01: 5, POL-02: 10, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25,
 | `web.searxng_url` | Web and browser | WEB-01 |
 | `web.api_key` | Web and browser | WEB-01 |
 | `web.search_fallback` | Web and browser | WEB-01 |
+| `web.local.engines` | Web and browser | WEB-01 |
+| `web.local.safe_search` | Web and browser | WEB-01 |
+| `web.local.timeout_s` | Web and browser | WEB-01 |
+| `web.local.idle_stop_s` | Web and browser | WEB-01 |
 | `web.brave_key` | Web and browser | WEB-01 |
 | `web.tavily_key` | Web and browser | WEB-01 |
 | `web.kagi_key` | Web and browser | WEB-01 |

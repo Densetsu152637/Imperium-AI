@@ -9,6 +9,7 @@ mod loading;
 mod moe_sizing;
 mod queue;
 mod residency;
+mod tuned;
 
 use crate::backend::{LlamaCpp, Vllm};
 use crate::gguf::GgufInfo;

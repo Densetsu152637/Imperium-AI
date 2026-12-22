@@ -788,9 +788,8 @@ pub async fn replay_turn(
     let mut config = HostConfig::new(tokio::runtime::Handle::current(), scope);
     config.entry_package.clone_from(&program.name);
     config.entry_may_replace = setup.may_replace;
-    config.redact_key = Some(keys.redact());
-    // As in the turn, the mode is the session's and no limit of the frames.
     config.mode = Some(Arc::new(move || mode));
+    config.redact_key = Some(keys.redact());
     let host = RatioHost::new(config);
     let cards = setup
         .models

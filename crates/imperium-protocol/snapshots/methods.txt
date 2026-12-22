@@ -53,6 +53,11 @@ method initiative.dismiss
 method initiative.get
 method initiative.review
 method initiative.start
+method local_search.install
+method local_search.remove
+method local_search.status
+method local_search.update
+method local_search.use
 method mcp.catalog
 method mcp.install
 method mcp.list
@@ -82,6 +87,9 @@ method models.remove_folder
 method models.rescan
 method models.set_config
 method models.test
+method models.tune
+method models.tune_cancel
+method models.tune_status
 method models.unload
 method models.use
 method mods.inspect
@@ -216,6 +224,7 @@ notification model.swapped_in
 notification model.swapped_out
 notification models.bench_progress
 notification models.download_progress
+notification models.tune_progress
 notification pet.state
 notification pull_requests.changed
 notification resource.limited

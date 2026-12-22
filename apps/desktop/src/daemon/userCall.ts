@@ -127,6 +127,8 @@ export const GATED_METHODS = [
   "models.download",
   "models.test",
   "models.bench",
+  "models.tune",
+  "models.tune_cancel",
   "models.unload",
   "initiative.review",
   "session.attach",
