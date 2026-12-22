@@ -568,103 +568,6 @@ impl Conversations {
         Ok(i64::try_from(removed).unwrap_or(i64::MAX))
     }
 
-    /// `context.pin`: the messages from `from` up to `to` (the end, when it gives none) are to be
-    /// carried verbatim through a compaction. `budget` is the most tokens the conversation's pins
-    /// may hold together, a message in two pins counted in both.
-    ///
-    /// # Errors
-    ///
-    /// Another frame's conversation, marks that hold no message or lie past the end, a tool call
-    /// separated from its result, or pins over the budget.
-    pub fn pin(
-        &self,
-        frame: &str,
-        id: i64,
-        (from, to): (i64, Option<i64>),
-        reason: String,
-        budget: Option<u64>,
-    ) -> Result<i64, HostError> {
-        let mut table = self.table();
-        let pin = table.last_pin + 1;
-        let conv = Self::writable(&mut table, frame, id)?;
-        let mark = |mark: i64| usize::try_from(mark).map_err(|_| invalid("a negative mark"));
-        let messages = mark(from)?..to.map_or(Ok(conv.messages.len()), mark)?;
-        if messages.end > conv.messages.len() {
-            return Err(invalid("a mark past the end of the conversation"));
-        }
-        if messages.is_empty() {
-            return Err(invalid("there is no message between the two marks"));
-        }
-        // A call and its result stay together, or a request with the pinned messages alone would
-        // hold an unpaired one.
-        let open = pending_in(&conv.messages[..messages.start]);
-        let pinned = &conv.messages[messages.clone()];
-        let answers_outside = pinned
-            .iter()
-            .filter_map(|m| m.answers.as_ref())
-            .any(|answered| open.iter().any(|call| call.id == *answered));
-        let open = pending_in(pinned);
-        let answered_after = conv.messages[messages.end..]
-            .iter()
-            .filter_map(|m| m.answers.as_ref())
-            .any(|answered| open.iter().any(|call| call.id == *answered));
-        if answers_outside || answered_after {
-            return Err(invalid("a pin cannot separate a tool call from its result"));
-        }
-        let tokens = tokens_of(pinned);
-        let held: u64 = conv.pins.iter().map(|pin| pin.tokens).sum();
-        if let Some(budget) = budget.filter(|budget| held + tokens > *budget) {
-            return Err(invalid(format!(
-                "the pins would hold {} tokens, over the budget of {budget} (a quarter of the \
-                 context window)",
-                held + tokens
-            )));
-        }
-        conv.pins.push(Pinned {
-            id: pin,
-            messages,
-            reason,
-            tokens,
-        });
-        table.last_pin = pin;
-        Ok(pin)
-    }
-
-    /// `context.unpin`.
-    ///
-    /// # Errors
-    ///
-    /// No pin `pin` on a conversation `frame` may write to.
-    pub fn unpin(&self, frame: &str, pin: i64) -> Result<(), HostError> {
-        let mut table = self.table();
-        let missing = || HostError::NotFound {
-            message: format!("no pin {pin}"),
-        };
-        let id = table
-            .convs
-            .iter()
-            .find(|(_, conv)| conv.pins.iter().any(|held| held.id == pin))
-            .map(|(id, _)| *id)
-            .ok_or_else(missing)?;
-        // The main conversation is the entry's, which writes to it as the frame "".
-        let owner = if id == MAIN_CONVERSATION { "" } else { frame };
-        Self::writable(&mut table, owner, id)?
-            .pins
-            .retain(|held| held.id != pin);
-        Ok(())
-    }
-
-    /// `context.pins`: the conversation's pins, in the order they were made.
-    ///
-    /// # Errors
-    ///
-    /// An unknown conversation.
-    pub fn pins(&self, id: i64) -> Result<Vec<Pinned>, HostError> {
-        let table = self.table();
-        let conv = table.convs.get(&id).ok_or_else(|| not_found(id))?;
-        Ok(conv.pins.clone())
-    }
-
     /// Appends a message written by the program or the engine.
     ///
     /// # Errors
@@ -787,6 +690,103 @@ impl Conversations {
         let table = self.table();
         let conv = table.convs.get(&id).ok_or_else(|| not_found(id))?;
         Ok(conv.view())
+    }
+
+    /// `context.pin`: the messages from `from` up to `to` (the end, when it gives none) are to be
+    /// carried verbatim through a compaction. `budget` is the most tokens the conversation's pins
+    /// may hold together, a message in two pins counted in both.
+    ///
+    /// # Errors
+    ///
+    /// Another frame's conversation, marks that hold no message or lie past the end, a tool call
+    /// separated from its result, or pins over the budget.
+    pub fn pin(
+        &self,
+        frame: &str,
+        id: i64,
+        (from, to): (i64, Option<i64>),
+        reason: String,
+        budget: Option<u64>,
+    ) -> Result<i64, HostError> {
+        let mut table = self.table();
+        let pin = table.last_pin + 1;
+        let conv = Self::writable(&mut table, frame, id)?;
+        let mark = |mark: i64| usize::try_from(mark).map_err(|_| invalid("a negative mark"));
+        let messages = mark(from)?..to.map_or(Ok(conv.messages.len()), mark)?;
+        if messages.end > conv.messages.len() {
+            return Err(invalid("a mark past the end of the conversation"));
+        }
+        if messages.is_empty() {
+            return Err(invalid("there is no message between the two marks"));
+        }
+        // A call and its result stay together, or a request with the pinned messages alone would
+        // hold an unpaired one.
+        let open = pending_in(&conv.messages[..messages.start]);
+        let pinned = &conv.messages[messages.clone()];
+        let answers_outside = pinned
+            .iter()
+            .filter_map(|m| m.answers.as_ref())
+            .any(|answered| open.iter().any(|call| call.id == *answered));
+        let open = pending_in(pinned);
+        let answered_after = conv.messages[messages.end..]
+            .iter()
+            .filter_map(|m| m.answers.as_ref())
+            .any(|answered| open.iter().any(|call| call.id == *answered));
+        if answers_outside || answered_after {
+            return Err(invalid("a pin cannot separate a tool call from its result"));
+        }
+        let tokens = tokens_of(pinned);
+        let held: u64 = conv.pins.iter().map(|pin| pin.tokens).sum();
+        if let Some(budget) = budget.filter(|budget| held + tokens > *budget) {
+            return Err(invalid(format!(
+                "the pins would hold {} tokens, over the budget of {budget} (a quarter of the \
+                 context window)",
+                held + tokens
+            )));
+        }
+        conv.pins.push(Pinned {
+            id: pin,
+            messages,
+            reason,
+            tokens,
+        });
+        table.last_pin = pin;
+        Ok(pin)
+    }
+
+    /// `context.unpin`.
+    ///
+    /// # Errors
+    ///
+    /// No pin `pin` on a conversation `frame` may write to.
+    pub fn unpin(&self, frame: &str, pin: i64) -> Result<(), HostError> {
+        let mut table = self.table();
+        let missing = || HostError::NotFound {
+            message: format!("no pin {pin}"),
+        };
+        let id = table
+            .convs
+            .iter()
+            .find(|(_, conv)| conv.pins.iter().any(|held| held.id == pin))
+            .map(|(id, _)| *id)
+            .ok_or_else(missing)?;
+        // The main conversation is the entry's, which writes to it as the frame "".
+        let owner = if id == MAIN_CONVERSATION { "" } else { frame };
+        Self::writable(&mut table, owner, id)?
+            .pins
+            .retain(|held| held.id != pin);
+        Ok(())
+    }
+
+    /// `context.pins`: the conversation's pins, in the order they were made.
+    ///
+    /// # Errors
+    ///
+    /// An unknown conversation.
+    pub fn pins(&self, id: i64) -> Result<Vec<Pinned>, HostError> {
+        let table = self.table();
+        let conv = table.convs.get(&id).ok_or_else(|| not_found(id))?;
+        Ok(conv.pins.clone())
     }
 
     /// The head of the chained digest, in O(1).
