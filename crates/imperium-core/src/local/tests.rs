@@ -157,6 +157,7 @@ async fn cpu_lane_listing_reports_the_lane_and_the_measured_speed() {
         vllm_available: VLLM_NATIVE,
         ncm_data: None,
         tuning: Arc::new(tune::Tuning::new(None)),
+        support: Arc::default(),
     };
     let row = |listing: &LocalModelListResult, id: &str| {
         listing
@@ -235,6 +236,7 @@ async fn a_hugging_face_folder_without_vllm_gets_the_exact_unavailable_message()
         vllm_available: false,
         ncm_data: None,
         tuning: Arc::new(tune::Tuning::new(None)),
+        support: Arc::default(),
     };
     let mut folder = model("folder", 6);
     folder.format = Format::Safetensors;
@@ -261,4 +263,212 @@ async fn a_hugging_face_folder_without_vllm_gets_the_exact_unavailable_message()
         let row = runtime.model_row(&model(id, 6), &[]);
         assert_eq!(row.refusals_removed.as_deref(), flag, "{id}");
     }
+}
+
+/// A machine with one 24 GB GPU.
+fn gpu_machine() -> Hardware {
+    Hardware {
+        gpus: vec![Gpu {
+            name: "test".into(),
+            vendor: "nvidia".into(),
+            vram_total_bytes: 24 * GIB,
+            vram_free_bytes: 24 * GIB,
+            driver: None,
+        }],
+        ram_total_bytes: 64 * GIB,
+        ram_available_bytes: 64 * GIB,
+        cpu_cores: 16,
+        unified_memory: false,
+        overridden: true,
+        vram_overridden: false,
+    }
+}
+
+fn runtime_of(models: Vec<LocalModel>) -> LocalRuntime {
+    let hardware = gpu_machine();
+    let supervisor = Supervisor::start(
+        models,
+        settings("").runtime.llamacpp.clone(),
+        Runtimes::default(),
+        &hardware,
+        Arc::new(FakeLauncher),
+    );
+    LocalRuntime::with_supervisor(supervisor, hardware)
+}
+
+/// The Qwen4 model file whose tokenizer llama.cpp learned in b12969.
+fn qwen4(id: &str) -> LocalModel {
+    let mut qwen4 = model(id, 6);
+    qwen4.info.architecture = Some("qwen4exp".into());
+    qwen4.info.pre_tokenizer = Some("qwen4".into());
+    qwen4
+}
+
+#[tokio::test]
+async fn a_model_llama_cpp_is_too_old_for_is_listed_off_with_the_remedy() {
+    let runtime = runtime_of(vec![qwen4("qwen4"), model("coder", 6)]);
+    let on = settings("[models.local]\nenabled = true\n");
+    let rows = |build: u64| {
+        runtime.supervisor.mark_support(Some(build));
+        runtime.listing_with(&on).models
+    };
+    let old = rows(12_180);
+    assert_eq!(
+        old[0].problem.as_deref(),
+        Some(
+            "needs llama.cpp b12969 (commit 74e7f4465) or newer with the qwen4 tokenizer; run \
+             `imperium runtime update`"
+        )
+    );
+    assert!(!old[0].enabled);
+    assert!(old[0].own_enabled, "the user's own switch is left alone");
+    assert_eq!((old[1].problem.as_ref(), old[1].enabled), (None, true));
+
+    let new = rows(12_969);
+    assert_eq!((new[0].problem.as_ref(), new[0].enabled), (None, true));
+}
+
+#[test]
+fn each_placement_has_its_label() {
+    let hardware = gpu_machine();
+    let placed = |gpu_layers: u32, all: bool, moe: u32| Placement {
+        gpu_layers,
+        all_layers_on_gpu: all,
+        vram_bytes: 0,
+        ram_bytes: 0,
+        required_bytes: 0,
+        cpu_moe_layers: moe,
+    };
+    for (placement, label) in [
+        (Some(placed(u32::MAX, true, 0)), "gpu"),
+        (Some(placed(u32::MAX, true, 12)), "gpu (experts in RAM)"),
+        (Some(placed(20, false, 12)), "gpu (experts in RAM)"),
+        (Some(placed(20, false, 0)), "partial"),
+        (Some(placed(0, false, 0)), "cpu"),
+        (Some(placed(0, false, 12)), "cpu"),
+        (None, "none"),
+    ] {
+        assert_eq!(placement_name(placement.as_ref(), &hardware), label);
+    }
+}
+
+#[tokio::test]
+async fn a_row_with_experts_in_ram_says_so_and_counts_the_layers() {
+    // 40 GiB of weights, 30 of them experts: the rest fits the 24 GB GPU.
+    let mut moe = model("moe", 40);
+    moe.info.expert_layer_bytes = vec![30 * GIB / 32; 32];
+    let runtime = runtime_of(vec![moe, model("dense", 6)]);
+    let rows = runtime.listing().models;
+    assert_eq!(rows[0].placement, "gpu (experts in RAM)");
+    assert!(rows[0].cpu_moe_layers.is_some_and(|layers| layers > 0));
+    assert_eq!(rows[1].placement, "gpu");
+    assert_eq!(rows[1].cpu_moe_layers, None);
+}
+
+/// A daemon with local models on, whose default model is the Qwen4 one.
+fn daemon_defaulting_to_qwen4(home: &Path) -> Arc<crate::DaemonState> {
+    let paths = Paths::under(home);
+    let default = serde_json::json!("llamacpp:qwen4");
+    imperium_config::set_user_setting(&paths, "models.default", &default, []).unwrap();
+    let settings =
+        settings("[models]\ndefault = \"llamacpp:qwen4\"\n[models.local]\nenabled = true\n");
+    let runtime = runtime_of(vec![qwen4("qwen4"), model("coder", 6)]);
+    crate::DaemonState::new(paths, settings, Some(runtime))
+}
+
+#[tokio::test]
+async fn a_default_that_becomes_unsupported_is_cleared_with_a_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon_defaulting_to_qwen4(home.path());
+    let supervisor = Arc::clone(&state.local_runtime().unwrap().supervisor);
+
+    supervisor.mark_support(Some(12_969));
+    state.clear_unsupported_default();
+    let listing = state.local_models();
+    assert_eq!(listing.default_model.as_deref(), Some("llamacpp:qwen4"));
+    assert_eq!(listing.default_notice, None);
+
+    // A rollback to an older llama.cpp.
+    supervisor.mark_support(Some(12_180));
+    state.clear_unsupported_default();
+    let listing = state.local_models();
+    assert_eq!(listing.default_model, None);
+    let notice = listing.default_notice.unwrap();
+    assert!(notice.contains("llamacpp:qwen4"), "{notice}");
+    assert!(notice.contains("b12969"), "{notice}");
+    assert!(notice.contains("imperium runtime update"), "{notice}");
+    // It is gone from the user's file too.
+    let saved = imperium_config::load(&Paths::under(home.path()), None, [])
+        .unwrap()
+        .settings()
+        .unwrap();
+    assert_eq!(saved.models.default, None);
+}
+
+#[tokio::test]
+async fn a_default_supported_again_has_no_notice_and_can_be_cleared_again() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon_defaulting_to_qwen4(home.path());
+    let supervisor = Arc::clone(&state.local_runtime().unwrap().supervisor);
+    let make_default = || {
+        let paths = Paths::under(home.path());
+        let default = serde_json::json!("llamacpp:qwen4");
+        imperium_config::set_user_setting(&paths, "models.default", &default, []).unwrap();
+        crate::onboarding::apply_saved(&state, |next, fresh| {
+            next.models.default.clone_from(&fresh.models.default);
+        })
+        .unwrap();
+        assert_eq!(
+            state.local_models().default_model.as_deref(),
+            Some("llamacpp:qwen4")
+        );
+    };
+    let assert_cleared = || {
+        state.clear_unsupported_default();
+        let listing = state.local_models();
+        assert_eq!(listing.default_model, None);
+        assert!(listing.default_notice.is_some());
+    };
+    supervisor.mark_support(Some(12_180));
+    assert_cleared();
+
+    // Set again by hand while it is still unsupported: the notice does not say it is not the
+    // default, and it is cleared again.
+    make_default();
+    assert_eq!(state.local_models().default_notice, None);
+    assert_cleared();
+
+    // The runtime is updated, and the model is made the default again.
+    supervisor.mark_support(Some(12_969));
+    state.clear_unsupported_default();
+    assert_eq!(state.local_models().default_notice, None);
+    make_default();
+    state.clear_unsupported_default();
+    let listing = state.local_models();
+    assert_eq!(listing.default_model.as_deref(), Some("llamacpp:qwen4"));
+    assert_eq!(listing.default_notice, None);
+
+    // A rollback clears it again.
+    supervisor.mark_support(Some(12_180));
+    assert_cleared();
+}
+
+#[tokio::test]
+async fn a_model_with_a_problem_is_refused_as_the_default() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon_defaulting_to_qwen4(home.path());
+    let refuse = |key: &str, model: &str| {
+        refuse_unusable_default(&state, key, &serde_json::json!(model)).map_err(|e| e.message)
+    };
+    let supervisor = Arc::clone(&state.local_runtime().unwrap().supervisor);
+    supervisor.mark_support(Some(12_180));
+    for named in ["llamacpp:qwen4", "qwen4"] {
+        let error = refuse("models.default", named).unwrap_err();
+        assert!(error.contains("not made the default"), "{error}");
+        assert!(error.contains("imperium runtime update"), "{error}");
+    }
+    assert_eq!(refuse("models.default", "llamacpp:coder"), Ok(()));
+    assert_eq!(refuse("models.other", "llamacpp:qwen4"), Ok(()));
+    supervisor.mark_support(Some(12_969));
+    assert_eq!(refuse("models.default", "llamacpp:qwen4"), Ok(()));
 }

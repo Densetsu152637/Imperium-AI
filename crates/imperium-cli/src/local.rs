@@ -409,30 +409,7 @@ fn print_hardware(hardware: Option<&imperium_protocol::methods::HardwareInfo>) {
 
 /// Prints one model row of `imperium models`.
 fn print_model(listing: &LocalModelListResult, model: &imperium_protocol::methods::LocalModelRow) {
-    let state = if model.loaded {
-        let queue = match model.queued {
-            0 => String::new(),
-            queued => format!(", {queued} waiting"),
-        };
-        format!(
-            "loaded, {}/{} slots busy{queue}",
-            model.slots_in_use, model.slots
-        )
-    } else {
-        match model.placement.as_str() {
-            "cpu" if model.cpu_lane => "CPU lane (pinned to RAM)".into(),
-            "partial" => format!(
-                "fits partially ({} GPU layers)",
-                model.gpu_layers.unwrap_or(0)
-            ),
-            "none" => "does not fit".into(),
-            placement => format!("fits on {placement}"),
-        }
-    };
-    let state = match &model.problem {
-        Some(problem) => format!("cannot run here: {problem}"),
-        None => state,
-    };
+    let state = model_state(listing, model);
     let default = listing
         .default_model
         .as_deref()
@@ -440,13 +417,6 @@ fn print_model(listing: &LocalModelListResult, model: &imperium_protocol::method
     let speed = model
         .tokens_per_s
         .map_or_else(String::new, |rate| format!(", {rate:.1} tok/s"));
-    let state = if model.enabled {
-        state
-    } else if listing.local_enabled {
-        format!("off (switched off); {state}")
-    } else {
-        format!("off (local models are off); {state}")
-    };
     println!(
         "{:<40} {:>8} {:>7.1} GiB  needs {:>6.1} GiB  {}{}",
         format!("{}:{}", model.runtime, model.id),
@@ -472,6 +442,44 @@ fn print_model(listing: &LocalModelListResult, model: &imperium_protocol::method
     }
 }
 
+/// How `model` runs here, or why it does not, for its row.
+fn model_state(
+    listing: &LocalModelListResult,
+    model: &imperium_protocol::methods::LocalModelRow,
+) -> String {
+    let state = if model.loaded {
+        let queue = match model.queued {
+            0 => String::new(),
+            queued => format!(", {queued} waiting"),
+        };
+        format!(
+            "loaded, {}/{} slots busy{queue}",
+            model.slots_in_use, model.slots
+        )
+    } else {
+        match model.placement.as_str() {
+            "cpu" if model.cpu_lane => "CPU lane (pinned to RAM)".into(),
+            "partial" => format!(
+                "fits partially ({} GPU layers)",
+                model.gpu_layers.unwrap_or(0)
+            ),
+            "none" => "does not fit".into(),
+            placement => format!("fits on {placement}"),
+        }
+    };
+    let state = match &model.problem {
+        Some(problem) => format!("cannot run here: {problem}"),
+        None => state,
+    };
+    if !listing.local_enabled {
+        format!("off (local models are off); {state}")
+    } else if model.own_enabled {
+        state
+    } else {
+        format!("off (switched off); {state}")
+    }
+}
+
 pub fn list() -> anyhow::Result<()> {
     block_on(async {
         let (mut client, _) = connect().await?;
@@ -479,6 +487,9 @@ pub fn list() -> anyhow::Result<()> {
             .call::<LocalModelList>(LocalModelListParams {})
             .await?;
         print_local_off_note(&listing);
+        if let Some(notice) = &listing.default_notice {
+            println!("{notice}\n");
+        }
         if !listing.enabled {
             println!("No model folders yet. Add the folder your models are in:\n");
             println!("  imperium models folders add D:/Models\n");
@@ -956,6 +967,51 @@ mod tests {
         assert_eq!(
             pack_label(true, None, "b12180", "windows-x64-cuda13"),
             "unknown build windows-x64-cuda13"
+        );
+    }
+
+    /// A listing of one model, from the JSON a daemon sends: `row` is put over a plain row.
+    fn listing_with(row: serde_json::Value) -> LocalModelListResult {
+        let mut model = serde_json::json!({
+            "id": "qwen4", "runtime": "llamacpp", "path": "qwen4.gguf",
+            "architecture": null, "quantization": "Q3_K_M", "parts": 1, "size_bytes": 1,
+            "context_length": null, "required_bytes": 1, "placement": "gpu", "gpu_layers": 48,
+            "loaded": false, "slots": 1, "slots_in_use": 0, "queued": 0,
+        });
+        for (key, value) in row.as_object().unwrap() {
+            model[key] = value.clone();
+        }
+        serde_json::from_value(serde_json::json!({
+            "enabled": true, "folders": [], "models": [model], "skipped": [],
+            "hardware": null, "runtime": null, "local_enabled": true,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_model_the_runtime_is_too_old_for_shows_the_remedy_and_not_a_switch() {
+        let problem = "needs llama.cpp b12969 (commit 74e7f4465) or newer with the qwen4 \
+                       tokenizer; run `imperium runtime update`";
+        let listing = listing_with(serde_json::json!({"problem": problem, "enabled": false}));
+        assert_eq!(
+            model_state(&listing, &listing.models[0]),
+            format!("cannot run here: {problem}")
+        );
+        let listing = listing_with(serde_json::json!({"enabled": false, "own_enabled": false}));
+        assert_eq!(
+            model_state(&listing, &listing.models[0]),
+            "off (switched off); fits on gpu"
+        );
+    }
+
+    #[test]
+    fn experts_in_ram_show_in_the_fit() {
+        let listing = listing_with(
+            serde_json::json!({"placement": "gpu (experts in RAM)", "cpu_moe_layers": 12}),
+        );
+        assert_eq!(
+            model_state(&listing, &listing.models[0]),
+            "fits on gpu (experts in RAM)"
         );
     }
 

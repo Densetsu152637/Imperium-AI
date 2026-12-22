@@ -34,6 +34,7 @@ import {
   defaultOffer,
   defaultOfferAnswered,
   downloadFolders,
+  expertsNote,
   mergeTuneRun,
   refusalsRemovedTitle,
   removeFolder,
@@ -56,7 +57,7 @@ function placement(row: LocalModelRow): string {
   if (row.problem) return "cannot run here";
   if (!row.loaded && row.placement === "none") return "too large for this machine";
   const clamped = row.pool_clamped ? " · KV pool cut to fit the GPU" : "";
-  const plan = memoryPlan(row);
+  const plan = `${memoryPlan(row)}${expertsNote(row)}`;
   const split = !row.cpu_lane && row.layers != null && (row.gpu_layers ?? 0) > 0 && (row.gpu_layers ?? 0) < row.layers;
   const warning = split ? " · the rest of the layers run on the CPU" : "";
   if (row.loaded) {
@@ -167,6 +168,7 @@ export function LocalOverview({
         {browse}
       </div>
       {rescan.kind === "failed" && <Notice tone="danger">{rescan.message}</Notice>}
+      {listing.default_notice && <Notice tone="warn">{listing.default_notice}</Notice>}
       <FolderList listing={listing} client={client} onChanged={onRefresh} />
       <ModelTable listing={listing} client={client} onChanged={onRefresh} onConfigure={onConfigure} onSwitched={onModelSwitched} />
       {listing.skipped.length > 0 && (

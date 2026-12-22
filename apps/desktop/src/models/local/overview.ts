@@ -61,6 +61,12 @@ export const runtimeBuildName = (status: Pick<RuntimeStatusResult, "build">): st
 export const refusalsRemovedTitle = (reason: string): string =>
   `This model's refusals look removed: ${reason}. It does not decide auto-mode permissions unless you allow it.`;
 
+/** What the fit says of a mixture-of-experts model whose expert tensors stay in RAM (`--n-cpu-moe`); empty for any other. */
+export const expertsNote = (row: Pick<LocalModelRow, "cpu_moe_layers" | "cpu_lane">): string => {
+  const layers = row.cpu_moe_layers ?? 0;
+  return layers > 0 && !row.cpu_lane ? ` · experts of ${layers} layer${layers === 1 ? "" : "s"} in RAM` : "";
+};
+
 /** Where an answer to the "make default" offer is remembered, so it is made only once. */
 export const DEFAULT_OFFER_KEY = "imperium.local.defaultOffer";
 

@@ -252,6 +252,7 @@ impl Connection {
                 {
                     self.user_only_setting_gate(&format!("change {}", params.key))?;
                 }
+                crate::local::refuse_unusable_default(&self.state, &params.key, &params.value)?;
                 let key = params.key.clone();
                 let done = crate::config::set(&self.state, params)?;
                 // A cap that went up (or a changed `limits.mode`) is announced with its source.

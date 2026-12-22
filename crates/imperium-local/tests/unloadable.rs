@@ -92,7 +92,36 @@ fn settings() -> LlamaCppSettings {
     }
 }
 
+/// Every server exits on load, as llama.cpp does for a file of a kind it does not know.
+#[derive(Debug)]
+struct TooOld {
+    launches: AtomicU32,
+    cause: &'static str,
+}
+
+impl Launcher for TooOld {
+    fn launch<'a>(&'a self, _spec: &'a LaunchSpec) -> LaunchFuture<'a> {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Err(LaunchError::exited(
+                format!(
+                    "the model server exited while loading; its last output: {}",
+                    self.cause
+                ),
+                self.cause.to_string(),
+            ))
+        })
+    }
+}
+
 fn supervisor(vary: bool) -> Arc<Supervisor> {
+    supervisor_with(Arc::new(ExitsOnLoad {
+        launches: AtomicU32::new(0),
+        vary,
+    }))
+}
+
+fn supervisor_with(launcher: Arc<dyn Launcher>) -> Arc<Supervisor> {
     let hardware = Hardware {
         gpus: vec![Gpu {
             name: "test".into(),
@@ -113,11 +142,86 @@ fn supervisor(vary: bool) -> Arc<Supervisor> {
         settings(),
         Runtimes::default(),
         &hardware,
-        Arc::new(ExitsOnLoad {
-            launches: AtomicU32::new(0),
-            vary,
-        }),
+        launcher,
     )
+}
+
+#[tokio::test]
+async fn a_model_the_runtime_does_not_know_gets_the_problem_at_once() {
+    for (cause, needs) in [
+        (
+            "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'",
+            "needs llama.cpp b12969 (commit 74e7f4465) or newer with the qwen4 tokenizer",
+        ),
+        (
+            "error loading model architecture: unknown model architecture: 'brand-new'",
+            "needs a newer llama.cpp with the brand-new architecture",
+        ),
+    ] {
+        let launcher = Arc::new(TooOld {
+            launches: AtomicU32::new(0),
+            cause,
+        });
+        let supervisor = supervisor_with(Arc::clone(&launcher) as Arc<dyn Launcher>);
+        let problem = || {
+            let models = supervisor.models();
+            let broken = models.iter().find(|model| model.id == "broken").unwrap();
+            broken.info.load_problem.clone()
+        };
+        assert_eq!(problem(), None);
+
+        // The error has the server's last lines, the remedy and another model to use.
+        let error = supervisor.acquire("broken", "s/root").await.unwrap_err();
+        let error = error.to_string();
+        for part in [
+            cause,
+            needs,
+            "imperium runtime update",
+            UNUSABLE_MODEL_MARKER,
+            "`spare`",
+        ] {
+            assert!(error.contains(part), "no {part:?} in {error}");
+        }
+        assert!(problem().unwrap().starts_with(needs), "{:?}", problem());
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+
+        // It is not started again, also after a new look at the runtime or a new scan.
+        supervisor.mark_support(None);
+        supervisor.set_models(vec![model("broken", 6), model("spare", 5)]);
+        supervisor.mark_support(None);
+        let again = supervisor.acquire("broken", "s/root").await.unwrap_err();
+        assert!(again.to_string().contains(needs), "{again}");
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+
+        // Another runtime gets to try it.
+        supervisor.forget_unsupported();
+        supervisor.mark_support(None);
+        assert_eq!(problem(), None);
+        assert!(supervisor.unsupported().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_model_the_build_is_too_old_for_is_refused_before_a_server_starts() {
+    let launcher = Arc::new(ExitsOnLoad {
+        launches: AtomicU32::new(0),
+        vary: false,
+    });
+    let supervisor = supervisor_with(Arc::clone(&launcher) as Arc<dyn Launcher>);
+    let mut qwen4 = model("qwen4", 6);
+    qwen4.info.architecture = Some("qwen4exp".into());
+    qwen4.info.pre_tokenizer = Some("qwen4".into());
+    supervisor.set_models(vec![qwen4, model("spare", 5)]);
+
+    supervisor.mark_support(Some(12_180));
+    let ids: Vec<String> = supervisor.unsupported().into_iter().map(|m| m.0).collect();
+    assert_eq!(ids, ["qwen4"]);
+    let error = supervisor.acquire("qwen4", "s/root").await.unwrap_err();
+    assert!(error.to_string().contains("b12969"), "{error}");
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
+
+    supervisor.mark_support(Some(12_969));
+    assert!(supervisor.unsupported().is_empty());
 }
 
 #[tokio::test]
