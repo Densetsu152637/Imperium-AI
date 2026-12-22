@@ -109,9 +109,41 @@ export function validatePlanDoc(p) {
   return m;
 }
 
+// Repositories renamed on GitHub. Plans written under the old name are read as the new one, so both names are one reference.
+const OWNER_PREFIX = 'densetsu152637/';
+const RENAMED_REPOS = { 'imperium-ai': 'Imperium-App' };
+
+/** The current name for a bare or Densetsu152637-qualified repository name; anything else is returned unchanged. */
+export function currentRepo(name) {
+  const qualified = name.toLowerCase().startsWith(OWNER_PREFIX);
+  const renamed = RENAMED_REPOS[name.slice(qualified ? OWNER_PREFIX.length : 0).toLowerCase()];
+  return renamed ? name.slice(0, qualified ? OWNER_PREFIX.length : 0) + renamed : name;
+}
+
+/** Apply currentRepo to the repository part of an owner/repo#N reference, a repo name or a repo:path claim. */
+const renameBefore = (separator) => (value) => {
+  const at = value.indexOf(separator);
+  return at < 0 ? value : currentRepo(value.slice(0, at)) + value.slice(at);
+};
+export const currentRef = renameBefore('#');
+const RENAMERS = { repos: currentRepo, paths: renameBefore(':'), issues: currentRef, prs: currentRef };
+
+/** A valid node with renamed repositories brought up to date and the duplicates that leaves removed. */
+export function renameNodeRepos(n) {
+  const out = { ...n };
+  for (const [k, rename] of Object.entries(RENAMERS)) out[k] = [...new Set(n[k].map(rename))];
+  return out;
+}
+
+/** A plan document whose issue moves point at current repository names. */
+export function renamePlanRepos(plan) {
+  if (!Array.isArray(plan.moves)) return plan;
+  return { ...plan, moves: plan.moves.map((m) => (typeof m?.ref === 'string' ? { ...m, ref: currentRef(m.ref) } : m)) };
+}
+
 /** A node with its set-like lists sorted and de-duplicated (acceptance keeps its order). */
 export function normalizeNode(n) {
   const out = { ...n };
-  for (const k of SET_KEYS) out[k] = uniqSorted(n[k]);
+  for (const k of SET_KEYS) out[k] = uniqSorted(RENAMERS[k] ? n[k].map(RENAMERS[k]) : n[k]);
   return out;
 }

@@ -7,8 +7,9 @@
           "labels": [],
           "mergeable": "MERGEABLE",
           "behind": 0,
-          "headSha": "abc1234",
-          "lastRunHeadSha": "abc1234",
+          "headSha": "1111111111111111111111111111111111111111",
+          "headBranch": "topic/test",
+          "lastRunHeadSha": "1111111111111111111111111111111111111111",
           "files": ["package.json"],
           "n": 4,
           "checks": [{ "name": "test", "state": "failure", "logPath": "/logs/test" }]
@@ -27,15 +28,17 @@
           "checks": [{ "name": "test", "state": "success" }]
         }
       ]
-    },
-    "bump:app#5": { "verdict": "merge", "reason": "Compatible patch." },
-    "refute:app#5": { "agree": true, "reason": "No breaking changes." }
+    }
   },
   "workflows": {
     "doctrine:triage-ci": {
       "checks": [
         {
-          "name": "app#4 test",
+          "name": "test",
+          "checkId": "[\"example/app#4\",[\"test\",\"\",\"/logs/test\"]]",
+          "repo": "example/app",
+          "pr": "4",
+          "head": "1111111111111111111111111111111111111111",
           "class": "real",
           "confidence": "high",
           "cause": "Empty input",

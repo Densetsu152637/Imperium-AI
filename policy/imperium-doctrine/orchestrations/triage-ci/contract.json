@@ -11,12 +11,20 @@
   "args": {
     "type": "object",
     "properties": {
+      "head": { "type": "string" },
+      "headBranch": { "type": "string" },
+      "base": { "type": "string" },
+      "owners": { "type": "object" },
+      "classifications": { "type": "object" },
+      "review": { "type": "object" },
+      "pullRequests": { "type": "array", "items": { "type": "object" } },
       "checks": {
         "type": "array",
         "items": {
           "type": "object",
           "properties": {
             "name": { "type": "string" },
+            "checkId": { "type": "string" },
             "os": { "type": "string" },
             "log": { "type": "string", "description": "log excerpt" },
             "logPath": { "type": "string", "description": "path of a saved log" },
@@ -29,26 +37,30 @@
       "pr": { "type": "string", "description": "PR number or URL, context only" },
       "register": { "type": "string", "description": "path of the flake or failure-signature register" },
       "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" }
-    },
-    "required": ["checks"]
+    }
   },
   "argsShorthand": "an array is read as checks",
   "returns": {
     "type": "object",
     "properties": {
+      "handoffs": { "type": "array", "items": { "type": "object" } },
       "checks": {
         "type": "array",
         "items": {
           "type": "object",
           "properties": {
             "name": { "type": "string" },
+            "checkId": { "type": "string" },
             "os": { "type": ["string", "null"] },
             "class": { "type": "string", "enum": ["flake", "infra", "real", "unknown"] },
             "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
             "cause": { "type": "string" },
             "signature": { "type": "string" },
             "evidence": { "type": "string" },
-            "disputed": { "type": "boolean" }
+            "disputed": { "type": "boolean" },
+            "repo": { "type": ["string", "null"] },
+            "pr": { "type": ["string", "null"] },
+            "head": { "type": ["string", "null"] }
           },
           "required": ["name", "class", "confidence", "cause", "signature", "evidence", "disputed"]
         }
@@ -61,6 +73,7 @@
             "signature": { "type": "string" },
             "class": { "type": "string", "enum": ["flake", "infra", "real", "unknown"] },
             "checks": { "type": "array", "items": { "type": "string" } },
+            "checkIds": { "type": "array", "items": { "type": "string" } },
             "route": {
               "type": "object",
               "properties": {

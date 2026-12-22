@@ -1,3 +1,4 @@
+use ::ratio::host::DeniedBy;
 use imperium_protocol::session::PermissionOption;
 use imperium_protocol::subagent_result::ResultLesson;
 
@@ -153,7 +154,8 @@ impl Agent {
         }
         match memory.policy(scope) {
             WritePolicy::Off => {
-                return Err(format!("saving {} memories is turned off", scope.as_str()));
+                let text = format!("saving {} memories is turned off", scope.as_str());
+                return Err(self.denied(DeniedBy::Rule, text));
             }
             WritePolicy::Ask => {
                 let summary = format!(
@@ -368,10 +370,11 @@ impl Agent {
             memory.policy(scope)
         };
         match policy {
-            WritePolicy::Off => Err(format!(
-                "changing {} memories is turned off (cannot {verb})",
-                scope.as_str()
-            )),
+            WritePolicy::Off => {
+                let scope = scope.as_str();
+                let text = format!("changing {scope} memories is turned off (cannot {verb})");
+                Err(self.denied(DeniedBy::Rule, text))
+            }
             WritePolicy::Ask => {
                 let declined = format!("The user declined to {verb} this memory.");
                 self.approve(tool, summary, &declined).await
@@ -396,7 +399,8 @@ impl Agent {
             .map_err(|error| error.to_string())?;
         match memory.environment_policy() {
             WritePolicy::Off => {
-                return Err("saving environment memories is turned off".into());
+                let text = "saving environment memories is turned off".into();
+                return Err(self.denied(DeniedBy::Rule, text));
             }
             WritePolicy::Ask => {
                 // The whole entry, so what is approved is what is written.

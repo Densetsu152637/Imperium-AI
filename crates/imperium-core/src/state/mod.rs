@@ -267,6 +267,9 @@ pub struct DaemonState {
     evals: Mutex<HashMap<String, Arc<crate::eval::EvalRun>>>,
     /// Evaluation sessions may be made over loopback TCP, not only on the local socket.
     eval_tcp: std::sync::atomic::AtomicBool,
+    /// An evaluation client over loopback TCP stands in for the user, for tests.
+    #[cfg(feature = "testing")]
+    eval_as_user_tcp: std::sync::atomic::AtomicBool,
     environments: Environments,
     /// Set at start when there are model folders, or after the first download.
     local: OnceLock<LocalRuntime>,
@@ -470,6 +473,8 @@ impl DaemonState {
             temporary_lock: Mutex::new(()),
             evals: Mutex::new(HashMap::new()),
             eval_tcp: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "testing")]
+            eval_as_user_tcp: std::sync::atomic::AtomicBool::new(false),
             environments,
             local: local.map(OnceLock::from).unwrap_or_default(),
             downloads: Downloads::default(),

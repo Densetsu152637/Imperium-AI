@@ -20,7 +20,7 @@ Effects to confirm
 - `sessions.agent_state_keep` and `sessions.checkpoints`: how long state and checkpoints are kept; Review "Rewind" lists them (SES-09).
 - `resume.mode`, `resume.at_time`, `resume.retry_every_minutes`, `resume.max_wait_hours`: the default for new sessions of the "When usage runs out" policy (SES-06 step 6).
 - `attachments.describe`, `describe_with`, `describe_max_tokens`, `describe_timeout_s`, `describe_max_images`, `describe_max_chars` and `sessions.attachment_max_mib`: attach an image to a text-only model (SES-03) and read the description or the size refusal.
-- `terminal.enabled` and `terminal.shell`: whether terminal panes can open and which shell they run (the Terminal panel is not built yet in the desktop; record).
+- `terminal.enabled` and `terminal.shell`: whether terminal panes can open and which shell they run (check in the Terminal panel, SHL-10).
 
 Settings in this journey
 

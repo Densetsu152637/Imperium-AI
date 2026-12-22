@@ -56,7 +56,13 @@ fn daemon_launch(paths: &Paths) -> Option<Launch> {
         .and_then(|seconds| seconds.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
     let mut launch = Launch::shared(find_daemon()?, grace);
-    launch.log = Some(paths.data_dir().join("imperium-core.log"));
+    let log = paths.data_dir().join("imperium-core.log");
+    // The daemon writes this file itself; telling it that stderr goes there too keeps each line
+    // from appearing twice, while what is not logged (a fault before logging starts) still lands.
+    launch
+        .envs
+        .push(("IMPERIUM_STDERR_LOG".into(), log.clone().into_os_string()));
+    launch.log = Some(log);
     Some(launch)
 }
 

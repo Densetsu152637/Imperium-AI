@@ -808,13 +808,25 @@ impl Connection {
         }
     }
 
+    /// Whether an evaluation session is asked for by the user: [`Self::is_the_user`], and in
+    /// tests also a client let in to act as the user, since their process is the daemon itself,
+    /// which no peer check takes for the user.
+    fn eval_is_the_users(&self) -> bool {
+        #[cfg(feature = "testing")]
+        if self.state.eval_as_user_over_tcp() && self.may_eval() {
+            return true;
+        }
+        self.is_the_user()
+    }
+
     /// What an evaluation session may be given by a caller that is not the user, the same as
     /// `session.create` and `set_permission_mode`: no folder the protected list holds (also
     /// judged by the store as it saves the environment), no mode that runs edits or everything
     /// unasked, no harness, agent profile or plugin folder of its own choosing, and no
-    /// environment whose own permissions allow more.
+    /// environment whose own permissions allow more. The mode, harness, agent and plugins are open
+    /// to a person logged in over SSH from another machine too, and nothing else is.
     fn eval_gate(&self, params: &SessionEvalCreateParams) -> Result<(), ErrorObject> {
-        if self.is_the_user() {
+        if self.eval_is_the_users() {
             return Ok(());
         }
         if params.environment_id.is_none()
@@ -838,10 +850,7 @@ impl Connection {
             || options.agent.is_some()
             || !options.plugin_dirs.is_empty()
         {
-            self.user_only_widening(
-                false,
-                "start an evaluation session with its own mode, harness, agent or plugins",
-            )?;
+            self.evaluation_options_gate()?;
         }
         let target = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.environments().get(env),
@@ -887,7 +896,7 @@ impl Connection {
                 params.environment_id.as_deref(),
                 params.project_dir.as_deref(),
                 Arc::new(prepared),
-                !self.is_the_user(),
+                !self.eval_is_the_users(),
             )
             .map_err(|error| {
                 let code = match &error {

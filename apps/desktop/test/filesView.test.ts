@@ -369,12 +369,12 @@ test("language is found by file name, on demand", async () => {
 // ---- closed by default --------------------------------------------------------------------------
 
 test("the Files panel starts closed, and a layout saved before it existed closes it once", () => {
-  assert.deepEqual(DEFAULT_CLOSED, ["files"]);
+  assert.deepEqual(DEFAULT_CLOSED, ["files", "terminal"]);
   const saved = { hidden: ["usage"], introduced: [] as string[], overrides: { "env-a": { arrangement: null, hidden: [], modules: {} } } };
   const met = introduceClosed(saved);
-  assert.deepEqual(met?.hidden, ["usage", "files"]);
-  assert.deepEqual(met?.overrides["env-a"].hidden, ["files"]);
-  assert.deepEqual(met?.introduced, ["files"]);
+  assert.deepEqual(met?.hidden, ["usage", "files", "terminal"]);
+  assert.deepEqual(met?.overrides["env-a"].hidden, ["files", "terminal"]);
+  assert.deepEqual(met?.introduced, ["files", "terminal"]);
   // Met once: the user's later choice to open it stays.
   assert.equal(introduceClosed({ ...met!, hidden: ["usage"] }), null);
 });

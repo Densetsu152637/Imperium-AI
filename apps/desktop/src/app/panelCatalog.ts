@@ -5,8 +5,7 @@ export type PanelEntry = { id: string; title: string };
 
 /** Panels the user can close and reopen from Settings → Panels. */
 export const PANELS: PanelEntry[] = [
-  { id: "projects", title: "Environments" },
-  { id: "sessions", title: "Sessions" },
+  { id: "project-list", title: "Projects" },
   { id: "approvals", title: "Approvals" },
   { id: "agents", title: "Agents" },
   { id: "review", title: "Review" },
@@ -18,4 +17,5 @@ export const PANELS: PanelEntry[] = [
   { id: "preview", title: "Preview" },
   { id: "browser", title: "Browser" },
   { id: "files", title: "Files" },
+  { id: "terminal", title: "Terminal" },
 ];
