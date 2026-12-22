@@ -107,6 +107,12 @@ jobs:
       # Offline, with nothing to download: GitHub's release downloads were failing on runners.
       - name: Check relative links
         run: python3 scripts/ci/check-links.py .
+      # Lines of code per crate and kind, in the job summary. Steps of this job, which every pull
+      # request runs, rather than a job of its own.
+      - name: Lines-of-code report tests
+        run: node --test scripts/ci/loc-report.test.mjs
+      - name: Lines of code by crate and kind
+        run: node scripts/ci/loc-report.mjs
 
   workflows:
     runs-on: ubuntu-latest
