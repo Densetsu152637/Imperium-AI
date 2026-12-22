@@ -152,7 +152,7 @@ fn build_shared(
         labels: Mutex::default(),
         attended: config.attended,
         // A pre-approved `run_command` is honoured through `pre_approved` (never for a floored
-        // call); it is not a session allowance, which covers one exact command line only.
+        // call); it is not a session allowance, which no command has.
         allowed_tools: Mutex::new(
             config
                 .pre_approved

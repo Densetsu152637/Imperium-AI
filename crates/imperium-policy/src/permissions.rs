@@ -1015,6 +1015,47 @@ impl Permissions {
         }
     }
 
+    /// The rules "don't ask again" would save for a call that asks. A command line gets one per
+    /// command in it that would still ask on its own ([`suggest`]), at most
+    /// [`MAX_SUGGESTED_RULES`]; a command that gets no rule (an interpreter, a shell, a wrapper or
+    /// a runner) is left out, so a line holding one keeps asking. Nothing is suggested for a line
+    /// that could not be read, substitutes commands or redirects to a file. Any other call gets the
+    /// one rule [`suggest`] makes.
+    pub fn suggest_rules(&self, tool: &str, target: &Target) -> Vec<PermissionRule> {
+        let Target::Command(line) = target else {
+            return suggest(tool, target).into_iter().collect();
+        };
+        if risky(line) {
+            return Vec::new();
+        }
+        // One command is suggested for as it is written, however it is quoted.
+        if split_command(line).len() == 1 {
+            return suggest(tool, target).into_iter().collect();
+        }
+        let read = analyse(line, Dialect::Posix);
+        if !read.parseable || !read.redirects.is_empty() {
+            return Vec::new();
+        }
+        let asks = |command: &Target| {
+            self.judge(Caller::ROOT, tool, command, CallKind::Execute, None)
+                .decision
+                != Decision::Run
+        };
+        let mut rules: Vec<PermissionRule> = Vec::new();
+        for part in read.parts.iter().filter(|part| !part.embedded) {
+            let command = Target::Command(part.text.clone());
+            if let Some(rule) = suggest(tool, &command)
+                && !part.dynamic
+                && !rules.contains(&rule)
+                && asks(&command)
+            {
+                rules.push(rule);
+            }
+        }
+        rules.truncate(MAX_SUGGESTED_RULES);
+        rules
+    }
+
     /// Whether a capped turn is running, or the session is capped for its whole life.
     pub fn is_capped(&self) -> bool {
         self.mode.is_capped()
@@ -1987,13 +2028,23 @@ pub fn glob(pattern: &str, text: &str, fold: bool) -> bool {
     matches[0][0]
 }
 
+/// Most rules one approval may save (Claude Code's limit).
+pub const MAX_SUGGESTED_RULES: usize = 5;
+
+/// How the browser's tools are named: which sites they may use unasked is decided by the browser's
+/// own site grants, so no rule and no session allowance is offered for them.
+const BROWSER_TOOLS: &str = "browser_";
+
 /// The rule "always allow" would add for a call: the program and its subcommand for a simple
 /// command line (none for a line with several commands, substitution, or redirection), the
 /// file's folder for a file tool, and the whole tool otherwise. No rule is offered for a
 /// command whose rule would run any code: an interpreter, a shell, a runner such as `npx` or
 /// `cargo run`, or a wrapper such as `env` or `sudo` that runs whatever follows it
-/// ([`over_broad_command`]).
+/// ([`over_broad_command`]), nor for a browser tool.
 pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
+    if tool.starts_with(BROWSER_TOOLS) {
+        return None;
+    }
     let pattern = match target {
         Target::Command(line) => {
             if risky(line) || split_command(line).len() != 1 {
@@ -2239,18 +2290,47 @@ pub fn over_broad_rule(rule: &PermissionRule) -> Option<String> {
     over_broad_command(&rule.pattern)
 }
 
-/// What "Always this session" remembers for a call, as the session's allowance set holds it:
-/// the tool's name, except for `run_command`, where it is the exact command line (trimmed) and
-/// never the whole tool. `None` for a `run_command` call without a command line: nothing is
-/// remembered for it.
+/// What the session's allowance set holds once the user allowed edits for the session: one
+/// allowance for every file edit inside the working directory. Not a tool's name, so it can
+/// never be taken for one.
+const EDITS_ALLOWANCE: &str = "edits in the working directory";
+
+/// Tools whose arguments decide what they reach, so an answer to one call says nothing of the
+/// next: commands, pull requests, an MCP server's tools, the browser's, and what is written to
+/// memory.
+fn arguments_decide(tool: &str) -> bool {
+    matches!(
+        tool,
+        COMMAND_TOOL | "open_pull_request" | "memory_remember" | "memory_edit" | "memory_forget"
+    ) || tool.starts_with("mcp__")
+        || tool.starts_with(BROWSER_TOOLS)
+}
+
+/// Whether `relative` (a [`Target::Path`]'s) stays in the working directory as it is spelled.
+fn stays_inside(relative: &str) -> bool {
+    !relative.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// What "for this session" remembers for a call, as the session's allowance set holds it, or
+/// `None` when no such allowance is offered (nothing is remembered then, whatever a client
+/// answers): a file edit in the working directory allows every edit there
+/// ([`EDITS_ALLOWANCE`]) and one outside it nothing; a tool whose arguments decide what it reaches
+/// ([`arguments_decide`]) nothing; any other tool its name.
 pub fn session_allowance(tool: &str, target: &Target) -> Option<String> {
-    if tool != COMMAND_TOOL {
-        return Some(tool.to_string());
+    if arguments_decide(tool) {
+        return None;
     }
+    let edits = canonical_tool(tool) == Some(Canonical::Edit);
     match target {
-        Target::Command(line) if !line.trim().is_empty() => {
-            Some(format!("{COMMAND_TOOL} {}", line.trim()))
-        }
+        Target::Path {
+            relative: Some(relative),
+            ..
+        } if stays_inside(relative) => Some(if edits {
+            EDITS_ALLOWANCE.to_string()
+        } else {
+            tool.to_string()
+        }),
+        Target::Other if !edits => Some(tool.to_string()),
         _ => None,
     }
 }
@@ -2260,21 +2340,20 @@ pub fn session_allowance(tool: &str, target: &Target) -> Option<String> {
 pub struct SessionCheck {
     /// Whether the call runs without asking.
     pub allowed: bool,
-    /// Whether the set holds a tool-wide `run_command` allowance, which is ignored: an
-    /// allowance for commands covers one exact command line only.
+    /// Whether the set holds a tool-wide `run_command` allowance, which is ignored: commands
+    /// have no session allowance.
     pub ignored_tool_wide: bool,
 }
 
-/// Whether `allowed` (a session's "Always this session" answers, as [`session_allowance`] keys
-/// them) covers a call. A bare `run_command` entry, left by an older daemon or added by mistake,
-/// never covers a command: only the exact command line's entry does.
+/// Whether `allowed` (a session's "for this session" answers, as [`session_allowance`] keys
+/// them) covers a call. No entry covers a command, a bare `run_command` one left by an older
+/// daemon or added by mistake included.
 pub fn session_allows(
     allowed: &std::collections::HashSet<String>,
     tool: &str,
     target: &Target,
 ) -> SessionCheck {
     let ignored_tool_wide = tool == COMMAND_TOOL && allowed.contains(COMMAND_TOOL);
-    // A command's key is `run_command <line>`, never the bare tool name.
     let allowed = session_allowance(tool, target).is_some_and(|key| allowed.contains(&key));
     SessionCheck {
         allowed,
@@ -3282,20 +3361,103 @@ mod tests {
     }
 
     #[test]
-    fn a_session_allowance_for_one_command_covers_that_command_only() {
-        let mut allowed = std::collections::HashSet::new();
-        allowed.insert(session_allowance(COMMAND_TOOL, &command("cargo test")).unwrap());
-        allowed.insert(session_allowance("write_file", &Target::Other).unwrap());
-        let check = |line: &str| session_allows(&allowed, COMMAND_TOOL, &command(line));
-        assert!(check("cargo test").allowed);
-        assert!(check("  cargo test ").allowed);
-        assert!(!check("cargo test && rm -rf ~").allowed);
-        assert!(!check("cargo test -p x").allowed);
-        assert!(!check("python -c 'import os'").allowed);
-        assert!(session_allows(&allowed, "write_file", &Target::Other).allowed);
-        // A command without a line is never remembered.
-        assert_eq!(session_allowance(COMMAND_TOOL, &Target::Other), None);
-        assert!(!session_allows(&allowed, COMMAND_TOOL, &Target::Other).allowed);
+    fn a_session_allowance_is_offered_only_where_the_arguments_cannot_widen_it() {
+        // The arguments decide what these reach.
+        for tool in [
+            "run_command",
+            "mcp__github__create_issue",
+            "open_pull_request",
+            "browser_open",
+            "browser_click",
+            "browser_read",
+            "memory_remember",
+        ] {
+            assert_eq!(session_allowance(tool, &Target::Other), None, "{tool}");
+        }
+        assert_eq!(
+            session_allowance(COMMAND_TOOL, &command("cargo test")),
+            None
+        );
+        // An older daemon's entry for one command line covers nothing either.
+        let old = ["run_command cargo test".to_string()].into();
+        assert!(!session_allows(&old, COMMAND_TOOL, &command("cargo test")).allowed);
+        assert_eq!(
+            session_allowance("set_model_card", &Target::Other).as_deref(),
+            Some("set_model_card")
+        );
+    }
+
+    #[test]
+    fn an_edit_allowance_covers_every_edit_in_the_working_directory_and_none_outside() {
+        let inside = path("/p/src/a.rs", Some("src/a.rs"));
+        let allowed = [session_allowance("write_file", &inside).unwrap()].into();
+        for tool in ["write_file", "edit_file"] {
+            assert!(session_allows(&allowed, tool, &path("/p/b.rs", Some("b.rs"))).allowed);
+            for outside in [
+                path("/other/b.rs", None),
+                path("/other/b.rs", Some("../other/b.rs")),
+                path("/other/b.rs", Some("src/../../other/b.rs")),
+                Target::Other,
+            ] {
+                assert_eq!(session_allowance(tool, &outside), None, "{outside:?}");
+                assert!(!session_allows(&allowed, tool, &outside).allowed);
+            }
+        }
+        assert!(!session_allows(&allowed, "set_model_card", &Target::Other).allowed);
+    }
+
+    #[test]
+    fn a_command_line_is_suggested_one_rule_per_command_that_asks() {
+        let patterns = |permissions: &Permissions, line: &str| -> Vec<String> {
+            permissions
+                .suggest_rules(COMMAND_TOOL, &command(line))
+                .into_iter()
+                .map(|rule| rule.pattern)
+                .collect()
+        };
+        let none = Permissions::default();
+        assert_eq!(patterns(&none, "cargo test -p x"), ["cargo test"]);
+        assert_eq!(
+            patterns(&none, "cargo test && npm run build && cargo test -p x"),
+            ["cargo test", "npm run"]
+        );
+        // A separator inside quotes starts no command of its own.
+        assert_eq!(
+            patterns(&none, "git add . && git commit -m \"a; reboot\""),
+            ["git add"]
+        );
+        // What a rule allows already needs no other.
+        let some = Permissions::new(
+            SharedRules::new(vec![rule(COMMAND_TOOL, "cargo test", Allow)]),
+            SharedRules::default(),
+        );
+        assert_eq!(patterns(&some, "cargo test && npm run build"), ["npm run"]);
+        // At most five.
+        let seven = "git add a && git tag b && git log && git show && git diff && git fetch && ls";
+        assert_eq!(patterns(&none, seven).len(), MAX_SUGGESTED_RULES);
+        // Interpreters, shells, wrappers and runners get none, alone or in a line.
+        for line in [
+            "python x.py && bash y.sh",
+            "timeout 5 ls && npx cowsay",
+            "docker exec box sh | node -e 1",
+        ] {
+            assert!(patterns(&none, line).is_empty(), "{line}");
+        }
+        assert_eq!(patterns(&none, "git status && python x.py"), ["git status"]);
+        // Nor does a line with a substitution or a redirect, or one that cannot be read.
+        for line in [
+            "git add $(cat list) && git status",
+            "git log && git diff > out.txt",
+            "git status && git log 'open",
+        ] {
+            assert!(patterns(&none, line).is_empty(), "{line}");
+        }
+        // The browser's site grants decide for its tools.
+        assert!(
+            none.suggest_rules("browser_open", &Target::Other)
+                .is_empty()
+        );
+        assert_eq!(none.suggest_rules("web_fetch", &Target::Other).len(), 1);
     }
 
     #[test]

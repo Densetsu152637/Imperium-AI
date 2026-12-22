@@ -36,7 +36,7 @@ impl Agent {
         // whether a program is running).
         self.end_program();
         for (index, call) in calls.iter().enumerate() {
-            if index >= ahead_until {
+            if index >= ahead_until && !self.turn_declined() {
                 ahead_until = index + self.prefetch_reads(&calls[index..]).await;
             }
             self.run_one_call(&mut run.guard, call, close, window, &mut touched)
@@ -67,7 +67,12 @@ impl Agent {
         touched: &mut Vec<PathBuf>,
     ) {
         self.last_tool_ok.store(false, Ordering::SeqCst);
-        let output = self.run_tool(call).await;
+        let output = if self.turn_declined() {
+            let refused = DECLINED_BEFORE_RUNNING.to_owned();
+            self.tool_finished(call, &call.function.name, false, refused, None)
+        } else {
+            self.run_tool(call).await
+        };
         self.forget_prefetched(&call.id);
         let output =
             call_repair::with_close_names(&output, &effective_call(call).function.name, close)

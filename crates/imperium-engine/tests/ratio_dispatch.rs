@@ -351,6 +351,15 @@ fn canonical(dir: &Path) -> PathBuf {
     PathBuf::from(imperium_tools::plain_path(&dir.canonicalize().unwrap()))
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 async fn run(case: &Case, runner: Runner) -> Seen {
     let harness = runner != Runner::Native;
     let dir = tempfile::tempdir().unwrap();
@@ -485,7 +494,7 @@ async fn run(case: &Case, runner: Runner) -> Seen {
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
     let mut seen = Seen::default();
-    let answer = (!case.unanswered).then_some(case.answer);
+    let answer = (!case.unanswered).then(|| going_on(&case.answer));
     turn_ends(&session, &mut events, answer, &mut seen).await;
     seen.reply = lock(&watch.0).last().map(|t| match &t.reply {
         Ok(reply) => reply.text.clone(),
@@ -519,8 +528,8 @@ async fn turn_ends(
                 ..
             } => {
                 seen.asked.push(user_only.unwrap_or(false));
-                if let Some(answer) = answer {
-                    session.respond(request_id, answer).unwrap();
+                if let Some(answer) = &answer {
+                    session.respond(request_id, answer.clone()).unwrap();
                 }
             }
             SessionEvent::PermissionWithdrawn { .. } => seen.withdrawn += 1,

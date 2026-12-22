@@ -10,6 +10,10 @@ use imperium_models::Completion;
 
 use super::*;
 
+/// What the user is told when their bare No ended the turn.
+pub(super) const DECLINED_NOTICE: &str = "You declined a call, so the turn stopped. Say what to \
+     do instead; a No with a comment lets the agent go on.";
+
 /// What a turn carries from one model call to the next.
 pub(super) struct TurnRun {
     /// This agent's place at a local model, held between calls; dropped when the turn ends.
@@ -83,6 +87,8 @@ impl Agent {
             .then(|| crate::skill_invocation::SkillTurn::begin(&self.shared, &self.id));
         // A budget stop belongs to the turn it ended.
         self.budget_stopped = false;
+        // So does the user's No.
+        self.declined_turn.store(false, Ordering::SeqCst);
         self.turn_cost = TurnCost::default();
         let (text, attachments, context) =
             match self.choose_driver(text, attachments, context).await {
@@ -353,7 +359,16 @@ impl Agent {
         if calls.is_empty() || self.single_call {
             return ControlFlow::Break(self.finish_turn(run, step).await);
         }
-        self.tool_round(run, calls, &offered, &text).await
+        self.tool_round(run, calls, &offered, &text).await?;
+        // The user answered one of the calls with a bare No: they say what to do next, not the
+        // model.
+        if self.turn_declined() {
+            self.emit(SessionEvent::Notice {
+                message: DECLINED_NOTICE.into(),
+            });
+            return ControlFlow::Break(self.finish_turn(run, step).await);
+        }
+        ControlFlow::Continue(())
     }
 
     /// Where a step starts, between model calls: a background session gives way, a stopped

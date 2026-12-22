@@ -2,13 +2,14 @@
 // a transcript and a request from unattended work in the Approvals panel (and the phone). It says
 // who asks, what exactly (the command or change in a code well), and its scope, then offers Allow
 // and Deny with the "always" choices one step away under *Always…*, each with its effect in
-// words. An answered card names the decision. A tier 2 surface (glass.css `.approval-card`).
+// words. Where a comment on the denial is taken, *Deny with a comment…* opens a line for it. An
+// answered card names the decision. A tier 2 surface (glass.css `.approval-card`).
 //
 // Two ways to use it: the general props (`summary`, `onAllow`, `onDeny` …), or `approval` with
 // `onRespond`, which maps an `ApprovalInfo` onto them.
 
-import { Check, ChevronDown, ShieldCheck, X } from "lucide-react";
-import { useId, useState, type ReactNode } from "react";
+import { Check, ChevronDown, MessageSquare, ShieldCheck, X } from "lucide-react";
+import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import type { ApprovalInfo } from "@imperium/protocol";
 
@@ -43,10 +44,17 @@ type CardProps = {
   details?: ReactNode;
   /** The "always" choices; none hides *Always…*. */
   always?: readonly AlwaysChoice[];
-  /** Set once answered: the card shows the decision instead of the buttons. */
-  answered?: ApprovalDecision | null;
+  /**
+   * Set once answered: the card shows the decision instead of the buttons. `closed` is over with no
+   * decision to name (withdrawn, or answered elsewhere): `decisionText` says how.
+   */
+  answered?: ApprovalDecision | "closed" | null;
+  /** The words for the decision, when the view knows more than `DECISION_TEXT` says. */
+  decisionText?: string;
   onAllow?: () => void;
   onDeny?: () => void;
+  /** Denies with what the user wrote for the agent; without it no comment is offered. */
+  onDenyWithComment?: (comment: string) => void;
   /** The group's accessible name. */
   label?: string;
   /** `li` inside a list (the Approvals panel), `div` elsewhere (a transcript). */
@@ -91,14 +99,24 @@ function ApprovalCardView({
   details,
   always = [],
   answered = null,
+  decisionText,
   onAllow,
   onDeny,
+  onDenyWithComment,
   label = "Approval request",
   as = "div",
   className,
 }: CardProps) {
   const [showAlways, setShowAlways] = useState(false);
+  const [commenting, setCommenting] = useState(false);
   const alwaysId = useId();
+  const commentId = useId();
+  const commentButton = useRef<HTMLButtonElement>(null);
+  const sendComment = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const comment = String(new FormData(event.currentTarget).get("comment") ?? "").trim();
+    if (comment) onDenyWithComment?.(comment);
+  };
   const card = (
     <div role="group" aria-label={label} className={`approval-card${answered ? " answered" : ""}${className ? ` ${className}` : ""}`}>
       {(kind || origin) && (
@@ -122,8 +140,9 @@ function ApprovalCardView({
       )}
       {answered ? (
         <p className={`approval-card-decision ${answered}`}>
-          {answered === "deny" ? <X aria-hidden="true" /> : <Check aria-hidden="true" />}
-          {DECISION_TEXT[answered]}
+          {answered === "deny" && <X aria-hidden="true" />}
+          {(answered === "allow" || answered === "allow_always") && <Check aria-hidden="true" />}
+          {decisionText ?? (answered === "closed" ? "Answered" : DECISION_TEXT[answered])}
         </p>
       ) : (
         <>
@@ -134,6 +153,18 @@ function ApprovalCardView({
             <button type="button" className="ghost danger small" onClick={onDeny}>
               <X aria-hidden="true" /> {COPY.deny}
             </button>
+            {onDenyWithComment && (
+              <button
+                ref={commentButton}
+                type="button"
+                className="ghost small"
+                aria-expanded={commenting}
+                aria-controls={commentId}
+                onClick={() => setCommenting(!commenting)}
+              >
+                <MessageSquare aria-hidden="true" /> Deny with a comment…
+              </button>
+            )}
             {always.length > 0 && (
               <button type="button" className="ghost small approval-card-more" aria-expanded={showAlways} aria-controls={alwaysId} onClick={() => setShowAlways(!showAlways)}>
                 {COPY.always}
@@ -141,6 +172,27 @@ function ApprovalCardView({
               </button>
             )}
           </div>
+          {onDenyWithComment && commenting && (
+            <form
+              id={commentId}
+              className="approval-card-actions"
+              aria-label="Deny with a comment"
+              onSubmit={sendComment}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape") return;
+                // Closes the line only, not the view around the card.
+                event.stopPropagation();
+                setCommenting(false);
+                commentButton.current?.focus();
+              }}
+            >
+              <label htmlFor={`${commentId}-text`}>What should the agent do instead?</label>
+              <input id={`${commentId}-text`} name="comment" className="field" required autoFocus autoComplete="off" />
+              <button type="submit" className="ghost danger small">
+                <X aria-hidden="true" /> Deny and send
+              </button>
+            </form>
+          )}
           {always.length > 0 && showAlways && (
             <ul id={alwaysId} className="approval-card-always" aria-label="Ways to always allow">
               {always.map((choice) => (

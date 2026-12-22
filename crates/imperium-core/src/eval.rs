@@ -965,6 +965,9 @@ pub(crate) fn watch(session: &Arc<Session>, run: Arc<EvalRun>) {
     });
 }
 
+/// What the agent of an evaluation run is told with each denial.
+const NOBODY_APPROVES: &str = "nobody approves requests in an evaluation run";
+
 async fn answer(session: &Arc<Session>, run: &Arc<EvalRun>, event: AgentEvent) {
     // The root's turn is over: its commands stop and the copy is read back before the end is
     // recorded, so a client that sees the end also sees the changes.
@@ -980,7 +983,9 @@ async fn answer(session: &Arc<Session>, run: &Arc<EvalRun>, event: AgentEvent) {
             summary,
             ..
         } => {
-            let _ = session.respond(request_id, PermissionDecision::Deny);
+            // With a comment, since a bare No would end the run's turn: the agent goes on.
+            let denied = PermissionDecision::deny_with(NOBODY_APPROVES);
+            let _ = session.respond(request_id, denied);
             asks.permissions.push(EvalPermission {
                 agent: event.agent_id,
                 tool,

@@ -384,6 +384,8 @@ mod tests {
                 tool: "w".into(),
                 summary: "s".into(),
                 suggested_rule: None,
+                options: Vec::new(),
+                suggested_rules: Vec::new(),
                 user_only: None,
             },
         });
@@ -444,6 +446,8 @@ mod tests {
             tool: "memory_lesson".into(),
             summary: String::new(),
             suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
             user_only: Some(true),
         }));
         assert!(controls.is_asking());

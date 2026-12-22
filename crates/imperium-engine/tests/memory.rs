@@ -256,7 +256,7 @@ async fn a_capped_turn_asks_before_saving_a_memory_even_when_the_policy_is_auto(
             } => {
                 asked.push(tool);
                 capped
-                    .respond(request_id, PermissionDecision::Deny)
+                    .respond(request_id, PermissionDecision::deny_with("no"))
                     .unwrap();
             }
             SessionEvent::MemorySaved { .. } => panic!("saved without approval"),

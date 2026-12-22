@@ -1202,7 +1202,9 @@ async fn a_turn_the_user_started_first_does_not_let_the_wake_run_uncapped() {
         assert_ne!(notice.method, "autofix.event", "{:?}", notice.params);
     }
     let mut events = session.subscribe();
-    session.respond(request, PermissionDecision::Deny).unwrap();
+    session
+        .respond(request, PermissionDecision::deny_with("no"))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if matches!(
@@ -1330,7 +1332,9 @@ async fn a_timed_out_wake_stays_capped_until_its_turn_really_ends() {
     .await
     .expect("the resumed turn asked again");
     assert_eq!(asked.1, "run_command");
-    session.respond(asked.0, PermissionDecision::Deny).unwrap();
+    session
+        .respond(asked.0, PermissionDecision::deny_with("no"))
+        .unwrap();
     // Only when the turn has ended is the session itself again.
     for _ in 0..100 {
         if !session.workspace().permissions().is_capped() {
@@ -1804,7 +1808,9 @@ async fn the_review_hook_is_raised_once_across_a_hand_back() {
         assert_ne!(notice.method, "autofix.event", "{:?}", notice.params);
     }
     let mut events = session.subscribe();
-    session.respond(request, PermissionDecision::Deny).unwrap();
+    session
+        .respond(request, PermissionDecision::deny_with("no"))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if matches!(

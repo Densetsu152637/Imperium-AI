@@ -318,7 +318,12 @@ impl Agent {
         loop {
             tokio::select! {
                 done = &mut turn => break done,
-                Some(job) = jobs.recv() => self.serve_dispatch(job, watch).await,
+                Some(job) = jobs.recv() => {
+                    self.serve_dispatch(job, watch).await;
+                    if self.turn_declined() {
+                        watch.stop(super::run::DECLINED_NOTICE);
+                    }
+                }
             }
         }
     }

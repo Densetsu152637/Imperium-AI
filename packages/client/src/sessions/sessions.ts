@@ -8,6 +8,7 @@ import type {
   ContextCategory,
   PauseCause,
   PermissionDecision,
+  PermissionOption,
   PermissionRule,
   Plan,
   QueuedMessage,
@@ -56,6 +57,10 @@ type EntryBody =
       summary: string;
       /** The rule "Always allow" adds, when the daemon suggests one. */
       suggestedRule?: PermissionRule;
+      /** The answers the daemon offers, in order; absent from one that predates them. */
+      options?: PermissionOption[];
+      /** The rules `allow_always` saves. */
+      suggestedRules?: PermissionRule[];
       answered: boolean;
       /**
        * How it was answered, when known: the user's decision in this window, `allow` once its
@@ -490,6 +495,8 @@ export function applyEvent(
         tool: event.tool,
         summary: event.summary,
         suggestedRule: event.suggested_rule,
+        options: event.options,
+        suggestedRules: event.suggested_rules,
         answered: false,
       },
     ];
@@ -696,11 +703,14 @@ export function markAnswered(state: SessionState, requestId: number, decision?: 
 
 /** The words an answered permission request shows for its outcome ("Answered" when it is not known). */
 export function describeOutcome(entry: { decision?: PermissionOutcome; withdrawnReason?: string }): string {
+  if (typeof entry.decision === "object") return "allow_always" in entry.decision ? "Always allowed" : "Denied with a comment";
   switch (entry.decision) {
     case "allow":
       return "Allowed";
     case "allow_for_session":
       return "Allowed for this session";
+    case "allow_and_switch_mode":
+      return "Allowed, and switched to auto mode";
     case "deny":
       return "Denied";
     case "withdrawn":
