@@ -167,7 +167,7 @@ fn glob_matches(glob: &str, rest: &str) -> bool {
     let glob = glob.trim_start_matches("./");
     expand_braces(glob)
         .iter()
-        .any(|alternative| wildcard(alternative.as_bytes(), subject.as_bytes()))
+        .any(|alternative| wildcard(alternative.as_bytes(), subject.as_bytes(), 0))
 }
 
 fn expand_braces(glob: &str) -> Vec<String> {
@@ -184,26 +184,28 @@ fn expand_braces(glob: &str) -> Vec<String> {
         .collect()
 }
 
-fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
+/// Whether `pattern` matches `text` from `at`. As in the tools, `**/` ends where a path segment
+/// starts, so `**/a.rs` is a file called `a.rs` at any depth.
+fn wildcard(pattern: &[u8], text: &[u8], at: usize) -> bool {
     match pattern {
-        [] => text.is_empty(),
-        [b'*', b'*', rest @ ..] => {
-            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-            (0..=text.len()).any(|at| wildcard(rest, &text[at..]))
-        }
+        [] => at == text.len(),
+        [b'*', b'*', rest @ ..] => (at..=text.len()).any(|at| {
+            wildcard(rest, text, at)
+                || rest.strip_prefix(b"/").is_some_and(|rest| {
+                    (rest.is_empty() || at == 0 || text[at - 1] == b'/') && wildcard(rest, text, at)
+                })
+        }),
         [b'*', rest @ ..] => {
-            let reach = text
+            let reach = text[at..]
                 .iter()
                 .position(|byte| *byte == b'/')
-                .unwrap_or(text.len());
-            (0..=reach).any(|at| wildcard(rest, &text[at..]))
+                .map_or(text.len(), |length| at + length);
+            (at..=reach).any(|at| wildcard(rest, text, at))
         }
-        [b'?', rest @ ..] => text
-            .split_first()
-            .is_some_and(|(byte, tail)| *byte != b'/' && wildcard(rest, tail)),
-        [byte, rest @ ..] => text
-            .split_first()
-            .is_some_and(|(head, tail)| head == byte && wildcard(rest, tail)),
+        [b'?', rest @ ..] => {
+            text.get(at).is_some_and(|byte| *byte != b'/') && wildcard(rest, text, at + 1)
+        }
+        [byte, rest @ ..] => text.get(at) == Some(byte) && wildcard(rest, text, at + 1),
     }
 }
 
@@ -341,6 +343,8 @@ mod tests {
         ));
         assert!(!rereads("grep", r#"{"pattern":"x","path":"tests"}"#));
         assert!(rereads("glob", r#"{"pattern":"**/*.rs"}"#));
+        assert!(rereads("glob", r#"{"pattern":"**/parser.rs"}"#));
+        assert!(!rereads("glob", r#"{"pattern":"**/arser.rs"}"#));
         assert!(rereads("glob", r#"{"pattern":"src/*.{rs,toml}"}"#));
         assert!(rereads("glob", r#"{"pattern":"*.rs","path":"src"}"#));
         assert!(rereads("glob", r#"{"pattern":"parser.rs"}"#));

@@ -623,7 +623,9 @@ Both are read-only, so they never ask (an ask rule still asks, a deny rule still
   search cannot ask per file), and the output says how many; so `deny * **/.env` or
   `ask read_file .env` keeps secrets out of searches too, and `read_file` still asks for one.
 - A pattern without `/` matches the file name at any depth (`*.rs`); one with `/` matches the
-  path relative to the searched folder (`src/**/*.ts`); `{a,b}` gives alternatives. `grep`'s
+  path relative to the searched folder (`src/**/*.ts`); `{a,b}` gives alternatives. A name after
+  `**/` is a whole file or folder name: `**/test.mjs` finds `test.mjs` in any folder, and
+  `**/*test.mjs` also finds `check.test.mjs`. `grep`'s
   `glob` filters the files searched the same way.
 - `grep` prints `path:line:text` per matching line and `path-line-text` for up to 10 `context`
   lines around each, with `--` between groups; it skips binary files (a NUL byte in the first
@@ -1286,7 +1288,10 @@ Claude Code:
 - **`Read(...)` and `Edit(...)`.** gitignore syntax with four anchors: `//path` from the
   filesystem root, `~/path` from home, `/path` from the scope's folder (the environment's first
   folder for environment and repository rules, the configuration folder for the user's), and
-  `path` or `./path` from the working directory. A bare name matches at any depth. **A `Read` deny
+  `path` or `./path` from the working directory. A bare name matches at any depth, and is a whole
+  file or folder name, as is a name after `**/`: `.env` and `**/.env` match `.env` in any folder,
+  and `*.env` and `**/*.env` match `prod.env` too. This is the same in allow, ask and deny rules,
+  and in the older `rules`. **A `Read` deny
   also refuses an `Edit` of the same path.**
   Matching ignores case on Windows. The path a call names is resolved (links, junctions and
   Windows short names followed) before matching. For a deny or ask rule, the folder an absolute

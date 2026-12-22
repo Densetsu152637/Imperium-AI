@@ -1941,7 +1941,21 @@ fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
     relative.is_some_and(try_match)
 }
 
-/// Glob matching: `**` matches anything, `*` anything but `/`, `?` one character but `/`.
+/// Glob matching, for every path pattern (rules, the search tools, copy exclusions):
+///
+/// | In the pattern | Matches |
+/// | --- | --- |
+/// | `?` | one character but `/` |
+/// | `*` | any run of characters but `/`, also none |
+/// | `**` | any run of characters, `/` included, also none |
+/// | `**/name` | `name` as a whole segment at any depth, also the first one |
+/// | `a/**/b` | `b` as a whole segment at any depth below `a`, also directly in it |
+/// | `a/**` | everything below `a`; callers that also cover `a` itself add that |
+/// | `a/**/` | the same as `a/**` |
+/// | anything else | itself, a leading or trailing `/` included |
+///
+/// Only `/` separates segments: callers turn Windows separators into `/` in both arguments first.
+/// `fold` ignores case; callers of path rules set it on Windows only.
 pub fn glob(pattern: &str, text: &str, fold: bool) -> bool {
     let normalize = |s: &str| -> Vec<char> {
         if fold {
@@ -1961,14 +1975,13 @@ pub fn glob(pattern: &str, text: &str, fold: bool) -> bool {
         for j in (0..=t).rev() {
             matches[i][j] = match pattern[i] {
                 '*' if double => {
-                    // `**` (and a following `/`, so `a/**/b` matches `a/b`) matches any run.
-                    let next = if pattern.get(i + 2) == Some(&'/') {
-                        i + 3
-                    } else {
-                        i + 2
-                    };
-                    matches[i + 2][j]
-                        || (next != i + 2 && matches[next][j])
+                    // `**` matches any run. With a following `/` it ends where a segment starts
+                    // (so `a/**/b` matches `a/b`), or anywhere when the pattern ends there.
+                    let after = i + 2;
+                    let whole = pattern.get(after) == Some(&'/')
+                        && (after + 1 == p || j == 0 || text[j - 1] == '/');
+                    matches[after][j]
+                        || (whole && matches[after + 1][j])
                         || (j < t && matches[i][j + 1])
                 }
                 '*' => {
@@ -2751,6 +2764,82 @@ mod tests {
         assert!(glob("mcp__github__*", "mcp__github__get_issue", false));
         assert!(glob("SRC/*.RS", "src/a.rs", true));
         assert!(!glob("SRC/*.RS", "src/a.rs", false));
+    }
+
+    #[test]
+    fn globs_match_whole_segments_after_a_double_star() {
+        // Pattern, the paths it matches, the paths it does not.
+        let table: &[(&str, &[&str], &[&str])] = &[
+            (
+                "**/test.mjs",
+                &["test.mjs", "a/test.mjs", "a/b/test.mjs", "/test.mjs"],
+                &["check.test.mjs", "a/check.test.mjs", "a/test.mjs/b"],
+            ),
+            (
+                "**/*.test.mjs",
+                &["check.test.mjs", "a/check.test.mjs"],
+                &["test.mjs", "a/test.mjs"],
+            ),
+            (
+                "**/*test.mjs",
+                &["test.mjs", "check.test.mjs", "a/check.test.mjs"],
+                &["a/test.mjs.txt"],
+            ),
+            (
+                "a/**/b",
+                &["a/b", "a/x/b", "a/x/y/b"],
+                &["a/xb", "a/x/yb", "ab", "xa/b"],
+            ),
+            (
+                "**/src/**",
+                &["src/a", "x/src/a", "x/src/y/a"],
+                &["my-src/a", "x/my-src/a", "src", "x/src-old/a"],
+            ),
+            ("a**/b", &["a/b", "ax/b", "a/x/b"], &["ab", "axb", "a/xb"]),
+            ("**/**/b", &["b", "x/b", "x/y/b"], &["xb", "x/yb"]),
+            ("**/?.rs", &["a.rs", "x/a.rs"], &["ab.rs", "x/ab.rs"]),
+            ("**", &["a", "a/b", "/a", ""], &[]),
+            ("a/**", &["a/b", "a/b/c", "a/"], &["a", "ab/c", "x/a/b"]),
+            ("a/**/", &["a/b", "a/b/c", "a/"], &["a", "ab/c", "x/a/b"]),
+            ("**/a/", &["a/", "x/a/"], &["a", "xa/", "a/b"]),
+            ("/a/**/b", &["/a/b", "/a/x/b"], &["a/b", "/a/xb"]),
+            ("C:/**/b", &["C:/b", "C:/x/b"], &["C:/xb", "D:/b"]),
+            // Only `/` is a separator; the callers convert Windows paths.
+            ("**/b", &["b"], &["a\\b"]),
+        ];
+        for (pattern, hits, misses) in table {
+            for path in *hits {
+                assert!(glob(pattern, path, false), "{pattern} matches {path}");
+            }
+            for path in *misses {
+                assert!(!glob(pattern, path, false), "{pattern} leaves {path}");
+            }
+        }
+        assert!(glob("**/Test.MJS", "A/test.mjs", true));
+        assert!(!glob("**/Test.MJS", "A/test.mjs", false));
+        assert!(!glob("**/Test.MJS", "A/check.test.mjs", true));
+    }
+
+    #[test]
+    fn the_shipped_secret_patterns_cover_the_same_files_at_any_depth() {
+        let floored = |absolute: String| {
+            let target = Target::Path {
+                absolute,
+                relative: None,
+            };
+            safety_floor(CallKind::Edit, &target)
+        };
+        for pattern in FLOOR_PATHS {
+            // Names only: matched against the file name, so `**/` has no part in them.
+            assert!(!pattern.contains('/') && !pattern.contains("**"));
+            let name = pattern.replace('*', "x");
+            for folder in ["", "/work", "/work/a/b", "C:/work/a"] {
+                assert!(floored(format!("{folder}/{name}")), "{folder}/{name}");
+            }
+        }
+        for name in ["prod.env", "my.npmrc", "my-secrets.enc", "old-id_rsa"] {
+            assert!(!floored(format!("/work/a/{name}")), "{name}");
+        }
     }
 
     #[test]

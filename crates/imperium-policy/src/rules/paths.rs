@@ -8,10 +8,11 @@
 //! | `path`, `./p`  | the working directory                                       |
 //!
 //! Paths are normalised to POSIX form first (`C:\Users\a` becomes `/c/Users/a`). A pattern
-//! without a `/` is a name that matches at any depth below the working directory. A pattern that
-//! names a folder also matches everything under it. A relative pattern with one folder before
-//! `/**` (`src/**`) matches only at the working directory in an allow rule and at any depth in a
-//! deny or ask rule; an explicit `./` anchors it in every kind of rule.
+//! without a `/` is a name that matches at any depth below the working directory. Names are whole
+//! file or folder names (`.env` is not `prod.env`; `*.env` is both). A pattern that names
+//! a folder also matches everything under it. A relative pattern with one folder before `/**`
+//! (`src/**`) matches only at the working directory in an allow rule and at any depth in a deny
+//! or ask rule; an explicit `./` anchors it in every kind of rule.
 
 use crate::permissions::glob;
 
@@ -349,6 +350,25 @@ mod tests {
         }
         assert!(hit("//**/.env", "/other/.env", RuleKind::Deny));
         assert!(hit("//**/.env", "/.env", RuleKind::Deny));
+    }
+
+    #[test]
+    fn names_are_whole_file_and_folder_names_in_every_kind_of_rule() {
+        for kind in [RuleKind::Allow, RuleKind::Ask, RuleKind::Deny] {
+            for pattern in [".env", "**/.env", "//**/.env"] {
+                assert!(hit(pattern, "/work/app/a/.env", kind), "{pattern}");
+                assert!(!hit(pattern, "/work/app/prod.env", kind), "{pattern}");
+                assert!(!hit(pattern, "/work/app/a/prod.env", kind), "{pattern}");
+            }
+            for pattern in ["*.env", "**/*.env", "//**/*.env"] {
+                assert!(hit(pattern, "/work/app/.env", kind), "{pattern}");
+                assert!(hit(pattern, "/work/app/a/prod.env", kind), "{pattern}");
+            }
+            for pattern in ["src/**", "**/src/**", "src"] {
+                assert!(hit(pattern, "/work/app/src/a.rs", kind), "{pattern}");
+                assert!(!hit(pattern, "/work/app/my-src/a.rs", kind), "{pattern}");
+            }
+        }
     }
 
     #[test]

@@ -838,6 +838,11 @@ mod tests {
         assert_eq!(found, "no files match *.log");
         let found = glob_files(&workspace, "*.rs", &scope("src/nested")).unwrap();
         assert_eq!(found, "src/nested/deep.rs");
+        // A name after `**/` is the whole file name.
+        let found = glob_files(&workspace, "**/deep.rs", &scope(".")).unwrap();
+        assert_eq!(found, "src/nested/deep.rs");
+        let found = glob_files(&workspace, "**/eep.rs", &scope(".")).unwrap();
+        assert_eq!(found, "no files match **/eep.rs");
     }
 
     #[test]
