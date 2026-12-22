@@ -1380,7 +1380,7 @@ async fn reactive_loading_sends_fewer_schemas_and_reaches_tools_on_demand() {
     expected.extend(strings(&["tool_search", "call_tool"]));
     assert_eq!(offered(&requests[0]), expected);
     let first_bytes = tools_text(&requests[0]).len();
-    assert!(first_bytes <= 5_700, "{first_bytes} bytes");
+    assert!(first_bytes <= 5_800, "{first_bytes} bytes");
     // Every request of the run carries the same list, and the searched schema is in the
     // conversation instead.
     assert!(

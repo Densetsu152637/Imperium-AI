@@ -137,7 +137,7 @@ impl Agent {
         // The agent's permission profile only hides tools here (and refuses them again when
         // they are called): it never adds one.
         let profile = self.shared.workspace.profile();
-        let mut tools = specs();
+        let mut tools = specs_for(&self.workspace);
         if !profile.allows_shell() {
             tools.retain(|tool| !SHELL_TOOLS.contains(&tool.name.as_str()));
         }
@@ -430,10 +430,13 @@ impl Agent {
 
     /// Arms the context gate for a manifest's `required` references: only those this agent has
     /// not loaded yet hold its next write or command. A reference it read in an earlier turn is
-    /// still in its conversation (a compaction keeps loaded context), so it is not asked for
-    /// again. The one place that sets the gate; every path that resolves a manifest calls it.
+    /// still in its conversation (a compaction takes what it leaves out off the list,
+    /// [`Self::forget_loaded`]), so it is not asked for again. The one place that sets the gate; every path that resolves a manifest calls it.
     pub(super) fn arm_gate<'a>(&self, required: impl Iterator<Item = &'a str>) {
-        *lock(&self.unloaded) = still_unloaded(required, &lock(&self.loaded));
+        let required: Vec<String> = required.map(str::to_string).collect();
+        *lock(&self.unloaded) =
+            still_unloaded(required.iter().map(String::as_str), &lock(&self.loaded));
+        *lock(&self.required) = required;
     }
 
     /// For a turn whose conversation holds only `history` (a Ratio turn; see
@@ -558,7 +561,13 @@ impl Agent {
                 Err(error) => out.push_str(&format!("could not load {reference}: {error}\n")),
             }
         }
-        lock(&self.unloaded).retain(|reference| !loaded.contains(reference));
+        let mut unloaded = lock(&self.unloaded);
+        let held = unloaded.len();
+        unloaded.retain(|reference| !loaded.contains(reference));
+        if unloaded.len() < held {
+            self.rules_reloaded.store(true, Ordering::SeqCst);
+        }
+        drop(unloaded);
         lock(&self.loaded).extend(loaded.iter().cloned());
         if !loaded.is_empty() {
             self.emit(SessionEvent::ContextLoaded { references: loaded });
@@ -632,7 +641,8 @@ impl Agent {
                 skill.full_name()
             )
         };
-        if lock(&self.shared.loaded_skills).contains(&key) {
+        let left_out = lock(&self.skills_left_out).contains(&key);
+        if !left_out && lock(&self.shared.loaded_skills).contains(&key) {
             return Ok(already());
         }
         // A skill of a workflow pack is served under this role's rules, which may refuse it,
@@ -641,6 +651,7 @@ impl Agent {
         if skill.eager {
             return Ok(already());
         }
+        lock(&self.skills_left_out).remove(&key);
         lock(&self.shared.loaded_skills).insert(key);
         self.emit(SessionEvent::ExtensionLoaded {
             kind: ExtensionKind::Skill,
@@ -2550,6 +2561,8 @@ fn stop_payload(
 /// The references of `required` that are not in `loaded`, in order and once each.
 /// A loaded reference as the model reads it, from `context_load` or served inline.
 fn loaded_block(reference: &str, text: &str) -> String {
+    // A file cannot close its block or open another in it.
+    let text = imperium_api::framing::escape_wrapper_tag(text, "loaded");
     format!("<loaded reference=\"{reference}\">\n{text}\n</loaded>\n")
 }
 

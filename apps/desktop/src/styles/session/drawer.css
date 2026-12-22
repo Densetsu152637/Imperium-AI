@@ -190,6 +190,10 @@
   --ctx-color: var(--ctx-attachments);
 }
 
+.ctx-notices {
+  --ctx-color: var(--ctx-memories);
+}
+
 .ctx-user {
   --ctx-color: var(--ctx-user);
 }

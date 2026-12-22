@@ -472,9 +472,23 @@ may use: 21 tools and 14,375 bytes of tool JSON for a headless root, a floor of 
 prompt tokens on each call of a small local model. With `harness.tool_loading` on, an agent is
 offered a small **fixed** list instead (5,328 bytes in the same run) and reaches every other
 tool on demand. The setting is `auto`, `on` or `off` in `[harness]`
-([10](10-configuration.md)); `auto` is on for an agent whose own model runs on this machine and
-follows the model at turn boundaries. It is `off` by default until it is measured. With it off nothing changes: the tools sent are byte-identical to before and dispatch is
-exactly as it was.
+([10](10-configuration.md)). `auto`, the default, is on for an agent whose own model runs on this
+machine with a **small context**: at most 65,536 tokens, or a window nobody knows. It is decided
+once for each model the agent has, and follows a model switch at the turn boundary. A setting of
+`on` or `off` wins on every window. With it off nothing changes: the tools sent are byte-identical
+to before and dispatch is exactly as it was.
+
+**The threshold.** In a measured session with the usual integrations the full list took 10,684
+tokens, the system prompt 3,033 and loaded workflow references 9,978: 23,695 tokens before any
+work. A [compaction](#switching-models-and-compaction) aims at 60% of the budget, which is 51% of
+the window. At 43,008 tokens that is 21,933, so nothing is left; at 65,536 it is 33,423, which
+leaves about 9,700 tokens for the task, the summary and the recent messages. Up to that size the
+full list is therefore loaded on demand; above it, the list is offered whole.
+
+**What the agent sees** below the threshold: its file and command tools with full schemas, then
+`tool_search`, whose description names the built-in tools that are not listed, and `call_tool`;
+and one sentence in the system prompt that says how the two are used. Above it, or with `off`,
+it sees every tool and no such sentence.
 
 **The list.** The core tools in their usual order, then `tool_search`, then `call_tool`. The core
 is `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep` and `run_command`, and the
@@ -1147,6 +1161,7 @@ manifest, instruction files, and memories in restored conversations by their wra
 | `summary` | A [compacted](#switching-models-and-compaction) conversation's summary of its older turns |
 | `manifest`, `memories` | Workflow context (the manifest and instruction files) and recalled memories, from user-message preambles; the [harness](#harness-aids-for-small-models)'s state and ambiguity-hint blocks count under `memories` |
 | `user`, `assistant`, `tool_results` | The conversation |
+| `notices` | What the app tells the agent in a user message: a finished background command, a file the user changed, the loop guard, the status of stopped subagents |
 | `overhead` | Chat template and formatting: roles, call ids, separators, template markup |
 
 Empty categories are left out. Counting uses the best method available, named in `method`:
@@ -1199,8 +1214,9 @@ turn. The desktop shows it in the session's *Context and outputs* section
   stops further attempts for that turn, and a failed one is a notice (not tried again until the
   conversation has grown) while the turn continues with the conversation as it is. A
   compaction aims at 80% of the trigger at most, so the next call does not trigger it again,
-  and none is tried when the system prompt, tools, and carried context alone take 80% of the
-  trigger (summarising could not get under it); the agent then gives one notice saying so, once
+  and none is tried when what never gives way (the system prompt, the tools, the current task and
+  the paths) alone takes 80% of the trigger (summarising could not get under it, and would leave no
+  room for a useful summary); the agent then gives one notice saying so, once
   for the agent's lifetime (not once per turn), and stays quiet afterwards. The session's `auto_compact` flag stays what it was: also fit
   the root conversation at the start of each turn (environment agents).
 - **Clearing stale tool results first (implemented):** when a compaction is due
@@ -1223,18 +1239,75 @@ turn. The desktop shows it in the session's *Context and outputs* section
   `harness.clear_stale_results` (default `true`: it changes nothing below the compaction
   threshold, and a conversation of one long turn has nothing old enough to clear); turn it off
   to always summarise. A restored conversation keeps the stubs.
+- **What gives way, in order (implemented):** a compaction never lets go of the user's task. Text
+  leaves in this order, and only as far as the room asks for:
+  1. old results of repeatable tools (the stubs above);
+  2. loaded reference text: what `context_load` returned, then loaded skills, then instruction
+     files met while exploring, then the context manifest, the oldest of a kind first and always a
+     whole item;
+  3. older messages, which the summary stands in for;
+  4. the summary's own length, down to a useful one: 256 tokens, or 2% of the budget on a window
+     where that is less (never under 32).
+
+  | Share | Size |
+  | --- | --- |
+  | Never gives way | The system prompt, the tools, the plan (its open steps), the current task and the files' paths |
+  | Current task | The user's requests word for word, up to 4,096 tokens and an eighth of the budget; past that a request keeps its start and end, with a mark that says how many characters are missing |
+  | Files read and changed | Paths only, changed ones first, newest first, up to 512 tokens and a thirty-second of the budget; the block says how many are not listed |
+  | Loaded reference text | At most half of the room that is left, or what the required references need when that is more (less a useful summary) |
+  | Summary | A third of the rest, at most 2,048 tokens |
+  | Recent messages | What remains |
+
+  The room is counted to 60% of the budget (and 80% of the trigger). When what never gives way
+  leaves less than an eighth of the budget there, it is counted to 80% of the budget or trigger
+  instead. If not even a useful summary fits the budget, the compaction is refused with the
+  reason: mid-turn as a notice (old tool results are then trimmed, and the turn fails rather than
+  sending what does not fit), at a turn's start as that turn's failure.
+
+  The task is what the user asked for, and later words win. What the user added while the agent
+  worked (`<steering>`) gets its room first, at least half of the limit. Then come the latest
+  message, less up to a third held for the ones before it, and the message before it, since a
+  follow-up rarely replaces the task it refers to. Older messages follow whole while there is
+  room. The requests stand in a `<current-task>` block, the paths in a `<working-files>` block,
+  both inside `<conversation-summary>` after the model's text, so a later compaction reads them
+  back unchanged. The model's own text cannot open either block (the tags are broken in it). A
+  request that is among the kept messages is not repeated. Paths come from `read_file`,
+  `write_file` and `edit_file` calls that worked, not from commands or programs.
+
+  Who wrote a part decides what it is: only parts recorded as the user's count as a request, and
+  only the summary part of the first message is read for the blocks. Notices from the app
+  (finished commands, the loop guard, the status of stopped subagents) are parts of their own.
+  After a restart the conversation has its text alone; the tags the app leads a message with are
+  then all there is to go by. So every such part has a tag of its own (the references a Ratio
+  turn carries are in `<loaded-references>`), text from files, memories and subagents cannot
+  close one, and attached files end where the app closed the last of them. Of a message the app
+  rewrote for a small model, only the original is the user's.
+
+  Each reference of a `context_load` result gives way on its own, and the ones the workflow
+  requires are kept before every other, in the manifest's order. What was left out is named in
+  the kept-context block with the tool that loads it again (`- context_load: pack:file.md`), and
+  a notice says how many were left out. `load_skill` then gives a left-out skill's text again. A
+  reference that was left out no longer counts as loaded, on any size of context: a required one
+  holds the next write or command until it is loaded again ([workflow
+  gate](18-workflow-contract.md)). The recent messages leave room for that, and no compaction
+  runs between the load and the next model call while the conversation is within its budget.
+  When a compaction had to leave the reloaded reference out twice in a row, the turn ends and
+  says that the rules do not fit this context.
+
+  **In a Ratio turn** none of this runs: a turn's own conversations are append-only
+  (`context.safe_point` answers `compacted: false`), so a turn that fills the window ends with
+  the model's error and keeps the user's message. Between turns the same compaction applies to a
+  Ratio session on a model switch, on `compact` and with `auto_compact`.
 - **What compaction never touches:** the system prompt (the policy index and role instructions,
   project instruction files such as `AGENTS.md`, eager skills, memory and web rules) is always
   kept as it was. Workflow context loaded during the conversation is carried over verbatim
-  too, next to the summary, in a `<context-manifest kept="true">` block (recognised again after a restart): the latest
+  too while there is room for it (the order above), next to the summary, in a `<context-manifest kept="true">` block (recognised again after a restart): the latest
   context manifest, what `context_load` returned (each result once; one that holds an earlier
   one replaces it) (workflow companions), and what `load_skill`
   returned (skill instructions; a skill therefore stays loaded; journals written before this carried nothing over, and
   replay still drops their skills at such a compaction). Everything else is up for
   summarising: messages, tool calls and results, subagent reports, attachments. Text inside a carried item that looks like the block's own
-  delimiters is backslash-escaped, so no item can end the block or split itself. The carried
-  context counts against the budget, so a conversation whose kept context alone is too large is
-  refused like one whose system prompt is.
+  delimiters is backslash-escaped, so no item can end the block or split itself.
 - Large tool outputs never fill the conversation: one past a sixteenth of the agent's window is
   saved to a file and the model keeps a preview and the path ([large tool
   results](#large-tool-results)); one that would fill the root's window is an artefact
@@ -1265,7 +1338,8 @@ fail to start without one.
 ## Switching models and compaction
 
 Compaction never summarises instruction files an agent met while exploring: they are workflow
-context, carried over verbatim after the summary, inside the same kept-context block as the
+context, carried over verbatim after the summary while there is [room for
+them](#context-management), inside the same kept-context block as the
 loaded workflow references and skills (once per file, also across repeated compactions and
 restarts; see [what compaction never touches](#context-management) and the
 [workflow contract](18-workflow-contract.md#instruction-files-met-while-exploring)).
@@ -1306,8 +1380,8 @@ in the model folders (`-32004` otherwise, or when no local runtime is set up).
 - **Compaction:** otherwise older messages are replaced by a summary, still before the turn's
   message is added. The system prompt is
   always kept; the most recent messages are kept verbatim, as many as fit in 60% of the budget
-  (so the conversation can go on) after the system prompt, tools, and room for the summary (a
-  third of what is left, 32 to 2,048 tokens). The kept part starts at a user turn when one
+  (so the conversation can go on) after the system prompt, the tools, the current task and room
+  for the summary ([the order and the shares](#context-management)). The kept part starts at a user turn when one
   fits, else at an assistant message within the last turn; it never starts at a tool result,
   so every kept tool call keeps its result. The model **switched from** writes the summary,
   since it has been reading the conversation and its window holds it (switching several times
@@ -1323,8 +1397,8 @@ in the model folders (`-32004` otherwise, or when no local runtime is set up).
   summary, see [mid-turn compaction](#context-management)): a summary too long is shortened, and if the kept messages are still too
   many, fewer are kept and the summary rewritten, up to six attempts.
 - **Failure at the first turn:** when the model cannot be reached or loaded (no runtime, the
-  server missing, not enough memory), when the system prompt and tools alone (plus a minimal
-  summary) exceed the budget, when compaction cannot get under it, or when no model could
+  server missing, not enough memory), when the system prompt, the tools and the current task alone
+  (plus a useful summary) exceed the budget, when compaction cannot get under it, or when no model could
   write the summary, the turn fails (`turn_started`, then `turn_failed` naming the model and
   the reason) without the message reaching any model and with the conversation untouched. The
   session stays on the selected model and usable: sending again retries, and picking another
