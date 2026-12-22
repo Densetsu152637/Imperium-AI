@@ -328,6 +328,23 @@ impl ModelRuntime {
         )
     }
 
+    /// The most tokens one reply of a local `model` may generate; `None` for an endpoint and for
+    /// a model whose replies are not capped.
+    pub(crate) fn reply_cap(&self, model: &ResolvedModel) -> Option<u64> {
+        self.local_for(model)?.reply_cap(&model.model)
+    }
+
+    /// The most tokens a local `model` may think in one call; `None` for an endpoint and when
+    /// thinking is not limited.
+    pub(crate) fn thinking_allowance(&self, model: &ResolvedModel) -> Option<u32> {
+        self.local_for(model)?.thinking_allowance(&model.model)
+    }
+
+    /// Whether `model` can reason, so an effort means something to it.
+    pub(crate) fn reasons(&self, model: &ResolvedModel) -> bool {
+        model.reasons(self.local.as_deref())
+    }
+
     /// The local runtime, when `model` runs on it.
     pub(crate) fn local_for(&self, model: &ResolvedModel) -> Option<&dyn LocalModels> {
         self.local.as_deref().filter(|_| model.local)

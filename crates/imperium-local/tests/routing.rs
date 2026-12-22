@@ -164,6 +164,7 @@ fn supervisor(launcher: Arc<FakeLlama>, vram_gib: u64) -> Arc<Supervisor> {
         flash_attn: "auto".into(),
         max_output_tokens: 8192,
         models: Default::default(),
+        max_thinking_tokens: 4096,
         ram_headroom_mb: 0,
         cache_ram_mb: 0,
         swap_cache_mb: 0,

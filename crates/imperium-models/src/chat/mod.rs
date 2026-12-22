@@ -145,7 +145,9 @@ pub enum StreamDelta<'a> {
     /// A fragment of the reply.
     Text(&'a str),
     /// A fragment of a thinking model's reasoning (`reasoning_content` or `reasoning`). It is
-    /// for display only: it is not part of [`Completion::text`] and never goes back to a model.
+    /// for display: it is not part of [`Completion::text`] and never joins a conversation. Only
+    /// the engine's one resend of a local call ended for its thinking shows the model the end
+    /// of it.
     Thinking(&'a str),
 }
 

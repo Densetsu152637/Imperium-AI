@@ -158,6 +158,7 @@ async fn the_seam_is_sent_in_the_form_the_endpoint_takes_and_its_results_come_ba
                     top_k: false,
                     ..SamplingFields::ALL
                 },
+                thinking_switch: false,
             },
         }),
         |_| {},
@@ -259,6 +260,7 @@ async fn a_raw_completion_goes_to_the_completions_route_without_a_template() {
             raw: true,
             temperature: true,
             sampling: SamplingFields::ALL,
+            thinking_switch: true,
         },
         |t| streamed.push_str(t),
     )

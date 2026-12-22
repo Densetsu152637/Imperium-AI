@@ -1,6 +1,6 @@
 //! One model call of a turn: the request, its streamed answer and the cases that send it
-//! again (a stopped session, a reply cut short by its reservation, a charged conflict, a
-//! usage limit).
+//! again (a stopped session, thinking that used up its allowance, a reply cut short by its
+//! reservation, a charged conflict, a usage limit).
 
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use imperium_models::{Completion, ModelError};
 use super::run::TurnRun;
 use super::*;
 use crate::runtime::CallTicket;
+use crate::thinking::{ThinkingWatch, no_answer, resume_messages};
 
 /// What a model call returned.
 pub(super) type ModelResult = Result<Completion, ModelError>;
@@ -38,8 +39,16 @@ struct Retries {
     charged_retried: bool,
     /// A reply cut short by its reservation is retried once without a cap.
     uncapped: bool,
+    /// Thinking that used up its room is answered by one resend with thinking off.
+    resume: Option<Resume>,
     /// A local server's context-overflow refusal is answered by compaction once per call.
     compacted: bool,
+}
+
+/// A call sent again with thinking off, to go on from the reasoning it was ended in.
+struct Resume {
+    /// The end of that reasoning; none when it only went round in circles.
+    notes: Option<String>,
 }
 
 /// A request that got an answer.
@@ -48,6 +57,7 @@ struct Sent {
     result: ModelResult,
     /// Whether the request carried a reply cap.
     capped: bool,
+    thinking: ThinkingWatch,
 }
 
 /// How the request streamed, before the session's lease and thinking are settled.
@@ -59,6 +69,7 @@ struct Streaming {
     started: Instant,
     capped: bool,
     reserved_output: Option<u32>,
+    thinking: ThinkingWatch,
 }
 
 impl Agent {
@@ -72,7 +83,7 @@ impl Agent {
     ) -> ControlFlow<TurnOutcome, (Called, ModelResult)> {
         let mut retries = Retries::default();
         loop {
-            let sent = match self.send_request(run, step, retries.uncapped).await? {
+            let sent = match self.send_request(run, step, &retries).await? {
                 Some(sent) => sent,
                 None => continue,
             };
@@ -88,7 +99,7 @@ impl Agent {
         &mut self,
         run: &mut TurnRun,
         step: u32,
-        uncapped: bool,
+        retries: &Retries,
     ) -> ControlFlow<TurnOutcome, Option<Sent>> {
         // A used-up budget stops spend here, before each call, mid-turn included.
         if let Some(message) = self.budget_stop().await {
@@ -97,12 +108,16 @@ impl Agent {
         // A local model's slot is held for this one request, not for the turn: tool
         // calls, `await_tasks`, and usage-limit pauses run without one. The model is
         // loaded here if needed.
-        let prompt_tokens = self.prompt_estimate(&run.tool_texts);
+        let resume = retries.resume.as_ref();
+        let notes = resume.and_then(|resume| resume.notes.as_deref());
+        let prompt_tokens = self
+            .prompt_estimate(&run.tool_texts)
+            .saturating_add(notes.map_or(0, notes_tokens));
         let mut stop = self.shared.controls.stop_signal();
         let opened = tokio::select! {
             biased;
             Ok(_) = stop.wait_for(|stopped| *stopped) => None,
-            opened = self.client(&run.holder, prompt_tokens, uncapped) => Some(opened),
+            opened = self.client(&run.holder, prompt_tokens, retries.uncapped) => Some(opened),
         };
         let ticket = match opened {
             Some(Ok(ticket)) => ticket,
@@ -116,7 +131,7 @@ impl Agent {
             }
         };
         let queue_wait = ticket.queue_wait();
-        let streaming = self.stream_request(&ticket, &run.tools).await;
+        let streaming = self.stream_request(&ticket, &run.tools, resume).await;
         let client = ticket.client.clone();
         drop(ticket);
         // Thinking that no reply text followed (the call went on to tool calls, failed
@@ -150,30 +165,52 @@ impl Agent {
             },
             result,
             capped: streaming.capped,
+            thinking: streaming.thinking,
         }))
     }
 
     /// Streams the request, emitting the model's reasoning and reply as they arrive. The
     /// request is cancelled when the user stops the session (it is sent again on resume) or,
-    /// for a pausable subagent, steers the root.
-    async fn stream_request(&mut self, ticket: &CallTicket, tools: &[ToolSpec]) -> Streaming {
+    /// for a pausable subagent, steers the root. A local model's thinking is ended when it
+    /// passes its allowance or repeats itself; the result is then a reply cut with no answer.
+    async fn stream_request(
+        &mut self,
+        ticket: &CallTicket,
+        tools: &[ToolSpec],
+        resume: Option<&Resume>,
+    ) -> Streaming {
         // A variant's edits of the root's tools: what the model reads is renamed and
         // redescribed; the engine's own messages and list keep the engine's names.
         let shown_tools = self.shown_tools(tools);
-        let shown_messages = self.shown_messages();
+        let mut shown_messages = self.shown_messages();
+        if let Some(resume) = resume {
+            let base = shown_messages.as_deref().unwrap_or(&self.messages);
+            shown_messages = Some(resume_messages(base, "", resume.notes.as_deref()));
+        }
         let request = ChatRequest {
             model: &self.model.model,
             messages: shown_messages.as_deref().unwrap_or(&self.messages),
             tools: shown_tools.as_deref().unwrap_or(tools),
             slot: ticket.slot(),
             max_tokens: ticket.max_tokens(),
-            effort: self.call_effort(),
+            // On a llama.cpp slot `low` is what turns thinking off.
+            effort: if resume.is_some() {
+                Some(Effort::Low)
+            } else {
+                self.call_effort()
+            },
         };
         let capped = request.max_tokens.is_some();
         let reserved_output = request.max_tokens;
         let started = Instant::now();
         let mut first_text = None;
         let mut thinking_since: Option<Instant> = None;
+        let mut thinking = if self.model.local {
+            ThinkingWatch::local(self.shared.runtime.thinking_allowance(&self.model))
+        } else {
+            ThinkingWatch::counting()
+        };
+        let thought_out = tokio::sync::Notify::new();
         let emitter = &self.shared.emitter;
         let id = &self.id;
         let mut on_delta = |delta: StreamDelta<'_>| match delta {
@@ -186,6 +223,9 @@ impl Agent {
                         at_ms: Some(imperium_api::time::unix_ms()),
                     },
                 );
+                if !thinking.take(text) {
+                    thought_out.notify_one();
+                }
             }
             StreamDelta::Text(text) => {
                 if let Some(since) = thinking_since.take() {
@@ -203,6 +243,8 @@ impl Agent {
         let mut stop = self.shared.controls.stop_signal();
         let streamed = tokio::select! {
             result = ticket.client.stream_deltas(request, &mut on_delta) => Streamed::Done(result),
+            // Dropping the request ends the generation, as a stop does.
+            () = thought_out.notified() => Streamed::Done(Ok(no_answer())),
             () = maybe_signalled(self.pause.as_mut()) => Streamed::Paused,
             Ok(_) = stop.wait_for(|stopped| *stopped) => Streamed::Stopped,
         };
@@ -213,12 +255,38 @@ impl Agent {
             started,
             capped,
             reserved_output,
+            thinking,
         }
     }
 
+    /// What follows when `reply` is thinking that used up its room: the call is sent once more
+    /// with thinking off (`Continue`), and one that thinks past it again fails. It is never sent
+    /// again without a cap. Any other reply is given back (`Break`).
+    fn after_thinking(
+        &self,
+        reply: ModelResult,
+        thinking: &ThinkingWatch,
+        retries: &mut Retries,
+    ) -> ControlFlow<ModelResult> {
+        if !matches!(&reply, Ok(completion) if thinking.used_up(completion)) {
+            return ControlFlow::Break(reply);
+        }
+        let model = &self.model.model;
+        if retries.resume.is_some() {
+            return ControlFlow::Break(Err(ModelError::NoAnswer(thinking.failure(model))));
+        }
+        self.emit(SessionEvent::Notice {
+            message: thinking.notice(model),
+        });
+        retries.resume = Some(Resume {
+            notes: thinking.notes(),
+        });
+        ControlFlow::Continue(())
+    }
+
     /// Decides what a request's answer leads to: the call, finished (`Some`), or sent again
-    /// (`None`) after a reply cut short by its reservation, a charged conflict or a usage
-    /// limit waited out.
+    /// (`None`) after thinking that used up its room, a reply cut short by its reservation, a
+    /// charged conflict or a usage limit waited out.
     async fn after_reply(
         &mut self,
         run: &mut TurnRun,
@@ -229,7 +297,11 @@ impl Agent {
             called,
             result,
             capped,
+            thinking,
         } = sent;
+        let ControlFlow::Break(result) = self.after_thinking(result, &thinking, retries) else {
+            return None;
+        };
         // A capped local reply that hit its reservation (or overflowed the KV pool) starts
         // again with the whole context; one sent uncapped would only fail the same way.
         if self.model.local && !retries.uncapped && capped {
@@ -401,4 +473,9 @@ impl Agent {
         retries.waits += 1;
         self.emit(SessionEvent::Resumed {});
     }
+}
+
+/// What the reasoning a resend carries adds to its prompt's estimate.
+fn notes_tokens(notes: &str) -> u32 {
+    crate::runtime::whole(crate::runtime::message_tokens(&ChatMessage::user(notes)))
 }

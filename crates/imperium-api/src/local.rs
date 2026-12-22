@@ -249,6 +249,17 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn reply_reserve(&self, _model: &str) -> Option<u64> {
         None
     }
+    /// The most tokens one reply on the model may generate before it is cut
+    /// (`runtime.llamacpp.max_output_tokens` or the model's own); `None` when replies are not
+    /// capped or the runtime cannot tell.
+    fn reply_cap(&self, _model: &str) -> Option<u64> {
+        None
+    }
+    /// The most tokens the model may think in one call (`runtime.llamacpp.max_thinking_tokens`);
+    /// `None` when thinking is not limited.
+    fn thinking_allowance(&self, _model: &str) -> Option<u32> {
+        None
+    }
     /// How many calls the model serves at once (its `--parallel` slots), from its planned or
     /// loaded launch settings, without loading it; `None` when unknown.
     fn slots(&self, _model: &str) -> Option<u32> {

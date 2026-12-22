@@ -36,6 +36,9 @@ pub struct SeamSupport {
     /// Which of the sampling fields beyond the temperature it sends (never to a reasoning
     /// model either).
     pub sampling: SamplingFields,
+    /// Whether it can switch a model's thinking off for one request (llama.cpp, through the
+    /// chat template's `enable_thinking`).
+    pub thinking_switch: bool,
 }
 
 /// The sampling fields beyond the temperature: as a client's support, which it sends; as a
@@ -134,6 +137,9 @@ pub struct RequestSeam {
     /// The most tokens the model may spend thinking. Reserved for a later Ratio slice: it is
     /// carried and never sent, whatever the endpoint.
     pub thinking_cap: Option<u32>,
+    /// The model answers without thinking first, where the endpoint can switch it off
+    /// ([`SeamSupport::thinking_switch`]).
+    pub thinking_off: bool,
 }
 
 impl RequestSeam {
@@ -239,6 +245,10 @@ impl RequestSeam {
             applied.temperature = true;
         }
         applied.sampling = self.apply_sampling(body, support, model);
+        if self.thinking_off && support.thinking_switch {
+            // Merged with other template options; a configured `extra_body` is merged over it.
+            body["chat_template_kwargs"]["enable_thinking"] = json!(false);
+        }
         // `thinking_cap` is reserved: nothing is sent for it.
         applied
     }
@@ -267,6 +277,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thinking_is_switched_off_only_where_the_endpoint_has_the_switch() {
+        let seam = RequestSeam {
+            thinking_off: true,
+            ..RequestSeam::default()
+        };
+        let switch = SeamSupport {
+            thinking_switch: true,
+            ..SeamSupport::default()
+        };
+        let mut body = json!({});
+        seam.apply(&mut body, switch, "m", false);
+        assert_eq!(body, json!({ "chat_template_kwargs": { "enable_thinking": false } }));
+
+        let mut other = json!({});
+        seam.apply(&mut other, SeamSupport::default(), "m", false);
+        assert_eq!(other, json!({}), "an endpoint that may refuse the field is not sent it");
+        let mut unset = json!({});
+        RequestSeam::default().apply(&mut unset, switch, "m", false);
+        assert_eq!(unset, json!({}));
+    }
+
+    #[test]
     fn each_field_is_written_in_the_form_the_endpoint_takes() {
         let seam = RequestSeam {
             schema: Some(r#"{"type":"string"}"#.into()),
@@ -282,6 +314,7 @@ mod tests {
             raw: false,
             temperature: true,
             sampling: SamplingFields::default(),
+            thinking_switch: false,
         };
         let mut native = json!({});
         let applied = seam.apply(&mut native, all(Some(Enforced::Native)), "gpt-4.1", true);

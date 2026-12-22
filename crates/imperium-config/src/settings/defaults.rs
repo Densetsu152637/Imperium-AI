@@ -131,6 +131,9 @@ cache_type = "f16"
 flash_attn = "auto"
 # Most tokens one local reply may generate before it is retried without a cap; 0 = no cap.
 max_output_tokens = 8192
+# Most tokens a local model may think in one call. At the limit its thinking is ended and the call
+# is sent once more with thinking off, carrying what it worked out so far; 0 = no limit.
+max_thinking_tokens = 4096
 # System memory kept free for everything else when placing models.
 ram_headroom_mb = 2048
 # Host memory (MiB) for llama.cpp's prompt cache, which keeps the prompts of agents that lost

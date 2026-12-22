@@ -171,6 +171,8 @@ impl OpenAiCompatible {
                 min_p: extended,
                 ..SamplingFields::ALL
             },
+            // OpenAI refuses fields it does not know.
+            thinking_switch: false,
         }
     }
 
@@ -267,6 +269,7 @@ impl ChatClient for LlamaCpp {
             temperature: true,
             // llama.cpp takes every sampling field.
             sampling: SamplingFields::ALL,
+            thinking_switch: true,
         }
     }
 
