@@ -237,6 +237,10 @@ mod tests {
                 context: 16_384,
                 mmap: false,
                 draft: None,
+                held: UserSet {
+                    threads: true,
+                    ..UserSet::default()
+                },
             },
             measurement: Measurement {
                 prompt_tokens_per_s: 100.0,

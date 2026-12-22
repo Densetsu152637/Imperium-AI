@@ -465,28 +465,31 @@ fn flash_off(launch: &ModelLaunch) -> bool {
     ) == "off"
 }
 
-/// `launch` with a tuned profile's settings, each only where the user set none. Settings with no
-/// field of their own go to the end of the extra arguments.
+/// `launch` with a tuned profile's settings, each only where the user set none, neither now nor
+/// during the run that found them. Settings with no field of their own go to the end of the extra
+/// arguments.
 pub fn apply_profile(launch: &ModelLaunch, tuned: &TunedSettings, user: UserSet) -> ModelLaunch {
     let mut out = launch.clone();
-    if !user.cpu_moe_layers {
+    let held = user.or(tuned.held);
+    if !held.cpu_moe_layers {
         out.cpu_moe_layers = CpuMoeLayers::from(tuned.cpu_moe_layers);
     }
-    if !user.context && launch.context_auto && !launch.pool_fixed && tuned.context > 0 {
+    if !held.context && launch.context_auto && !launch.pool_fixed && tuned.context > 0 {
         out.context = launch.context.min(tuned.context);
         out.context_auto = false;
         out.pool_tokens = launch.pool_tokens.min(out.context);
         out.pool_max = launch.pool_max.min(out.context);
     }
-    if !user.flash_attn {
+    // A quantised cache of the search's was scored with flash attention on, so it keeps that.
+    if !held.flash_attn || (!user.flash_attn && quantised(&tuned.cache_type)) {
         out.flash_attn = if tuned.flash_attn { "on" } else { "off" }.to_string();
     }
     // A quantised cache needs flash attention, which the user may have turned off.
     if !quantised(&tuned.cache_type) || !flash_off(&out) {
-        if !user.cache_type_k {
+        if !held.cache_type_k {
             out.cache_type_k.clone_from(&tuned.cache_type);
         }
-        if !user.cache_type_v {
+        if !held.cache_type_v {
             out.cache_type_v.clone_from(&tuned.cache_type);
         }
     } else if !user.flash_attn {
@@ -502,19 +505,19 @@ pub fn apply_profile(launch: &ModelLaunch, tuned: &TunedSettings, user: UserSet)
         out.flash_attn.clone_from(&launch.flash_attn);
     }
     let numbers = [
-        ("--threads", tuned.threads, user.threads),
-        ("--batch-size", tuned.batch_size, user.batch_size),
-        ("--ubatch-size", tuned.ubatch_size, user.ubatch_size),
+        ("--threads", tuned.threads, held.threads),
+        ("--batch-size", tuned.batch_size, held.batch_size),
+        ("--ubatch-size", tuned.ubatch_size, held.ubatch_size),
     ];
-    for (flag, value, held) in numbers {
-        if !held && value > 0 {
+    for (flag, value, is_held) in numbers {
+        if !is_held && value > 0 {
             out.extra_args.extend([flag.to_string(), value.to_string()]);
         }
     }
-    if !user.mmap && !tuned.mmap {
+    if !held.mmap && !tuned.mmap {
         out.extra_args.push("--no-mmap".to_string());
     }
-    if !user.draft && launch.draft.is_none() {
+    if !held.draft && launch.draft.is_none() {
         out.draft = tuned.draft.clone().map(|model| DraftLaunch {
             model,
             max: None,
@@ -559,7 +562,7 @@ pub fn tuned_launch(
     };
     let wanted = apply_profile(launch, tuned, user);
     let mut footprint = Footprint::of(model, &wanted).with_draft(draft);
-    let ubatch = if user.ubatch_size {
+    let ubatch = if user.or(tuned.held).ubatch_size {
         0
     } else {
         u64::from(tuned.ubatch_size)
@@ -1242,6 +1245,7 @@ mod tests {
             context: 8_192,
             mmap: false,
             draft: Some("small".into()),
+            held: UserSet::default(),
         }
     }
 
@@ -1276,6 +1280,44 @@ mod tests {
                 "--no-mmap"
             ]
         );
+    }
+
+    #[test]
+    fn a_profile_applies_nothing_the_user_held_during_its_run() {
+        let everything = UserSet {
+            cpu_moe_layers: true,
+            threads: true,
+            batch_size: true,
+            ubatch_size: true,
+            flash_attn: true,
+            cache_type_k: true,
+            cache_type_v: true,
+            context: true,
+            mmap: true,
+            draft: true,
+        };
+        // The user has removed every setting since the run, and its cache was theirs.
+        let profile = TunedSettings {
+            cache_type: "f16".into(),
+            held: everything,
+            ..tuned()
+        };
+        let launch = auto_launch();
+        assert_eq!(apply_profile(&launch, &profile, UserSet::default()), launch);
+    }
+
+    #[test]
+    fn a_scored_quantised_cache_keeps_flash_attention_after_a_held_value_is_removed() {
+        let profile = TunedSettings {
+            held: UserSet {
+                flash_attn: true,
+                ..UserSet::default()
+            },
+            ..tuned()
+        };
+        let out = apply_profile(&auto_launch(), &profile, UserSet::default());
+        assert_eq!(out.flash_attn, "on");
+        assert_eq!(out.cache_type_v, "q8_0");
     }
 
     #[test]

@@ -56,6 +56,25 @@ pub struct TunedSettings {
     pub mmap: bool,
     /// The id of the draft model used for speculative decoding.
     pub draft: Option<String>,
+    /// What the user held during the run that found these settings. Those values are theirs and
+    /// not the search's, so a profile does not apply them once the user removes them.
+    #[serde(default)]
+    pub held: UserSet,
+}
+
+impl TunedSettings {
+    /// These settings as the result of a run in which the user held `user`.
+    fn found_holding(mut self, user: UserSet) -> Self {
+        // Neither was chosen by the search: the cache is unscored and the draft may be slower.
+        if user.cache_type_k || user.cache_type_v {
+            self.cache_type = REFERENCE_CACHE_TYPE.to_string();
+        }
+        if user.draft {
+            self.draft = None;
+        }
+        self.held = user;
+        self
+    }
 }
 
 /// The values tried for each setting. An empty list leaves the setting as it is now.
@@ -74,7 +93,7 @@ pub struct SearchSpace {
 }
 
 /// The settings the user set themselves, which tuning neither searches nor overrides.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSet {
     pub cpu_moe_layers: bool,
     pub threads: bool,
@@ -86,6 +105,24 @@ pub struct UserSet {
     pub context: bool,
     pub mmap: bool,
     pub draft: bool,
+}
+
+impl UserSet {
+    /// What either `self` or `other` holds.
+    pub fn or(self, other: UserSet) -> UserSet {
+        UserSet {
+            cpu_moe_layers: self.cpu_moe_layers || other.cpu_moe_layers,
+            threads: self.threads || other.threads,
+            batch_size: self.batch_size || other.batch_size,
+            ubatch_size: self.ubatch_size || other.ubatch_size,
+            flash_attn: self.flash_attn || other.flash_attn,
+            cache_type_k: self.cache_type_k || other.cache_type_k,
+            cache_type_v: self.cache_type_v || other.cache_type_v,
+            context: self.context || other.context,
+            mmap: self.mmap || other.mmap,
+            draft: self.draft || other.draft,
+        }
+    }
 }
 
 impl SearchSpace {
@@ -304,7 +341,10 @@ pub async fn tune<B: TuningBackend + ?Sized>(
 ) -> TuningReport {
     let previous = backend.current();
     let mut search = Search {
-        previous: previous.clone(),
+        previous: TunedSettings {
+            held: UserSet::default(),
+            ..previous.clone()
+        },
         user: request.user,
         budget: request.budget,
         plan: &plan,
@@ -326,7 +366,9 @@ pub async fn tune<B: TuningBackend + ?Sized>(
     };
     TuningReport {
         trials: search.trials,
-        best: search.best,
+        best: search
+            .best
+            .map(|(settings, measured)| (settings.found_holding(search.user), measured)),
         stopped,
         draft: search.draft,
         restored,
@@ -630,6 +672,7 @@ mod tests {
             context: 8192,
             mmap: true,
             draft: None,
+            held: UserSet::default(),
         }
     }
 
@@ -848,6 +891,38 @@ mod tests {
         let mut fake = Fake::new();
         let (_sender, cancel) = watch::channel(false);
         sendable(tune(&mut fake, request(threads(&[8])), plan, cancel));
+    }
+
+    #[tokio::test]
+    async fn a_draft_the_user_set_is_not_kept_in_the_result() {
+        let mut fake = Fake::new();
+        fake.start.draft = Some("own".into());
+        fake.speed = |s| if s.draft.is_some() { 20.0 } else { 40.0 };
+        let mut request = request(SearchSpace {
+            draft: Some("own".into()),
+            ..SearchSpace::default()
+        });
+        request.user.draft = true;
+        let report = run(&mut fake, request).await;
+        assert_eq!(report.draft, DraftVerdict::Slower);
+        let best = report.best.map(|(s, _)| (s.draft, s.held.draft));
+        assert_eq!(best, Some((None, true)));
+        assert_eq!(fake.loaded, fake.start);
+    }
+
+    #[tokio::test]
+    async fn a_cache_type_the_user_set_is_not_kept_in_the_result() {
+        for (k, v) in [(true, false), (false, true), (true, true)] {
+            let mut fake = Fake::new();
+            fake.start.cache_type = "q8_0".into();
+            let mut request = request(SearchSpace::default());
+            request.user.cache_type_k = k;
+            request.user.cache_type_v = v;
+            let user = request.user;
+            let report = run(&mut fake, request).await;
+            let best = report.best.map(|(s, _)| (s.cache_type, s.held));
+            assert_eq!(best, Some(("f16".to_string(), user)));
+        }
     }
 
     #[tokio::test]
