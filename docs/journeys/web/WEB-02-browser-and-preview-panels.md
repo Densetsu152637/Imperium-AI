@@ -43,3 +43,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 UIX/5: "Take over" and "Give back to agent" read "Taking over…" and "Giving back…" while they work; a titled tab gives its address in a tooltip; the page's title and address wrap under the tabs instead of being cut short. Step 7: "Reload the preview" is absent until a page is shown, not disabled. Not yet walked.

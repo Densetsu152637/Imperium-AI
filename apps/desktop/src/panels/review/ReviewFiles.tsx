@@ -1,11 +1,15 @@
 // The review pane's changed files: each file with its status, counts and hunks, and the accept and
-// reject tools of a file or a hunk.
+// reject tools of a file or a hunk. A file's row folds its hunks with a button of its own; the
+// Accept and Reject tools sit beside that button, not inside it (a control inside a control is
+// one a screen reader cannot reach).
 
-import { Check, Undo2 } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Undo2 } from "lucide-react";
+import { useId, useState } from "react";
 import type { ReviewFile, ReviewHunk } from "@imperium/protocol";
 
 import { EmptyState } from "@imperium/ui";
 import { IconButton } from "../../components/IconButton";
+import { Tooltip } from "../../components/Tooltip";
 import { lineCounts, lineKind, repoName } from "../../review/review";
 
 /** What a tool does to a file or a hunk. */
@@ -24,24 +28,33 @@ export function ReviewFileView({
   onAct: (hunk: string, action: HunkAction) => void;
 }) {
   const counts = lineCounts(file);
+  const [open, setOpen] = useState(true);
+  const bodyId = useId();
   return (
     <li className="review-file">
-      <details open>
-        <summary>
-          <span className={`review-status review-${file.status}`} title={file.status}>
-            {file.status === "added" ? "A" : file.status === "deleted" ? "D" : "M"}
-          </span>
-          <span className="review-path" title={file.path}>
-            {showRepo && <span className="review-repo">{repoName(file.repo)}/</span>}
-            {file.path}
-          </span>
-          {!file.binary && (
-            <span className="review-counts">
-              <span className="review-add">+{counts.added}</span> <span className="review-del">−{counts.removed}</span>
+      <div className="review-file-head">
+        {/* The path can be cut short: the tooltip gives it whole, on hover and keyboard focus. */}
+        <Tooltip text={showRepo ? `${repoName(file.repo)}/${file.path}` : file.path} describe={false}>
+          <button type="button" className="review-fold" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((value) => !value)}>
+            {open ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
+            <span className={`review-status review-${file.status}`}>
+              <span aria-hidden="true">{file.status === "added" ? "A" : file.status === "deleted" ? "D" : "M"}</span>
+              <span className="visually-hidden">{file.status}</span>
             </span>
-          )}
-          <HunkTools disabled={disabled} what="this file" onAct={(action) => onAct(`file:${file.id}`, action)} />
-        </summary>
+            <span className="review-path">
+              {showRepo && <span className="review-repo">{repoName(file.repo)}/</span>}
+              {file.path}
+            </span>
+            {!file.binary && (
+              <span className="review-counts">
+                <span className="review-add">+{counts.added}</span> <span className="review-del">−{counts.removed}</span>
+              </span>
+            )}
+          </button>
+        </Tooltip>
+        <HunkTools disabled={disabled} what="this file" onAct={(action) => onAct(`file:${file.id}`, action)} />
+      </div>
+      <div id={bodyId} className="review-file-body" hidden={!open}>
         {file.binary ? (
           <EmptyState className="compact" title="Binary or large file" body="Accept or reject it whole." />
         ) : (
@@ -49,7 +62,7 @@ export function ReviewFileView({
             <HunkView key={hunk.id} hunk={hunk} disabled={disabled} onAct={(action) => onAct(hunk.id, action)} />
           ))
         )}
-      </details>
+      </div>
     </li>
   );
 }
@@ -58,7 +71,8 @@ function HunkView({ hunk, disabled, onAct }: { hunk: ReviewHunk; disabled: boole
   return (
     <div className="review-hunk">
       <div className="review-hunk-header">
-        <code title={hunk.header}>{hunk.header}</code>
+        {/* The header wraps (review.css), so it is never cut short. */}
+        <code>{hunk.header}</code>
         <HunkTools disabled={disabled} what="this change" onAct={onAct} />
       </div>
       <pre className="review-lines">
@@ -81,10 +95,7 @@ function HunkTools({ disabled, what, onAct }: { disabled: boolean; what: string;
         size="sm"
         className="row-tool"
         disabled={disabled}
-        onClick={(event) => {
-          event.preventDefault();
-          onAct("accept");
-        }}
+        onClick={() => onAct("accept")}
         label={`Accept ${what}`}
         tooltip={`Accept ${what}: keep it and stop showing it`}
       />
@@ -94,10 +105,7 @@ function HunkTools({ disabled, what, onAct }: { disabled: boolean; what: string;
         variant="danger"
         className="row-tool"
         disabled={disabled}
-        onClick={(event) => {
-          event.preventDefault();
-          onAct("reject");
-        }}
+        onClick={() => onAct("reject")}
         label={`Reject ${what}`}
         tooltip={`Reject ${what}: revert it in the working tree`}
       />

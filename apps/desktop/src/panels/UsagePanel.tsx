@@ -8,7 +8,9 @@ import { useEffect, useRef, useState } from "react";
 import type { BudgetStatus, BudgetsResult, UsageAmount, UsageReport } from "@imperium/protocol";
 
 import { EmptyState, Notice } from "@imperium/ui";
+import { DetailTip } from "../components/DetailTip";
 import { LoadingState } from "../components/LoadingState";
+import { Tooltip } from "../components/Tooltip";
 import { describeUsage, formatShare, formatUsd } from "../models/budgets";
 import { type DaemonClient, formatTokens } from "@imperium/client";
 
@@ -131,30 +133,27 @@ function BudgetRow({ status, selected, onSelect }: { status: BudgetStatus; selec
     status.budget.action === "block" ? "blocks when used up" : status.budget.action === "ask" ? "asks when used up" : "warns only";
   return (
     <li>
-      <button
-        type="button"
-        className="ghost budget-row"
-        aria-pressed={selected}
-        onClick={onSelect}
-        title={`Show the history of ${status.label}; ${action}`}
-      >
-        <span className="budget-row-label">{status.label}</span>
-        <span
-          className="meter-bar"
-          role="meter"
-          aria-label={status.label}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(percent)}
-          data-level={level}
-        >
-          <span style={{ width: `${Math.max(percent, 1)}%` }} />
-        </span>
-        <span className="meter-value">{formatShare(status.share)}</span>
-        <span className="budget-row-detail muted">
-          {describeUsage(status, formatTokens)} · resets {status.window_end} · {action}
-        </span>
-      </button>
+      {/* What a press does; what the budget does when used up is in the row's own words. */}
+      <Tooltip text={selected ? "Showing its history below. Press to show all usage." : `Show the history of ${status.label}`}>
+        <button type="button" className="ghost budget-row" aria-pressed={selected} onClick={onSelect}>
+          <span className="budget-row-label">{status.label}</span>
+          <span
+            className="meter-bar"
+            role="meter"
+            aria-label={status.label}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(percent)}
+            data-level={level}
+          >
+            <span style={{ width: `${Math.max(percent, 1)}%` }} />
+          </span>
+          <span className="meter-value">{formatShare(status.share)}</span>
+          <span className="budget-row-detail muted">
+            {describeUsage(status, formatTokens)} · resets {status.window_end} · {action}
+          </span>
+        </button>
+      </Tooltip>
     </li>
   );
 }
@@ -208,7 +207,9 @@ function TopList({
           <tbody>
             {top.map((amount) => (
               <tr key={amount.key}>
-                <td title={amount.key}>{amount.label}</td>
+                <td>
+                  <DetailTip details={[amount.key === amount.label ? null : amount.key]}>{amount.label}</DetailTip>
+                </td>
                 <td className="num">{format(value(amount))}</td>
                 <td className="num muted">{amount.calls} calls</td>
               </tr>

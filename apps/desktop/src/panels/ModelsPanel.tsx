@@ -5,7 +5,7 @@
 // models page (the panel itself can be as narrow as its column's 280 px minimum).
 
 import { ChevronDown, ChevronUp, CloudDownload, SlidersHorizontal } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
 import type { LocalModelListResult, ModelListResult, ModelRow } from "@imperium/protocol";
 
@@ -13,6 +13,7 @@ import { Badge, EmptyState } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { Tooltip } from "../components/Tooltip";
 import { isCloudSpec } from "../models/cloudCatalogue";
+import { localSummary } from "../models/localModels";
 import { arrangeModels, markOf } from "../models/modelPrefs";
 import { useModelMarks } from "../settings/settings";
 import { HiddenGroupRow, ModelMarkButtons } from "./ModelMarks";
@@ -45,30 +46,19 @@ const formatPrice = (row: ModelRow): string =>
     ? "free"
     : `US$${row.input_usd_per_mtok ?? 0} / US$${row.output_usd_per_mtok ?? 0}`;
 
-const count = (n: number, one: string): string => `${n} ${one}${n === 1 ? "" : "s"}`;
-
-/** What the Local models summary says about the listing: how many models, and how many hold memory. */
-function localSummaryText(local: LocalModelListResult | null): string {
-  if (!local) return "Not read yet";
-  if (local.models.length === 0) return "No models found yet";
-  const loaded = local.models.filter((model) => model.loaded).length;
-  return `${count(local.models.length, "model")} · ${loaded} loaded`;
-}
-
 /**
  * Local models in a side column: the switch's state as a badge, the count in words and one primary
  * action. Everything else (folders, the runtime, each model's actions) is on the wide page it opens.
+ * Until the listing is read the state is not known, so no badge claims one (localSummary).
  */
 function LocalSummary({ local, on, onOpen }: { local: LocalModelListResult | null; on: boolean; onOpen: () => void }) {
+  const { state, text } = localSummary(local, on);
   return (
     <section className="card models-local-summary" aria-label="Local models">
       <div className="models-local-state">
         <strong>Local models</strong>
-        <Badge tone={on ? "ok" : "neutral"}>{on ? "on" : "off"}</Badge>
-        <span className="muted">
-          {localSummaryText(local)}
-          {!on && " · none runs while off"}
-        </span>
+        {state && <Badge tone={state === "on" ? "ok" : "neutral"}>{state}</Badge>}
+        <span className="muted">{text}</span>
       </div>
       <button type="button" className="primary small" onClick={onOpen}>
         Open Local models
@@ -89,13 +79,14 @@ export function ModelsPanel({
   onConfigure: () => void;
   /** Opens the Imperium Cloud model picker. */
   onAddCloudModel?: () => void;
-  /** `models.local.enabled`: while off, local rows show as off and the summary says why. */
+  /** `models.local.enabled`: while off, the summary says so. Shown only once `local` is read. */
   localOn?: boolean;
   /** The local models listing, for the summary's count. */
   local?: LocalModelListResult | null;
   /** Opens the Local models page: the summary's one action. */
   onOpenLocal: () => void;
 }) {
+  const filterHintId = useId();
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: "id", descending: false });
   const [showHidden, setShowHidden] = useState(false);
@@ -185,16 +176,19 @@ export function ModelsPanel({
     <div className="models">
       {summary}
       <div className="models-toolbar">
-        <Tooltip text="Matches the id, alias, model, location, tier and tags">
-          <input
-            type="search"
-            className="field"
-            placeholder="Filter models"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            aria-label="Filter models"
-          />
-        </Tooltip>
+        {/* No tooltip on the field: a text field shows one on every click into it, over the summary's action above. */}
+        <input
+          type="search"
+          className="field"
+          placeholder="Filter models"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          aria-label="Filter models"
+          aria-describedby={filterHintId}
+        />
+        <span id={filterHintId} className="visually-hidden">
+          Matches the id, alias, model, location, tier and tags
+        </span>
         <span className="muted">
           prefer {table.prefer} · {table.rules} rule{table.rules === 1 ? "" : "s"}
         </span>

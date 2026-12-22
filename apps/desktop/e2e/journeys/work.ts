@@ -1,6 +1,6 @@
 // The work panels' journeys: J9 (Review) and J11 (Local models).
 
-import { fakeLocalModels, fakeReview } from "../fake-data.ts";
+import { MODEL_TABLE, fakeLocalModels, fakeReview } from "../fake-data.ts";
 import { expect } from "../fixtures.ts";
 import { openApp, panel, type Journey } from "./journey.ts";
 
@@ -22,8 +22,18 @@ export const J9: Journey = {
     await expect(since).toHaveText(/#2/);
     await expect.poll(() => done.since.at(-1)).toBe(2);
 
-    // Accept one change of the first file: it leaves the list, the file's other change stays.
+    // A file's row folds its changes with one button; Accept and Reject sit beside it, not inside it.
     const parser = files.getByRole("listitem").filter({ hasText: "src/parser.rs" });
+    const fold = parser.getByRole("button", { name: /src\/parser\.rs/ });
+    await expect(fold).toHaveAttribute("aria-expanded", "true");
+    await expect(fold.getByRole("button")).toHaveCount(0);
+    await expect(parser.getByRole("button", { name: "Accept this file" })).toBeVisible();
+    await fold.click();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(0);
+    await fold.click();
+
+    // Accept one change of the first file: it leaves the list, the file's other change stays.
     await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(2);
     await parser.getByRole("button", { name: "Accept this change" }).first().click();
     await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(1);
@@ -78,6 +88,8 @@ export const J11: Journey = {
   title: "local models: turn on, install the runtime, download, test",
   async run({ page, daemon }) {
     const local = fakeLocalModels(daemon);
+    // With a model table the panel also has its filter, under the summary.
+    daemon.models = MODEL_TABLE;
     await openApp(page);
 
     // In a 280 px column: the state in words, one action, nothing past the panel's edge.
@@ -96,6 +108,14 @@ export const J11: Journey = {
     expect(column.width).toBeLessThanOrEqual(SIDE_MIN);
     expect(action.x).toBeGreaterThanOrEqual(column.x);
     expect(action.x + action.width).toBeLessThanOrEqual(column.x + column.width);
+
+    // The filter says what it matches as its description, with no tooltip: a click into it must not
+    // put anything over the summary's action, so one click on the action still opens the page.
+    const filter = side.getByRole("searchbox", { name: "Filter models" });
+    await expect(filter).toHaveAccessibleDescription("Matches the id, alias, model, location, tier and tags");
+    await filter.click();
+    await expect(filter).toBeFocused();
+    await expect(page.getByRole("tooltip")).toHaveCount(0);
 
     // The action opens the wide page: the dialog, far wider than the column.
     await open.click();

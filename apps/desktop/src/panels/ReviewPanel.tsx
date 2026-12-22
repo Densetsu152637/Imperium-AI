@@ -15,7 +15,7 @@ import { LoadingState } from "../components/LoadingState";
 import { Menu, type MenuItem } from "../components/Menu";
 import { Select } from "../components/Select";
 import type { DaemonClient, SessionState } from "@imperium/client";
-import { checkpointLabel, filesIn } from "../review/review";
+import { checkpointLabel, filesIn, reviewBlocked } from "../review/review";
 import { ReviewCommit } from "./review/ReviewCommit";
 import { ReviewFileView } from "./review/ReviewFiles";
 import { useHunkAction, useReviewState, useRewind, useRewindItems, useRun, useShipActions } from "./review/reviewHooks";
@@ -42,19 +42,25 @@ function ReviewBar({
   return (
     <div className="review-bar">
       <div className="review-since">
-        <label htmlFor={sinceId}>Since</label>
-        <Select
-          id={sinceId}
-          value={review?.since != null ? String(review.since) : ""}
-          options={checkpoints.map((checkpoint) => ({
-            value: String(checkpoint.number),
-            label: checkpointLabel(checkpoint, checkpoint.number === firstTurn),
-          }))}
-          onChange={(value) => onSince(value ? Number(value) : null)}
-          disabled={checkpoints.length === 0}
-          placeholder="the session's start"
-          aria-label="Review changes since this checkpoint"
-        />
+        {checkpoints.length === 0 ? (
+          // Nothing to choose from yet: the words, not a select that cannot open.
+          <span>Since the session's start</span>
+        ) : (
+          <>
+            <label htmlFor={sinceId}>Since</label>
+            <Select
+              id={sinceId}
+              value={review?.since != null ? String(review.since) : ""}
+              options={checkpoints.map((checkpoint) => ({
+                value: String(checkpoint.number),
+                label: checkpointLabel(checkpoint, checkpoint.number === firstTurn),
+              }))}
+              onChange={(value) => onSince(value ? Number(value) : null)}
+              placeholder="the session's start"
+              aria-label="Review changes since this checkpoint"
+            />
+          </>
+        )}
       </div>
       <span className="review-bar-tools">
         <IconButton icon={RefreshCw} label="Refresh the review" tooltip="Refresh" onClick={onRefresh} />
@@ -102,6 +108,9 @@ export function ReviewPanel({
   const rewind = useRewind(client, sessionId, state, run, onOpenSession);
   const { items: rewindItems, checkpoints, firstTurn } = useRewindItems(state, rewind, sessionId, client);
 
+  // Why Accept, Reject, Commit and Open pull request cannot run now, in words (reviewBlocked).
+  const blocked = reviewBlocked(busy, working);
+
   if (!session || !client) {
     return <EmptyState className="compact" title="No session open" body="Open a session to review what it changed." />;
   }
@@ -131,6 +140,11 @@ export function ReviewPanel({
               : "No changes left to review since this checkpoint."
           }
         />
+      )}
+      {files.length > 0 && blocked && (
+        <p className="muted review-reason" role="status">
+          {blocked}
+        </p>
       )}
       <ul className="review-files" aria-label="Changed files">
         {files.map((file) => (

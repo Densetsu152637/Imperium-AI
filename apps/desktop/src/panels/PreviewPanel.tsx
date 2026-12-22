@@ -58,13 +58,8 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
         <button type="submit" className="ghost">
           Show
         </button>
-        <IconButton
-          icon={RotateCw}
-          label="Reload the preview"
-          tooltip="Reload"
-          disabled={!shown}
-          onClick={() => setReloads((count) => count + 1)}
-        />
+        {/* Reload is there once a page is shown: with nothing to reload it is absent, not disabled. */}
+        {shown && <IconButton icon={RotateCw} label="Reload the preview" tooltip="Reload" onClick={() => setReloads((count) => count + 1)} />}
       </form>
       {checkedShown && !checkedShown.ok && <Notice tone="danger">{checkedShown.reason}</Notice>}
       {error && <Notice tone="danger">{error}</Notice>}

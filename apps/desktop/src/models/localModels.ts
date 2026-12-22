@@ -26,6 +26,23 @@ export const LOCAL_SWITCH_KEY = "models.local.enabled";
 /** An old daemon does not send the switch; its local models were always on. */
 export const localEnabled = (listing: LocalModelListResult | null): boolean => listing?.local_enabled ?? true;
 
+/**
+ * What a compact summary says about local models: the switch's state and the count in words.
+ * While the listing is not read (the app has just started, Imperium Core is away, or the read
+ * failed) the state is null: local models are off by default, so nothing may claim "on" before the
+ * daemon has said so. `on` is the switch as the caller holds it; it counts only once the listing is read.
+ */
+export function localSummary(
+  listing: LocalModelListResult | null,
+  on: boolean = localEnabled(listing),
+): { state: "on" | "off" | null; text: string } {
+  if (!listing) return { state: null, text: "Not read yet" };
+  const loaded = listing.models.filter((model) => model.loaded).length;
+  const total = listing.models.length;
+  const count = total === 0 ? "No models found yet" : `${total} model${total === 1 ? "" : "s"} · ${loaded} loaded`;
+  return on ? { state: "on", text: count } : { state: "off", text: `${count} · none runs while off` };
+}
+
 /** Whether a model is off, either through the global switch or its own. */
 export const rowIsOff = (listing: LocalModelListResult, row: LocalModelRow): boolean => !localEnabled(listing) || !row.own_enabled;
 

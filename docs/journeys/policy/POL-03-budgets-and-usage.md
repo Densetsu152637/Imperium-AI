@@ -46,3 +46,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/settings-1: step 8b added: budget drafts survive a change of pane and closing asks first (S-06). Walked on the fake daemon by e2e/settings.spec.ts.
+- 2026-12-22 UIX/5: a budget row's detail wraps, so what it does when used up is never cut off; its tooltip says what a press does. A top-list name whose key differs shows the key in a tooltip on hover, keyboard focus or a tap. Not yet walked.

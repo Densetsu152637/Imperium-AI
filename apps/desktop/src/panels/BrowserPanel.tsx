@@ -15,6 +15,7 @@ import type { BrowserAction } from "@imperium/protocol";
 import { EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { type TabItem, Tabs, tabPanelProps } from "../components/Tabs";
+import { Tooltip } from "../components/Tooltip";
 import { type DaemonClient, browserAddress, clickFraction, keyAction, shownTab, type SessionState } from "@imperium/client";
 import { withAttachedDaemon } from "../daemon/userCall";
 import { actInBrowser, controlBrowser } from "../sessions/browserTakeover";
@@ -186,11 +187,15 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
   // The shared tabs; the agent's active tab carries a dot after its title.
   const tabItems: TabItem[] = tabs.map((tab) => ({
     id: tab.id,
-    label: (
-      <span title={tab.active ? `${tab.url} (the agent's active tab)` : tab.url}>
-        {tab.title || tab.url || "New tab"}
-      </span>
-    ),
+    // A titled tab keeps its address in a tooltip; the agent's active tab is marked by the badge.
+    label:
+      tab.title && tab.url ? (
+        <Tooltip text={tab.url}>
+          <span>{tab.title}</span>
+        </Tooltip>
+      ) : (
+        <span>{tab.title || tab.url || "New tab"}</span>
+      ),
     badge: tab.active ? (
       <span role="img" aria-label="the agent's active tab">
         ●
@@ -220,14 +225,14 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
               />
             </form>
             <button className="ghost browser-give" onClick={() => void control(false)} disabled={working}>
-              Give back to agent
+              {working ? "Giving back…" : "Give back to agent"}
             </button>
           </>
         ) : (
           <>
             <span className="muted browser-who">{view ? "The agent drives." : "No page yet."}</span>
             <button className="ghost" onClick={() => void control(true)} disabled={working}>
-              Take over
+              {working ? "Taking over…" : "Take over"}
             </button>
           </>
         )}
@@ -263,7 +268,7 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
       {error && <Notice tone="danger">{error}</Notice>}
       {view ? (
         <figure className="browser-view" {...(shown && tabs.length > 0 ? { ...tabPanelProps(tabsBase, shown), tabIndex: -1 } : {})}>
-          <figcaption title={view.url}>
+          <figcaption>
             <strong>{view.title || "Untitled"}</strong> <span className="muted">{view.url}</span>
           </figcaption>
           <div className="browser-page" tabIndex={driving ? 0 : -1} onKeyDown={driving ? press : undefined}>

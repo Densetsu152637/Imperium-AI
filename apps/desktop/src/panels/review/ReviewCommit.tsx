@@ -2,9 +2,10 @@
 // the question the permission rules ask first.
 
 import { GitCommitHorizontal, GitPullRequest } from "lucide-react";
+import { useId } from "react";
 
 import { Select } from "../../components/Select";
-import { repoName } from "../../review/review";
+import { repoName, reviewBlocked } from "../../review/review";
 import type { Pending } from "./reviewHooks";
 
 /** What the commit box shows and does. */
@@ -37,6 +38,9 @@ export function ReviewCommit({
   onCommit,
   onOpenPullRequest,
 }: ReviewCommitProps) {
+  const reasonId = useId();
+  // Why Commit and Open pull request cannot run now, in words under them.
+  const blocked = reviewBlocked(busy, working) ?? (commitMessage.trim() ? null : "Enter a commit message first.");
   return (
     <div className="review-commit">
       {repos.length > 1 && (
@@ -62,21 +66,28 @@ export function ReviewCommit({
               : "Push the branch and open a pull request?"}
           </span>
           <button className="primary small" disabled={working} onClick={() => void (pending.kind === "commit" ? onCommit(true) : onOpenPullRequest(true))}>
-            {pending.kind === "commit" ? "Commit" : "Open"}
+            {working ? "Working…" : pending.kind === "commit" ? "Commit" : "Open"}
           </button>
           <button className="ghost small" onClick={onCancelPending}>
             Cancel
           </button>
         </div>
       ) : (
-        <div className="review-actions">
-          <button className="primary small" disabled={working || busy || !commitMessage.trim()} onClick={() => void onCommit(false)}>
-            <GitCommitHorizontal aria-hidden="true" /> Commit
-          </button>
-          <button className="ghost small" disabled={working || busy || !commitMessage.trim()} onClick={() => void onOpenPullRequest(false)}>
-            <GitPullRequest aria-hidden="true" /> Open pull request
-          </button>
-        </div>
+        <>
+          <div className="review-actions">
+            <button className="primary small" disabled={blocked !== null} aria-describedby={blocked ? reasonId : undefined} onClick={() => void onCommit(false)}>
+              <GitCommitHorizontal aria-hidden="true" /> Commit
+            </button>
+            <button className="ghost small" disabled={blocked !== null} aria-describedby={blocked ? reasonId : undefined} onClick={() => void onOpenPullRequest(false)}>
+              <GitPullRequest aria-hidden="true" /> Open pull request
+            </button>
+          </div>
+          {blocked && (
+            <p className="muted review-reason" id={reasonId}>
+              {blocked}
+            </p>
+          )}
+        </>
       )}
     </div>
   );

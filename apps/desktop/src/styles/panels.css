@@ -87,3 +87,25 @@
 .agent-row-detail {
   display: block;
 }
+
+/* ---- Text with details in a tooltip (DetailTip): a Tab stop of its own, one detail per line ---- */
+.tip-target:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.tip-line {
+  display: block;
+}
+
+/* In the telemetry table the model's cell clips, so the ring sits inside the text's box. */
+.telemetry .tip-target:focus-visible {
+  outline-offset: -2px;
+}
+
+/* ---- Knowledge agent: why Keep or Ask cannot run, in words under its form ---- */
+.knowledge-reason {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: var(--lh-ui);
+}

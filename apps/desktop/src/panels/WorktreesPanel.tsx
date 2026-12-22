@@ -17,6 +17,7 @@ import type {
 import type { DaemonClient } from "@imperium/client";
 
 import { Badge, EmptyState, Notice } from "@imperium/ui";
+import { DetailTip } from "../components/DetailTip";
 import { Dialog } from "../components/Dialog";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
@@ -121,19 +122,19 @@ export function WorktreesPanel({
           body="Git worktrees of your environments appear here."
           action={
             <button type="button" className="small" onClick={load} disabled={loading}>
-              <RefreshCw aria-hidden="true" /> Refresh
+              <RefreshCw aria-hidden="true" /> {loading ? "Refreshing…" : "Refresh"}
             </button>
           }
         />
       ) : (
         <div>
-          <IconButton icon={RefreshCw} size="sm" label="Refresh" onClick={load} disabled={loading} />
+          <IconButton icon={RefreshCw} size="sm" label="Refresh" tooltip={loading ? "Refreshing…" : undefined} onClick={load} disabled={loading} />
         </div>
       )}
       {groups.map((group) => (
         <section key={group.repo} className="resource-section" aria-label={group.repo}>
-          <h3 title={group.repo}>
-            <GitBranch aria-hidden={true} /> {shortRepo(group.repo)}
+          <h3>
+            <GitBranch aria-hidden={true} /> <DetailTip details={[group.repo === shortRepo(group.repo) ? null : group.repo]}>{shortRepo(group.repo)}</DetailTip>
           </h3>
           <table className="table compact worktree-table">
             <thead>
@@ -151,8 +152,8 @@ export function WorktreesPanel({
                 const actions = actionsFor(row);
                 return (
                   <tr key={row.path}>
-                    <td title={row.path}>
-                      {row.main ? row.branch ?? "main checkout" : (row.branch ?? folderName(row.path))}
+                    <td>
+                      <DetailTip details={[row.path]}>{row.main ? row.branch ?? "main checkout" : (row.branch ?? folderName(row.path))}</DetailTip>
                     </td>
                     <td>{ownerLabel(row)}</td>
                     <td>{distance(row)}</td>
@@ -164,6 +165,7 @@ export function WorktreesPanel({
                       )}
                     </td>
                     <td>{row.main ? "" : formatBytes(row.bytes, row.bytes_capped)}</td>
+                    {/* An action that cannot run stays focusable (aria-disabled), so its reason, the tooltip, is reachable from the keyboard. */}
                     <td className="worktree-actions">
                       <IconButton icon={FolderOpen} size="sm" label="Open" tooltip="Open: start a session on this worktree" onClick={() => onOpen(row)} />
                       <IconButton
@@ -171,16 +173,16 @@ export function WorktreesPanel({
                         size="sm"
                         label="Sync…"
                         tooltip={actions.sync.enabled ? "Sync: bring the base line's new commits into this worktree" : actions.sync.reason}
-                        disabled={!actions.sync.enabled}
-                        onClick={() => askSync(row)}
+                        aria-disabled={!actions.sync.enabled}
+                        onClick={() => actions.sync.enabled && askSync(row)}
                       />
                       <IconButton
                         icon={GitMerge}
                         size="sm"
                         label="Merge…"
                         tooltip={actions.merge.enabled ? "Merge: apply this worktree's changes where its owner works" : actions.merge.reason}
-                        disabled={!actions.merge.enabled}
-                        onClick={() => askMerge(row)}
+                        aria-disabled={!actions.merge.enabled}
+                        onClick={() => actions.merge.enabled && askMerge(row)}
                       />
                       <IconButton
                         icon={Trash2}
@@ -188,8 +190,8 @@ export function WorktreesPanel({
                         variant="danger"
                         label="Remove…"
                         tooltip={actions.remove.enabled ? "Remove the worktree (its branch stays)" : actions.remove.reason}
-                        disabled={!actions.remove.enabled}
-                        onClick={() => askRemove(row)}
+                        aria-disabled={!actions.remove.enabled}
+                        onClick={() => actions.remove.enabled && askRemove(row)}
                       />
                     </td>
                   </tr>
@@ -217,7 +219,7 @@ export function WorktreesPanel({
                 disabled={asking.busy}
                 onClick={() => remove(asking.row, holdsWork(asking.row))}
               >
-                {holdsWork(asking.row) ? "Remove anyway" : "Remove"}
+                {asking.busy ? "Removing…" : holdsWork(asking.row) ? "Remove anyway" : "Remove"}
               </button>
             </>
           }
@@ -273,7 +275,7 @@ export function WorktreesPanel({
                   }
                   onClick={() => sync(asking.row)}
                 >
-                  Sync
+                  {asking.busy ? "Working…" : "Sync"}
                 </button>
               )}
             </>

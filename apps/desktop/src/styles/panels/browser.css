@@ -131,10 +131,9 @@
   font-size: var(--fs-sm);
 }
 
+/* The page's title and address wrap, so the address is never cut short. */
 .browser-view figcaption {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   margin-bottom: var(--sp-1);
 }
 
@@ -211,12 +210,11 @@
   grid-area: bar;
 }
 
+/* The detail wraps: what the budget does when used up is at its end, and must not be cut off. */
 .budget-row-detail {
   grid-area: detail;
   font-size: var(--fs-xs);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* Under 22 rem the budget's label sits over its bar. */

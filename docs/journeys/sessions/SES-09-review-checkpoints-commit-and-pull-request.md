@@ -48,3 +48,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 UIX/5: step 1: with no checkpoints the header reads "Since the session's start" as text, not a disabled select. Step 2: a file's row is one button that folds its changes (the full path in its tooltip), with "Accept this file" and "Reject this file" always shown beside it, not inside it; a change's header wraps. While the session works, or an action runs, a line above the files says why Accept and Reject are off, and a line under Commit and "Open pull request" says why they are ("Enter a commit message first."). Step 9: "Got it" reads "Working…" while it works; with Imperium Core away the card says the switches cannot be changed. Not yet walked.
