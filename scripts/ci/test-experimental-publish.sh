@@ -283,8 +283,9 @@ mkdir -p "$work/race/gh" "$work/conflict/gh" "$work/own/gh" "$work/stale/gh" "$w
 publish race linux & p1=$!
 publish race windows & p2=$!
 publish race macos & p3=$!
-for p in "$p1" "$p2" "$p3"; do
-  wait "$p" || check "publish race: every OS succeeds" success "failed (see logs)"
+for pair in "$p1 linux" "$p2 windows" "$p3 macos"; do
+  read -r p os <<< "$pair"
+  wait "$p" || check "publish race: every OS succeeds" success "$os failed: $(tail -n 3 "$work/race/$os.log")"
 done
 check "publish race: one tag, one published release" "1 1" \
   "$(grep -c '^ref ' "$work/race/gh/log") $(grep -c '^publish ' "$work/race/gh/log")"

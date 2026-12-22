@@ -183,7 +183,10 @@ pub fn normalise_path_for(path: &str, windows: bool) -> String {
         for prefix in ["//?/", "//./"] {
             if let Some(rest) = text.strip_prefix(prefix) {
                 text = rest.to_string();
-                if text.len() >= 4 && text[..4].eq_ignore_ascii_case("unc/") {
+                if text
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("unc/"))
+                {
                     text = format!("//{}", &text[4..]);
                 } else if !(text.len() >= 2
                     && text.as_bytes()[0].is_ascii_alphabetic()
