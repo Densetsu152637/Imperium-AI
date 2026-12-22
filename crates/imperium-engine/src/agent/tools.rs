@@ -1707,7 +1707,7 @@ impl Agent {
         }
         // The task's structured report: it changes nothing outside the conversation, so no
         // permission or tool list decides it.
-        if let Some(output) = self.report_call(call) {
+        if let Some(output) = self.answer_report_call(call) {
             return output;
         }
         // `tool_search` only reads the agent's own tool list, so neither a question's fork nor

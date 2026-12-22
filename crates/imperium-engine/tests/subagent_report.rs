@@ -21,16 +21,35 @@ fn text(content: &str) -> String {
 }
 
 fn call(id: &str, name: &str, arguments: Value) -> String {
-    stream(
-        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": id,
-        "function": {"name": name, "arguments": arguments.to_string()}}]}}]}),
-    )
+    calls(id, name, &[arguments])
+}
+
+/// One answer that calls `name` once with each of `arguments`.
+fn calls(id: &str, name: &str, arguments: &[Value]) -> String {
+    let calls: Vec<Value> = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, arguments)| {
+            let id = if index == 0 {
+                id.to_owned()
+            } else {
+                format!("{id}-{index}")
+            };
+            json!({"index": index, "id": id,
+                "function": {"name": name, "arguments": arguments.to_string()}})
+        })
+        .collect();
+    stream(json!({"choices": [{"delta": {"tool_calls": calls}}]}))
 }
 
 /// What the scripted subagent does at each of its model calls; the last step repeats.
 #[derive(Clone)]
 enum Step {
     Submit(Value),
+    /// Several `submit_report` calls in one answer.
+    SubmitAll(Vec<Value>),
+    /// An invalid report that differs at every call.
+    SubmitAnother,
     Say(&'static str),
 }
 
@@ -94,12 +113,19 @@ async fn serve(spawn: Value, steps: Vec<Step>, requests: Arc<Mutex<Vec<Value>>>)
                 requests.push(body.clone());
                 let taken = requests.iter().filter(|body| is_subagent(body)).count();
                 if is_subagent(&body) {
+                    let submit = |reports: &[Value]| {
+                        let arguments: Vec<Value> = reports
+                            .iter()
+                            .map(|report| json!({"report": report}))
+                            .collect();
+                        calls(&format!("submit{taken}"), "submit_report", &arguments)
+                    };
                     match &steps[taken.min(steps.len()) - 1] {
-                        Step::Submit(report) => call(
-                            &format!("submit{taken}"),
-                            "submit_report",
-                            json!({"report": report}),
-                        ),
+                        Step::Submit(report) => submit(std::slice::from_ref(report)),
+                        Step::SubmitAll(reports) => submit(reports),
+                        Step::SubmitAnother => {
+                            submit(&[json!({"notes": format!("attempt {taken}")})])
+                        }
                         Step::Say(words) => text(words),
                     }
                 } else {
@@ -193,7 +219,7 @@ async fn delegate(spawn: Value, steps: Vec<Step>) -> Outcome {
         match event.event {
             SessionEvent::TaskFinished { ok, report, .. } => finished = Some((ok, report)),
             SessionEvent::Notice { message } => notices.push(message),
-            SessionEvent::TurnFailed { message } => panic!("{message}"),
+            SessionEvent::TurnFailed { message } if event.agent_id == "root" => panic!("{message}"),
             SessionEvent::TurnCompleted { .. } if event.agent_id == "root" => break,
             _ => {}
         }
@@ -297,19 +323,22 @@ async fn an_invalid_argument_comes_back_with_the_error_and_can_be_repaired() {
 #[tokio::test]
 async fn the_task_fails_with_schema_mismatch_after_its_repairs() {
     for repairs in [0, 2] {
-        let submissions = repairs as usize + 1;
-        let mut steps = vec![Step::Submit(json!({"notes": "no verdict"})); submissions];
-        // One more, valid but too late, is refused.
-        steps.push(Step::Submit(json!({"verdict": "pass"})));
+        let invalid = json!({"notes": "no verdict"});
+        let mut steps = vec![Step::Submit(invalid.clone()); repairs as usize];
+        // The last answer holds one more, valid but too late: it is refused.
+        steps.push(Step::SubmitAll(vec![invalid, json!({"verdict": "pass"})]));
         steps.push(Step::Say("Done."));
         let outcome = delegate(task(repairs), steps).await;
+        // The turn ends with the failure: the model is not called again.
+        assert_eq!(outcome.subagent.len(), repairs as usize + 1);
         let answers = outcome.answers();
-        assert_eq!(answers.len(), submissions + 1);
-        let returned = answers
-            .iter()
-            .filter(|answer| !answer.contains("SchemaMismatch"))
-            .count();
-        assert_eq!(returned, repairs as usize, "{answers:?}");
+        assert_eq!(answers.len(), repairs as usize, "{answers:?}");
+        assert!(
+            answers
+                .iter()
+                .all(|answer| answer.starts_with("error: ") && !answer.contains("SchemaMismatch")),
+            "{answers:?}"
+        );
         let (ok, report) = outcome.finished.clone().unwrap();
         assert!(!ok);
         assert!(report.starts_with("SchemaMismatch: "), "{report}");
@@ -325,6 +354,16 @@ async fn the_task_fails_with_schema_mismatch_after_its_repairs() {
             "{:?}",
             outcome.notices
         );
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_that_never_stops_submitting_is_ended() {
+    for repairs in [0, 2] {
+        let outcome = delegate(task(repairs), vec![Step::SubmitAnother]).await;
+        assert_eq!(outcome.subagent.len(), repairs as usize + 1);
+        let (ok, report) = outcome.finished.unwrap();
+        assert!(!ok && report.starts_with("SchemaMismatch: "), "{report}");
     }
 }
 

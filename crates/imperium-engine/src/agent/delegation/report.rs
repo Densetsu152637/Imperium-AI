@@ -4,8 +4,10 @@
 //! What the task owes and has submitted is kept with its record ([`ReportTask`]), so a follow-up,
 //! a continuation, a stronger route or a restart finds it. An invalid submission, and a turn that
 //! ends without one, goes back to the subagent with what is wrong, at most `repairs` times; the
-//! task then fails with [`SCHEMA_MISMATCH`]. The schema and the reports come from models: both are
+//! turn then ends and the task fails with [`SCHEMA_MISMATCH`]. The schema and the reports come from models: both are
 //! bounded and checked, a report is never cut, and nothing in one is run.
+
+use std::ops::ControlFlow;
 
 use imperium_protocol::subagent_result::MAX_REPORT_BYTES;
 use serde_json::{Map, Value};
@@ -21,7 +23,7 @@ const MAX_REPAIRS: u32 = 8;
 /// The largest schema, which every model call of the subagent carries, and how deep it may nest.
 const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 const MAX_SCHEMA_DEPTH: usize = 32;
-/// Most violations one answer names, and most characters of a name or list quoted in one.
+/// Most violations one answer names, and most characters of a name, list or place quoted in one.
 const MAX_VIOLATIONS: usize = 8;
 const QUOTE_CHARS: usize = 200;
 /// The schema keywords the engine checks, then the ones that only describe. Any other is refused,
@@ -100,7 +102,7 @@ impl Agent {
 
     /// Answers a call when the task's structured report decides it: `submit_report` itself, and
     /// any call once the report has failed for good. `None` for every other call.
-    pub(in crate::agent) fn report_call(&self, call: &ToolCall) -> Option<String> {
+    pub(in crate::agent) fn answer_report_call(&self, call: &ToolCall) -> Option<String> {
         let task = self.shared.agents.report(&self.id)?;
         let name = call.function.name.as_str();
         if task.exhausted() {
@@ -121,6 +123,13 @@ impl Agent {
             Err(error) => (false, format!("error: {error}")),
         };
         Some(self.tool_finished(call, name, ok, output, Some(started)))
+    }
+
+    /// Why the task's structured report has failed for good, once every repair is used up: the
+    /// turn ends there, because a model that keeps calling tools would never end it.
+    pub(in crate::agent) fn report_failed(&self) -> Option<String> {
+        let task = self.shared.agents.report(&self.id)?;
+        task.exhausted().then(|| task.mismatch())
     }
 
     /// Takes a submission: a valid one becomes the task's report, replacing an earlier one.
@@ -197,14 +206,18 @@ pub(super) fn begin(agent: &Agent) -> Option<String> {
 }
 
 /// Asks a subagent that ended its turn without a report for one, until it submits it or its
-/// repairs are used up. `outcome` keeps the first reply and gains the usage; a turn that fails or
-/// pauses here ends the run as that turn did.
+/// repairs are used up, which fails the run. `outcome` keeps the first reply and gains the usage;
+/// a turn that fails or pauses here ends the run as that turn did.
 pub(super) async fn collect(agent: &mut Agent, outcome: &mut TurnOutcome) {
     while outcome.ok && !outcome.paused {
         let Some(task) = agent.shared.agents.report(&agent.id) else {
             return;
         };
-        if task.accepted.is_some() || task.exhausted() {
+        if task.accepted.is_some() {
+            return;
+        }
+        if task.exhausted() {
+            outcome.ok = false;
             return;
         }
         let last = task.failures == task.repairs;
@@ -213,6 +226,7 @@ pub(super) async fn collect(agent: &mut Agent, outcome: &mut TurnOutcome) {
             format!("the turn ended without an accepted {SUBMIT_REPORT} call"),
         );
         if last {
+            outcome.ok = false;
             return;
         }
         let next = agent.run_turn(told, None).await;
@@ -275,17 +289,17 @@ fn read_report(schema: &Value, arguments: &str) -> Result<Value, String> {
             quoted(extra)
         ));
     }
-    let mut found = violations(schema, &report, "report");
+    let mut found = Vec::new();
+    let all = violations(schema, &report, "report", &mut found).is_continue();
     if found.is_empty() {
         return Ok(report);
     }
-    let more = found.len().saturating_sub(MAX_VIOLATIONS);
     found.truncate(MAX_VIOLATIONS);
     let listed = found.join("; ");
-    Err(if more == 0 {
+    Err(if all {
         listed
     } else {
-        format!("{listed}; and {more} more")
+        format!("{listed}; and more")
     })
 }
 
@@ -352,13 +366,17 @@ fn check_schema(schema: &Value, at: &str, depth: usize) -> Result<(), String> {
         None => {}
         Some(Value::Object(properties)) => {
             for (name, property) in properties {
-                check_schema(property, &format!("{at}.properties.{name}"), depth + 1)?;
+                check_schema(
+                    property,
+                    &field(&format!("{at}.properties"), name),
+                    depth + 1,
+                )?;
             }
         }
         Some(_) => return Err(format!("`{at}.properties` must be an object")),
     }
     schema.get("items").map_or(Ok(()), |items| {
-        check_schema(items, &format!("{at}.items"), depth + 1)
+        check_schema(items, &clipped(&format!("{at}.items")), depth + 1)
     })
 }
 
@@ -369,52 +387,77 @@ fn is_name_list(names: &Value) -> bool {
         .is_some_and(|names| names.iter().all(Value::is_string))
 }
 
-/// Where `value` breaks `schema` (one [`check_schema`] passed).
-fn violations(schema: &Value, value: &Value, at: &str) -> Vec<String> {
+/// Notes where `value` breaks `schema` (one [`check_schema`] passed) in `found`, and breaks off
+/// at one more than [`MAX_VIOLATIONS`]: a small schema and a small report can disagree in tens of
+/// millions of places.
+fn violations(schema: &Value, value: &Value, at: &str, found: &mut Vec<String>) -> ControlFlow<()> {
     if let Some(kind) = schema["type"].as_str()
         && !is_kind(kind, value)
     {
-        return vec![format!("`{at}` must be {}", article(kind).unwrap_or(kind))];
+        let wanted = article(kind).unwrap_or(kind);
+        return note(found, format!("`{at}` must be {wanted}"));
     }
     if let Some(options) = schema["enum"].as_array()
         && !options.contains(value)
     {
         let listed: Vec<String> = options.iter().map(Value::to_string).collect();
-        return vec![format!(
-            "`{at}` must be one of {}",
-            truncate(&listed.join(", "), QUOTE_CHARS)
-        )];
+        let listed = truncate(&listed.join(", "), QUOTE_CHARS);
+        return note(found, format!("`{at}` must be one of {listed}"));
     }
     match value {
-        Value::Object(fields) => field_violations(schema, fields, at),
-        Value::Array(items) if schema["items"].is_object() => items
-            .iter()
-            .enumerate()
-            .flat_map(|(index, item)| violations(&schema["items"], item, &format!("{at}[{index}]")))
-            .collect(),
-        _ => Vec::new(),
+        Value::Object(fields) => field_violations(schema, fields, at, found),
+        Value::Array(items) if schema["items"].is_object() => {
+            items.iter().enumerate().try_for_each(|(index, item)| {
+                let at = clipped(&format!("{at}[{index}]"));
+                violations(&schema["items"], item, &at, found)
+            })
+        }
+        _ => ControlFlow::Continue(()),
     }
 }
 
 /// [`violations`] of an object's fields: the missing ones, then each present one.
-fn field_violations(schema: &Value, fields: &Map<String, Value>, at: &str) -> Vec<String> {
-    let closed = schema["additionalProperties"] == Value::Bool(false);
-    let missing = schema["required"]
+fn field_violations(
+    schema: &Value,
+    fields: &Map<String, Value>,
+    at: &str,
+    found: &mut Vec<String>,
+) -> ControlFlow<()> {
+    schema["required"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .filter(|name| !fields.contains_key(*name))
-        .map(|name| format!("`{at}.{name}` is missing"));
-    let present =
-        fields.iter().flat_map(
-            |(name, value)| match schema["properties"].get(name.as_str()) {
-                Some(property) => violations(property, value, &format!("{at}.{name}")),
-                None if closed => vec![format!("`{at}` has no field {}", quoted(name))],
-                None => Vec::new(),
-            },
-        );
-    missing.chain(present).collect()
+        .try_for_each(|name| note(found, format!("`{}` is missing", field(at, name))))?;
+    let closed = schema["additionalProperties"] == Value::Bool(false);
+    fields.iter().try_for_each(
+        |(name, value)| match schema["properties"].get(name.as_str()) {
+            Some(property) => violations(property, value, &field(at, name), found),
+            None if closed => note(found, format!("`{at}` has no field {}", quoted(name))),
+            None => ControlFlow::Continue(()),
+        },
+    )
+}
+
+/// Adds a violation, and breaks once there is one more than an answer names.
+fn note(found: &mut Vec<String>, violation: String) -> ControlFlow<()> {
+    found.push(violation);
+    if found.len() > MAX_VIOLATIONS {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
+/// The place of field `name` of the object at `at`. A model wrote the name, so it is escaped.
+fn field(at: &str, name: &str) -> String {
+    clipped(&format!("{at}.{}", name.escape_debug()))
+}
+
+/// A place in a report or a schema, short enough for a message.
+fn clipped(at: &str) -> String {
+    truncate(at, QUOTE_CHARS)
 }
 
 /// Whether `value` is of the schema type `kind`. A number with no fraction is an integer, as in
@@ -533,7 +576,41 @@ mod tests {
                 .contains("must be one of \"pass\", \"fail\"")
         );
         let many = read(json!({"verdict": "pass", "files": vec![0; 20]})).unwrap_err();
-        assert!(many.ends_with("; and 12 more"), "{many}");
+        assert!(many.ends_with("; and more"), "{many}");
+        assert_eq!(many.matches("must be an object").count(), MAX_VIOLATIONS);
+        let eight = read(json!({"verdict": "pass", "files": vec![0; 8]})).unwrap_err();
+        assert!(!eight.contains("more"), "{eight}");
+    }
+
+    #[test]
+    fn violations_are_not_collected_past_what_an_answer_names() {
+        // Every item lacks every name: a million violations from inputs within their limits.
+        let names: Vec<String> = (0..1000).map(|index| format!("n{index}")).collect();
+        let schema = json!({"type": "array", "items": {"type": "object", "required": names}});
+        assert!(ReportTask::asked(Some(schema.clone()), None).is_ok());
+        let report = json!(vec![json!({}); 1000]);
+        let mut found = Vec::new();
+        assert!(violations(&schema, &report, "report", &mut found).is_break());
+        assert_eq!(found.len(), MAX_VIOLATIONS + 1);
+        let problem = read_report(&schema, &json!({"report": report}).to_string()).unwrap_err();
+        assert!(problem.ends_with("; and more"), "{problem}");
+    }
+
+    #[test]
+    fn a_long_or_odd_name_is_clipped_and_escaped_in_a_place() {
+        let long = "n".repeat(10_000);
+        let schema = json!({
+            "type": "object",
+            "properties": {(long.clone()): {"type": "array", "items": {"type": "integer"}}},
+            "required": ["a\nb"]
+        });
+        assert!(ReportTask::asked(Some(schema.clone()), None).is_ok());
+        let report = json!({"report": {(long): vec!["x"; 20]}}).to_string();
+        let problem = read_report(&schema, &report).unwrap_err();
+        assert!(problem.contains("`report.a\\nb` is missing"), "{problem}");
+        assert_eq!(problem.lines().count(), 1);
+        let most = (MAX_VIOLATIONS + 1) * (QUOTE_CHARS + 100);
+        assert!(problem.len() < most, "{} characters", problem.len());
     }
 
     #[test]
