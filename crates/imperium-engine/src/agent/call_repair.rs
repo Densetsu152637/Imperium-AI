@@ -7,7 +7,9 @@
 //! 2. [`with_close_names`]: the result of a call to a tool that does not exist names the closest
 //!    valid tools.
 //! 3. [`vet`]: arguments that are not valid JSON get one repair attempt (code fences and
-//!    trailing commas removed); what stays unparseable is left to the tool's own reader.
+//!    trailing commas removed, a Windows path's single backslashes read as themselves); what stays unparseable
+//!    is left to the tool's own reader. A Ratio turn uses [`vet_as_json`], which wraps those,
+//!    since Ratio takes only JSON arguments.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,6 +64,27 @@ pub(crate) fn from_content(text: &str, names: &[String]) -> Option<(Vec<ToolCall
         return None;
     }
     Some((calls, rest.trim().to_string()))
+}
+
+/// Reads a reply that made no `calls` through [`from_content`], when its model is `local`: the
+/// calls found become its calls and leave its `text`. Says whether any were. Both loops pass the
+/// text of the model's own reply here and nothing else, so a block in a tool's result, a file or
+/// a user's message never becomes a call.
+pub(crate) fn read_text_calls(
+    local: bool,
+    text: &mut String,
+    calls: &mut Vec<ToolCall>,
+    names: &[String],
+) -> bool {
+    if !local || !calls.is_empty() {
+        return false;
+    }
+    let Some((read, rest)) = from_content(text, names) else {
+        return false;
+    };
+    *calls = read;
+    *text = rest;
+    true
 }
 
 fn is_offered(call: &ToolCall, names: &[String]) -> bool {
@@ -125,7 +148,9 @@ fn strip_fences(text: &str) -> &str {
     body.trim_end().strip_suffix("```").unwrap_or(body).trim()
 }
 
-/// `arguments` as valid JSON after one repair: fences stripped, trailing commas removed.
+/// `arguments` as valid JSON after one repair: fences stripped, trailing commas removed and, when
+/// that is not enough, backslashes that start no escape read as themselves (a Windows path), as
+/// long as no string then holds a control character ([`imperium_tools::read_literal_backslashes`]).
 /// `None` when it still does not parse. Valid input is returned as it is.
 pub(crate) fn repair_arguments(arguments: &str) -> Option<String> {
     if serde_json::from_str::<Value>(arguments).is_ok() {
@@ -133,9 +158,52 @@ pub(crate) fn repair_arguments(arguments: &str) -> Option<String> {
     }
     let stripped = strip_fences(arguments);
     let fixed = remove_trailing_commas(stripped);
+    // Written compactly, as Ratio writes a call's arguments again when it dispatches them.
     serde_json::from_str::<Value>(&fixed)
         .ok()
+        .or_else(|| imperium_tools::read_literal_backslashes(&fixed))
         .map(|value| value.to_string())
+}
+
+/// The one key of the object that stands for arguments no repair made JSON.
+const UNREADABLE: &str = "unreadable_arguments";
+
+/// [`vet`] for a Ratio turn, whose contract takes JSON arguments only: empty ones are `{}`, and
+/// ones that stay unparseable become an object that holds their text ([`unreadable`] knows it),
+/// so the reply joins the conversation and the call is answered with an error.
+pub(crate) fn vet_as_json(call: ToolCall) -> ToolCall {
+    let mut call = vet(call);
+    let arguments = call.function.arguments.as_str();
+    let fixed = if arguments.trim().is_empty() {
+        "{}".to_owned()
+    } else if unreadable(arguments) {
+        serde_json::json!({ UNREADABLE: arguments }).to_string()
+    } else {
+        return call;
+    };
+    call.function.arguments = fixed;
+    call
+}
+
+/// Whether a vetted call's `arguments` could not be read: they are no JSON, or [`vet_as_json`]
+/// wrapped them. Such a call ran nothing.
+pub(crate) fn unreadable(arguments: &str) -> bool {
+    if arguments.trim().is_empty() {
+        return false;
+    }
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(map)) => map.len() == 1 && map.contains_key(UNREADABLE),
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// What the model is told of a call to `name` whose arguments [`unreadable`] finds.
+pub(crate) fn unreadable_error(name: &str) -> String {
+    format!(
+        "error: the arguments of this call to {name} are not valid JSON, so it did not run. Call \
+         it again with one JSON object, and write each backslash in a string as \\\\."
+    )
 }
 
 /// `text` without a comma that is followed (past whitespace) by `}` or `]`, outside strings.
@@ -169,8 +237,9 @@ fn remove_trailing_commas(text: &str) -> String {
     out
 }
 
-/// The call with its arguments repaired once when they are not JSON (a code fence and trailing
-/// commas removed). Arguments that stay unparseable are left as they are: each tool reads
+/// The call with its arguments repaired once when they are not JSON (see [`repair_arguments`]).
+/// Both loops take a model's calls through here before anything else reads them, so the
+/// conversation, the permission checks, the hooks and the tool see the same text. Arguments that stay unparseable are left as they are: each tool reads
 /// them as leniently as it can and answers with its own error when it cannot.
 pub(crate) fn vet(mut call: ToolCall) -> ToolCall {
     let arguments = call.function.arguments.as_str();
@@ -189,11 +258,21 @@ pub(crate) fn vet(mut call: ToolCall) -> ToolCall {
 /// or a permission keeps its own message) or when no names were offered to point at.
 pub(crate) fn with_close_names(output: &str, name: &str, names: &[String]) -> Option<String> {
     // Built-in tools say `unknown tool "name"`, MCP and plugin tools `unknown tool name`.
-    if names.is_empty() || !output.starts_with("error: unknown tool") || !output.contains(name) {
+    if names.is_empty() || !is_unknown_tool(output) || !output.contains(name) {
         return None;
     }
+    Some(format!("{output}\n{}", name_hint(name, names)))
+}
+
+/// Whether `output` answers a call to a tool that does not exist, which ran nothing.
+pub(crate) fn is_unknown_tool(output: &str) -> bool {
+    output.starts_with("error: unknown tool")
+}
+
+/// The offered `names` closest to the unknown `name`, or some of them when none is close.
+pub(crate) fn name_hint(name: &str, names: &[String]) -> String {
     let close = closest_names(name, names);
-    let hint = if close.is_empty() {
+    if close.is_empty() {
         let listed: Vec<&str> = names
             .iter()
             .take(LISTED_NAMES)
@@ -202,8 +281,7 @@ pub(crate) fn with_close_names(output: &str, name: &str, names: &[String]) -> Op
         format!("Tools you can call include: {}.", listed.join(", "))
     } else {
         format!("Closest valid names: {}.", close.join(", "))
-    };
-    Some(format!("{output}\n{hint}"))
+    }
 }
 
 /// Up to three of `names` close to `name`: a small edit distance or one containing the other.
@@ -296,6 +374,28 @@ mod tests {
         offered.push("call_tool".into());
         let text = "<tool_call>{\"name\":\"call_tool\",\"arguments\":{\"name\":\"x\"}}</tool_call>";
         assert!(from_content(text, &offered).is_some());
+    }
+
+    #[test]
+    fn only_a_local_models_reply_without_calls_is_read_for_text_calls() {
+        let block = "<tool_call>{\"name\":\"search\",\"arguments\":{}}</tool_call>";
+        let whole = format!("Look. {block}");
+        let structured = call("read_file", "{}");
+        for (local, made, found, left) in [
+            (true, None, true, "Look."),
+            (false, None, false, whole.as_str()),
+            (true, Some(structured), false, whole.as_str()),
+        ] {
+            let mut text = whole.clone();
+            let mut calls: Vec<ToolCall> = made.into_iter().collect();
+            let before = calls.len();
+            assert_eq!(
+                read_text_calls(local, &mut text, &mut calls, &names()),
+                found
+            );
+            assert_eq!(text, left);
+            assert_eq!(calls.len(), before + usize::from(found));
+        }
     }
 
     #[test]
@@ -416,6 +516,42 @@ and that is all it said."
         let value: Value = serde_json::from_str(&fixed.function.arguments).unwrap();
         assert_eq!(value["a"], serde_json::json!([1, 2]));
         assert_eq!(value["b"], "x,}");
+    }
+
+    #[test]
+    fn unescaped_backslashes_are_read_as_themselves() {
+        let path = r#"{"path": "D:\Git Repositories\a.rs"}"#;
+        let fixed = vet(call("read_file", path)).function.arguments;
+        let value: Value = serde_json::from_str(&fixed).unwrap();
+        assert_eq!(value["path"], r"D:\Git Repositories\a.rs");
+        // One that may be an escape as well is not guessed at.
+        for escape in ["n", "t", "r", "b", "f"] {
+            let raw = format!(r#"{{"command": "echo D:\Git\{escape}ew"}}"#);
+            assert_eq!(vet(call("run_command", &raw)).function.arguments, raw);
+            let wrapped = vet_as_json(call("run_command", &raw)).function.arguments;
+            assert!(unreadable(&wrapped), "{wrapped}");
+        }
+        // Together with a fence and a trailing comma.
+        let all = "```json\n{\"path\": \"D:\\Git\", }\n```";
+        let fixed = vet(call("read_file", all)).function.arguments;
+        let value: Value = serde_json::from_str(&fixed).unwrap();
+        assert_eq!(value["path"], r"D:\Git");
+    }
+
+    #[test]
+    fn arguments_no_repair_reads_are_wrapped_for_ratio_and_known_again() {
+        let raw = "{path: a.rs";
+        let wrapped = vet_as_json(call("read_file", raw)).function.arguments;
+        let value: Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(value[UNREADABLE], raw);
+        assert!(unreadable(&wrapped) && unreadable(raw));
+        for readable in ["", "{}", r#"{"path": "a"}"#, "[1]"] {
+            assert!(!unreadable(readable), "{readable}");
+        }
+        assert_eq!(vet_as_json(call("list_dir", " ")).function.arguments, "{}");
+        // Repaired arguments are not wrapped.
+        let fixed = vet_as_json(call("read_file", r#"{"path": "a",}"#));
+        assert_eq!(fixed.function.arguments, r#"{"path":"a"}"#);
     }
 
     #[test]

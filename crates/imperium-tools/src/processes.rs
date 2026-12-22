@@ -659,6 +659,7 @@ impl Processes {
     /// Starts `command` in the background under the workspace's tier and returns its id.
     pub fn start(&self, workspace: &Workspace, command: &str) -> Result<String, ToolError> {
         crate::sandbox::check_commands(workspace)?;
+        crate::control_text::check_command(workspace, command)?;
         if workspace.runtime().is_some() {
             return Err(ToolError::Invalid(
                 "a background command in a remote runtime starts with start_remote".into(),
@@ -835,6 +836,7 @@ impl Processes {
         command: &str,
     ) -> Result<String, ToolError> {
         workspace.check_host_processes()?;
+        crate::control_text::check_command(workspace, command)?;
         let remote = workspace
             .remote_folders()
             .ok_or_else(|| ToolError::Io("not a remote workspace".into()))?;
