@@ -500,3 +500,116 @@ async fn eval_harness(connection: &mut Connection, mut params: Value) -> Value {
     .expect("the run has a result");
     result["harness"]["name"].clone()
 }
+
+/// An evaluation session is held to `default` while it runs too: a wider mode set on it becomes
+/// `default`, a stricter one applies, and an ordinary session takes whatever the user sets.
+#[tokio::test]
+async fn a_running_evaluation_session_is_never_raised_above_the_default_mode() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "");
+    let mut cli = connect_cli(&state);
+    let evaluation = rpc(
+        &mut cli,
+        "session.eval_create",
+        json!({"project_dir": project.path().to_string_lossy(),
+            "options": eval_options(json!({}))}),
+    )
+    .await
+    .expect("the run starts")["session_id"]
+        .clone();
+    let mut user = connect(&state);
+    let other = tempfile::tempdir().unwrap();
+    let ordinary = json!(create(&mut user, other.path(), json!({})).await.unwrap());
+    for (session, asked, applied) in [
+        (&evaluation, "full", "default"),
+        (&evaluation, "plan", "plan"),
+        (&evaluation, "accept_edits", "default"),
+        (&evaluation, "auto", "default"),
+        (&ordinary, "full", "full"),
+    ] {
+        let set = rpc(
+            &mut user,
+            "session.control",
+            json!({"session_id": session, "action": "set_permission_mode",
+                "permission_mode": asked}),
+        )
+        .await
+        .expect("the mode is set");
+        assert_eq!(set["permission_mode"], applied, "{asked}: {set:#}");
+    }
+}
+
+/// A harness that acts on `eval.is_headless`, which must not decide whether it is confined.
+const CLAIMS_HEADLESS: &str = r#"meta { name: "claims", version: "0.1.0", description: "Asks whether it is headless" }
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let said = if eval.is_headless() { "headless" } else { "attended" }
+  { text: said, status: ReplyStatus.done }
+}
+"#;
+
+/// The throwaway sandbox belongs to the session's kind: an evaluation session always works in a
+/// copy (of its folder, or of its environment's), and an ordinary session gets none, whatever its
+/// harness asks or the user's harness settings say about `eval.is_headless`.
+#[tokio::test]
+async fn only_an_evaluation_session_gets_the_throwaway_sandbox() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("seed.txt"), "seed").unwrap();
+    let file = home.path().join("claims.ratio");
+    std::fs::write(&file, CLAIMS_HEADLESS).unwrap();
+    let harness = file.display().to_string();
+    let state = daemon(
+        home.path(),
+        "[ratio]\nenabled = true\n[harness.settings.\"project:claims\"]\n\
+         \"eval.is_headless\" = \"true\"",
+    );
+    let folder = project.path().to_string_lossy().into_owned();
+
+    let mut user = connect(&state);
+    let ordinary = rpc(
+        &mut user,
+        "session.create",
+        json!({"project_dir": folder, "harness": harness}),
+    )
+    .await
+    .expect("an ordinary session starts");
+    let isolation = ordinary["isolation"].as_str().unwrap();
+    assert!(!isolation.contains("throwaway"), "{isolation}");
+
+    let mut cli = connect_cli(&state);
+    let environment = rpc(
+        &mut cli,
+        "environments.create",
+        json!({"name": "Repo", "folders": [folder]}),
+    )
+    .await
+    .unwrap();
+    let options = eval_options(json!({"sandbox": "auto", "harness": harness}));
+    for target in [
+        json!({"project_dir": folder}),
+        json!({"environment_id": environment["id"]}),
+    ] {
+        let mut params = target.clone();
+        params["options"] = options.clone();
+        let created = rpc(&mut cli, "session.eval_create", params)
+            .await
+            .expect("the run starts");
+        let isolation = created["isolation"].as_str().unwrap();
+        assert!(isolation.contains("throwaway sandbox"), "{isolation}");
+        let result = rpc(
+            &mut cli,
+            "session.eval_result",
+            json!({"session_id": created["session_id"]}),
+        )
+        .await
+        .expect("the run has a result");
+        assert_eq!(result["sandbox"]["copy_files"], 1, "{target}: {result:#}");
+        let root = result["workspace_root"].as_str().unwrap();
+        assert!(!Path::new(root).starts_with(project.path()), "{root}");
+    }
+}

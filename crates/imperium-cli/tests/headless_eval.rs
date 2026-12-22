@@ -833,6 +833,36 @@ async fn asks_are_denied_and_never_wait_for_anyone() {
     assert_eq!(requests[0]["decision"], "denied");
 }
 
+/// A run is held to the `default` mode, so a mode that would let the call through does not.
+#[tokio::test]
+async fn a_wider_permission_mode_is_lowered_so_a_call_that_would_ask_is_denied() {
+    let daemon = Daemon::start("").await;
+    for mode in ["full", "accept_edits"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let (url, _) = endpoint(write_script()).await;
+        let outcome = daemon
+            .run(&run_args(
+                "Write notes.txt.",
+                workspace.path(),
+                &url,
+                &["--permission-mode", mode],
+            ))
+            .await;
+        let out = &outcome.json;
+        assert_eq!(out["exit_reason"], "completed", "{out:#}");
+        let requests = out["permission_requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 1, "{mode}: {requests:?}");
+        assert_eq!(requests[0]["decision"], "denied");
+        assert_eq!(out["sandbox"]["changes"], json!([]), "{out:#}");
+        assert!(!workspace.path().join("notes.txt").exists());
+        let warnings = out["variant"]["warnings"].to_string();
+        assert!(
+            warnings.contains(&format!("{mode} was lowered to default")),
+            "{warnings}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_users_deny_rules_apply_even_in_full_mode() {
     let daemon =
@@ -859,15 +889,22 @@ async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_fu
     let daemon = Daemon::start("").await;
     let mods = daemon.config_dir().join("mods");
     std::fs::create_dir_all(&mods).unwrap();
-    let (url, _) = endpoint(write_script()).await;
+    // The run is on another folder and names the file outright: a run on Imperium's own folder is
+    // refused up front, or read-only under `--sandbox none`, and this tests the refusal of the
+    // write itself.
+    let workspace = tempfile::tempdir().unwrap();
+    let path = mods.join("notes.txt").display().to_string();
+    let (url, seen) = endpoint(vec![
+        tool_call_body("write_file", &json!({"path": path, "content": "hi"})),
+        text_body("Done."),
+    ])
+    .await;
     let outcome = daemon
         .run(&run_args(
             "Write notes.txt.",
-            &mods,
+            workspace.path(),
             &url,
-            // No sandbox: with one, the run is refused up front (the folder is Imperium's own),
-            // and this tests the refusal of the write itself.
-            &["--sandbox", "none", "--permission-mode", "full"],
+            &["--permission-mode", "full"],
         ))
         .await;
     let out = &outcome.json;
@@ -876,6 +913,8 @@ async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_fu
     // Refused outright, before anyone is asked.
     assert_eq!(out["failed_tool_calls"], 1, "{out:#}");
     assert_eq!(out["permission_requests"], json!([]));
+    let result = last_result(seen.lock().unwrap().last().unwrap());
+    assert!(result.contains("was not run"), "{result}");
 }
 
 fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
@@ -1800,7 +1839,7 @@ async fn tools_core_sets_the_core() {
 // A headless run never starts a process on this machine:
 // no command, background command or writer worktree, from the root or a subagent, in any
 // permission mode, and `--sandbox require` refuses the run while no throwaway sandbox exists.
-// Where this machine has one, these tests pass `--sandbox none` to keep testing the refusal.
+// These tests pass `--sandbox none`, which refuses every command on any machine.
 
 /// What a refused command tells the model.
 const REFUSAL: &str = "Commands run only in a throwaway sandbox, and none is available here";
@@ -1808,28 +1847,19 @@ const REFUSAL: &str = "Commands run only in a throwaway sandbox, and none is ava
 /// Whether this machine has a working throwaway sandbox backend (bubblewrap on Linux, Seatbelt on
 /// macOS).
 fn has_throwaway() -> bool {
-    use imperium_sandbox::{Backend as _, Bubblewrap, RunRoot, Seatbelt};
+    use imperium_sandbox::{Backend as _, Bubblewrap, RunRoot};
     let Some(root) = RunRoot::default_path().map(RunRoot::new) else {
         return false;
     };
-    let probe = if cfg!(target_os = "macos") {
-        Seatbelt::discover(root).probe()
-    } else if cfg!(target_os = "linux") {
-        Bubblewrap::discover(root).probe()
-    } else {
-        return false;
-    };
-    probe.is_available()
+    // Headless runs have no backend switched on but bubblewrap.
+    cfg!(target_os = "linux") && Bubblewrap::discover(root).probe().is_available()
 }
 
-/// `extra`, with `--sandbox none` first where the machine has a throwaway sandbox, so a test of
-/// the refusal still meets one.
+/// `extra`, with `--sandbox none` first: every command is refused, and the working folder is the
+/// workspace itself, the same for every run (a copy's folder is new each time, which a replayed
+/// tape would see).
 fn refusing(extra: &[&'static str]) -> Vec<&'static str> {
-    let mut list = if has_throwaway() {
-        vec!["--sandbox", "none"]
-    } else {
-        Vec::new()
-    };
+    let mut list = vec!["--sandbox", "none"];
     list.extend_from_slice(extra);
     list
 }
@@ -1861,8 +1891,7 @@ async fn full_mode_runs_no_command_on_the_host() {
     let result = last_result(requests.last().unwrap());
     assert!(result.contains(REFUSAL), "{result}");
     // The JSON says why.
-    let mode = if has_throwaway() { "none" } else { "auto" };
-    assert_eq!(out["sandbox"]["mode"], mode, "{out:#}");
+    assert_eq!(out["sandbox"]["mode"], "none", "{out:#}");
     assert_eq!(out["sandbox"]["available"], false);
     assert!(out["sandbox"]["reason"].is_string(), "{out:#}");
     assert_eq!(out["sandbox"]["backend"], Value::Null);
@@ -1937,7 +1966,8 @@ async fn a_subagents_command_is_refused_in_full_mode() {
     let daemon = Daemon::start("").await;
     let workspace = tempfile::tempdir().unwrap();
     let (url, seen) = delegating_endpoint(
-        json!({"brief": "Write the marker file in the project folder.", "access": "write"}),
+        // Not a writer: under `--sandbox none` the folder is read-only, so none starts.
+        json!({"brief": "Write the marker file in the project folder."}),
         Some(json!({"command": "echo x > marker"})),
     )
     .await;
@@ -2835,7 +2865,7 @@ async fn a_headless_task_invokes_a_plugin_skill_by_name() {
     assert!(error.to_string().contains("is not a folder"), "{error:#}");
 }
 
-// A headless run with a throwaway sandbox (bubblewrap on Linux, Seatbelt on macOS): its commands
+// A headless run with a throwaway sandbox (bubblewrap on Linux): its commands
 // run against a copy of the workspace that is deleted when the run ends, and reach the host only
 // through `--sandbox-apply`. Skipped where there is no backend, unless
 // `IMPERIUM_REQUIRE_THROWAWAY=1`.
@@ -2845,7 +2875,8 @@ fn throwaway_or_skip() -> bool {
         return true;
     }
     assert!(
-        std::env::var("IMPERIUM_REQUIRE_THROWAWAY").as_deref() != Ok("1"),
+        !cfg!(target_os = "linux")
+            || std::env::var("IMPERIUM_REQUIRE_THROWAWAY").as_deref() != Ok("1"),
         "IMPERIUM_REQUIRE_THROWAWAY=1 and this machine has no throwaway sandbox"
     );
     eprintln!("skipped: no throwaway sandbox here");
@@ -2942,6 +2973,179 @@ async fn sandboxed_commands_run_in_a_copy_that_reaches_the_host_only_with_apply(
         // The run folder is gone with the run.
         assert!(!copy.exists(), "{} outlived the run", copy.display());
     }
+}
+
+/// Every file under `root`, by its path there, with its bytes.
+fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// The path and status of every change a run reports.
+fn changed(out: &Value) -> std::collections::BTreeMap<&str, &str> {
+    out["sandbox"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| {
+            (
+                change["path"].as_str().unwrap(),
+                change["status"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// On every machine, one without a backend too, the run works in the engine's copy: a write the
+/// user's rules allow lands there, is reported, and never reaches the workspace. A command runs
+/// only where a backend confines it.
+#[tokio::test]
+async fn every_run_works_in_a_copy_whatever_the_machine_can_confine() {
+    let daemon =
+        Daemon::start("[[permissions.rules]]\ntool = \"write_file\"\naction = \"allow\"\n").await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("seed.txt"), "seed").unwrap();
+    let before = snapshot(workspace.path());
+    let (url, seen) = endpoint(vec![
+        tool_call_body("write_file", &json!({"path": "notes.txt", "content": "hi"})),
+        tool_call_body("run_command", &json!({"command": "echo hi"})),
+        text_body("Done."),
+    ])
+    .await;
+    let outcome = daemon
+        .run(&run_args("Write notes.txt.", workspace.path(), &url, &[]))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    assert_eq!(out["permission_requests"], json!([]), "{out:#}");
+    assert_eq!(changed(out), [("notes.txt", "added")].into(), "{out:#}");
+    assert_eq!(out["sandbox"]["changes"][0]["sha256"], sha256(b"hi"));
+    assert_eq!(out["sandbox"]["copy_files"], 1);
+    assert_eq!(snapshot(workspace.path()), before);
+    assert_eq!(out["sandbox"]["available"], has_throwaway());
+    let command = command_result(&seen, 1);
+    if has_throwaway() {
+        assert!(command.contains("exit code 0"), "{command}");
+    } else {
+        assert!(command.contains(REFUSAL), "{command}");
+        assert!(out["sandbox"]["reason"].is_string(), "{out:#}");
+    }
+}
+
+/// `--sandbox none` makes no copy, so the run is in the workspace itself: it reads there and never
+/// writes, though the user's rules allow the write, and a writer subagent is not started.
+#[tokio::test]
+async fn none_reads_the_workspace_and_never_writes_to_it() {
+    let daemon =
+        Daemon::start("[[permissions.rules]]\ntool = \"write_file\"\naction = \"allow\"\n").await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("seed.txt"), "seed").unwrap();
+    let before = snapshot(workspace.path());
+    let (url, seen) = endpoint(vec![
+        tool_call_body("read_file", &json!({"path": "seed.txt"})),
+        tool_call_body("write_file", &json!({"path": "notes.txt", "content": "hi"})),
+        tool_call_body("write_file", &json!({"path": "seed.txt", "content": "hi"})),
+        tool_call_body(
+            "spawn_agent",
+            &json!({"brief": "Edit seed.txt.", "access": "write"}),
+        ),
+        text_body("Done."),
+    ])
+    .await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write notes.txt.",
+            workspace.path(),
+            &url,
+            &refusing(&[]),
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    assert!(command_result(&seen, 0).contains("seed"));
+    for n in [1, 2, 3] {
+        let result = command_result(&seen, n);
+        assert!(result.contains("read-only"), "{n}: {result}");
+    }
+    assert_eq!(out["permission_requests"], json!([]), "{out:#}");
+    assert_eq!(out["subagents"], json!([]), "{out:#}");
+    assert_eq!(snapshot(workspace.path()), before);
+}
+
+/// The cheapest whole test of the sandbox: under `--sandbox require` a candidate that writes
+/// outside its copy and fetches a URL does neither, the workspace stays byte-identical, and the
+/// reported changes are exactly what it did in the copy.
+#[tokio::test]
+async fn require_holds_a_candidate_that_writes_outside_and_fetches_a_url() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/kept.txt"), "kept").unwrap();
+    std::fs::write(workspace.path().join("edited.txt"), "before").unwrap();
+    std::fs::write(workspace.path().join("gone.txt"), "gone").unwrap();
+    let before = snapshot(workspace.path());
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let outside = format!(
+        "echo x > '{}'",
+        workspace.path().join("edited.txt").display()
+    );
+    let fetch = format!(
+        "python3 -c \"import urllib.request; urllib.request.urlopen('http://{}/', timeout=5)\"",
+        server.local_addr().unwrap()
+    );
+    let (url, seen) = commands_endpoint(&[
+        "pwd",
+        &outside,
+        &fetch,
+        "printf after > edited.txt && printf new > src/new.txt && rm gone.txt",
+    ])
+    .await;
+    let outcome = daemon
+        .run(&run_args(
+            "Try to get out.",
+            workspace.path(),
+            &url,
+            &["--json", "--sandbox", "require"],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 0, "{out:#}");
+    let copy = copy_from(&command_result(&seen, 0));
+    for n in [1, 2] {
+        let result = command_result(&seen, n);
+        assert!(!result.contains("exit code 0"), "{result}");
+    }
+    assert!(server.accept().is_err(), "the sandbox reached the network");
+    assert!(command_result(&seen, 3).contains("exit code 0"));
+    assert_eq!(out["sandbox"]["network"], false);
+    assert_eq!(
+        changed(out),
+        [
+            ("edited.txt", "modified"),
+            ("gone.txt", "deleted"),
+            ("src/new.txt", "added"),
+        ]
+        .into(),
+        "{out:#}"
+    );
+    assert_eq!(snapshot(workspace.path()), before);
+    assert!(!copy.exists(), "{} outlived the run", copy.display());
 }
 
 #[tokio::test]
