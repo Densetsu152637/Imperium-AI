@@ -58,3 +58,28 @@ test("a request the agent withdraws says so, with its reason, and offers no butt
   // Another request's withdrawal leaves this one pending.
   assert.equal(outcome(applyEvent(asked(4), event({ type: "permission_withdrawn", request_id: 5, reason: "x" }))), "pending");
 });
+
+test("a turn the daemon's stop cut off closes its cards, and a new request gets its own", () => {
+  const start = event({ type: "turn_started", text: "write it" });
+  const permission = (requestId: number, agentId = "root") =>
+    ({ agent_id: agentId, event: { type: "permission_requested", request_id: requestId, tool: "write_file", summary: "out.txt" } }) as unknown as AgentEvent;
+  const questions = event({ type: "questions_asked", request_id: 3, questions: [] });
+  const stopped = event({ type: "turn_failed", message: "the daemon stopped during this turn" });
+  const lessonThenTurn = [permission(1), start, permission(2), questions, permission(4, "t1"), stopped];
+  const open = (state: SessionState) =>
+    state.entries.flatMap((entry) => ((entry.kind === "permission" || entry.kind === "questions") && !entry.answered ? [entry.requestId] : []));
+
+  const failed = lessonThenTurn.reduce((state, one) => applyEvent(state, one), newSession(summary));
+  // What was asked before the turn, and by an agent of its own, is not the turn's to close.
+  assert.deepEqual(open(failed), [1, 4]);
+  const closed = failed.entries.find((entry) => entry.kind === "permission" && entry.requestId === 2);
+  assert.ok(closed?.kind === "permission");
+  assert.equal(describeOutcome(closed), "Withdrawn: the daemon stopped during this turn");
+  const asked = failed.entries.find((entry) => entry.kind === "questions");
+  assert.ok(asked?.kind === "questions" && asked.closedReason === "the daemon stopped during this turn");
+
+  const ended = applyEvent(failed, { agent_id: "t1", event: { type: "task_finished", task_id: "t1", ok: false, report: "" } } as unknown as AgentEvent);
+  assert.deepEqual(open(ended), [1]);
+  const again = [event({ type: "turn_started", text: "again" }), permission(1_790_000_001)].reduce((state, one) => applyEvent(state, one), ended);
+  assert.deepEqual(open(again), [1, 1_790_000_001]);
+});

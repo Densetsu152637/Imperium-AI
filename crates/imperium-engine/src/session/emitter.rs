@@ -179,6 +179,24 @@ impl Emitter {
     }
 }
 
+/// The id the permission requests and questions of a rebuilt session start after, so a client that
+/// still shows one from before never has an answer to it taken for a new one's: the highest id in
+/// `history`, or the time in seconds when that is higher. The journal is only ever added to, but a
+/// line it could not write or that cannot be read again is missing from it; a run asks far less
+/// than once a second, so the time is above every id of the runs before.
+pub(super) fn requests_before(history: &[AgentEvent]) -> u64 {
+    history
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::PermissionRequested { request_id, .. }
+            | SessionEvent::QuestionsAsked { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .max(imperium_api::time::unix_ms() / 1000)
+}
+
 /// Pending permission requests from any agent, answered by the user through the session.
 #[derive(Default)]
 pub(crate) struct PermissionBroker {
@@ -216,6 +234,14 @@ pub(crate) enum Resolved {
 }
 
 impl PermissionBroker {
+    /// A broker whose first request has the id after `id`.
+    pub(super) fn starting_after(id: u64) -> Self {
+        Self {
+            next_id: AtomicU64::new(id),
+            ..Self::default()
+        }
+    }
+
     /// Registers a request; the receiver resolves with the user's answer.
     pub(crate) fn request(&self) -> (u64, oneshot::Receiver<Reply>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -292,6 +318,14 @@ pub(crate) struct QuestionBroker {
 }
 
 impl QuestionBroker {
+    /// A broker whose first batch has the id after `id`.
+    pub(super) fn starting_after(id: u64) -> Self {
+        Self {
+            next_id: AtomicU64::new(id),
+            ..Self::default()
+        }
+    }
+
     /// Registers a batch; the receiver resolves with the answers, or errors when nobody can
     /// answer any more.
     pub(crate) fn request(&self) -> (u64, oneshot::Receiver<Vec<String>>) {
