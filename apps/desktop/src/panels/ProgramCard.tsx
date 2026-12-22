@@ -32,6 +32,11 @@ export function ProgramCard({ program, calls }: { program: ToolEntry; calls: Too
         </span>
         <span className="tool-name">{program.tool}</span>
         <span className="tool-summary">{view.heading}</span>
+        {program.ok === false && (
+          <span className="tool-failure" aria-hidden="true">
+            Failed
+          </span>
+        )}
       </summary>
       {open && (
         <div className="tool-body">
