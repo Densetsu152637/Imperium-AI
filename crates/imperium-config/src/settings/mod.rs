@@ -498,18 +498,20 @@ impl Settings {
         }
         if !matches!(
             self.web.search.as_str(),
-            "none" | "searxng" | "brave" | "tavily" | "kagi" | "exa"
+            "none" | "local" | "searxng" | "brave" | "tavily" | "kagi" | "exa"
         ) {
-            return Err("web.search must be none, searxng, brave, tavily, kagi, or exa".into());
+            return Err(
+                "web.search must be none, local, searxng, brave, tavily, kagi, or exa".into(),
+            );
         }
         if let Some(name) = self.web.search_fallback.iter().find(|name| {
             !matches!(
                 name.as_str(),
-                "searxng" | "brave" | "tavily" | "kagi" | "exa"
+                "local" | "searxng" | "brave" | "tavily" | "kagi" | "exa"
             )
         }) {
             return Err(format!(
-                "web.search_fallback has {name:?}; each entry must be searxng, brave, tavily, kagi, or exa"
+                "web.search_fallback has {name:?}; each entry must be local, searxng, brave, tavily, kagi, or exa"
             ));
         }
         if self.web.cache_ttl_s > 30 * 24 * 3600 {

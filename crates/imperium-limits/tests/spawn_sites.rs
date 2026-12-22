@@ -57,6 +57,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         MODELS,
     ),
+    ("crates/imperium-core/src/local_search.rs", 3, BUILDS),
     ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
     (
         "crates/imperium-core/src/rpc/caller_key_tests.rs",

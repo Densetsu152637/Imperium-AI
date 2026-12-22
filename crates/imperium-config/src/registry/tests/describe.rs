@@ -87,7 +87,7 @@ fn describe_lists_known_keys_with_defaults_and_sources() {
     assert_eq!(search.source.kind(), "user");
     assert_eq!(
         search.def.options,
-        ["none", "searxng", "brave", "tavily", "kagi", "exa"]
+        ["none", "local", "searxng", "brave", "tavily", "kagi", "exa"]
     );
 
     let key = get("web.api_key");

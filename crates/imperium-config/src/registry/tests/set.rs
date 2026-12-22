@@ -45,6 +45,30 @@ fn set_writes_the_user_file_and_keeps_comments_and_unknown_keys() {
 }
 
 #[test]
+fn local_is_a_search_provider_and_a_fallback_and_not_the_default() {
+    let (_home, paths) = home();
+    let web = |paths: &Paths| {
+        load(paths, None, owned(&[]))
+            .unwrap()
+            .settings()
+            .unwrap()
+            .web
+    };
+    assert_eq!(web(&paths).search, "none");
+    set_user_setting(&paths, "web.search", &Json::from("local"), []).unwrap();
+    set_user_setting(
+        &paths,
+        "web.search_fallback",
+        &Json::from(vec!["local"]),
+        [],
+    )
+    .unwrap();
+    let saved = web(&paths);
+    assert_eq!(saved.search, "local");
+    assert_eq!(saved.search_fallback, ["local"]);
+}
+
+#[test]
 fn search_fallbacks_and_provider_keys_are_settings_and_keys_are_secret_names() {
     let (_home, paths) = home();
     let web = |paths: &Paths| {

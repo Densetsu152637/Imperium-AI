@@ -39,6 +39,7 @@ pub mod limits;
 mod llama_runtime;
 mod load;
 mod local;
+mod local_search;
 mod marketplaces;
 mod mcp;
 mod merge;

@@ -31,7 +31,7 @@ impl Default for PetSettings {
 pub struct WebSettings {
     /// Offer `web_fetch` and `web_search` to agents.
     pub enabled: bool,
-    /// `none`, `searxng`, `brave`, `tavily`, `kagi`, or `exa`.
+    /// `none`, `local` (SearXNG run by the daemon), `searxng`, `brave`, `tavily`, `kagi`, or `exa`.
     pub search: String,
     /// A SearXNG instance with the JSON format enabled.
     pub searxng_url: String,
@@ -39,7 +39,7 @@ pub struct WebSettings {
     /// below wins over it.
     pub api_key: Option<SecretRef>,
     /// Providers tried in this order after `search` when it is blocked, fails or finds
-    /// nothing: names from `searxng`, `brave`, `tavily`, `kagi`, `exa`. Empty: no fallback.
+    /// nothing: names from `local`, `searxng`, `brave`, `tavily`, `kagi`, `exa`. Empty: no fallback.
     pub search_fallback: Vec<String>,
     /// Brave Search API key, from the keychain.
     pub brave_key: Option<SecretRef>,
