@@ -203,8 +203,15 @@ impl Document {
             .filter_map(|line| line.trim_start_matches([' ', '\t', '-']).split_once(':'))
             .filter(|(name, _)| policy::key(name) == Some(policy::SHARE));
         let (share, confidence) = policy::read(fields.chain(indented));
+        // `confidence: inferred; share: local-only`, as `Memory.md` has them, is one field here,
+        // and a save that rewrites it would take the mark off.
+        let in_confidence = self
+            .blocks
+            .iter()
+            .filter(|block| block.key.as_deref() == Some(policy::CONFIDENCE))
+            .any(|block| environment::says_local_only(&block.raw));
         // A mark may be among the fields that cannot be read.
-        let share = if self.unclosed {
+        let share = if self.unclosed || in_confidence {
             Share::LocalOnly
         } else {
             share
@@ -989,6 +996,8 @@ mod tests {
             ("model: \"x: y\"\n", " share: local-only # mine\n"),
             ("  - js\n", "  - share: local-only\n"),
             ("---\n# kept by hand\n", "  share: local-only\n"),
+            // Not indented, but on the line of a key a save rewrites.
+            ("name: tools\n", "confidence: inferred; share: local-only\n"),
         ] {
             let text = FOREIGN.replacen(above, &format!("{above}{mark}"), 1);
             assert_ne!(text, FOREIGN);

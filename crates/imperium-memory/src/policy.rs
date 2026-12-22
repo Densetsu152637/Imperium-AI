@@ -12,8 +12,8 @@
 //!
 //! Both are optional, and an entry without them is as it was before they existed. A value nobody
 //! defined reads as the careful one: `share` as local-only, `confidence` as inferred. A mark
-//! written in another place (a later comment of the section, an indented front matter key) can
-//! only make an entry more careful, never less.
+//! written in another place (any other comment of the section, one on its heading line too, or an
+//! indented front matter key) can only make an entry more careful, never less.
 
 use crate::Entry;
 

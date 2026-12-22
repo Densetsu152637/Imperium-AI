@@ -426,6 +426,8 @@ pub struct Section {
 
 /// A section as the file holds it, cut into its lines: joined, they are the section again.
 struct Parts<'a> {
+    /// All of it.
+    unit: &'a str,
     heading: &'a str,
     /// The description and type line; empty when there is none.
     meta: &'a str,
@@ -452,6 +454,7 @@ fn parts(unit: &str) -> Option<Parts<'_>> {
         .sum();
     let (policy, body) = rest.split_at(marks);
     Some(Parts {
+        unit,
         heading,
         meta,
         policy,
@@ -460,6 +463,20 @@ fn parts(unit: &str) -> Option<Parts<'_>> {
 }
 
 impl Parts<'_> {
+    /// The section's name: the heading without the comments after it, so that a mark there does
+    /// not make it another section, which a save of the name would pass by.
+    fn name(&self) -> &str {
+        let mut name = self.heading["## ".len()..].trim();
+        while let Some((before, _)) = name
+            .strip_suffix("-->")
+            .and_then(|open| open.rsplit_once("<!--"))
+            .filter(|(before, _)| !before.trim().is_empty())
+        {
+            name = before.trim_end();
+        }
+        name
+    }
+
     fn section(&self) -> Section {
         let (description, kind) = meta_line(self.meta).unwrap_or_default();
         let (kind, private) = match kind.strip_suffix(PRIVATE) {
@@ -470,10 +487,16 @@ impl Parts<'_> {
         // says only adds to the marks: of a repeated field the careful value counts, which makes
         // `share: default` or `confidence: confirmed` there say nothing.
         let mut fields = marks_fields(self.policy);
-        fields.extend(comment_fields(self.body));
+        fields.extend(comment_fields(self.unit));
         let (share, confidence) = read_marks(&fields);
+        // Nor does it matter what stands before the mark in its comment.
+        let share = if comments(self.unit).any(says_local_only) {
+            Share::LocalOnly
+        } else {
+            share
+        };
         Section {
-            name: self.heading["## ".len()..].trim().to_string(),
+            name: self.name().to_string(),
             description,
             kind,
             private,
@@ -513,16 +536,41 @@ fn marks_fields(marks: &str) -> Vec<&str> {
     marks.lines().filter_map(policy_fields).flatten().collect()
 }
 
-/// What stands in the comments anywhere in `body`, cut into fields as a marks line is, each line
-/// of a longer comment by itself. A comment that never closes goes on to the end.
-fn comment_fields(body: &str) -> impl Iterator<Item = &str> {
-    body.split("<!--")
+/// What stands in each comment of `text`. A comment that never closes goes on to the end.
+fn comments(text: &str) -> impl Iterator<Item = &str> {
+    text.split("<!--")
         .skip(1)
         .filter_map(|after| after.split("-->").next())
+}
+
+/// What stands in the comments anywhere in `text`, cut into fields as a marks line is, each line
+/// of a longer comment by itself.
+fn comment_fields(text: &str) -> impl Iterator<Item = &str> {
+    comments(text)
         .flat_map(str::lines)
         .flat_map(fields)
         // `<!--- ... --->`, and a list in a comment.
         .map(|field| field.trim_matches(|c: char| c == '-' || c.is_whitespace()))
+}
+
+/// Whether the word `share` and a `:` stand anywhere in `text` with a value that is not a plain
+/// `default`, whatever comes before them. For places where a mark can only keep an entry on the
+/// machine: it takes a sentence such as "please share: the file" for a mark too.
+pub(crate) fn says_local_only(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.match_indices(policy::SHARE).any(|(at, word)| {
+        let in_longer_word = text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let after = text[at + word.len()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '*'));
+        let Some(value) = after.strip_prefix(':').filter(|_| !in_longer_word) else {
+            return false;
+        };
+        let line = value.lines().next().unwrap_or_default();
+        let field = line.split(';').next().unwrap_or_default();
+        let value = comma_fields(field).first().copied().unwrap_or_default();
+        let value = value.trim_matches(|c: char| c == '-' || c.is_whitespace());
+        Share::parse(value) == Share::LocalOnly
+    })
 }
 
 /// The fields of the one line `text`, without the space around them.
@@ -782,10 +830,9 @@ pub(crate) fn upsert_section(text: &str, name: &str, section: &str) -> (String, 
 
 /// Where the section `name` is in `text`, heading to the next section; the first one of that name.
 fn span_of(text: &str, name: &str) -> Option<Range<usize>> {
-    spans(text).into_iter().find(|span| {
-        parts(&text[span.clone()])
-            .is_some_and(|parts| parts.heading["## ".len()..].trim_end() == name)
-    })
+    spans(text)
+        .into_iter()
+        .find(|span| parts(&text[span.clone()]).is_some_and(|parts| parts.name() == name))
 }
 
 /// Where the preamble (which may be empty) and each `## ` section are in `text`: in order, and
@@ -1286,6 +1333,12 @@ mod tests {
             "_d (project)_\n<!--\nowner: sam\n- share: local-only\n-->\n",
             "_d (project)_\n<!--- share: local-only --->\n",
             "_d (project)_\n\n<!-- Share: no -->\n",
+            // After other words of the comment, which may be a marks line for the confidence.
+            "_d (project)_\n<!-- keep private. share: local-only -->\n",
+            "_d (project)_\n\n<!-- keep private, \"Share\" : local-only -->\n",
+            "_d (project)_\n<!-- confidence: inferred | share: local-only -->\n",
+            "_d (project)_\n<!-- confidence: inferred. share:\nlocal-only -->\n",
+            "_d <!-- share: local-only --> (project)_\n",
         ] {
             let (_dir, memory) = memory();
             let entry = || entries(&memory.read()).remove(0);
@@ -1305,6 +1358,55 @@ mod tests {
                 assert_eq!(entry().confidence, Confidence::Confirmed, "{head}");
                 assert_eq!(entry().body, "Ask first.", "{head}");
             }
+        }
+    }
+
+    #[test]
+    fn a_mark_on_the_heading_line_keeps_the_entry_on_the_machine() {
+        for heading in [
+            "## a <!-- share: local-only -->",
+            "## a <!-- mine --> <!-- keep private. share: local-only -->",
+            "## a <!-- share -->",
+        ] {
+            let (_dir, memory) = memory();
+            let only = || {
+                let mut found = entries(&memory.read());
+                assert_eq!(found.len(), 1, "{heading}");
+                found.remove(0)
+            };
+            let text = format!("{heading}\n_d (project)_\n\nUse pnpm.\n");
+            write_atomic(&memory.file(), &text).unwrap();
+            assert_eq!(only().name, "a", "{heading}");
+            assert_eq!(only().share, Share::LocalOnly, "{heading}");
+            memory.edit("a", "pnpm", "bun").unwrap();
+            assert!(memory.read().starts_with(heading), "{}", memory.read());
+            assert_eq!(only().share, Share::LocalOnly, "{heading}");
+            // A save of the name replaces this section: it adds none beside it without the mark.
+            let replaced = memory
+                .remember_as("a", "d", "project", "Ask first.", Confidence::Confirmed)
+                .unwrap();
+            assert!(replaced, "{heading}");
+            assert_eq!(only().share, Share::LocalOnly, "{heading}");
+        }
+        let share = |text: &str| sections(text).remove(0).share;
+        assert_eq!(share("## a <!-- share: default -->\nb\n"), Share::Default);
+    }
+
+    #[test]
+    fn only_the_word_share_with_a_value_other_than_default_is_a_mark() {
+        for (comment, said) in [
+            ("keep private. share: local-only", true),
+            ("confidence: inferred | SHARE : no", true),
+            ("see 'share': local-only", true),
+            ("share: default; and share: local-only", true),
+            ("note. share:", true),
+            ("- share: default -", false),
+            ("note. share: \"default\"; reviewed", false),
+            ("note. share: default, confidence: inferred", false),
+            ("reshare: x; shared: y; file_share: z; shares: 3", false),
+            ("please share this", false),
+        ] {
+            assert_eq!(says_local_only(comment), said, "{comment}");
         }
     }
 
