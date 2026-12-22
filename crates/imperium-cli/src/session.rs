@@ -1,4 +1,6 @@
-//! `imperium session list|archive|unarchive`: the daemon's sessions, and archiving them.
+//! Daemon session commands.
+
+pub(crate) mod prepare_envelope;
 
 use imperium_protocol::methods::{
     ExportFormat, SessionControl, SessionControlParams, SessionExport, SessionExportParams,

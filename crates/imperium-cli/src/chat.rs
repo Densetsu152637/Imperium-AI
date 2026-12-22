@@ -106,6 +106,8 @@ pub fn run(
                 harness: None,
                 mode,
                 caller_key: None,
+                permission_envelope: None,
+                permission_envelope_ref: None,
                 temporary_environment: None,
                 release_on_idle: None,
             })
@@ -2152,6 +2154,7 @@ mod tests {
             worktrees: Vec::new(),
             warnings: Vec::new(),
             caller_key: None,
+            permission_envelope_id: None,
         }
     }
 

@@ -1,9 +1,11 @@
 use imperium_protocol::jsonrpc::server_features;
+use imperium_protocol::methods::SessionPrepareEnvelope;
 
 use super::pull_requests::forbidden;
 
 use super::*;
-use crate::environments::FolderGuard;
+
+mod create;
 
 impl Connection {
     /// The `sessions` methods: `None` for a method of another group.
@@ -12,15 +14,8 @@ impl Connection {
         c: &mut Dispatch<'_>,
     ) -> Option<Result<Value, ErrorObject>> {
         Some(match c.method {
-            SessionCreate::NAME => call::<SessionCreate>(c.params.take(), |params| {
-                let (result, events) = self.create_session(params)?;
-                self.created_sessions.insert(result.session_id.clone());
-                *c.subscription = Some(Subscription {
-                    session_id: result.session_id.clone(),
-                    events,
-                });
-                Ok(result)
-            }),
+            SessionCreate::NAME => self.dispatch_create_session(c),
+            SessionPrepareEnvelope::NAME => self.dispatch_prepare_envelope(c),
             SessionEvalCreate::NAME => call::<SessionEvalCreate>(c.params.take(), |params| {
                 let (result, events) = self.create_eval_session(params)?;
                 self.eval_sessions.add(&self.state, &result.session_id);
@@ -828,200 +823,7 @@ impl Connection {
                 worktrees: summary.worktrees,
                 warnings: Vec::new(),
                 caller_key: None,
-            },
-            events,
-        ))
-    }
-
-    pub(super) fn create_session(
-        &self,
-        params: SessionCreateParams,
-    ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
-        // A plain session starts in the configured mode, under the user's rules, and every
-        // answer in it is the user's own, so anyone may start one. A session in an environment
-        // whose own permissions allow more (path grants, allow rules) is the user's own call: an
-        // agent's command starting one would run under rules wider than its own. The request
-        // itself names no permission mode or profile (unknown fields are ignored).
-        // A harness other than the native loop is the user's own choice (RatioHost D8): an
-        // agent's command, a mod's page, a paired phone or the MCP bridge cannot pick the loop
-        // a session runs. Its mode is the same choice, so it has the rule `set_mode` has.
-        if params.mode.is_some() {
-            self.user_only("select a session's mode")?;
-        }
-        if params
-            .harness
-            .as_deref()
-            .is_some_and(|spec| spec.trim() != "native")
-        {
-            self.user_only("select a session's harness")?;
-        }
-        // A bare folder becomes (or finds) an environment for it: a caller that is not the user
-        // may name only a folder the daemon would hand out to `environments.request_folder`,
-        // never a protected one (the home folder, a credential store, the daemon's own data).
-        if params.environment_id.is_none()
-            && let Some(dir) = &params.project_dir
-            && !self.is_the_user()
-            && let Some(reason) =
-                crate::environment_access::protected_folder_refusal(&self.state, dir)
-        {
-            return Err(forbidden(reason));
-        }
-        let target = match (&params.environment_id, &params.project_dir) {
-            (Some(env), _) => self.state.environments().get(env),
-            (None, Some(dir)) => self
-                .state
-                .environments()
-                .existing_for_folder(dir)
-                .ok()
-                .flatten(),
-            (None, None) => self.state.environments().get(crate::environments::HOME_ID),
-        };
-        if target
-            .as_ref()
-            .is_some_and(|env| widening_permissions(&env.permissions))
-        {
-            self.user_only_widening(
-                false,
-                "start a session in an environment whose own permissions allow more",
-            )?;
-        }
-        let model = params.model.as_deref();
-        // A model picked for the session is checked without loading it; its first turn loads it.
-        if model.is_some()
-            && let Ok(resolved) = self.state.resolve_model(model)
-        {
-            self.state
-                .check_selectable(&resolved)
-                .map_err(|error| ErrorObject::new(codes::MODEL_UNAVAILABLE, error))?;
-        }
-        // With `worktrees.mode = "per-session"`, a session in an environment with local folders
-        // starts on worktrees unless it says `worktree: false`.
-        let per_session = self.state.worktrees_per_session()
-            && params.subfolder.is_none()
-            && !params.read_only.unwrap_or(false)
-            && match &target {
-                Some(env) => !env.folders.is_empty() && !env.runtime.is_remote(),
-                None => params.project_dir.is_some(),
-            };
-        // Without a model (and no models.default) the session still starts; it waits for one.
-        let options = || SessionOptions {
-            may_wait_for_model: true,
-            worktree: params.worktree.unwrap_or(per_session),
-            worktree_required: params.worktree == Some(true),
-            worktree_branch: params.worktree_branch.clone(),
-            subfolder: params.subfolder.clone(),
-            read_only: params.read_only.unwrap_or(false),
-            harness: params.harness.clone(),
-            mode: params.mode,
-            ..SessionOptions::default()
-        };
-        // The store judges a bare folder again as it saves its environment, so a link swapped
-        // after the check above is refused too.
-        let guard = (!self.is_the_user())
-            .then(|| crate::environment_access::protected_folder_guard(&self.state));
-        let created = match (&params.environment_id, &params.project_dir) {
-            (Some(env), _) => self.state.create_in_environment(env, model, options()),
-            // A bare folder: the environment it is the working directory of, made if needed.
-            (None, Some(dir)) => match self.state.environments().for_folder_marked(
-                dir,
-                params.temporary_environment == Some(true),
-                guard.as_ref().map(|guard| guard as FolderGuard<'_>),
-            ) {
-                Ok((env, made)) => {
-                    // The environment the store returned is the one judged, not the one the
-                    // early lookup saw: a link flipped in between changes nothing here.
-                    if widening_permissions(&env.permissions)
-                        && let Err(error) = self.user_only_widening(
-                            false,
-                            "start a session in an environment whose own permissions allow more",
-                        )
-                    {
-                        if made {
-                            self.state.sweep_temporary_environment(&env.id);
-                        }
-                        return Err(error);
-                    }
-                    let created = self.state.create_in_environment(&env.id, model, options());
-                    // A temporary environment made for a session that did not start is not left.
-                    if made && created.is_err() {
-                        self.state.sweep_temporary_environment(&env.id);
-                    }
-                    self.state.announce_environments();
-                    created
-                }
-                Err(error) => Err(error.into()),
-            },
-            // No environment or project chosen: the built-in Home environment.
-            (None, None) => {
-                self.state
-                    .create_in_environment(crate::environments::HOME_ID, model, options())
-            }
-        };
-        let (session, events) = created.map_err(|error| {
-            let code = match &error {
-                CreateError::UnavailableOnServer(feature) => {
-                    return errors::unavailable_on_server(feature);
-                }
-                CreateError::Environment(crate::environments::EnvironmentError::Refused(_)) => {
-                    codes::FORBIDDEN
-                }
-                CreateError::Project(..)
-                | CreateError::Environment(_)
-                | CreateError::Runtime(_)
-                | CreateError::Worktree(_)
-                | CreateError::Harness(_) => codes::INVALID_PARAMS,
-                CreateError::Model(ModelError::NoDefault) => {
-                    return ErrorObject::new(
-                        codes::MODEL_UNAVAILABLE,
-                        "No model chosen and no default model is configured. Pick a model for \
-                         the session, or set models.default in Settings → Models.",
-                    );
-                }
-                CreateError::Model(_) => codes::MODEL_UNAVAILABLE,
-                CreateError::Start(_) => codes::INTERNAL_ERROR,
-            };
-            ErrorObject::new(code, error.to_string())
-        })?;
-        if params.release_on_idle == Some(true) {
-            self.state.claim_release(session.id(), self.release_id);
-        }
-        let summary = self.state.summary(&session);
-        // A request the settings overrule is answered, not silently dropped.
-        let mut warnings = Vec::new();
-        if params.worktree == Some(true) && self.state.worktrees_off() {
-            warnings.push(
-                "worktrees.mode is off: the session shares the environment's folders instead of \
-                 starting on a worktree"
-                    .to_string(),
-            );
-        }
-        // The creator asked for the right to answer this session's permission requests itself.
-        let caller_key = if params.caller_key == Some(true) {
-            match self.caller_key_grantable() {
-                Ok(()) => Some(self.state.mint_caller_key(session.id())),
-                Err(refused) => {
-                    warnings.push(format!(
-                        "no caller key was given, so only the user can allow this session's \
-                         permission requests ({})",
-                        refused.message
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Ok((
-            SessionCreateResult {
-                session_id: session.id().to_string(),
-                model: session.model(),
-                isolation: session.isolation().to_string(),
-                isolation_notice: summary.isolation_notice,
-                environment_id: summary.environment_id,
-                folders: summary.folders,
-                worktrees: summary.worktrees,
-                warnings,
-                caller_key,
+                permission_envelope_id: None,
             },
             events,
         ))

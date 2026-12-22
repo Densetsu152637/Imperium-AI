@@ -21,6 +21,12 @@ fn made_spill_dir(config: &SessionConfig) -> Option<std::path::PathBuf> {
 }
 
 impl Session {
+    /// Whether this session can still use its creator's explicit permission envelope.
+    pub fn has_permission_envelope(&self) -> bool {
+        self.envelope_expiry
+            .is_some_and(|expiry| imperium_api::time::unix_ms() < expiry)
+    }
+
     /// Starts the session's root agent task. Must be called from within a Tokio runtime.
     pub fn spawn(config: SessionConfig) -> std::io::Result<Self> {
         Self::spawn_with(config, SessionOptions::default())
@@ -56,6 +62,19 @@ impl Session {
         let project_dir = config.workspace.root_display();
         let isolation = config.workspace.isolation_label();
         let workspace = config.workspace.clone();
+        let permission_envelope = options
+            .permission_envelope
+            .filter(|_| !config.resume)
+            .and_then(|envelope| {
+                crate::permission_envelope::BoundEnvelope::new(
+                    envelope,
+                    &workspace,
+                    options.permission_envelope_root.as_deref(),
+                )
+            });
+        let envelope_expiry = permission_envelope
+            .as_ref()
+            .map(|envelope| envelope.expires_at_ms());
         let history = History::default();
         history.lock().extend(previous);
         let controls = Arc::new(Controls::new(config.resume_policy.clone()));
@@ -93,6 +112,7 @@ impl Session {
                 bridge: Arc::clone(&bridge),
                 replay: options.replay,
                 report_inbox: options.report_inbox,
+                permission_envelope,
                 root_agent: options.root_agent,
                 tool_edits: options.tool_edits,
                 tool_watch: options.tool_watch,
@@ -112,6 +132,7 @@ impl Session {
             effort,
             project_dir,
             isolation,
+            envelope_expiry,
             workspace,
             controls,
             emitter,

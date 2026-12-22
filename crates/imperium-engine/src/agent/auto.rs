@@ -560,7 +560,7 @@ impl Agent {
     }
 
     /// Whether the session is stopped or this agent paused: no question is raised then.
-    fn halted(&self) -> bool {
+    pub(super) fn halted(&self) -> bool {
         self.shared.controls.is_stopped() || self.pause_requested()
     }
 

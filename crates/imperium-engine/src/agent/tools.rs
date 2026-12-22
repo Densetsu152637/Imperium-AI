@@ -1883,8 +1883,26 @@ impl Agent {
             self.forget_prefetched(&call.id);
             // In auto mode a classifier may settle a call that would ask; what it leaves
             // open (or a floored call) is asked as before, with its reason.
-            let gate = self
-                .auto_gate(
+            let gate = if self.id == ROOT_AGENT
+                && !self.bridged.load(Ordering::SeqCst)
+                && sticky
+                && !floored
+                && !self.halted()
+                && self
+                    .shared
+                    .permission_envelope
+                    .as_ref()
+                    .is_some_and(|envelope| envelope.permits(&self.workspace, &invocation, &target))
+            {
+                self.emit(SessionEvent::Notice {
+                    message: format!(
+                        "Permission envelope {}:envelope approved {tool}",
+                        self.shared.session_id
+                    ),
+                });
+                AutoGate::Allowed
+            } else {
+                self.auto_gate(
                     decision,
                     floored,
                     tool,
@@ -1893,7 +1911,8 @@ impl Agent {
                     invocation.access() == Access::Read,
                     &|| builtin_input(&invocation),
                 )
-                .await;
+                .await
+            };
             if gate == AutoGate::Stopped {
                 return finish(false, STOPPED_BEFORE_RUNNING.into());
             }

@@ -32,10 +32,11 @@ unchanged: a forwarded or remote client is still refused.
 
 What it does not do:
 
-- **It grants nothing.** Every session it starts is an ordinary session: the environment's
-  folders and path grants, the permission mode (`permissions.mode`) and rules, the safety floor,
-  budgets, isolation tier and hooks all apply as for a session started from the terminal.
-- **It answers nothing on its own.** A permission request an agent raises stays pending until
+- **It grants no permissions by itself.** Ordinary sessions use the environment's folders and
+  path grants, permission mode (`permissions.mode`) and rules, safety floor, budgets, isolation
+  tier and hooks as for a terminal session. The operator-approved reference flow below is an
+  explicit opt-in; it does not bypass those rules or prompts.
+- **It answers nothing on its own.** In an ordinary session, a request stays pending until
   the caller sends `respond_permission` with an explicit decision; there is no auto-approve
   option, and the harness never calls `session.control` `set_permission_mode`. It also refuses
   to answer an `mcp_sampling` request (an MCP server asking to use the user's model, see
@@ -50,15 +51,15 @@ What it does not do:
   tools) refuses any other session before the daemon is asked: another MCP client's sessions, and
   the user's, stay with the user. `list_sessions` marks the harness's own with `started_here`.
   The caller vets each request of the sessions it started against its own rules, as it would a
-  subagent's, and allows or denies it. `start_session` asks the daemon for the session's
+  subagent's, and allows or denies it. An ordinary `start_session` asks for the session's
   [caller key](05-tools-and-isolation.md#caller-keys), which the daemon gives only when the
   harness is a process of the user's own on its local socket (not one an Imperium agent ran, not
-  on a server); the harness keeps it in memory, never in a tool result, and presents it with
-  every allowing answer, so the right survives the harness connecting to the daemon again, even
-  over loopback TCP, and a daemon restart. It ends with the harness process. When the daemon gives
-  no key, `start_session` returns its reason in `warnings`, and only the user can allow that
-  session's requests: `respond_permission` refuses an allow for it before asking the daemon,
-  which refuses it too (except on a server, which answers every token holder as before).
+  on a server). The harness keeps the key in memory, never in a tool result, and presents it with
+  every allowing `respond_permission` answer. When the daemon gives no key, `start_session`
+  returns its reason in `warnings`; the caller must leave those requests for the user to handle.
+  An operator-approved `permission_envelope` start intentionally omits the caller key and warning:
+  the user reviewed the envelope in the CLI, and handles any remaining prompts. The daemon still
+  enforces its permission rules and prompts.
 - **It never shows the token.** The token stays in the harness process; no tool result or error
   includes it (the integration test checks every reply for it). The harness is as trusted as
   the user who can read the endpoint file: anything that can run it can drive the daemon, so
@@ -69,6 +70,25 @@ requests are read from the session's event history (`session.subscribe`), and a 
 `session.export`.
 
 ## Tools
+
+### Starting with an operator-approved permission envelope
+
+Ordinary `start_session` behavior is unchanged. For a session that needs a
+user-reviewed permission envelope, an operator first prepares it through the
+local CLI. The CLI validates the envelope and project directory, displays the
+exact scopes and path for review, and requires an explicit terminal
+confirmation. The MCP client receives only an opaque, single-use reference;
+raw permission envelopes are never accepted over MCP.
+
+Pass that reference as `permission_envelope` together with the same explicit
+absolute `project_dir` to `start_session`. This opt-in path uses the native
+profile and does not accept model, caller key, environment, subfolder,
+read-only, worktree, session mode, or profile overrides. Normal permission rules, floors,
+and prompts still apply. A daemon that does not return a non-empty approval
+identifier is not used to dispatch the prompt; older daemons therefore cannot
+start this opt-in session. Keep the daemon running until use. Do not retry after an ambiguous response: the
+daemon consumes the reference at claim, even if later creation fails. Discard
+it and let it expire. A request not received by the daemon cannot consume it.
 
 | Tool | What it does |
 | ---- | ------------ |
@@ -102,6 +122,21 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | `remove_model` | Deletes a model the daemon downloaded (`model`, `confirm`); needs `--allow-models`. |
 | `set_default_model` | Makes a model the default for new sessions (`models.use`); needs `--allow-models`. |
 | `runtime_status` | Whether llama.cpp and vLLM can run here, and the command to install what is missing. |
+
+A trusted local creator can pass an explicitly user-approved `permission_envelope` to the
+daemon's `session.create` RPC. The MCP harness does not accept grants through `start_session`.
+An envelope includes `expires_at_ms` (Unix milliseconds), optional `paths`, exact `commands`,
+and explicit `git_actions`. Paths are relative to the new session's working folder. A trailing
+slash grants that subtree for file reads and edits. Commands require an offline sandbox with
+only that working folder and no extra writable grants beyond session scratch. A Git command
+needs both its exact line in `commands` and its verb in `git_actions`.
+
+The daemon returns a `permission_envelope_id` and journals each approval with that ID.
+An envelope expires at the requested time, which can be at most 24 hours ahead: a later
+`expires_at_ms` is refused. It applies only to the creating session's root
+agent. Bridged calls, delegated agents, child sessions, and resumed sessions use their ordinary
+permissions. Denials, the safety floor, ask-every-time rules, plan mode, and workspace limits
+still take precedence. Out-of-scope actions follow the session's ordinary permission policy.
 
 A **cursor** is a position in a session's event history. `send_message` and `start_session`
 return the position from before the message, so `wait_for_turn` with that `since` looks only at

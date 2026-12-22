@@ -11,6 +11,34 @@ impl Method for SessionCreate {
     type Result = SessionCreateResult;
 }
 
+/// `session.prepare_envelope`: the local user registers an expiring, single-use approval.
+#[derive(Debug)]
+pub struct SessionPrepareEnvelope;
+
+impl Method for SessionPrepareEnvelope {
+    const NAME: &'static str = "session.prepare_envelope";
+    type Params = SessionPrepareEnvelopeParams;
+    type Result = SessionPrepareEnvelopeResult;
+}
+
+/// The reviewed permission envelope and the project it applies to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionPrepareEnvelopeParams {
+    /// Absolute path of the local project folder.
+    pub project_dir: String,
+    /// The local user's explicitly approved scope and expiry.
+    pub permission_envelope: PermissionEnvelope,
+}
+
+/// Returned to the local user when the daemon registers the approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionPrepareEnvelopeResult {
+    /// Opaque reference for one `session.create` in the same project.
+    pub approval_id: String,
+}
+
 /// `session.send`: sends a user message to the root agent or one of its running subagents.
 /// While the agent is busy (a turn running, paused on a usage limit, or waiting for a
 /// permission answer) the message is queued and runs as a new turn after the current one; with

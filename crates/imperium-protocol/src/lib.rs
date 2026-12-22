@@ -29,7 +29,7 @@ use ts_rs::TS;
 /// The protocol version this build speaks.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: 0,
-    minor: 121,
+    minor: 122,
 };
 
 /// Protocol version exchanged in the handshake. Peers are compatible when majors match.
@@ -102,6 +102,29 @@ mod tests {
             major: SESSION_MODE_PROTOCOL.major,
             minor: SESSION_MODE_PROTOCOL.minor - 1,
         }));
+    }
+
+    #[test]
+    fn session_create_accepts_requests_without_an_envelope_reference() {
+        let legacy_request = serde_json::json!({"project_dir": "/local/project"});
+        let params: methods::SessionCreateParams =
+            serde_json::from_value(legacy_request.clone()).unwrap();
+        assert_eq!(params.permission_envelope_ref, None);
+        assert_eq!(serde_json::to_value(params).unwrap(), legacy_request);
+    }
+
+    #[test]
+    fn session_create_round_trips_the_envelope_reference() {
+        let request = serde_json::json!({
+            "project_dir": "/local/project",
+            "permission_envelope_ref": "opaque-approval-id"
+        });
+        let params: methods::SessionCreateParams = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(
+            params.permission_envelope_ref.as_deref(),
+            Some("opaque-approval-id")
+        );
+        assert_eq!(serde_json::to_value(params).unwrap(), request);
     }
 
     /// Reads `source` for the method names (`const NAME: &'static str = "..."` in a `Method`

@@ -717,7 +717,9 @@ impl DaemonState {
     /// call ([`crate::rpc`]'s widening gate).
     pub(crate) fn session_reaches_further(&self, id: &str) -> bool {
         let placement = self.placement(id);
-        placement.persistent
+        self.session(id)
+            .is_some_and(|session| session.has_permission_envelope())
+            || placement.persistent
             || placement.project_agent
             || placement.agent_id.is_some()
             || placement
