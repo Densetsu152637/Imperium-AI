@@ -7,6 +7,7 @@ Preconditions: F-DEV, desktop app only (method A); `terminal.enabled` on.
 Replaces: none.
 
 Steps
+
 | # | Intent | Action | Expected visible result |
 | --- | --- | --- | --- |
 | 1 | Open the panel | Ctrl+Backquote, or Settings -> Panels -> "Terminal", or the command palette | The Terminal panel shows "No terminal open", the note that shells end about 10 seconds after Imperium closes, and one "New terminal" button |
@@ -20,6 +21,7 @@ Steps
 | 9 | Leave by keyboard | F6 | The keyboard moves to the next panel |
 
 Variants and failures
+
 - No session: "No session open" with "New session".
 - `terminal.enabled` off, a remote runtime, a remote daemon, a trusted main-context mod, Windows older than 1809: the panel says why in words; where no terminal is running it offers "Try again" or "New terminal".
 - Output that asks to write the clipboard, show an image or report a window title does nothing.
@@ -27,4 +29,5 @@ Variants and failures
 - Viewports 1440x900, 1024x700, 560x800; light, dark, reduced transparency, forced colours.
 
 What changed
+
 - Terminal panes stage 5: journey created; not yet walked.
