@@ -5,6 +5,7 @@ name: Phone
 # so other pull requests do not pay for the emulator and macOS jobs. No signing secrets are used.
 # Each smoke job waits for the line the page reports through the native side
 # (IMPERIUM_PHONE_READY, written by apps/phone/src-tauri/src/lib.rs).
+# Jobs skip pull requests into a release train (release/**); the train's own pull request runs them.
 on:
   pull_request:
     paths:
@@ -55,6 +56,7 @@ jobs:
   android-build:
     name: Android debug APK
     runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,6 +101,7 @@ jobs:
     name: Android emulator smoke
     needs: android-build
     runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -132,6 +135,7 @@ jobs:
   ios-sim-build:
     name: iOS simulator build
     runs-on: macos-latest
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -173,6 +177,7 @@ jobs:
     name: iOS simulator smoke
     needs: ios-sim-build
     runs-on: macos-latest
+    if: ${{ !startsWith(github.base_ref, 'release/') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
