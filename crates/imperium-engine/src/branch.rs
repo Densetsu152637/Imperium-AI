@@ -190,6 +190,7 @@ mod tests {
             usage: TokenUsage::default(),
             cost_usd: None,
             steps: 1,
+            no_file_changed: false,
         })
     }
 

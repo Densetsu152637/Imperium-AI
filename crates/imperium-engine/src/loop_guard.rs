@@ -33,6 +33,17 @@ const MAX_PERIOD: usize = 8;
 /// Whether the tool only looks: a different call to one of them does not start the count
 /// again. From the tools' own metadata (a built-in file tool's access, a model-facing tool's
 /// `read_only`); a tool nothing is known about (a plugin's, an MCP server's) changes things.
+/// The part of a result that says how a call went. An edit's result goes on to show the file
+/// around the change, whose line numbers move with each repeat of the same edit, so only its
+/// first line counts.
+fn outcome<'a>(name: &str, result: &'a str) -> &'a str {
+    if imperium_tools::Invocation::access_of(name) == Some(imperium_tools::Access::Write) {
+        imperium_tools::without_content(result)
+    } else {
+        result
+    }
+}
+
 fn observing(name: &str) -> bool {
     imperium_tools::Invocation::access_of(name) == Some(imperium_tools::Access::Read)
         || imperium_protocol::tools::is_read_only(name)
@@ -150,7 +161,7 @@ impl LoopGuard {
             let canonical = canonical_arguments(arguments);
             let call = Call {
                 key: hash(&(name, &canonical)),
-                result: hash(&result),
+                result: hash(&outcome(name, result)),
                 label: label(name, &canonical),
             };
             self.record(call, !observing(name));
@@ -501,6 +512,21 @@ mod tests {
             round(&mut guard, "read_file", r#"{"path":"a"}"#, "x"),
             Some(Detection::Stop(_))
         ));
+    }
+
+    #[test]
+    fn an_edit_repeated_with_another_region_is_still_the_same_result() {
+        let mut guard = guard();
+        let mut found = None;
+        for region in ["     1\ta", "     2\ta", "     3\ta"] {
+            found = round(
+                &mut guard,
+                "edit_file",
+                "{}",
+                &format!("edited a.txt\n{region}\n"),
+            );
+        }
+        assert!(matches!(found, Some(Detection::Nudge(_))), "{found:?}");
     }
 
     #[test]

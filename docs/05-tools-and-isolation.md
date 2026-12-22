@@ -2499,7 +2499,17 @@ exact, unique `old_string` rule (none or several matches is an error that names 
 true replaces every occurrence, says how many, and still refuses no match. In a file that uses
 CRLF, an `old_string` that finds nothing exactly is retried with its line ends as CRLF (a model
 usually sends LF), the same unique rule applies, and the replacement is written with CRLF so the
-file never ends up with mixed line ends; an LF file is edited as given. `tool.before` and
+file never ends up with mixed line ends; an LF file is edited as given.
+An edit answers with the changed region, so the file need not be read again: after the `edited`
+line, the new lines with two lines of context, numbered as `read_file` numbers them, with Imperium
+keys masked. It shows at most 20 lines (a longer change loses its middle, with a note) and 180
+characters of a line, so about 1,000 tokens at most; with `replace_all` the first places, and a
+count of the ones left out. `write_file` over an existing local file of at most 1 MiB says how many
+lines changed.
+Both show this only when a `read_file` of the path would run with nobody asked, both before and
+after the write; the question is the one asked of reads run ahead (rules, mode, safety floor, tool
+lists, skill limits, withheld workflow files, the harness frame, and any `tool.before` or
+`tool.after` hook for reads). Otherwise the result is the first line alone. `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every

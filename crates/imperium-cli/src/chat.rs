@@ -1146,6 +1146,7 @@ impl Chat {
                 usage,
                 cost_usd,
                 steps,
+                ..
             } if root => {
                 let cost = cost_usd.map_or(String::new(), |cost| format!(", ${cost:.4}"));
                 println!(

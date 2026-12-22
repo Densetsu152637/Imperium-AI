@@ -274,6 +274,12 @@ pub enum SessionEvent {
         cost_usd: Option<f64>,
         /// Model calls made in this turn.
         steps: u32,
+        /// The session's model is local and nothing that could write a file ran in the turn,
+        /// so no file was changed, whatever the answer says. Set by the engine for a caller
+        /// that is another agent (protocol 0.124).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        no_file_changed: bool,
     },
     /// The turn stopped because of an error.
     TurnFailed { message: String },

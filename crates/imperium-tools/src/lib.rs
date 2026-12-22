@@ -9,6 +9,7 @@ mod command_shell;
 pub mod confine;
 mod control_text;
 mod edit_match;
+mod edit_result;
 mod exec;
 pub mod file_locks;
 mod files;
@@ -36,6 +37,7 @@ pub use command_shell::{CommandShell, specs_for};
 pub use control_text::check_host_command;
 pub use exec::{SPAWNED_MARK, program, shell};
 pub use files::HOSTED_UNKNOWN_WINDOW_TOKENS;
+pub use files::without_content;
 pub use invocation::{Access, Invocation, NOTHING_RAN, ToolError, read_literal_backslashes, specs};
 pub use mentions::{
     FileMatch, FileSearch, MAX_MATCHES, find_files, fuzzy_score, mention_withheld, read_remote_file,

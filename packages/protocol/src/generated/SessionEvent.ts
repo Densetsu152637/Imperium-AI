@@ -175,7 +175,13 @@ cost_usd: number | null,
 /**
  * Model calls made in this turn.
  */
-steps: number, } | { "type": "turn_failed", message: string, } | { "type": "notice", message: string, } | { "type": "harness_call_started", agent: string, harness: string, model: string, } | { "type": "harness_call_completed", agent: string, harness: string, model: string, usage: TokenUsage, finish: string, duration_ms: number, } | { "type": "conversation_labelled", conversation: number, message: number, labels: number, } | { "type": "scope_ejected", scope: string, fingerprint: string, } | { "type": "memory_used", names: Array<string>, } | { "type": "memory_saved", name: string, scope: string, } | { "type": "context_manifest", role: string, items: Array<ContextItem>, documentation: Array<ContextPointer>, } | { "type": "context_loaded", references: Array<string>, } | { "type": "extension_loaded", kind: ExtensionKind, name: string, 
+steps: number, 
+/**
+ * The session's model is local and nothing that could write a file ran in the turn,
+ * so no file was changed, whatever the answer says. Set by the engine for a caller
+ * that is another agent (protocol 0.124).
+ */
+no_file_changed?: boolean, } | { "type": "turn_failed", message: string, } | { "type": "notice", message: string, } | { "type": "harness_call_started", agent: string, harness: string, model: string, } | { "type": "harness_call_completed", agent: string, harness: string, model: string, usage: TokenUsage, finish: string, duration_ms: number, } | { "type": "conversation_labelled", conversation: number, message: number, labels: number, } | { "type": "scope_ejected", scope: string, fingerprint: string, } | { "type": "memory_used", names: Array<string>, } | { "type": "memory_saved", name: string, scope: string, } | { "type": "context_manifest", role: string, items: Array<ContextItem>, documentation: Array<ContextPointer>, } | { "type": "context_loaded", references: Array<string>, } | { "type": "extension_loaded", kind: ExtensionKind, name: string, 
 /**
  * For a plugin: the tools it added (`mcp__<server>__<tool>`).
  */

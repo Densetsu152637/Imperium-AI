@@ -11,11 +11,14 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
+use imperium_api::PermissionMode;
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_extensions::Sources;
 use imperium_models::Endpoint;
+use imperium_policy::permissions::{Permissions, SharedRules};
 use imperium_protocol::session::{ExtensionKind, SessionEvent};
 use imperium_tools::Workspace;
+use imperium_workflow::{ContextIndex, Pack};
 use serde_json::{Value, json};
 
 /// What one model request carried.
@@ -105,13 +108,35 @@ fn start(config: &Path, project: &Path, model_url: String) -> Session {
 
 /// [`start`], with lazy loading on or off (off: every skill is eager).
 fn start_with(config: &Path, project: &Path, model_url: String, lazy: bool) -> Session {
+    let workspace = Workspace::new(project).unwrap();
+    start_in(
+        config,
+        project,
+        model_url,
+        lazy,
+        workspace,
+        Vec::new(),
+        None,
+    )
+}
+
+/// [`start_with`] in `workspace`, with the user's `hooks` and a workflow `context`.
+fn start_in(
+    config: &Path,
+    project: &Path,
+    model_url: String,
+    lazy: bool,
+    workspace: Workspace,
+    hooks: Vec<imperium_extensions::ConfiguredHook>,
+    context: Option<ContextIndex>,
+) -> Session {
     let extensions = imperium_extensions::load(&Sources {
         config_dir: config.to_path_buf(),
         project_dir: project.to_path_buf(),
         plugin_dirs: Vec::new(),
         user_plugin_dirs: Vec::new(),
         disabled_plugins: Vec::new(),
-        hooks: Vec::new(),
+        hooks,
         server_timeout: Duration::from_secs(5),
         lazy,
         eager: Vec::new(),
@@ -122,7 +147,7 @@ fn start_with(config: &Path, project: &Path, model_url: String, lazy: bool) -> S
     assert!(extensions.notices.is_empty(), "{:?}", extensions.notices);
     Session::spawn(SessionConfig {
         id: "skills".into(),
-        workspace: Workspace::new(project).unwrap(),
+        workspace,
         model: Some(ResolvedModel {
             spec: "fake:model".into(),
             endpoint: Endpoint {
@@ -144,7 +169,7 @@ fn start_with(config: &Path, project: &Path, model_url: String, lazy: bool) -> S
         notices: Vec::new(),
         extensions,
         memory: None,
-        context: None,
+        context: context.map(Arc::new),
         enforce: imperium_config::Enforce::Warn,
         pre_approved: Vec::new(),
         launcher: None,
@@ -398,4 +423,118 @@ async fn with_lazy_loading_off_a_user_only_skill_is_not_in_the_prompt() {
     assert!(prompt.contains("Write briefly."), "{prompt}");
     assert!(prompt.contains("Review carefully."), "{prompt}");
     assert!(!prompt.contains("Deploy to"), "{prompt}");
+}
+
+/// What a rewrite of `path` answers after `before`, in a session that edits without asking.
+async fn rewrite(
+    config: &Path,
+    project: &Path,
+    path: &str,
+    before: Option<(&'static str, Value)>,
+    hooks: Vec<imperium_extensions::ConfiguredHook>,
+    context: Option<ContextIndex>,
+) -> String {
+    let script = before
+        .into_iter()
+        .map(Some)
+        .chain([
+            Some(("write_file", json!({"path": path, "content": "other\n"}))),
+            None,
+        ])
+        .collect();
+    let url = model(script, Arc::default()).await;
+    let permissions = Permissions::new(SharedRules::default(), SharedRules::default())
+        .with_mode(PermissionMode::AcceptEdits);
+    let workspace = Workspace::new(project)
+        .unwrap()
+        .with_permissions(permissions);
+    let session = start_in(config, project, url, true, workspace, hooks, context);
+    let said = outputs(&turn(&session, "rewrite it").await);
+    said.last().cloned().expect("the write's result")
+}
+
+#[tokio::test]
+async fn a_skill_that_may_write_but_not_read_gets_no_file_content() {
+    let config = tempfile::tempdir().unwrap();
+    write_skill(
+        config.path(),
+        "fixer",
+        "description: Fix a file\nallowed-tools: Write\n",
+        "Fix it.",
+    );
+    let load = Some(("load_skill", json!({"name": "fixer"})));
+    for (before, expect) in [
+        (None, "wrote 6 bytes to notes.txt (1 line changed)"),
+        (load, "wrote 6 bytes to notes.txt"),
+    ] {
+        let project = project();
+        let said = rewrite(
+            config.path(),
+            project.path(),
+            "notes.txt",
+            before,
+            Vec::new(),
+            None,
+        )
+        .await;
+        assert_eq!(said, expect);
+    }
+}
+
+/// A hook written for reads is not run for a write, even when another hook covers the write.
+#[tokio::test]
+async fn a_read_hook_withholds_the_content_beside_a_hook_for_every_tool() {
+    let app = Router::new().route(
+        "/hook",
+        post(|_: axum::Json<Value>| async { axum::Json(json!({})) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let hook = |matcher: &str| imperium_extensions::ConfiguredHook {
+        event: "tool.before".into(),
+        matcher: matcher.into(),
+        command: String::new(),
+        url: Some(url.clone()),
+        headers: Default::default(),
+        timeout_s: Some(5),
+    };
+    let config = tempfile::tempdir().unwrap();
+    let project = project();
+    let hooks = vec![hook("*"), hook("read_file")];
+    let said = rewrite(
+        config.path(),
+        project.path(),
+        "notes.txt",
+        None,
+        hooks,
+        None,
+    )
+    .await;
+    assert_eq!(said, "wrote 6 bytes to notes.txt");
+}
+
+#[tokio::test]
+async fn a_withheld_workflow_file_is_not_shown_by_a_write() {
+    let config = tempfile::tempdir().unwrap();
+    let project = project();
+    let pack = project.path().join("pack");
+    std::fs::create_dir(&pack).unwrap();
+    std::fs::write(pack.join("AGENTS.md"), "Rules.\n").unwrap();
+    std::fs::write(
+        pack.join("private.md"),
+        "---\nlane: claude\n---\nhidden rules\n",
+    )
+    .unwrap();
+    let context = ContextIndex::new(vec![Pack::load(&pack).unwrap()], project.path());
+    let said = rewrite(
+        config.path(),
+        project.path(),
+        "pack/private.md",
+        None,
+        Vec::new(),
+        Some(context),
+    )
+    .await;
+    assert_eq!(said, "wrote 6 bytes to pack/private.md");
 }

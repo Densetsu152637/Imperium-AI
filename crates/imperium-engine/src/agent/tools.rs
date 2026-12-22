@@ -1304,13 +1304,25 @@ impl Agent {
                 return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
             }
         }
-        let mut scope = crate::ratio::call_scope(&call.scope);
+        self.frame_verdict(&call.scope, &call.name, &call.arguments, call.host.as_ref())
+    }
+
+    /// What a harness frame's mode, rules and folders say of a call of `name`; `host` is set for a
+    /// built-in the host runs itself.
+    pub(super) fn frame_verdict(
+        &self,
+        frame: &::ratio::frame::Scope,
+        name: &str,
+        arguments: &str,
+        host: Option<&crate::ratio::HostTool>,
+    ) -> ScopeVerdict {
+        let mut scope = crate::ratio::call_scope(frame);
         // A frame in the session's own mode adds nothing to it: the session's judge decides
         // that mode's calls, with its own wording.
         if scope.mode == self.workspace.permissions().mode() {
             scope.mode = PermissionMode::Full;
         }
-        let (kind, target) = match Invocation::parse(&call.name, &call.arguments) {
+        let (kind, target) = match Invocation::parse(name, arguments) {
             Ok(invocation) => {
                 let kind = match invocation.access() {
                     Access::Read => CallKind::Read,
@@ -1327,21 +1339,20 @@ impl Agent {
             // Any other tool asks unless it only reads or plans, here.
             Err(_) => (
                 CallKind::Other {
-                    asks: match &call.host {
+                    asks: match host {
                         Some(tool) => tool.reaches_out(),
                         // With task scopes off their names are ordinary tools, which ask.
                         None => {
-                            !HARNESS_READS.contains(&call.name.as_str())
+                            !HARNESS_READS.contains(&name)
                                 || (!self.scopes.enabled()
-                                    && crate::scope_recall::SCOPE_TOOLS
-                                        .contains(&call.name.as_str()))
+                                    && crate::scope_recall::SCOPE_TOOLS.contains(&name))
                         }
                     },
                 },
                 Target::Other,
             ),
         };
-        decide_scope(&scope, &call.name, kind, &target)
+        decide_scope(&scope, name, kind, &target)
     }
 
     /// Runs a call of the session's Ratio harness exactly as the native loop runs a model's:
@@ -2187,10 +2198,7 @@ impl Agent {
         }
         // A file tool skips any workflow pack file withheld in whole or in part by context_load.
         if invocation.access() == Access::Read
-            && let Some(index) = &self.shared.context
-            && let Some(path) = invocation.path()
-            && let Ok(resolved) = self.workspace.resolve(path)
-            && let Some(why) = index.withheld_file(&self.role, &resolved)
+            && let Some(why) = self.withheld(&invocation)
         {
             return finish(false, format!("error: {why}"));
         }
@@ -2288,11 +2296,25 @@ impl Agent {
         let Some(started) = self.tool_started(call, tool, summary) else {
             return finish(false, WITHDRAWN.into());
         };
+        // Asked before the write as well: the file it replaces may be the one withheld.
+        let writes = invocation.access() == Access::Write;
+        let readable = |agent: &Self| {
+            let path = invocation.path();
+            writes && path.is_some_and(|path| agent.reads_unasked(path))
+        };
+        let readable_before = readable(self);
         // A read that ran with the others of its step already has its output.
         let (result, started) = self.read_result(call, &invocation, started).await;
         let (ok, output) = match result {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),
+        };
+        // A write answers with what the file holds, and leave to write it is not leave to
+        // read it.
+        let output = if ok && writes && !(readable_before && readable(self)) {
+            imperium_tools::without_content(&output).to_owned()
+        } else {
+            output
         };
         // A file is the turn's own edit once the write has succeeded.
         if ok
@@ -2306,6 +2328,13 @@ impl Agent {
         }
         let output = self.after_tool(tool, &hook_arguments, ok, output).await;
         self.tool_finished(call, tool, ok, output, Some(started))
+    }
+
+    /// Why the workflow pack file `invocation` names is withheld from this agent's file tools.
+    pub(super) fn withheld(&self, invocation: &Invocation) -> Option<String> {
+        let index = self.shared.context.as_ref()?;
+        let resolved = self.workspace.resolve(invocation.path()?).ok()?;
+        index.withheld_file(&self.role, &resolved)
     }
 
     pub(super) fn update_plan(&self, arguments: &str) -> Result<String, String> {
