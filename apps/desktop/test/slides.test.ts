@@ -76,6 +76,9 @@ test("a line edited around on both sides is found again by its text", () => {
   assert.equal(mapLine(talk, edited, 7), 11);
   // Of several equal lines, the one nearest to where the change in length puts it.
   assert.equal(mapLine("a\n## N\nb\n", "## N\nnew\n## N\nc\n", 2), 3);
+  // A reworded line stays put: the same text on another, unchanged slide is not it.
+  const repeated = ["## Demo", "", "a", "", "---", "", "## Demo", "", "b", ""];
+  assert.equal(mapLine(repeated.join("\n"), ["## Demo one", ...repeated.slice(1)].join("\n"), 1), 1);
 });
 
 test("the show's keys", () => {
