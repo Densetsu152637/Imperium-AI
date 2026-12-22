@@ -418,9 +418,8 @@ async fn a_turn_stopped_before_it_started_goes_on_after_a_restart() {
     .await
     .expect("the stopped turn is kept within 10 s");
     let (history, _) = first.subscribe_with_history();
-    let position = |wanted: fn(&SessionEvent) -> bool| {
-        history.iter().position(|event| wanted(&event.event))
-    };
+    let position =
+        |wanted: fn(&SessionEvent) -> bool| history.iter().position(|event| wanted(&event.event));
     assert!(
         position(|event| matches!(event, SessionEvent::WorkStopped {}))
             < position(|event| matches!(event, SessionEvent::TurnStarted { .. })),
