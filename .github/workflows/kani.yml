@@ -1,0 +1,51 @@
+name: Kani proofs
+
+# The Kani proofs of the command screen's form readers (crates/imperium-policy, the `proofs` module
+# of src/auto_scope/forms.rs) and their mutants, run by scripts/ci/kani-mutants.sh. A time-boxed
+# pilot: it informs and does not gate, so ci.yml's gate does not wait for it. It runs weekly, by
+# hand, and on a pull request that changes the proven code, the proofs or this check.
+#
+# Windows is excluded: Kani has no Windows build. The proofs cover the Linux reading of the code.
+on:
+  schedule:
+    - cron: "17 5 * * 3"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/kani.yml"
+      - "crates/imperium-policy/Cargo.toml"
+      - "crates/imperium-policy/src/auto_scope/forms.rs"
+      - "crates/imperium-policy/src/auto_scope/words.rs"
+      - "crates/imperium-policy/src/rules/paths.rs"
+      - "scripts/ci/kani-mutants.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kani:
+    name: kani proofs
+    runs-on: ubuntu-24.04
+    # Every harness runs twice (its proof and its mutant), each run at most 5 minutes.
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Builds the installer only. Kani compiles the proofs with the nightly it brings along.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Install Kani
+        timeout-minutes: 15
+        run: |
+          cargo install kani-verifier --locked --version 0.68.0
+          cargo kani setup
+      - name: Prove the harnesses and refute their mutants
+        env:
+          KANI_HARNESS_SECONDS: '300'
+        run: bash scripts/ci/kani-mutants.sh

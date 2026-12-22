@@ -193,3 +193,301 @@ fn short_name(part: &str) -> bool {
         && number.chars().all(|c| c.is_ascii_digit())
         && extension.len() <= 3
 }
+
+/// Kani proofs of this module's functions and of the folder check a path goes through.
+///
+/// Each harness covers every string of at most `N` bytes over the characters its function gives a
+/// meaning to, one letter or digit, and `©` (two bytes, so a slice inside a character is caught).
+/// Longer strings and other characters are left to the property tests. An unwinding bound that is
+/// too low fails the harness, so no input within `N` is skipped silently.
+///
+/// Windows is excluded: Kani has no Windows build, so `kani.yml` runs on Linux only and the
+/// Windows branches of path normalisation (`cfg!(windows)`) are not proven here.
+///
+/// `scripts/ci/kani-mutants.sh` runs them, checks that every `cover!` is reachable, and checks
+/// that each harness fails on a mutant of the function it is about. A harness added here needs a
+/// row in that script.
+#[cfg(kani)]
+mod proofs {
+    use std::path::{Path, PathBuf};
+
+    use super::{alias_form, brace_expansion, nested_caret, unknown_variable, unquoted_wildcard};
+    use crate::auto_scope::{Folders, Scope, words};
+
+    /// The two bytes of `©`.
+    const LEAD: u8 = 0xC2;
+    const TAIL: u8 = 0xA9;
+
+    /// A string of at most `N` bytes.
+    struct Text<const N: usize> {
+        bytes: [u8; N],
+        length: usize,
+    }
+
+    impl<const N: usize> Text<N> {
+        /// Any string over `©` and the ASCII characters `allowed` accepts.
+        fn any(allowed: impl Fn(u8) -> bool) -> Self {
+            let bytes: [u8; N] = kani::any();
+            let length: usize = kani::any();
+            kani::assume(length <= N);
+            let mut in_letter = false;
+            for at in 0..N {
+                let byte = bytes[at];
+                kani::assume(if in_letter {
+                    byte == TAIL
+                } else {
+                    byte == LEAD || allowed(byte)
+                });
+                in_letter = byte == LEAD;
+                kani::assume(!in_letter || at + 1 != length);
+            }
+            Text { bytes, length }
+        }
+
+        fn is(&self, text: &[u8; N]) -> bool {
+            self.length == N && self.bytes == *text
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            &self.bytes[..self.length]
+        }
+
+        fn as_str(&self) -> &str {
+            match std::str::from_utf8(self.as_bytes()) {
+                Ok(text) => text,
+                Err(_) => unreachable!("only whole characters are generated"),
+            }
+        }
+    }
+
+    fn is_separator(byte: u8) -> bool {
+        matches!(byte, b'/' | b'\\')
+    }
+
+    /// P1's reference: two carets side by side, the first outside quotes. A quote opens or closes
+    /// quoting unless a caret outside quotes stands before it.
+    fn has_unquoted_double_caret<const N: usize>(line: &Text<N>) -> bool {
+        let mut quoted = false;
+        let mut after_open_caret = false;
+        let mut found = false;
+        for at in 0..N {
+            if at >= line.length {
+                break;
+            }
+            let caret = line.bytes[at] == b'^';
+            found |= caret && after_open_caret;
+            if line.bytes[at] == b'"' && !after_open_caret {
+                quoted = !quoted;
+            }
+            after_open_caret = caret && !quoted;
+        }
+        found
+    }
+
+    /// How far a path segment has been read as an 8.3 name.
+    #[derive(Clone, Copy)]
+    enum Part {
+        Stem { length: usize, dotted: bool },
+        Number { digits: usize, dotted: bool },
+        Extension { length: usize },
+        Other,
+    }
+
+    impl Part {
+        const START: Part = Part::Stem {
+            length: 0,
+            dotted: false,
+        };
+
+        fn read(self, byte: u8) -> Part {
+            match (self, byte) {
+                (Part::Stem { length, dotted }, b'~') if (1..=6).contains(&length) => {
+                    Part::Number { digits: 0, dotted }
+                }
+                (Part::Stem { .. }, b'~') => Part::Other,
+                (Part::Stem { length, dotted }, _) => Part::Stem {
+                    length: length + 1,
+                    dotted: dotted || byte == b'.',
+                },
+                (Part::Number { digits, dotted }, b'0'..=b'9') => Part::Number {
+                    digits: digits + 1,
+                    dotted,
+                },
+                (Part::Number { digits, .. }, b'.') if digits > 0 => Part::Extension { length: 0 },
+                (Part::Extension { length }, _) if length < 3 && byte != b'.' => {
+                    Part::Extension { length: length + 1 }
+                }
+                _ => Part::Other,
+            }
+        }
+
+        /// The last dot starts the extension, so a name with a dot only in its stem is no 8.3 name.
+        fn is_short_name(self) -> bool {
+            match self {
+                Part::Number { digits, dotted } => digits > 0 && !dotted,
+                Part::Extension { .. } => true,
+                Part::Stem { .. } | Part::Other => false,
+            }
+        }
+    }
+
+    /// P3's reference: a `:$`, or a separator and a segment that is an 8.3 name.
+    fn names_an_alias<const N: usize>(word: &Text<N>) -> bool {
+        let (mut stream, mut separated, mut short) = (false, false, false);
+        let mut part = Part::START;
+        for at in 0..N {
+            if at >= word.length {
+                break;
+            }
+            let byte = word.bytes[at];
+            stream |= byte == b'$' && at > 0 && word.bytes[at - 1] == b':';
+            if is_separator(byte) {
+                separated = true;
+                short |= part.is_short_name();
+                part = Part::START;
+            } else {
+                part = part.read(byte);
+            }
+        }
+        stream || (separated && (short || part.is_short_name()))
+    }
+
+    /// P4's reference: whether an absolute path without spaces is `/a` or lies below it once `.`,
+    /// `..` and empty segments are folded away. `a:` is the drive spelling of `/a`.
+    fn is_in_folder_a(path: &[u8]) -> bool {
+        if path.len() >= 2 && path[0].is_ascii_alphabetic() && path[1] == b':' {
+            return path[0] == b'a';
+        }
+        if path.is_empty() || !is_separator(path[0]) {
+            return false;
+        }
+        let (mut depth, mut top_is_a) = (0_usize, false);
+        let mut start = 0;
+        for at in 0..=path.len() {
+            if at < path.len() && !is_separator(path[at]) {
+                continue;
+            }
+            match &path[start..at] {
+                [] | [b'.'] => {}
+                [b'.', b'.'] => depth = depth.saturating_sub(1),
+                name => {
+                    depth += 1;
+                    if depth == 1 {
+                        top_is_a = matches!(name, [b'a']);
+                    }
+                }
+            }
+            start = at + 1;
+        }
+        depth > 0 && top_is_a
+    }
+
+    /// P1, and `nested_caret` does not panic.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn p1_nested_caret_is_an_unquoted_double_caret() {
+        let line = Text::<6>::any(|byte| matches!(byte, b'^' | b'"' | b'a'));
+        let nested = nested_caret(line.as_str());
+        assert_eq!(nested, has_unquoted_double_caret(&line));
+        kani::cover!(nested, "a nested caret is found");
+        kani::cover!(!nested && line.is(b"\"^^\"aa"), "a quoted one is not");
+    }
+
+    /// P3, and `alias_form` and `short_name` do not panic.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn p3_alias_form_is_a_stream_or_a_short_name() {
+        let word = Text::<5>::any(|byte| {
+            matches!(byte, b':' | b'$' | b'/' | b'\\' | b'.' | b'~' | b'1' | b'a')
+        });
+        let alias = alias_form(word.as_str());
+        assert_eq!(alias, names_an_alias(&word));
+        kani::cover!(alias && word.is(b"a:$aa"), "a stream suffix is found");
+        kani::cover!(alias && word.is(b"a/a~1"), "a short name is found");
+        kani::cover!(!alias && word.length == 5, "a plain word is not an alias");
+    }
+
+    /// P3 for a git revision, which no separator makes a path.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn p3_a_revision_is_not_an_alias() {
+        let digit: u8 = kani::any();
+        kani::assume(digit.is_ascii_digit());
+        let bytes = [b'H', b'E', b'A', b'D', b'~', digit];
+        let revision = Text { bytes, length: 6 };
+        assert!(!alias_form(revision.as_str()));
+        kani::cover!(digit == b'1', "HEAD~1 is checked");
+    }
+
+    /// Assumes no word is an alias, so more paths reach the folder check than in use.
+    fn never_an_alias(_word: &str) -> bool {
+        false
+    }
+
+    /// P4: the folder check lets a path through only if it is the working folder or below it.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::stub(crate::auto_scope::forms::alias_form, never_an_alias)]
+    fn p4_a_path_let_through_is_in_the_folder() {
+        let scope = Scope {
+            folders: Folders::new([Path::new("/a")], false),
+            cwd: PathBuf::new(),
+            home: None,
+            local: false,
+        };
+        let path = Text::<5>::any(|byte| matches!(byte, b'/' | b'\\' | b'.' | b':' | b'a' | b'b'));
+        let passed = words::check_path(path.as_str(), &scope).is_ok();
+        assert!(!passed || is_in_folder_a(path.as_bytes()));
+        kani::cover!(passed && path.length == 5, "a path below the folder passes");
+        kani::cover!(
+            !passed && path.is(b"/a/.."),
+            "a path that climbs out does not"
+        );
+    }
+
+    /// `unquoted_wildcard` does not panic.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn unquoted_wildcard_does_not_panic() {
+        let word =
+            Text::<5>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'*' | b'?' | b'[' | b'a'));
+        let posix: bool = kani::any();
+        let wildcard = unquoted_wildcard(word.as_str(), posix);
+        kani::cover!(wildcard && posix, "a wildcard is found as sh reads it");
+        kani::cover!(wildcard && !posix, "a wildcard is found as cmd reads it");
+        kani::cover!(!wildcard && word.length == 5, "a plain word has none");
+    }
+
+    /// `brace_expansion` does not panic.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn brace_expansion_does_not_panic() {
+        let word =
+            Text::<4>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'{' | b'}' | b',' | b'.'));
+        let expands = brace_expansion(word.as_str());
+        kani::cover!(expands && word.is(b"{..}"), "a range is found");
+        kani::cover!(!expands && word.length == 4, "a word without one is not");
+    }
+
+    /// `unknown_variable`, `posix_variables` and `known_at` do not panic on a word `sh` reads.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn unknown_variable_does_not_panic_for_sh() {
+        let word =
+            Text::<3>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'$' | b'{' | b'/' | b'a'));
+        let unknown = unknown_variable(word.as_str(), true, false);
+        kani::cover!(unknown, "a variable is found");
+        kani::cover!(!unknown && word.length == 3, "a word without one is not");
+    }
+
+    /// `unknown_variable`, `cmd_variables` and `known_at` do not panic on a word `cmd` runs.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn unknown_variable_does_not_panic_for_cmd() {
+        let word =
+            Text::<4>::any(|byte| matches!(byte, b'%' | b'!' | b'~' | b' ' | b'1' | b'c' | b'd'));
+        let unknown = unknown_variable(word.as_str(), false, true);
+        kani::cover!(unknown, "a variable is found");
+        kani::cover!(!unknown && word.is(b"%cd%"), "a known one is resolved");
+    }
+}

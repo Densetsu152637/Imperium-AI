@@ -11,8 +11,14 @@ description = "What agents may do: permission rules and modes, the safety floor,
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
 
-[lints]
-workspace = true
+# The workspace's lints, repeated because Cargo cannot add to inherited ones: `cfg(kani)` marks the
+# proofs in `auto_scope/forms.rs`, which only `cargo kani` compiles.
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [dev-dependencies]
 tempfile = "3.27.0"
