@@ -2537,7 +2537,11 @@ lines changed.
 Both show this only when a `read_file` of the path would run with nobody asked, both before and
 after the write; the question is the one asked of reads run ahead (rules, mode, safety floor, tool
 lists, skill limits, withheld workflow files, the harness frame, and any `tool.before` or
-`tool.after` hook for reads). Otherwise the result is the first line alone. `tool.before` and
+`tool.after` hook for reads). Otherwise the result is the first line alone. A built-in call at its
+turn, a read run ahead and this question make their checks in one function
+(`Agent::builtin_check`), so a rule added there holds for all three; only the hooks and the
+harness frame are applied to a call at its turn elsewhere (the hooks run, the frame answers at
+dispatch). `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every

@@ -21,8 +21,10 @@
 //! [`ToolProvider::read_only`] (never by default), the permission judge lets it run without asking, no
 //! `tool.before` or `tool.after` hook applies to it, and none of the refusals `run_tool_once`
 //! checks first (a fork's, a launcher's, the agent's tool list and permission profile, a variant's
-//! dropped tools) applies. Any call that may write, run a command, spawn, or ask ends the run, so
-//! every read still sees the effects of the calls before it.
+//! dropped tools) applies. For a built-in read those refusals and the permission judge are
+//! `Agent::builtin_check`, the same function a call at its turn goes through, so none is listed
+//! twice. Any call that may write, run a command, spawn, or ask ends the run, so every read still
+//! sees the effects of the calls before it.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -119,9 +121,6 @@ impl Agent {
                 Some(invocation)
             }
         };
-        if self.early_refusal(name, false).is_some() {
-            return None;
-        }
         let tool = invocation
             .as_ref()
             .map_or(name, |invocation| invocation.tool_name());
@@ -132,6 +131,9 @@ impl Agent {
             return None;
         }
         if let Some(provider) = provider {
+            if self.early_refusal(name, false).is_some() {
+                return None;
+            }
             // What `run_provider` checks before it asks or runs the call: it must be valid, not
             // a command, not asking, and not waiting for workflow context.
             let check = provider.check(name, &arguments).ok()?;
@@ -154,24 +156,14 @@ impl Agent {
             });
         }
         let invocation = invocation?;
+        // Only what the checks of a call at its turn let run with nobody asked.
+        let target = self.target_of(&invocation);
+        let verdict = self.builtin_check(name, &invocation, &target);
+        if !matches!(verdict, Ok((Decision::Run, _))) {
+            return None;
+        }
+        // A harness frame without the tool, or with a rule, mode or folder against this path.
         let tool = invocation.tool_name();
-        let target = invocation
-            .path()
-            .map_or(Target::Other, |path| self.workspace.rule_target(path));
-        // A path an active skill's `allowed-tools` leaves out is refused in turn, not read ahead.
-        if self
-            .shared
-            .skill_limits
-            .call_refusal(&self.id, tool, &target)
-            .is_some()
-        {
-            return None;
-        }
-        // A workflow pack file the file tools withhold, and a harness frame without the tool
-        // or with a rule, mode or folder against this path.
-        if self.withheld(&invocation).is_some() {
-            return None;
-        }
         if let Some(frame) = &self.dispatch_scope
             && !(frame.tools.allows(tool)
                 && matches!(
@@ -181,11 +173,7 @@ impl Agent {
         {
             return None;
         }
-        let judged =
-            self.workspace
-                .permissions()
-                .judge(self.caller(), tool, &target, CallKind::Read, None);
-        matches!(judged.decision, Decision::Run).then_some(Ahead {
+        Some(Ahead {
             ran: Ran::File(invocation),
             provider: None,
         })
@@ -193,7 +181,7 @@ impl Agent {
 
     /// Whether a `read_file` of `path` by this agent would run now with nobody asked: what a
     /// write's result needs before it may show what the file holds. The answer is that of the
-    /// reads run ahead, so a check added for them holds here too.
+    /// reads run ahead, so a check added for them or to `builtin_check` holds here too.
     pub(super) fn reads_unasked(&self, path: &str) -> bool {
         self.concurrent_read(&ToolCall {
             id: String::new(),
