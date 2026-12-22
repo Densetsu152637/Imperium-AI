@@ -34,7 +34,8 @@ pub(super) enum Owned {
 /// wake's own turn runs), and a question the model asks the user is left for the user to
 /// answer. Turn events before the turn of `id` started (a turn of the user's own) are not the
 /// wake's: if one starts first, the wake message is taken back out of the queue and `Ok(true)`
-/// says so; `Ok(false)` is the wake's own turn ending.
+/// says so; `Ok(false)` is the wake's own turn ending. Archiving the session stops its turn for
+/// good, so callers also end the wait then ([`DaemonState::until_archived`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn follow(
     state: Option<&Arc<DaemonState>>,
@@ -127,8 +128,12 @@ pub(super) fn wake_timeout(_session: &str) -> Duration {
     WAKE_TIMEOUT
 }
 
-/// Tells clients the session's mode may have changed (the cap shows as `ask`).
+/// Tells clients the session's mode may have changed (the cap shows as `ask`). Not for an
+/// archived session: its summary here would list it as running again.
 pub(super) fn announce_session(state: &DaemonState, session: &Session) {
+    if state.is_archived(session.id()) {
+        return;
+    }
     state.announce(SESSION_UPDATED, state.summary(session));
 }
 
@@ -228,9 +233,8 @@ pub(super) async fn owner_turn(
     }
     let (mut started, mut reply) = (false, String::new());
     let timeout = wake_timeout(session.id());
-    let outcome = tokio::time::timeout(
-        timeout,
-        follow(
+    let ended = async {
+        let turn = follow(
             Some(state),
             session,
             &mut events,
@@ -239,9 +243,14 @@ pub(super) async fn owner_turn(
             &mut started,
             &mut reply,
             on_start,
-        ),
-    )
-    .await;
+        );
+        tokio::select! {
+            biased;
+            ended = turn => ended,
+            () = state.until_archived(session.id()) => Err("the session was archived".to_string()),
+        }
+    };
+    let outcome = tokio::time::timeout(timeout, ended).await;
     match outcome {
         Ok(Ok(true)) => {
             drop(hold);
@@ -299,7 +308,7 @@ fn stop_and_keep(
 }
 
 /// Keeps `hold` until the woken turn has really ended (it may be paused, and runs capped when
-/// resumed) and the subagents are done, then lets go of it.
+/// resumed) and the subagents are done, or the session is archived, then lets go of it.
 pub(super) fn keep_until_done(
     state: Arc<DaemonState>,
     session: Arc<Session>,
@@ -313,7 +322,7 @@ pub(super) fn keep_until_done(
         // turn is followed to its end like one that had.
         if started || session.remove_queued(None, &id).is_err() {
             let mut reply = String::new();
-            let _ = follow(
+            let turn = follow(
                 None,
                 &session,
                 &mut events,
@@ -322,8 +331,11 @@ pub(super) fn keep_until_done(
                 &mut started,
                 &mut reply,
                 &|| {},
-            )
-            .await;
+            );
+            tokio::select! {
+                _ = turn => {}
+                () = state.until_archived(session.id()) => {}
+            }
         }
         settle_agents(&session, None).await;
         drop(hold);
