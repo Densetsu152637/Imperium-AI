@@ -80,15 +80,21 @@ impl DaemonState {
         prepared: Arc<Prepared>,
         guarded: bool,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
-        // The folder copied is the one named, else the environment's first. A remote runtime's
-        // folders are not on this machine: `create_in_environment` refuses such a run.
-        let workspace = project_dir.map(str::to_owned).or_else(|| {
-            let env = self.environments().get(environment_id?)?;
-            if env.runtime.is_remote() {
-                return None;
-            }
-            env.folders.first().cloned()
-        });
+        // A remote runtime's folders are reached only through its client, a process on this
+        // machine, so every tool would fail mid-run: refused before anything is copied.
+        let named = environment_id.and_then(|id| self.environments().get(id));
+        if named.as_ref().is_some_and(|env| env.runtime.is_remote()) {
+            return Err(CreateError::Runtime(
+                "an evaluation session starts no process on this machine, and this \
+                 environment's folders are reached only through one: run the evaluation on a \
+                 local folder"
+                    .into(),
+            ));
+        }
+        // The folder copied is the one named, else the environment's first.
+        let workspace = project_dir
+            .map(str::to_owned)
+            .or_else(|| named?.folders.first().cloned());
         // The throwaway sandbox first: its copy becomes the session's only folder (in the
         // caller's environment, whose deny rules and floor still apply), and its tier runs the
         // commands. A run it refuses (a workspace that must not be copied, `--sandbox require`
