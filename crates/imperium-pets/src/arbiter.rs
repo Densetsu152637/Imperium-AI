@@ -128,7 +128,11 @@ impl Arbiter {
                 );
             }
             PetEvent::Clear => {
-                self.loops.remove(source);
+                // The time without activity counts from here, so a pet does not fall asleep the
+                // moment a long wait or a long run ends.
+                if self.loops.remove(source).is_some() {
+                    self.last_activity = now;
+                }
             }
             PetEvent::Once(name) => {
                 if asleep && priority < 6 && name != "waking" {
@@ -144,6 +148,25 @@ impl Arbiter {
             self.start_once("waking", None, now);
         }
         self.refresh(now)
+    }
+
+    /// Every source whose name starts with `prefix` and is `waiting` is `working` again; the
+    /// others keep their state. For an answer known to belong to a session but not to which of
+    /// its agents asked. Returns the new shown state when it changed.
+    pub fn answered(&mut self, prefix: &str, now: u64) -> Option<Shown> {
+        let waiting: Vec<String> = self
+            .loops
+            .iter()
+            .filter(|(source, active)| active.name == "waiting" && source.starts_with(prefix))
+            .map(|(source, _)| source.clone())
+            .collect();
+        let mut changed = None;
+        for source in waiting {
+            changed = self
+                .handle(&source, PetEvent::Loop("working".into()), now)
+                .or(changed);
+        }
+        changed
     }
 
     /// Advances time: ends one-shots, falls asleep, fidgets. Returns the new state if it changed.
@@ -353,6 +376,39 @@ mod tests {
         assert_eq!(name(&pet), "waving");
         pet.tick(320_000);
         assert_eq!(name(&pet), "idle");
+    }
+
+    #[test]
+    fn a_state_that_starts_while_asleep_is_shown_after_waking() {
+        let mut pet = arbiter();
+        pet.tick(300_000);
+        assert_eq!(name(&pet), "sleeping");
+        pet.handle(
+            "schedule:nightly",
+            PetEvent::Loop("working".into()),
+            301_000,
+        );
+        assert_eq!(name(&pet), "waking");
+        pet.tick(310_000);
+        assert_eq!(name(&pet), "working");
+        // The run was longer than the sleep threshold; the pet still idles before it sleeps.
+        pet.handle("schedule:nightly", PetEvent::Clear, 900_000);
+        pet.tick(901_000);
+        assert_eq!(name(&pet), "idle");
+        pet.tick(1_200_000);
+        assert_eq!(name(&pet), "sleeping");
+    }
+
+    #[test]
+    fn an_answer_ends_the_wait_of_its_own_session_only() {
+        let mut pet = arbiter();
+        pet.handle("s1/root", PetEvent::Loop("waiting".into()), 1_000);
+        pet.handle("s10/root", PetEvent::Loop("waiting".into()), 2_000);
+        pet.answered("s10/", 3_000);
+        assert_eq!(name(&pet), "alert", "s10 works and s1 still waits");
+        pet.answered("s1/", 5_000);
+        assert_eq!(name(&pet), "working");
+        assert_eq!(pet.answered("s1/", 6_000), None, "nothing waits");
     }
 
     #[test]

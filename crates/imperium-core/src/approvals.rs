@@ -15,6 +15,7 @@ use imperium_protocol::methods::{
 use tokio::sync::oneshot;
 
 use crate::DaemonState;
+use crate::pets::PetWait;
 
 /// The answer to a request whose text may be edited.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,8 @@ struct Pending {
     /// The session whose call the request stands for, when it is one (a bridged tool call).
     session_id: Option<String>,
     reply: Reply,
+    /// Keeps the pet waiting; dropped with the request, however it ends.
+    _pet: Option<PetWait>,
 }
 
 /// Why an answer was not taken.
@@ -155,12 +158,17 @@ impl Approvals {
             requested_at: Local::now().to_rfc3339(),
             text,
         };
+        // The pet is told the request's id, or the session it stands for, and nothing it says.
+        let pet = daemon
+            .pets()
+            .map(|pets| pets.wait_for_approval(id, session_id.as_deref()));
         self.lock().insert(
             id,
             Pending {
                 info: info.clone(),
                 session_id,
                 reply,
+                _pet: pet,
             },
         );
         daemon.announce(APPROVAL_REQUESTED, info);

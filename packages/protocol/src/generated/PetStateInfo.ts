@@ -8,4 +8,9 @@ durations: Array<number>, looping: boolean,
 /**
  * When the animation started, so every client draws it in phase.
  */
-since_unix_ms: number, hidden: boolean, };
+since_unix_ms: number, hidden: boolean, 
+/**
+ * The daemon's clock when it sent this. A client takes the difference to its own clock and
+ * draws by the daemon's, so its own clock may be wrong. Absent from an older daemon.
+ */
+now_unix_ms?: number, };

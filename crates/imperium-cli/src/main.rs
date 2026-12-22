@@ -104,6 +104,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Search { command } => search::run(command),
         Command::Run(args) => commands::direct::run_eval(args),
         Command::Resources { watch } => resources::show(watch),
+        Command::Pet(args) => rpc::block_on(async {
+            let (client, _) = rpc::connect().await?;
+            imperium_cli::pet::run(client, args).await
+        }),
         Command::McpServe {
             tools,
             environment,
