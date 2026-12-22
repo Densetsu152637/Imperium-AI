@@ -14,7 +14,7 @@ import { FIRST_USE_TIPS } from "../src/tour/tips.ts";
  */
 const LAYOUT = {
   arrangement: [
-    { id: "left", panels: ["projects", "sessions"] },
+    { id: "left", panels: ["project-list"] },
     { id: "main", panels: ["session", "preview"] },
   ],
   environment: "env-demo",

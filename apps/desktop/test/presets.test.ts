@@ -9,7 +9,7 @@ import type { LayoutShape } from "../src/layout/shapes.ts";
 
 const SHAPE: LayoutShape = {
   arrangement: [
-    { id: "left", panels: ["projects", "sessions"] },
+    { id: "left", panels: ["project-list", "review"] },
     { id: "main", panels: ["session"] },
     { id: "right", panels: ["agents", "mod:nursery:pets"] },
   ],
@@ -118,7 +118,7 @@ test("odd mod and panel ids (spaces, slashes, colons, long) survive export and i
   const odd = "mod:my mod/é@1:a:panel one";
   const long = `mod:long:${"p".repeat(200)}`;
   const shape: LayoutShape = {
-    arrangement: [{ id: "left", panels: ["projects", odd, long] }],
+    arrangement: [{ id: "left", panels: ["project-list", odd, long] }],
     hidden: [],
     modules: { agents: [odd] },
   };

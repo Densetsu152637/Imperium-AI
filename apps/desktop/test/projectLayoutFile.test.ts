@@ -10,7 +10,7 @@ import { PROJECT_LAYOUT_PATH, projectRoot, readProjectLayout, sessionFor, type F
 import { activeShape, editShape, saveOverride, usingRepoLayout, withRepoLayout, type Shapes } from "../src/layout/shapes.ts";
 
 const GLOBAL = { arrangement: [{ id: "main", panels: ["session"] }], hidden: ["usage"], modules: {} };
-const REPO = { arrangement: [{ id: "a", panels: ["projects"] }, { id: "b", panels: ["session"] }], hidden: [], modules: {} };
+const REPO = { arrangement: [{ id: "a", panels: ["project-list"] }, { id: "b", panels: ["session"] }], hidden: [], modules: {} };
 const ROOTS = {
   roots: [
     { index: 0, label: "scratch", path: "/s", kind: "scratch" },

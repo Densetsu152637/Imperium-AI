@@ -206,14 +206,14 @@ test("the tour points at the model buttons, and at no Local models panel", () =>
 // ---- Saved layouts drop the panel, one test per source ----------------------------------------
 
 const DEFAULTS = [
-  { id: "left", panels: ["projects", "sessions", "approvals"] },
+  { id: "left", panels: ["project-list", "approvals"] },
   { id: "main", panels: ["session"] },
   { id: "right", panels: ["agents", "review", "models", "telemetry"] },
 ];
 
 const OLD_SHAPE = {
   arrangement: [
-    { id: "left", panels: ["projects", "sessions"] },
+    { id: "left", panels: ["project-list"] },
     { id: "main", panels: ["session"] },
     { id: "right", panels: ["agents", "local-models", "models"] },
   ],

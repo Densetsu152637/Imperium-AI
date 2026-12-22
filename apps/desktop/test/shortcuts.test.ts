@@ -178,8 +178,8 @@ test("session switching and panel toggles are rebindable actions with their own 
   assert.equal(triggers(key("PageDown", { ctrlKey: true }), {}, "session.next"), true);
   assert.equal(triggers(key("PageUp", { metaKey: true }), {}, "session.previous"), true);
   assert.equal(triggers(key("PageDown"), {}, "session.next"), false, "a bare PageDown scrolls");
-  assert.equal(triggers(key("s", { ctrlKey: true, shiftKey: true }), {}, "panel.sessions.toggle"), true);
-  assert.equal(triggers(key("s", { ctrlKey: true }), {}, "panel.sessions.toggle"), false);
+  assert.equal(triggers(key("e", { ctrlKey: true, shiftKey: true }), {}, "panel.projects.toggle"), true);
+  assert.equal(triggers(key("e", { ctrlKey: true }), {}, "panel.projects.toggle"), false);
   // Every panel shortcut names a registered action, and each action serves one panel.
   const ids = new Set(SHORTCUT_ACTIONS.map((action) => action.id));
   for (const action of Object.values(PANEL_SHORTCUTS)) assert.ok(ids.has(action), action);

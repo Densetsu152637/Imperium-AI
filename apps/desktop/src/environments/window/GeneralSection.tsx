@@ -39,7 +39,7 @@ export function GeneralSection({ w, a }: { w: WindowState; a: WindowActions }) {
   const { saveEnvironment } = a;
   return (
     <div className="environment-section">
-      <Field label="Name" hint="Shown in the Environments panel and wherever the environment is picked.">
+      <Field label="Name" hint="Shown in the Projects panel and wherever the environment is picked.">
         <input
           ref={nameInput}
           type="text"

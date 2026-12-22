@@ -2,13 +2,13 @@
 
 import type { PanelCtx, PanelSet } from "./context";
 import { modPanels } from "./modPanels";
-import { environmentsPanel, sessionsPanel } from "./navPanels";
+import { projectsPanel } from "./navPanels";
 import { sessionPanel } from "./sessionPanel";
 import { approvalsPanel, sidePanels } from "./sidePanels";
 
 /** Builds the panels in the order they are laid out: left, approvals, session, right. */
 export function panelSet(ctx: PanelCtx): PanelSet {
-  const leftPanels = [environmentsPanel(ctx), sessionsPanel(ctx), ...modPanels(ctx, "left")];
+  const leftPanels = [projectsPanel(ctx), ...modPanels(ctx, "left")];
   const approvals = approvalsPanel(ctx);
   const session = sessionPanel(ctx);
   const rightPanels = [...sidePanels(ctx), ...modPanels(ctx, "right")];
