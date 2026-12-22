@@ -206,13 +206,15 @@ async fn a_project_that_turns_ratio_off_keeps_the_selected_profiles_limits() {
 #[tokio::test]
 async fn chat_in_home_keeps_the_selected_profiles_limits() {
     for harness in ["", "harness: ratio:user:consul\n"] {
-        let requests = Requests::default();
-        let url = recording_model(Arc::clone(&requests)).await;
-        let home = tempfile::tempdir().unwrap();
-        write_profile(home.path(), "reader", harness);
-        let state = daemon(home.path(), &url, true, "reader");
-        let mut user = connect(&state);
         for params in [json!({}), json!({"mode": "chat"})] {
+            // A model of its own: a session asks for its title once its first turn is over, which
+            // would be the first request the next session's turn is judged by.
+            let requests = Requests::default();
+            let url = recording_model(Arc::clone(&requests)).await;
+            let home = tempfile::tempdir().unwrap();
+            write_profile(home.path(), "reader", harness);
+            let state = daemon(home.path(), &url, true, "reader");
+            let mut user = connect(&state);
             let id = create(&mut user, params).await;
             assert_eq!(mode(&mut user, &id).await, "chat");
             assert_eq!(recorded_profile(home.path(), &id)["name"], "reader");
