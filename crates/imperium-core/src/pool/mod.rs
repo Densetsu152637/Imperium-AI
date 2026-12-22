@@ -64,7 +64,7 @@ pub enum PoolError {
         address: SocketAddr,
         source: std::io::Error,
     },
-    #[error("this computer's key, the secret `{KEY_SECRET}`: {0}")]
+    #[error("this computer's key, the secret `imperium.remote.noise`: {0}")]
     Key(String),
     #[error("the listener's certificate: {0}")]
     Certificate(#[from] TlsError),
