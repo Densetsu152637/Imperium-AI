@@ -13,7 +13,7 @@ const STDIN_TIMEOUT_MS = 10000;
 const STDIN_MAX_BYTES = 8 * 1024 * 1024;
 
 /** Read all of stdin as text. Resolves to '' on error or timeout. */
-export function readStdin() {
+export function readStdin(timeoutMs = STDIN_TIMEOUT_MS) {
   return new Promise((resolve) => {
     const chunks = [];
     let size = 0;
@@ -25,7 +25,7 @@ export function readStdin() {
       process.stdin.pause();
       resolve(size > STDIN_MAX_BYTES ? '' : Buffer.concat(chunks).toString('utf8'));
     };
-    const timer = setTimeout(() => { size = Infinity; finish(); }, STDIN_TIMEOUT_MS);
+    const timer = setTimeout(() => { size = Infinity; finish(); }, timeoutMs);
     timer.unref?.();
     try {
       process.stdin.on('data', (c) => {
@@ -135,13 +135,13 @@ export function preToolDecision(decision, reason) {
 }
 
 /** Run a hook: read stdin, call handler(input, env), print its JSON result, always exit 0. */
-export async function runHook(name, handler, env = process.env, host = env.DOCTRINE_HOST || 'claude') {
+export async function runHook(name, handler, env = process.env, host = env.DOCTRINE_HOST || 'claude', opts = {}) {
   process.exitCode = 0;
   let input = null;
   try {
-    input = parseInput(await readStdin());
+    input = parseInput(await readStdin(opts.requireInput ? 1000 : STDIN_TIMEOUT_MS));
     const portable = name === 'git-guard' && !['claude', 'claude-code'].includes(host);
-    if (!input && !portable) return;
+    if (!input && !portable && !opts.requireInput) return;
     const out = portable ? await portableHook(host, input) : await handler(input, env);
     if (out && typeof out === 'object') {
       trace(name, input, { out: summarize(out) }, env);
@@ -151,7 +151,10 @@ export async function runHook(name, handler, env = process.env, host = env.DOCTR
     }
   } catch (e) {
     trace(name, input, { error: String(e?.message ?? e) }, env);
-    if (['git-guard', 'leaf-guard', 'skill-guard', 'intake-gate', 'result-gate'].includes(name)) {
+    if (opts.requireInput) {
+      const reason = 'DOCTRINE-DENY:D-OWN-012: Policy hook failed. Check the Claude event and Pursue state and retry.';
+      process.stdout.write(JSON.stringify(preToolDecision('deny', reason)) + '\n');
+    } else if (['git-guard', 'leaf-guard', 'skill-guard', 'intake-gate', 'result-gate'].includes(name)) {
       const reason = 'DOCTRINE-DENY:guard-error: Guard failed.';
       const deny = name === 'result-gate' ? { decision: 'block', reason } : preToolDecision('deny', reason);
       process.stdout.write(JSON.stringify(deny) + '\n');

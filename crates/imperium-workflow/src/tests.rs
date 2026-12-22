@@ -1397,3 +1397,48 @@ fn the_bundled_doctrine_uses_the_imperium_entry_for_root_and_leaves() {
         );
     }
 }
+
+#[test]
+fn a_manifest_naming_a_missing_path_is_refused_with_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "AGENTS.md", "# Core\n");
+    write(
+        root,
+        ".claude-plugin/plugin.json",
+        r#"{"name": "sample", "version": "1.2.3"}"#,
+    );
+    write(
+        root,
+        "imperium-workflow.toml",
+        "iwc = '1.2'\n[roles]\nleaf = ['workflows/AGENTS.leaf.md']\n",
+    );
+
+    let error = Pack::load(root).unwrap_err().to_string();
+
+    assert!(error.contains("imperium-workflow.toml"), "{error}");
+    assert!(error.contains("workflows/AGENTS.leaf.md"), "{error}");
+    assert!(error.contains("pack version 1.2.3"), "{error}");
+    assert!(error.contains("not active"), "{error}");
+
+    write(root, "workflows/AGENTS.leaf.md", "# Leaf\n");
+    assert_eq!(Pack::load(root).unwrap().version.as_deref(), Some("1.2.3"));
+}
+
+/// Loading refuses a manifest that names a missing file and lists each one, so a re-pin that
+/// moves files fails here.
+#[test]
+fn every_path_the_bundled_doctrine_requires_exists() {
+    let project = tempfile::tempdir().unwrap();
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine");
+    let pack = Pack::load(&bundled).unwrap_or_else(|error| panic!("{error}"));
+    assert!(pack.version.is_some(), "the snapshot names its release");
+    let index = ContextIndex::new(vec![pack], project.path());
+    for role in ["root", "leaf"] {
+        for reference in index.resolve(role, "").required() {
+            index
+                .estimate(role, reference)
+                .unwrap_or_else(|error| panic!("{role} {reference}: {error}"));
+        }
+    }
+}

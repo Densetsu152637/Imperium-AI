@@ -1,0 +1,22 @@
+{
+  "1": [
+    {"phase":"Model","label":"model","profile":"doctrine:auditor","tier":1,"isolation":null,"schema":"1cf7d495af96","promptHash":"87dfa9fdaf925ad1"},
+    {"phase":"Trace","label":"trace:S1","profile":"doctrine:auditor","tier":1,"isolation":null,"schema":"9d0fe6dcc5b0","promptHash":"d6e79c611f3f42de"},
+    {"phase":"Verify","label":"verify:reachability","profile":"doctrine:critic","tier":1,"isolation":null,"schema":"df49cc2c0bb4","promptHash":"3f1698e877ecf897"}
+  ],
+  "2": [
+    {"phase":"Model","label":"model","profile":"doctrine:auditor","tier":2,"isolation":null,"schema":"1cf7d495af96","promptHash":"87dfa9fdaf925ad1"},
+    {"phase":"Trace","label":"trace:S1","profile":"doctrine:auditor","tier":2,"isolation":null,"schema":"9d0fe6dcc5b0","promptHash":"d6e79c611f3f42de"},
+    {"phase":"Trace","label":"trace:S2","profile":"doctrine:auditor","tier":2,"isolation":null,"schema":"9d0fe6dcc5b0","promptHash":"d9c4253277e2fe9d"},
+    {"phase":"Verify","label":"verify:exploitability","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"df49cc2c0bb4","promptHash":"2f7a37e7df735f28"},
+    {"phase":"Verify","label":"verify:reachability","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"df49cc2c0bb4","promptHash":"e26d2d278266b893"}
+  ],
+  "3": [
+    {"phase":"Model","label":"model","profile":"doctrine:auditor","tier":3,"isolation":null,"schema":"1cf7d495af96","promptHash":"87dfa9fdaf925ad1"},
+    {"phase":"Trace","label":"trace:S1","profile":"doctrine:auditor","tier":3,"isolation":null,"schema":"9d0fe6dcc5b0","promptHash":"d6e79c611f3f42de"},
+    {"phase":"Trace","label":"trace:S2","profile":"doctrine:auditor","tier":3,"isolation":null,"schema":"9d0fe6dcc5b0","promptHash":"d9c4253277e2fe9d"},
+    {"phase":"Verify","label":"verify:exploitability","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"df49cc2c0bb4","promptHash":"2f7a37e7df735f28"},
+    {"phase":"Verify","label":"verify:reachability","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"df49cc2c0bb4","promptHash":"e26d2d278266b893"},
+    {"phase":"Verify","label":"coverage","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"0d55c02d8021","promptHash":"ff70223fc82a377c"}
+  ]
+}

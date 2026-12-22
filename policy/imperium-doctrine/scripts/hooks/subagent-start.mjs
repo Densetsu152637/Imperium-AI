@@ -33,7 +33,7 @@ export function inboxLine(sessionId, env = process.env) {
 }
 
 function head(agentType, dir, inbox) {
-  return `[Imperium Doctrine leaf entrance] You run as agent ${agentType}, a leaf. Your entrance ${dir}/${LEAF_FILE} follows in full, so do not read it again; its relative links resolve from ${dir}/workflows/.${inbox}`;
+  return `[Imperium Doctrine leaf entrance] You run as agent ${agentType}, a leaf. Your entrance ${LEAF_FILE} follows in full, so do not read it again; its relative links resolve from ${dir}/workflows/.${inbox}`;
 }
 
 /** The start part for a plugin agent, or null when the input is not one or the entrance cannot be read. */

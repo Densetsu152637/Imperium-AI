@@ -34,7 +34,11 @@ export const MAX_CHARS = 9500;
 // to the measured combined total at the 120-character install path; the host has no confirmed total cap.
 // 20,300 (0.15.0 train): the merged workflow wiring, swarm skill rows and index text measured 20,122 at the 120-character install path; still
 // precautionary, the host has no confirmed total cap.
-export const TOTAL_BUDGET = 20300;
+// 21,100 (0.17.1, DCT-RULE/voice, 2026-12-22): the restored persona files (Niccolò Machiavelli the longest) and the
+// merged release/0.17.1 text measured 20,716 to 20,956 in CI and up to 21,020 locally at the 120-character install path;
+// the total rises from 20,300 to 21,100, the next hundred above the largest measured total. Still precautionary,
+// the host has no confirmed total cap.
+export const TOTAL_BUDGET = 21100;
 const NOT_PERSONALITY = new Set(['catalogue.md', 'voice.md']);
 const PARTS = ['persona', 'ledger', 'workflow', 'instructions', 'skills'];
 

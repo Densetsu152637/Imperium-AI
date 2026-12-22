@@ -56,10 +56,13 @@ function disjoint(sets) {
   return new Set(paths.map((p) => p.normalize().toLowerCase())).size === paths.length
 }
 
+const TEXT_RULE = 'Pull request text and commit messages go on standard input (git commit -F -, --body-file -) or in a file named after the repository, pull request (the branch until a number exists) and task, never a common name: parallel leaves share a temp folder. After every pull request create or edit, read the body back (gh pr view --json title,body), check that it describes this pull request, and report a mismatch.'
+
 const implement = (set, i) => agent(
   rules + 'Work only in the isolated worktree. ' +
   (set.length ? 'Edit only the listed files. ' : 'Inventory callers for the one selected unit and limit edits to its affected files. ') +
   'Record the rollback point, ensure characterization tests first, apply and commit the reproducible transform locally. ' +
+  TEXT_RULE + ' ' +
   'List manual residue, worktree and commit for independent inspection. Report failure if scope is insufficient. ' +
   JSON.stringify({ transform, files: set }),
   { label: 'write:' + (i + 1), phase: 'Transform', isolation: 'worktree', agentType: 'doctrine:implementer', model: model, effort, schema: verdict }
