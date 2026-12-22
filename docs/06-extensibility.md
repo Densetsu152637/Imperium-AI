@@ -1173,8 +1173,12 @@ only the window of that frame, and only for methods the mod's permissions cover.
 agent's status), `sessions.selected()`, and `sessions.onChange(...)`, which the app pushes at most
 every 250 ms. `sessions:select` (separate from `sessions:read`, and it grants no reading) adds
 `sessions.select(sessionId)`: the app shows that session in its main session panel and answers
-`true`; a session that is not listed changes nothing and answers `false`. From a panel in a window
-of its own, the request goes to the main window, which switches and comes forward. `pets:read` adds `pets.list()` (installed Pixel Pets packages, whether or not the
+`true`; a session that is not listed changes nothing and answers `false`. The host also requires the
+user's own press (a pointer release, Enter or Space) inside that mod, made within the last second:
+each press allows one switch, at most one per 500 ms, and a request without one answers `false`.
+From a panel in a window of its own, the request goes to the main window, which switches and comes
+forward. The unsent message and attachments stay with their session, and for 500 ms after a switch
+made by a mod the Allow, Always allow and answer buttons ignore clicks. `pets:read` adds `pets.list()` (installed Pixel Pets packages, whether or not the
 daemon's own pet is on) and `pets.strip(petId, animation)` (a `data:image/png` URL, served by the
 daemon from the pet's own `strips/` folder). `storage` adds `storage.get(key)` and
 `storage.set(key, value)`: JSON values kept per mod in the app's `mods` document, with keys up to

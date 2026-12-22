@@ -15,7 +15,7 @@ permissions are:
 | Permission     | Why |
 |----------------|-----|
 | `sessions:read`| Session snapshots and the raw session events that drive the pets. |
-| `sessions:select` | Showing a pet's session in the app's session panel when you double-click it (it reads nothing). |
+| `sessions:select` | Showing a pet's session in the app's session panel when you double-click it or press Enter on it (it reads nothing; the app allows one switch per press). |
 | `pets:read`    | The installed pets and their animation strips. |
 | `storage`      | Your settings, your pet and the extra pets. |
 

@@ -25,7 +25,7 @@ const PERMISSIONS: [(&str, &str); 5] = [
     ),
     (
         "sessions:select",
-        "switch the session the app shows (it cannot read or send anything)",
+        "switch the session the app shows and bring its window forward (it cannot read or send anything)",
     ),
     (
         "pets:read",

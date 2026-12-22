@@ -7,6 +7,7 @@ import { snapshotSessions } from "@imperium/client";
 
 import { environmentById } from "../environments/byId";
 import { useMainContextMods } from "../mods/MainContextHost";
+import { markModSwitch } from "../mods/switchGuard";
 import { modEnabled } from "../settings/settings";
 import { useDaemon } from "../shared/DaemonControl";
 import { emitPanelEvent } from "../shared/panelWindows";
@@ -76,7 +77,11 @@ export function useDaemonLink(state: AppState) {
       selected: store.selected,
       client,
       // A panel window asks the main window, which owns the selection.
-      select: (sessionId: string) => (isDetached ? emitPanelEvent({ kind: "select", sessionId }) : selectRef.current(sessionId)),
+      select: (sessionId: string) => {
+        if (isDetached) return void emitPanelEvent({ kind: "select", sessionId });
+        markModSwitch();
+        selectRef.current(sessionId);
+      },
     }),
     [store.allSessions, envs.environments, store.selected, client, isDetached],
   );

@@ -20,7 +20,8 @@ import behaviourSource from "./behaviour.js?raw";
 import { Gate } from "./clientGate";
 import { recordFault } from "./faults";
 import { modCommands } from "./modCommands";
-import { selectSession, type ModHost } from "./selectRequest";
+import { GESTURE_PORT, requestBridge } from "./requestBridge";
+import { recordGesture, selectSession, userIsActing, type ModHost } from "./selectRequest";
 
 type Listener = (params: SessionEventParams) => void;
 
@@ -56,12 +57,7 @@ const config = __CONFIG__;
 const listeners = {};
 const on = (kind, listener) => { (listeners[kind] ||= []).push(listener); };
 const waiting = new Map();
-let nextRequest = 1;
-const request = (method, params) => new Promise((resolve, reject) => {
-  const id = nextRequest++;
-  waiting.set(id, { resolve, reject });
-  window.parent.postMessage({ kind: "request", id, method, params }, "*");
-});
+__REQUEST__
 globalThis.__imperiumRequest = request;
 window.addEventListener("message", (message) => {
   if (message.source !== window.parent || !message.data) return;
@@ -114,6 +110,7 @@ globalThis.__imperiumDefine = (definition) => {
   };
   try { definition.activate(ctx); } catch (error) { document.body.textContent = "This mod failed to start: " + error; }
 };
+document.currentScript?.remove();
 `;
 
 /** CSS custom properties the frame inherits from the app's theme. */
@@ -145,13 +142,13 @@ button, input, select, textarea { font: inherit; }`;
 
 const escapeScript = (text: string) => text.replace(/<\/script/gi, "<\\/script");
 
-function frameDocument(mod: ModInfo, panelId: string): string {
+function frameDocument(mod: ModInfo, panelId: string, token: string): string {
   const sdk = `data:text/javascript;base64,${btoa(SDK)}`;
   const behaviour = `data:text/javascript;base64,${btoa(behaviourSource)}`;
   const config = JSON.stringify({ panelId, permissions: mod.permissions }).replace(/</g, "\\u003c");
   return `<!doctype html><html${prefersReducedMotion() ? ' class="reduce-motion"' : ""}><head><meta charset="utf-8"><style>${themeCss()}</style>
 <script type="importmap">${JSON.stringify({ imports: { "@imperium/mod-sdk": sdk, "@imperium/behaviour": behaviour } })}</script>
-<script>${escapeScript(BRIDGE.replace("__CONFIG__", config))}</script>
+<script>${escapeScript(BRIDGE.replace("__REQUEST__", () => requestBridge(token)).replace("__CONFIG__", () => config))}</script>
 <script type="module">${BEHAVIOUR_START}</script>
 </head><body></body><script type="module">${escapeScript(mod.source)}</script></html>`;
 }
@@ -259,7 +256,13 @@ export type { ModHost };
 
 export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: string; bus: ModBus; host: ModHost }) {
   const frame = useRef<HTMLIFrameElement>(null);
-  const document = useMemo(() => frameDocument(mod, panelId), [mod, panelId]);
+  // The token is new with each document; only the bridge of that document knows it.
+  const [document, token] = useMemo(() => {
+    const secret = crypto.randomUUID();
+    return [frameDocument(mod, panelId, secret), secret] as const;
+  }, [mod, panelId]);
+  const port = useRef<MessagePort | null>(null);
+  const handle = useRef<(data: unknown, viaPort: boolean) => void>(() => undefined);
   const latest = useRef(host);
   latest.current = host;
   // A frame can start before the app has connected; its daemon requests wait for the client.
@@ -282,11 +285,11 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
 
   // Requests from the frame. Only its own window is believed, and only for what it was granted.
   useEffect(() => {
-    const onMessage = (message: MessageEvent) => {
+    handle.current = (raw, viaPort) => {
       const target = frame.current?.contentWindow;
-      const data = message.data as { kind?: unknown; id?: unknown; method?: unknown; params?: unknown } | null;
-      // The frame's origin is opaque ("null"), so the sending window is what identifies it.
-      if (!target || message.source !== target || message.origin !== "null") return;
+      const data = raw as { kind?: unknown; id?: unknown; method?: unknown; params?: unknown } | null;
+      if (!target) return;
+      if (viaPort && data?.kind === "gesture") return recordGesture(mod.id);
       if (data?.kind !== "request" || typeof data.id !== "number" || typeof data.method !== "string") return;
       const { id, method } = data;
       const params = (typeof data.params === "object" && data.params !== null ? data.params : {}) as Record<string, unknown>;
@@ -309,7 +312,8 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
           case "sessions.selected":
             return selected;
           case "sessions.select":
-            return selectSession(latest.current, params, mod.id);
+            // Only over the private port, and only while the user is at this very frame.
+            return selectSession(latest.current, params, mod.id, viaPort && userIsActing() && window.document.activeElement === frame.current);
           case "pets.list":
             return petList(await daemon());
           case "pets.strip":
@@ -328,9 +332,24 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
         (error: unknown) => reply({ error: error instanceof Error ? error.message : String(error) }),
       );
     };
+    const onMessage = (message: MessageEvent) => {
+      const target = frame.current?.contentWindow;
+      // The frame's origin is opaque ("null"), so the sending window is what identifies it.
+      if (!target || message.source !== target || message.origin !== "null") return;
+      const data = message.data as { kind?: unknown; token?: unknown } | null;
+      const offered = data?.kind === GESTURE_PORT ? message.ports[0] : undefined;
+      if (offered) {
+        if (data?.token !== token) return offered.close();
+        port.current?.close();
+        port.current = offered;
+        offered.onmessage = (event) => handle.current(event.data, true);
+        return;
+      }
+      handle.current(message.data, false);
+    };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [mod]);
+  }, [mod, token]);
 
   // Pushes the sessions and selection when they change, at most every PUSH_INTERVAL_MS and only
   // when the snapshot differs from the last one sent (streaming text changes nothing in it).

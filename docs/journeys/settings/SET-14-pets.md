@@ -48,6 +48,8 @@ Edge and error branches
 | 5 | Browser preview | User-only keys fail with an error from the app bridge (S-01) |
 | 7-10 | The pet's session is no longer listed | Nothing changes and no error is shown |
 | 7-10 | A second open within 500 ms | Ignored; the next one after that works |
+| 7-10 | The panel asks without a new press of yours inside it | Nothing changes; each press allows one switch |
+| 7-10 | You click Allow, Always allow or an answer within 500 ms of the switch | The click is ignored; click again |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |
@@ -63,3 +65,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/settings-1: step 1: descriptions no longer end in the key (S-20) and rows that apply after a restart carry a "Needs restart" badge (F-03); step 2 notice is "Restart to apply" and Esc saves a typed value; step 4 button reads "Reset"; the config file row is "Config file". Not walked.
 - 2026-12-22 NURSERY/dblclick-session: added steps 6-10 (double-click or Enter on a pet opens its session, the hint line, panel windows). Not walked.
+- 2026-12-22 PR-577: a switch needs your own press in the panel; permission buttons pause briefly after it. Not walked.

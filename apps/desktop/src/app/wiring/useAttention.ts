@@ -5,6 +5,7 @@ import { useEffect, useRef } from "react";
 
 import { updateNotice } from "../../shared/attention";
 import { acceptsSelect } from "../../mods/selectRequest";
+import { markModSwitch } from "../../mods/switchGuard";
 import { listenPanelEvents } from "../../shared/panelWindows";
 import { focusMainWindow, notify, onNoticeOpened } from "../../shared/notify";
 import type { AppState } from "../useAppState";
@@ -37,6 +38,7 @@ export function useAttention({ isDetached, updates, settingsModel, store }: AppS
     if (isDetached) return;
     return listenPanelEvents((event) => {
       if (event.kind !== "select" || !acceptsSelect(sessionsRef.current, event.sessionId)) return;
+      markModSwitch();
       selectSessionRef.current(event.sessionId);
       void focusMainWindow();
     });

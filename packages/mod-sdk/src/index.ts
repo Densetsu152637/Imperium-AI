@@ -151,7 +151,8 @@ export type ModContext = {
     /**
      * Shows session `sessionId` in the app's main session panel (`sessions:select`; it also
      * switches from a panel in a window of its own). Resolves true when the app switched, false
-     * for a session that is not listed (nothing changes); rejects without the permission.
+     * for a session that is not listed, or without a press of the user's inside this mod to answer
+     * (one switch per press); nothing changes then. Rejects without the permission.
      */
     select(sessionId: string): Promise<boolean>;
   };
