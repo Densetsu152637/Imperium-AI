@@ -1,7 +1,8 @@
 //! Replacing a file with a new one through handles: the user's saves (`files.write`).
 //!
-//! A new file is made in a held folder ([`create_beside`]), given what the old one had
-//! ([`keep_metadata`]) and renamed over it in one step ([`rename_over`]). The folder is always
+//! A new file is made in a held folder with the old one's access list ([`access_of`],
+//! [`create_beside`]), given the rest of what that had ([`keep_metadata`]) and renamed over it in
+//! one step ([`rename_over`]). The folder is always
 //! the open handle, never a path, so a folder swapped for a link meanwhile redirects nothing.
 //! `ReplaceFileW` and `MoveFileExW` take paths, and so do Win32's own named streams; the native
 //! calls (`NtCreateFile`, `NtSetInformationFile`) take a root handle, so they are used here.
@@ -40,7 +41,8 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION,
     OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SE_DACL_AUTO_INHERIT_REQ,
-    SetKernelObjectSecurity, SetSecurityDescriptorControl,
+    SE_DACL_PROTECTED, SECURITY_DESCRIPTOR_CONTROL, SetKernelObjectSecurity,
+    SetSecurityDescriptorControl,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED,
@@ -131,23 +133,49 @@ pub fn file_system(file: &std::fs::File) -> io::Result<String> {
     Ok(String::from_utf16_lossy(&name[..end]))
 }
 
+/// Who may open a file: its access list and its integrity label.
+pub struct Access(Descriptor);
+
+/// The access list and the integrity label of `file`, for a new file to be made with.
+///
+/// # Errors
+/// When they cannot be read.
+pub fn access_of(file: &std::fs::File) -> io::Result<Access> {
+    let parts = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+    let (descriptor, _) = security(file, parts).map_err(|error| said("its access list", error))?;
+    // Protected: Windows adds nothing of what the folder gives. `keep_metadata` sets the list
+    // again as the old file has it, protected or not.
+    set_control(&descriptor, SE_DACL_PROTECTED)?;
+    Ok(Access(descriptor))
+}
+
 /// Makes the new file `name` in `folder`, which must not exist, open for everything a replacement
 /// does. Other programs may read it but not write it while it is open.
 ///
+/// It has `access` from the start. Were that set on a file made with what the folder gives, a
+/// program let in by the folder could open the file in between, and an open handle keeps its
+/// rights whatever the access list says later.
+///
 /// # Errors
 /// When the name exists or is not one plain name, or no file may be made there.
-pub fn create_beside(folder: &std::fs::File, name: &str) -> io::Result<std::fs::File> {
+pub fn create_beside(
+    folder: &std::fs::File,
+    name: &str,
+    access: &Access,
+) -> io::Result<std::fs::File> {
     open_relative(
         folder,
         &plain_name(name)?,
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC | WRITE_OWNER,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         FILE_CREATE,
+        Some(&access.0),
     )
 }
 
 /// Gives `new` what `old` has besides its bytes (see the module's documentation), and checks that
-/// it has it. Made before the bytes are written, `new` never shows them to anyone `old` does not.
+/// it has it. `new` comes from [`create_beside`] with the access of `old`, so it never shows its
+/// bytes to anyone `old` does not.
 ///
 /// # Errors
 /// When something cannot be kept; the message says what. `new` is then not fit to replace `old`.
@@ -287,13 +315,15 @@ fn plain_name(name: &str) -> io::Result<Vec<u16>> {
 }
 
 /// Opens `name` relative to the open handle `root`: a file of a folder, or, from a file's own
-/// handle, its stream `:name:$DATA`. A link is opened itself, never followed.
+/// handle, its stream `:name:$DATA`. A link is opened itself, never followed. A file made here gets
+/// `security`, or else what its folder gives.
 fn open_relative(
     root: &std::fs::File,
     name: &[u16],
     access: u32,
     share: u32,
     disposition: u32,
+    security: Option<&Descriptor>,
 ) -> io::Result<std::fs::File> {
     let length = u16::try_from(size_of_val(name))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the name is too long"))?;
@@ -307,13 +337,14 @@ fn open_relative(
         RootDirectory: root.as_raw_handle(),
         ObjectName: &name,
         Attributes: OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: null(),
+        SecurityDescriptor: security.map_or(null(), |descriptor| descriptor.0.cast_const().cast()),
         SecurityQualityOfService: null(),
     };
     let mut handle: HANDLE = null_mut();
     let mut done = IO_STATUS_BLOCK::default();
     // SAFETY: `attributes` points to `name`, and that to the caller's characters with their exact
-    // length (the call only reads them); all outlive the call, as does the borrowed `root`.
+    // length (the call only reads them); all outlive the call, as do the borrowed `root` and the
+    // valid descriptor `security` holds, which is only read too.
     // `handle` and `done` are valid out-pointers; the allocation size and the extended attributes
     // are optional and null. The open is synchronous, so nothing is written after the return.
     let status = unsafe {
@@ -474,6 +505,16 @@ fn comparable(text: &str) -> String {
     format!("{kind}:{flags}{entries}")
 }
 
+/// Turns one control bit of a descriptor on.
+fn set_control(descriptor: &Descriptor, bit: SECURITY_DESCRIPTOR_CONTROL) -> io::Result<()> {
+    // SAFETY: `descriptor` holds a valid descriptor in writable memory that nothing else uses
+    // during the call, which changes only the control bit named.
+    if unsafe { SetSecurityDescriptorControl(descriptor.0, bit, bit) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Gives `new` one part of the security descriptor of `old` exactly, inherited entries included,
 /// and reads it back.
 fn copy_security(
@@ -487,18 +528,7 @@ fn copy_security(
     }
     if part == DACL_SECURITY_INFORMATION {
         // Asks Windows to keep the mark that the inherited entries follow the folder.
-        // SAFETY: `descriptor` is valid, writable and this function's own; the call changes only
-        // the control bit named.
-        let ok = unsafe {
-            SetSecurityDescriptorControl(
-                descriptor.0,
-                SE_DACL_AUTO_INHERIT_REQ,
-                SE_DACL_AUTO_INHERIT_REQ,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        set_control(&descriptor, SE_DACL_AUTO_INHERIT_REQ)?;
     }
     // Not `SetSecurityInfo`, which works the inherited entries out again from the folder.
     // SAFETY: the handle is `new`'s own and open for the call; `descriptor` is valid and only
@@ -532,8 +562,17 @@ fn copy_streams(old: &std::fs::File, new: &std::fs::File) -> io::Result<()> {
             FILE_GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
+            None,
         )?;
-        let mut to = open_relative(new, name, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_CREATE)?;
+        // A stream has the access list of its file, which `new` was made with.
+        let mut to = open_relative(
+            new,
+            name,
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            None,
+        )?;
         io::copy(&mut from, &mut to)?;
         to.sync_all()?;
     }
@@ -623,6 +662,11 @@ mod tests {
             .unwrap()
     }
 
+    /// Makes `name` with the access of an ordinary file, where the test is not about that.
+    fn create(folder: &std::fs::File, name: &str) -> io::Result<std::fs::File> {
+        create_beside(folder, name, &access_of(&tempfile::tempfile()?)?)
+    }
+
     fn whole_replacements(folder: &std::fs::File) -> bool {
         matches!(file_system(folder).unwrap().as_str(), "NTFS" | "ReFS")
     }
@@ -632,12 +676,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = open_folder(dir.path());
         for name in ["", ".", "..", r"a\b", "a/b", "a:b", r"..\x", "a\0b"] {
-            assert!(create_beside(&folder, name).is_err(), "{name:?}");
+            assert!(create(&folder, name).is_err(), "{name:?}");
         }
-        let mut made = create_beside(&folder, "new.txt").unwrap();
+        let mut made = create(&folder, "new.txt").unwrap();
         made.write_all(b"new").unwrap();
         assert_eq!(std::fs::read(dir.path().join("new.txt")).unwrap(), b"new");
-        let again = create_beside(&folder, "new.txt").unwrap_err();
+        let again = create(&folder, "new.txt").unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         discard(&made).unwrap();
         drop(made);
@@ -657,7 +701,7 @@ mod tests {
         for (way, open) in [(Way::Posix, true), (Way::Plain, false)] {
             std::fs::write(&target, "old").unwrap();
             let mut reader = std::fs::File::open(&target).unwrap();
-            let mut new = create_beside(&folder, "new.tmp").unwrap();
+            let mut new = create(&folder, "new.tmp").unwrap();
             new.write_all(b"new").unwrap();
             if open {
                 rename_over(&new, &folder, "target.txt", way).unwrap();
@@ -689,7 +733,7 @@ mod tests {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&target)
             .unwrap();
-        let new = create_beside(&folder, "new.tmp").unwrap();
+        let new = create(&folder, "new.tmp").unwrap();
         let refused = rename_over(&new, &folder, "target.txt", Way::Posix);
         assert!(matches!(refused, Err(RenameError::Held(_))), "{refused:?}");
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
@@ -729,9 +773,8 @@ mod tests {
         )
         .unwrap();
 
-        let new = create_beside(&folder, "new.txt").unwrap();
+        let new = create_beside(&folder, "new.txt", &access_of(&old).unwrap()).unwrap();
         let access = |file: &std::fs::File| security(file, DACL_SECURITY_INFORMATION).unwrap().1;
-        assert_ne!(access(&old), access(&new));
         keep_metadata(&old, &new).unwrap();
         assert_eq!(access(&old), access(&new));
         assert!(access(&new).starts_with("D:P"), "{}", access(&new));
@@ -744,6 +787,41 @@ mod tests {
         let copied = dir.path().join(format!("new.txt:{first}"));
         assert_eq!(std::fs::read_to_string(copied).unwrap(), zone);
         assert!(std::fs::read(dir.path().join(format!("new.txt:{second}"))).is_ok());
+    }
+
+    /// The new file never has what its folder gives and the old file does not, not even before
+    /// `keep_metadata`; after that a list that follows the folder is again marked as one.
+    #[test]
+    fn a_file_is_made_with_the_access_list_of_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (private, shared) = (dir.path().join("private"), dir.path().join("shared"));
+        std::fs::write(&private, "old").unwrap();
+        super::super::restrict_to_current_user(&private).unwrap();
+        // Everyone, by its well-known id, on every file of the folder.
+        let granted = std::process::Command::new("icacls")
+            .arg(dir.path())
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        std::fs::write(&shared, "old").unwrap();
+
+        let folder = open_folder(dir.path());
+        let access = |file: &std::fs::File| security(file, DACL_SECURITY_INFORMATION).unwrap().1;
+        let (private, shared) = (
+            std::fs::File::open(private).unwrap(),
+            std::fs::File::open(shared).unwrap(),
+        );
+        assert!(access(&shared).contains(";;;WD)"), "{}", access(&shared));
+        assert!(!access(&private).contains(";;;WD)"), "{}", access(&private));
+
+        let new = create_beside(&folder, "new-1", &access_of(&private).unwrap()).unwrap();
+        assert_eq!(access(&new), access(&private));
+
+        let new = create_beside(&folder, "new-2", &access_of(&shared).unwrap()).unwrap();
+        keep_metadata(&shared, &new).unwrap();
+        assert_eq!(access(&new), access(&shared));
+        assert!(!access(&new).starts_with("D:P"), "{}", access(&new));
     }
 
     #[test]

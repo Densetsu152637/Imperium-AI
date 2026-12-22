@@ -1358,6 +1358,63 @@ async fn a_replaced_file_keeps_its_mode_group_attributes_access_list_and_flags()
     assert_eq!(attribute("user.test").trim(), "value");
 }
 
+/// A resource fork larger than any buffer it is first read into is not cut: it is whole on the new
+/// file, or the file was written in place and the save says so.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_large_resource_fork_survives_a_save() {
+    let f = fixture();
+    f.put("forked.txt", "one\n");
+    // The fork by its path, as `cp` and the Finder reach it.
+    let fork = f.project.join("forked.txt/..namedfork/rsrc");
+    let bytes: Vec<u8> = (0..300_000u32).map(|at| (at % 251) as u8).collect();
+    fs::write(&fork, &bytes).unwrap();
+    let base = f.base("forked.txt").await;
+    let saved = f
+        .save(f.params("forked.txt", Some(base.clone()), "two\n"))
+        .await
+        .unwrap();
+    assert_eq!(f.bytes("forked.txt"), b"two\n");
+    assert!(fs::read(&fork).unwrap() == bytes, "the fork was changed");
+    assert!(
+        saved.note.is_some() || saved.file_id != base.file_id,
+        "{:?}",
+        saved.note
+    );
+}
+
+/// While the new bytes are written, the file they go to has no entry its folder gave it and the
+/// saved file does not have.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_new_bytes_are_never_open_to_whom_the_folder_lets_in() {
+    let f = fixture();
+    f.put("guarded.txt", "one\n");
+    let folder = f.project.display().to_string();
+    let entry = "everyone allow read,file_inherit";
+    assert!(run("chmod", &["+a", entry, &folder]));
+    f.put("witness", "");
+    let listed = |name: &str| {
+        let path = f.project.join(name).display().to_string();
+        printed("ls", &["-le", &path])
+    };
+    assert!(listed("witness").contains("everyone"), "the entry is given");
+    assert!(!listed("guarded.txt").contains("everyone"));
+
+    let base = f.base("guarded.txt").await;
+    let hook = hooks::install("before_stage_write", "guarded.txt");
+    let save = f.save_later(f.params("guarded.txt", Some(base), "two\n"));
+    hook.arrived().await;
+    let beside = leftovers(&f.project);
+    assert_eq!(beside.len(), 1);
+    let during = listed(&beside[0]);
+    hook.release();
+    assert!(!during.contains("everyone"), "{during}");
+    let saved = save.await.unwrap().unwrap();
+    assert!(saved.note.is_none(), "{:?}", saved.note);
+    assert!(!listed("guarded.txt").contains("everyone"));
+}
+
 /// An access list entry and the `Zone.Identifier` stream are on the new file; a compressed and a
 /// sparse file are written in place and stay what they are.
 #[cfg(windows)]

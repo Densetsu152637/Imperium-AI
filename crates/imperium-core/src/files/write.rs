@@ -757,6 +757,7 @@ fn not_kept(kept: io::Result<()>) -> Result<Option<String>, FilesError> {
 /// Puts the bytes in the new file. A test can make it stop half way, as on a full disk.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn fill(file: &mut std::fs::File, bytes: &[u8], shown: &Path) -> Result<(), FilesError> {
+    hooks::park_blocking("before_stage_write", shown);
     let written = if hooks::fails("stage_write", shown) {
         file.write_all(&bytes[..bytes.len() / 2])
             .and(Err(io::ErrorKind::StorageFull.into()))
@@ -857,8 +858,13 @@ mod beside {
         if let Some(why) = no_one_step(&file_system) {
             return Ok(Staged::InPlace(why));
         }
+        let access = match replace::access_of(old) {
+            Ok(access) => access,
+            Err(error) => return Ok(Staged::InPlace(error.to_string())),
+        };
         let folder = target.parent.try_clone().map_err(FilesError::Io)?;
-        let file = match replace::create_beside(&folder.into_std_file(), &name) {
+        // Made with the old file's access list: nobody opens it whom that keeps out.
+        let file = match replace::create_beside(&folder.into_std_file(), &name, &access) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 return Ok(Staged::InPlace(
@@ -869,7 +875,6 @@ mod beside {
         };
         let mut beside = Beside { file: Some(file) };
         let file = beside.file.as_mut().ok_or(FilesError::Missing)?;
-        // Before the bytes: nobody reads them whom the old file's access list keeps out.
         let kept = if hooks::fails("metadata_copy", shown) {
             Err(made_to_fail())
         } else {
@@ -896,6 +901,9 @@ mod beside {
 
     /// An attribute macOS itself puts on the files a program makes, and that cannot be set.
     const SET_BY_THE_SYSTEM: &[u8] = b"com.apple.provenance";
+
+    /// Largest buffer an attribute is read into; a file with a larger one is not replaced.
+    const MOST_ATTRIBUTE_BYTES: usize = 64 * 1024 * 1024;
 
     /// The temporary file; removed when dropped unless it took the target's name.
     #[derive(Debug)]
@@ -946,7 +954,8 @@ mod beside {
             return Ok(Staged::InPlace(why));
         }
         let mut options = OpenOptions::new();
-        // Nobody else reads it until it has the permissions of the file it stands for.
+        // Nobody else reads it until it has the permissions of the file it stands for. On Linux
+        // the mode also limits an access list the folder gives; on macOS it does not (see below).
         options.write(true).create_new(true).mode(0o600);
         let folder = target.parent.try_clone().map_err(FilesError::Io)?;
         let file = match folder.open_with(&name, &options) {
@@ -964,6 +973,13 @@ mod beside {
             file: Some(file),
         };
         let file = beside.file.as_mut().ok_or(FilesError::Missing)?;
+        // An entry the folder gave the new file lets its user read it whatever the mode is, so it
+        // goes before the bytes come. No call makes a file with an access list in a held folder:
+        // who opens the empty file before this line can still read what is written to it.
+        #[cfg(target_os = "macos")]
+        if let Some(why) = not_kept(keep_access_list(old, file))? {
+            return Ok(Staged::InPlace(why));
+        }
         fill(file, bytes, shown)?;
         let kept = if hooks::fails("metadata_copy", shown) {
             Err(made_to_fail())
@@ -983,6 +999,11 @@ mod beside {
         io::Error::new(error.kind(), format!("{what} could not be kept ({error})"))
     }
 
+    #[cfg(target_os = "macos")]
+    fn keep_access_list(old: &std::fs::File, new: &std::fs::File) -> io::Result<()> {
+        imperium_ipc::copy_access_list(old, new).map_err(|error| said("its access list", error))
+    }
+
     /// Gives `new` the group, extended attributes and mode of `old`, and on macOS its access list,
     /// flags and creation time, or says what it cannot have.
     fn keep_metadata(old: &std::fs::File, new: &std::fs::File) -> io::Result<()> {
@@ -996,7 +1017,7 @@ mod beside {
         }
         copy_attributes(old, new).map_err(|error| said("its extended attributes", error))?;
         #[cfg(target_os = "macos")]
-        imperium_ipc::copy_access_list(old, new).map_err(|error| said("its access list", error))?;
+        keep_access_list(old, new)?;
         // After those: a change of group clears set-id bits, and an access list sets the mode.
         new.set_permissions(std::fs::Permissions::from_mode(had.mode() & 0o7777))
             .map_err(|error| said("its permissions", error))?;
@@ -1036,16 +1057,13 @@ mod beside {
     }
 
     fn attribute_names(file: &std::fs::File) -> Result<Vec<Vec<u8>>, Errno> {
-        // The kernel's own limits on the list and on one value (`XATTR_LIST_MAX`,
-        // `XATTR_SIZE_MAX`).
-        let mut list = vec![0u8; 64 * 1024];
-        let length = match flistxattr(file, &mut list[..]) {
-            Ok(length) => length,
+        let list = match read_whole(|buffer| flistxattr(file, buffer)) {
+            Ok(list) => list,
             // A file system without extended attributes.
             Err(Errno::NOTSUP | Errno::NOSYS) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        Ok(list[..length]
+        Ok(list
             .split(|byte| *byte == 0)
             .filter(|name| !name.is_empty() && *name != SET_BY_THE_SYSTEM)
             .map(<[u8]>::to_vec)
@@ -1053,10 +1071,59 @@ mod beside {
     }
 
     fn attribute(file: &std::fs::File, name: &[u8]) -> Result<Vec<u8>, Errno> {
-        let mut value = vec![0u8; 64 * 1024];
-        let length = fgetxattr(file, name, &mut value[..])?;
-        value.truncate(length);
-        Ok(value)
+        read_whole(|buffer| fgetxattr(file, name, buffer))
+    }
+
+    /// All that `read` gives, into a buffer that grows until it is not filled; `ERANGE` when it is
+    /// more than [`MOST_ATTRIBUTE_BYTES`]. A full buffer proves nothing: macOS reads a resource
+    /// fork that does not fit up to the buffer's end and reports success.
+    fn read_whole(
+        mut read: impl FnMut(&mut [u8]) -> Result<usize, Errno>,
+    ) -> Result<Vec<u8>, Errno> {
+        // Linux's own limit on a list and on one value (`XATTR_LIST_MAX`, `XATTR_SIZE_MAX`).
+        let mut size = 64 * 1024;
+        while size <= MOST_ATTRIBUTE_BYTES {
+            let mut buffer = vec![0u8; size];
+            match read(&mut buffer) {
+                Ok(length) if length < size => {
+                    buffer.truncate(length);
+                    return Ok(buffer);
+                }
+                Ok(_) | Err(Errno::RANGE) => size *= 4,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Errno::RANGE)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A source that cuts what does not fit without saying so, as macOS does with a resource
+        /// fork, and one that refuses, as every other attribute does.
+        #[test]
+        fn an_attribute_is_read_whole_or_not_at_all() {
+            for refuses in [false, true] {
+                let read = |length: usize| {
+                    read_whole(|buffer| {
+                        if refuses && length > buffer.len() {
+                            return Err(Errno::RANGE);
+                        }
+                        let read = length.min(buffer.len());
+                        buffer[..read].fill(7);
+                        Ok(read)
+                    })
+                };
+                for length in [0, 5, 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1, 300_000] {
+                    assert_eq!(read(length), Ok(vec![7; length]), "{length} {refuses}");
+                }
+                let over = read(MOST_ATTRIBUTE_BYTES + 1);
+                assert_eq!(over, Err(Errno::RANGE), "{refuses}");
+            }
+            let refused = read_whole(|_| Err(Errno::PERM));
+            assert_eq!(refused, Err(Errno::PERM));
+        }
     }
 }
 
