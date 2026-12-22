@@ -514,6 +514,7 @@ impl Settings {
                 "web.search_fallback has {name:?}; each entry must be local, searxng, brave, tavily, kagi, or exa"
             ));
         }
+        self.web.local.validate()?;
         if self.web.cache_ttl_s > 30 * 24 * 3600 {
             return Err("web.cache_ttl_s must be at most 2592000 (30 days)".into());
         }

@@ -4,6 +4,8 @@ use std::net::{TcpListener, TcpStream};
 use imperium_local::searxng_env::Serve;
 use imperium_tools::CapClass;
 
+mod manage;
+
 use super::port::{lsof_listeners, tcp_listeners};
 use super::processes::{start_mark, stat_start};
 use super::*;
@@ -18,7 +20,7 @@ const STAND_IN: &str = "local_search::tests::stand_in_server";
 /// The search server of these tests: this test binary, started with this test's name and then
 /// the launcher's own arguments, which the test harness reads as names of no test. It answers
 /// as the launcher's gate does (`serve`, or `share` with the pinned servers' socket options), or
-/// never listens (`silent`). On the port of the mode
+/// never listens (`silent`). In mode `walled` its engine google is paused. On the port of the mode
 /// `silent on <port>` it never listens, and on that of `quit on <port>` it exits; on any other port
 /// both serve.
 #[test]
@@ -93,6 +95,9 @@ fn stand_in_server() {
             drop(stream);
             std::thread::sleep(Duration::from_secs(180));
             return;
+        } else if mode == "walled" && request.starts_with("GET /imperium/suspensions ") {
+            let google = r#"{"google": {"remaining_s": 86400, "reason": "CAPTCHA <b>"}}"#;
+            answer(&mut stream, "200 OK", google);
         } else {
             answer(&mut stream, "200 OK", r#"{"results": []}"#);
         }
@@ -211,6 +216,7 @@ impl Home {
                     ),
                 ],
             )),
+            ..Setup::default()
         };
         Arc::new(LocalSearch::new(self.data().to_path_buf(), setup))
     }

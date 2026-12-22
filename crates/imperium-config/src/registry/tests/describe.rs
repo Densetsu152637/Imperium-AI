@@ -82,7 +82,7 @@ fn describe_lists_known_keys_with_defaults_and_sources() {
     assert_eq!(get("workflow.enforce").default, Json::from("warn"));
 
     let search = get("web.search");
-    assert_eq!(search.default, Json::from("none"));
+    assert_eq!(search.default, Json::from("local"));
     assert_eq!(search.value, Json::from("brave"));
     assert_eq!(search.source.kind(), "user");
     assert_eq!(
@@ -94,6 +94,23 @@ fn describe_lists_known_keys_with_defaults_and_sources() {
     assert_eq!(key.def.kind, SettingKind::SecretRef);
     assert_eq!(key.value, Json::from("brave"), "only the secret's name");
     assert_eq!(key.source.kind(), "user");
+}
+
+/// Every key of `[web.local]` is a setting with words for a person, and none is a setting only on
+/// paper.
+#[test]
+fn every_local_search_key_is_described() {
+    let defaults = default_values();
+    let Json::Object(local) = lookup(&defaults, "web.local") else {
+        panic!("[web.local] is a table");
+    };
+    let described: std::collections::BTreeSet<&str> = SETTINGS
+        .iter()
+        .filter(|def| !def.description.is_empty() && !def.restart)
+        .filter_map(|def| def.key.strip_prefix("web.local."))
+        .collect();
+    let keys: std::collections::BTreeSet<&str> = local.keys().map(String::as_str).collect();
+    assert_eq!(described, keys);
 }
 
 #[test]

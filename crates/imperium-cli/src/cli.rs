@@ -33,6 +33,7 @@ use crate::commands::session::SessionCommand;
 use crate::commands::workflow::WorkflowCommand;
 use crate::commands::workspaces::WorkspacesCommand;
 use crate::plugins;
+use crate::search::SearchCommand;
 
 /// The release tag and short commit this build came from, as `--version` prints them
 /// (`0.2.281-experimental (223a0d02)`; `0.2.0-dev (<commit or unknown>)` for a local build).
@@ -221,6 +222,11 @@ pub(crate) enum Command {
     Runtime {
         #[command(subcommand)]
         command: RuntimeCommand,
+    },
+    /// Web search on this computer: SearXNG, run by Imperium.
+    Search {
+        #[command(subcommand)]
+        command: SearchCommand,
     },
     /// Serve the Claude harness: an MCP server on standard input and output that lets an
     /// external agent such as Claude Code start sessions, follow them and answer their

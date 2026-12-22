@@ -18,10 +18,16 @@
 //! parent), so each launch is written to `run/instance.json` and the next daemon stops what is
 //! left. It stops a process only when its id, its start time, the launch id and the launcher's
 //! absolute path in its command line are all the recorded ones; never by name.
+//!
+//! **Settings.** `[web.local]` is read when the server starts. When a search finds that it changed,
+//! the server is started again with it. Engines that refused searches are left out until their
+//! pause is over ([`suspensions`]). What the user does with the install is in [`manage`].
 
 mod command;
+mod manage;
 mod port;
 mod processes;
+mod suspensions;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -31,17 +37,23 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use imperium_config::LocalSearchSettings;
 use imperium_local::searxng_env::{self, LocalSettings, Managed};
+use imperium_protocol::methods::LocalSearchJob;
 use imperium_tools::{CapScope, Ended, SPAWNED_MARK, SpawnIo, Supervised};
 use imperium_web::{LocalEndpoint, LocalEndpointFuture, LocalInstance, WebError};
 use tokio::process::Command;
 use tokio::sync::watch;
 
+pub(crate) use self::manage::Action;
+
 use self::command::{
     child_env, command_line, ended_text, free_port, random_hex, run_spec, says_address_in_use,
 };
+use self::manage::{Installer, install_from_network};
 use self::port::{PortUse, is_listened_on, port_use};
 use self::processes::{Instance, Member, end_members, instance_path, sweep, tree};
+use self::suspensions::Suspensions;
 use crate::DaemonState;
 
 /// Ports tried before a start gives up.
@@ -54,6 +66,10 @@ const HEALTH_POLL: Duration = Duration::from_millis(250);
 const HEALTH_ANSWER: Duration = Duration::from_secs(10);
 /// Longest wait for a stopped server to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+/// Longest wait for the server to say which engines are paused. It asks no engine for that.
+const SUSPENSIONS_ANSWER: Duration = Duration::from_secs(1);
+/// The largest such answer that is read.
+const SUSPENSIONS_BYTES: usize = 64 * 1024;
 /// How much of the end of the log an error shows.
 const TAIL_BYTES: u64 = 16 * 1024;
 const TAIL_LINES: usize = 12;
@@ -97,6 +113,8 @@ struct Setup {
     pick_port: PickPort,
     /// Run in place of the install's Python.
     stand_in: Option<StandIn>,
+    /// Downloads and installs what the user approved.
+    install: Installer,
 }
 
 impl Default for Setup {
@@ -105,6 +123,7 @@ impl Default for Setup {
             timings: Timings::default(),
             pick_port: Box::new(free_port),
             stand_in: None,
+            install: Box::new(install_from_network),
         }
     }
 }
@@ -119,6 +138,12 @@ pub(crate) struct LocalSearch {
     state: tokio::sync::Mutex<State>,
     /// Set once, when the daemon stops: a start in progress gives up.
     closing: watch::Sender<bool>,
+    /// `[web.local]` as the daemon has it now; `None` until it said.
+    wanted: Mutex<Option<LocalSearchSettings>>,
+    /// The latest install or update.
+    job: Mutex<Option<LocalSearchJob>>,
+    /// Held while the install on disk is changed, so only one change runs at a time.
+    working: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for LocalSearch {
@@ -137,6 +162,17 @@ struct State {
     failures: Failures,
     /// The install that is not started again, and what to say about it.
     given_up: Option<(String, String)>,
+    /// Why the server failed last; `None` once it was healthy again.
+    last_failure: Option<String>,
+}
+
+impl State {
+    /// Forgets the failures: the user changed the install, or asked for another try.
+    fn forgive(&mut self) {
+        self.failures = Failures::default();
+        self.given_up = None;
+        self.last_failure = None;
+    }
 }
 
 /// A healthy server that owned its port when it was last asked for.
@@ -146,6 +182,8 @@ struct Running {
     /// The server, first, and its descendants as they were when it was last asked for.
     members: Vec<Member>,
     commit: String,
+    /// The settings it was started with.
+    wanted: LocalSearchSettings,
     launch_id: String,
     endpoint: LocalEndpoint,
     last_used: Instant,
@@ -207,7 +245,19 @@ impl LocalInstance for Handle {
 impl DaemonState {
     /// The search server of this daemon, for the provider `local`. Asking for it starts nothing.
     pub(crate) fn local_search(&self) -> Arc<dyn LocalInstance> {
-        Arc::new(Handle(LocalSearch::of(self.data_dir())))
+        Arc::new(Handle(self.managed_search()))
+    }
+
+    /// The one [`LocalSearch`] of this daemon, with the daemon's settings as they are now.
+    fn managed_search(&self) -> Arc<LocalSearch> {
+        let search = LocalSearch::of(self.data_dir());
+        search.configure(self.settings().web.local.clone());
+        search
+    }
+
+    /// Tells local search that `[web.local]` changed: the next search uses it.
+    pub(crate) fn local_search_settings_changed(&self) {
+        self.managed_search();
     }
 
     /// Stops the search server an earlier daemon that was killed left running, if there is one.
@@ -249,7 +299,34 @@ impl LocalSearch {
                 .map_err(|error| error.to_string()),
             state: tokio::sync::Mutex::default(),
             closing: watch::Sender::new(false),
+            wanted: Mutex::default(),
+            job: Mutex::default(),
+            working: Arc::default(),
         }
+    }
+
+    fn configure(&self, settings: LocalSearchSettings) {
+        *self.wanted.lock().unwrap_or_else(PoisonError::into_inner) = Some(settings);
+    }
+
+    /// The settings a server started now gets.
+    fn wanted(&self) -> LocalSearchSettings {
+        self.wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// How long the server may go unused; zero keeps it running.
+    fn idle(&self) -> Duration {
+        self.wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(self.setup.timings.idle, |wanted| {
+                Duration::from_secs(wanted.idle_stop_s)
+            })
     }
 
     // ---- the life of the server ---------------------------------------------------------------
@@ -273,8 +350,13 @@ impl LocalSearch {
             if *commit == installed.commit {
                 return Err(message.clone());
             }
-            state.given_up = None;
-            state.failures = Failures::default();
+            state.forgive();
+        }
+        let now = imperium_api::time::unix_ms();
+        let paused = suspensions::read(&self.data_dir, now);
+        let on = self.wanted().usable_engines();
+        if let Some(message) = suspensions::all_paused(&on, &paused, now) {
+            return Err(message);
         }
         let limit = if state.warmed {
             self.setup.timings.start
@@ -286,6 +368,7 @@ impl LocalSearch {
                 let endpoint = running.endpoint.clone();
                 self.watch_idle(running.launch_id.clone());
                 state.warmed = true;
+                state.last_failure = None;
                 state.running = Some(running);
                 Ok(endpoint)
             }
@@ -317,14 +400,17 @@ impl LocalSearch {
     ) -> Result<Option<LocalEndpoint>, String> {
         let mut ended = running.process.ended();
         if ended.is_none() {
-            if installed.is_none_or(|record| record.commit != running.commit) {
-                // Removed, or another install is in use now.
-                self.stop(running).await;
+            if installed.is_none_or(|record| record.commit != running.commit)
+                || running.wanted != self.wanted()
+            {
+                // Removed, or another install or other settings are in use now.
+                self.retire(running).await;
                 return Ok(None);
             }
             match who_listens(running.port, running.members.first()).await {
                 PortUse::Own(members) => {
                     running.members = members;
+                    self.remember_suspensions(&running.endpoint).await;
                     running.last_used = Instant::now();
                     let endpoint = running.endpoint.clone();
                     state.running = Some(running);
@@ -359,6 +445,7 @@ impl LocalSearch {
     /// Counts a failure of the install `commit`; the last one allowed stops further starts.
     fn note_failure(&self, state: &mut State, commit: String, why: &str) {
         let window = self.setup.timings.window;
+        state.last_failure = Some(format!("local search failed: {why}"));
         if state.failures.note(Instant::now(), window) {
             let message = format!(
                 "local search failed {MAX_FAILURES} times within {} minutes, so it is not started \
@@ -408,8 +495,9 @@ impl LocalSearch {
             .map_err(|error| NotStarted::Failed(error.clone()))?;
         let token = random_hex(32).map_err(NotStarted::Failed)?;
         let launch_id = random_hex(16).map_err(NotStarted::Failed)?;
+        let wanted = self.wanted();
         let process = self
-            .spawn(installed, port, &token, &launch_id)
+            .spawn(installed, &wanted, port, &token, &launch_id)
             .map_err(NotStarted::Failed)?;
         let pid = process.id();
         let root = match pid {
@@ -446,6 +534,7 @@ impl LocalSearch {
                         port,
                         members,
                         commit: installed.commit.clone(),
+                        wanted,
                         launch_id,
                         endpoint: LocalEndpoint {
                             base_url: format!("http://127.0.0.1:{port}"),
@@ -484,13 +573,15 @@ impl LocalSearch {
     fn spawn(
         &self,
         installed: &Managed,
+        wanted: &LocalSearchSettings,
         port: u16,
         token: &str,
         launch_id: &str,
     ) -> Result<Supervised, String> {
         let run_dir = searxng_env::run_dir(&self.data_dir);
         let settings = run_dir.join("settings.yml");
-        let text = LocalSettings::defaults(port).yaml()?;
+        let paused = suspensions::read(&self.data_dir, imperium_api::time::unix_ms());
+        let text = generated(wanted, &paused, port).yaml()?;
         let log = self.log_path();
         for folder in [Some(run_dir.as_path()), log.parent()]
             .into_iter()
@@ -577,6 +668,49 @@ impl LocalSearch {
         }
     }
 
+    /// Asks the server which engines are paused, and keeps the answer. `endpoint` was just found
+    /// to be the server's own.
+    async fn remember_suspensions(&self, endpoint: &LocalEndpoint) {
+        let Ok(http) = &self.http else { return };
+        let ask = async {
+            let answer = http
+                .get(format!("{}/imperium/suspensions", endpoint.base_url))
+                .header("X-Imperium-Search-Token", &endpoint.token)
+                .send()
+                .await
+                .ok()?;
+            let length = usize::try_from(answer.content_length()?).ok()?;
+            if answer.status().as_u16() != 200 || length > SUSPENSIONS_BYTES {
+                return None;
+            }
+            serde_json::from_slice::<serde_json::Value>(&answer.bytes().await.ok()?).ok()
+        };
+        let Ok(Some(body)) = tokio::time::timeout(SUSPENSIONS_ANSWER, ask).await else {
+            tracing::debug!("local search did not say which engines are paused");
+            return;
+        };
+        let now = imperium_api::time::unix_ms();
+        if let Err(error) =
+            suspensions::keep(&self.data_dir, suspensions::reported(&body, now), now)
+        {
+            tracing::warn!("local search: the paused engines could not be written down: {error}");
+        }
+    }
+
+    /// [`Self::remember_suspensions`] of a server whose port was not checked yet.
+    async fn ask_suspensions(&self, running: &Running) {
+        let owner = who_listens(running.port, running.members.first()).await;
+        if running.process.ended().is_none() && matches!(owner, PortUse::Own(_)) {
+            self.remember_suspensions(&running.endpoint).await;
+        }
+    }
+
+    /// Stops a server that is well but not needed, keeping what it knows about its engines.
+    async fn retire(&self, running: Running) {
+        self.ask_suspensions(&running).await;
+        self.stop(running).await;
+    }
+
     /// Stops a running server with everything it started.
     async fn stop(&self, running: Running) {
         self.end(running.process, running.members).await;
@@ -607,7 +741,7 @@ impl LocalSearch {
 
     /// Stops the launch `launch_id` once no search used it for the idle time.
     fn watch_idle(self: &Arc<Self>, launch_id: String) {
-        let idle = self.setup.timings.idle;
+        let idle = self.idle();
         if idle.is_zero() {
             return;
         }
@@ -640,7 +774,7 @@ impl LocalSearch {
             return (!over).then_some(left);
         }
         tracing::info!("local search was not used for a while; stopping it");
-        self.stop(running).await;
+        self.retire(running).await;
         None
     }
 
@@ -649,7 +783,7 @@ impl LocalSearch {
         self.closing.send_replace(true);
         let running = self.state.lock().await.running.take();
         if let Some(running) = running {
-            self.stop(running).await;
+            self.retire(running).await;
         }
     }
 
@@ -678,6 +812,23 @@ impl LocalSearch {
         } else {
             format!(": {}", imperium_local::vllm_env::redact(&last))
         }
+    }
+}
+
+/// What the settings file is generated from: the engines that are on and not paused.
+fn generated(wanted: &LocalSearchSettings, paused: &Suspensions, port: u16) -> LocalSettings {
+    let mut engines = wanted.usable_engines();
+    engines.retain(|name| !paused.contains_key(name));
+    LocalSettings {
+        engines,
+        port,
+        safe_search: match wanted.safe_search.as_str() {
+            "strict" => 2,
+            "moderate" => 1,
+            _ => 0,
+        },
+        // Loading keeps it within 1 to 30.
+        timeout_s: f64::from(u32::try_from(wanted.timeout_s).unwrap_or(3)),
     }
 }
 
