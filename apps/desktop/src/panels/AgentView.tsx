@@ -183,7 +183,7 @@ export function AgentView({
               onClick={() => act(() => onResume(task.taskId, RESUME_TEXT))}
               title="Resume from where it paused, with its saved conversation"
             >
-              <Play aria-hidden="true" /> Resume
+              <Play aria-hidden="true" /> {busyAction ? "Working…" : "Resume"}
             </button>
           )}
           {paused && onCancel && !archived && (
@@ -195,6 +195,7 @@ export function AgentView({
                   icon: CircleX,
                   danger: true,
                   disabled: busyAction,
+                  reason: busyAction ? "wait for the action in progress" : undefined,
                   title: "End it without resuming",
                   onSelect: () => act(() => onCancel(task.taskId)),
                 },

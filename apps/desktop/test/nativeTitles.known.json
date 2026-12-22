@@ -87,10 +87,6 @@
     "count": 6,
     "stage": "UIX/4"
   },
-  "apps/desktop/src/panels/AgentsPanel.tsx": {
-    "count": 1,
-    "stage": "UIX/5"
-  },
   "apps/desktop/src/panels/BrowserPanel.tsx": {
     "count": 2,
     "stage": "UIX/5"
@@ -118,14 +114,6 @@
   "apps/desktop/src/panels/ModelSelect.tsx": {
     "count": 4,
     "stage": "UIX/4"
-  },
-  "apps/desktop/src/panels/ModelSetup.tsx": {
-    "count": 2,
-    "stage": "UIX/5"
-  },
-  "apps/desktop/src/panels/ModelsPanel.tsx": {
-    "count": 1,
-    "stage": "UIX/5"
   },
   "apps/desktop/src/panels/NavigationPanels.tsx": {
     "count": 1,

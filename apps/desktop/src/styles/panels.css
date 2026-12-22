@@ -6,3 +6,84 @@
 @import "./panels/review.css";
 @import "./panels/files.css";
 @import "./panels/viewer.css";
+
+/* ---- Models panel: the Local models summary (state, count, one primary action) ----
+   The panel is a side column that can be 280 px wide, so the summary is one compact card: the
+   words wrap under the heading and the action drops under them before anything clips. */
+.card.models-local-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-block: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-ui);
+}
+
+.models-local-state {
+  display: flex;
+  flex: 1 1 calc(140 * var(--px));
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  min-width: 0;
+}
+
+.models-local-state > .muted {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A model's name carries its id and spec in a tooltip, so it takes keyboard focus. */
+.models .model-name:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* ---- First-run setup: why an action cannot run yet, in words under its button ---- */
+.model-setup .setup-reason {
+  margin-top: calc(-1 * var(--sp-2));
+  font-size: var(--fs-sm);
+  line-height: var(--lh-ui);
+}
+
+/* ---- Agents panel: the row's second line (model, cost, task id) where the panel has room ----
+   Narrower than that, the same details are the row's tooltip, on hover and keyboard focus. */
+.list button.agent-row-main,
+.list div.agent-row-main {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+/* A row with nothing to open is text, laid out as the button is. */
+.list div.agent-row-main {
+  display: flex;
+  align-items: center;
+  column-gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+}
+
+.agent-row-sub {
+  display: none;
+  flex: 0 0 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@container (min-width: 22rem) {
+  .agent-row-sub {
+    display: block;
+  }
+}
+
+/* The row's tooltip: one detail per line. */
+.agent-row-detail {
+  display: block;
+}

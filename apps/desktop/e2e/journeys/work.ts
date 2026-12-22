@@ -60,9 +60,15 @@ export const J9: Journey = {
   },
 };
 
+/** The narrowest a side column gets (docs/22, Column minimums). */
+const SIDE_MIN = 280;
+
 /**
  * J11. Local models: turn them on, install the runtime (approve), download a model, test it.
  * End: the model shows *Loaded*.
+ *
+ * It starts from the Models panel at a side column's minimum width, where Local models is a
+ * summary with one primary action that opens the wide page.
  *
  * Written against the Local models window as it is on `experimental`; the model-browser redesign
  * (PR #487) may move these steps, and the journey follows it when it lands.
@@ -73,15 +79,43 @@ export const J11: Journey = {
   async run({ page, daemon }) {
     const local = fakeLocalModels(daemon);
     await openApp(page);
-    await page.getByRole("banner").getByRole("button", { name: "Local models" }).click();
-    const models = page.getByRole("dialog", { name: "Models" });
 
-    // Off by default: nothing downloads until the switch is on.
+    // In a 280 px column: the state in words, one action, nothing past the panel's edge.
+    const side = panel(page, "Models");
+    await side.evaluate((element, width) => {
+      element.style.maxWidth = `${width}px`;
+    }, SIDE_MIN);
+    const summary = side.getByRole("region", { name: "Local models" });
+    await expect(summary).toContainText("off");
+    await expect(summary).toContainText("No models found yet");
+    await expect(summary.getByRole("button")).toHaveCount(1);
+    const open = summary.getByRole("button", { name: "Open Local models" });
+    await open.scrollIntoViewIfNeeded();
+    const column = (await side.boundingBox())!;
+    const action = (await open.boundingBox())!;
+    expect(column.width).toBeLessThanOrEqual(SIDE_MIN);
+    expect(action.x).toBeGreaterThanOrEqual(column.x);
+    expect(action.x + action.width).toBeLessThanOrEqual(column.x + column.width);
+
+    // The action opens the wide page: the dialog, far wider than the column.
+    await open.click();
+    const models = page.getByRole("dialog", { name: "Models" });
+    await expect(models).toBeVisible();
+    expect((await models.boundingBox())!.width).toBeGreaterThan(2 * SIDE_MIN);
+    await side.evaluate((element) => element.style.removeProperty("max-width"));
+
+    // Off by default: nothing downloads until the switch is on, and a disabled action says why in words.
     const enabled = models.getByRole("switch", { name: "Enabled: local models" });
     await expect(enabled).not.toBeChecked();
     await expect(models.getByRole("button", { name: "List files" })).toBeDisabled();
+    const addFolder = models.getByRole("group", { name: "Add a model folder" });
+    await expect(addFolder.getByRole("button", { name: "Add folder" })).toBeDisabled();
+    await expect(addFolder.getByText("Turn on local models first")).toBeVisible();
+    await expect(addFolder.getByRole("button", { name: "Add folder" })).toHaveAccessibleDescription("Turn on local models first");
     await enabled.click();
     await expect(enabled).toBeChecked();
+    await expect(addFolder.getByRole("button", { name: "Add folder" })).toBeEnabled();
+    await expect(addFolder.getByText("Turn on local models first")).toHaveCount(0);
 
     // The runtime: what would be downloaded is shown first, and only the yes starts it.
     const runtime = models.getByRole("region", { name: "llama.cpp runtime" });
