@@ -1026,6 +1026,14 @@ impl DaemonState {
             daemon: self.me.clone(),
             session_id: id.clone(),
         }));
+        // Where the bundled pack's tools are, for every agent. Not where commands run elsewhere
+        // (a remote runtime or a container), which cannot see the pack.
+        if !remote
+            && !matches!(workspace.sandbox(), Sandbox::Container { .. })
+            && let Some(note) = context.as_deref().and_then(helpers::BundledTools::of)
+        {
+            tools.push(Arc::new(note));
+        }
         // An evaluation session offers its own tools: the engine's and the offline web tools.
         if let Some(eval) = &eval {
             tools = eval.tools.clone();
