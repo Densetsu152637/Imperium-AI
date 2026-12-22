@@ -2620,6 +2620,13 @@ mod tests {
             json!({"harness": "user:consul"}),
         ));
         assert_eq!(error_code(&source), Some(codes::FORBIDDEN));
+        let replayed = settle(connection.handle_text(&request(
+            8,
+            "harnesses.replay",
+            json!({"session_id": "s", "turn": 1}),
+        )))
+        .await;
+        assert_eq!(error_code(&replayed), Some(codes::FORBIDDEN));
         let tested = connection.handle_text(&request(
             5,
             "harnesses.check",

@@ -121,6 +121,10 @@ pub struct RunRecord {
     pub metrics: Vec<(String, f64, BTreeMap<String, String>)>,
     /// `eval.label`: key and value (a later value for a key replaces the earlier one).
     pub labels: BTreeMap<String, String>,
+    /// `eval.score`: name, value from 0 to 1 and the reason, when the program gave one.
+    pub scores: Vec<(String, f64, Option<String>)>,
+    /// `eval.expect`: name and whether it held.
+    pub expectations: Vec<(String, bool)>,
 }
 
 /// A plan step's status by its name in Ratio's `StepStatus`.
@@ -135,7 +139,7 @@ fn step_status(status: &imperium_protocol::session::StepStatus) -> &'static str 
     }
 }
 
-/// The most metrics one turn records.
+/// The most metrics, and the most scores and expectations, one turn records.
 const MAX_METRICS: usize = 10_000;
 
 impl RatioHost {
@@ -346,6 +350,29 @@ impl RatioHost {
                     record.metrics.push((name, value, tags));
                 }
                 Ok(Value::unit())
+            }
+            "eval.score" => {
+                let name = text_arg(op, "name").unwrap_or_default();
+                let value = arg(op, "value")
+                    .and_then(|v| v.as_float().or_else(|| v.as_int().map(|i| i as f64)))
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .ok_or_else(|| invalid("a score is a number from 0 to 1"))?;
+                let mut record = self.record();
+                if record.scores.len() < MAX_METRICS {
+                    record.scores.push((name, value, text_arg(op, "reason")));
+                }
+                Ok(Value::unit())
+            }
+            "eval.expect" => {
+                let held = arg(op, "cond")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| invalid("`cond` is missing"))?;
+                let mut record = self.record();
+                if record.expectations.len() < MAX_METRICS {
+                    let name = text_arg(op, "name").unwrap_or_default();
+                    record.expectations.push((name, held));
+                }
+                Ok(Value::bool(held))
             }
             // A tool the agent has (or the turn's change set, when the session has one) that
             // the frame's scope, as Imperium recorded it, allows. A call to it may still be
@@ -958,7 +985,7 @@ impl RatioHost {
                 let done = self.agent_tool(frame, cx, "update_plan", &plan.unwrap_or_default());
                 Box::pin(async move { done.await.map(|_| Value::unit()) })
             }
-            "session.ask" => self.ask(frame, cx, op),
+            "session.ask" => self.ask_person(frame, cx, op),
             "session.start" => self.start_session(frame, cx, op),
             "session.checkpoint" => self.checkpoint(frame, cx, op),
             "session.rewind_files" => self.rewind_files(frame, cx, op),
@@ -1061,7 +1088,7 @@ impl RatioHost {
     /// `session.ask`: asked by the agent as `ask_user` asks, or answered with the recommendations
     /// at once where nobody attends. An answer the program asked for as a secret is labelled while
     /// `ratio.secrets` is on, and no answer goes into the session's record.
-    fn ask(
+    fn ask_person(
         self: &Arc<Self>,
         frame: &FrameCtx,
         cx: &EffectCtx,

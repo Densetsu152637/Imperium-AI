@@ -12,7 +12,9 @@ use imperium_api::{
     PermissionMode, PermissionRule, RuleAction, ToolCheck, ToolContext, ToolFuture, ToolProvider,
     ToolSpec,
 };
-use imperium_engine::ratio::{Harness, HarnessTurn, HarnessWatch, Keys, MemoryJournal, compile};
+use imperium_engine::ratio::{
+    Harness, HarnessTape, HarnessTurn, HarnessWatch, Keys, MemoryJournal, compile,
+};
 use imperium_engine::{
     BranchedSession, CheckpointError, ResolvedModel, Session, SessionConfig, SessionMemory,
     SessionOptions, TurnCheckpoints,
@@ -154,6 +156,8 @@ struct Setup {
     /// The tools whose requests the user approves; any other is answered with `no`.
     approves: &'static [&'static str],
     no: PermissionDecision,
+    /// The turn is recorded on a tape.
+    records: bool,
 }
 
 impl Default for Setup {
@@ -172,6 +176,7 @@ impl Default for Setup {
             checkpoints: None,
             approves: &[],
             no: PermissionDecision::deny_with("no"),
+            records: false,
         }
     }
 }
@@ -193,6 +198,8 @@ struct Seen {
     installed: usize,
     /// The global memories after the turn: name and body.
     memories: Vec<(String, String)>,
+    /// The tools a replay of the recorded turn opens its frames with.
+    replayed_with: Option<Vec<String>>,
 }
 
 impl Seen {
@@ -325,7 +332,7 @@ pub harness turn(turn: Turn) -> Reply
             watch: Some(Arc::clone(&watch) as Arc<dyn HarnessWatch>),
             keys: Keys::derive(&[7; 32]),
             journal: Arc::new(MemoryJournal::default()),
-            tape: None,
+            tape: setup.records.then_some(HarnessTape::Record),
             store: Arc::default(),
             limits: ratio::Limits::default(),
         })),
@@ -425,6 +432,7 @@ pub harness turn(turn: Turn) -> Reply
         }
     }
     let turn = lock(&watch.0).last().cloned().expect("the harness ran");
+    seen.replayed_with = turn.setup.and_then(|setup| setup.tools);
     seen.labels = turn.labels;
     seen.reply = match turn.reply {
         Ok(reply) => reply.text,
@@ -1022,6 +1030,26 @@ async fn a_checkpoint_keeps_the_files_as_they_are() {
         seen.reply.contains("Unsupported"),
         "no checkpoints: {seen:?}"
     );
+}
+
+/// A replay with no session opens its frames with the pseudo-tools too, or a recorded checkpoint
+/// would be refused there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_turn_keeps_the_pseudo_tools_for_its_replay() {
+    let seen = run(
+        Setup {
+            checkpoints: Some(false),
+            records: true,
+            ..Setup::default()
+        },
+        &one("session.checkpoint()"),
+    )
+    .await;
+    assert_eq!(seen.reply, "ok", "{seen:?}");
+    let tools = seen.replayed_with.as_deref().unwrap_or_default();
+    for name in ["write_file", "session_checkpoint", "session_rewind_files"] {
+        assert!(tools.iter().any(|tool| tool == name), "{name}: {tools:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

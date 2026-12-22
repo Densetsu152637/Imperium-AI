@@ -11,6 +11,7 @@ impl Host for RatioHost {
         cx: EffectCtx,
         req: ModelRequest,
     ) -> HostFuture<Result<ModelResponse, HostError>> {
+        self.ask(&cx);
         let remote = self
             .model(&req.model.0)
             .is_ok_and(|e| e.location != Location::Local);
@@ -51,6 +52,7 @@ impl Host for RatioHost {
         cx: EffectCtx,
         req: ModelRequest,
     ) -> Box<dyn ModelStream> {
+        self.ask(&cx);
         match self.open_stream(&frame, cx, &req) {
             Ok(s) => Box::new(s),
             Err(e) => Box::new(Refused(Some(e))),
@@ -60,10 +62,11 @@ impl Host for RatioHost {
     fn embed(
         self: Arc<Self>,
         _frame: FrameCtx,
-        _cx: EffectCtx,
+        cx: EffectCtx,
         _texts: Vec<Labelled<String>>,
         _model: Option<ModelRef>,
     ) -> HostFuture<Result<Vec<Vec<f32>>, HostError>> {
+        self.ask(&cx);
         ready(Err(HostError::unsupported(
             "`model.embed` is not answered by RatioHost yet (memory, stage 7)",
         )))
@@ -72,10 +75,13 @@ impl Host for RatioHost {
     fn count_tokens(
         self: Arc<Self>,
         frame: FrameCtx,
-        _cx: Option<EffectCtx>,
+        cx: Option<EffectCtx>,
         model: ModelRef,
         what: Countable,
     ) -> HostFuture<Result<TokenCount, HostError>> {
+        if let Some(cx) = &cx {
+            self.ask(cx);
+        }
         let estimated = |text: &str| TokenCount {
             tokens: estimate_tokens(text),
             method: CountMethod::Estimated,
@@ -142,6 +148,7 @@ impl Host for RatioHost {
         cx: EffectCtx,
         call: ToolInvocation,
     ) -> HostFuture<Result<ToolOutcome, HostError>> {
+        self.ask(&cx);
         // The interpreter only adds `answered` when it routed at least one Ratio-defined tool.
         if matches!(&*call.builtin, "tools.dispatch" | "tools.dispatch_all")
             && call.arg("answered").is_some()
@@ -197,6 +204,7 @@ impl Host for RatioHost {
         conv: ConvId,
         req: RatioChatRequest,
     ) -> HostFuture<Result<ModelResponse, HostError>> {
+        self.ask(&cx);
         if !req.ratio_tools.is_empty() {
             return ready(Err(HostError::unsupported(
                 "Imperium does not offer Ratio-defined tools to models",
@@ -303,6 +311,7 @@ impl Host for RatioHost {
         cx: EffectCtx,
         op: Operation,
     ) -> HostFuture<Result<Value, HostError>> {
+        self.ask(&cx);
         if let Err(e) = ops::refuse_secret(&op) {
             return ready(Err(e));
         }

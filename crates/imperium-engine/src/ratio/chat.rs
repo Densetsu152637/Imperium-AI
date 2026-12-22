@@ -313,6 +313,7 @@ impl RatioHost {
         } else {
             (view, spans)
         };
+        self.tell_labelled(&view);
         let (messages, input_estimate) = request_messages(&view, &tools);
         let context = self
             .context_accounting

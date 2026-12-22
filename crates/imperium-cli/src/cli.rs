@@ -266,8 +266,9 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: AgentsCommand,
     },
-    /// Ratio harnesses: list the packages and profiles a session can run, check one, or run
-    /// its tests. Read-only: packages are files under your configuration's harnesses folder.
+    /// Ratio harnesses: list the packages and profiles a session can run, check one, run its
+    /// tests, or replay a session's recorded turn. Read-only: packages are files under your
+    /// configuration's harnesses folder.
     Harness {
         #[command(subcommand)]
         command: HarnessCommand,

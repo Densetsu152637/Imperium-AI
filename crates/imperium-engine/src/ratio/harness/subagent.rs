@@ -26,10 +26,29 @@ pub struct SubagentHarness {
     pub notices: Vec<String>,
 }
 
+/// The loop a run gives a new subagent.
+#[derive(Debug, Clone)]
+pub enum RunChoice {
+    /// The run has no say: what the call or the agent file names, else the native loop.
+    AsNamed,
+    Native,
+    Harness(Box<SubagentHarness>),
+}
+
 /// Resolves the harness a subagent runs (`spawn_agent`'s `harness`, an agent file's
 /// `harness`): the daemon's registry, under `ratio.enabled`, `harness.offered` and the trust of
 /// the file that names it. The engine never resolves a package itself.
 pub trait SubagentHarnesses: std::fmt::Debug + Send + Sync {
+    /// What the run itself chose for its subagents (`imperium run --subagent-harness`).
+    /// `named`: the call or the agent file names the subagent's loop, the native one included.
+    ///
+    /// # Errors
+    ///
+    /// Why the run's choice cannot start.
+    fn of_run(&self, _named: bool) -> Result<RunChoice, String> {
+        Ok(RunChoice::AsNamed)
+    }
+
     /// The harness package `name` (without the `ratio:` prefix) as `by` names it.
     ///
     /// # Errors
