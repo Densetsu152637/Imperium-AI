@@ -1710,11 +1710,21 @@ impl Agent {
                             None => self.run_tool(&tool_call).await,
                         }
                     } => {
+                        // A command that no process may run for was refused, not run and
+                        // failed: a program must not count it as a change nobody saw.
+                        let cannot_run = call.name == imperium_policy::permissions::COMMAND_TOOL
+                            && !self.workspace.host_processes_allowed()
+                            && !matches!(
+                                self.workspace.sandbox(),
+                                imperium_tools::Sandbox::Throwaway(_)
+                            );
                         let outcome = lock(&self.refused_by).take().unwrap_or(
                             if self.call_started.load(Ordering::SeqCst)
                                 && self.last_tool_ok.load(Ordering::SeqCst)
                             {
                                 crate::ratio::CallOutcome::Ok
+                            } else if cannot_run {
+                                crate::ratio::CallOutcome::Denied(DeniedBy::Floor)
                             } else {
                                 crate::ratio::CallOutcome::Failed
                             },

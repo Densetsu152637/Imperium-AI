@@ -2404,14 +2404,10 @@ async fn ratio_emperor_runs_a_real_loop_headless() {
         .iter()
         .filter(|b| b["tools"].as_array().is_some_and(|t| !t.is_empty()))
         .collect();
-    // The refused command reaches the harness as a failed call, which Emperor counts as one that
-    // may have changed files: it says so and asks for one more reply.
-    assert_eq!(main.len(), 4, "four model calls on the main conversation");
-    let notice = main[3].to_string();
-    assert!(
-        notice.contains("Changes made by run_command were not reviewed."),
-        "{notice}"
-    );
+    // The refused command is a denial, not a failed call: nothing ran, so Emperor reports no
+    // unreviewed change and asks for no further reply.
+    assert_eq!(main.len(), 3, "three model calls on the main conversation");
+    assert!(!reply.contains("not reviewed"), "{reply}");
     let offered = tool_names(main[0]);
     assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
     let results = paired_results(main[2]);
