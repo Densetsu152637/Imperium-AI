@@ -24,7 +24,7 @@ use ::ratio::Labels;
 use ::ratio::host::{Digest, Finish, HostError, Labelled, Usage};
 use imperium_api::framing::ratio::{DATA_LINE, frame_data};
 use imperium_api::{ChatMessage, ToolSpec};
-use imperium_protocol::session::{SessionEvent, TokenCountMethod};
+use imperium_protocol::session::TokenCountMethod;
 
 use super::chat::{ChatCall, chat_message, collect};
 use super::conv::Snapshot;
