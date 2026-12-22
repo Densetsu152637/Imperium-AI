@@ -266,15 +266,22 @@ impl Host for RatioHost {
         if child.kind == FrameKind::Entry
             && let Some(system) = &child.main_system
         {
-            self.convs.set_main_system(match system {
-                ::ratio::frame::MainSystem::Replace(text) => text.to_string(),
-                ::ratio::frame::MainSystem::Append(text) => {
-                    imperium_api::framing::ratio::join_sections(&[
-                        &self.system_default,
-                        text.as_ref(),
-                    ])
+            match system {
+                ::ratio::frame::MainSystem::Replace(text) => {
+                    self.convs.set_main_system(text.to_string());
                 }
-            });
+                ::ratio::frame::MainSystem::Append(text) => {
+                    let (prefix, prefix_spans) = &self.system_default;
+                    let text = text.as_ref();
+                    let system = imperium_api::framing::ratio::join_sections(&[prefix, text]);
+                    let mut spans = prefix_spans.clone();
+                    if !spans.is_empty() && !text.is_empty() {
+                        let start = system.len() - text.len();
+                        spans.push((crate::breakdown::Category::SystemBase, start..system.len()));
+                    }
+                    self.convs.set_main_system_with_spans(system, spans);
+                }
+            }
         }
         self.convs.open_frame(
             &parent.path,

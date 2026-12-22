@@ -110,6 +110,7 @@ impl RatioHost {
                 observe: None,
                 prompt_tokens,
                 route: crate::runtime::Route::default(),
+                context: None,
             },
             false,
         ))
