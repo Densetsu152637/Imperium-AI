@@ -564,12 +564,13 @@ fn copy_streams(old: &std::fs::File, new: &std::fs::File) -> io::Result<()> {
             FILE_OPEN,
             None,
         )?;
-        // A stream has the access list of its file, which `new` was made with.
+        // A stream has the access list of its file, which `new` was made with. `new` may delete the
+        // file, and Windows opens a stream of it only for someone who shares that.
         let mut to = open_relative(
             new,
             name,
             FILE_GENERIC_WRITE,
-            FILE_SHARE_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
             FILE_CREATE,
             None,
         )?;
