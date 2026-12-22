@@ -65,7 +65,9 @@ export class FakeTerminals {
       case "terminal_input": {
         const typed = Buffer.from(String(args.data), "base64").toString();
         this.inputs.push(typed);
-        await this.print(id, typed.replaceAll("\r", "\r\n") + (typed.includes("\r") ? this.prompt : ""));
+        // As a shell's line editor does: Enter starts a line, Backspace wipes the character before the cursor.
+        const echoed = typed.replaceAll("\r", "\r\n").replaceAll("\u007f", "\b \b");
+        await this.print(id, echoed + (typed.includes("\r") ? this.prompt : ""));
         return null;
       }
       case "terminal_resize": {
