@@ -64,8 +64,10 @@ impl Daemon {
             None,
             Arc::new(imperium_config::MemorySecrets::new()),
         );
-        // The tests reach the daemon over loopback TCP; the command uses the local socket.
+        // The tests reach the daemon over loopback TCP; the command uses the local socket, where
+        // it is the user's own process.
         state.allow_eval_over_tcp();
+        state.allow_eval_as_user_over_tcp();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let token = AccessToken::generate().unwrap();
         let endpoint = DaemonEndpoint {

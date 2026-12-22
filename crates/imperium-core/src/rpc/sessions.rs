@@ -704,6 +704,11 @@ impl Connection {
         if self.is_the_user() {
             return Ok(());
         }
+        // Tests only: their process is the daemon itself, which no peer check takes for the user.
+        #[cfg(feature = "testing")]
+        if self.state.eval_as_user_over_tcp() && self.may_eval() {
+            return Ok(());
+        }
         if params.environment_id.is_none()
             && let Some(dir) = &params.project_dir
             && let Some(reason) =
