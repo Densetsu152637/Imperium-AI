@@ -64,7 +64,8 @@ type EntryBody =
       decision?: PermissionOutcome;
       withdrawnReason?: string;
     }
-  | { kind: "questions"; requestId: number; questions: Question[]; answered: boolean }
+  /** `closedReason` is set when the turn that asked failed before they were answered. */
+  | { kind: "questions"; requestId: number; questions: Question[]; answered: boolean; closedReason?: string }
   | { kind: "task"; taskId: string; title: string; brief: string; model: string }
   | { kind: "turn"; usage: TokenUsage; costUsd: number | null; steps: number }
   | { kind: "error"; message: string }
@@ -449,6 +450,19 @@ function applyToEntries(
   return next;
 }
 
+/** Closes the unanswered cards of `agentId`: the root agent's since its turn began (a lesson proposed
+ * after an earlier turn still waits) with its questions, which only it asks; all of a subagent's. */
+function closeOpen(entries: Entry[], agentId: string, reason: string): Entry[] {
+  const from = agentId === ROOT ? entries.findLastIndex((entry) => entry.kind === "user") : 0;
+  return entries.map((entry, index) => {
+    if (index < from) return entry;
+    if (entry.kind === "permission" && entry.agentId === agentId && !entry.answered)
+      return { ...entry, answered: true, decision: "withdrawn" as const, withdrawnReason: reason };
+    if (entry.kind === "questions" && agentId === ROOT && !entry.answered) return { ...entry, answered: true, closedReason: reason };
+    return entry;
+  });
+}
+
 /** Applies one event; returns a new state (inputs are never mutated). `now` stamps waits that begin;
  * `options` carries what the app supplies. */
 export function applyEvent(
@@ -480,6 +494,10 @@ export function applyEvent(
         : entry,
     );
   }
+  // An agent whose turn failed or whose task ended waits for nothing. The daemon ends both this way
+  // for a session it rebuilds after a restart.
+  if (event.type === "turn_failed") entries = closeOpen(entries, agentId, event.message);
+  if (event.type === "task_finished") entries = closeOpen(entries, agentId, "the task ended");
   if (event.type === "permission_requested") {
     entries = [
       ...entries,

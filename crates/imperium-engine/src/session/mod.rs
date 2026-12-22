@@ -259,6 +259,8 @@ pub struct Session {
     events: broadcast::Sender<AgentEvent>,
     /// Every event so far, so late subscribers can catch up.
     history: History,
+    /// The last id a request of an earlier run may have; 0 in a new session.
+    requests_before: u64,
     background: bool,
     inboxes: Arc<Inboxes>,
     agents: Arc<AgentStore>,

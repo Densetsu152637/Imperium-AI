@@ -75,6 +75,11 @@ impl Session {
         let envelope_expiry = permission_envelope
             .as_ref()
             .map(|envelope| envelope.expires_at_ms());
+        let requests_before = if config.resume {
+            super::emitter::requests_before(&previous)
+        } else {
+            0
+        };
         let history = History::default();
         history.lock().extend(previous);
         let controls = Arc::new(Controls::new(config.resume_policy.clone()));
@@ -108,6 +113,7 @@ impl Session {
                 inboxes: Arc::clone(&inboxes),
                 agents: Arc::clone(&agents),
                 slot: shared.clone(),
+                requests_before,
                 effort: effort.clone(),
                 bridge: Arc::clone(&bridge),
                 replay: options.replay,
@@ -139,6 +145,7 @@ impl Session {
             commands,
             events,
             history,
+            requests_before,
             background,
             inboxes,
             agents,
@@ -706,6 +713,12 @@ impl Session {
             .0
             .get()
             .is_some_and(|shared| shared.broker.expired(request_id))
+    }
+
+    /// Whether the permission request or question `request_id` was asked before the session was
+    /// last rebuilt from its record (a daemon restart): nothing waits for its answer.
+    pub fn asked_before_start(&self, request_id: u64) -> bool {
+        request_id <= self.requests_before
     }
 
     /// Starts a tool call for an outside caller (the MCP bridge) and returns its id at once;
