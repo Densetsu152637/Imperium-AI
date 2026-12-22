@@ -1776,7 +1776,7 @@ the class nor that list.
 
 - **The class:** every key under `permissions.*`, `isolation.*`, `hooks`, `mcp.*`, `extensions.*`,
   `web.*`, `browser.*`, `runtime.*`, `models.local.*`, `daemon.*`, `phone.*`, `api.*`,
-  `terminal.*`, `gpu.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
+  `terminal.*`, `files.*`, `gpu.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
   `memory.write.*`, `resume.*` and the repository trust records, plus `github.session_gh`,
   `github.automerge.allowed`, `github.token_source`; where files are kept (`workspaces.root`,
   `worktrees.*`, `sessions.worktree_dir`, `sessions.checkpoints`, `models.folders`,
