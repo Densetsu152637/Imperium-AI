@@ -561,7 +561,13 @@ impl Agent {
                 Err(error) => out.push_str(&format!("could not load {reference}: {error}\n")),
             }
         }
-        lock(&self.unloaded).retain(|reference| !loaded.contains(reference));
+        let mut unloaded = lock(&self.unloaded);
+        let held = unloaded.len();
+        unloaded.retain(|reference| !loaded.contains(reference));
+        if unloaded.len() < held {
+            self.rules_reloaded.store(true, Ordering::SeqCst);
+        }
+        drop(unloaded);
         lock(&self.loaded).extend(loaded.iter().cloned());
         if !loaded.is_empty() {
             self.emit(SessionEvent::ContextLoaded { references: loaded });

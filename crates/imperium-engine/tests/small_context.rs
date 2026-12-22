@@ -261,9 +261,10 @@ async fn a_small_context_compacted_twice_still_holds_the_task_the_paths_and_the_
 }
 
 /// Loads the required rules, reads files until the conversation was summarised, then writes: once
-/// as it is, and once after it loaded the rules again.
+/// as it is, and once after it loaded the rules again (`stubborn`: over and over).
 #[derive(Debug, Default)]
 struct Gated {
+    stubborn: bool,
     rules: String,
     calls: Mutex<usize>,
     /// The step at which the first summary was seen; 0 before.
@@ -293,12 +294,19 @@ impl ChatClient for Gated {
             let load = ("context_load", json!({"references": [self.rules]}));
             let write = (
                 "write_file",
-                json!({"path": "out.txt", "content": "ported"}),
+                json!({"path": "out.txt", "content": "ported ".repeat(285)}),
             );
             let call = match (*calls, *summarised) {
                 (1, _) => load,
                 (step, 0) if step < 30 => {
                     ("read_file", json!({"path": format!("src/part_{step}.rs")}))
+                }
+                (step, at) if self.stubborn => {
+                    if (step - at) % 2 == 1 {
+                        write
+                    } else {
+                        load
+                    }
                 }
                 (step, at) => match step - at {
                     1 | 3 => write,
@@ -314,34 +322,42 @@ impl ChatClient for Gated {
     }
 }
 
-#[tokio::test]
-async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_loaded_again() {
-    let dir = tempfile::tempdir().unwrap();
+/// A session whose pack requires rules of `sentences` sentences, on a window of `window` tokens
+/// that is compacted from the share `at` on. The pack's folder has to outlive it.
+fn gated_session(
+    dir: &std::path::Path,
+    window: u64,
+    at: f64,
+    sentences: usize,
+    stubborn: bool,
+) -> (Session, String, tempfile::TempDir) {
     let pack = tempfile::tempdir().unwrap();
-    // About a quarter of the window: required, and more than fits beside the task afterwards.
     std::fs::write(
         pack.path().join("AGENTS.md"),
-        format!("# Rules\n\n{}\n", RULE.repeat(400)),
+        format!("# Rules\n\n{}\n", RULE.repeat(sentences)),
     )
     .unwrap();
-    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
     for part in 0..30 {
-        let path = dir.path().join(format!("src/part_{part}.rs"));
+        let path = dir.join(format!("src/part_{part}.rs"));
         std::fs::write(path, "word ".repeat(1_000)).unwrap();
     }
     let pack_name = pack.path().file_name().unwrap().to_string_lossy();
-    let gated = Arc::new(Gated {
-        rules: format!("{pack_name}:AGENTS.md"),
+    let rules = format!("{pack_name}:AGENTS.md");
+    let gated = Gated {
+        stubborn,
+        rules: rules.clone(),
         ..Gated::default()
-    });
-    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], dir.path());
+    };
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], dir);
     let session = Session::spawn(SessionConfig {
         context: Some(Arc::new(index)),
         enforce: Enforce::RequiredBeforeAction,
+        auto_compact_at: Some(at),
         ..config(
-            dir.path(),
-            Arc::clone(&gated) as Arc<dyn ChatClient>,
-            model(false, Some(20_000)),
+            dir,
+            Arc::new(gated) as Arc<dyn ChatClient>,
+            model(false, Some(window)),
             HarnessMode::Off,
         )
     })
@@ -350,6 +366,15 @@ async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_
         .workspace()
         .permissions()
         .set_mode(PermissionMode::Full);
+    (session, rules, pack)
+}
+
+/// The rules take about a quarter of the window: more than fits beside the task after a
+/// compaction, and loading them again passes the trigger while the budget still holds them.
+#[tokio::test]
+async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_loaded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, rules, _pack) = gated_session(dir.path(), 21_000, 0.75, 390, false);
 
     let events = turn(&session, TASK).await;
 
@@ -364,12 +389,33 @@ async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_
         .collect();
     assert_eq!(writes.len(), 2, "{writes:?}");
     assert!(!writes[0].0 && writes[0].1.contains("load the required context first"));
-    assert!(writes[0].1.contains(&gated.rules), "{writes:?}");
+    assert!(writes[0].1.contains(&rules), "{writes:?}");
     assert!(writes[1].0, "{writes:?}");
     assert!(events.iter().any(|event| matches!(
         event,
         SessionEvent::Notice { message } if message.contains("has to load them again")
     )));
+}
+
+#[tokio::test]
+async fn a_turn_whose_required_rules_never_fit_ends_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _, _pack) = gated_session(dir.path(), 16_000, 0.85, 315, true);
+    let mut events = session.subscribe();
+    session.send(TASK.into()).unwrap();
+    let message = loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("an event within 20 s")
+            .unwrap()
+            .event;
+        match event {
+            SessionEvent::TurnFailed { message } => break message,
+            SessionEvent::TurnCompleted { .. } => panic!("the turn went on without the rules"),
+            _ => {}
+        }
+    };
+    assert!(message.contains("required rules do not fit"), "{message}");
 }
 
 /// A runtime that plans its one model with a given context.

@@ -1278,7 +1278,10 @@ turn. The desktop shows it in the session's *Context and outputs* section
   only the summary part of the first message is read for the blocks. Notices from the app
   (finished commands, the loop guard, the status of stopped subagents) are parts of their own.
   After a restart the conversation has its text alone; the tags the app leads a message with are
-  then all there is to go by, and attached files end at the last closing tag.
+  then all there is to go by. So every such part has a tag of its own (the references a Ratio
+  turn carries are in `<loaded-references>`), text from files, memories and subagents cannot
+  close one, and attached files end where the app closed the last of them. Of a message the app
+  rewrote for a small model, only the original is the user's.
 
   Each reference of a `context_load` result gives way on its own, and the ones the workflow
   requires are kept before every other, in the manifest's order. What was left out is named in
@@ -1286,7 +1289,10 @@ turn. The desktop shows it in the session's *Context and outputs* section
   a notice says how many were left out. `load_skill` then gives a left-out skill's text again. A
   reference that was left out no longer counts as loaded, on any size of context: a required one
   holds the next write or command until it is loaded again ([workflow
-  gate](18-workflow-contract.md)).
+  gate](18-workflow-contract.md)). The recent messages leave room for that, and no compaction
+  runs between the load and the next model call while the conversation is within its budget.
+  When a compaction had to leave the reloaded reference out twice in a row, the turn ends and
+  says that the rules do not fit this context.
 
   **In a Ratio turn** none of this runs: a turn's own conversations are append-only
   (`context.safe_point` answers `compacted: false`), so a turn that fills the window ends with

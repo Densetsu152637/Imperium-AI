@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use imperium_api::framing::defuse_harness_tags;
+
 pub use docs::DocChunk;
 pub use pack::{Candidate, Pack, PackError, PackSkill};
 pub use personality::{DEFAULT_PERSONALITY, Personality, PersonalityInfo};
@@ -128,7 +130,9 @@ impl LoadManifest {
             for pointer in &self.documentation {
                 text.push_str(&format!(
                     "- {} ({}): {}\n",
-                    pointer.reference, pointer.reason, pointer.summary
+                    defuse_harness_tags(&pointer.reference),
+                    pointer.reason,
+                    defuse_harness_tags(&pointer.summary)
                 ));
             }
         }
