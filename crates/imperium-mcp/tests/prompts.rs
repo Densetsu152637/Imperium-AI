@@ -21,6 +21,7 @@ async fn serve(app: Router) -> String {
 
 fn spec(name: &str, url: String) -> ServerSpec {
     ServerSpec {
+        read_only: Vec::new(),
         name: name.into(),
         launch: Launch::Http {
             url,

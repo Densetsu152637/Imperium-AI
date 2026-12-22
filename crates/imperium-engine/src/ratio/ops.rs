@@ -10,6 +10,10 @@
 //! pseudo-tool's name and run here ([`HostTool`](super::HostTool)). Ratio gives a host no way to
 //! build an enum value, so a memory's `scope`, `kind` and `confidence` are their names as text.
 //!
+//! Stage 8 adds the engine reads of `tools.*` and `eval.run_tests` (`typed/mod.rs`), and to
+//! `context.*` pins (`conv.rs`) and artefacts: a session's artefacts are its own, so what a
+//! program stores can be given to `delegate_chunks`, and it is lost when the daemon restarts.
+//!
 //! `commitments.*` is answered from the session's [`CommitmentStore`](super::CommitmentStore). The
 //! keys a request carries are met with those Imperium recorded for the frame, the author is the
 //! host's own record of the agent and frame, and every entry is answered as untrusted.
@@ -60,6 +64,14 @@ const CHECKPOINT: &str = "checkpoint:";
 /// The longest a `meta.setting` value may be (Ratio chapter 06): a longer one is refused when
 /// it is read.
 pub const MAX_SETTING_BYTES: usize = 4096;
+
+/// The most chunks `context.chunks` makes of one artefact.
+const MAX_CHUNKS: usize = 64;
+
+/// The most artefacts one turn stores, and the most characters they hold together: the session
+/// keeps them in memory until it ends.
+const MAX_ARTEFACTS: usize = 256;
+const MAX_ARTEFACT_CHARS: usize = 64 * 1024 * 1024;
 
 /// The prefix of an authored package's qualified name: `meta.setting` answers none for one.
 const AUTHORED: &str = "authored:";
@@ -319,6 +331,72 @@ impl RatioHost {
                     .map(|w| i64::try_from(w - w / 100 * 15).unwrap_or(i64::MAX) - used as i64)
                     .map_or_else(Value::none, Value::int))
             }
+            "context.pin" => {
+                let id = self.conv_arg(op)?;
+                let to = arg(op, "to").filter(|v| !v.is_none());
+                let to = to.map(|_| int_arg(op, "to")).transpose()?;
+                // A pin is held through a compaction, which a conversation of unknown window has
+                // none of: such a one has no budget either.
+                let budget = self.window_of(frame, op).map(|window| window / 4);
+                self.convs
+                    .pin(
+                        &self.owner_of(frame, id),
+                        id,
+                        (int_arg(op, "from")?, to),
+                        required_text(op, "reason")?,
+                        budget,
+                    )
+                    .map(Value::int)
+            }
+            "context.unpin" => {
+                let owner = self.convs.owner(&frame.path);
+                self.convs.unpin(&owner, int_arg(op, "pin")?)?;
+                Ok(Value::unit())
+            }
+            "context.pins" => {
+                let count = |n: u64| Value::int(i64::try_from(n).unwrap_or(i64::MAX));
+                let pins: Result<Vec<Value>, HostError> = self
+                    .convs
+                    .pins(self.conv_arg(op)?)?
+                    .into_iter()
+                    .map(|pin| {
+                        Value::record(vec![
+                            ("reason", Value::text(&pin.reason)),
+                            ("messages", count(pin.messages.len() as u64)),
+                            ("tokens", count(pin.tokens)),
+                        ])
+                        .map_err(too_large)
+                    })
+                    .collect();
+                Value::list(pins?).map_err(too_large)
+            }
+            "context.store" => self.store_artefact(op),
+            "context.read_artefact" => {
+                let text = self.artefact_arg(op)?;
+                let count = |name: &str, default: usize| match arg(op, name) {
+                    None => Ok(default),
+                    Some(_) => usize::try_from(int_arg(op, name)?)
+                        .map_err(|_| invalid(&format!("a negative `{name}`"))),
+                };
+                let (offset, limit) = (count("offset", 0)?, count("limit", 32_000)?);
+                let read: String = text.chars().skip(offset).take(limit).collect();
+                Ok(Value::text(&read))
+            }
+            "context.chunks" => {
+                let text = self.artefact_arg(op)?;
+                let tokens = u64::try_from(int_arg(op, "chunk_tokens")?)
+                    .ok()
+                    .filter(|tokens| *tokens > 0)
+                    .ok_or_else(|| invalid("`chunk_tokens` must be at least 1"))?;
+                let chunks = crate::artefacts::split(&text, tokens);
+                if chunks.len() > MAX_CHUNKS {
+                    return Err(invalid(&format!(
+                        "that would make {} chunks, more than {MAX_CHUNKS}; raise `chunk_tokens`",
+                        chunks.len()
+                    )));
+                }
+                texts(&chunks)
+            }
             // A task's `raw` is a `Json` value, which a host cannot build through Ratio's public
             // API at the pin: the run's task is not given (Consul then takes its defaults).
             "eval.task" => Ok(Value::none()),
@@ -432,6 +510,8 @@ impl RatioHost {
                 model_card(self.model(&named)?)
             }
             "meta.setting" => self.setting(op),
+            "tools.offered" | "tools.spec" | "tools.skills" | "tools.mcp_servers"
+            | "tools.plugins" => self.tools_read(frame, op),
             name if name.starts_with("commitments.") => self.commitments_operation(frame, op),
             other => Err(HostError::unsupported(format!(
                 "`{other}` is not answered by RatioHost yet"
@@ -459,6 +539,54 @@ impl RatioHost {
             });
         }
         Ok(Value::text(value))
+    }
+
+    /// `context.store`: the handle holds what a program may ask of the artefact without reading
+    /// it. A labelled text never comes here ([`refuse_secret`]): the store keeps no labels.
+    fn store_artefact(&self, op: &Operation) -> Result<Value, HostError> {
+        let text = required_text(op, "text")?;
+        let chars = text.chars().count();
+        let session = self.reads(op)?;
+        let mut stored = super::lock(&self.stored);
+        if stored.0 >= MAX_ARTEFACTS || stored.1 + chars > MAX_ARTEFACT_CHARS {
+            return Err(invalid(&format!(
+                "a turn stores at most {MAX_ARTEFACTS} artefacts and {MAX_ARTEFACT_CHARS} \
+                 characters"
+            )));
+        }
+        *stored = (stored.0 + 1, stored.1 + chars);
+        drop(stored);
+        let id = session.store(&text);
+        let count = |n: usize| Value::int(i64::try_from(n).unwrap_or(i64::MAX));
+        let name = text_arg(op, "name").map(|name| short(&name));
+        Value::record(vec![
+            ("id", Value::text(&id)),
+            (
+                "name",
+                name.as_deref().map_or_else(Value::none, Value::text),
+            ),
+            ("chars", count(chars)),
+            ("lines", count(text.lines().count())),
+            (
+                "outline",
+                Value::text(&crate::artefacts::outline(&text).join("\n")),
+            ),
+        ])
+        .map_err(too_large)
+    }
+
+    /// The text of the artefact an operation names.
+    fn artefact_arg(&self, op: &Operation) -> Result<Arc<str>, HostError> {
+        let id = arg(op, "a").and_then(|artefact| artefact.field("id"));
+        let id = id
+            .as_ref()
+            .and_then(Value::as_text)
+            .ok_or_else(|| invalid("`a` is no artefact"))?;
+        self.reads(op)?.artefact(id).ok_or_else(|| {
+            not_found(&format!(
+                "no artefact {id} (artefacts are lost when the daemon restarts)"
+            ))
+        })
     }
 
     /// The conversation an operation names.
@@ -819,7 +947,7 @@ impl RatioHost {
     }
 
     /// A value as JSON, enum values by their names.
-    fn json_of(&self, value: &Value) -> serde_json::Value {
+    pub(super) fn json_of(&self, value: &Value) -> serde_json::Value {
         let prepared = super::lock(&self.prepared).clone();
         match prepared {
             Some(prepared) => {

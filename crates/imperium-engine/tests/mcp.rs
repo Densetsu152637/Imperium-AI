@@ -111,6 +111,7 @@ async fn agents_call_mcp_tools_with_approval_rules() {
         local: None,
         tools: vec![Arc::new(McpTools::new(vec![
             ServerSpec {
+                read_only: Vec::new(),
                 name: "words".into(),
                 launch: Launch::Http {
                     url: mcp_server(Arc::clone(&mcp_calls)).await,
@@ -121,6 +122,7 @@ async fn agents_call_mcp_tools_with_approval_rules() {
                 sampling: false,
             },
             ServerSpec {
+                read_only: Vec::new(),
                 name: "missing".into(),
                 launch: Launch::Stdio {
                     command: "imperium-no-such-server".into(),

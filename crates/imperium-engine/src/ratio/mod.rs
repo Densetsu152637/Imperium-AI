@@ -36,6 +36,11 @@
 //! is counted and ended at its cap (`resend.rs` says what follows), so the cap is enforced there
 //! and advisory on a hosted model.
 //!
+//! Stage 8 answers the typed tool built-ins, each with its own record, and `eval.run_tests`
+//! (`typed/mod.rs`), and the pins and artefacts of `context.*` (`ops.rs`). Every one is decided as
+//! the tool it stands for; a program's install of an extension is asked every time and refused
+//! where nobody attends (`gate.rs`).
+//!
 //! `commitments.*` (`ops.rs`) is answered from the session's [`CommitmentStore`], where a host has
 //! one ([`HostConfig::commitments`]), within the keys Imperium's own record of the frame allows.
 //! Imperium's harnesses grant no commitment keys yet: no session shares a store between its agents.
@@ -67,6 +72,7 @@ mod resend;
 mod store;
 mod thinking;
 mod turn;
+mod typed;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -121,6 +127,7 @@ pub use turn::{
     EntryInput, Reply, TapeMode, TaskStart, TurnExtras, TurnInput, TurnOutcome, run_entry,
     run_turn, run_turn_with,
 };
+pub use typed::{PluginFact, SessionReads, SkillFact};
 
 use approvals::Pending;
 use frames::FrameRecords;
@@ -223,6 +230,14 @@ pub struct HostConfig {
     pub(crate) aid_state: String,
     /// The messages waiting for later turns (`session.queued`).
     pub(crate) queued: Option<Arc<crate::queue::Inbox>>,
+    /// The session's skills, plugins, MCP servers, files and artefacts (`tools.skills`, `context.store`,
+    /// ...); `None` answers them `Unsupported`.
+    pub session: Option<Arc<dyn SessionReads>>,
+    /// Whether the session's commands run in a throwaway sandbox: a headless run's
+    /// `eval.run_tests` runs nowhere else.
+    pub throwaway_commands: bool,
+    /// Whether the session has hooks, which may rewrite a call after the host classed it.
+    pub hooked: bool,
 }
 
 /// What `session.info` answers about the session the harness runs in.
@@ -281,6 +296,9 @@ impl HostConfig {
             checkpoints: None,
             aid_state: String::new(),
             queued: None,
+            session: None,
+            throwaway_commands: false,
+            hooked: false,
         }
     }
 }
@@ -353,6 +371,11 @@ pub struct RatioHost {
     memories_used: Mutex<Vec<String>>,
     /// The turn's input, as its `@turn` entry was given it (`session.turn`).
     turn_input: Mutex<Option<Value>>,
+    session: Option<Arc<dyn SessionReads>>,
+    throwaway_commands: bool,
+    hooked: bool,
+    /// The artefacts this turn stored: how many, and their characters.
+    stored: Mutex<(usize, usize)>,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -516,6 +539,10 @@ impl RatioHost {
             approvals: approvals::TurnApprovals::default(),
             memories_used: Mutex::new(Vec::new()),
             turn_input: Mutex::new(None),
+            session: config.session,
+            throwaway_commands: config.throwaway_commands,
+            hooked: config.hooked,
+            stored: Mutex::new((0, 0)),
         })
     }
 
@@ -577,6 +604,7 @@ impl RatioHost {
         self.requests.clear();
         lock(&self.memories_used).clear();
         *lock(&self.turn_input) = None;
+        *lock(&self.stored) = (0, 0);
         self.approvals.new_turn();
         self.convs.new_turn();
     }

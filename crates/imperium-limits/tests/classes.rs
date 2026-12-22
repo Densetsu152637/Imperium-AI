@@ -102,6 +102,7 @@ fn notices(source: &Source) -> Vec<LimitNotice> {
 
 fn bomb_spec() -> ServerSpec {
     ServerSpec {
+        read_only: Vec::new(),
         name: "bomb".into(),
         launch: Launch::Stdio {
             command: PROBE.into(),

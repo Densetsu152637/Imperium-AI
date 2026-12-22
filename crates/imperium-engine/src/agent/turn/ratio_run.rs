@@ -314,6 +314,13 @@ impl Agent {
             checkpoints: self.shared.checkpoints.clone().filter(|_| sub.is_none()),
             aid_state: self.state.json(),
             queued: Some(Arc::clone(&self.inbox)),
+            session: Arc::new(self.ratio_reads()),
+            classes: self.ratio_classes(),
+            throwaway_commands: matches!(
+                self.workspace.sandbox(),
+                imperium_tools::Sandbox::Throwaway(_)
+            ),
+            hooked: !self.shared.extensions.hooks.is_empty(),
         }
     }
 
