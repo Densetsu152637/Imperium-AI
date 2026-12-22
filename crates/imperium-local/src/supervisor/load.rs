@@ -241,7 +241,8 @@ impl Supervisor {
         let swapping = self
             .swap_out_detached(victims, why, Some(&model.id), swapping)
             .await?;
-        lock(&self.waits).insert(holder.to_string(), LocalWait::Loading);
+        let wait = self.restart_wait(&model.id).unwrap_or(LocalWait::Loading);
+        lock(&self.waits).insert(holder.to_string(), wait);
         let boot = Boot {
             model,
             backend: &backend,
@@ -288,6 +289,7 @@ impl Supervisor {
             state.set_admitted(call, true);
             state.loaded.insert(model.id.clone(), loaded);
         }
+        lock(&self.memory).load_ended(&model.id, true);
         drop(swapping);
         self.changed.notify_waiters();
         if replaced || restorable > 0 {
@@ -316,6 +318,7 @@ impl Supervisor {
         failure: BootFailure,
     ) -> String {
         drop(swapping);
+        lock(&self.memory).load_ended(&boot.model.id, false);
         self.changed.notify_waiters();
         self.record(
             Move::failed(
@@ -397,6 +400,7 @@ impl Supervisor {
             release_draft(&mut placement, draft.memory(served.pool_tokens, cpu_pinned));
         }
         let seconds = started.elapsed().as_secs_f64();
+        let restart = lock(&self.memory).restart_of(&model.id);
         self.record(
             Move::done(boot.load_action(), cause)
                 .took(seconds, placement.vram_bytes + placement.ram_bytes)
@@ -406,6 +410,7 @@ impl Supervisor {
                     served.pool_tokens,
                     &draft_used,
                     &draft_notice,
+                    restart,
                 )),
         );
         Ok(Booted {
@@ -742,9 +747,15 @@ fn load_detail(
     pool_tokens: u32,
     draft_used: &Option<String>,
     draft_notice: &Option<String>,
+    restart: Option<Restart>,
 ) -> String {
+    let why = match restart {
+        Some(Restart::Growing) => "restarted to grow its KV pool: ",
+        Some(Restart::Promoting) => "restarted to move it to the GPU: ",
+        None => "",
+    };
     format!(
-        "{} of {} layers on the GPU, KV pool {} tokens{}",
+        "{why}{} of {} layers on the GPU, KV pool {} tokens{}",
         placement.gpu_layers,
         model
             .info

@@ -106,7 +106,7 @@ check_updates = true
 # a machine-wide build, once installed by an administrator, serves every account.
 prefer_user_build = false
 # Seconds a loaded model may sit unused before it is unloaded.
-idle_unload_s = 900
+idle_unload_s = 60
 # Most tokens one agent may use on a local model: "auto" (what the model was trained for, capped
 # to what fits in free memory beside its weights) or a number of tokens (per-model override:
 # [runtime.llamacpp.models."<id>"]). The KV pool starts at its ceiling (see initial_pool).

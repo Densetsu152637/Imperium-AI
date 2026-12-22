@@ -88,5 +88,5 @@ test("the local model table keeps its table roles when narrow CSS makes it displ
 });
 
 test("a narrow Local models row still says the per-agent context", () => {
-  assert.match(src("models/local/LocalOverview.tsx"), /context\{row\.context > 0 && row\.context !== row\.context_length/);
+  assert.match(src("models/local/LocalOverview.tsx"), /context\{row\.context != null && row\.context !== row\.context_length/);
 });

@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import type { LocalModelRow, ModelRow } from "@imperium/protocol";
 
-import { modelOptions } from "../src/models/modelOptions.ts";
+import { localDescription, modelOptions } from "../src/models/modelOptions.ts";
 
 const row = (id: string, spec: string, enabled: boolean, alias: string | null = null) =>
   ({ id, spec, alias, enabled, endpoint_configured: true, location: "cloud", tier: "standard" }) as ModelRow;
@@ -72,4 +72,9 @@ test("the session's model is found by its table id too", () => {
   assert.equal(options[0].value, "old");
   assert.equal(options[0].label, "Old one (off)");
   assert.equal(modelOptions(models, [], "old").length, 0);
+});
+
+test("a local model with an unknown context names no per-agent limit", () => {
+  const unknown = { ...local("qwen", true), context: null, context_length: null, pool_tokens: 4096, context_auto: true };
+  assert.doesNotMatch(localDescription(unknown), /\/agent/);
 });

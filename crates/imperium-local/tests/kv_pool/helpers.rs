@@ -280,6 +280,18 @@ pub(crate) fn start_auto(vram_gib: u64) -> (Arc<Supervisor>, Arc<Log>) {
     start_with(vec![a], settings, vram_gib, Runtimes::default())
 }
 
+/// [`start_auto`] with replies uncapped, as an agent's calls are: each call reserves 8192 tokens
+/// for its reply beside its prompt.
+pub(crate) fn start_agent() -> (Arc<Supervisor>, Arc<Log>) {
+    let mut settings = settings();
+    settings.context = ContextLimit::Auto;
+    settings.max_output_tokens = 0;
+    let mut a = model("a", Format::Gguf);
+    a.size_bytes = GIB;
+    a.info.context_length = Some(262_144);
+    start_with(vec![a], settings, 64, Runtimes::default())
+}
+
 /// A 16 GB card with 8 GB free (other apps hold the rest) and 32 GB of RAM.
 pub(crate) fn half_used_16gb_card(
     models: Vec<LocalModel>,
