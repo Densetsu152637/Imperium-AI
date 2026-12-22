@@ -9,4 +9,9 @@ harness: string,
  * Also run the package's `test` blocks against Ratio's testing host (scripted: no model,
  * tool or file is touched). The user's own call.
  */
-test: boolean, };
+test: boolean, 
+/**
+ * Look where this session looks: its folder's packages when the folder is trusted, and the
+ * plugins switched on for it. The user's own call.
+ */
+session_id?: string, };

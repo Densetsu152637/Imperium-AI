@@ -149,14 +149,6 @@ impl Host for RatioHost {
         call: ToolInvocation,
     ) -> HostFuture<Result<ToolOutcome, HostError>> {
         self.ask(&cx);
-        // The interpreter only adds `answered` when it routed at least one Ratio-defined tool.
-        if matches!(&*call.builtin, "tools.dispatch" | "tools.dispatch_all")
-            && call.arg("answered").is_some()
-        {
-            return ready(Err(HostError::unsupported(
-                "Imperium does not route Ratio-defined tool answers",
-            )));
-        }
         match self.begin_call(&frame, &call) {
             Ok(gate::Begun::Changes) => self.turn_changes(),
             Ok(gate::Begun::Dispatch(dispatch)) => self.dispatch_call(dispatch, cx, call.in_defer),
@@ -167,6 +159,12 @@ impl Host for RatioHost {
 
     fn tool_class(&self, _frame: &FrameCtx, tool: &str) -> ToolClass {
         self.classes.class(tool)
+    }
+
+    /// A `model.chat`'s Ratio tools are offered beside the engine's, and a dispatch's routed
+    /// results are appended without running anything.
+    fn offers_ratio_tools(&self) -> bool {
+        true
     }
 
     fn is_secret_path(&self, _frame: &FrameCtx, path: &str) -> bool {
@@ -205,11 +203,6 @@ impl Host for RatioHost {
         req: RatioChatRequest,
     ) -> HostFuture<Result<ModelResponse, HostError>> {
         self.ask(&cx);
-        if !req.ratio_tools.is_empty() {
-            return ready(Err(HostError::unsupported(
-                "Imperium does not offer Ratio-defined tools to models",
-            )));
-        }
         match self.begin_chat(&frame, cx, conv, &req) {
             Ok(call) => {
                 let host = Arc::clone(&self);

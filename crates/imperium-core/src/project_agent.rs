@@ -441,7 +441,7 @@ async fn answer_permissions(
             let (Some(daemon), Some(session)) = (daemon.upgrade(), session.upgrade()) else {
                 return;
             };
-            daemon.bridge_permission(&session, request_id, &tool, summary);
+            daemon.bridge_permission(&session, &event.agent_id, request_id, &tool, summary);
         } else if let SessionEvent::QuestionsAsked {
             request_id,
             questions,
