@@ -196,7 +196,7 @@ fn short_name(part: &str) -> bool {
 
 /// What `normalise_path_for` does off Windows, written a second time over bytes. The P4 proof runs it
 /// in place of the function, whose `format!` calls Kani cannot get through; the test here compares
-/// the two on every path the proof covers.
+/// the two on every path the proof covers, and `scripts/ci/kani-mutants.sh` runs it too.
 #[cfg(any(kani, test))]
 mod folding {
     pub(super) fn is_separator(byte: u8) -> bool {
@@ -303,8 +303,8 @@ mod folding {
 /// Some functions are proven in two steps, because Kani runs out of time on both at once: a harness
 /// shows that the inner function equals a reference (or returns what the next step assumes), and
 /// the harness of the outer one runs that reference in its place. Three searches of the standard
-/// library (`memchr`, `memrchr`, the vectorised substring search) are replaced by plain loops, so
-/// they are trusted, not proven. Most harnesses also skip the standard library's UTF-8 check of
+/// library (`memchr`, `memrchr`, the vectorised substring search) are replaced by plain loops, and
+/// some allocations by ones of a constant size, so they are trusted, not proven. Most harnesses also skip the standard library's UTF-8 check of
 /// the generated text; the P1 and `short_name` harnesses keep it, and fail on text that is not.
 ///
 /// Windows is excluded: Kani has no Windows build, so `kani.yml` runs on Linux only and the
@@ -431,6 +431,34 @@ mod proofs {
     /// never needed; it stops here, and a proof that did need it would fail.
     fn never_searched(_needle: &[u8], _order_greater: bool) -> (usize, usize) {
         unreachable!("the plain loop answers every search")
+    }
+
+    /// `str::contains` for a character, as a plain loop. Not for `©` in a text that holds one.
+    fn holds_char(character: char, text: &str) -> bool {
+        let text = text.as_bytes();
+        assert!(text.len() < 16);
+        let mut found = false;
+        for block in 0..4 {
+            for offset in 0..4 {
+                let at = block * 4 + offset;
+                if at < text.len() {
+                    assert!(character.is_ascii() || text[at].is_ascii());
+                    found |= u32::from(text[at]) == u32::from(character);
+                }
+            }
+        }
+        found
+    }
+
+    /// `Vec::new` with room for all that a proof here pushes, so that no allocation has a size that
+    /// depends on the input: Kani runs out of memory on those. `never_grown` checks the room.
+    fn roomy<T>() -> Vec<T> {
+        Vec::with_capacity(8)
+    }
+
+    /// A step that only a growing `Vec` takes.
+    fn never_grown(_size: usize) -> usize {
+        unreachable!("`roomy` leaves room for every item")
     }
 
     /// The UTF-8 check, for text that `Text::any` made of whole characters.
@@ -723,6 +751,8 @@ mod proofs {
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
     #[kani::stub(core::str::pattern::TwoWaySearcher::maximal_suffix, never_searched)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
+    #[kani::stub(alloc::vec::Vec::new, roomy)]
+    #[kani::stub(alloc::raw_vec::min_non_zero_cap, never_grown)]
     fn brace_expansion_does_not_panic() {
         let word =
             Text::<4>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'{' | b'}' | b',' | b'.'));
@@ -738,10 +768,10 @@ mod proofs {
     /// `posix_variables` does not panic and returns offsets of a `$`.
     #[kani::proof]
     #[kani::unwind(5)]
-    #[kani::stub(core::slice::memchr::memchr, first_byte)]
-    #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
-    #[kani::stub(core::str::pattern::TwoWaySearcher::maximal_suffix, never_searched)]
+    #[kani::stub(<char as core::str::pattern::Pattern>::is_contained_in, holds_char)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
+    #[kani::stub(alloc::vec::Vec::new, roomy)]
+    #[kani::stub(alloc::raw_vec::min_non_zero_cap, never_grown)]
     fn posix_variables_are_offsets_of_a_dollar() {
         let word =
             Text::<3>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'$' | b'{' | b'/' | b'a'));
@@ -758,6 +788,8 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(5)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
+    #[kani::stub(alloc::vec::Vec::new, roomy)]
+    #[kani::stub(alloc::raw_vec::min_non_zero_cap, never_grown)]
     fn cmd_variables_are_offsets_of_the_mark() {
         let word =
             Text::<3>::any(|byte| matches!(byte, b'%' | b'!' | b'~' | b' ' | b'1' | b'c' | b'd'));

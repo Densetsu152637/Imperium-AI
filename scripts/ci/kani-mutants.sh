@@ -6,6 +6,9 @@
 #    satisfied, so it is not vacuous (Kani itself passes a harness whose covers are not).
 # 2. The proof fails once the function it is about is replaced by a mutant, so it can fail.
 #
+# The P4 proof runs a reference in place of normalise_path_for. The test that compares the two on
+# every path of the same bound runs here as well, and has to fail on a mutant too.
+#
 # A harness without a row in `harnesses`, a mutation whose text is gone from its function, a mutant
 # that does not compile and a timeout all fail the run. The sources are restored on exit. Linux only:
 # Kani has no Windows build.
@@ -95,6 +98,27 @@ mutate() {
   mutated="$path"
   printf '%s%s%s%s\n' "$before" "${body%%"$3"*}$4" "${body#*"$3"}" "${rest#"$body"}" >"$path"
 }
+
+# Runs the test behind the P4 proof's reference; succeeds when it ran and gave result $1.
+path_test() {
+  cargo test -p imperium-policy --lib -- --exact \
+    auto_scope::forms::folding::tests::every_short_path_is_folded_as_the_reference_does \
+    >"$scratch/log" 2>&1 || true
+  tail -n 20 "$scratch/log"
+  grep -qE "^test result: .* 1 $1;" "$scratch/log"
+}
+
+if ! path_test passed; then
+  fail 'normalise_path_for is not what the P4 proof assumes'
+fi
+if ! mutate ../rules/paths.rs normalise_path_for 'else if !absolute' 'else if absolute'; then
+  fail 'the mutant of normalise_path_for cannot be made'
+else
+  if ! path_test failed; then
+    fail 'the test of normalise_path_for does not fail on its mutant'
+  fi
+  restore
+fi
 
 printf '%s\n' '| Harness | Proof (s) | Covers | Mutant |' '| --- | --- | --- | --- |' >>"$summary"
 
