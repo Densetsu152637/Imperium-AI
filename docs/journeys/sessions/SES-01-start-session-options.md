@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Open the new-session view | Sessions panel "+ New session" button (or palette "New session in Proj", or Ctrl+K "New session") | View "New session" with line "In **Proj** - <first folder path>"; message box focused |
+| 1 | Open the new-session view | Projects panel "+ New session" button (or palette "New session in Proj", or Ctrl+K "New session") | View "New session" with line "In **Proj** - <first folder path>"; message box focused |
 | 2 | Choose the environment | Footer select "Environment" | Lists environments with first folder as description; Home says "Built in: web files and connectors"; one with no folders says "No folders yet". Choosing updates the "In ..." line |
 | 3 | Choose the model | Select "Model" | Options group: defaults first, favourites, hosted rows, local models; with no default also "No model" ("Pick one later; messages wait until then") |
 | 4 | Choose the profile | Select "Profile" | Native plus runnable Ratio profiles, the user's default marked "Your default - ..." (see PRF-01) |
@@ -24,7 +24,7 @@ Success criteria
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
-| 1 | No environment exists / none chosen | Blocker text beside the form: "Create an environment first (Environments -> + New environment)" or "Choose an environment" |
+| 1 | No environment exists / none chosen | Blocker text beside the form: "Create an environment first (Projects -> New environment)" or "Choose an environment" |
 | 1 | Environment has no folder | Blocker "Add a folder to <name> first"; Start button disabled with that tooltip |
 | 1 | Not connected | "Not connected to imperium-core"; Start disabled |
 | 5 | Subfolder outside the environment / missing | `session.create` error shown in a danger notice above the form; message text kept; Start enabled again |

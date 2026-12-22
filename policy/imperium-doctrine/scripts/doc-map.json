@@ -70,6 +70,7 @@
     { "path": "workflows/walk-journeys.js", "kind": "reference", "target": null, "status": "done" },
     { "path": "workflows/inspect-media.js", "kind": "reference", "target": null, "status": "done" },
     { "path": "workflows/salvage-leaf.js", "kind": "reference", "target": null, "status": "done" },
+    { "path": "workflows/security-assess.js", "kind": "reference", "target": null, "status": "done" },
     { "path": "guides/workflow-scripts.md", "kind": "reference", "target": null, "status": "done" },
     { "path": "skills/recovery/SKILL.md", "kind": "split", "section": "Stalls and recovery", "target": "doctrine:recovery/stalls.md", "status": "done" },
     { "path": "skills/review-gates/SKILL.md", "kind": "split", "section": "Triage; Improvement pass (the critic's part)", "target": "doctrine:review-gates/critic-rounds.md", "status": "done" },

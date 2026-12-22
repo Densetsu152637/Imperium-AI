@@ -64,7 +64,7 @@ export type AppCommandContext = {
   showEnvironment: (id: string) => void;
   editEnvironment: (id: string) => void;
   selectSession: (id: string) => void;
-  /** Opens the session a step from the open one in the Sessions panel's order, wrapping. */
+  /** Opens the session a step from the open one in the Projects panel's order, wrapping. */
   cycleSession: (delta: 1 | -1) => void;
   setPinned: (id: string, pinned: boolean) => void;
   setArchived: (id: string, archived: boolean) => void;

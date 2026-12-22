@@ -9,15 +9,14 @@ import { cachedEnvironments } from "../shared/cache";
 import { environmentIcon, sameFolder, type ProjectIcons } from "./projectIcons";
 import { environmentById } from "./byId";
 
-/** The saved selection, when it is restored: `initialEnvId`, and whether the Sessions list shows only its sessions. */
-export function useEnvironments(initialEnvId: string | null, initialEnvView: boolean) {
+/** The saved selection, when it is restored: `initialEnvId`. */
+export function useEnvironments(initialEnvId: string | null) {
   const [environments, setEnvironments] = useState<EnvironmentInfo[]>(cachedEnvironments);
-  // The environment new sessions start in, and whether the Sessions list shows only its sessions.
+  // The environment new sessions start in.
   const [envId, setEnvId] = useState<string | null>(initialEnvId);
   /** The selected environment for state updates that run later, so a layout edit lands on the environment it was made in. */
   const envIdRef = useRef(envId);
   envIdRef.current = envId;
-  const [envView, setEnvView] = useState(initialEnvView);
   /** Environments with a folder in a git repository: new sessions there may start on worktrees. */
   const [gitEnvironments, setGitEnvironments] = useState<string[]>([]);
   const environment = environmentById(environments, envId);
@@ -38,8 +37,6 @@ export function useEnvironments(initialEnvId: string | null, initialEnvView: boo
     envId,
     setEnvId,
     envIdRef,
-    envView,
-    setEnvView,
     gitEnvironments,
     setGitEnvironments,
     environment,

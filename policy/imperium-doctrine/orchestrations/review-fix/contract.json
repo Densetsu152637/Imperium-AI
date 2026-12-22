@@ -8,6 +8,8 @@
   "args": {
     "type": "object",
     "properties": {
+      "handoffOnly": { "type": "boolean" },
+      "assignments": { "type": "object" },
       "findings": {
         "type": "array",
         "items": {
@@ -58,6 +60,7 @@
             "repo": { "type": "string" },
             "findings": { "type": "array", "items": { "type": "string" } },
             "commit": { "type": ["string", "null"] },
+            "handoff": { "type": "object" },
             "status": { "type": "string" },
             "branch": { "type": ["string", "null"] },
             "worktree": { "type": ["string", "null"] }

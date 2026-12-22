@@ -1,0 +1,95 @@
+/* The Terminal panel (TerminalPanel.tsx): the tabs, the emulator's screen and the link question.
+   The screen is opaque --code-bg; the emulator's colours are read from the tokens in script. */
+
+.panel-body:has(> .terminal) {
+  display: flex;
+  flex-direction: column;
+}
+
+.terminal {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  min-height: calc(240 * var(--px));
+}
+
+.terminal-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.terminal-tabs {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.terminal-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+}
+
+/* A size of its own, so the grid fitted to it cannot push it wider or taller. */
+.terminal-screen {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: calc(120 * var(--px));
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
+}
+
+.terminal-screen:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* The padding is the emulator's own, which the fit addon takes off the grid. */
+.terminal-screen .xterm {
+  height: 100%;
+  padding: var(--sp-2);
+}
+
+/* Always there: a line that came and went would resize the grid under the pointer. */
+.terminal-hover {
+  flex: none;
+  height: calc(16 * var(--px));
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-exited {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin: 0;
+}
+
+.terminal-link {
+  margin: 0;
+}
+
+.terminal-link dt {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+/* The whole address, wrapped: it is what the user decides on. */
+.terminal-link dd {
+  margin: 0 0 var(--sp-2);
+  font-family: var(--font-code);
+  overflow-wrap: anywhere;
+}
