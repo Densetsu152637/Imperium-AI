@@ -28,7 +28,7 @@ use imperium_api::framing::ratio::frame_data;
 use imperium_memory::{Confidence, Entry, Scope as MemoryScope, Share, environment};
 use serde_json::json;
 
-use super::{HostToolKind, MAIN_CONVERSATION, ModelEntry, RatioHost, ready};
+use super::{ConvMessage, HostToolKind, MAIN_CONVERSATION, ModelEntry, RatioHost, ready};
 use crate::{CheckpointError, SessionMemory, TurnCheckpoints};
 
 /// The label source of a memory the user marked private.
