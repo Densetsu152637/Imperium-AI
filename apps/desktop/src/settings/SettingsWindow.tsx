@@ -17,8 +17,11 @@ import { ShortcutsSection } from "../components/ShortcutsSection";
 import type { DaemonClient } from "@imperium/client";
 import { type Daemon, DaemonSettings } from "../shared/DaemonControl";
 import { addModelFolder } from "../panels/ModelSetup";
-import { reservedChords, type AppSettings } from "./settings";
-import { shortcutHolding } from "./shortcuts";
+import { DEFAULT_SETTINGS, type AppSettings } from "./settings";
+import { choosePttKey, chordFromEvent, pttChord, pttEvent, setCapturing } from "./shortcuts";
+import { formatShortcut } from "../commands/registry";
+import { Row } from "../components/SettingsRow";
+import { Kbd } from "../components/Kbd";
 import { type Updates, UpdateSettings } from "../shared/UpdateControl";
 import { type LayoutControls } from "./LayoutRows";
 import { ConnectorsHead, ModelsHead, NotificationExtras, PanelsPane } from "./AppPanes";
@@ -148,17 +151,7 @@ export function SettingsWindow(props: Props) {
   }, [config]);
   const sections = [...APP_SECTIONS, ...configSections, PERMISSIONS_SECTION, BUDGETS_SECTION, API_SECTION, AGENT_CHANGES_SECTION, ...TAIL_SECTIONS];
 
-  // A push-to-talk key that a shortcut binding already uses is refused, so no binding is dropped later.
-  const [pttNotice, setPttNotice] = useState<string | null>(null);
   const set = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    if (key === "pushToTalkKey") {
-      const taken = shortcutHolding(settings.shortcuts, reservedChords({ pushToTalkKey: value as AppSettings["pushToTalkKey"] }));
-      if (taken) {
-        setPttNotice(`${value as string} is used by the ${taken.label} shortcut. Change that shortcut in Keyboard first.`);
-        return;
-      }
-      setPttNotice(null);
-    }
     onChange({ ...settings, [key]: value });
   };
 
@@ -185,14 +178,13 @@ export function SettingsWindow(props: Props) {
   };
 
   const fieldRows = (fields: Field[]) =>
-    fields.map((field) => (
-      <Fragment key={field.key}>
-        <FieldRow field={field} value={settings[field.key]} onChange={set} />
-        {field.key === "pushToTalkKey" && pttNotice && (
-          <Notice tone="warn">{pttNotice}</Notice>
-        )}
-      </Fragment>
-    ));
+    fields.map((field) =>
+      field.key === "pushToTalkKey" ? (
+        <PushToTalkRow key={field.key} field={field} settings={settings} onChange={onChange} />
+      ) : (
+        <FieldRow key={field.key} field={field} value={settings[field.key]} onChange={set} />
+      ),
+    );
   const configRow = (entry: ConfigEntry) =>
     entry.key === "policy.personality" && client ? (
       <PersonalityRow key={entry.key} entry={entry} client={client} onSet={setConfigValue} />
@@ -407,5 +399,116 @@ export function SettingsWindow(props: Props) {
         {keptPanes}
       </UnsavedEditsContext.Provider>
     </Dialog>
+  );
+}
+
+/**
+ * The push-to-talk key: "Change" waits for the next key combination, as Settings → Keyboard does.
+ * One that sending or a shortcut uses is refused with the holder named, and the saved key stays.
+ */
+function PushToTalkRow({ field, settings, onChange }: { field: Field; settings: AppSettings; onChange: (settings: AppSettings) => void }) {
+  const [waiting, setWaiting] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const current = settings.pushToTalkKey;
+  const chord = pttChord(current);
+
+  const stop = useCallback(() => {
+    setWaiting(false);
+    setMessage(null);
+  }, []);
+
+  /** Saves a chord if it is free; otherwise says why and leaves the saved key alone. */
+  const choose = useCallback(
+    (next: string): boolean => {
+      const choice = choosePttKey(settings.shortcuts, next, formatShortcut);
+      if (!choice.ok) {
+        setMessage(choice.error);
+        return false;
+      }
+      onChange({ ...settings, pushToTalkKey: choice.value });
+      setMessage(null);
+      return true;
+    },
+    [settings, onChange],
+  );
+
+  useEffect(() => {
+    if (!waiting) return;
+    // The other shortcut handlers stand down while the key is being chosen.
+    setCapturing(true);
+    const onKey = (event: KeyboardEvent) => {
+      // Tab moves on (leaving the button cancels); a key held down from before does not count.
+      if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        stop();
+        return;
+      }
+      const next = chordFromEvent(pttEvent(event));
+      if (!next) {
+        // Only modifiers so far, unless AltGr is down: say why that cannot be the key.
+        if (event.getModifierState("AltGraph") && !["Control", "Alt", "AltGraph", "Meta", "Shift"].includes(event.key)) {
+          setMessage("AltGr combinations can't be used.");
+        }
+        return;
+      }
+      if (choose(next)) setWaiting(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("blur", stop);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("blur", stop);
+      setCapturing(false);
+    };
+  }, [waiting, choose, stop]);
+
+  const reset =
+    current === DEFAULT_SETTINGS.pushToTalkKey ? null : (
+      <button
+        className="ghost reset-link"
+        onClick={() => {
+          setWaiting(false);
+          choose(pttChord(DEFAULT_SETTINGS.pushToTalkKey) ?? "");
+        }}
+        aria-label={`Reset ${field.label} to its default`}
+      >
+        Reset
+      </button>
+    );
+  return (
+    <>
+      <Row label={field.label} description={field.description} badge={reset}>
+        {waiting ? <Kbd>Press the new keys…</Kbd> : <Kbd>{chord ? formatShortcut(chord) : "Off (mic button only)"}</Kbd>}
+        <button
+          onBlur={stop}
+          onClick={() => {
+            setWaiting(!waiting);
+            setMessage(null);
+          }}
+        >
+          {waiting ? "Cancel" : "Change"}
+        </button>
+        {current !== "off" && (
+          <button
+            className="ghost"
+            onClick={() => {
+              stop();
+              onChange({ ...settings, pushToTalkKey: "off" });
+            }}
+          >
+            Turn off
+          </button>
+        )}
+      </Row>
+      {message && (
+        <Notice tone="warn">
+          {message}
+          {waiting ? " Press another combination, or Esc." : ""}
+        </Notice>
+      )}
+    </>
   );
 }

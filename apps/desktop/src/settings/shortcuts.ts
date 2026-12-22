@@ -250,6 +250,65 @@ export function findConflict(
   return null;
 }
 
+/**
+ * The push-to-talk key as saved: "off", or a chord that writes Mod as "Ctrl" ("Ctrl+Space"), the
+ * spelling older versions saved.
+ */
+export type PttKey = string;
+
+export const DEFAULT_PTT_KEY: PttKey = "Ctrl+Space";
+
+/** The saved push-to-talk key as a registry chord; null when it is off or does not parse. */
+export const pttChord = (key: PttKey): string | null =>
+  key === "off" ? null : normalizeChord(key.replace(/^Ctrl\+/, "Mod+"));
+
+/** A saved push-to-talk key made safe to use: one that is not "off" or a bindable chord is the default. */
+export function savedPttKey(saved: unknown): PttKey {
+  if (saved === "off") return saved;
+  const chord = typeof saved === "string" ? pttChord(saved) : null;
+  return chord && chordProblem(chord) === null ? (saved as string) : DEFAULT_PTT_KEY;
+}
+
+export type PttChoice = { readonly ok: true; readonly value: PttKey } | { readonly ok: false; readonly error: string };
+
+/**
+ * Whether a chord may become the push-to-talk key: the value to save, or why not, with what
+ * already uses it named. A shortcut's default is refused too, even while that shortcut is
+ * rebound, so its Reset can never put two uses on one key.
+ */
+export function choosePttKey(
+  overrides: ShortcutOverrides | undefined,
+  chord: string,
+  show: (chord: string) => string = (text) => formatChord(text, false),
+): PttChoice {
+  const refuse = (error: string): PttChoice => ({ ok: false, error });
+  const parsed = parseChord(chord);
+  if (!parsed) return refuse("That is not a key combination.");
+  const wanted = chordText(parsed);
+  // Every Enter combination but Shift+Enter (a new line) sends or steers.
+  if (parsed.key === "Enter") return refuse(`${show(wanted)} is already used by sending a message.`);
+  const problem = chordProblem(wanted);
+  if (problem) return refuse(problem);
+  const holder = allBindings(overrides).find((binding) => normalizeChord(binding.chord) === wanted)?.action;
+  if (holder) return refuse(`${show(wanted)} is already used by the ${holder.label} shortcut.`);
+  const owner = SHORTCUT_ACTIONS.find((action) => normalizeChord(action.default) === wanted);
+  if (owner) return refuse(`${show(wanted)} is the default of the ${owner.label} shortcut, so it stays with it.`);
+  if (RESERVED_CHORDS.some((fixed) => normalizeChord(fixed) === wanted)) {
+    return refuse(`${show(wanted)} is already used by text editing.`);
+  }
+  return { ok: true, value: wanted.replace(/^Mod\+/, "Ctrl+") };
+}
+
+/** A keyboard event as push-to-talk reads it: the space bar is "Space" whatever character it types. */
+export const pttEvent = (event: KeyLike & { code?: string }): KeyLike => ({
+  key: event.code === "Space" ? "Space" : event.key,
+  ctrlKey: event.ctrlKey,
+  metaKey: event.metaKey,
+  altKey: event.altKey,
+  shiftKey: event.shiftKey,
+  getModifierState: (name) => event.getModifierState?.(name) === true,
+});
+
 /** Every pair of actions that share a binding under these overrides (empty when consistent). */
 export function conflictsIn(overrides: ShortcutOverrides | undefined): [ShortcutId, ShortcutId][] {
   const all = allBindings(overrides);

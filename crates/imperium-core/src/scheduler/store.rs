@@ -683,11 +683,11 @@ mod tests {
         };
         save(&path, std::slice::from_ref(&approved)).unwrap();
         let store = TaskStore::load(path.clone());
-        assert_eq!(store.list(), [approved.clone()]);
+        assert_eq!(store.list(), std::slice::from_ref(&approved));
         // A folder where the temporary file goes makes the save fail.
         std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
         assert!(matches!(store.delete("a"), Err(TaskError::Save(_))));
-        assert_eq!(store.list(), [approved.clone()]);
+        assert_eq!(store.list(), std::slice::from_ref(&approved));
         assert_eq!(TaskStore::load(path).list(), [approved]);
     }
 

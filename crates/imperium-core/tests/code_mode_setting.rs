@@ -117,8 +117,10 @@ async fn offered(state: &Arc<DaemonState>, project: &Path, requests: &Requests) 
     .await
     .expect("the turn ends");
     let sent = requests.lock().unwrap();
-    let tools = sent.first().expect("the model was called")["tools"]
-        .as_array()
+    // The turn's own call; one that names the session offers no tools.
+    let tools = sent
+        .iter()
+        .find_map(|request| request["tools"].as_array())
         .expect("tools are offered");
     tools
         .iter()

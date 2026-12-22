@@ -55,7 +55,7 @@ mod wake;
 mod work;
 
 pub(crate) use ledger::{CiTake, Ledger, budget_spent};
-pub(crate) use turn::untag_later;
+pub(crate) use turn::{in_time, untag_later};
 
 /// One pass over the pull requests whose auto-fix switch is on: reads their new comments and
 /// their head commit's checks, and wakes the owning session for comments from people with

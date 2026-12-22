@@ -111,13 +111,31 @@ async fn fake_model(log: Log, hold: Hold, hold_reports: Hold) -> String {
                 } else if said.starts_with("Initiative review for the environment")
                     && said.contains("You are Stubborn")
                 {
-                    // Waits on the same approval, then, when its turn goes on, tries to write.
+                    // Does not answer while the test holds it, then, when its turn goes on, tries to
+                    // write.
+                    for _ in 0..2400 {
+                        if !hold_reports.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    match tools_since {
+                        0 => {
+                            call_body("write_file", json!({"path": "user.txt", "content": "mine"}))
+                        }
+                        _ => text_body("Tried it."),
+                    }
+                } else if said.starts_with("Initiative review for the environment")
+                    && said.contains("You are Waiting")
+                {
+                    // Waits on an approval nobody gives, then, when its turn goes on, tries to
+                    // write.
                     match tools_since {
                         0 => call_body("read_file", json!({"path": "docs/backlog.md"})),
                         1 => {
                             call_body("write_file", json!({"path": "user.txt", "content": "mine"}))
                         }
-                        _ => text_body("Read it."),
+                        _ => text_body("Tried it."),
                     }
                 } else if said.starts_with("Initiative review for the environment")
                     && said.contains("You are Injected")
@@ -363,6 +381,7 @@ struct Fixture {
     load: Arc<ManualLoad>,
     /// Holds the first session an agent starts while set.
     hold: Hold,
+    /// Holds an agent's turn on a report, and the Stubborn's review, while set.
     hold_reports: Hold,
     settings: imperium_config::Settings,
     _home: tempfile::TempDir,
@@ -1479,7 +1498,10 @@ async fn a_restart_during_a_review_leaves_the_agent_in_the_users_mode() {
 async fn chaser_fixture() -> (Fixture, EnvironmentAgent) {
     let fixture = fixture(
         Initiative::Off,
-        "[initiative]\nmax_sessions_per_day = 5\nmax_concurrent = 3\nidle_min = 0\n",
+        // The report turn has three calls refused before the one that is allowed: the loop guard is
+        // not to speak in between.
+        "[initiative]\nmax_sessions_per_day = 5\nmax_concurrent = 3\nidle_min = 0\n\
+         [agents]\nloop_repeat_limit = 5\n",
     )
     .await;
     let mut connection = connect(&fixture.daemon);
@@ -1668,8 +1690,25 @@ async fn a_message_queued_before_a_report_stays_unrestricted_and_the_report_is_n
     assert!(!fixture._folder.path().join("stolen.txt").exists());
 }
 
+/// Where a review is when its time runs out and the agent is stopped.
+#[derive(Clone, Copy, PartialEq)]
+enum StoppedAt {
+    ModelCall,
+    Approval,
+}
+
 #[tokio::test]
 async fn a_stopped_review_stays_restricted_across_a_restart() {
+    stopped_review_restart(StoppedAt::ModelCall).await;
+}
+
+#[tokio::test]
+async fn a_review_stopped_at_an_approval_stays_restricted_across_a_restart() {
+    stopped_review_restart(StoppedAt::Approval).await;
+}
+
+/// A review stopped at `at`, once its turn is kept.
+async fn stopped_review(at: StoppedAt) -> (Fixture, EnvironmentAgent) {
     let fixture = fixture(
         Initiative::Off,
         "[initiative]\nreview_timeout_s = 2\nidle_min = 0\n",
@@ -1685,9 +1724,17 @@ async fn a_stopped_review_stays_restricted_across_a_restart() {
         ]}}),
     )
     .unwrap();
-    let stuck = add_agent(&fixture, "Stubborn", Initiative::Suggest);
+    fixture
+        .hold_reports
+        .store(at == StoppedAt::ModelCall, Ordering::SeqCst);
+    let name = match at {
+        StoppedAt::ModelCall => "Stubborn",
+        StoppedAt::Approval => "Waiting",
+    };
+    let stuck = add_agent(&fixture, name, Initiative::Suggest);
     let session = fixture.daemon.project_agents().agent(&stuck.id).unwrap();
-    // The review waits on an approval nobody gives, times out, and the agent is stopped.
+    // The review waits (for its model, or on an approval nobody gives), times out, and the agent
+    // is stopped.
     let result = fixture.daemon.initiative_review_now(&stuck.id).await;
     assert!(result.unwrap_err().contains("timed out"));
     until("the agent to stop", || session.is_stopped()).await;
@@ -1697,6 +1744,49 @@ async fn a_stopped_review_stays_restricted_across_a_restart() {
         find(fixture._home.path(), "root.held").is_some()
     })
     .await;
+    fixture.hold_reports.store(false, Ordering::SeqCst);
+    (fixture, stuck)
+}
+
+/// A review whose turn could not be kept is not over: the turn it lost did not finish it, so the
+/// agent keeps the review's limits until its next turn ends.
+#[tokio::test]
+async fn a_stopped_review_whose_turn_is_lost_stays_restricted_after_a_restart() {
+    let (fixture, stuck) = stopped_review(StoppedAt::Approval).await;
+    let kept = find(fixture._home.path(), "root.held").expect("the turn is kept");
+    std::fs::remove_file(kept).unwrap();
+
+    let restarted = DaemonState::new(
+        imperium_config::Paths::under(fixture._home.path()),
+        fixture.settings.clone(),
+        None,
+    );
+    restarted.sync_environment_agent(&fixture.env.id);
+    let again = restarted
+        .project_agents()
+        .agent(&stuck.id)
+        .expect("the agent starts again");
+    until("the lost turn to be reported", || {
+        again.subscribe_with_history().0.iter().any(|event| {
+            matches!(
+                &event.event,
+                imperium_protocol::session::SessionEvent::TurnFailed { message }
+                    if message.contains("could not be kept")
+            )
+        })
+    })
+    .await;
+    // The daemon's watcher reads the event after it is recorded.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        again.permission_mode(),
+        imperium_api::PermissionMode::Plan,
+        "the review is still in force"
+    );
+}
+
+async fn stopped_review_restart(at: StoppedAt) {
+    let (fixture, stuck) = stopped_review(at).await;
 
     // The daemon restarts: a new daemon over the same files.
     let restarted = DaemonState::new(

@@ -12,7 +12,7 @@ import { DEFAULT_SLIDERS, fractionText, slidersInEffect, slidersOf, wantsNativeG
 import { DEFAULT_PALETTES, palettesOf, type DarkPalette, type LightPalette } from "./palettes";
 import { migrateAccent, REDUCED_QUERIES, resolvedTransparency, SETTINGS_VERSION, type Transparency } from "./appearance";
 import { getDoc, setDoc, takeLegacy } from "../shared/store";
-import { sanitizeOverrides, type ShortcutOverrides } from "./shortcuts";
+import { pttChord, sanitizeOverrides, savedPttKey, type ShortcutOverrides } from "./shortcuts";
 import { migrateTour, type TourState } from "../tour/tourSteps";
 import type { PttKey } from "../sessions/voice";
 import { cell } from "../shared/cell.ts";
@@ -170,6 +170,7 @@ export function loadSettings(): AppSettings {
     }
   }
   const merged = { ...DEFAULT_SETTINGS, ...saved };
+  merged.pushToTalkKey = savedPttKey(merged.pushToTalkKey);
   // A document from before shortcuts could be rebound has none; one with stale or clashing
   // bindings (an action removed, a default another action now holds) is cleaned.
   // A document from before the palettes has none and gets the defaults; one naming a palette
@@ -178,8 +179,10 @@ export function loadSettings(): AppSettings {
 }
 
 /** The chords no action may take besides the fixed ones: the push-to-talk key. */
-export const reservedChords = (settings: Pick<AppSettings, "pushToTalkKey">): string[] =>
-  settings.pushToTalkKey === "off" ? [] : [settings.pushToTalkKey.replace("Ctrl+", "Mod+")];
+export const reservedChords = (settings: Pick<AppSettings, "pushToTalkKey">): string[] => {
+  const chord = pttChord(settings.pushToTalkKey);
+  return chord ? [chord] : [];
+};
 
 export function saveSettings(settings: AppSettings): void {
   // Keep fields this version does not know, so a downgrade then upgrade loses nothing.

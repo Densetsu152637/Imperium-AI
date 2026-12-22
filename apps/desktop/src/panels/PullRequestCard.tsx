@@ -17,6 +17,7 @@ import type { ConfigDescribeResult, PrMergeMethod, PrStatus, PullRequestsChanged
 import { Badge, Notice, ToolState } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
+import { Tooltip } from "../components/Tooltip";
 import type { DaemonClient } from "@imperium/client";
 import { withAttachedDaemon, callGated } from "../daemon/userCall";
 import { message } from "../shared/plainText";
@@ -253,14 +254,15 @@ function Bound({
         <Badge tone={view.state.tone} icon={Icon}>
           {view.state.label}
         </Badge>
-        <h3 className="pr-title" title={view.title}>
-          {view.title}
-        </h3>
+        {/* The title wraps (pull-request.css), so it is never cut short. */}
+        <h3 className="pr-title">{view.title}</h3>
         <span className="pr-ref muted">{view.ref}</span>
         {view.link && (
-          <button type="button" className="ghost small" onClick={() => void openExternal(view.link!)} title="Open on GitHub in your browser">
-            <ExternalLink aria-hidden="true" /> Open
-          </button>
+          <Tooltip text="Open on GitHub in your browser">
+            <button type="button" className="ghost small" onClick={() => void openExternal(view.link!)}>
+              <ExternalLink aria-hidden="true" /> Open
+            </button>
+          </Tooltip>
         )}
         <button
           ref={toggle}
@@ -306,9 +308,12 @@ function Bound({
       {view.untrusted && (
         <Notice tone="warn" title="Untrusted comment text was handled">
           {view.untrusted}{" "}
-          <button type="button" className="ghost small" disabled={busy || !client} onClick={() => void changeMonitor({ ack_untrusted: true })}>
-            Got it
-          </button>
+          {/* Without Imperium Core there is nothing to tell, so no button; while it works, the button says so. */}
+          {client && (
+            <button type="button" className="ghost small" disabled={busy} onClick={() => void changeMonitor({ ack_untrusted: true })}>
+              {busy ? "Working…" : "Got it"}
+            </button>
+          )}
         </Notice>
       )}
       {view.ignored && <p className="muted pr-ignored">{view.ignored}</p>}
@@ -324,6 +329,11 @@ function Bound({
             onToggleAutoFix={() => void changeMonitor({ auto_fix: !view.autoFix.on })}
             onToggleAutoMerge={() => void toggleAutoMerge()}
           />
+          {/* Why the switches and the method cannot be changed now, in words. Always drawn, empty when
+              they can: its height is kept, so the buttons under it do not move while a switch works. */}
+          <p className="muted pr-reason" role="status">
+            {!client ? "Imperium Core is not connected: these cannot be changed until it is." : busy ? "Working…" : null}
+          </p>
           {problem && <Notice tone="danger">{problem}</Notice>}
           {client && (
             <div className="pr-actions">
@@ -483,6 +493,7 @@ function BindForm({
       <label htmlFor={inputId}>Pull request address</label>
       <div className="pr-bind-row">
         <input
+          className="field"
           id={inputId}
           type="url"
           autoFocus
