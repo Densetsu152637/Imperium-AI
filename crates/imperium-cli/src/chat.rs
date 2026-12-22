@@ -14,12 +14,12 @@ use imperium_protocol::methods::{
     SessionBranch, SessionBranchParams, SessionBuiltin, SessionBuiltinParams, SessionCheckpoints,
     SessionCheckpointsParams, SessionCheckpointsResult, SessionCompare, SessionCompareParams,
     SessionComparePick, SessionComparePickParams, SessionControl, SessionControlParams,
-    SessionCreate, SessionCreateParams, SessionFile, SessionFiles, SessionFilesParams, SessionInit,
-    SessionInitParams, SessionMerge, SessionMergeParams, SessionMergeResult, SessionQueue,
-    SessionQueueParams, SessionRespond, SessionRespondParams, SessionReview, SessionReviewParams,
-    SessionReviewResult, SessionRewind, SessionRewindParams, SessionRewindResult, SessionSend,
-    SessionSendParams, SessionSubscribe, SessionSubscribeParams, SessionSuggestionRespond,
-    SuggestionRespondParams,
+    SessionCreate, SessionCreateParams, SessionCreateResult, SessionFile, SessionFiles,
+    SessionFilesParams, SessionInit, SessionInitParams, SessionMerge, SessionMergeParams,
+    SessionMergeResult, SessionQueue, SessionQueueParams, SessionRespond, SessionRespondParams,
+    SessionReview, SessionReviewParams, SessionReviewResult, SessionRewind, SessionRewindParams,
+    SessionRewindResult, SessionSend, SessionSendParams, SessionSubscribe, SessionSubscribeParams,
+    SessionSuggestionRespond, SuggestionRespondParams,
 };
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, AgentSummary, Attachment, ContextCategory, ExtensionKind,
@@ -111,6 +111,9 @@ pub fn run(
             })
             .await?;
         let mut session_id = session.session_id.clone();
+        if let Some(warning) = isolation_warning(&session) {
+            eprintln!("{warning}");
+        }
         if read_only {
             println!(
                 "The session's folders are a read-only mount: the agent can read them but not \
@@ -204,6 +207,15 @@ pub fn run(
         }
         Ok(())
     })
+}
+
+/// The `warning:` line `imperium chat` prints on stderr when the session's commands run with
+/// the user's own rights because the OS sandbox is not available here.
+fn isolation_warning(session: &SessionCreateResult) -> Option<String> {
+    session
+        .isolation_notice
+        .as_ref()
+        .map(|notice| format!("warning: {notice}"))
 }
 
 /// Reads standard input on its own thread, so the user can type while a turn runs. The
@@ -2128,6 +2140,32 @@ fn choose_answer(question: &Question, input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn created(isolation_notice: Option<&str>) -> SessionCreateResult {
+        SessionCreateResult {
+            session_id: "s1".into(),
+            model: None,
+            isolation: "tier 0 · folder policy".into(),
+            isolation_notice: isolation_notice.map(str::to_string),
+            environment_id: None,
+            folders: Vec::new(),
+            worktrees: Vec::new(),
+            warnings: Vec::new(),
+            caller_key: None,
+        }
+    }
+
+    #[test]
+    fn chat_warns_when_commands_run_with_the_users_own_rights() {
+        let notice =
+            "Commands run with your own rights: the OS sandbox is not available here (Windows)";
+        assert_eq!(
+            isolation_warning(&created(Some(notice))).as_deref(),
+            Some(format!("warning: {notice}").as_str())
+        );
+        // A tier the user chose, or the OS sandbox: no warning.
+        assert_eq!(isolation_warning(&created(None)), None);
+    }
     use imperium_protocol::methods::{ReviewFile, ReviewHunk};
 
     #[test]

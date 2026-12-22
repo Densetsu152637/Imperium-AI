@@ -95,6 +95,7 @@ pub(super) fn summary(session: &Session) -> SessionSummary {
         permission_mode: Some(session.permission_mode().as_str().to_string()),
         reasoning: false,
         isolation: session.isolation().to_string(),
+        isolation_notice: None,
         title: session.title(),
         status,
         status_detail,

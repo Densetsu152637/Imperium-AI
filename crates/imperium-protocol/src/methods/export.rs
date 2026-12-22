@@ -221,6 +221,12 @@ pub struct SessionCreateResult {
     /// `None` when no model was given and `models.default` is not set.
     pub model: Option<String>,
     pub isolation: String,
+    /// The notice of [`super::SessionSummary::isolation_notice`]: the session's commands run with
+    /// the user's own rights because the OS sandbox is not available here. Clients print it as a
+    /// warning. Added in 0.121.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub isolation_notice: Option<String>,
     /// The environment the session works in.
     #[serde(default)]
     pub environment_id: Option<String>,

@@ -885,9 +885,10 @@ what guards them is exact and less than a wall:
   under it, so a broad folder (a whole repository, a home folder) blocks agent writes to
   everything below it. List the folder that holds plugins, nothing wider.
 - **Residual, not closed here:** these are guards on the file tools, not a boundary. Under the
-  default `policy` isolation tier, in `full` mode or with an allow rule, an agent's `run_command`
-  runs with the user's own rights, so it can still write those paths or reach the daemon's local
-  socket; only the OS and container isolation tiers close that. An MCP or plugin tool that writes
+  `policy` isolation tier (the default where the OS sandbox is not available, such as Windows;
+  see [the default tier](05-tools-and-isolation.md#the-default-tier)), in `full` mode or with
+  an allow rule, an agent's `run_command` runs with the user's own rights, so it can still write
+  those paths or reach the daemon's local socket; only the OS and container isolation tiers close that. An MCP or plugin tool that writes
   files is outside the file tools and is judged by its own approval, not these lists. And the
   install question is answered by any client holding the daemon's token, the user's own CLI
   included: only the `imperium mcp-serve` harness refuses to.

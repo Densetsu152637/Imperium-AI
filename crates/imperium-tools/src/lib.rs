@@ -13,6 +13,7 @@ mod files;
 pub mod internal;
 mod invocation;
 mod mentions;
+mod os_probe;
 mod processes;
 mod project_worktrees;
 mod remote_files;
@@ -35,6 +36,7 @@ pub use invocation::{Access, Invocation, ToolError, specs};
 pub use mentions::{
     FileMatch, FileSearch, MAX_MATCHES, find_files, fuzzy_score, mention_withheld, read_remote_file,
 };
+pub use os_probe::{OsTierUnavailable, probe_os_tier, probe_os_tier_at};
 pub use processes::{Finished, Processes};
 pub use runtime::{ProcessRunner, ProcessSpec, Remote, RunOutput, Runner};
 pub use sandbox::{
@@ -45,7 +47,7 @@ pub use sandbox::{
 pub use sandbox::{forget_daemon_paths, is_daemon_path_registered, is_reopenable_registered};
 pub use search::{GrepQuery, Scope};
 pub use workspace::{
-    GrantedPath, NO_HOST_PROCESSES_REASON, Workspace, is_link, no_host_processes_message,
-    plain as plain_path,
+    GrantedPath, NO_HOST_PROCESSES_REASON, Workspace, WorktreeGit, is_link,
+    no_host_processes_message, plain as plain_path,
 };
 pub use writer_trees::{WriterStart, WriterTrees};

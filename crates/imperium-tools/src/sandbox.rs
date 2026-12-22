@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::process::Command;
 
 use crate::GrantedPath;
+use crate::WorktreeGit;
 
 use crate::ToolError;
 use crate::exec::{SPAWNED_MARK, shell};
@@ -702,8 +703,17 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
     ) -> Result<Command, ToolError> {
-        self.capped_command_for(roots, grants, command, name, read_only, session_gh, &[])
-            .map(|(process, _)| process)
+        self.capped_command_for(
+            roots,
+            grants,
+            command,
+            name,
+            read_only,
+            session_gh,
+            &[],
+            &[],
+        )
+        .map(|(process, _)| process)
     }
 
     /// Like [`Sandbox::named_command_for`], with `container_flags` (the resource caps'
@@ -721,6 +731,7 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
         container_flags: &[String],
+        worktree_git: &[WorktreeGit],
     ) -> Result<(Command, Option<Confinement>), ToolError> {
         let (mut process, confinement) = self.unscoped_command(
             roots,
@@ -730,6 +741,7 @@ impl Sandbox {
             read_only,
             session_gh,
             container_flags,
+            worktree_git,
         )?;
         // Every tier: the command (or its sandbox or container runtime) inherits nothing beyond
         // stdio, so a descriptor not yet marked close-on-exec (a terminal pane's pseudo
@@ -765,6 +777,7 @@ impl Sandbox {
             workspace.is_read_only(),
             workspace.session_gh(),
             container_flags,
+            workspace.worktree_git(),
         )
     }
 
@@ -778,6 +791,7 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
         container_flags: &[String],
+        worktree_git: &[WorktreeGit],
     ) -> Result<(Command, Option<Confinement>), ToolError> {
         let Some(root) = roots.first() else {
             return Err(ToolError::Io("the workspace has no folder".into()));
@@ -807,6 +821,18 @@ impl Sandbox {
                         .filter(|grant| grant.writable)
                         .map(|grant| grant.path.as_path()),
                 );
+                // A worktree session commits through its repository's git folder.
+                if !read_only {
+                    writable.extend(
+                        worktree_git
+                            .iter()
+                            .flat_map(|git| git.writable.iter().map(PathBuf::as_path)),
+                    );
+                }
+                let readable: Vec<&Path> = worktree_git
+                    .iter()
+                    .map(|git| git.common.as_path())
+                    .collect();
                 // A writable grant inside (or around) a read-only folder must not reopen it, and
                 // what the daemon loads as a writable folder's own configuration stays read-only.
                 if cfg!(not(target_os = "macos"))
@@ -818,15 +844,35 @@ impl Sandbox {
                     )));
                 }
                 let config = project_config_paths(&writable);
+                // What tells git where a worktree's config is stays read-only in its own folder.
+                let git_files: Vec<&Path> = if read_only {
+                    Vec::new()
+                } else {
+                    worktree_git
+                        .iter()
+                        .flat_map(|git| git.read_only.iter().map(PathBuf::as_path))
+                        // A worktree removed since has nothing left to bind.
+                        .filter(|path| path.is_file())
+                        .collect()
+                };
                 let protected: Vec<&Path> = if read_only {
                     roots.to_vec()
                 } else {
-                    config.iter().map(PathBuf::as_path).collect()
+                    config
+                        .iter()
+                        .map(PathBuf::as_path)
+                        .chain(git_files.iter().copied())
+                        .collect()
                 };
+                // The folders holding those files, which must not be renamed away and replaced.
+                let pinned: Vec<&Path> =
+                    git_files.iter().filter_map(|path| path.parent()).collect();
                 os_command(
                     root,
                     &writable,
+                    &readable,
                     &protected,
+                    &pinned,
                     command,
                     *network,
                     gh_masks(session_gh),
@@ -835,7 +881,14 @@ impl Sandbox {
                 .map(|process| (mark_as_spawned(process), None))
             }
             Sandbox::OsLandlock { network } => landlock_command(
-                root, roots, grants, command, *network, read_only, session_gh,
+                root,
+                roots,
+                grants,
+                command,
+                *network,
+                read_only,
+                session_gh,
+                worktree_git,
             )
             .map(|(process, confinement)| (mark_as_spawned(process), Some(confinement))),
             Sandbox::Container {
@@ -982,6 +1035,7 @@ fn mark_as_spawned(mut process: Command) -> Command {
 /// The Landlock backend's command: the session's folders and writable grants read and write
 /// (read only in a read-only mount, for read-only grants, and inside the daemon's guarded
 /// folders outside their open ones), everything the daemon hides unreachable.
+#[allow(clippy::too_many_arguments)]
 fn landlock_command(
     cwd: &Path,
     roots: &[&Path],
@@ -990,15 +1044,32 @@ fn landlock_command(
     network: bool,
     read_only: bool,
     session_gh: bool,
+    worktree_git: &[WorktreeGit],
 ) -> Result<(Command, Confinement), ToolError> {
     let guards = current_guards();
     let mut writable: Vec<PathBuf> = Vec::new();
     let mut readable: Vec<PathBuf> = Vec::new();
-    let candidates = roots.iter().map(|root| (*root, !read_only)).chain(
-        grants
-            .iter()
-            .map(|grant| (grant.path.as_path(), grant.writable)),
-    );
+    // The git folder is listed as readable only where no folder already covers it: Landlock
+    // cannot keep a folder inside a writable one read-only.
+    let git_common = worktree_git
+        .iter()
+        .map(|git| git.common.as_path())
+        .filter(|common| !roots.iter().any(|root| common.starts_with(root)))
+        .map(|common| (common, false));
+    let git_writable = worktree_git
+        .iter()
+        .flat_map(|git| git.writable.iter())
+        .map(|path| (path.as_path(), !read_only));
+    let candidates = roots
+        .iter()
+        .map(|root| (*root, !read_only))
+        .chain(
+            grants
+                .iter()
+                .map(|grant| (grant.path.as_path(), grant.writable)),
+        )
+        .chain(git_common)
+        .chain(git_writable);
     for (path, may_write) in candidates {
         for name in names_of(path) {
             // Inside a guarded folder (the daemon's) only the open folders stay writable.
@@ -1273,18 +1344,18 @@ fn displayed(roots: &[&Path]) -> Vec<String> {
 /// Where bubblewrap is looked for: fixed system locations only, never `PATH`, which a command
 /// or a session's environment could point at a program of its own.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const BWRAP_PATHS: [&str; 3] = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"];
+pub(crate) const BWRAP_PATHS: [&str; 3] = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"];
 
 /// Where `sandbox-exec` is: the system's own copy, never one found through `PATH`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const SANDBOX_EXEC_PATHS: [&str; 1] = ["/usr/bin/sandbox-exec"];
+pub(crate) const SANDBOX_EXEC_PATHS: [&str; 1] = ["/usr/bin/sandbox-exec"];
 
 /// The first of `candidates` that is a regular file owned by root, in folders owned by root, none
 /// of them writable by group or others: a program no other user could have put or changed there.
 /// Its resolved path, so no link is followed again at spawn.
 #[cfg(unix)]
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
-fn trusted_program(candidates: &[&str]) -> Option<PathBuf> {
+pub(crate) fn trusted_program(candidates: &[&str]) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let root_owned = |path: &Path, file: bool| {
         std::fs::metadata(path).is_ok_and(|metadata| {
@@ -1309,18 +1380,23 @@ fn trusted_program(candidates: &[&str]) -> Option<PathBuf> {
 }
 
 /// Runs `command` in `cwd` with writes allowed only in `writable` (and temporary files), and
-/// never in `protected`, even where a writable path covers it.
+/// never in `protected`, even where a writable path covers it. The `readable` folders are bound
+/// read-only before the writable ones, so they stay visible under the private /tmp.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     cwd: &Path,
     writable: &[&Path],
+    readable: &[&Path],
     protected: &[&Path],
+    // A writable folder bound onto itself is a mount point, which cannot be renamed.
+    _pinned: &[&Path],
     command: &str,
     network: bool,
     extra_hidden: Vec<Mask>,
     reopened: &[PathBuf],
 ) -> Result<Command, ToolError> {
-    let bwrap = trusted_program(&BWRAP_PATHS).ok_or_else(|| {
+    let bwrap = crate::os_probe::sandbox_program().ok_or_else(|| {
         ToolError::Io(format!(
             "bubblewrap (bwrap) was not found as a root-owned program at {}, so the OS sandbox \
              tier cannot run commands; install bubblewrap, or set isolation.tier = \"container\" \
@@ -1333,20 +1409,38 @@ fn os_command(
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
     let guards = relevant_guards(current_guards(), &writable);
+    let mut args = bwrap_args(
+        &shown(&writable),
+        &displayed(protected),
+        &guards,
+        &hidden,
+        &cwd.display().to_string(),
+        network,
+    );
+    // Right after the root, /dev, /proc and /tmp mounts, so every later mount wins over these.
+    let binds = displayed(readable)
+        .into_iter()
+        .flat_map(|path| ["--ro-bind".to_string(), path.clone(), path]);
+    args.splice(BASE_MOUNT_ARGS..BASE_MOUNT_ARGS, binds);
     process
-        .args(bwrap_args(
-            &shown(&writable),
-            &displayed(protected),
-            &guards,
-            &hidden,
-            &cwd.display().to_string(),
-            network,
-        ))
+        .args(args)
         .args(bwrap_reopen(reopened))
         .args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
 }
+
+/// The bubblewrap arguments the OS tier's probe runs `true` with ([`crate::probe_os_tier`]): a
+/// command's own ([`bwrap_args`]) with no writable, protected, guarded or hidden path, in `/`,
+/// with the network off, so the probe needs every namespace, bind and mount a command needs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn probe_bwrap_args() -> Vec<String> {
+    bwrap_args(&[], &[], &Guards::default(), &[], "/", false)
+}
+
+/// How many of [`bwrap_args`]' arguments mount the root, /dev, /proc and /tmp.
+#[cfg(target_os = "linux")]
+const BASE_MOUNT_ARGS: usize = 9;
 
 /// bubblewrap: the whole filesystem read-only, the `writable` paths and a private /tmp
 /// writable, its own process namespace, and optionally no network. Runs in `cwd`. The
@@ -1437,16 +1531,20 @@ fn bwrap_args(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     cwd: &Path,
     writable: &[&Path],
+    // Seatbelt allows every read but the hidden paths'.
+    _readable: &[&Path],
     protected: &[&Path],
+    pinned: &[&Path],
     command: &str,
     network: bool,
     extra_hidden: Vec<Mask>,
     reopened: &[PathBuf],
 ) -> Result<Command, ToolError> {
-    let sandbox_exec = trusted_program(&SANDBOX_EXEC_PATHS).ok_or_else(|| {
+    let sandbox_exec = crate::os_probe::sandbox_program().ok_or_else(|| {
         ToolError::Io(
             "/usr/bin/sandbox-exec was not found as a root-owned program, so the OS sandbox tier \
              cannot run commands; set isolation.tier = \"container\" or \"policy\""
@@ -1470,9 +1568,25 @@ fn os_command(
         network,
     );
     profile.push_str(&seatbelt_reopen(reopened));
+    // Last, so nothing before it lets these folders be renamed or removed.
+    profile.push_str(&seatbelt_pins(&shown(&writable_names(pinned))));
     process.args(["-p", &profile]).args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
+}
+
+/// Seatbelt rules that keep each of `folders` itself from being removed or renamed, while what
+/// is inside stays as the rules before say: a rule by path does not follow a renamed folder, so
+/// another folder moved to its place would bring its own files.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seatbelt_pins(folders: &[String]) -> String {
+    folders
+        .iter()
+        .map(|folder| {
+            let quoted = folder.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("(deny file-write* (literal \"{quoted}\"))")
+        })
+        .collect()
 }
 
 /// A Seatbelt profile allowing everything but writes outside the `writable` paths and
@@ -1625,10 +1739,13 @@ const TERMINAL_DEVICES: &str = concat!(
 );
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     _cwd: &Path,
     _writable: &[&Path],
+    _readable: &[&Path],
     _protected: &[&Path],
+    _pinned: &[&Path],
     _command: &str,
     _network: bool,
     _extra_hidden: Vec<Mask>,
@@ -1764,6 +1881,35 @@ mod tests {
             args.contains("-v /home/me/.cargo:/home/me/.cargo -w"),
             "{args}"
         );
+    }
+
+    /// The default tier's probe needs every namespace and mount a command needs, so a host where
+    /// the probe passes (a container refusing `/proc`, say, fails it) runs the commands too.
+    #[test]
+    fn the_probe_runs_bubblewrap_with_every_option_a_command_gets() {
+        let probe = probe_bwrap_args();
+        let command = bwrap_args(
+            &["/home/me/project".to_string()],
+            &["/home/me/project/.git".to_string()],
+            &Guards::default(),
+            &[],
+            "/home/me/project",
+            false,
+        );
+        for option in command.iter().filter(|arg| arg.starts_with("--")) {
+            if option != "--bind" {
+                assert!(probe.contains(option), "{option} missing from {probe:?}");
+            }
+        }
+        for option in [
+            "--proc",
+            "--dev",
+            "--tmpfs",
+            "--unshare-pid",
+            "--unshare-net",
+        ] {
+            assert!(probe.iter().any(|arg| arg == option), "{option}");
+        }
     }
 
     #[test]
@@ -2229,6 +2375,15 @@ mod tests {
             args.contains(&format!("--bind {resolved} {resolved}")),
             "{args}"
         );
+    }
+
+    #[test]
+    fn seatbelt_pins_deny_the_folder_itself_and_not_what_is_inside() {
+        assert_eq!(
+            seatbelt_pins(&["/r/.git/worktrees/a".into()]),
+            "(deny file-write* (literal \"/r/.git/worktrees/a\"))"
+        );
+        assert_eq!(seatbelt_pins(&[]), "");
     }
 
     #[test]
@@ -2752,7 +2907,7 @@ mod tests {
     #[test]
     fn the_os_tier_never_finds_its_sandbox_program_through_path() {
         let root = Path::new("/");
-        match os_command(root, &[], &[], "true", true, Vec::new(), &[]) {
+        match os_command(root, &[], &[], &[], &[], "true", true, Vec::new(), &[]) {
             Ok(process) => {
                 let program = Path::new(process.as_std().get_program());
                 assert!(program.is_absolute(), "{program:?}");

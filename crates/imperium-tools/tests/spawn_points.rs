@@ -83,6 +83,13 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "Launch::into_command builds the confined command and starts nothing; no caller in this crate starts it yet, and the one that does must check Workspace::check_host_processes first and add its own line here",
     ),
     (
+        "os_probe.rs",
+        ".output()",
+        2,
+        "probe (Linux, macOS; one per OS): the default tier's probe runs the sandbox program at its fixed path (`bwrap ... true`, `sandbox-exec ... /usr/bin/true`) with an empty environment in `/` and no workspace; reached only from probe_os_tier, which the daemon calls once at start before any session",
+    ),
+    ("os_probe.rs", "Command::new(", 2, "probe, as above"),
+    (
         "exec.rs",
         "Command::new(",
         4,

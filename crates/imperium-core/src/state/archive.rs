@@ -151,6 +151,8 @@ impl DaemonState {
             // An archived session calls no model.
             reasoning: false,
             isolation: meta["isolation"].as_str().unwrap_or_default().to_string(),
+            // An archived session runs no command.
+            isolation_notice: None,
             title,
             status: serde_json::from_value(meta["status"].clone()).unwrap_or(SessionStatus::Idle),
             status_detail: meta["status_detail"].as_str().map(str::to_string),

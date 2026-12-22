@@ -46,6 +46,13 @@ reasoning: boolean,
  */
 isolation: string, 
 /**
+ * Set when the session's commands run with the user's own rights because the default tier
+ * fell back to `policy` (`isolation.tier` unset and the OS sandbox not available here): the
+ * notice to show in the session's header, which names the reason. Absent when the user
+ * chose the tier, and from daemons that predate it. Added in 0.121.
+ */
+isolation_notice?: string, 
+/**
  * The session's title: one the user gave it (`session.control` `rename`), else one
  * generated after its first exchange, else its first message.
  */

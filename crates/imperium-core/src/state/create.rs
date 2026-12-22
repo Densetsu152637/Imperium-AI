@@ -645,6 +645,12 @@ impl DaemonState {
         {
             workspace = workspace.with_project_worktrees();
         }
+        // A session on its own worktrees commits through the repository's git folder, which
+        // lies outside them.
+        if !options.worktrees.is_empty() {
+            workspace =
+                workspace.with_worktree_git(crate::worktrees::command_git(&options.worktrees));
+        }
         let unattended = options.background || !options.pre_approved.is_empty();
         // Saved allow rules that are not applied, named once: in the first session someone
         // watches.
@@ -825,6 +831,11 @@ impl DaemonState {
         };
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
+        // Commands that run with the user's own rights because the OS sandbox is not available
+        // here: said once per session, in its transcript (the header keeps showing it).
+        if !resume {
+            notices.extend(self.isolation_notice(&workspace));
+        }
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {
             Some(id) => id,
             None => new_session_id().map_err(|error| CreateError::Start(error.to_string()))?,

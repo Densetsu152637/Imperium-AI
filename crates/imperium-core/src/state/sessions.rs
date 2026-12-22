@@ -805,6 +805,7 @@ impl DaemonState {
             reasoning: session
                 .model()
                 .is_some_and(|model| self.model_reasons(&model)),
+            isolation_notice: self.isolation_notice(session.workspace()),
             ..summary(session)
         }
     }
