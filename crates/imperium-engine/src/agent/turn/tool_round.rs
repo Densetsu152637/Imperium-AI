@@ -74,7 +74,13 @@ impl Agent {
         *lock(&self.refused_by) = None;
         let output = if self.turn_declined() {
             let refused = DECLINED_BEFORE_RUNNING.to_owned();
-            self.tool_finished(call, &call.function.name, false, refused, None)
+            self.tool_finished(
+                call,
+                &effective_call(call).function.name,
+                false,
+                refused,
+                None,
+            )
         } else {
             self.run_tool(call).await
         };
