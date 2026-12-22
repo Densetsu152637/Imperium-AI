@@ -40,7 +40,7 @@ mod attachments;
 pub(crate) use attachments::describing_model_for;
 mod auto;
 mod background;
-mod call_repair;
+pub(crate) mod call_repair;
 mod catalog;
 mod compaction;
 mod delegation;

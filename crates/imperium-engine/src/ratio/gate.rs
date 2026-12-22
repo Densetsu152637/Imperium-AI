@@ -673,7 +673,10 @@ impl super::RatioHost {
                         ));
                     }
                 }
-                if name == crate::turn_changes::TOOL && scope.tools.allows(&name) {
+                if name == crate::turn_changes::TOOL
+                    && scope.tools.allows(&name)
+                    && !crate::agent::call_repair::unreadable(&c.arguments.value)
+                {
                     return Step::Changes(c);
                 }
                 let dispatch = DispatchCall {
