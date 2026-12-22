@@ -1035,7 +1035,7 @@ async fn an_agents_cloud_command_asks_the_user_alone() {
                     } => {
                         asked = Some(user_only);
                         session
-                            .respond(request_id, PermissionDecision::Deny)
+                            .respond(request_id, PermissionDecision::deny_with("no"))
                             .unwrap();
                     }
                     SessionEvent::ToolStarted { tool, .. } => {

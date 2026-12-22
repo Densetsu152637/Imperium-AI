@@ -21,11 +21,12 @@ use imperium_protocol::methods::{
     SessionRewindResult, SessionSend, SessionSendParams, SessionSubscribe, SessionSubscribeParams,
     SessionSuggestionRespond, SuggestionRespondParams,
 };
+use imperium_protocol::permissions::PermissionRule;
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, AgentSummary, Attachment, ContextCategory, ExtensionKind,
-    KnowledgeCard, KnowledgeStatus, LocalWaitReason, PauseCause, PermissionDecision, Question,
-    QuestionOutcome, QueuedMessage, ROOT_AGENT, SESSION_EVENT, SendMode, SessionEvent,
-    SessionEventParams, StepStatus, TokenCountMethod,
+    KnowledgeCard, KnowledgeStatus, LocalWaitReason, PauseCause, PermissionDecision,
+    PermissionOption, Question, QuestionOutcome, QueuedMessage, ROOT_AGENT, SESSION_EVENT,
+    SendMode, SessionEvent, SessionEventParams, StepStatus, TokenCountMethod,
 };
 use tokio::sync::mpsc;
 
@@ -241,9 +242,10 @@ enum Asking {
     Permission {
         request_id: u64,
         summary: String,
-        /// Whether the request is for `run_command`, whose "always" covers that exact command
-        /// line only.
-        command: bool,
+        /// The answers the daemon offers; empty from one that predates them.
+        options: Vec<PermissionOption>,
+        /// The rules "always" saves.
+        rules: Vec<PermissionRule>,
     },
     /// An `ask_user` batch, answered one question per line.
     Questions {
@@ -292,14 +294,15 @@ impl Chat {
     fn prompt(&self) {
         match self.asking.front() {
             Some(Asking::Permission {
-                summary, command, ..
+                summary,
+                options,
+                rules,
+                ..
             }) => {
-                let always = if *command {
-                    "[a]lways this exact command this session"
-                } else {
-                    "[a]lways this session"
-                };
-                print!("\nAllow: {summary}? [y]es / {always} / [n]o: ");
+                print!(
+                    "\nAllow: {summary}? {}: ",
+                    permission_choices(options, rules)
+                );
             }
             Some(Asking::Questions {
                 tag,
@@ -336,14 +339,20 @@ impl Chat {
         line: String,
     ) -> anyhow::Result<Flow> {
         match self.asking.front_mut() {
-            Some(Asking::Permission { request_id, .. }) => {
+            Some(Asking::Permission {
+                request_id,
+                options,
+                rules,
+                ..
+            }) => {
                 let request_id = *request_id;
+                let decision = permission_answer(&line, options, rules);
                 self.asking.pop_front();
                 client
                     .call::<SessionRespond>(SessionRespondParams {
                         session_id: session_id.to_string(),
                         request_id,
-                        decision: permission_answer(&line),
+                        decision,
                         caller_key: None,
                     })
                     .await?;
@@ -972,13 +981,15 @@ impl Chat {
             SessionEvent::PermissionRequested {
                 request_id,
                 summary,
-                tool,
+                options,
+                suggested_rules,
                 ..
             } => {
                 self.asking.push_back(Asking::Permission {
                     request_id,
                     summary: format!("{tag}{summary}"),
-                    command: tool == "run_command",
+                    options,
+                    rules: suggested_rules,
                 });
                 if self.asking.len() == 1 {
                     self.prompt();
@@ -2116,11 +2127,70 @@ fn dim(text: &str) -> String {
     }
 }
 
-/// The decision a typed answer to a permission question gives.
-fn permission_answer(answer: &str) -> PermissionDecision {
-    match answer.trim().to_ascii_lowercase().as_str() {
+/// The answers a permission question takes, as its prompt lists them. A daemon that predates
+/// `options` offers what it always took.
+fn permission_choices(options: &[PermissionOption], rules: &[PermissionRule]) -> String {
+    if options.is_empty() {
+        return "[y]es / [a]lways this session / [n]o".into();
+    }
+    let mut choices = vec!["[y]es".to_string()];
+    for option in options {
+        match option {
+            PermissionOption::AllowAlways => choices.push(format!(
+                "[a]lways allow {}",
+                rules.iter().map(rule_name).collect::<Vec<_>>().join(", ")
+            )),
+            PermissionOption::AllowForSession => choices.push("for this [s]ession".into()),
+            PermissionOption::AllowAndSwitchMode => {
+                choices.push("yes, and switch to auto [m]ode".into());
+            }
+            PermissionOption::DenyWithComment => {
+                choices.push("or say what to do instead".into());
+            }
+            PermissionOption::Deny => choices.push("[n]o".into()),
+            PermissionOption::Allow => {}
+        }
+    }
+    choices.join(" / ")
+}
+
+/// What a rule covers, in a prompt: its pattern, or the tool when it has none.
+fn rule_name(rule: &PermissionRule) -> &str {
+    if rule.pattern.is_empty() {
+        &rule.tool
+    } else {
+        &rule.pattern
+    }
+}
+
+/// The decision a typed answer to a permission question gives, among the `options` offered (none
+/// from a daemon that predates them). Anything that is not one of the answers denies: with the
+/// text as the comment where a comment is offered, else as a bare No.
+fn permission_answer(
+    answer: &str,
+    options: &[PermissionOption],
+    rules: &[PermissionRule],
+) -> PermissionDecision {
+    let offered = |option| options.contains(&option);
+    let answer = answer.trim();
+    match answer.to_ascii_lowercase().as_str() {
         "y" | "yes" => PermissionDecision::Allow,
-        "a" | "always" => PermissionDecision::AllowForSession,
+        "a" | "always" if offered(PermissionOption::AllowAlways) => {
+            PermissionDecision::AllowAlways {
+                rules: rules.to_vec(),
+            }
+        }
+        "a" | "always" if options.is_empty() => PermissionDecision::AllowForSession,
+        "s" | "session" if offered(PermissionOption::AllowForSession) => {
+            PermissionDecision::AllowForSession
+        }
+        "m" | "mode" if offered(PermissionOption::AllowAndSwitchMode) => {
+            PermissionDecision::AllowAndSwitchMode
+        }
+        "" | "n" | "no" | "a" | "always" | "s" | "session" | "m" | "mode" => {
+            PermissionDecision::Deny
+        }
+        _ if offered(PermissionOption::DenyWithComment) => PermissionDecision::deny_with(answer),
         _ => PermissionDecision::Deny,
     }
 }
@@ -2626,11 +2696,63 @@ mod tests {
             describe_queue(&queue),
             "  q1: then add tests\n  q2 (steering): use tabs\n"
         );
+    }
+
+    #[test]
+    fn a_typed_answer_gives_only_a_decision_the_request_offers() {
+        use PermissionOption::{
+            Allow, AllowAlways, AllowAndSwitchMode, AllowForSession, Deny, DenyWithComment,
+        };
+        let rules = [PermissionRule {
+            tool: "run_command".into(),
+            pattern: "cargo test".into(),
+            action: imperium_protocol::permissions::RuleAction::Allow,
+        }];
+        let all = [
+            Allow,
+            AllowAlways,
+            AllowForSession,
+            AllowAndSwitchMode,
+            Deny,
+            DenyWithComment,
+        ];
+        let answer = |text: &str| permission_answer(text, &all, &rules);
+        assert_eq!(answer("y"), PermissionDecision::Allow);
         assert_eq!(
-            permission_answer(" A "),
+            answer(" A "),
+            PermissionDecision::AllowAlways {
+                rules: rules.to_vec()
+            }
+        );
+        assert_eq!(answer("s"), PermissionDecision::AllowForSession);
+        assert_eq!(answer("m"), PermissionDecision::AllowAndSwitchMode);
+        assert_eq!(answer(""), PermissionDecision::Deny);
+        assert_eq!(answer("No"), PermissionDecision::Deny);
+        assert_eq!(
+            answer("Use pnpm"),
+            PermissionDecision::DenyWithComment {
+                comment: "Use pnpm".into()
+            }
+        );
+        assert!(permission_choices(&all, &rules).contains("[a]lways allow cargo test"));
+
+        // Asked one time only: this call or no.
+        let once = [Allow, Deny];
+        for text in ["a", "s", "m", "n", "why?"] {
+            assert_eq!(
+                permission_answer(text, &once, &[]),
+                PermissionDecision::Deny,
+                "{text}"
+            );
+        }
+        assert_eq!(permission_choices(&once, &[]), "[y]es / [n]o");
+
+        // An older daemon offers no list and takes what it always did.
+        assert_eq!(
+            permission_answer("a", &[], &[]),
             PermissionDecision::AllowForSession
         );
-        assert_eq!(permission_answer(""), PermissionDecision::Deny);
+        assert_eq!(permission_answer("", &[], &[]), PermissionDecision::Deny);
     }
 
     #[test]

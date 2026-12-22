@@ -81,6 +81,8 @@ fn ask(connection: &Connection, id: &str, request_id: u64, tool: &str, user_only
             tool: tool.into(),
             summary: format!("{tool} something"),
             suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
             user_only: user_only.then_some(true),
         });
 }
@@ -215,6 +217,161 @@ async fn a_key_does_not_answer_a_request_only_the_user_may() {
     for request_id in [1, 2, 3] {
         refused(&respond(&mut harness, id, request_id, Some(key)));
     }
+}
+
+/// Records a permission request for `git status && npm run x` that offers what such a command does,
+/// or (`one_time`) this call or no.
+fn ask_with_options(connection: &Connection, id: &str, request_id: u64, one_time: bool) {
+    use imperium_protocol::session::PermissionOption::{
+        Allow, AllowAlways, AllowAndSwitchMode, Deny, DenyWithComment,
+    };
+    let options = if one_time {
+        vec![Allow, Deny]
+    } else {
+        vec![
+            Allow,
+            AllowAlways,
+            AllowAndSwitchMode,
+            Deny,
+            DenyWithComment,
+        ]
+    };
+    let patterns: &[&str] = if one_time {
+        &[]
+    } else {
+        &["git status", "npm run"]
+    };
+    let suggested_rules = patterns
+        .iter()
+        .map(|pattern| imperium_protocol::permissions::PermissionRule {
+            tool: "run_command".into(),
+            pattern: (*pattern).into(),
+            action: imperium_protocol::permissions::RuleAction::Allow,
+        })
+        .collect();
+    connection
+        .session(id)
+        .unwrap()
+        .notify(SessionEvent::PermissionRequested {
+            request_id,
+            tool: "run_command".into(),
+            summary: "run something".into(),
+            suggested_rule: None,
+            options,
+            suggested_rules,
+            user_only: None,
+        });
+}
+
+fn answer(connection: &mut Connection, id: &str, request_id: u64, decision: &Value) -> Handled {
+    connection.handle_text(&request(
+        6,
+        SessionRespond::NAME,
+        json!({"session_id": id, "request_id": request_id, "decision": decision}),
+    ))
+}
+
+/// `allow_always` saves the rules the request suggested, and only those, for the user alone; a
+/// request asked one time only saves nothing.
+#[tokio::test]
+async fn an_always_answer_saves_only_what_the_request_offered_and_only_for_the_user() {
+    use imperium_policy::permissions::Target;
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut user =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut user, folder.path());
+    let id = created["session_id"].as_str().unwrap().to_string();
+    let key = created["caller_key"].as_str().unwrap().to_string();
+    ask_with_options(&user, &id, 1, false);
+    ask_with_options(&user, &id, 2, true);
+    let session = daemon.state.session(&id).unwrap();
+    let allowed = |line: &str| {
+        session
+            .workspace()
+            .permissions()
+            .evaluate("run_command", &Target::Command(line.into()))
+            == Some(imperium_api::RuleAction::Allow)
+    };
+    let rule =
+        |pattern: &str| json!({"tool": "run_command", "pattern": pattern, "action": "allow"});
+    let always = |rules: Vec<Value>| json!({"allow_always": {"rules": rules}});
+
+    // Not the user, with or without the session's key.
+    let mut other = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    for lasting in [
+        always(vec![rule("git status")]),
+        json!("allow_and_switch_mode"),
+    ] {
+        refused(&answer(&mut other, &id, 1, &lasting));
+        for connection in [&mut other, &mut user] {
+            refused(&connection.handle_text(&request(
+                7,
+                SessionRespond::NAME,
+                json!({"session_id": id, "request_id": 1, "decision": lasting,
+                       "caller_key": key}),
+            )));
+        }
+    }
+    // Not a rule the request did not suggest, none at all, or one for a one-time request.
+    for (request_id, rules) in [
+        (1, vec![rule("git status"), rule("curl")]),
+        (1, vec![]),
+        (2, vec![rule("git status")]),
+        (9, vec![rule("git status")]),
+    ] {
+        let error = outcome(&answer(&mut user, &id, request_id, &always(rules))).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_PARAMS, "{error:?}");
+    }
+    assert!(!allowed("git status") && !allowed("curl x"));
+
+    let both = always(vec![rule("git status"), rule("npm run")]);
+    assert_eq!(outcome(&answer(&mut user, &id, 1, &both)), Ok(json!({})));
+    assert!(allowed("git status") && allowed("npm run x"));
+    assert!(!allowed("curl x"));
+}
+
+/// The mode switch is the user's, and only where the request offered it.
+#[tokio::test]
+async fn an_answer_switches_the_mode_only_where_that_was_offered() {
+    use imperium_api::PermissionMode;
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut user =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut user, folder.path());
+    let id = created["session_id"].as_str().unwrap().to_string();
+    let session = daemon.state.session(&id).unwrap();
+    session.set_permission_mode(PermissionMode::Default);
+    ask_with_options(&user, &id, 1, true);
+    ask_with_options(&user, &id, 2, false);
+    let switch = json!("allow_and_switch_mode");
+    assert!(outcome(&answer(&mut user, &id, 1, &switch)).is_err());
+    assert_eq!(session.permission_mode(), PermissionMode::Default);
+    assert_eq!(outcome(&answer(&mut user, &id, 2, &switch)), Ok(json!({})));
+    assert_eq!(session.permission_mode(), PermissionMode::Auto);
+}
+
+/// A bare No narrows, so anyone may give it; a comment speaks to the agent as the user, so only
+/// the user (or the session's creator) may.
+#[tokio::test]
+async fn a_comment_on_a_denial_is_gated_as_allowing_is() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut user =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut user, folder.path());
+    let id = created["session_id"].as_str().unwrap().to_string();
+    ask_with_options(&user, &id, 1, false);
+    let mut other = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    let comment = json!({"deny": {"comment": "do this instead"}});
+    let message = refused(&answer(&mut other, &id, 1, &comment));
+    assert!(message.contains("comment"), "{message}");
+    assert_eq!(
+        outcome(&answer(&mut other, &id, 1, &json!("deny"))),
+        Ok(json!({}))
+    );
+    assert_eq!(outcome(&answer(&mut user, &id, 1, &comment)), Ok(json!({})));
 }
 
 /// A process an agent ran gets no key for a session it creates (so an agent cannot start a

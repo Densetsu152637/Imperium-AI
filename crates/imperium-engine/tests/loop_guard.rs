@@ -145,8 +145,8 @@ async fn run_with_memory(
             SessionEvent::TurnFailed { message } => return (notices, Err(message)),
             SessionEvent::PermissionRequested {
                 request_id, tool, ..
-            } => match answer {
-                Some(answer) => session.respond(request_id, answer).unwrap(),
+            } => match &answer {
+                Some(answer) => session.respond(request_id, answer.clone()).unwrap(),
                 None => panic!("asked to run {tool}"),
             },
             _ => {}
@@ -237,9 +237,42 @@ async fn detection_can_be_switched_off() {
     assert_eq!(end, Ok(21), "{notices:?}");
 }
 
-/// A persistent agent's turn whose writes are all turned down, each a different call.
+/// A persistent agent's turn whose writes are all turned down, each a different call. The No
+/// carries a comment: a bare one ends the turn at once.
 #[tokio::test]
 async fn different_denied_calls_are_nudged_then_end_the_turn_blocked_on_approval() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| {
+        sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":format!("call-{n}"),
+            "function":{"name":"write_file",
+                "arguments":format!(r#"{{"path":"out-{n}.txt","content":"x"}}"#)}}]}}]}))
+    })
+    .await;
+    let (notices, end) = run_answering(
+        endpoint,
+        dir.path(),
+        0,
+        LoopGuardConfig::default(),
+        Some(PermissionDecision::deny_with("no")),
+    )
+    .await;
+    let message = end.unwrap_err();
+    assert!(
+        message.starts_with("stopped: blocked on approval"),
+        "{message}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("loop guard: blocked on approval")),
+        "{notices:?}"
+    );
+}
+
+/// A bare No is the user's own end to the turn: it completes there, and is no loop.
+#[tokio::test]
+async fn a_bare_no_ends_the_turn_before_the_loop_guard_has_a_say() {
     let (dir, _) = workspace();
     let endpoint = endpoint(|n| {
         sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
@@ -256,15 +289,17 @@ async fn different_denied_calls_are_nudged_then_end_the_turn_blocked_on_approval
         Some(PermissionDecision::Deny),
     )
     .await;
-    let message = end.unwrap_err();
+    assert_eq!(end, Ok(1), "{notices:?}");
     assert!(
-        message.starts_with("stopped: blocked on approval"),
-        "{message}"
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("You declined a call")),
+        "{notices:?}"
     );
     assert!(
         notices
             .iter()
-            .any(|notice| notice.starts_with("loop guard: blocked on approval")),
+            .all(|notice| !notice.starts_with("loop guard")),
         "{notices:?}"
     );
 }
@@ -325,7 +360,7 @@ async fn different_refused_memory_writes_end_the_turn_blocked_on_approval() {
             dir.path(),
             0,
             LoopGuardConfig::default(),
-            Some(PermissionDecision::Deny),
+            Some(PermissionDecision::deny_with("no")),
             Some(memory),
         )
         .await;

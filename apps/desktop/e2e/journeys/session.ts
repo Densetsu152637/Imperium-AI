@@ -3,6 +3,8 @@
 import type { Page } from "@playwright/test";
 
 import type {
+  PermissionOption,
+  PermissionRule,
   SessionAttachParams,
   SessionAttachResult,
   SessionControlParams,
@@ -94,9 +96,9 @@ export const J4: Journey = {
 };
 
 /**
- * J5. Permissions: Allow once, Always this command, Deny; then answer one from the Approvals
- * panel. End: each request shows its decision (Allowed, Allowed for this session, Denied), and an
- * approval leaves its list.
+ * J5. Permissions: Allow once, for the session, Deny, always (a saved rule), and Deny with a
+ * comment; then answer one from the Approvals panel. End: each request shows its decision, one
+ * asked one time only offered Allow and Deny alone, and an approval leaves its list.
  */
 export const J5: Journey = {
   id: "J5",
@@ -120,17 +122,40 @@ export const J5: Journey = {
     await expect(request("cargo test").getByText("Allowed", { exact: true })).toBeVisible();
 
     live.ask(2, "run_command", "cargo fmt");
-    await request("cargo fmt").getByRole("button", { name: "More ways to allow" }).click();
-    await page.getByRole("menuitem", { name: "Always this command, this session" }).click();
+    await request("cargo fmt").getByRole("button", { name: "Always…" }).click();
+    await request("cargo fmt").getByRole("button", { name: "Allow for this session" }).click();
     await expect(request("cargo fmt").getByText("Allowed for this session", { exact: true })).toBeVisible();
 
     live.ask(3, "run_command", "rm -rf target");
     await request("rm -rf target").getByRole("button", { name: "Deny" }).click();
     await expect(request("rm -rf target").getByText("Denied", { exact: true })).toBeVisible();
+
+    // A daemon that says what it offers: the rules it would save are named before they are saved.
+    const rules: PermissionRule[] = ["git status", "npm run"].map((pattern) => ({ tool: "run_command", pattern, action: "allow" }));
+    const options: PermissionOption[] = ["allow", "allow_always", "allow_and_switch_mode", "deny", "deny_with_comment"];
+    live.ask(4, "run_command", "git status && npm run lint", { options, suggested_rules: rules });
+    await request("npm run lint").getByRole("button", { name: "Always…" }).click();
+    await expect(request("npm run lint").getByRole("button", { name: "Allow for this session" })).toHaveCount(0);
+    await request("npm run lint").getByRole("button", { name: "Always allow git status, npm run" }).click();
+    await expect(request("npm run lint").getByText("Always allowed", { exact: true })).toBeVisible();
+
+    live.ask(5, "run_command", "npm install left-pad", { options, suggested_rules: rules });
+    await request("left-pad").getByRole("button", { name: "Deny with a comment…" }).click();
+    await request("left-pad").getByLabel("What should the agent do instead?").fill("Use pnpm");
+    await page.keyboard.press("Enter");
+    await expect(request("left-pad").getByText("Denied with a comment", { exact: true })).toBeVisible();
+
+    // Asked one time only: this call or no.
+    live.ask(6, "run_command", "rm -rf dist", { options: ["allow", "deny"] });
+    await expect(request("rm -rf dist").getByRole("button")).toHaveCount(2);
+    await request("rm -rf dist").getByRole("button", { name: "Deny" }).click();
     await expect.poll(() => [...live.decisions]).toEqual([
       [1, "allow"],
       [2, "allow_for_session"],
       [3, "deny"],
+      [4, { allow_always: { rules } }],
+      [5, { deny: { comment: "Use pnpm" } }],
+      [6, "deny"],
     ]);
 
     // An approval (a push) arrives in its own panel and is answered there.

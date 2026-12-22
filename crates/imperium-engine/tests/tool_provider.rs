@@ -184,7 +184,7 @@ async fn a_custom_provider_is_offered_and_its_calls_need_approval() {
                 assert_eq!(tool, "note_add");
                 // The first note is refused, the second allowed.
                 let decision = if asked.is_empty() {
-                    PermissionDecision::Deny
+                    PermissionDecision::deny_with("no")
                 } else {
                     PermissionDecision::Allow
                 };

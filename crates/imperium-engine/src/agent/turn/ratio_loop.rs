@@ -65,6 +65,14 @@ impl RatioLoopWatch {
         lock(&self.state).stopped.clone()
     }
 
+    /// Ends the turn, as the user's bare No does: `why` is the turn's failure message.
+    pub(crate) fn stop(&self, why: &str) {
+        lock(&self.state)
+            .stopped
+            .get_or_insert_with(|| why.to_owned());
+        self.cancel.cancel();
+    }
+
     /// Ends the round the calls recorded since the last one made, and returns the notice for
     /// the model when it was a first detection.
     fn end_round(&self) -> Option<String> {

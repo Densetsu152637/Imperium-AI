@@ -1121,6 +1121,15 @@ async fn page_site(failing: Vec<u32>) -> (String, Arc<InFlight>, Arc<Mutex<Vec<S
     (site, flight, arrivals)
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 /// Runs a step of `web_fetch` calls (ids `w1`..) of `urls` against the real web tools, with
 /// only `127.0.0.1` an allowed domain. When a call asks, `answer` is the decision and
 /// `at_question` is given the paths the site has seen so far. Returns the tool messages.
@@ -1159,7 +1168,7 @@ async fn run_fetches(
                 if let Some(check) = at_question.take() {
                     check(&arrivals.lock().unwrap());
                 }
-                session.respond(request_id, answer).unwrap();
+                session.respond(request_id, going_on(&answer)).unwrap();
             }
             SessionEvent::TurnCompleted { .. } => break,
             _ => {}

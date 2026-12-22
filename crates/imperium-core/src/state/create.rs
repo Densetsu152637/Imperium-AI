@@ -461,8 +461,10 @@ impl DaemonState {
         }
     }
 
-    /// Answers a session's permission request through the approval queue. A request of a session
-    /// archived meanwhile is denied without asking.
+    /// Answers a session's permission request through the approval queue. A request declined there
+    /// is denied with a comment: nobody is watching the session to say what to do instead, so its
+    /// turn goes on rather than stopping as it does on a bare No. A request of a session archived
+    /// meanwhile is denied without asking, with a bare No: its turn is over.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -489,7 +491,7 @@ impl DaemonState {
             let decision = if answer.await.unwrap_or(false) {
                 PermissionDecision::Allow
             } else {
-                PermissionDecision::Deny
+                PermissionDecision::deny_with("declined in the approvals list, or not answered")
             };
             let _ = session.respond(request_id, decision);
         });

@@ -91,6 +91,8 @@ fn a_key_in_any_event_is_masked() {
             tool: "run_command".into(),
             summary: format!("echo {KEY}"),
             suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
             user_only: None,
         },
         SessionEvent::ToolFinished {

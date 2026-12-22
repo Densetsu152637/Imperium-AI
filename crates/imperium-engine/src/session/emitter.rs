@@ -195,7 +195,7 @@ pub(crate) struct PermissionBroker {
 pub(super) const WITHDRAWN_KEPT: usize = 64;
 
 /// How a permission request ended, as the engine sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reply {
     /// A client answered it.
     Decided(PermissionDecision),

@@ -339,6 +339,15 @@ impl Turn {
     }
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 /// Sends `message`, answers every approval with `answer`, and returns the finished turn.
 async fn run(session: &Session, message: &str, answer: PermissionDecision) -> Turn {
     let mut events: broadcast::Receiver<AgentEvent> = session.subscribe();
@@ -362,7 +371,7 @@ async fn run(session: &Session, message: &str, answer: PermissionDecision) -> Tu
                 ..
             } => {
                 turn.asked.push((tool.clone(), summary.clone()));
-                session.respond(*request_id, answer).unwrap();
+                session.respond(*request_id, going_on(&answer)).unwrap();
             }
             SessionEvent::ToolFinished { ok, output, .. } => {
                 turn.finished.push((*ok, output.clone()));

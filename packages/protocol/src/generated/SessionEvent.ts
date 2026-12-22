@@ -8,6 +8,7 @@ import type { ExtensionKind } from "./ExtensionKind";
 import type { KnowledgeCard } from "./KnowledgeCard";
 import type { LocalWaitReason } from "./LocalWaitReason";
 import type { PauseCause } from "./PauseCause";
+import type { PermissionOption } from "./PermissionOption";
 import type { PermissionRule } from "./PermissionRule";
 import type { Plan } from "./Plan";
 import type { Question } from "./Question";
@@ -49,6 +50,17 @@ parent_call_id?: string, } | { "type": "permission_requested", request_id: numbe
  * one: the command and its subcommand, the file's folder, or the whole tool.
  */
 suggested_rule?: PermissionRule, 
+/**
+ * The answers the daemon offers, in the order to show them; absent from daemons that
+ * predate it. An answer that is not offered saves, remembers and switches nothing. A
+ * request asked one time only offers `allow` and `deny` alone.
+ */
+options?: Array<PermissionOption>, 
+/**
+ * The rules `allow_always` may save, at most five: for a command line one for each command
+ * in it that needed approval. `suggested_rule` is the first when it is the only one.
+ */
+suggested_rules?: Array<PermissionRule>, 
 /**
  * The daemon says only the user may answer this request (an extension install or
  * removal, or a write to a project's extension files, judged on the path the call

@@ -165,7 +165,7 @@ async fn run_turn(session: &Session, text: &str, answer: PermissionDecision) -> 
                 ..
             } => {
                 turn.asked.push((tool, summary));
-                session.respond(request_id, answer).unwrap();
+                session.respond(request_id, answer.clone()).unwrap();
             }
             SessionEvent::ToolFinished {
                 ok,

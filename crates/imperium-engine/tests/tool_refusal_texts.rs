@@ -155,7 +155,7 @@ async fn run_turn(
         match event.event {
             SessionEvent::ToolFinished { ok, output, .. } => results.push((ok, output)),
             SessionEvent::PermissionRequested { request_id, .. } => {
-                session.respond(request_id, answer).unwrap();
+                session.respond(request_id, answer.clone()).unwrap();
             }
             SessionEvent::TurnCompleted { .. } => return results,
             SessionEvent::TurnFailed { message } => panic!("{message}"),

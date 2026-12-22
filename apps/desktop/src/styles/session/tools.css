@@ -199,28 +199,13 @@
   overflow-wrap: anywhere;
 }
 
-/* ---- Cards the agent raises: a permission request and questions (the model suggestion is a .card, house-models.css) ---- */
-.permission,
+/* ---- Cards the agent raises: questions (a permission request is the shared .approval-card; the model suggestion is a .card, house-models.css) ---- */
 .questions {
   padding: var(--sp-3) var(--sp-4);
   background: var(--surface-raised);
   border: 1px solid color-mix(in srgb, var(--accent-strong) 45%, transparent);
   border-radius: var(--radius);
   font-size: var(--fs-md);
-}
-
-.permission {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-}
-
-.permission .buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-1);
 }
 
 .questions {
