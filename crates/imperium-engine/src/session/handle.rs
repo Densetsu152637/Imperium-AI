@@ -80,6 +80,7 @@ impl Session {
         } else {
             0
         };
+        let replayed = previous.len();
         let history = History::default();
         history.lock().extend(previous);
         let controls = Arc::new(Controls::new(config.resume_policy.clone()));
@@ -146,6 +147,7 @@ impl Session {
             events,
             history,
             requests_before,
+            replayed,
             background,
             inboxes,
             agents,
@@ -716,9 +718,18 @@ impl Session {
     }
 
     /// Whether the permission request or question `request_id` was asked before the session was
-    /// last rebuilt from its record (a daemon restart): nothing waits for its answer.
+    /// last rebuilt from its record (a daemon restart), and not since. What waits for an answer is
+    /// held in memory alone, a bridged call's and a stopped turn's request included, so nothing
+    /// waits for one to it. A request this run raised is never one of these, whatever its id.
     pub fn asked_before_start(&self, request_id: u64) -> bool {
         request_id <= self.requests_before
+            && !self.history.lock()[self.replayed..].iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SessionEvent::PermissionRequested { request_id: id, .. }
+                    | SessionEvent::QuestionsAsked { request_id: id, .. } if *id == request_id
+                )
+            })
     }
 
     /// Starts a tool call for an outside caller (the MCP bridge) and returns its id at once;
