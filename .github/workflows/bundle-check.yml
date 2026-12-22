@@ -10,7 +10,8 @@ name: Bundle check
 # request into main, and a manual run, build the full set. Draft pull requests build nothing.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # edited: a base change, such as leaving a release train, builds the bundles the new base needs.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
     paths:
       - .github/workflows/build.yml
       - .github/workflows/bundle-check.yml

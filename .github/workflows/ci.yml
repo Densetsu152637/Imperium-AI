@@ -4,7 +4,10 @@ on:
   pull_request:
     # ready_for_review starts the full run of a draft (a draft runs detect, lint and docs only); a
     # label change re-runs it, so the `security` label (Windows and Linux both required) takes effect.
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    # edited re-runs it on a base change, so a pull request moved out of a release train is gated for
+    # its new base. Title and body edits re-run it too: a job-level `if` that skipped them would post
+    # skipped gate checks, and GitHub counts a skipped required check as passed.
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
   push:
     branches: [main, experimental, 'train/**']
   merge_group:

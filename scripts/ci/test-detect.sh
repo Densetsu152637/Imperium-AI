@@ -492,6 +492,16 @@ ci="$here/../../.github/workflows/ci.yml"
 wired() {
   if grep -qF -- "$1" "$ci"; then echo true; else echo false; fi
 }
+# A base change (`edited`) must start a new run, or the checks of the old base keep standing: a pull
+# request moved out of a release train would keep its light gate and a skipped experimental one.
+expect "ci.yml re-runs on a base change" true \
+  "$(wired '    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]')"
+expect "ci.yml skips nothing by event action (a skipped gate passes a required check)" false \
+  "$(wired 'github.event.action')"
+expect "the bundle check re-runs on a base change" true "$(
+  grep -qF -- '    types: [opened, synchronize, reopened, ready_for_review, edited]' \
+    "$here/../../.github/workflows/bundle-check.yml" && echo true || echo false
+)"
 full="steps.train.outputs.full == 'true' || "
 expect "ci.yml takes light and full from the branches alone" true \
   "$(wired 'bash scripts/ci/detect-train.sh coverage >> "$GITHUB_OUTPUT"')"
