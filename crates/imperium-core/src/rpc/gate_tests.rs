@@ -777,6 +777,15 @@ async fn an_evaluations_options_are_refused_to_every_other_ssh_session() {
         ("IPv6 loopback", FakeMachine::over_ssh(Some(&["::1"]))),
         ("own address", FakeMachine::over_ssh(Some(&["192.0.2.1"]))),
         ("unknown client", FakeMachine::over_ssh(None)),
+        // On Windows the system does not show which connection is the session's own.
+        (
+            "one local connection beside it",
+            FakeMachine::over_ssh(Some(&["203.0.113.7", "127.0.0.1"])),
+        ),
+        (
+            "administrator on Windows",
+            FakeMachine::over_ssh(REMOTE).unreadable(),
+        ),
         ("marked", FakeMachine::over_ssh(REMOTE).marked()),
         ("forwarded", FakeMachine::over_ssh(REMOTE).forwarded()),
         // The app's Terminal pane: its shell carries the mark.
@@ -787,10 +796,20 @@ async fn an_evaluations_options_are_refused_to_every_other_ssh_session() {
             let refused = call(&mut command(&daemon), "session.eval_create", params).await;
             assert_refused(&refused, &format!("{option}, {what}"));
             let message = refused.unwrap_err().message;
-            assert!(
-                message.contains("from your own terminal on this machine, or in an SSH session"),
-                "it says what to do instead: {message}"
-            );
+            for part in [
+                "from your own terminal on this machine, or in an SSH session",
+                // Logins from another machine that are refused all the same, and the way out.
+                "a process with more privileges than the daemon, such as an administrator's SSH \
+                 session on Windows (use an account that is not an administrator, or this \
+                 machine's own unelevated terminal)",
+                "on Windows every SSH session is refused while one from this machine is open",
+                "from an IPv6 link-local address (connect to another address)",
+            ] {
+                assert!(
+                    message.contains(part),
+                    "it says what to do instead ({part}): {message}"
+                );
+            }
         }
         let plain = eval_params(&folder.path().display().to_string(), None);
         let admitted = call(&mut command(&daemon), "session.eval_create", plain).await;

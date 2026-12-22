@@ -242,9 +242,13 @@ impl Connection {
             "only you may start an evaluation session with its own mode, harness, agent or \
              plugins: run the `imperium` command from your own terminal on this machine, or in an \
              SSH session from another machine. Refused: a process an agent ran (a command, a \
-             hook, an MCP server), the app's Terminal pane, a client forwarded over SSH, and an \
-             SSH session that comes from this machine (a container or virtual machine on it \
-             included) or whose client the system does not show, as on macOS or on Linux without \
+             hook, an MCP server), the app's Terminal pane, a client forwarded over SSH, a process \
+             with more privileges than the daemon, such as an administrator's SSH session on \
+             Windows (use an account that is not an administrator, or this machine's own \
+             unelevated terminal), and an SSH session that comes from this machine (a container \
+             or virtual machine on it included; on Windows every SSH session is refused while one \
+             from this machine is open), from an IPv6 link-local address (connect to another \
+             address), or whose client the system does not show, as on macOS or on Linux without \
              systemd-logind. Without these options the run starts from here too",
         ))
     }

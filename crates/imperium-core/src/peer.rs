@@ -305,6 +305,13 @@ pub(crate) mod testing {
             self.marked_at(COMMAND)
         }
 
+        /// The daemon cannot read the command's environment, as when the command is elevated and
+        /// the daemon is not (an administrator's SSH session on Windows).
+        pub(crate) fn unreadable(mut self) -> Self {
+            self.processes.get_mut(&COMMAND).unwrap().environment_known = false;
+            self
+        }
+
         /// What started `sshd` carries the spawn mark.
         pub(crate) fn sshd_marked(self) -> Self {
             self.marked_at(SSHD)
