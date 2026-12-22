@@ -10,10 +10,15 @@ impl Connection {
         &self,
         c: &mut Dispatch<'_>,
     ) -> Result<Value, ErrorObject> {
-        self.user_only("prepare a session permission envelope")?;
+        // Decoded before the gate, as every method is; the decode error is not repeated, so no
+        // grant input is echoed.
         let params = decode::<SessionPrepareEnvelope>(c.params.take()).map_err(|_| {
-            invalid_params("invalid parameters for preparing a permission envelope")
+            invalid_params(format!(
+                "invalid params for {}",
+                SessionPrepareEnvelope::NAME
+            ))
         })?;
+        self.user_only("prepare a session permission envelope")?;
         let approval_id = self
             .state
             .prepare_permission_envelope(&params.project_dir, params.permission_envelope)
