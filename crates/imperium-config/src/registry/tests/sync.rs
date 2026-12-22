@@ -127,10 +127,14 @@ const UNCLASSIFIED_KEYS: &[&str] = &[
     "workflow.enforce",
 ];
 
-/// The tables of the settings that hold nothing classified, as [`UNCLASSIFIED_KEYS`].
+/// The tables of the settings that hold no sync unit and, inside a table that does hold one, the
+/// fields without a registry row. See [`UNCLASSIFIED_KEYS`].
 const UNCLASSIFIED_TABLES: &[&str] = &[
     "agents",
     "attachments",
+    "budgets.month_start_day",
+    "budgets.thresholds",
+    "budgets.week_start",
     "context",
     "escalation",
     "extensions",
@@ -141,6 +145,12 @@ const UNCLASSIFIED_TABLES: &[&str] = &[
     "load",
     "media",
     "memory",
+    "models.disabled",
+    "models.hidden",
+    "models.local.migrated",
+    "models.overrides",
+    "models.suggestions",
+    "permissions.needs_review",
     "plugins",
     "resume",
     "routing",
@@ -266,11 +276,34 @@ fn a_personal_unit_is_never_the_users_alone_or_the_teams() {
     }
 }
 
+fn classified(key: &str) -> bool {
+    sync_unit(key).is_some() || never_syncs(key)
+}
+
+/// Adds the fields of the table `path` that are neither classified nor a registry key, looking
+/// inside the ones that hold such a key.
+fn unclassified_fields(path: &str, table: &Json, found: &mut Vec<String>) {
+    for (name, value) in table.as_object().into_iter().flatten() {
+        let key = format!("{path}.{name}");
+        if classified(&key) || setting(&key).is_some() {
+            continue;
+        }
+        let inside = format!("{key}.");
+        let holds_a_key = SETTINGS
+            .iter()
+            .map(|def| def.key)
+            .chain(SYNC_UNITS.iter().map(|unit| unit.key))
+            .any(|known| known.starts_with(&inside));
+        if holds_a_key && value.is_object() {
+            unclassified_fields(&key, value, found);
+        } else {
+            found.push(key);
+        }
+    }
+}
+
 #[test]
 fn the_unclassified_settings_are_these() {
-    fn classified(key: &str) -> bool {
-        sync_unit(key).is_some() || never_syncs(key)
-    }
     let mut keys: Vec<&str> = SETTINGS
         .iter()
         .map(|def| def.key)
@@ -280,22 +313,24 @@ fn the_unclassified_settings_are_these() {
     assert_eq!(keys, UNCLASSIFIED_KEYS, "see UNCLASSIFIED_KEYS");
 
     let defaults = default_values();
-    let mut tables: Vec<&str> = defaults
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .filter(|table| {
-            let holds_a_unit = SYNC_UNITS
-                .iter()
-                .any(|unit| unit.key.split('.').next() == Some(*table));
-            !classified(table) && !holds_a_unit
-        })
-        .collect();
+    let mut tables = Vec::new();
+    for (table, value) in defaults.as_object().unwrap() {
+        let holds_a_unit = SYNC_UNITS
+            .iter()
+            .any(|unit| unit.key.split('.').next() == Some(table.as_str()));
+        if classified(table) {
+            continue;
+        }
+        if holds_a_unit {
+            unclassified_fields(table, value, &mut tables);
+        } else {
+            tables.push(table.clone());
+        }
+    }
     tables.sort_unstable();
     assert_eq!(tables, UNCLASSIFIED_TABLES, "see UNCLASSIFIED_TABLES");
 
-    for key in keys.into_iter().chain(tables) {
+    for key in keys.into_iter().chain(tables.iter().map(String::as_str)) {
         assert_eq!(sync_class(key), SyncClass::Never, "{key}");
     }
 }
@@ -420,7 +455,20 @@ fn every_row_of_the_direction_table() {
 }
 
 fn rule(before: Option<RuleAction>, after: Option<RuleAction>) -> SyncChange<'static> {
-    SyncChange::Rule { before, after }
+    moved_rule((RuleSpelling::Lists, before), (RuleSpelling::Lists, after))
+}
+
+fn moved_rule(
+    before: (RuleSpelling, Option<RuleAction>),
+    after: (RuleSpelling, Option<RuleAction>),
+) -> SyncChange<'static> {
+    let written = |(spelling, action): (RuleSpelling, Option<RuleAction>)| {
+        action.map(|action| SyncRule { spelling, action })
+    };
+    SyncChange::Rule {
+        before: written(before),
+        after: written(after),
+    }
 }
 
 fn budgets<'a>(before: Option<&'a Budget>, after: Option<&'a Budget>) -> SyncChange<'a> {
@@ -457,6 +505,32 @@ fn a_rule_narrows_only_when_it_gets_stricter() {
             "{before:?} to {after:?}"
         );
     }
+}
+
+/// The same tool and pattern mean different things in `permissions.rules` and in the lists, so an
+/// equal or stricter action is not enough when a rule moves between them.
+#[test]
+fn a_rule_that_changes_its_spelling_is_a_removal_and_an_addition() {
+    use RuleSpelling::{Lists, Rules};
+    use SyncClass::{Narrow, Review};
+    for (what, before, after, expected) in [
+        // The older `python *` allow is held back; `run_command(python *)` in `allow` applies.
+        ("a held allow goes live", Allow, Allow, Review),
+        // The older `rm` deny covers `rm -rf x`; `run_command(rm)` in `deny` does not.
+        ("a deny loses the arguments", Deny, Deny, Review),
+        ("an ask loses the arguments", Ask, Ask, Review),
+        ("an ask becomes a deny of less", Ask, Deny, Review),
+        ("a deny becomes an allow", Deny, Allow, Review),
+        ("an allow goes and a deny comes", Allow, Deny, Narrow),
+        ("an allow goes and an ask comes", Allow, Ask, Narrow),
+    ] {
+        for (from, to) in [(Rules, Lists), (Lists, Rules)] {
+            let change = moved_rule((from, Some(before)), (to, Some(after)));
+            assert_eq!(sync_direction(&change), expected, "{what}: {change:?}");
+        }
+    }
+    let unchanged = moved_rule((Rules, Some(Deny)), (Rules, Some(Deny)));
+    assert_eq!(sync_direction(&unchanged), Narrow);
 }
 
 #[test]

@@ -146,16 +146,35 @@ pub fn team_unit(key: &str) -> bool {
     sync_unit(key).is_some_and(|unit| unit.scope == SyncScope::Team)
 }
 
+/// Which grammar a permission rule is written in. The same tool and pattern do not mean the same
+/// in both: `rm` covers `rm -rf x` in the older rules but only a bare `rm` in the lists, and an
+/// older allow that would run any code is held back where the same text in `allow` applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleSpelling {
+    /// An entry of `permissions.rules`, the older shape.
+    Rules,
+    /// An entry of the `allow`, `ask` or `deny` list.
+    Lists,
+}
+
+/// One permission rule of a [`SyncChange::Rule`], without its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncRule {
+    pub spelling: RuleSpelling,
+    pub action: RuleAction,
+}
+
 /// One change that a pull or an import would make, for [`sync_direction`]. `before` is what this
 /// machine has and `after` what arrives; `None` is an entry that is not there. The caller pairs
 /// the entries of a list by their identity, named at each variant.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SyncChange<'a> {
-    /// The action of one permission rule, paired by `(tool, pattern)` across
-    /// `permissions.rules` and the `allow`, `ask` and `deny` lists.
+    /// One permission rule, paired by its tool and pattern exactly as written. A rule that moves
+    /// between `permissions.rules` and the lists may be paired too: it is judged as one rule
+    /// removed and another added.
     Rule {
-        before: Option<RuleAction>,
-        after: Option<RuleAction>,
+        before: Option<SyncRule>,
+        after: Option<SyncRule>,
     },
     /// One budget, paired by `id`.
     Budget {
@@ -203,13 +222,16 @@ pub fn sync_direction(change: &SyncChange<'_>) -> SyncClass {
 
 /// A rule narrows when it gets stricter (allow, then ask, then deny). A call without a rule falls
 /// to the permission mode, so a new ask or deny narrows and a removed one widens; for an allow it
-/// is the other way round.
-fn rule_narrows(before: Option<RuleAction>, after: Option<RuleAction>) -> bool {
+/// is the other way round. Actions compare only within one spelling; across the two, the removal
+/// and the addition must each narrow.
+fn rule_narrows(before: Option<SyncRule>, after: Option<SyncRule>) -> bool {
+    let removal_narrows = |rule: SyncRule| rule.action == RuleAction::Allow;
+    let addition_narrows = |rule: SyncRule| rule.action > RuleAction::Allow;
     match (before, after) {
-        (None, None) => true,
-        (None, Some(after)) => after > RuleAction::Allow,
-        (Some(before), None) => before == RuleAction::Allow,
-        (Some(before), Some(after)) => after >= before,
+        (Some(before), Some(after)) if before.spelling == after.spelling => {
+            after.action >= before.action
+        }
+        (before, after) => before.is_none_or(removal_narrows) && after.is_none_or(addition_narrows),
     }
 }
 
