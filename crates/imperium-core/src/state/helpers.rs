@@ -106,8 +106,9 @@ impl ToolProvider for BundledTools {
 /// One line about the tools of `pack`, given the folders of `PATH`. Node is looked for as a file
 /// only: no process is started, so its version is not checked.
 fn tools_note(pack: &Path, path: &[PathBuf]) -> Option<String> {
-    // Not `canonicalize`: on Windows that yields a `\\?\` path, which Node cannot run.
-    let scripts = std::path::absolute(pack.join("scripts")).ok()?;
+    // Node runs nothing from a `\\?\` path, yet exits 0. The desktop app's resource folder is
+    // one on Windows, and `absolute` keeps the prefix.
+    let scripts = crate::safe_git::plain(&std::path::absolute(pack.join("scripts")).ok()?);
     if !scripts.is_dir() {
         return None;
     }
@@ -303,6 +304,22 @@ mod tool_note_tests {
             assert!(note.contains("unavailable"), "{note}");
             assert!(note.contains("Node 24 or newer is not installed"), "{note}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_pack_path_is_shown_without_its_prefix() {
+        let base = tempfile::tempdir().unwrap();
+        let (pack, bin) = pack_and_node(base.path());
+        let pack = pack.canonicalize().unwrap();
+        assert!(pack.display().to_string().starts_with(r"\\?\"));
+        let note = tools_note(&pack, &[bin]).unwrap();
+        assert!(!note.contains(r"\\?\"), "{note}");
+        let scripts = crate::safe_git::plain(&pack.join("scripts"));
+        assert!(
+            note.contains(&format!("\"{}\"", scripts.display())),
+            "{note}"
+        );
     }
 
     #[test]
