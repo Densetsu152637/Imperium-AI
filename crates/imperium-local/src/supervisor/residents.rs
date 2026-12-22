@@ -2,9 +2,59 @@
 
 use super::*;
 
+/// The least an idle model stays loaded while a live session uses it.
+const SESSION_IDLE_UNLOAD: Duration = Duration::from_secs(900);
+
+/// Callers named like a session agent (`<caller>/<call>`) that are not sessions, so never end.
+const NOT_SESSIONS: [&str; 2] = ["api", "bench"];
+
 impl Supervisor {
+    /// Remembers that `holder`, when it is an agent of a session, uses `model`.
+    pub(super) fn note_agent_model(&self, holder: &str, model: &str) {
+        let session = holder_session(holder);
+        if session.len() < holder.len() && !NOT_SESSIONS.contains(&session) {
+            let mut state = lock(&self.state);
+            // A turn still running after its session ended does not count as a use of it.
+            if !state.ended_sessions.contains(session) {
+                state
+                    .agent_models
+                    .insert(holder.to_string(), model.to_string());
+            }
+        }
+    }
+
+    /// The session `session` is over (deleted or archived): a model no other session uses now
+    /// unloads after `idle_unload_s`. Calls its agents still make count for nothing until
+    /// [`resume_session`](Self::resume_session).
+    pub fn end_session(&self, session: &str) {
+        {
+            let mut state = lock(&self.state);
+            state.ended_sessions.insert(session.to_string());
+            state
+                .agent_models
+                .retain(|holder, _| holder_session(holder) != session);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// The session `session` is running again (resumed or unarchived): it counts again from
+    /// its next call.
+    pub fn resume_session(&self, session: &str) {
+        lock(&self.state).ended_sessions.remove(session);
+    }
+
+    /// How long `model` stays loaded while idle.
+    fn idle_limit(&self, state: &State, model: &str) -> Duration {
+        let unused = Duration::from_secs(self.settings.idle_unload_s);
+        let in_session = state.agent_models.values().any(|used| used == model);
+        if in_session && !unused.is_zero() {
+            unused.max(SESSION_IDLE_UNLOAD)
+        } else {
+            unused
+        }
+    }
+
     pub fn loaded(&self) -> Vec<LoadedStatus> {
-        let idle_unload = Duration::from_secs(self.settings.idle_unload_s);
         let state = lock(&self.state);
         let users = lock(&self.presence.users);
         let mut loaded: Vec<_> = state
@@ -28,7 +78,8 @@ impl Supervisor {
                     vram_bytes: loaded.placement.vram_bytes,
                     ram_bytes: loaded.placement.ram_bytes,
                     idle_for,
-                    unload_in: idle_for.map(|idle| idle_unload.saturating_sub(idle)),
+                    unload_in: idle_for
+                        .map(|idle| self.idle_limit(&state, id).saturating_sub(idle)),
                     claimed,
                     cpu_pinned: loaded.cpu_pinned,
                     context: loaded.pool.context,
@@ -145,8 +196,9 @@ impl Supervisor {
                 return Err(UnloadError::Claimed(id.to_string()));
             }
             // Planned while idle, but used again before the unload got its turn.
-            let idle_unload = Duration::from_secs(self.settings.idle_unload_s);
-            if reason == Reason::Idle && lock(&entry.pool.last_used).elapsed() < idle_unload {
+            if reason == Reason::Idle
+                && lock(&entry.pool.last_used).elapsed() < self.idle_limit(&state, id)
+            {
                 return Err(UnloadError::Used(id.to_string()));
             }
             state

@@ -18,6 +18,7 @@ impl Supervisor {
         may_load: bool,
     ) -> Result<LocalLease, AcquireError> {
         let model = self.loadable_model(id)?;
+        self.note_agent_model(holder, id);
         let priority = request.priority;
         let ticket = self.ticket(id, priority);
         let max_wait = Duration::from_secs(self.launch(id).max_wait_s);
