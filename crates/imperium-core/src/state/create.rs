@@ -1904,7 +1904,31 @@ impl DaemonState {
         let instead_of_code = mode(true) == SessionMode::Code;
         let chat = || self.chat_harness(settings, project, environment_id, instead_of_code);
         match mode(settings.ratio.enabled) {
-            SessionMode::Chat => chat(),
+            // Chat in place of code (Ratio is off): `chat` says why code cannot run.
+            SessionMode::Chat if instead_of_code => chat(),
+            // Chat is the default here, so a selected Ratio harness is replaced: say so. Only
+            // this path does, so a resumed session or a mode the user named never does.
+            SessionMode::Chat => {
+                let Some(notice) = self.chat_default_notice(settings, project, environment_id)
+                else {
+                    return chat();
+                };
+                // A selected package has no profile to narrow the chat, and so nothing from
+                // `chat`: the native loop carries the notice.
+                let early = chat().unwrap_or_else(|| {
+                    EarlyHarness::new(
+                        "native".to_owned(),
+                        Ok(crate::harnesses::Choice::Native {
+                            profile: None,
+                            agent: None,
+                        }),
+                    )
+                });
+                Some(EarlyHarness {
+                    notice: Some(notice),
+                    ..early
+                })
+            }
             SessionMode::Code => {
                 let spec = self.code_harness_spec();
                 let choice = self.select_harness(&spec, settings, project, environment_id);
