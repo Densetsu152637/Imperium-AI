@@ -18,6 +18,7 @@ updates.
 | `github-live.yml`   | Weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
 | `skill-corpus.yml`  | Weekly, manual run, same-repository pull requests that change the skill loader or its tests | Runs the skill loader over a fresh checkout of the public skills repository (needs the network; informational) |
 | `searxng-live.yml`  | Manual run, same-repository pull requests that change the SearXNG pin, launcher, install code or scripts | The managed local SearXNG on three operating systems: the spike against a fake engine, and the real install (informational) |
+| `phone.yml`         | Pull requests and pushes to `experimental` that change the phone app or what it reads, manual run | Builds the phone app's Android debug APK and an iOS simulator app and launches each on an emulator and a simulator (see [Mobile](#mobile)) |
 | `lookup-packs.yml`  | Weekly, manual run, same-repository pull requests that change the lock, the builders or the workflow | Builds the real lookup packs from their pinned upstream artifacts, twice, and checks they are identical and answer lookups (informational) |
 
 ### Checks (`ci.yml`)
@@ -728,10 +729,25 @@ Windows CUDA or macOS packs and was removed once the app switched to llama.cpp's
 
 vLLM is never packaged (see [04](04-models-and-routing.md#runtimes)).
 
-## Mobile (later)
+## Mobile
 
-When `apps/mobile` exists, `build.yml` gains Android (APK/AAB) and iOS (TestFlight) jobs.
-Signing material is stored as repository secrets.
+`phone.yml` builds `apps/phone` (Tauri 2 mobile) for every change under the paths it lists, so
+other pull requests do not pay for it. Four jobs, none signed:
+
+- `android-build` builds the debug APK for arm64 and x86_64 and uploads it
+  (`imperium-phone-debug-apk`).
+- `android-smoke` installs it on an API 34 x86_64 emulator and waits for `IMPERIUM_PHONE_READY` in
+  logcat, a line the page makes the native side write once it has rendered.
+- `ios-sim-build` generates the Xcode project (macOS only, so it is not committed yet) and builds
+  the simulator app.
+- `ios-sim-smoke` installs it on the newest iPhone simulator and waits for the same line in the
+  simulator's unified log (Tauri on iOS sends the app's stderr there).
+
+The Android project is committed under `apps/phone/src-tauri/gen/android`; its manifest turns
+backup off and excludes all app data from cloud backup and device transfer
+(`apps/phone/test/android-manifest.test.ts`). Release signing and the store builds come later:
+`build.yml` gains Android (APK/AAB) and iOS (TestFlight) jobs, with signing material stored as
+repository secrets.
 
 ## Secrets
 

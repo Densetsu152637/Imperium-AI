@@ -138,7 +138,7 @@ notifications while open or via periodic background fetch where the OS allows.
 ## Technology
 
 - **Tauri 2 mobile** (iOS and Android) reusing the React UI packages and the generated protocol
-  types, with a phone-specific layout. React Native is the fallback if Tauri mobile proves
-  insufficient (see [decisions](13-decisions.md)).
+  types, with a phone-specific layout. A spike confirmed it on an Android emulator and an iOS
+  simulator (see [decisions](13-decisions.md), D35).
 - Distribution: Android via GitHub Releases (APK) and Google Play; iOS via TestFlight, then the
   App Store. Both stores need developer accounts and signing keys held as CI secrets.
