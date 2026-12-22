@@ -13,19 +13,34 @@ impl Supervisor {
     pub(super) fn note_agent_model(&self, holder: &str, model: &str) {
         let session = holder_session(holder);
         if session.len() < holder.len() && !NOT_SESSIONS.contains(&session) {
-            lock(&self.state)
-                .agent_models
-                .insert(holder.to_string(), model.to_string());
+            let mut state = lock(&self.state);
+            // A turn still running after its session ended does not count as a use of it.
+            if !state.ended_sessions.contains(session) {
+                state
+                    .agent_models
+                    .insert(holder.to_string(), model.to_string());
+            }
         }
     }
 
     /// The session `session` is over (deleted or archived): a model no other session uses now
-    /// unloads after `idle_unload_s`. A session resumed later counts again from its next call.
+    /// unloads after `idle_unload_s`. Calls its agents still make count for nothing until
+    /// [`resume_session`](Self::resume_session).
     pub fn end_session(&self, session: &str) {
-        lock(&self.state)
-            .agent_models
-            .retain(|holder, _| holder_session(holder) != session);
+        {
+            let mut state = lock(&self.state);
+            state.ended_sessions.insert(session.to_string());
+            state
+                .agent_models
+                .retain(|holder, _| holder_session(holder) != session);
+        }
         self.changed.notify_waiters();
+    }
+
+    /// The session `session` is running again (resumed or unarchived): it counts again from
+    /// its next call.
+    pub fn resume_session(&self, session: &str) {
+        lock(&self.state).ended_sessions.remove(session);
     }
 
     /// How long `model` stays loaded while idle.

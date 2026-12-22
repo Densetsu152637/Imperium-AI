@@ -650,6 +650,36 @@ async fn a_model_unloads_soon_after_the_last_session_using_it_ends() {
 }
 
 #[tokio::test]
+async fn a_call_after_its_session_ended_does_not_keep_a_model_loaded() {
+    let supervisor = start(1);
+    let controller = ResidencyController::new(&supervisor, None);
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    supervisor.end_session("s");
+    // A turn still running when its session was archived or deleted takes another slot.
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        controller.tick().await,
+        [Planned {
+            action: Action::Unload { model: "a".into() },
+            reason: Reason::Idle,
+        }]
+    );
+    assert!(supervisor.loaded().is_empty());
+}
+
+#[tokio::test]
+async fn a_resumed_session_keeps_its_model_loaded_again() {
+    let supervisor = start(1);
+    let controller = ResidencyController::new(&supervisor, None);
+    supervisor.end_session("s");
+    supervisor.resume_session("s");
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(controller.tick().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_caller_that_is_no_session_does_not_keep_a_model_loaded() {
     let supervisor = start(1);
     let controller = ResidencyController::new(&supervisor, None);

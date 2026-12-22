@@ -257,6 +257,8 @@ pub(super) struct State {
     /// The model each session agent last asked for a slot on, until its session ends. It outlives
     /// a restart of the model.
     pub(super) agent_models: HashMap<String, String>,
+    /// The sessions that have ended and not been resumed, whose calls are not remembered.
+    pub(super) ended_sessions: HashSet<String>,
 }
 
 /// A model's recent crashes.

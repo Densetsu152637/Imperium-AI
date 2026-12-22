@@ -1453,6 +1453,10 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.clone(), placement);
+        // A session resumed or unarchived counts as a user of local models again.
+        if let Some(local) = self.local_supervisor() {
+            local.resume_session(&id);
+        }
         self.sessions
             .lock()
             .expect("session map lock is never poisoned by a panic while held")
