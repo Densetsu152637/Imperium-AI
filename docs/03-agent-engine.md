@@ -1060,9 +1060,9 @@ no new field or value.
 
 ## Context management
 
-**Context breakdown (implemented):** after every model call, the agent that made it emits
-`context_breakdown`: what that call's request held, by category, against the model's context
-window, like Claude Code's `/context`. Each agent (the root and every subagent) reports its own
+**Context breakdown (implemented):** after each completed native or Ratio conversation call,
+the agent that made it emits `context_breakdown`. It shows what the request held, by category,
+against the model's context window. Each agent (the root and every subagent) reports its own
 calls, under its agent id. The event also carries the model table's `context_window`
 (`configured_window`), the reply room the call reserved (`reserved_output_tokens`, its
 `max_tokens`) and, for a local model, the context its server holds for the agent
@@ -1081,8 +1081,8 @@ count as loaded skills, so the index's cost and the cost of what was loaded on u
 ([lazy skills and plugins](06-extensibility.md#lazy-skills-and-plugins-implemented)).
 Instruction files found while exploring directories
 ([workflow contract](18-workflow-contract.md#instruction-files-met-while-exploring)) arrive as a
-user message of their own and count under `manifest` too. Conversations restored after a daemon
-restart recognise the manifest, instruction files, and memories by the tags they are wrapped in.
+user message of their own and count under `manifest` too. The native loop recognises the
+manifest, instruction files, and memories in restored conversations by their wrapping tags.
 
 | Category key | Label |
 | --- | --- |
@@ -1727,8 +1727,14 @@ and what it writes and makes belongs to that frame.
   the harness runs, and the placed items count as loaded once the entry appends the turn
   ([workflow contract](18-workflow-contract.md)). The native harness aids (dereference, session
   state, ambiguity hints) are not added: they are the native loop's aids for small models, and a
-  Ratio profile owns its own (decision, RATIO-CTX-GATE). Follow-ups: Ratio model calls emit no
-  context breakdown yet, and images are not given to a harness.
+  Ratio profile owns its own (decision, RATIO-CTX-GATE). Completed Ratio conversation calls
+  report a context breakdown for the messages and tools sent. The `manifest` category counts
+  workflow context carried in those messages. Ratio estimates the categories and calibrates
+  them when the provider reports a prompt token total. `system_append` keeps the categories
+  of the engine's system prompt and counts the harness's addition under `system_base`. A
+  `system` replacement counts entirely under `system_base`. After a restore, Ratio counts
+  earlier user messages without recorded spans under `user`, even when their text contains
+  manifest-like tags. Images are not given to a harness.
 - **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
   before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
   is constant time and a rollback does not recompute it.

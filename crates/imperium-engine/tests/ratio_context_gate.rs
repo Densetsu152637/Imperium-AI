@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
+use axum::http::StatusCode;
 use axum::routing::post;
 use imperium_config::{Enforce, HarnessMode, HarnessSettings, RoutingSettings};
 use imperium_engine::ratio::{
@@ -18,7 +19,8 @@ use imperium_engine::ratio::{
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
-    AgentEvent, Attachment, AttachmentKind, PermissionDecision, ROOT_AGENT, SendMode, SessionEvent,
+    AgentEvent, Attachment, AttachmentKind, ContextCategory, PermissionDecision, ROOT_AGENT,
+    SendMode, SessionEvent,
 };
 use imperium_tools::Workspace;
 use imperium_workflow::{ContextIndex, Pack};
@@ -87,6 +89,13 @@ type Bodies = Arc<Mutex<Vec<Value>>>;
 async fn serve(
     reply: impl Fn(&Value) -> String + Clone + Send + Sync + 'static,
 ) -> (String, Bodies) {
+    serve_status(StatusCode::OK, reply).await
+}
+
+async fn serve_status(
+    status: StatusCode,
+    reply: impl Fn(&Value) -> String + Clone + Send + Sync + 'static,
+) -> (String, Bodies) {
     let bodies: Bodies = Arc::default();
     let seen = Arc::clone(&bodies);
     let app = Router::new().route(
@@ -97,7 +106,7 @@ async fn serve(
             async move {
                 let answer = reply(&body);
                 lock(&seen).push(body);
-                ([("content-type", "text/event-stream")], answer)
+                (status, [("content-type", "text/event-stream")], answer)
             }
         }),
     );
@@ -125,11 +134,15 @@ fn compile_one(name: &str, source: String) -> Program {
 /// `std:default`'s shape: the turn appended to the main conversation, then model calls with the
 /// agent's tools until the model answers without any.
 fn model_loop() -> Program {
+    model_loop_with_system("")
+}
+
+fn model_loop_with_system(setting: &str) -> Program {
     let source = r#"meta { name: "ctx_loop", version: "0.1.0", description: "RATIO-CTX-GATE test loop" }
 
 @turn
 pub harness turn(turn: Turn) -> Reply
-  with { context: main }
+  with { context: mainSYSTEM_SETTING }
 {
   let conv = context.main()
   context.append_turn(conv, turn)
@@ -147,7 +160,7 @@ pub harness turn(turn: Turn) -> Reply
   }
 }
 "#;
-    compile_one("ctx_loop", source.to_owned())
+    compile_one("ctx_loop", source.replace("SYSTEM_SETTING", setting))
 }
 
 /// One `tools.call_tool` writing `a.txt`, after appending the turn when `append`; the reply says
@@ -214,6 +227,7 @@ struct Setup {
     pack: tempfile::TempDir,
     project: tempfile::TempDir,
     journal: tempfile::TempDir,
+    instructions: Option<String>,
     extensions: imperium_extensions::Extensions,
     report_inbox: Option<Arc<dyn imperium_engine::ReportInbox>>,
 }
@@ -228,6 +242,7 @@ impl Setup {
             pack,
             project,
             journal: tempfile::tempdir().unwrap(),
+            instructions: None,
             extensions: Default::default(),
             report_inbox: None,
         }
@@ -286,7 +301,7 @@ impl Setup {
             launcher: None,
             resume: false,
             resume_policy: imperium_engine::default_resume_policy(),
-            instructions: None,
+            instructions: self.instructions.clone(),
             personality: None,
             max_steps: 6,
             loop_guard: Default::default(),
@@ -319,11 +334,24 @@ impl Setup {
 struct Seen {
     finished: Vec<(bool, String)>,
     manifests: usize,
+    completed_calls: usize,
+    breakdowns: Vec<(Option<u64>, Vec<ContextCategory>)>,
     notices: Vec<String>,
+    failure: Option<String>,
 }
 
-/// Runs one turn, allowing every permission request.
+/// Waits for a successful turn, allowing every permission request.
 async fn turn(session: &Session, events: &mut broadcast::Receiver<AgentEvent>) -> Seen {
+    let seen = collect_turn(session, events).await;
+    assert!(
+        seen.failure.is_none(),
+        "the turn failed: {:?}",
+        seen.failure
+    );
+    seen
+}
+
+async fn collect_turn(session: &Session, events: &mut broadcast::Receiver<AgentEvent>) -> Seen {
     let mut seen = Seen::default();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
@@ -341,9 +369,18 @@ async fn turn(session: &Session, events: &mut broadcast::Receiver<AgentEvent>) -
             }
             SessionEvent::ToolFinished { ok, output, .. } => seen.finished.push((ok, output)),
             SessionEvent::ContextManifest { .. } => seen.manifests += 1,
+            SessionEvent::ModelCallCompleted { .. } => seen.completed_calls += 1,
+            SessionEvent::ContextBreakdown {
+                prompt_tokens,
+                categories,
+                ..
+            } => seen.breakdowns.push((prompt_tokens, categories)),
             SessionEvent::Notice { message } => seen.notices.push(message),
             SessionEvent::TurnCompleted { .. } => return seen,
-            SessionEvent::TurnFailed { message } => panic!("the turn failed: {message}"),
+            SessionEvent::TurnFailed { message } => {
+                seen.failure = Some(message);
+                return seen;
+            }
             _ => {}
         }
     }
@@ -444,15 +481,190 @@ async fn append_turn_matches_native() {
 }
 
 #[tokio::test]
-async fn a_ratio_turn_emits_the_context_manifest() {
+async fn a_ratio_turn_reports_the_manifest_in_the_model_calls_context_breakdown() {
     let setup = Setup::new();
-    let (url, _) = serve(|_| text("done")).await;
+    let (url, bodies) = serve(|_| {
+        sse(json!({
+            "choices": [{"delta": {"content": "done"}}],
+            "usage": {"prompt_tokens": 4096, "completion_tokens": 1}
+        }))
+    })
+    .await;
     let session = setup.session(&url, Some(harness(model_loop())));
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
     let seen = turn(&session, &mut events).await;
     session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    assert!(last_user(&bodies[0]).contains("AGENTS.md (required"));
     assert_eq!(seen.manifests, 1, "{seen:?}");
+    assert_eq!(seen.completed_calls, 1, "{seen:?}");
+    let [(prompt_tokens, categories)] = seen.breakdowns.as_slice() else {
+        panic!("expected one breakdown for the request: {seen:?}");
+    };
+    assert_eq!(*prompt_tokens, Some(4096));
+    assert!(
+        categories
+            .iter()
+            .any(|part| part.key == "manifest" && part.tokens > 0),
+        "{seen:?}"
+    );
+}
+
+/// The text of a pack entry placed in the turn's message counts under `manifest`, not only the
+/// list that names it.
+#[tokio::test]
+async fn a_pack_loaded_context_counts_in_a_ratio_calls_breakdown() {
+    let setup = Setup::new();
+    let rules = "Keep every change small.\n".repeat(200);
+    std::fs::write(setup.pack.path().join("AGENTS.md"), &rules).unwrap();
+    let (url, bodies) = serve(|_| text("done")).await;
+    let session = setup.session(&url, Some(harness(model_loop())));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = turn(&session, &mut events).await;
+    session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    assert!(last_user(&bodies[0]).contains(&rules));
+    let [(_, categories)] = seen.breakdowns.as_slice() else {
+        panic!("expected one breakdown for the request: {seen:?}");
+    };
+    // At about four characters a token the entry alone is over this; the list alone is not.
+    let floor = i64::try_from(rules.len() / 8).unwrap();
+    assert!(
+        categories
+            .iter()
+            .any(|part| part.key == "manifest" && part.tokens > floor),
+        "{categories:?}"
+    );
+}
+
+const PROJECT_INSTRUCTIONS: &str = "These project rules belong to the engine's prompt.";
+const HARNESS_ROLE: &str = "Keep fixture replies brief.";
+
+async fn system_call(setting: &str) -> (String, Vec<ContextCategory>) {
+    let setup = Setup {
+        instructions: Some(PROJECT_INSTRUCTIONS.into()),
+        ..Setup::new()
+    };
+    let (url, bodies) = serve(|_| text("done")).await;
+    let setting = format!(", {setting}: prompt {{ system \"{HARNESS_ROLE}\" }}");
+    let session = setup.session(&url, Some(harness(model_loop_with_system(&setting))));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = turn(&session, &mut events).await;
+    session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    let system = &bodies[0]["messages"][0];
+    assert_eq!(system["role"], "system");
+    assert_eq!(seen.breakdowns.len(), 1, "{seen:?}");
+    (
+        system["content"]
+            .as_str()
+            .expect("the system prompt")
+            .into(),
+        seen.breakdowns.into_iter().next().unwrap().1,
+    )
+}
+
+#[tokio::test]
+async fn system_append_keeps_the_engine_system_categories_in_ratio_calls() {
+    let (sent, categories) = system_call("system_append").await;
+    assert!(sent.contains(PROJECT_INSTRUCTIONS), "{sent}");
+    assert!(sent.ends_with(&format!("\n\n{HARNESS_ROLE}")), "{sent}");
+    assert!(
+        categories
+            .iter()
+            .any(|part| part.key == "system_project" && part.tokens > 0),
+        "{categories:?}"
+    );
+}
+
+#[tokio::test]
+async fn system_replacement_clears_the_engine_system_categories_in_ratio_calls() {
+    let (sent, categories) = system_call("system").await;
+    assert_eq!(sent, HARNESS_ROLE);
+    let system_categories: Vec<_> = categories
+        .iter()
+        .filter(|part| part.key.starts_with("system_"))
+        .collect();
+    let [base] = system_categories.as_slice() else {
+        panic!("expected only the base system category: {categories:?}");
+    };
+    assert_eq!(base.key, "system_base");
+    assert!(base.tokens > 0, "{categories:?}");
+}
+
+#[tokio::test]
+async fn a_rolled_back_manifest_does_not_count_in_a_ratio_model_call() {
+    let source = r#"meta { name: "ctx_rollback", version: "0.1.0", description: "Context rollback" }
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let conv = context.main()
+  let before = context.mark(conv)
+  context.append_turn(conv, turn)
+  context.rollback(conv, before)
+  context.notice(conv, "<context-manifest>ordinary harness text</context-manifest>")
+  let reply = model.chat(conv)
+  { text: reply.text, status: ReplyStatus.done }
+}
+"#;
+    let program = compile_one("ctx_rollback", source.to_owned());
+    let setup = Setup::new();
+    let (url, bodies) = serve(|_| text("done")).await;
+    let session = setup.session(&url, Some(harness(program)));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = turn(&session, &mut events).await;
+    session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(
+        last_user(&bodies[0]),
+        "<context-manifest>ordinary harness text</context-manifest>"
+    );
+    assert_eq!(seen.manifests, 1, "{seen:?}");
+    assert_eq!(seen.completed_calls, 1, "{seen:?}");
+    let [(prompt_tokens, categories)] = seen.breakdowns.as_slice() else {
+        panic!("expected one breakdown for the request: {seen:?}");
+    };
+    assert_eq!(*prompt_tokens, None);
+    assert!(
+        categories.iter().all(|part| part.key != "manifest"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_ratio_model_request_emits_no_context_breakdown() {
+    let setup = Setup::new();
+    let (url, bodies) = serve_status(StatusCode::BAD_REQUEST, |_| {
+        r#"{"error":{"message":"fixture refused request"}}"#.to_owned()
+    })
+    .await;
+    let session = setup.session(&url, Some(harness(model_loop())));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = collect_turn(&session, &mut events).await;
+    session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    assert!(last_user(&bodies[0]).contains("AGENTS.md (required"));
+    assert!(seen.failure.is_some(), "{seen:?}");
+    assert_eq!(seen.manifests, 1, "{seen:?}");
+    assert_eq!(seen.completed_calls, 0, "{seen:?}");
+    assert!(seen.breakdowns.is_empty(), "{seen:?}");
 }
 
 /// A write by a harness's own `tools.call_tool`, with the turn appended (`append`) or not, and
