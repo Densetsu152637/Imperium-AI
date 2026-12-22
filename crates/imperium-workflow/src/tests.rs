@@ -649,6 +649,54 @@ fn stubs_are_served_as_their_skill_or_its_section() {
 }
 
 #[test]
+fn served_links_skip_code_and_resume_after_the_matching_fence() {
+    let pack = pack_dir();
+    let project = project();
+    let examples = concat!(
+        "````markdown\n",
+        "```\n",
+        "[Short fence](../guides/git-usage.md)\n",
+        "~~~~\n",
+        "[Mismatched fence](../guides/git-usage.md)\n",
+        "````\n",
+    );
+    let source = format!(
+        "Use `[label]` then [Guide](../guides/git-usage.md) ![Logo](logo.png).\n\
+         {examples}[After](../guides/git-usage.md)\n"
+    );
+    write(pack.path(), "workflows/example.md", &source);
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+    let name = &index.packs()[0].name;
+    let served = index.load(&format!("{name}:workflows/example.md")).unwrap();
+    assert_eq!(
+        served,
+        format!(
+            "Use `[label]` then [Guide]({name}:guides/git-usage.md) ![Logo](logo.png).\n\
+             {examples}[After]({name}:guides/git-usage.md)\n"
+        )
+    );
+}
+
+#[test]
+fn served_scripts_are_not_rewritten_as_markdown() {
+    let pack = pack_dir();
+    let project = project();
+    let script = "const x = rows[g](p, r)\nmine.push(gateRow[g](p, r, ctx))\n";
+    write(pack.path(), "workflows/gates.js", script);
+    write(pack.path(), "workflows/UPPER.MD", "[Guide](gates.js)\n");
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+    let name = &index.packs()[0].name;
+    assert_eq!(
+        index.load(&format!("{name}:workflows/gates.js")).unwrap(),
+        script
+    );
+    assert_eq!(
+        index.load(&format!("{name}:workflows/UPPER.MD")).unwrap(),
+        format!("[Guide]({name}:workflows/gates.js)\n")
+    );
+}
+
+#[test]
 fn plugin_root_placeholders_become_pack_references() {
     let project = project();
     // A loader that leaves the placeholder as written.
@@ -725,4 +773,84 @@ fn references_load_files_and_sections_inside_their_folders() {
         index.load("project:docs/ci.md#missing"),
         Err(LoadError::NoSection(..))
     ));
+}
+
+#[test]
+fn links_use_the_source_file_for_entries_imports_skills_roles_and_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (file, body) in [
+        (
+            "imperium-workflow.toml",
+            "name = 'sample'\nskills_prefix = 'test'\n",
+        ),
+        (
+            "AGENTS.md",
+            "# Core\n@roles/import.md\n[Leaf](roles/AGENTS.leaf.md)\n",
+        ),
+        (
+            "roles/import.md",
+            "[Skill](../skills/first/SKILL.md#overview)\n[Rooted](${CLAUDE_PLUGIN_ROOT}/skills/first/notes/example.md)\n",
+        ),
+        ("roles/AGENTS.leaf.md", "[Core](../AGENTS.md)\n"),
+        ("agents/critic.md", "[Guide](../roles/import.md)\n"),
+        (
+            "skills/first/SKILL.md",
+            "---\nname: first\ndescription: First\n---\n# First\n\n## Overview\n\n[Here](#overview) [Other](../second/SKILL.md) [File](notes/example.md)\n\n[Outside](../../../outside.md)\n[Web](https://example.com)\n",
+        ),
+        (
+            "skills/first/notes/example.md",
+            "[Core](../../../AGENTS.md)\n",
+        ),
+        (
+            "skills/second/SKILL.md",
+            "---\nname: second\ndescription: Second\n---\n# Second\n",
+        ),
+    ] {
+        write(root, file, body);
+    }
+    let loader_root = root.to_path_buf();
+    let project = project();
+    let index = ContextIndex::new(vec![Pack::load(root).unwrap()], project.path()).with_skills(
+        Arc::new(move |name, file| {
+            let name = name.strip_prefix("test:").unwrap();
+            std::fs::read_to_string(
+                loader_root
+                    .join("skills")
+                    .join(name)
+                    .join(file.unwrap_or("SKILL.md")),
+            )
+            .map_err(|err| err.to_string())
+        }),
+    );
+    let entry = index.load("sample:AGENTS.md").unwrap();
+    assert!(entry.contains("(sample:roles/AGENTS.leaf.md)"), "{entry}");
+    assert!(entry.contains("(skill:test:first#overview)"), "{entry}");
+    assert!(
+        entry.contains("[Rooted](skill:test:first/notes/example.md)"),
+        "{entry}"
+    );
+    let leaf = index
+        .load_as("leaf", "sample:roles/AGENTS.leaf.md")
+        .unwrap();
+    assert!(leaf.contains("(sample:AGENTS.md)"), "{leaf}");
+    let skill = index.load_as("leaf", "skill:test:first#overview").unwrap();
+    for target in [
+        "(skill:test:first#overview)",
+        "(skill:test:second)",
+        "(skill:test:first/notes/example.md)",
+        "(../../../outside.md) (outside workflow pack)",
+        "(https://example.com)",
+    ] {
+        assert!(skill.contains(target), "{target}: {skill}");
+    }
+    let file = index.load("skill:test:first/notes/example.md").unwrap();
+    assert!(file.contains("(sample:AGENTS.md)"), "{file}");
+    let agent = index
+        .serve_pack_agent(
+            &root.join("agents/critic.md"),
+            "[Guide](../roles/import.md)",
+        )
+        .unwrap();
+    assert_eq!(agent, "[Guide](sample:roles/import.md)");
 }

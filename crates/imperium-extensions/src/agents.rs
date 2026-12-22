@@ -173,6 +173,16 @@ impl AgentFolder {
 /// a later folder replaces an earlier one. Returns the agents by name, and what to tell the user
 /// (a file that could not be used, and the keys it has that are ignored).
 pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
+    discover_with(folders, &|_, text| Ok(text.to_string()))
+}
+
+/// Filters an agent definition before parsing it.
+pub type AgentFilter<'a> = dyn Fn(&Path, &str) -> Result<String, String> + 'a;
+
+pub(crate) fn discover_with(
+    folders: &[AgentFolder],
+    filter: &AgentFilter<'_>,
+) -> (Vec<AgentDef>, Vec<String>) {
     let mut agents: BTreeMap<String, AgentDef> = BTreeMap::new();
     let mut notices = Vec::new();
     for folder in folders {
@@ -181,7 +191,7 @@ pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
         // Names seen in this folder, so two files of one source do not silently shadow.
         let mut here: BTreeMap<String, PathBuf> = BTreeMap::new();
         for file in files {
-            let (agent, mut found) = read_file(&file, &folder.origin);
+            let (agent, mut found) = read_file(&file, &folder.origin, filter);
             notices.append(&mut found);
             let Some(mut agent) = agent else {
                 continue;
@@ -235,7 +245,11 @@ fn collect_files(dir: &Path, depth: usize) -> Vec<PathBuf> {
         .collect()
 }
 
-fn read_file(path: &Path, origin: &str) -> (Option<AgentDef>, Vec<String>) {
+fn read_file(
+    path: &Path,
+    origin: &str,
+    filter: &AgentFilter<'_>,
+) -> (Option<AgentDef>, Vec<String>) {
     let shown = path.display();
     // A symlink in a repository can point anywhere on the machine; its target is not
     // instructions someone chose to ship.
@@ -269,6 +283,10 @@ fn read_file(path: &Path, origin: &str) -> (Option<AgentDef>, Vec<String>) {
     if text.len() as u64 > MAX_FILE_BYTES {
         return (None, too_big(path));
     }
+    let text = match filter(path, &text) {
+        Ok(text) => text,
+        Err(why) => return (None, vec![format!("{shown}: {why}")]),
+    };
     match parse(&text, origin, path) {
         Ok((agent, ignored)) => {
             let notices = (!ignored.is_empty())

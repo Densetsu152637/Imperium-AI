@@ -17,7 +17,7 @@ pub const MAX_FILE_BYTES: usize = 16 * 1024;
 /// The longest a file and everything it imports is served.
 pub const MAX_EXPANDED_BYTES: usize = 64 * 1024;
 
-/// Decides what of an imported file is served: given the file (canonical) and its text, the text
+/// Decides what of an instruction file is served: given the file (canonical) and its text, the text
 /// to serve, or why the file is left out.
 #[derive(Clone, Copy)]
 pub struct Filter<'a>(pub &'a dyn Fn(&Path, &str) -> Result<String, String>);
@@ -39,7 +39,7 @@ pub struct Policy<'a> {
     pub home: Option<PathBuf>,
     /// Files already served elsewhere: imports of them are left out without a note.
     pub skip: Vec<PathBuf>,
-    /// What of each imported file is served; with none, all of it. Its imports are read from
+    /// What of each instruction file is served; with none, all of it. Imports are read from
     /// what it serves, so a part it leaves out imports nothing.
     pub filter: Option<Filter<'a>>,
 }
@@ -177,6 +177,11 @@ pub fn expand(file: &Path, policy: &Policy<'_>) -> std::io::Result<Expanded> {
         ));
     }
     let (text, total) = read_bounded(&canonical)?;
+    let text = match policy.filter {
+        Some(Filter(filter)) => filter(&canonical, &text)
+            .map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))?,
+        None => text,
+    };
     let mut state = State {
         policy,
         allowed: policy
@@ -200,7 +205,7 @@ pub fn expand(file: &Path, policy: &Policy<'_>) -> std::io::Result<Expanded> {
         },
         imported_bytes: 0,
     };
-    let (body, cut) = cap_of(&text, MAX_FILE_BYTES, total);
+    let (body, cut) = cap_of(&text, MAX_FILE_BYTES, total.max(text.len()));
     state.out.truncated |= cut;
     state.out.text = escape_tags(&body);
     let mut blocks = String::new();

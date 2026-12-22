@@ -450,6 +450,16 @@ impl ContextIndex {
         }
     }
 
+    /// Renders the relative links in a pack agent definition against its original file.
+    pub fn serve_pack_agent(&self, path: &Path, definition: &str) -> Result<String, String> {
+        for pack in &self.packs {
+            if let Some(relative) = pack_relative(&pack.root, path) {
+                return Ok(pack.serve_links(&relative, definition));
+            }
+        }
+        Err("agent definition is outside its workflow pack".into())
+    }
+
     /// The folder instruction files are read in when the agent explores: the project's.
     pub fn project_dir(&self) -> &Path {
         &self.project_dir
@@ -540,7 +550,17 @@ impl ContextIndex {
                 .map(|name| root.join(name))
                 .collect();
             let filter = |imported: &Path, text: &str| match pack {
-                Some(pack) => withhold(pack, imported, text),
+                Some(pack) => {
+                    let text = if role == ROOT {
+                        text.to_string()
+                    } else {
+                        withhold(pack, imported, text)?
+                    };
+                    Ok(match pack_relative(&pack.root, imported) {
+                        Some(base) => pack.serve_links(&base, &text),
+                        None => text,
+                    })
+                }
                 None => Ok(text.to_string()),
             };
             let policy = imports::Policy {
@@ -549,7 +569,7 @@ impl ContextIndex {
                 skip: served,
                 // Another role than the root is not served, through an import, what it would be
                 // refused by name.
-                filter: (pack.is_some() && role != ROOT).then_some(imports::Filter(&filter)),
+                filter: pack.is_some().then_some(imports::Filter(&filter)),
                 ..imports::Policy::default()
             };
             if let Some(pack) = pack
@@ -562,10 +582,7 @@ impl ContextIndex {
             let text = imports::expand(&file, &policy)
                 .map(|expanded| expanded.text)
                 .map_err(|error| LoadError::Io(reference.into(), error))?;
-            return Ok(match pack {
-                Some(pack) => serve(pack, role, path, &text),
-                None => text,
-            });
+            return Ok(text);
         }
         // A symbolic link must not lead a source that is not trusted out of its folder.
         if !trusted {
@@ -717,10 +734,7 @@ fn withhold(pack: &Pack, file: &Path, text: &str) -> Result<String, String> {
 /// the root gets it without the sections that are for the root only. `base` is the reference
 /// the text came from, without anchor.
 fn serve(pack: &Pack, role: &str, base: &str, text: &str) -> String {
-    let local = format!("{}:", pack.name);
-    let text = text
-        .replace("${CLAUDE_PLUGIN_ROOT}/", &local)
-        .replace(&format!("{}/", pack.root.display()), &local);
+    let text = pack.serve_links(base, text);
     if role == ROOT {
         return text;
     }

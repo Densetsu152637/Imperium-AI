@@ -526,6 +526,55 @@ impl Pack {
         }
     }
 
+    /// Converts a skill reference into the path of its actual file in the pack.
+    pub(crate) fn reference_path(&self, reference: &str) -> Option<String> {
+        let Some(rest) = reference.strip_prefix("skill:") else {
+            return Some(reference.to_string());
+        };
+        let (name, file) = rest.split_once('/').unwrap_or((rest, "SKILL.md"));
+        let skill = self.skill_named(name)?;
+        Some(format!("{}/{file}", skill.dir))
+    }
+
+    pub(crate) fn serve_links(&self, reference: &str, content: &str) -> String {
+        let local = format!("{}:", self.name);
+        let content = content
+            .replace("${CLAUDE_PLUGIN_ROOT}/", &local)
+            .replace(&format!("{}/", self.root.display()), &local);
+        let Some(file) = self.reference_path(reference) else {
+            return content;
+        };
+        // Only Markdown has Markdown links: in a script, `rows[g](p)` is a call.
+        if !Path::new(&file)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            return content;
+        }
+        text::rewrite_links(&content, |target| {
+            if let Some(rooted) = target.strip_prefix(&local) {
+                let resolved = text::resolve_link("", &file, rooted)?;
+                let normalised = self.normalise(&resolved);
+                return normalised.starts_with("skill:").then_some(normalised);
+            }
+            let path = target.split_once('#').map_or(target, |(path, _)| path);
+            if target.is_empty() || path.contains(':') || path.starts_with('/') {
+                return None;
+            }
+            match text::resolve_link(parent(&file), &file, target) {
+                Some(resolved) => {
+                    let normalised = self.normalise(&resolved);
+                    Some(if normalised.starts_with("skill:") {
+                        normalised
+                    } else {
+                        format!("{local}{normalised}")
+                    })
+                }
+                None => Some(format!("{target}) (outside workflow pack")),
+            }
+        })
+    }
+
     /// The text a reference (no anchor) points at, from the pack's files: a file, a skill's
     /// `SKILL.md`, or a skill's supporting file.
     pub(crate) fn target_text(&self, base: &str, tree: &dyn Tree) -> Option<String> {
