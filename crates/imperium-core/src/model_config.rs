@@ -702,6 +702,36 @@ fn from_wire(layers: CpuMoeLayers) -> imperium_config::CpuMoeLayers {
     }
 }
 
+/// Tokens a KV estimate assumes at most when the context one agent gets is unknown.
+const UNSIZED_KV_CONTEXT: u32 = 32_768;
+
+/// The context a listing row reports for one agent: the loaded model's, else the configured
+/// limit cut to a smaller planned pool. `None` when it is `auto` and was never sized
+/// ([`NO_CONTEXT_LIMIT`] is not a number of tokens).
+pub(crate) fn listed_context(
+    loaded: Option<u32>,
+    configured: u32,
+    launch_pool: u32,
+    planned_pool: u32,
+) -> Option<u32> {
+    let context = loaded.unwrap_or(if planned_pool < launch_pool {
+        configured.min(planned_pool)
+    } else {
+        configured
+    });
+    (context != NO_CONTEXT_LIMIT).then_some(context)
+}
+
+/// The context a row's KV estimate is for: the listed one, else what the model was trained for,
+/// capped at [`UNSIZED_KV_CONTEXT`]. `None` when neither is known, so there is no estimate.
+pub(crate) fn kv_context(listed: Option<u32>, trained: Option<u64>) -> Option<u32> {
+    listed.or_else(|| {
+        trained.map(|tokens| {
+            u32::try_from(tokens).map_or(UNSIZED_KV_CONTEXT, |t| t.min(UNSIZED_KV_CONTEXT))
+        })
+    })
+}
+
 fn policy_from_wire(policy: MoeContextPolicy) -> imperium_config::MoeContextPolicy {
     match policy {
         MoeContextPolicy::Speed => imperium_config::MoeContextPolicy::Speed,
@@ -899,6 +929,29 @@ fn result(state: &DaemonState, settings: &Settings, saved: &Table) -> ModelConfi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unplaced_auto_context_row_lists_no_context_and_sizes_no_kv_for_the_sentinel() {
+        // Placement `none`: no estimate, so the planned pool is the launch's own.
+        let listed = listed_context(None, NO_CONTEXT_LIMIT, 16_384, 16_384);
+        assert_eq!(listed, None);
+        assert_eq!(kv_context(listed, None), None);
+        assert_eq!(kv_context(listed, Some(131_072)), Some(32_768));
+        assert_eq!(kv_context(listed, Some(8_192)), Some(8_192));
+    }
+
+    #[test]
+    fn a_known_context_is_listed_and_a_smaller_planned_pool_cuts_it() {
+        assert_eq!(listed_context(None, 65_536, 16_384, 16_384), Some(65_536));
+        assert_eq!(
+            listed_context(None, NO_CONTEXT_LIMIT, 16_384, 8_192),
+            Some(8_192)
+        );
+        assert_eq!(
+            listed_context(Some(4_096), NO_CONTEXT_LIMIT, 16_384, 16_384),
+            Some(4_096)
+        );
+    }
 
     fn launch(pool_tokens: u32, pool_max: u32, pool_fixed: bool) -> ModelLaunch {
         ModelLaunch {

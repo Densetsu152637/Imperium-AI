@@ -398,7 +398,7 @@ impl DaemonState {
 
     /// Waits for the root agent's turn to end, returning its reply. Permission requests from
     /// any of the session's agents are queued as approval requests, since nobody may be
-    /// watching the session.
+    /// watching the session. Archiving the session ends the wait with an error.
     pub async fn wait_for_turn(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -406,7 +406,7 @@ impl DaemonState {
         timeout: std::time::Duration,
     ) -> Result<String, String> {
         let mut reply = String::new();
-        let outcome = tokio::time::timeout(timeout, async {
+        let turn = async {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -433,8 +433,17 @@ impl DaemonState {
                     _ => {}
                 }
             }
-        })
-        .await;
+        };
+        // Archiving stops the session, so its turn never ends; the handle held here would keep
+        // that turn waiting for a resume.
+        let ended = async {
+            tokio::select! {
+                biased;
+                ended = turn => ended,
+                () = self.until_archived(session.id()) => Err("the session was archived".to_string()),
+            }
+        };
+        let outcome = tokio::time::timeout(timeout, ended).await;
         match outcome {
             Ok(Ok(())) => Ok(reply.trim().to_string()),
             Ok(Err(message)) => Err(message),
@@ -445,9 +454,17 @@ impl DaemonState {
         }
     }
 
+    /// Waits until the session `id` is archived.
+    pub(crate) async fn until_archived(&self, id: &str) {
+        while !self.is_archived(id) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
     /// Answers a session's permission request through the approval queue. A request declined there
     /// is denied with a comment: nobody is watching the session to say what to do instead, so its
-    /// turn goes on rather than stopping as it does on a bare No.
+    /// turn goes on rather than stopping as it does on a bare No. A request of a session archived
+    /// meanwhile is denied without asking, with a bare No: its turn is over.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -455,13 +472,22 @@ impl DaemonState {
         tool: &str,
         summary: String,
     ) {
+        // Held while the card is queued: archiving lists the session here and then takes its
+        // cards back, so a card is either taken back there or not queued at all.
+        let archived = self.archived_map();
+        if archived.contains_key(session.id()) {
+            let _ = session.respond(request_id, PermissionDecision::Deny);
+            return;
+        }
         let (card, answer) = self.approvals.request_for_session(
             self,
             "tool",
             session.id(),
             format!("{tool} in session {}: {summary}", session.id()),
         );
-        // Subscribed before the task starts, so a withdrawal from here on is not missed.
+        drop(archived);
+        // Subscribed before the task starts, so a withdrawal from here on is not missed; the task
+        // looks for an earlier one itself.
         let mut events = session.subscribe();
         let session = Arc::clone(session);
         let daemon = Arc::clone(self);
@@ -1472,6 +1498,10 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.clone(), placement);
+        // A session resumed or unarchived counts as a user of local models again.
+        if let Some(local) = self.local_supervisor() {
+            local.resume_session(&id);
+        }
         self.sessions
             .lock()
             .expect("session map lock is never poisoned by a panic while held")

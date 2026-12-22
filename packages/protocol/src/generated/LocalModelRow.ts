@@ -83,9 +83,10 @@ cpu_lane: boolean,
 tokens_per_s: number | null, 
 /**
  * Most tokens one agent may use: what the model was trained for, its configured limit,
- * and what fits in memory, whichever is least. Compaction is planned against it.
+ * and what fits in memory, whichever is least. Compaction is planned against it. `null`
+ * when it is unknown: an `auto` context that was never sized.
  */
-context: number, 
+context: number | null, 
 /**
  * `context` is sized automatically (the `auto` setting) rather than configured.
  */

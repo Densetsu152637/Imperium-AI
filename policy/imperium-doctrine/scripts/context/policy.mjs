@@ -12,8 +12,10 @@ const KEY = /^[a-f0-9]{64}$/;
 const KEY_LENGTH = 64;
 const SIDECARS = ['-journal', '-wal', '-shm'];
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+// Work per capture is bounded by count, not elapsed time: at most PRUNE_DB_LIMIT due records are claimed,
+// and each claimed scope is pruned by pruneStore, which waits zero time on a busy lock and skips the scope.
+// A slow claim therefore never cuts the claimed scopes' pruning short.
 const PRUNE_DB_LIMIT = 2;
-const PRUNE_BUDGET_MS = 75;
 const PRUNE_RETRY_MS = 24 * 60 * 60 * 1000;
 const REGISTRY_FILE = 'sweep.sqlite';
 const REGISTRY_APPLICATION_ID = 0x44435357; // DCSW
@@ -189,9 +191,8 @@ function databaseFile(dir, key) {
   return path.join(dir, 'scope-' + key + '.sqlite');
 }
 
-function pruneExpired(dir, claims, now, deadline) {
+function pruneExpired(dir, claims, now) {
   for (const { key } of claims) {
-    if (performance.now() >= deadline) break;
     if (typeof key !== 'string' || key.length !== KEY_LENGTH || !KEY.test(key)) continue;
     tryCatch(() => {
       const file = databaseFile(dir, key);
@@ -210,14 +211,13 @@ function locateScope(dir, key, create) {
   const meta = stats(file);
   if ((!create && !meta) || !safeFile(meta) || !safeSidecars(file)) return null;
   if (create) {
-    const deadline = performance.now() + PRUNE_BUDGET_MS;
     const now = Date.now();
     const registry = path.join(dir, REGISTRY_FILE);
     const registryMeta = stats(registry);
     if (!safeFile(registryMeta) || !safeSidecars(registry)) return null;
     const claims = tryCatch(() => claimSweep(registry, key, now, registryMeta));
     if (claims.ok && claims.value) {
-      pruneExpired(dir, claims.value, now, deadline);
+      pruneExpired(dir, claims.value, now);
     } else {
       // New scopes must register before writing. An initialized scope has already passed that gate
       // and can keep writing while maintenance is unavailable. Retry registration on every capture.

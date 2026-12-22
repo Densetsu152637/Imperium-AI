@@ -739,11 +739,12 @@ impl Agent {
                 false,
             )
             .await;
-        match approval {
-            Approval::Allowed => Ok(()),
-            Approval::Declined(comment) => Err(with_comment(declined, comment.as_deref())),
-            Approval::TimedOut => Err(declined.to_owned()),
-        }
+        let text = match approval {
+            Approval::Allowed => return Ok(()),
+            Approval::Declined(comment) => with_comment(declined, comment.as_deref()),
+            Approval::TimedOut => declined.to_owned(),
+        };
+        Err(self.denied(DeniedBy::User, text))
     }
 
     /// Like [`Agent::approve`], offering `suggested` as the rule "always allow" would add. With
@@ -1410,11 +1411,12 @@ impl Agent {
         self.dispatch_ledger = None;
         if let Some(done) = done {
             let effective = effective_call(&tool_call);
-            watch.record(
-                &effective.function.name,
-                &effective.function.arguments,
-                &done.text,
-            );
+            let (name, arguments) = (&effective.function.name, &effective.function.arguments);
+            if matches!(done.outcome, crate::ratio::CallOutcome::Denied(_)) {
+                watch.record_refused(name, arguments);
+            } else {
+                watch.record(name, arguments, &done.text);
+            }
             let _ = reply.send(done);
         }
     }

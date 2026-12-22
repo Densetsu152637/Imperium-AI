@@ -53,6 +53,13 @@ impl RatioLoopWatch {
         state.pending = true;
     }
 
+    /// Notes a call the permission system refused.
+    pub(crate) fn record_refused(&self, name: &str, arguments: &str) {
+        let mut state = lock(&self.state);
+        state.guard.record_refused(name, arguments);
+        state.pending = true;
+    }
+
     /// Why the watch ended the turn, as the turn's failure message.
     pub(crate) fn stopped(&self) -> Option<String> {
         lock(&self.state).stopped.clone()

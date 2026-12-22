@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | See the state | Local models -> card "llama.cpp runtime" | Source line ("Imperium's build: llama.cpp <ref> (<pack>)", "Your llama-server", "Found on this computer (<kind>)" or "Not installed yet"), rows Backend, "GPU visible", Build; text "No llama.cpp runtime yet. Imperium never downloads one without your approval: ..." |
+| 1 | See the state | Local models -> card "llama.cpp runtime" | Source line ("Imperium's build: llama.cpp b<build the server reports> (<pack>)", or the same with "(build unknown)", "Your llama-server", "Found on this computer (<kind>)" or "Not installed yet"), rows Backend, "GPU visible", Build; text "No llama.cpp runtime yet. Imperium never downloads one without your approval: ..." |
 | 2 | Re-check | Button with tooltip "Run llama-server again to check" | Status refreshes |
 | 3 | Install official build | "Install official build (<pack>)" (tooltip "Shows what it downloads from ggml-org/llama.cpp on GitHub (source and size) and asks before downloading") | Confirm group "Confirm download" showing source and size; buttons "Download and install" and Cancel |
 | 4 | Approve | "Download and install" | Progress "Installing <pack> - 42% of N MiB" with a progress bar; on success "Installed <pack>: <message>" and the source line updates |
@@ -44,3 +44,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 #640: the source line names the build the server reports, not the pinned release. Not yet walked.

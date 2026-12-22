@@ -1667,6 +1667,49 @@ async fn a_timed_out_wake_leaves_another_sessions_card_alone() {
     assert_eq!(cards.iter().filter(|card| card.kind == "tool").count(), 1);
 }
 
+#[tokio::test]
+async fn archiving_a_woken_session_takes_its_card_back_and_ends_the_wake() {
+    let mut world = World::new(write_greeting(), vec![], "").await;
+    let session = world.new_session();
+    world.arm(&session).await;
+    let id = session.id().to_string();
+    let kept = Arc::downgrade(&session);
+    drop(session);
+    comment(&world, "Add a newline.");
+    while world.notices.try_recv().is_ok() {}
+    let tag = format!("in session {id}:");
+    let mut asked = false;
+    for _ in 0..8 {
+        world.poll().await;
+        while let Some(notice) = world.next(Duration::from_secs(2)).await {
+            if notice.method == "approval.requested"
+                && notice.params["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains(&tag))
+            {
+                asked = true;
+                break;
+            }
+        }
+        if asked {
+            break;
+        }
+    }
+    assert!(asked, "the woken turn asked");
+
+    world.daemon.archive(&id).unwrap();
+    let cards = world.daemon.approvals().list();
+    assert!(cards.iter().all(|card| card.kind != "tool"), "{cards:?}");
+    // The wake, which may take half an hour, does not keep the archived session until then.
+    for _ in 0..600 {
+        if kept.upgrade().is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the wake still holds the archived session");
+}
+
 /// Adds a subagent record to the session, working or (with `paused`) paused.
 fn fake_subagent(session: &Session, paused: bool) {
     session.notify(SessionEvent::TaskSpawned {

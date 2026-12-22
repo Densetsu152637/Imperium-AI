@@ -24,7 +24,9 @@ export type PanelWindowEvent =
   /** From a panel window's command palette: the main window runs the command with this id. */
   | { kind: "command"; command: string }
   /** From a panel window (a mod's `sessions.select`): the main window shows this session and comes forward. */
-  | { kind: "select"; sessionId: string };
+  | { kind: "select"; sessionId: string }
+  /** From a panel window: a project was folded or opened there; the main window keeps it. */
+  | { kind: "fold"; projectId: string; open: boolean };
 
 const EVENT = "imperium://panel-window";
 const DEFAULT_SIZE = { width: 420, height: 560 };
