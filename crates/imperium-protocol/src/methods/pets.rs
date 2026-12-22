@@ -56,6 +56,11 @@ pub struct PetStateInfo {
     #[ts(type = "number")]
     pub since_unix_ms: u64,
     pub hidden: bool,
+    /// The daemon's clock when it sent this. A client takes the difference to its own clock and
+    /// draws by the daemon's, so its own clock may be wrong. Absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub now_unix_ms: Option<u64>,
 }
 
 /// `pet.strip`: a pet's strip image for an animation. Works without the pet engine, but then
@@ -105,3 +110,26 @@ pub struct PetInteractParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PetInteractResult {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client and a daemon of different ages still understand each other's `pet.state`.
+    #[test]
+    fn a_pet_state_without_the_daemon_clock_still_parses() {
+        let older = serde_json::json!({
+            "pet_id": "pixel-clawd", "animation": "idle", "frames": 2, "durations": [280, 110],
+            "looping": true, "since_unix_ms": 5, "hidden": false,
+        });
+        let state: PetStateInfo = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(state.now_unix_ms, None);
+        assert_eq!(serde_json::to_value(&state).unwrap(), older);
+
+        let mut newer = older;
+        newer["now_unix_ms"] = 9.into();
+        let state: PetStateInfo = serde_json::from_value(newer.clone()).unwrap();
+        assert_eq!(state.now_unix_ms, Some(9));
+        assert_eq!(serde_json::to_value(&state).unwrap(), newer);
+    }
+}

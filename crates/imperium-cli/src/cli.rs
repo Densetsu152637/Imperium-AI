@@ -287,4 +287,8 @@ pub(crate) enum Command {
         #[arg(long)]
         watch: bool,
     },
+    /// Show the daemon's pet in this terminal, in step with the desktop: `p` pats it, `h` hides
+    /// or shows it, `q` leaves (where keys are read a line at a time, press Enter after each).
+    /// When the output is not a terminal, one line is printed for each change.
+    Pet(imperium_cli::pet::PetArgs),
 }
