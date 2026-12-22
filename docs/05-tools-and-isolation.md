@@ -1546,9 +1546,10 @@ outside the conversation: `spawn_agent`, `start_session`, `steer_agent`, `queue_
 `resume_agent`, `keep_as_knowledge`, `ask_agent`, `delegate_chunks`, `memory_remember`,
 `memory_edit` and `memory_forget`, also when reached through `call_tool`. Deny rules still refuse
 and plan mode still refuses. Reads (`read_file`, `list_dir`, `glob`, `grep`, `memory_search`,
-`memory_read`) run. `update_plan` and `update_state` are **refused** ("not available in a turn
-woken by review comments"): what they write is read again at the top of later turns and after a
-compaction, where it would be trusted, so nothing a capped turn plants outlives it; `await_tasks`,
+`memory_read`, `recall_scope`) run. `update_plan`, `update_state`, `begin_task` and `end_task` are
+**refused** ("not available in a turn woken by review comments"): what they write is read again at
+the top of later turns and after a compaction, where it would be trusted, so nothing a capped turn
+plants outlives it; `await_tasks`,
 `list_agents`, `list_knowledge_agents`, `load_skill`, `context_load` and `ask_user` read or wait.
 The cap also counts as the safety floor, so a tool the session was started with pre-approved still
 asks. A session the daemon starts for a wake (a deleted or archived owner, or a failed checkout) is
@@ -1823,12 +1824,15 @@ scope** of the harness frame that makes the call.
    the session's own, a deny or ask rule, or folders) **refuses every such tool**
    (`attenuation`) unless its own deny rule names it first. The exceptions are the tools that
    only read or plan and run no other tool (`update_plan`, `tool_search`, `load_skill`,
-   `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`), which the
-   frame's mode decides; `context_load` is not among them, as it reads project files. A frame
+   `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`, and
+   `begin_task` and `end_task` with task scopes on), which the frame's mode decides;
+   `context_load` is not among them, as it reads project files, nor is `recall_scope`, as it
+   hands back file text and command output gathered outside the frame. A frame
    narrower only in its tool set refuses the tools that run other tools or start agents that
    do (`run_script`, `call_tool`, `spawn_agent`, `steer_agent`, `queue_agent`, `resume_agent`,
    `delegate_chunks`, `ask_agent`, `keep_as_knowledge`, `start_session`, `activate_plugin`),
-   since their calls would never be checked against its set; any other tool in its set goes on
+   since their calls would never be checked against its set, and `recall_scope`, whose stored
+   results may come from tools outside its set; any other tool in its set goes on
    to the session's checks. Inheriting the frame's scope into the calls a script or a subagent
    makes is the planned way to relax this: once a nested call is checked against the frame,
    `run_script` and subagents can run inside a narrowed frame.
@@ -1850,8 +1854,9 @@ and the session's isolation tier, whose probe writes outside the workspace). The
 checks are tested from a child frame narrower than a session in full mode, which would run
 every call: a write outside the frame's folders, a command its deny rule names, an edit in a
 plan-mode frame, an ask rule the user denies, a model's call to a tool outside the frame's set,
-and `run_script` and an MCP tool in a narrowed frame are each refused with their kind, and
-nothing runs. Still without twins: the safety floor in plan, default and acceptEdits modes, the
+`run_script` and an MCP tool in a narrowed frame, and a recall of what the session read outside
+the frame are each refused with their kind, and nothing runs. Still without twins: the safety
+floor in plan, default and acceptEdits modes, the
 ask and auto modes, agent installs (only an unknown tool's refusal is covered) and bridged
 calls.
 
@@ -2950,8 +2955,11 @@ and later restrict unprivileged user namespaces through AppArmor
 (`kernel.apparmor_restrict_unprivileged_userns=1`), so bubblewrap cannot set up its namespaces
 there: `status` reports the backend unavailable with "user namespaces refused", and `exec` exits
 125. Setting that sysctl to 0 (or an AppArmor profile that allows `userns` for `bwrap`) makes it
-available; CI's `sandbox-noble` job runs the suite both ways. Headless runs do not use the
-sandbox yet.
+available; CI's `sandbox-noble` job runs the suite both ways. Headless runs (`imperium run
+--headless`) use it on Linux: the daemon makes one run folder per evaluation session and runs
+every command of the session under `Sandbox::Throwaway`, which builds the bubblewrap command for
+the copy and never falls back to an unconfined one; see docs/03-agent-engine.md, "Headless runs
+start no process on the host".
 
 ## Resource caps (implemented in part)
 

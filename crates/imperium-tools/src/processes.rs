@@ -29,6 +29,8 @@ const MAX_READ: usize = 30_000;
 const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How long [`Processes::stop_all_now`] waits for the killed processes to be gone.
 const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
+/// How long [`Processes::stop_all_now`] waits for halted foreground commands to be gone.
+const FOREGROUND_HALT_WAIT: Duration = Duration::from_secs(10);
 /// How long the call that stops a remote command's process group may take (it waits up to three
 /// seconds inside the runtime for the group to end after TERM).
 const STOP_CALL: Duration = Duration::from_secs(8);
@@ -56,6 +58,28 @@ impl PartialEq for Processes {
 
 impl Eq for Processes {}
 
+/// A foreground command in flight (see [`Processes::foreground`]); it leaves the count when
+/// dropped.
+#[derive(Debug)]
+pub(crate) struct Foreground {
+    table: Processes,
+    halt: Arc<tokio::sync::Notify>,
+}
+
+impl Foreground {
+    /// The signal that [`Processes::stop_all_now`] sends; enable it before the command starts.
+    pub(crate) fn halted(&self) -> tokio::sync::futures::Notified<'_> {
+        self.halt.notified()
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let mut table = lock(&self.table.0);
+        table.foreground = table.foreground.saturating_sub(1);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Table {
     next: u64,
@@ -63,6 +87,9 @@ struct Table {
     /// What foreground commands left running in their units (still capped); stopped with the
     /// session.
     lingering: Vec<imperium_limits::UnitHandle>,
+    /// Foreground commands in flight, and the signal that halts them.
+    foreground: usize,
+    halt: Arc<tokio::sync::Notify>,
     /// This table's claim on its session's cap aggregate, which goes when the table does
     /// (unless the session has been loaded again since, with a table of its own).
     session: Option<crate::caps::SessionClaim>,
@@ -618,7 +645,7 @@ fn make_room(table: &mut Table) {
 impl Processes {
     /// Starts `command` in the background under the workspace's tier and returns its id.
     pub fn start(&self, workspace: &Workspace, command: &str) -> Result<String, ToolError> {
-        workspace.check_host_processes()?;
+        crate::sandbox::check_commands(workspace)?;
         if workspace.runtime().is_some() {
             return Err(ToolError::Invalid(
                 "a background command in a remote runtime starts with start_remote".into(),
@@ -935,6 +962,17 @@ impl Processes {
         }
     }
 
+    /// Registers a foreground command in flight: [`Processes::stop_all_now`] halts it (the
+    /// command and everything it started are killed) and waits for it to be gone.
+    pub(crate) fn foreground(&self) -> Foreground {
+        let mut table = lock(&self.0);
+        table.foreground += 1;
+        Foreground {
+            table: self.clone(),
+            halt: Arc::clone(&table.halt),
+        }
+    }
+
     /// Keeps what a foreground command left running in its unit, to stop it with the session.
     pub(crate) fn keep(&self, unit: imperium_limits::UnitHandle) {
         let mut table = lock(&self.0);
@@ -1053,6 +1091,10 @@ impl Processes {
     /// about to delete or move the folder the commands may be holding open. It blocks briefly
     /// (the kill runs helper programs), so call it from a blocking context or accept the pause.
     pub fn stop_all_now(&self) {
+        // A foreground command in flight is halted too, and waited for: it would otherwise keep
+        // writing the folder the caller is about to read back or delete.
+        let halt = Arc::clone(&lock(&self.0).halt);
+        halt.notify_waiters();
         let (kill, wait) = {
             let mut table = lock(&self.0);
             let mut kill = Vec::new();
@@ -1076,6 +1118,10 @@ impl Processes {
         let deadline = Instant::now() + KILL_CONFIRM_WAIT;
         while wait.iter().any(Killer::alive) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        let deadline = Instant::now() + FOREGROUND_HALT_WAIT;
+        while lock(&self.0).foreground > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

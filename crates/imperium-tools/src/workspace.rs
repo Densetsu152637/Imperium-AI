@@ -521,6 +521,16 @@ impl Workspace {
         full.to_path_buf()
     }
 
+    /// The same workspace with no path grants: only its folders are open to the tools (a
+    /// headless run's throwaway copy, whose commands cannot reach a host grant either).
+    pub fn without_grants(self) -> Self {
+        Workspace {
+            grants: Vec::new(),
+            scratch: None,
+            ..self
+        }
+    }
+
     /// The same workspace with commands run under `sandbox`.
     pub fn with_sandbox(self, sandbox: Sandbox) -> Self {
         Workspace { sandbox, ..self }

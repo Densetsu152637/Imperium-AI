@@ -554,8 +554,29 @@ impl DaemonState {
         // permission mode and any tier: its commands run only in a throwaway sandbox, and none
         // exists yet. The flag is on the workspace, so every
         // subagent's workspace and every background command has it too.
-        if eval.is_some() {
+        if let Some(eval) = &eval {
             workspace = workspace.without_host_processes();
+            // With a throwaway sandbox, commands run in it against the run's copy (the
+            // session's only folder); the environment's path grants, which name host folders,
+            // do not apply there (its read grants are the run's own `--sandbox-read`).
+            if let Some(tier) = eval.run.sandbox_tier() {
+                // Rules naming the original's paths (`Read(/abs/orig/secrets/**)`) cover the
+                // copy too: the session's folder is the copy.
+                let mut permissions = workspace.permissions().clone();
+                if let Some(original) = eval.run.sandbox_original() {
+                    let mut from = vec![original.display().to_string()];
+                    if let Ok(real) = original.canonicalize() {
+                        from.push(real.display().to_string());
+                    }
+                    let from: Vec<&str> = from.iter().map(String::as_str).collect();
+                    permissions = permissions
+                        .with_paths_mirrored(&from, &tier.workspace().display().to_string());
+                }
+                workspace = workspace
+                    .without_grants()
+                    .with_permissions(permissions)
+                    .with_sandbox(imperium_tools::Sandbox::Throwaway(tier));
+            }
             // A remote runtime's folders are reached only through its client, a process on
             // this machine, so every tool would fail mid-run: refused before the session starts.
             if workspace.runtime().is_some() {
@@ -1415,7 +1436,16 @@ impl DaemonState {
         // The id of a new Home session whose folder this call made, to take it back if the
         // session does not start.
         let mut made_home_folder = None;
-        if env.folders.is_empty() && env.builtin && !options.workspaces_locked {
+        // A headless run with a throwaway sandbox works in its copy only.
+        let throwaway = options
+            .eval
+            .as_ref()
+            .and_then(|eval| eval.0.run.sandbox_folder());
+        if env.folders.is_empty()
+            && env.builtin
+            && !options.workspaces_locked
+            && throwaway.is_none()
+        {
             if options.worktree {
                 return Err(CreateError::Worktree(
                     "Home has no project folders to start on a worktree".into(),
@@ -1455,16 +1485,17 @@ impl DaemonState {
             options.id = Some(id);
             options.home_dir = Some(dir.display().to_string());
         }
-        if env.folders.is_empty() && options.home_dir.is_none() {
+        if env.folders.is_empty() && options.home_dir.is_none() && throwaway.is_none() {
             return Err(EnvironmentError::Invalid(format!(
                 "the environment {} has no folders yet; add one first",
                 env.name
             ))
             .into());
         }
-        let mut folders = match options.home_dir.take() {
-            Some(dir) => vec![dir],
-            None => env.folders.clone(),
+        let mut folders = match (throwaway, options.home_dir.take()) {
+            (Some(copy), _) => vec![copy.display().to_string()],
+            (None, Some(dir)) => vec![dir],
+            (None, None) => env.folders.clone(),
         };
         // Narrowed to a subfolder: it is the session's only folder, so the environment's other
         // folders (and the rest of this one) are closed to its tools.

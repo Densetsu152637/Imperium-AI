@@ -284,6 +284,8 @@ pub struct Permissions {
     repository: Arc<RuleSet>,
     opt_ins: OptIns,
     folders: Folders,
+    /// Set for a session that works in a copy of a folder ([`Self::with_paths_mirrored`]).
+    mirror: Option<Arc<Mirror>>,
     /// What a subagent's `git push` does (`permissions.subagent_push`), for the session.
     subagent_push: SubagentPush,
 }
@@ -298,11 +300,58 @@ impl PartialEq for Permissions {
             && self.repository == other.repository
             && self.opt_ins == other.opt_ins
             && self.folders == other.folders
+            && self.mirror == other.mirror
             && self.subagent_push == other.subagent_push
     }
 }
 
 impl Eq for Permissions {}
+
+/// A folder a session works on a copy of: what names the copy (`to`) also stands for the
+/// original (`from`) when deny and ask rules are matched.
+#[derive(Debug, PartialEq, Eq)]
+struct Mirror {
+    /// The original's spellings, normalised.
+    from: Vec<String>,
+    /// The copy's spellings, normalised.
+    to: Vec<String>,
+    /// The original as given and normalised, for command lines.
+    from_text: Vec<String>,
+    /// The copy as given and normalised, longest first, for command lines.
+    to_text: Vec<String>,
+}
+
+impl Mirror {
+    /// The paths of the original that the normalised `path` in the copy stands for.
+    fn original_paths(&self, path: &str) -> Vec<String> {
+        let Some(to) = self.to.iter().find(|to| path_under(path, to)) else {
+            return Vec::new();
+        };
+        // What follows the copy's folder, taken by segments: folding case can change lengths.
+        let rest = path
+            .match_indices('/')
+            .nth(to.matches('/').count())
+            .map_or("", |(at, _)| &path[at..]);
+        self.from
+            .iter()
+            .map(|from| format!("{from}{rest}"))
+            .collect()
+    }
+
+    /// `line` with the copy's folder written as the original's, one line per spelling; none
+    /// when it does not name the copy.
+    fn original_lines(&self, line: &str) -> Vec<String> {
+        self.to_text
+            .iter()
+            .filter(|to| line.contains(to.as_str()))
+            .flat_map(|to| {
+                self.from_text
+                    .iter()
+                    .map(move |from| line.replace(to.as_str(), from))
+            })
+            .collect()
+    }
+}
 
 /// One scope's rules, with the folder its `/` patterns are relative to.
 struct ScopeRules {
@@ -440,6 +489,38 @@ impl Permissions {
         }
     }
 
+    /// The same rules for a session that works in the copy `to` of the folder `from` (given
+    /// in each of its spellings): a deny or ask rule of any scope that matches a path or a
+    /// command of the original also matches the same one of the copy, whatever form the rule
+    /// takes and also after a saved change. Allow rules are not carried over (the copy gets no
+    /// more freedom than the original).
+    pub fn with_paths_mirrored(self, from: &[&str], to: &str) -> Self {
+        let trimmed = |path: &str| path.trim_end_matches(['/', '\\']).to_string();
+        let mut to_text = vec![trimmed(to)];
+        if let Some(real) = resolved_form(std::path::Path::new(to)) {
+            to_text.push(trimmed(&real.to_string_lossy()));
+        }
+        let to_paths: Vec<String> = to_text.iter().map(|path| normalise_path(path)).collect();
+        let mut from_text: Vec<String> = from.iter().map(|path| trimmed(path)).collect();
+        let from_paths: Vec<String> = from_text.iter().map(|path| normalise_path(path)).collect();
+        to_text.extend(to_paths.iter().cloned());
+        from_text.extend(from_paths.iter().cloned());
+        for list in [&mut to_text, &mut from_text] {
+            list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            list.dedup();
+        }
+        let mirror = Mirror {
+            from: from_paths,
+            to: to_paths,
+            from_text,
+            to_text,
+        };
+        Permissions {
+            mirror: Some(Arc::new(mirror)),
+            ..self
+        }
+    }
+
     /// The same rules, starting in `mode` (a handle of its own, not shared with `self`).
     pub fn with_mode(self, mode: PermissionMode) -> Self {
         Permissions {
@@ -523,7 +604,8 @@ impl Permissions {
         }
     }
 
-    /// Whether any scope's rules of `kind` match `call`.
+    /// Whether any scope's rules of `kind` match `call`; a deny or ask rule also when it
+    /// matches what `call` names in the original of a copy.
     fn any_matches(
         &self,
         scopes: &[ScopeRules],
@@ -531,11 +613,23 @@ impl Permissions {
         kind: RuleKind,
         call: &Call<'_>,
     ) -> bool {
-        scopes.iter().any(|scope| {
-            scope
-                .rules
-                .matches(kind, call, &self.context(cwd, &scope.anchor))
-        })
+        let matches = |call: &Call<'_>| {
+            scopes.iter().any(|scope| {
+                scope
+                    .rules
+                    .matches(kind, call, &self.context(cwd, &scope.anchor))
+            })
+        };
+        if matches(call) {
+            return true;
+        }
+        match (&self.mirror, call) {
+            (Some(mirror), Call::Path { tool, path }) if kind != RuleKind::Allow => mirror
+                .original_paths(path)
+                .iter()
+                .any(|path| matches(&Call::Path { tool: *tool, path })),
+            _ => false,
+        }
     }
 
     /// What the rules say about a call to `tool` on `target`; `None` when no rule matches.
@@ -609,6 +703,13 @@ impl Permissions {
         let analyses = [analyse(line, Dialect::Posix), analyse(line, Dialect::Cmd)];
         let read_only = self.read_only_verdict(scopes, cwd, line);
         let read_rule = read_only.and_then(|verdict| verdict.rule);
+        // In a copy, deny and ask rules also read the line as naming the original.
+        let originals: Vec<CommandAnalysis> = self
+            .mirror
+            .iter()
+            .flat_map(|mirror| mirror.original_lines(line))
+            .flat_map(|line| [analyse(&line, Dialect::Posix), analyse(&line, Dialect::Cmd)])
+            .collect();
         for (kind, action) in [
             (RuleKind::Deny, RuleAction::Deny),
             (RuleKind::Ask, RuleAction::Ask),
@@ -633,6 +734,7 @@ impl Permissions {
                 || redirected
                 || analyses
                     .iter()
+                    .chain(&originals)
                     .any(|analysis| self.any_matches(scopes, cwd, kind, &Call::Command(analysis)))
             {
                 return (Some(action), read_only);
@@ -2508,6 +2610,88 @@ mod tests {
     }
 
     use RuleAction::{Allow, Ask, Deny};
+
+    #[test]
+    fn a_deny_on_an_original_path_covers_the_copy_but_an_allow_does_not_travel() {
+        let rules = Permissions::new(
+            SharedRules::new(vec![
+                rule("read_file", "/orig/secrets/**", Deny),
+                rule("read_file", "/orig/ask.txt", Ask),
+                rule("read_file", "/orig/open/**", Allow),
+                rule("read_file", "/elsewhere/x", Deny),
+                rule("read_file", "/orig-other/x", Deny),
+            ]),
+            SharedRules::default(),
+        )
+        .with_paths_mirrored(&["/orig"], "/copy");
+        let target = |p: &str| path(p, Some("rel"));
+        assert_eq!(
+            rules.evaluate("read_file", &target("/copy/secrets/key")),
+            Some(Deny)
+        );
+        assert_eq!(
+            rules.evaluate("read_file", &target("/copy/ask.txt")),
+            Some(Ask)
+        );
+        assert_eq!(rules.evaluate("read_file", &target("/copy/open/a")), None);
+        assert_eq!(rules.evaluate("read_file", &target("/copy/x")), None);
+        assert_eq!(rules.evaluate("read_file", &target("/copy-other/x")), None);
+        // The original's own rules stand.
+        assert_eq!(
+            rules.evaluate("read_file", &target("/orig/secrets/key")),
+            Some(Deny)
+        );
+    }
+
+    #[test]
+    fn every_scopes_deny_and_ask_rules_cover_the_copy() {
+        let lists = |allow: &[&str], ask: &[&str], deny: &[&str]| {
+            let owned = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let (rules, skipped) = parse_lists(&owned(allow), &owned(ask), &owned(deny));
+            assert_eq!(skipped, Vec::<String>::new());
+            rules
+        };
+        let user = SharedLists::new(lists(
+            &["Read(//home/u/project/open/**)"],
+            &["Read(~/project/ask/**)"],
+            &[
+                "Read(//home/u/project/private/**)",
+                "Read(~/project/tilde/**)",
+                "Read(//home/**/deep.txt)",
+                "Bash(/home/u/project/deploy.sh *)",
+            ],
+        ));
+        let rules = Permissions::new(SharedRules::default(), SharedRules::default())
+            .with_user_lists(user.clone())
+            .with_fixed_rules(vec![rule("read_file", "/home/u/project/fixed/**", Deny)])
+            .with_repository_rules(lists(
+                &[],
+                &["Read(~/project/repo-ask/**)"],
+                &["Read(//home/u/project/repo/**)"],
+            ))
+            .with_home("/home/u")
+            .with_paths_mirrored(&["/home/u/project"], "/copy");
+        let read = |p: &str| rules.evaluate("read_file", &path(p, Some("rel")));
+        for denied in ["private/a", "tilde/a", "x/deep.txt", "fixed/a", "repo/a"] {
+            assert_eq!(read(&format!("/copy/{denied}")), Some(Deny), "{denied}");
+        }
+        assert_eq!(
+            rules.evaluate("write_file", &path("/copy/private/a", Some("rel"))),
+            Some(Deny)
+        );
+        assert_eq!(read("/copy/ask/a"), Some(Ask));
+        assert_eq!(read("/copy/repo-ask/a"), Some(Ask));
+        assert_eq!(read("/copy/open/a"), None);
+        assert_eq!(read("/copy/plain"), None);
+        assert_eq!(read("/copy-other/private/a"), None);
+        assert_eq!(
+            rules.evaluate("run_command", &command("/copy/deploy.sh now")),
+            Some(Deny)
+        );
+        // A rule saved while the session runs covers the copy too.
+        user.set(lists(&[], &[], &["Read(//home/u/project/late/**)"]));
+        assert_eq!(read("/copy/late/a"), Some(Deny));
+    }
 
     #[test]
     fn fixed_rules_add_to_the_users_rules_and_never_weaken_them() {
