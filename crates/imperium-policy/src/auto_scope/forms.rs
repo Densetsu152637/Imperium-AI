@@ -165,7 +165,9 @@ pub(super) fn nested_caret(line: &str) -> bool {
     while let Some(c) = chars.next() {
         match c {
             '"' => quoted = !quoted,
-            '^' if !quoted => drop(chars.next()),
+            '^' if !quoted => {
+                chars.next();
+            }
             _ => {}
         }
     }
