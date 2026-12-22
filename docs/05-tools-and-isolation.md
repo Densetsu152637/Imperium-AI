@@ -2539,10 +2539,12 @@ ends with one more line, such as ``syntax check: this change left the `{` on lin
 closing `}` ``. The check covers Rust, TypeScript, JavaScript, Python, JSON and TOML files and
 looks only for brackets, strings and comments that do not close: it is not a parser, so a missing
 comma, keyword or indentation goes unnoticed, and in a `.tsx` or `.jsx` file (or a `.js` file with
-tags) only braces are counted. It gives no line for a file that was already broken, a text over
-512 KiB, a line over 5,000 bytes, a header marked `@generated` or `DO NOT EDIT`, a
-`node_modules`, `target`, `dist` or `vendor` folder, `*.min.js`, `package-lock.json`, or a
-`write_file` on a remote workspace or over an existing file over 1 MiB. It reads only the text
+tags) only braces are counted, and a line is given only when a second reading, which takes every
+quote as text and reads no regular expression, finds a problem too. It gives no line for a file
+that was already broken, a text over 512 KiB, a line over 5,000 bytes, a header marked
+`@generated` or `DO NOT EDIT`, a `node_modules`, `target`, `dist` or `vendor` folder, `*.min.js`,
+`package-lock.json`, or a `write_file` on a remote workspace or over an existing file over 1 MiB.
+It reads only the text
 before and after the change, runs no program, and its words hold nothing from the file.
 Both show this only when a `read_file` of the path would run with nobody asked, both before and
 after the write; the question is the one asked of reads run ahead (rules, mode, safety floor, tool

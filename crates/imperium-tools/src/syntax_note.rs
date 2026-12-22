@@ -68,10 +68,17 @@ enum Problem {
 /// that was already broken.
 pub(crate) fn syntax_note(path: &str, before: &str, after: &str) -> Option<String> {
     let language = language(path, before, after)?;
-    if skipped(path, before) || skipped(path, after) || scan(language, before).is_some() {
+    if skipped(path, before) || skipped(path, after) || problem(language, before).is_some() {
         return None;
     }
-    scan(language, after).map(describe)
+    problem(language, after).map(describe)
+}
+
+/// The problem to report for `text`, if any. Nothing tells the text between JSX tags from code
+/// for certain, so a JSX problem counts only when the plain reading finds one too.
+fn problem(language: Language, text: &str) -> Option<Problem> {
+    let found = scan(language, text, false)?;
+    (language != Language::Jsx || scan(language, text, true).is_some()).then_some(found)
 }
 
 fn language(path: &str, before: &str, after: &str) -> Option<Language> {
@@ -175,10 +182,12 @@ struct Scanner<'a> {
     suspect: Option<(u8, usize)>,
     /// Whether the last token was a value, after which `/` divides.
     after_value: bool,
+    /// The second reading of JSX: every quote is text and no `/` starts a regular expression.
+    plain: bool,
 }
 
 /// The first problem of `text`, if any.
-fn scan(language: Language, text: &str) -> Option<Problem> {
+fn scan(language: Language, text: &str, plain: bool) -> Option<Problem> {
     let mut scanner = Scanner {
         language,
         text: text.as_bytes(),
@@ -189,6 +198,7 @@ fn scan(language: Language, text: &str) -> Option<Problem> {
         open: Vec::new(),
         suspect: None,
         after_value: false,
+        plain,
     };
     scanner.indent = scanner.indentation();
     while let Some(byte) = scanner.peek(0) {
@@ -330,15 +340,16 @@ impl Scanner<'_> {
     /// In JSX a quote in the text between tags is an apostrophe, not a string.
     fn jsx_quote(&mut self, quote: u8) {
         // Code never puts a string right after these; the `>` of `=>` is not a tag's.
-        let apostrophe = self.previous().is_some_and(|byte| match byte {
-            b'}' | b')' | b']' | b'.' | b'%' | b'"' => true,
-            b'>' => !self
-                .text
-                .get(..self.at)
-                .unwrap_or_default()
-                .ends_with(b"=>"),
-            _ => is_word(byte),
-        });
+        let apostrophe = self.plain
+            || self.previous().is_some_and(|byte| match byte {
+                b'}' | b')' | b']' | b'.' | b'%' | b'"' => true,
+                b'>' => !self
+                    .text
+                    .get(..self.at)
+                    .unwrap_or_default()
+                    .ends_with(b"=>"),
+                _ => is_word(byte),
+            });
         let saved = (self.at, self.line, self.line_start, self.indent);
         self.bump();
         if apostrophe || !self.until(&[quote], true, true) {
@@ -453,7 +464,7 @@ impl Scanner<'_> {
 
     /// Consumes a regular expression that closes on this line, when one starts here.
     fn regex(&mut self) -> bool {
-        if self.after_value || self.previous() == Some(b'<') {
+        if self.plain || self.after_value || self.previous() == Some(b'<') {
             return false;
         }
         // In JSX, unless code leads up to it, a `/` after `}`, a tag or punctuation is text or
@@ -627,7 +638,6 @@ mod tests {
             "<p>{a && <I of />}</p>",
             "{on && <p>{a} /{b && <i>x</i>}</p>}",
             "<code>/{a && <I n={a} />}</code>",
-            "s.split(/>}/);",
             "s.replace(/{</g, \"\");",
             "<p>{used} / {limit ?? \"n/a\"}</p>",
             "<p>{used}/{limit ? limit : \"n/a\"}</p>",
@@ -635,8 +645,6 @@ mod tests {
             "<p>50% / {limit ?? \"n/a\"}</p>",
             "<p>approx. / {limit ?? \"n/a\"}</p>",
             "<p>used<br/> / {limit ?? \"n/a\"}</p>",
-            "const g = () => /}/.test(s);",
-            "const g = () => />}/.test(s);",
         ] {
             let before = format!("function f() {{\n  {line}\n}}\n");
             assert_eq!(broken("a.tsx", &before), None, "{line}");
@@ -657,6 +665,27 @@ mod tests {
             let before = format!("function f() {{\n  {line}\n}}\n");
             assert_eq!(broken("a.tsx", &before), None, "{line}");
             let after = format!("function f() {{\n  {line}\n");
+            assert!(syntax_note("a.tsx", &before, &after).is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn valid_jsx_that_one_reading_takes_as_broken_gives_no_line() {
+        for line in [
+            r#"<p>Delete "{name || "untitled"}"?</p>"#,
+            "<p>Delete '{n ? 'x' : 'y'}'?</p>",
+            r#"<p>{used}&nbsp;/&nbsp;{limit ?? "n/a"}</p>"#,
+            "<p>{used}&nbsp;/ {a && <I n={a} />}</p>",
+            r#"<p>Path: /{x ?? "n/a"}</p>"#,
+            // A lone brace in a regular expression: the plain reading balances a lost brace.
+            "s.split(/>}/);",
+            "const g = () => /}/.test(s);",
+            "const g = () => />}/.test(s);",
+        ] {
+            let before = format!("function f() {{\n  {line}\n}}\n");
+            assert_eq!(broken("a.tsx", &before), None, "{line}");
+            // Such a file is not taken as already broken.
+            let after = format!("{before}function g() {{\n");
             assert!(syntax_note("a.tsx", &before, &after).is_some(), "{line}");
         }
     }
