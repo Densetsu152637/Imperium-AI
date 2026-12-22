@@ -51,6 +51,7 @@ fn shells(line: &str) -> Vec<Reading> {
         posix(&chars, false),
         posix(&chars, true),
         cmd(&chars),
+        cmd(&hide_expansions(&chars)),
         powershell(&chars),
     ] {
         if !out.contains(&reading) {
@@ -107,10 +108,11 @@ impl Builder {
 
     /// A character outside quotes that means the same in every shell.
     fn unquoted(&mut self, c: char, next: Option<char>) {
-        // The `&` and `|` of a redirection (`2>&1`, `&>out`, `>|out`) end no command.
-        let after = |marks: &[char]| self.reading.text.ends_with(marks);
-        let redirects =
-            (c == '&' && (after(&['>', '<']) || next == Some('>'))) || (c == '|' && after(&['>']));
+        // The `&` and `|` of a redirection (`2>&1`, `&>out`, `>|out`, and `>&|out` in zsh) end no
+        // command.
+        let text = &self.reading.text;
+        let redirects = (c == '&' && (text.ends_with(['>', '<']) || next == Some('>')))
+            || (c == '|' && (text.ends_with('>') || text.ends_with(">&")));
         if redirects {
             self.plain(c);
         } else if ";&|()\n\r".contains(c) {
@@ -200,6 +202,33 @@ fn posix_double_quoted(out: &mut Builder, chars: &[char], mut at: usize) -> usiz
         }
     }
     at
+}
+
+/// `chars` with every special character and space inside a `%NAME%` or `%NAME:old=new%` made `_`:
+/// `cmd` puts the value in before it looks for quotes and separators, so what stands between the
+/// percent signs means nothing to it (`2>%TEMP:|=%`). A variable that is not set stays as it is
+/// written, and its closing `%` may open the next one (`%a%OS:|=%`), so each `%` is tried as an
+/// opening one, and the caller reads the line without this change as well. A name holds no space
+/// here, which keeps the text between two expansions (`%A% && x %B%`) out.
+fn hide_expansions(chars: &[char]) -> Vec<char> {
+    let mut out = chars.to_vec();
+    for open in (0..chars.len()).filter(|&at| chars[at] == '%') {
+        let rest = &chars[open + 1..];
+        let Some(length) = rest.iter().position(|&c| matches!(c, '%' | '\n')) else {
+            break;
+        };
+        let inside = &rest[..length];
+        let name = inside.split(|&c| c == ':').next().unwrap_or_default();
+        if rest[length] == '\n' || name.is_empty() || name.iter().any(|c| c.is_whitespace()) {
+            continue;
+        }
+        for c in &mut out[open + 1..open + 1 + length] {
+            if c.is_whitespace() || SPECIAL.contains(*c) {
+                *c = '_';
+            }
+        }
+    }
+    out
 }
 
 /// A line as `cmd` reads it. `cmd` finds the separators, by its own quotes and `^`, and hands the
