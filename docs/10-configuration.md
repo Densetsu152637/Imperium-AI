@@ -51,6 +51,8 @@ them.
   `--project` it also lists what the project's own `.imperium` files apply and refuse as
   narrowing; they are never shown as the layer that set a value. `imperium workflow` ignores the
   project's files for the same reason (a repository cannot name workflow packs to trust).
+- `imperium pet [--graphics auto|kitty|sixel|blocks|text] [--scale N]` draws the daemon's pet in a
+  terminal, and `imperium pet list` lists the installed pets ([16](16-pets.md#rendering-and-options)).
 - `imperium config set <key> <value>...` and `imperium config unset <key>` change a setting from
   the same table the app uses (below), such as `imperium config set policy.personality luxion`.
   A local model's own setting, `runtime.llamacpp.models."<id>".<setting>` (the id quoted when
@@ -726,3 +728,14 @@ before, so Settings → *Changes by agents* or `imperium config undo <id>` puts 
 - Proxy settings and custom CA certificates.
 - Transcript retention period and automatic redaction rules.
 - Import/export of the whole configuration (secrets excluded) for moving between machines.
+
+## Which settings may sync
+
+Settings sharing works from an allow-list (`SYNC_UNITS` in `imperium-config`); nothing calls it
+yet. A setting that is not on it never leaves the machine, so a new setting cannot leak by
+accident. Model table rows, endpoints (with the name of their secret, never its value), budgets
+and permission rules may be shared with a team. Pet settings and the personality id move only
+between your own machines. Paths, secrets, isolation, resource limits, hooks, MCP servers and the
+phone, API, daemon and remote settings never sync. A change that arrives applies by itself only
+when it narrows, such as a new deny rule or a lower budget; every other change waits for your
+approval.

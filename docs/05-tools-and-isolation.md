@@ -3142,7 +3142,38 @@ available; CI's `sandbox-noble` job runs the suite both ways. Headless runs (`im
 --headless`) use it on Linux: the daemon makes one run folder per evaluation session and runs
 every command of the session under `Sandbox::Throwaway`, which builds the bubblewrap command for
 the copy and never falls back to an unconfined one; see docs/03-agent-engine.md, "Headless runs
-start no process on the host".
+start no process on the host". Every evaluation session works in the copy unless it asked for
+`--sandbox none`; an ordinary session never does, whatever its harness reads from
+`eval.is_headless`.
+
+The crate also has a macOS backend (Seatbelt) and a Windows one (AppContainer). **Neither is
+switched on**: `imperium sandbox exec`, `status` and headless runs use neither until its tests
+have passed on that system.
+
+**macOS.** Seatbelt (`sandbox-exec`) with a profile that denies by default. A command reads the
+system's program folders (`/usr`, `/bin`, `/sbin`, `/System`, `/Library` without its keychains,
+`/private/etc`, `/opt/homebrew`), its run's `workspace/`, `home/` and `tmp/`, and the read grants.
+It writes only those three run folders, and cannot remove or replace the folders themselves; one
+that is no longer the run's own plain folder refuses the next command. It cannot reach the network,
+the keychain, or the arguments and environment of processes outside its sandbox. The memory and
+process caps are a poll of the process tree; one file is held to the disk cap by `RLIMIT_FSIZE`.
+There is no private `/tmp` (programs should use `TMPDIR`), POSIX semaphores and shared memory are
+refused (Python's `multiprocessing` locks need them), and with a full Xcode selected `/usr/bin/git`
+and `/usr/bin/python3` lead into the Xcode app: use Homebrew's, or grant the app as a read grant.
+The Mach service allowed is `com.apple.system.opendirectoryd.libinfo` (`getpwuid`); with the
+network on, also `com.apple.SystemConfiguration.DNSConfiguration` and
+`com.apple.SystemConfiguration.configd`.
+
+**Windows.** Commands run in the AppContainer `Imperium.Sandbox` at Low integrity, without network
+capabilities. Only the run's own capability opens its folder and its processes. Where Windows
+refuses that, each run gets an AppContainer profile of its own, deleted with the run. A tool chain
+installed for one user, such as Python under `%LOCALAPPDATA%`, is closed to the sandbox: its folder
+is opened once with the `icacls` command the refusal prints, then named as a read grant. The disk
+cap is only the two-second poll, with no per-file limit. The process cap counts the launcher. With
+the network on, the host's own loopback stays closed. The job has no UI restrictions, so the
+clipboard relies on the AppContainer alone. Runs share the container's registry keys and named
+objects. A command can make a folder that denies even its owner; that run folder stays until an
+administrator removes it.
 
 ## Resource caps (implemented in part)
 

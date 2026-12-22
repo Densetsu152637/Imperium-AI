@@ -14,16 +14,22 @@ one-shots interrupting only equal or lower priority, 1500 ms coalescing, `minMs`
 transitions, `waking` before reacting while asleep, `duck-in`/`pop-out` hiding, `alert`,
 sleeping after `pets.sleep_after_minutes`, and fidgets) with injected time. One pet per daemon
 is fed by every session's and subagent's status events (never transcript text) and sends
-`pet.state` to every client with the start time, so all clients draw in phase (the phone and
-the CLI show it; the desktop has no panel of its own for it, the [Nursery](#imperium-nursery)
-mod being the desktop's pet panel); `pet.interact` pats it. `pet.list` and `pet.strip` serve
+`pet.state` to every client with the start time, so all clients that draw it draw in phase.
+`imperium pet` draws it in a terminal, and the [Nursery](#imperium-nursery) mod is the desktop's
+pet panel; the phone app does not draw it yet. `pet.state` and `pet.list` carry the daemon's clock
+(`now_unix_ms`): a client takes the difference to its own clock when the message arrives and draws
+by the daemon's. Without the field, from an older daemon, the animation starts at receipt.
+Requests from unattended work are sources of their own (`approval:<id>`) and hold the pet in
+`waiting` until they are answered or withdrawn. A request that stands for a session's call is
+counted once, as that session's. A scheduled run (`schedule:<id>`) holds the pet in `working`
+until it ends. `pet.interact` pats it. `pet.list` and `pet.strip` serve
 the metadata (with each pet's drawn animations and raw `pet.json`) and strips; both work with
 `pets.enabled` off (`pet.list` then has no `selected` or `state`, and `pet.strip` takes a
 `pet_id`, defaulting to the selected pet). Pets are found in `pets.folders`, `<config>/pets`, `~/.claude/pets`,
 and a `pets/` folder next to the daemon; Pixel Clawd ships in the repository's `pets/` with the
 Pixel Pets licence and notice. Not yet: the `look` glance, the `imperium` bindings, WASM
-behaviours loaded from a pet package (a mod's are implemented, below), scopes other than global, the floating overlay, TUI drawing, `pet.install`/
-`pet.select`, approval and schedule events, and the Codex importer.
+behaviours loaded from a pet package (a mod's are implemented, below), scopes other than global, the floating overlay, `pet.install`/
+`pet.select`, and the Codex importer.
 
 ## Compatibility
 
@@ -109,6 +115,13 @@ Pixel Pets ignores unknown top-level fields, so Imperium adds an optional `imper
   `prefers-reduced-motion` shows first frames only.
 - Options follow the Pixel Pets plugin: `pet`, `sleepAfterMinutes`, `fidget`, `size`,
   `petsDir` (Imperium accepts a list of pet folders), plus `overlay` and `scope`.
+- Terminal: `imperium pet [--graphics auto|kitty|sixel|blocks|text] [--scale N]`. `auto` takes
+  Kitty graphics when the environment names a terminal that has them, Sixel when the terminal's
+  device-attributes reply lists it, else half blocks, and text in a terminal nothing is known
+  about. `p` pats the pet, `h` hides or shows it, `q` leaves. On Windows keys need Enter, and
+  Sixel must be asked for. When the output is not a terminal, one line is printed for each change:
+  `<time> <pet> <animation>[ hidden]`. `imperium pet list` lists the installed pets. Text from a
+  pet package is printed with control characters replaced.
 - Protocol: `pet.list`, `pet.install`, `pet.select`, `pet.state` (subscription), and
   `pet.interact`. Pets follow the extension permission model
   ([06](06-extensibility.md#permissions-model-for-extensions)) and see agent status events only,

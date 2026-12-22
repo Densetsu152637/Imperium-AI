@@ -340,17 +340,17 @@ pub struct RunArgs {
     #[arg(long, value_name = "USD")]
     pub price_out: Option<f64>,
     /// How the agent's tool calls are checked, on top of the user's permission rules and the
-    /// isolation tier. A call that would ask is always denied: nobody answers. `full` runs
-    /// everything the rules and the safety floor do not stop, except commands: a headless run
-    /// never starts a process on this machine (see `--sandbox`).
+    /// isolation tier. A call that would ask is always denied: nobody answers. `default` is the
+    /// most a run gets: `accept_edits` and `full` are lowered to it with a warning.
     #[arg(long, default_value_t = PermissionMode::Default)]
     pub permission_mode: PermissionMode,
     /// Where the agent's commands run. A headless run never runs a command on this machine, in
     /// any permission mode: `auto` runs them in a throwaway sandbox when there is one and
     /// refuses them otherwise; `require` refuses the run before any model call when there is
-    /// none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every
-    /// command. The sandbox works on a copy of `--workspace` (secret files left out) that is
-    /// deleted when the run ends; bubblewrap on Linux is the only backend so far.
+    /// none (exit code 4, `sandbox_unavailable`); `none` makes no copy, refuses every command
+    /// and leaves the folder read-only. The run works in a copy of `--workspace` (secret files
+    /// left out) that is deleted when the run ends; bubblewrap on Linux is the only backend for
+    /// commands so far.
     #[arg(long, value_enum, default_value_t = SandboxMode::Auto)]
     pub sandbox: SandboxMode,
     /// After the run, write the sandbox copy's changes back onto `--workspace` (never `.git/`,

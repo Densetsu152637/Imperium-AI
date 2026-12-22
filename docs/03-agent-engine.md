@@ -2191,7 +2191,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | Flag | Meaning |
 | --- | --- |
 | `--task <file.json \| text>` | A JSON file with a `prompt` string (also read: `user_prompt`, `input`, `message`; the id from `id`, `task_id` or `name`), or the prompt itself. Every other field of a file is kept in the output as `task.raw`. |
-| `--workspace <dir>` | The folder the agent works in, as a project of the daemon (made an environment if it is not one). Point it at a copy: the tools can change it where the permissions let them. |
+| `--workspace <dir>` | The folder the run works on. The daemon copies it and the agent works in the copy (see `--sandbox`); with `--sandbox none` the agent reads the folder itself and cannot write to it. |
 | `--agent <name>` | Run the agent file `agents/<name>.md` (the user's `<config>/agents/`, plugins', a trusted project's) as the root agent instead of the standard one: its instructions follow the base ones, and only the tools it lists are offered. A file that lists `tools` with nothing in the list (`tools: []`) has no tools at all, a single-turn critic. Only a root run reads the empty list this way; `spawn_agent` still treats it as not narrowed. |
 | `--root-model <url>[#<id>]`, `--model-id <id>` | The endpoint's OpenAI-compatible base URL and the model id there. `--api-key-env VAR` names the environment variable with the key; it is never printed. |
 | `--context-tokens N` | The model's context window: it drives compaction and fills `{context_tokens}` and `{context_k}` in variant text. |
@@ -2209,8 +2209,8 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--flag ratio.trust=allow\|ask\|deny` | Makes `ratio.trust` stricter for the run, or relaxes `ask` to `allow` for a package of your own. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
-| `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`), except commands (see [no host processes](#headless-runs-start-no-process-on-the-host)), and warns on stderr; `auto` is refused (it asks a classifier model). |
-| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). The throwaway sandbox has a backend on Linux (bubblewrap) only so far; elsewhere commands are refused. |
+| `--permission-mode` | Default `default`, which is also the most a run gets. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter. `accept_edits` and `full` are lowered to `default` with a warning; `auto` is refused (it asks a classifier model). |
+| `--sandbox auto\|require\|none` | Default `auto`: the run works in a throwaway copy, and commands run confined in it where this machine has a backend and are refused otherwise. `require` refuses the run before any model call when there is no backend (`exit_reason` `sandbox_unavailable`, exit code 4). `none` makes no copy, refuses every command and leaves the folder read-only (a plan-only run). Only Linux has a backend for headless runs so far (bubblewrap). |
 | `--sandbox-apply` | After the run, write the copy's changes back onto `--workspace` (never `.git/`, links or the safety floor's paths; a file the host changed meanwhile is a conflict, left alone). |
 | `--sandbox-network off\|on` | Share the host's network whole with the sandbox's commands (default `off`). |
 | `--sandbox-read <path>`, `--sandbox-env <NAME>`, `--sandbox-exclude <glob>`, `--sandbox-include-secret <path>` | Read-only grants (floored paths refused), variables passed through with this shell's value (secret-shaped names refused), globs left out of the copy, secret-named files copied anyway; each repeatable. |
@@ -2370,7 +2370,9 @@ copy is read back: the `sandbox` block gains `backend`, `backend_version`, `netw
 `manifest_sha256`, `refused`, `applied`, `conflicts` and `limited`, and with `--sandbox-apply`
 the allowed changes are written back. The run folder is deleted then, and in any case with the
 session (a client that goes, a deleted session); a daemon that was killed leaves one whose lock
-is free, which the next run sweeps. A failure to make the sandbox fails closed: no tier is
+is free, which the next run sweeps. Without a backend the copy, the read-back and `--sandbox-apply`
+work the same: `available` is `false`, `reason` says why, and every command is refused. A run on an
+environment copies that environment's first folder. A failure to make the sandbox fails closed: no tier is
 installed and the commands stay refused, or the run is refused when the workspace or a grant
 must not be used. `--sandbox-*` options need protocol 0.119.
 An evaluation in an environment reached through a runtime's client (a Docker container

@@ -2319,7 +2319,7 @@ fn paired_results(body: &Value) -> Vec<(String, String)> {
 
 /// `imperium run --headless --harness emperor` runs Emperor's loop on the scripted endpoint:
 /// the model is offered the agent's tools, its calls are dispatched through the agent's own
-/// path (a read runs; a command is denied, with no throwaway sandbox for a headless run), each
+/// path (a read runs; a command is refused, with no throwaway sandbox for a headless run), each
 /// result goes back paired with its call, and the turn ends with the model's answer.
 #[tokio::test]
 async fn ratio_emperor_runs_a_real_loop_headless() {
@@ -2366,7 +2366,14 @@ async fn ratio_emperor_runs_a_real_loop_headless() {
         .iter()
         .filter(|b| b["tools"].as_array().is_some_and(|t| !t.is_empty()))
         .collect();
-    assert_eq!(main.len(), 3, "three model calls on the main conversation");
+    // The refused command reaches the harness as a failed call, which Emperor counts as one that
+    // may have changed files: it says so and asks for one more reply.
+    assert_eq!(main.len(), 4, "four model calls on the main conversation");
+    let notice = main[3].to_string();
+    assert!(
+        notice.contains("Changes made by run_command were not reviewed."),
+        "{notice}"
+    );
     let offered = tool_names(main[0]);
     assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
     let results = paired_results(main[2]);

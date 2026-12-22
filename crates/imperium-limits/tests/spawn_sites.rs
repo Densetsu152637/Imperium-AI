@@ -36,6 +36,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("apps/desktop/src-tauri/src/reveal.rs", 7, ONE_SHOT),
     ("crates/imperium-cli/src/autostart.rs", 2, USER),
     ("crates/imperium-cli/src/pack.rs", 1, USER),
+    // `stty`, for the keys of `imperium pet` in the user's own terminal.
+    ("crates/imperium-cli/src/pet.rs", 1, USER),
     ("crates/imperium-cli/src/remote.rs", 3, USER),
     ("crates/imperium-client/src/launch.rs", 3, USER),
     (
@@ -50,6 +52,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     ("crates/imperium-core/src/checkpoints.rs", 1, BUILDS),
     ("crates/imperium-core/src/cloud/mod.rs", 4, ONE_SHOT),
+    // The type in the signature of the backend that refuses every command.
+    ("crates/imperium-core/src/eval/throwaway.rs", 1, BUILDS),
     ("crates/imperium-core/src/extension_install.rs", 1, BUILDS),
     ("crates/imperium-core/src/files/open.rs", 1, ONE_SHOT),
     (
