@@ -584,6 +584,7 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
                 retried = true;
                 let usage = charged.estimate();
                 charged.charge_quietly(&usage);
+                add_usage(&mut spent, &usage);
                 *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
                 continue;
             }
@@ -597,6 +598,7 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
         if resend_uncapped(&ended, &req, &counts, &mut state) {
             let usage = charged.estimate();
             charged.charge_quietly(&usage);
+            add_usage(&mut spent, &usage);
             *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
             continue;
         }
@@ -636,7 +638,8 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
         }
         break settle(ended, charged, &req, &counts, &tx, &state);
     };
-    // The program's own budget pays for every attempt that went on.
+    // The program's own budget pays for every attempt, resends included: `spent` holds what the
+    // earlier ones were charged.
     let item = with_spent(item, &spent);
     // Before the program reads the reply, so its ledger counts both requests by then.
     drop(second);

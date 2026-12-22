@@ -347,6 +347,14 @@ fn a_charged_conflict_is_booked_and_sent_once_more_without_repeating_deltas() {
         1,
         "only the answered attempt is priced: {told:?}"
     );
+    let StreamItem::End(end) = end else {
+        panic!("the call ends");
+    };
+    let charged: u64 = usage.charges().iter().map(|(_, u)| u.input_tokens).sum();
+    assert_eq!(
+        end.usage.input_tokens, charged,
+        "the program is told of both attempts"
+    );
 }
 
 #[test]
