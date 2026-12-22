@@ -18,6 +18,9 @@ export default tseslint.config(
       "crates/**",
       // Generated mod bundles, also git-ignored
       "mods/*/index.js",
+      // The bundled copy of Imperium Doctrine stays byte-identical to its release, so it is not
+      // ours to lint.
+      "policy/imperium-doctrine/**",
     ],
   },
   {

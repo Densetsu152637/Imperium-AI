@@ -127,7 +127,7 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ### Daemon settings (registry): 243 keys, each mapped to one journey
 
-Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 24, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
+Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
 | Daemon setting key | Settings pane | Journey |
 | --- | --- | --- |
@@ -250,7 +250,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `memory.session_search_scope` | Memory | SET-09 |
 | `memory.embedding_model` | Memory | SET-09 |
 | `policy.personality` | Personality | SET-04 |
-| `policy.voice_strength` | Voice strength | SET-04 |
+| `policy.voice_strength` | Personality | SET-04 |
 | `workflow.enabled` | Workflow | SET-10 |
 | `workflow.packs` | Workflow | SET-10 |
 | `workflow.default_pack` | Workflow | SET-10 |
