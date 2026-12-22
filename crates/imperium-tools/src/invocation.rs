@@ -582,7 +582,8 @@ async fn blocking(
         .map_err(|error| ToolError::Io(format!("the search failed: {error}")))?
 }
 
-/// Definitions of every built-in tool, as offered to the model.
+/// Definitions of every built-in tool, as offered to the model in a workspace whose commands run
+/// in this system's own shell ([`crate::specs_for`] is the list for a given workspace).
 pub fn specs() -> Vec<ToolSpec> {
     let path = json!({"type": "string", "description": "Path relative to the project root, or an absolute path inside any of the environment's folders"});
     vec![
@@ -640,7 +641,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command".into(),
-            description: "Run a shell command in the project root and return its exit code, stdout, and stderr. With background: true (for servers and watchers) it returns a process id at once; read its output with command_output and end it with command_stop.".into(),
+            description: crate::CommandShell::HOST.run_command_description(),
             parameters: json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_s": {"type": "integer", "description": "Default 120; not used in the background"},

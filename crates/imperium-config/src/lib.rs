@@ -59,8 +59,8 @@ pub use limits::{
 pub use local_models::{
     CACHE_TYPES, CPU_LANE_MAX_WAIT_S, CPU_LANE_SLOTS, ContextLimit, CpuMoeLayers, DEFAULT_SLOTS,
     DraftLaunch, INITIAL_POOL_TOKENS, LaneRow, LocalModelSettings, MAX_ALIAS_CHARS, MAX_CARD_CHARS,
-    MAX_SLOTS, ModelLaunch, MoeContextPolicy, NO_CONTEXT_LIMIT, TableOverride, check_alias,
-    check_card, check_launch, check_local_model,
+    MAX_SLOTS, ModelLaunch, MoeContextPolicy, NO_CONTEXT_LIMIT, REFUSALS_REMOVED_WORDS,
+    TableOverride, check_alias, check_card, check_launch, check_local_model, refusals_removed,
 };
 pub use marketplaces::{
     remove_marketplace, save_marketplace, set_marketplace_enabled, valid_marketplace_name,
@@ -116,5 +116,9 @@ pub use settings::{
 pub use settings::{
     GITHUB_TOKEN_SECRET, GithubTokenSource, REMOTE_TOKEN_SECRET, RemoteSettings, RemoteTlsInfo,
     RemoteTlsSettings, SecretsSettings, SecretsStore,
+};
+pub use settings::{
+    LocalSearchSettings, check_local_search_engines, default_local_search_engines,
+    local_search_engines,
 };
 pub use settings::{SuggestionCandidate, check_llama_server, default_suggestions, is_local_spec};

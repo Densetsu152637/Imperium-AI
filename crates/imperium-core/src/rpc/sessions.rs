@@ -414,8 +414,14 @@ impl Connection {
                     let admitted = self.steering_gate(&params.session_id, "ask an agent");
                     let session = admitted.and_then(|()| self.session(&params.session_id));
                     async move {
-                        let answer = session?
-                            .ask_knowledge(&params.agent_id, &params.question, params.timeout_s)
+                        // In a statement of its own: the session's handle is let go before the
+                        // wait, which must not keep an archived or deleted session.
+                        let asked = session?.ask_knowledge(
+                            &params.agent_id,
+                            &params.question,
+                            params.timeout_s,
+                        );
+                        let answer = asked
                             .await
                             .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
                         Ok(SessionAgentAskResult {
@@ -657,6 +663,16 @@ fn offered(
     }
 }
 
+/// Whether permission request `request_id` of `session` is the one that lets a model whose refusals
+/// were removed classify auto-mode calls.
+fn lets_flagged_model_classify(session: &Session, request_id: u64) -> bool {
+    let (history, _) = session.subscribe_with_history();
+    history.iter().any(|event| {
+        matches!(&event.event, SessionEvent::PermissionRequested { request_id: id, tool, .. }
+            if *id == request_id && tool == imperium_engine::FLAGGED_CLASSIFIER_REQUEST)
+    })
+}
+
 /// An error unless permission request `request_id` still waits for its answer. An answer that saves
 /// something must be to such a request: [`offered`] reads the history, which keeps answered requests
 /// and goes with the session to another project, where an old card's rule was never offered.
@@ -738,6 +754,11 @@ impl Connection {
             && let Some(key) = &caller_key
         {
             self.caller_key_gate(&session, &session_id, request_id, key)?;
+        }
+        // Letting a model whose refusals were removed decide permissions is the user's own call
+        // everywhere: where nobody can be told from a person (a server), nobody may.
+        if decision.allows() && lets_flagged_model_classify(&session, request_id) {
+            self.user_only("let a model whose refusals were removed decide permissions")?;
         }
         refuse_earlier_run(&session, request_id)?;
         // A request a program waited too long for was taken back (it was denied and a
@@ -896,6 +917,8 @@ impl Connection {
         });
         if widening_mode
             || options.harness.is_some()
+            || options.subagent_harness.is_some()
+            || options.variant.flags.contains_key("ratio.trust")
             || options.agent.is_some()
             || !options.plugin_dirs.is_empty()
         {

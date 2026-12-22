@@ -290,8 +290,10 @@ fn a_failing_method_is_listed_and_never_passes_as_an_accept() {
     // under the width-4 fan-out, so a single failing method is not pinned by call order).
     let ran = run("clean_plan", &[]);
     let c = ran.json();
-    // Rival hypotheses only ever add an improvement, so its loss is named in the summary instead.
-    assert_eq!(c["failed"].as_array().unwrap().len(), 6, "{c}");
+    // Grounding makes no call, since the plan cites no URL. Rival hypotheses only ever add an
+    // improvement, so its loss is named in the summary instead.
+    assert_eq!(c["failed"].as_array().unwrap().len(), 5, "{c}");
+    assert!(!c["failed"].as_array().unwrap().iter().any(|m| m == "grounding"), "{c}");
     assert!(!c["failed"].as_array().unwrap().iter().any(|m| m == "rivals"), "{c}");
     assert!(findings(&c).is_empty());
     assert_ne!(c["verdict"], "accept", "an incomplete review never accepts");

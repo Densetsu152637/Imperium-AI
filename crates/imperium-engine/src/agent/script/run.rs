@@ -55,6 +55,11 @@ impl Agent {
                 None,
             );
         }
+        let kind = CallKind::Other { asks: false };
+        let asks = match self.own_tool_rules(name, kind, "run a program") {
+            Ok(asks) => asks,
+            Err(refusal) => return self.tool_finished(call, name, false, refusal, None),
+        };
         let summary = self.annotate("run a program".to_string());
         // A hook on `run_script` gates the program as a whole: it may block it or rewrite the
         // code, which then runs through these same checks. It does not see the calls the
@@ -68,6 +73,14 @@ impl Agent {
                 *lock(&self.pending_rewrite) = Some(new);
                 return String::new();
             }
+        }
+        // An ask rule's question is about the code as it will run, so it comes after the hook.
+        if asks
+            && let Some(denied) = self
+                .own_tool_denied(call, name, &rule_question(&summary, arguments))
+                .await
+        {
+            return denied;
         }
         let Some(started) = self.tool_started(call, name, summary) else {
             return self.tool_finished(call, name, false, super::tools::WITHDRAWN.into(), None);
@@ -145,6 +158,11 @@ impl Agent {
                     }
                 }
                 ScriptEvent::Call(requested) => {
+                    // The user's bare No to an earlier call ends the turn, so the program too,
+                    // whatever the session's mode would let it run unasked.
+                    if self.turn_declined() {
+                        break Ended::Declined;
+                    }
                     let verdict = self.admitted(&requested, &handles);
                     if inner >= budgets.calls && verdict.is_ok() {
                         break Ended::TooManyCalls(budgets.calls);
@@ -194,7 +212,7 @@ impl Agent {
         // A program that did not end by itself still has its worker; this kills it and waits.
         match &ended {
             Ended::Done(_) => drop(program),
-            Ended::Stopped | Ended::TooManyCalls(_) | Ended::OutOfTime(_) => {
+            Ended::Stopped | Ended::Declined | Ended::TooManyCalls(_) | Ended::OutOfTime(_) => {
                 program.finish().await;
             }
         }

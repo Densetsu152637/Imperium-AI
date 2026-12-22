@@ -1945,6 +1945,10 @@ fn open_turn_start(history: &[Value]) -> Option<usize> {
     (!ended).then_some(last)
 }
 
+/// The engine's fact about a turn whose local model ran nothing that could write a file,
+/// given beside the reply so a claimed change is not taken as made.
+const NO_FILE_CHANGED: &str = "Nothing that could write a file ran in this turn.";
+
 /// Reads `history` from the cursor `since` (default: the latest root turn start) on.
 ///
 /// A turn ends only if the window holds the root agent's `turn_started`, so a turn that was
@@ -2086,6 +2090,9 @@ fn analyze(
                 end = Some(index + 1);
                 for key in ["usage", "cost_usd", "steps"] {
                     detail.insert(key.to_string(), body[key].clone());
+                }
+                if body["no_file_changed"] == true {
+                    detail.insert("engine_note".into(), json!(NO_FILE_CHANGED));
                 }
                 if stop {
                     break;
@@ -2429,6 +2436,19 @@ mod tests {
         assert_eq!(turn.report["tool_log"].as_array().unwrap().len(), 2);
         assert_eq!(turn.report["tool_log"][1]["ok"], true);
         assert_eq!(turn.report["cursor"], 6);
+    }
+
+    #[test]
+    fn a_turn_that_wrote_nothing_says_so_beside_the_reply() {
+        let quiet = event(
+            "root",
+            json!({"type": "turn_completed", "usage": {}, "cost_usd": null, "steps": 1,
+                   "no_file_changed": true}),
+        );
+        let turn = run(&[started(), quiet], None);
+        assert_eq!(turn.report["engine_note"], NO_FILE_CHANGED);
+        let turn = run(&[started(), completed()], None);
+        assert_eq!(turn.report.get("engine_note"), None);
     }
 
     #[test]

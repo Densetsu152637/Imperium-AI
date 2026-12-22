@@ -30,13 +30,14 @@ impl Agent {
             .collect();
         let status = self.stopped_status(&stopped);
         for (index, message) in steering.into_iter().enumerate() {
-            let mut text = steering_text(&message.text);
-            let mut listed = Vec::new();
-            if index == 0 && !stopped.is_empty() {
-                text.push_str(&status);
-                listed = paused.clone();
-            }
-            self.note_user_request(&message.text);
+            let text = steering_text(&message.text);
+            let with_status = index == 0 && !stopped.is_empty();
+            let listed = if with_status {
+                paused.clone()
+            } else {
+                Vec::new()
+            };
+            self.note_message(Some(&message.id), &message.text);
             let rendered = self.render_attachments(&message.attachments).await;
             self.emit(SessionEvent::Steered {
                 id: message.id,
@@ -49,6 +50,10 @@ impl Agent {
                 parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
             }
             parts.push((Category::User, self.defang_incoming(text)));
+            if with_status {
+                // The engine's words and the subagents' reports, not the user's.
+                parts.push((Category::Notice, self.defang_incoming(status.clone())));
+            }
             let (content, spans) = join_parts(parts);
             self.spans.insert(self.messages.len(), spans);
             self.messages.push(ChatMessage::User {
@@ -133,8 +138,7 @@ impl Agent {
         attached: &mut Option<LocalPresence>,
         holder: &str,
     ) {
-        let mut stop = self.shared.controls.stop_signal();
-        if !*stop.borrow_and_update() {
+        if !self.shared.controls.is_stopped() {
             return;
         }
         *attached = None;
@@ -151,7 +155,7 @@ impl Agent {
         if let Some(local) = self.local_models() {
             local.suspend(&self.model.model, holder).await;
         }
-        let _ = stop.wait_for(|stopped| !*stopped).await;
+        self.shared.controls.until_resumed(&self.id).await;
         if keeps {
             self.shared.drop_held_turn();
         }
@@ -206,8 +210,7 @@ impl Agent {
         let _asleep = self
             .local_models()
             .map(|local| local.waiting(&self.model.model, &self.holder()));
-        let mut stop = self.shared.controls.stop_signal();
-        let _ = stop.wait_for(|stopped| !*stopped).await;
+        self.shared.controls.until_resumed(&self.id).await;
         if round.is_some() {
             self.shared.drop_held_turn();
         }

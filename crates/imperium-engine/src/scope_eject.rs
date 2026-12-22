@@ -271,7 +271,7 @@ fn label_name(label: Label) -> &'static str {
 /// Whether `c` can hide text: a control character other than a newline or tab, a bidirectional
 /// embedding, override or isolate, a zero-width or invisible character, the byte-order mark, or
 /// a tag character.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || matches!(
             c,
@@ -1078,8 +1078,8 @@ pub(crate) fn reattach_index(
         return;
     };
     if let ChatMessage::User { content, .. } = &mut messages[index] {
-        *content = with_index_block(content.as_str(), &block);
-        spans.remove(&index);
+        let new = with_index_block(content.as_str(), &block);
+        crate::breakdown::put_block(content, new, spans, index);
     }
 }
 

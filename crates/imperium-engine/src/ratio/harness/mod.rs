@@ -11,19 +11,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ::ratio::frame::{
-    Amounts, BudgetKind, Caps, Card, Context, Ledgers, Location, Mode, NodeId, Reservation, Scope,
+    Amounts, BudgetKind, Caps, Card, Context, Ledgers, Location, NodeId, Reservation, Scope,
     Structured, ToolPat, ToolSet,
 };
 use ::ratio::host::Usage as RatioUsage;
 use ::ratio::{CancelToken, Limits};
-use imperium_api::Priority;
-use imperium_api::{PermissionMode, Usage};
+use imperium_api::{Priority, Usage};
 use imperium_protocol::session::SessionEvent;
 
 use super::{
     AgentStore, ConvMessage, EntryInput, HostConfig, Keys, ModelEntry, Observer, Program,
-    RatioHost, Reply, RunRecord, StoreJournal, TapeMode, TextSink, TurnExtras, TurnInput,
-    UsageSink,
+    RatioHost, Reply, RunRecord, StoreJournal, TapeMode, TapeReport, TextSink, TurnExtras,
+    TurnInput, TurnSetup, UsageSink,
 };
 use crate::BudgetGate;
 
@@ -70,8 +69,12 @@ pub struct Harness {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessTape {
     Record,
+    /// As `Record`, with a digest-only entry for every output-only effect.
+    RecordFull,
     /// The tape's text, as recorded.
     Replay(String),
+    /// As `Replay`, with a live call where a request differs from the tape's.
+    Lenient(String),
 }
 
 /// The agent a session's harness runs as.
@@ -88,7 +91,8 @@ pub use carve::{Carve, FrameLedger, RunFrame};
 pub(crate) use run::run;
 pub(crate) use scope::authority;
 pub use subagent::{
-    HarnessNamer, SubagentHarness, SubagentHarnesses, scope_meet, subagent_scope, within_caller,
+    HarnessNamer, RunChoice, SubagentHarness, SubagentHarnesses, scope_meet, subagent_scope,
+    within_caller,
 };
 #[cfg(test)]
 mod tests;
@@ -103,6 +107,10 @@ pub struct HarnessTurn {
     pub record: RunRecord,
     /// The turn's tape, when it was recorded.
     pub tape: Option<String>,
+    /// What the turn did with its tape, recorded or replayed.
+    pub tape_report: Option<TapeReport>,
+    /// What a recorded turn was run with, for a replay with no session ([`super::replay_turn`]).
+    pub setup: Option<TurnSetup>,
     /// The labels the conversation holds after the turn: the reply's (its value's and the main
     /// conversation's), or the main conversation's when the turn raised.
     pub labels: ::ratio::Labels,
@@ -119,6 +127,9 @@ pub(crate) struct HarnessRun {
 /// Told how each turn of a session's harness ended.
 pub trait HarnessWatch: std::fmt::Debug + Send + Sync {
     fn turn(&self, turn: &HarnessTurn);
+
+    /// A model request of the harness is about to carry `text`, which is labelled secret.
+    fn labelled(&self, _text: &str) {}
 }
 
 /// What a harness turn needs of its agent.
@@ -139,7 +150,8 @@ pub(crate) struct AgentSide {
     /// id. An id not in it stays at the run's own endpoint.
     pub(crate) alias_models: BTreeMap<String, crate::ResolvedModel>,
     pub(crate) local: bool,
-    pub(crate) mode: PermissionMode,
+    /// The session's permission mode as it is now (`session.info`).
+    pub(crate) mode: super::ModeNow,
     pub(crate) attended: bool,
     pub(crate) gate: Option<Arc<dyn BudgetGate>>,
     /// The turn's change set, for `turn.changes`.
@@ -181,6 +193,18 @@ pub(crate) struct AgentSide {
     pub(crate) preamble: crate::turn_message::TurnPreamble,
     /// What waits for the next safe point before a model call on the main conversation.
     pub(crate) safe_points: Option<Arc<dyn super::SafePoints>>,
+    /// Whether the session's subagents are answered from recordings (`--subagent-replay`).
+    pub(crate) recorded_subagents: bool,
+    /// The session's memory, for `memory.*`.
+    pub(crate) memory: Option<crate::SessionMemory>,
+    /// The user's secret paths while `ratio.secrets.enabled`.
+    pub(crate) secrecy: Option<Arc<imperium_policy::permissions::Secrecy>>,
+    /// The session's checkpoints, for its root agent's harness.
+    pub(crate) checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+    /// The harness aids' state, as JSON.
+    pub(crate) aid_state: String,
+    /// The messages waiting for the agent's later turns.
+    pub(crate) queued: Option<Arc<crate::queue::Inbox>>,
 }
 
 /// A harness subagent's budget for one turn: its own carve, and the frame of its run.

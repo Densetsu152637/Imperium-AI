@@ -22,6 +22,8 @@ pub struct Search {
 pub const MAX_SEARCH_LIMIT: u32 = 100;
 /// The most of a model card read ([`Hub::card`]).
 pub const MAX_CARD_BYTES: usize = 64 * 1024;
+/// The most of a repository's description read ([`super::Hub::tags`]); a longer one is an error.
+pub(super) const MAX_INFO_BYTES: usize = 1024 * 1024;
 
 /// How search results are ordered, most first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

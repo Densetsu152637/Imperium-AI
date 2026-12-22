@@ -312,6 +312,8 @@ async fn run(log: &DaemonLog) -> anyhow::Result<()> {
     daemon.migrate_memory();
     // Before any session loads plugins: records what is installed so nothing that runs today stops.
     daemon.migrate_plugins();
+    // Before a resumed session can search: stops the search server a killed daemon left running.
+    daemon.sweep_local_search();
     let resumed = daemon.resume_sessions();
     // Temporary environments (made for an MCP agent's task) whose sessions ended while the
     // daemon was down.
@@ -425,6 +427,12 @@ async fn run(log: &DaemonLog) -> anyhow::Result<()> {
         .is_err()
     {
         tracing::warn!("the local speech server did not stop in time");
+    }
+    if tokio::time::timeout(BACKGROUND_STOP_WAIT, daemon.stop_local_search())
+        .await
+        .is_err()
+    {
+        tracing::warn!("the local search server did not stop in time");
     }
     stop.send(true).ok();
     // Open WebSocket connections can hold graceful shutdown; stop waiting after a grace period.

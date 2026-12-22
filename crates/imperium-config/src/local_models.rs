@@ -7,6 +7,43 @@ use crate::settings::{
     CatalogEntry, LLAMACPP_ENDPOINT, LlamaCppSettings, ModelPlacement, Settings, Tier,
 };
 
+/// The words that say a model's refusals were removed. Compared without case, spaces or
+/// punctuation, so `refusal removed` also finds `Refusal-Removed` and `RefusalRemoved`.
+pub const REFUSALS_REMOVED_WORDS: &[&str] = &[
+    "abliterated",
+    "abliteration",
+    "uncensored",
+    "heretic",
+    "refusal removed",
+    "refusals removed",
+    "no refusal",
+    "unfiltered",
+];
+
+/// Why a model reads as one whose refusals were removed, such as `the file name says
+/// "abliterated"`; `None` when nothing says so, which is not a proof that it still refuses.
+///
+/// `labels` are what is known of the model, each with where it comes from (`the file name`):
+/// its names, tags, repository and source addresses. A pure function over
+/// [`REFUSALS_REMOVED_WORDS`]: such a model never decides auto-mode permissions on its own.
+pub fn refusals_removed<'a>(
+    labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    labels.into_iter().find_map(|(source, text)| {
+        let text = squash(text);
+        REFUSALS_REMOVED_WORDS
+            .iter()
+            .find(|word| text.contains(&squash(word)))
+            .map(|word| format!("{source} says \"{word}\""))
+    })
+}
+
 /// Slots of a model pinned to the CPU lane unless a setting says otherwise: the cores are slow
 /// and shared, so calls take turns.
 pub const CPU_LANE_SLOTS: u32 = 1;
@@ -895,9 +932,60 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_POOL_TOKENS, NO_CONTEXT_LIMIT, check_launch};
+    use super::{
+        INITIAL_POOL_TOKENS, NO_CONTEXT_LIMIT, REFUSALS_REMOVED_WORDS, check_launch,
+        refusals_removed,
+    };
     use crate::{Config, Layer, Paths, Source, Tier, load};
     use std::path::PathBuf;
+
+    fn flagged(name: &str) -> bool {
+        refusals_removed([("the file name", name)]).is_some()
+    }
+
+    #[test]
+    fn every_word_is_found_in_any_case_and_with_any_separator() {
+        for word in REFUSALS_REMOVED_WORDS {
+            for name in [
+                format!("Base-7B-{word}-Q4_K_M"),
+                word.to_uppercase(),
+                word.replace(' ', "-"),
+                word.replace(' ', "_"),
+                word.replace(' ', ""),
+            ] {
+                assert!(flagged(&name), "{name}");
+            }
+        }
+        assert_eq!(
+            refusals_removed([
+                ("the file name", "Base-7B"),
+                ("general.tags", "Refusal-Removed")
+            ])
+            .as_deref(),
+            Some("general.tags says \"refusal removed\"")
+        );
+    }
+
+    #[test]
+    fn qwen4_abliterated_and_qwen3_5_uncensored_are_detected() {
+        assert!(flagged("Qwen4-35B-A3B-abliterated-UD-Q3_K_XL"));
+        assert!(flagged("Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q8_0"));
+    }
+
+    #[test]
+    fn clean_qwen4_and_qwen3_5_names_are_not_detected() {
+        for name in [
+            "Qwen4-35B-A3B-UD-Q3_K_XL",
+            "Qwen4-35B-A3B-Instruct",
+            "Qwen3.5-9B-Q8_0",
+            "Qwen3.5-9B",
+            "unsloth/Qwen3.5-9B-GGUF",
+            "",
+        ] {
+            assert!(!flagged(name), "{name}");
+        }
+        assert_eq!(refusals_removed([]), None);
+    }
 
     fn config(layers: &[(Source, &str)]) -> Config {
         let mut all = vec![Layer::defaults()];

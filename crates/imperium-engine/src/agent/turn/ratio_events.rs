@@ -11,16 +11,27 @@ impl Agent {
         text: String,
         attachments: Vec<Attachment>,
     ) -> TurnOutcome {
-        let shown = self.shown.take().unwrap_or(text);
-        self.emit(SessionEvent::TurnStarted {
-            text: shown,
-            attachments,
-        });
         let message = format!(
             "this conversation holds labelled (secret) data an earlier turn read, so it is \
              never sent to the hosted model {}; use a local model for this session",
             self.model.spec
         );
+        self.refuse_turn(text, attachments, message)
+    }
+
+    /// Fails a turn before it starts, with `message` as the reason. Nothing is sent and the
+    /// user's message is not kept.
+    pub(super) fn refuse_turn(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        message: String,
+    ) -> TurnOutcome {
+        let shown = self.shown.take().unwrap_or(text);
+        self.emit(SessionEvent::TurnStarted {
+            text: shown,
+            attachments,
+        });
         self.emit(SessionEvent::TurnFailed {
             message: message.clone(),
         });

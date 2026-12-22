@@ -349,6 +349,8 @@ pub(super) struct Extras {
     pub(super) enforced: Option<Enforced>,
     /// The tool calls the model made, in its order.
     pub(super) tool_calls: Vec<ApiToolCall>,
+    /// The prompt's size as the provider reported it, when the request went out as it was given.
+    pub(super) prompt: Option<u64>,
 }
 
 /// The stream [`super::RatioHost`] gives Ratio: the chat client's stream, run on Imperium's

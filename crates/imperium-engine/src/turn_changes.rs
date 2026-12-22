@@ -121,6 +121,8 @@ struct Activity {
     /// Counts what ran, in order, so a found change set is not reused after another tool ran
     /// and an edit can be told from one a later command may have overwritten.
     generation: u64,
+    /// Calls that could write files, counted since the session started (a new turn keeps it).
+    noted: u64,
     found: Option<(u64, Instant, Found)>,
 }
 
@@ -160,8 +162,24 @@ impl TurnActivity {
         let generation = activity.generation + 1;
         *activity = Activity {
             generation,
+            noted: activity.noted,
             ..Activity::default()
         };
+    }
+
+    /// Whether nothing that could write a file has run in the running turn: no edit that
+    /// succeeded, no command and no provider tool that is not read-only, by any agent.
+    pub(crate) fn wrote_nothing(&self) -> bool {
+        let activity = self.lock();
+        activity.edits.is_empty()
+            && activity.last_command.is_none()
+            && activity.last_provider.is_none()
+    }
+
+    /// Calls that could write files, counted over the session: unchanged between two looks
+    /// means none ran in between, for an agent whose task does not start with the turn.
+    pub(crate) fn noted(&self) -> u64 {
+        self.lock().noted
     }
 
     /// An edit tool has written `path` (resolved).
@@ -172,6 +190,7 @@ impl TurnActivity {
             Source::Edit
         };
         let mut activity = self.lock();
+        activity.noted += 1;
         activity.generation += 1;
         let step = activity.generation;
         let entry = activity.edits.entry(normal(path)).or_insert((source, step));
@@ -184,6 +203,7 @@ impl TurnActivity {
     /// A command is about to run.
     pub(crate) fn note_command(&self) {
         let mut activity = self.lock();
+        activity.noted += 1;
         activity.generation += 1;
         activity.last_command = Some(activity.generation);
     }
@@ -191,6 +211,7 @@ impl TurnActivity {
     /// An MCP or other provider tool that can write is about to run.
     pub(crate) fn note_provider(&self) {
         let mut activity = self.lock();
+        activity.noted += 1;
         activity.generation += 1;
         activity.last_provider = Some(activity.generation);
     }

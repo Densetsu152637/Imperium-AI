@@ -1,4 +1,5 @@
 use super::*;
+use crate::approvals::RespondError;
 
 impl Connection {
     /// The `policy` methods: `None` for a method of another group.
@@ -101,12 +102,7 @@ impl Connection {
                         .state
                         .approvals()
                         .respond_with(params.id, params.approve, params.text)
-                        .map_err(|_| {
-                            ErrorObject::new(
-                                codes::INVALID_PARAMS,
-                                "this request's text cannot be edited; answer it without text",
-                            )
-                        })?;
+                        .map_err(|error| not_taken(params.id, error))?;
                     Ok(ApprovalRespondResult { found })
                 })
             }
@@ -136,4 +132,18 @@ impl Connection {
             _ => return None,
         })
     }
+}
+
+/// The error for an answer to approval `id` that was not taken.
+fn not_taken(id: u64, error: RespondError) -> ErrorObject {
+    let message = match error {
+        RespondError::NoText => {
+            "this request's text cannot be edited; answer it without text".to_string()
+        }
+        RespondError::EarlierRun => format!(
+            "request {id} no longer waits for an answer: it was asked before the background \
+             service was last started; list the approvals again and answer by the new number"
+        ),
+    };
+    ErrorObject::new(codes::INVALID_PARAMS, message)
 }

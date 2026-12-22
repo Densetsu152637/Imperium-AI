@@ -1,4 +1,5 @@
 use super::*;
+use crate::compact::kept;
 
 /// Tool arguments as JSON for hooks, or the raw text when they do not parse.
 /// Switching models and compacting the conversation; see [`compact`](crate::compact).
@@ -32,9 +33,13 @@ impl Agent {
     /// window. Never twice without progress: another attempt waits for two more messages, and
     /// a compaction that did not shrink the conversation stops them for the turn. A failure is
     /// a notice; the turn goes on with the conversation as it is. When it is skipped because the
-    /// system prompt, tools, and carried context alone take most of the trigger, one notice says
-    /// so, once for the agent's lifetime (`compact_skip_noticed`), not once per turn.
+    /// system prompt, tools, and current task alone take most of the trigger, one notice says
+    /// so, once for the agent's lifetime (`compact_skip_noticed`), not once per turn. Right after
+    /// a required reference was loaded it waits for one more call while the conversation is
+    /// within its budget: leaving the reference out again before the write it was loaded for
+    /// would hold that write for good.
     pub(super) async fn compact_near_limit(&mut self, tools: &[(Category, String)]) {
+        let reloaded = self.rules_reloaded.swap(false, Ordering::SeqCst);
         let Some(at) = self.shared.auto_compact_at.filter(|at| *at > 0.0) else {
             return;
         };
@@ -52,25 +57,31 @@ impl Agent {
         };
         let trigger = compact::trigger_tokens(window, at, self.reply_headroom());
         let tokens = self.context_tokens(tools);
-        if tokens < trigger {
+        if tokens < trigger || (reloaded && tokens <= compact::budget(window)) {
+            if reloaded {
+                self.rules_lost = 0;
+            }
             return;
         }
+        let missing = lock(&self.unloaded).len();
         // Old results of repeatable tools are cheaper to give up than the conversation is to
         // summarise: when stubbing them gets the conversation well under the trigger, that is
         // all that happens.
         if self.clear_stale_results(tokens, trigger) {
             return;
         }
-        // What compaction cannot shrink: the system prompt, the tools, and the carried context.
+        // What never gives way: the system prompt, the tools, the current task and the paths of
+        // the files read and changed. Loaded reference text does.
         let fixed = estimate_tokens(&serde_json::to_string(&self.messages[0]).unwrap_or_default())
             + tools
                 .iter()
                 .map(|(_, text)| estimate_tokens(text))
                 .sum::<u64>()
-            + estimate_tokens(&compact::pinned_context(
+            + estimate_tokens(&kept::notes(
                 &self.messages,
                 &self.spans,
                 self.messages.len(),
+                kept::limits(compact::budget(window)),
             ));
         if !compact::worth_compacting(fixed, trigger) {
             // Summarising would not get the conversation under its trigger; ask again later.
@@ -79,8 +90,9 @@ impl Agent {
                 self.compact_skip_noticed = true;
                 self.emit(SessionEvent::Notice {
                     message: "the conversation is near its context limit, but compacting it would \
-                              not help: the system prompt, tools, and carried context alone take \
-                              most of the window"
+                              not help: the system prompt, tools, and current task alone take most \
+                              of the window, which leaves no room for a useful summary; use a \
+                              model with a larger context or start a new session"
                         .into(),
                 });
             }
@@ -95,6 +107,12 @@ impl Agent {
                     // Only a compaction that ran and did not shrink the conversation stops
                     // the attempts for the turn.
                     self.compact_stalled = compaction.after_tokens >= compaction.before_tokens;
+                    if reloaded
+                        && lock(&self.unloaded).len() > missing
+                        && self.shared.enforce == Enforce::RequiredBeforeAction
+                    {
+                        self.rules_lost += 1;
+                    }
                     self.checkpoint();
                 }
             }
@@ -159,7 +177,7 @@ impl Agent {
     /// was demoted to suggested or skipped.
     pub(super) fn fit_manifest(&self, manifest: &mut imperium_workflow::LoadManifest) {
         let window = self.tool_window().unwrap_or(DEFAULT_WINDOW_TOKENS);
-        manifest.fit(context_budget(window));
+        manifest.fit(required_budget(window, manifest.core_tokens));
         if !manifest.skipped.is_empty() || !manifest.demoted.is_empty() {
             self.emit(SessionEvent::Notice {
                 message: manifest_notice(manifest, window),
@@ -418,23 +436,49 @@ impl Agent {
         if before_tokens <= budget && !force && !triggered {
             return Ok(unchanged);
         }
-        // The system prompt and the tools stay whatever happens, with at least a short summary.
-        // Workflow context loaded so far is carried over verbatim, so it is part of the base.
+        // What stays whatever happens: the system prompt, the tools, the user's current task and
+        // the files' paths, and the plan. Loaded reference text gives way before any of it.
+        let limits = kept::limits(budget);
+        let notes_all = kept::notes(&self.messages, &self.spans, self.messages.len(), limits);
         let pinned_all = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
         // The plan is put back after the summary too, so it is part of the base as well.
         let plan_tokens = lock(&self.plan)
             .as_ref()
             .and_then(crate::plan::block)
             .map_or(0, |block| estimate_tokens(&block));
-        let pinned_tokens = estimate_tokens(&pinned_all) + plan_tokens;
-        let base = before.fixed + before.messages[0] + compact::MESSAGE_FORMATTING + pinned_tokens;
-        if base + compact::MIN_SUMMARY_TOKENS > budget {
+        let base = before.fixed
+            + before.messages[0]
+            + compact::MESSAGE_FORMATTING
+            + estimate_tokens(&notes_all)
+            + plan_tokens;
+        // What the workflow requires is kept before every other reference.
+        let required = lock(&self.required).clone();
+        let required_tokens = kept::required_tokens(&pinned_all, &required);
+        let Some(shares) = kept::shares(budget, trigger, base, required_tokens, |room| {
+            kept::fit_references(&pinned_all, room, &required).tokens()
+        }) else {
+            // Without room for a useful summary the agent would go on blind: say so instead.
             return Err(SwitchError::TooLarge {
                 model: target.spec.clone(),
-                needed: before.fixed + before.messages[0] + pinned_tokens,
+                needed: base,
                 budget,
             });
-        }
+        };
+        // A required reference that does not fit now is loaded again before the next write, so
+        // the recent messages leave it room.
+        let carried = kept::fit_references(&pinned_all, shares.references, &required);
+        let again: Vec<String> = carried
+            .dropped_references
+            .iter()
+            .filter(|name| required.contains(name))
+            .cloned()
+            .collect();
+        let shares = shares.leaving_room(
+            budget,
+            base + carried.tokens(),
+            kept::required_tokens(&pinned_all, &again),
+        );
+        let useful = kept::useful_summary(budget);
         let keep_from = if force {
             match compact::recent_turns_start(&self.messages, compact::KEEP_TURNS) {
                 Some(start) => Some(start),
@@ -444,34 +488,28 @@ impl Agent {
         } else {
             None
         };
-        // Aim well under the budget so the conversation can go on; a third of that room goes
-        // to the summary and the rest to the most recent messages.
-        let mut aim = budget * compact::TARGET_PERCENT / 100;
-        if let Some(trigger) = trigger {
-            // Well under the trigger, or the next call would trigger it again.
-            aim = aim.min(trigger * compact::BELOW_TRIGGER_PERCENT / 100);
-        }
-        let free = aim.saturating_sub(base);
-        let allowance = (free / 3).clamp(compact::MIN_SUMMARY_TOKENS, compact::MAX_SUMMARY_TOKENS);
+        let allowance = shares.summary;
         // The tools looked up so far, as names, for the model to search again.
         let loaded = self.loaded_tools_block();
-        let mut cut = compact::choose_cut(
-            &self.messages,
-            &before,
-            free.saturating_sub(allowance),
-            keep_from,
-        );
+        let mut cut = compact::choose_cut(&self.messages, &before, shares.recent, keep_from);
         self.emit(SessionEvent::CompactionStarted {
             model: target.spec.clone(),
         });
         let (mut summary, mut summary_model) = self.summarise(target, cut, allowance).await?;
         for _ in 0..compact::MAX_ATTEMPTS {
             // The summary is written from the conversation's material: it may not pose as a
-            // scope's summary, stub or index either.
-            let block = compact::summary_block(&self.defang_incoming(summary.clone()), &loaded);
-            let pinned = compact::pinned_context(&self.messages, &self.spans, cut);
+            // scope's summary, stub or index, nor as the user's task that follows it.
+            let notes = kept::notes(&self.messages, &self.spans, cut, limits);
+            let after_summary = kept::join(&[&notes, &loaded]);
+            let written = kept::defang(&self.defang_incoming(summary.clone()));
+            let block = compact::summary_block(&written, &after_summary);
+            let references = kept::fit_references(
+                &compact::pinned_context(&self.messages, &self.spans, cut),
+                shares.references,
+                &required,
+            );
             let (mut messages, mut spans) =
-                compact::rebuild(&self.messages, &self.spans, cut, &block, &pinned);
+                compact::rebuild(&self.messages, &self.spans, cut, &block, &references.text);
             if self.can_delegate {
                 reattach_state(&mut messages, &mut spans, &self.state);
             }
@@ -503,8 +541,10 @@ impl Agent {
                     context_window: Some(window),
                     method: after.method,
                     summary_model: summary_model.clone(),
-                    kept_context: true,
+                    // A resumed session may load a skill again that was left out.
+                    kept_context: !references.dropped_skill,
                 });
+                self.give_up(&references);
                 return Ok(ContextFit {
                     tokens: after_tokens,
                     context_window: Some(window),
@@ -526,16 +566,17 @@ impl Agent {
             };
             let summary_tokens = after.messages[1]
                 .saturating_sub(host)
-                .saturating_sub(estimate_tokens(&pinned));
+                .saturating_sub(references.tokens())
+                .saturating_sub(estimate_tokens(&after_summary));
             let others = after_tokens.saturating_sub(summary_tokens);
-            if others + compact::MIN_SUMMARY_TOKENS <= budget {
+            if others + useful <= budget {
                 // A shorter summary is enough.
                 summary = compact::shorten(&summary, budget - others, summary_tokens);
                 continue;
             }
             // Keep fewer recent messages, summarising the ones no longer kept.
             let tail: u64 = before.messages[cut..].iter().sum();
-            let excess = others + compact::MIN_SUMMARY_TOKENS - budget;
+            let excess = others + useful - budget;
             let next = compact::choose_cut(
                 &self.messages,
                 &before,
@@ -740,7 +781,7 @@ fn reported_after_trim(reported: Option<(usize, u64)>, freed: u64) -> Option<(us
 /// The most tokens a local model may write for one summary: the longest summary asked for
 /// ([`compact::MAX_SUMMARY_TOKENS`]) and as much again, for a model that thinks although it was
 /// asked not to.
-const MAX_LOCAL_SUMMARY_REPLY: u32 = 4_096;
+pub(crate) const MAX_LOCAL_SUMMARY_REPLY: u32 = 4_096;
 
 /// Share of the model's window, in percent, that required workflow context may take; the rest
 /// of what the workflow names is suggested.
@@ -750,6 +791,13 @@ const CONTEXT_SHARE_PERCENT: u64 = 25;
 /// window ([`CONTEXT_SHARE_PERCENT`]).
 fn context_budget(window: u64) -> u32 {
     u32::try_from(window * CONTEXT_SHARE_PERCENT / 100).unwrap_or(u32::MAX)
+}
+
+/// [`context_budget`], raised to the short core of rules (`core` tokens, 0 without one) where
+/// that share is smaller, so the safety rules are never what a small window gives up. (A window
+/// the core would take more than half of starts no turn.)
+fn required_budget(window: u64, core: u32) -> u32 {
+    context_budget(window).max(core)
 }
 
 /// The notice for a manifest that was cut to fit, or had stale entries left out.
@@ -782,6 +830,14 @@ mod trim_tests {
         );
         assert_eq!(reported_after_trim(Some((12, 1_000)), 2_500), Some((12, 0)));
         assert_eq!(reported_after_trim(None, 2_500), None);
+    }
+
+    #[test]
+    fn a_small_window_still_requires_the_whole_core() {
+        assert_eq!(super::required_budget(43_008, 4_000), 10_752);
+        assert_eq!(super::required_budget(12_000, 4_000), 4_000);
+        // Without a core nothing changes.
+        assert_eq!(super::required_budget(12_000, 0), 3_000);
     }
 
     #[test]

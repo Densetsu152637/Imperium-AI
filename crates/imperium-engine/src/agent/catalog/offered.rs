@@ -26,6 +26,19 @@ pub(in crate::agent) const LOADER_SENTENCE: &str = "Tools that are not in your t
 /// A loader costs more than it saves when fewer tools than this are deferred.
 pub(super) const MIN_DEFERRED: usize = 3;
 
+/// The largest context, in tokens, that counts as small. The full tool list takes about 10,700
+/// tokens in a session with the usual integrations, the system prompt about 3,000 and the
+/// workflow's loaded references up to 10,000. A compaction aims at about half the window, so at
+/// this size it still leaves about 9,700 tokens for the task, a summary and the recent messages;
+/// at 43,000 it leaves none.
+pub(in crate::agent) const SMALL_CONTEXT_TOKENS: u64 = 65_536;
+
+/// Whether a context window of `window` tokens is small: tools are then loaded on demand with
+/// `harness.tool_loading = "auto"`. A window nobody knows counts as small, the safe side.
+pub(in crate::agent) fn is_small_context(window: Option<u64>) -> bool {
+    window.is_none_or(|window| window <= SMALL_CONTEXT_TOKENS)
+}
+
 /// Whether the tool is offered directly while loading is on.
 pub(in crate::agent) fn is_core(name: &str) -> bool {
     CORE_TOOLS.contains(&name)

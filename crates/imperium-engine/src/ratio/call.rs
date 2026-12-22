@@ -596,9 +596,11 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
             *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
             continue;
         }
+        let ended = state.keep_answer(ended);
         // A chat answer with neither text nor a tool call is asked for once more, where the
         // turn's limits leave room for it; nothing of it reached the program. One cut at its
-        // length limit has its own resend.
+        // length limit has its own resend, and thinking that was ended has its own second try
+        // (`CallState::go_on`).
         if let Ended::Done(Ok(sent)) = &ended
             && let Some(ask) = &req.ask_again
             && !counts.delivered()
@@ -612,6 +614,7 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
                 if let Some(taken) = ask.take(&req) {
                     second = Some(taken);
                     add_usage(&mut spent, &used);
+                    *lock(&req.extras) = Extras::default();
                     continue;
                 }
             }
@@ -619,7 +622,6 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
                 message: crate::turn_message::NO_ANSWER_NOTICE.to_string(),
             });
         }
-        let ended = state.keep_answer(ended);
         break settle(ended, charged, &req, &counts, &tx, &state);
     };
     // The program's own budget pays for every attempt that went on.
@@ -691,6 +693,9 @@ fn settle_reply(
         extras.tokens = sent.logprobs;
         extras.enforced = sent.enforced;
         extras.tool_calls.clone_from(&sent.completion.tool_calls);
+        extras.prompt = (sent.completion.usage)
+            .filter(|_| state.messages.is_none())
+            .map(|usage| usage.prompt_tokens);
     }
     let completion = sent.completion;
     // A client that does not stream gives the whole reply at the end. So does an attempt made

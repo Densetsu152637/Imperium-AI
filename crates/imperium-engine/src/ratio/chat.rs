@@ -1,6 +1,7 @@
 //! A `model.chat`: the conversation's request, its stream collected into a reply.
 
 use super::call::AskAgain;
+use super::conv::Snapshot;
 use super::requests::options_of;
 use super::thinking::caps_itself;
 use super::*;
@@ -42,6 +43,8 @@ pub(super) struct Collected {
     pub(super) tokens: Option<Vec<TokenLogprob>>,
     pub(super) enforced: Option<Enforced>,
     pub(super) tool_calls: Vec<imperium_api::ToolCall>,
+    /// The size of the prompt as the provider reported it for the last attempt.
+    pub(super) prompt: Option<u64>,
 }
 
 /// The checks Ratio makes of a reply's tool calls (`HOST_API_VERSION` 5), made before the reply
@@ -153,6 +156,7 @@ pub(super) async fn collect(
                     end,
                     tokens: extras.tokens.clone(),
                     enforced: extras.enforced,
+                    prompt: extras.prompt,
                     // Repaired as the native loop repairs them, before the conversation, the
                     // program or a dispatch reads them.
                     tool_calls: extras
@@ -171,37 +175,165 @@ pub(super) async fn collect(
 /// A chat call that passed its checks and is ready to run.
 pub(super) struct ChatCall {
     pub(super) host: Arc<RatioHost>,
-    pub(super) stream: models::HostStream,
+    pub(super) frame: FrameCtx,
+    pub(super) cx: EffectCtx,
+    pub(super) entry: ModelEntry,
+    /// The conversation as the call found it.
+    pub(super) snapshot: Snapshot,
+    pub(super) tools: Vec<imperium_api::ToolSpec>,
+    pub(super) max_tokens: Option<u64>,
+    pub(super) seam: RequestSeam,
     pub(super) owner: String,
     pub(super) conv: i64,
     pub(super) labels: Labels,
     pub(super) main: bool,
-    pub(super) remote: bool,
-    /// Whether the model runs on this machine, and the tools it was offered: what decides
-    /// whether a call it wrote as text is read.
-    local: bool,
-    offered: Vec<String>,
+    /// Whether `max_tokens` is the program's own, not the model's limit Ratio filled in.
+    pub(super) own_cap: bool,
+    /// How the call may think.
+    pub(super) thinking: super::thinking::Thinking,
 }
 
 impl ChatCall {
-    /// Reads the reply to its end; the caller appends it once it is delivered.
-    pub(super) async fn run(mut self) -> Result<Collected, HostError> {
+    /// Sends the conversation, fitted to the model's window, and reads the reply to its end; the
+    /// caller appends it once it is delivered.
+    pub(super) async fn run(self) -> Result<Collected, HostError> {
+        let (messages, spans) = fit::fitted(&self).await?.into_request();
+        let estimated = fit::request_tokens(&messages, &self.tools);
+        let context = self
+            .host
+            .context_accounting
+            .as_ref()
+            .map(|accounting| accounting.request(&messages, &self.tools, spans));
+        let route = crate::runtime::Route {
+            main: self.main,
+            conv: (!self.main).then_some(self.conv),
+        };
+        // Whether a call the model wrote as text is read depends on the tools it was offered.
+        let offered: Vec<String> = self.tools.iter().map(|tool| tool.name.clone()).collect();
+        let request = StreamRequest {
+            max_tokens: self.max_tokens,
+            own_cap: self.own_cap,
+            thinking: self.thinking,
+            seam: self.seam.clone(),
+            route,
+            context,
+            ask_again: Some(AskAgain {
+                turn: Arc::clone(&self.host.requests),
+                max_steps: self.host.info.max_steps,
+                gate: self.host.gate.clone(),
+                ledgers: self.frame.ledgers.clone(),
+                node: self.frame.node,
+            }),
+            ..self.request(messages, self.tools.clone())
+        };
+        // The turn may have ended while a summary was written (the user's plain No, a stop).
+        self.still_wanted()?;
+        self.host.requests.count();
+        let mut stream = self
+            .host
+            .start_stream(&self.frame, self.cx.clone(), request, self.main);
         let sink = self.main.then(|| self.host.text.clone()).flatten();
-        let mut got = collect(&mut self.stream, sink.as_ref()).await?;
+        let mut got = collect(&mut stream, sink.as_ref()).await?;
         if got.end.finish == ::ratio::host::Finish::Cancelled {
             // A cancelled call adds nothing to the conversation.
-            return Err(HostError::Cancelled(if self.remote {
-                ::ratio::host::CancelOutcome::Abandoned
-            } else {
-                ::ratio::host::CancelOutcome::Aborted
-            }));
+            return Err(self.cancelled());
         }
-        got.read_text_calls(self.local, &self.offered);
+        // The reply's usage adds up every attempt, so the prompt's own size is read.
+        if let Some(reported) = got.prompt {
+            self.host
+                .fits
+                .observe(&self.entry.spec, estimated, reported);
+        }
+        got.read_text_calls(self.entry.model.local, &offered);
         if self.main {
             let answer = got.tool_calls.is_empty() && !got.text.trim().is_empty();
             self.host.answered.store(answer, Ordering::SeqCst);
         }
+        self.host.fits.settle(self.conv, &mut got.end.usage);
         Ok(got)
+    }
+
+    /// A request of `messages` to the call's model with nothing set beyond what every one has.
+    fn request(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<imperium_api::ToolSpec>,
+    ) -> StreamRequest {
+        StreamRequest {
+            entry: self.entry.clone(),
+            max_tokens: None,
+            own_cap: false,
+            thinking: super::thinking::Thinking::default(),
+            input_estimate: input_estimate(&messages, &tools),
+            labels: self.labels,
+            usage: self.host.usage.clone(),
+            seam: RequestSeam::default(),
+            raw: None,
+            extras: Arc::default(),
+            observe: None,
+            prompt_tokens: self
+                .entry
+                .model
+                .local
+                .then(|| prompt_tokens(&messages, &tools)),
+            route: crate::runtime::Route::default(),
+            context: None,
+            ask_again: None,
+            messages,
+            tools,
+        }
+    }
+
+    /// Starts the model's summary of older messages, asked for by `messages`. A local model writes
+    /// it without thinking first and under a cap, as a compaction between turns has it.
+    pub(super) fn start_summary(&self, messages: Vec<ChatMessage>) -> models::HostStream {
+        let mut request = self.request(messages, Vec::new());
+        let model = &self.entry.model;
+        if model.local {
+            request.max_tokens = Some(u64::from(crate::agent::MAX_LOCAL_SUMMARY_REPLY));
+            request.own_cap = true;
+            request.thinking.off = true;
+            let reasons = self.entry.calls.runtime.reasons(model);
+            request.thinking.effort = reasons.then_some(imperium_api::Effort::Low);
+        }
+        self.host
+            .start_stream(&self.frame, self.cx.clone(), request, self.main)
+    }
+
+    /// An error once the call was cancelled: nothing more is sent for it.
+    fn still_wanted(&self) -> Result<(), HostError> {
+        if self.cx.cancel.is_cancelled() {
+            return Err(self.cancelled());
+        }
+        Ok(())
+    }
+
+    /// Asks the session's budgets whether the call's model may be called now, for a call that is
+    /// still wanted.
+    pub(super) fn admit(&self) -> Result<(), HostError> {
+        self.still_wanted()?;
+        self.host.admit(&self.frame, &self.entry)
+    }
+
+    /// How a cancelled call to the model ends.
+    pub(super) fn cancelled(&self) -> HostError {
+        HostError::Cancelled(if self.entry.location == Location::Local {
+            ::ratio::host::CancelOutcome::Aborted
+        } else {
+            ::ratio::host::CancelOutcome::Abandoned
+        })
+    }
+
+    /// Tells the session something about the call as it runs.
+    pub(super) fn notice(&self, message: String) {
+        (self.entry.calls.emit)(imperium_protocol::session::SessionEvent::Notice { message });
+    }
+
+    /// Tells the watch the text a request carries in place of messages labelled secret.
+    pub(super) fn tell_secret(&self, text: &str, labels: Labels) {
+        if let Some(watch) = self.host.watch.as_ref().filter(|_| !labels.is_empty()) {
+            watch.labelled(text);
+        }
     }
 }
 
@@ -226,25 +358,26 @@ fn chat_labels(
     Ok(labels)
 }
 
-/// The messages a `model.chat` sends for the conversation's `view` (its system message first),
-/// and Imperium's estimate of the request's input with the offered `tools`.
-fn request_messages(view: &ConvView, tools: &[imperium_api::ToolSpec]) -> (Vec<ChatMessage>, u64) {
-    let mut messages = Vec::with_capacity(view.messages.len() + 1);
-    if !view.system.is_empty() {
-        messages.push(ChatMessage::System {
-            content: view.system.clone(),
-        });
-    }
-    messages.extend(view.messages.iter().map(chat_message));
-    let input_estimate = messages
+/// Imperium's estimate of a request's input, for the usage of a reply that reports none.
+fn input_estimate(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) -> u64 {
+    let messages: u64 = messages
         .iter()
         .map(|m| estimate_tokens(&m.to_wire().to_string()))
-        .sum::<u64>()
-        + tools
-            .iter()
-            .map(|t| estimate_tokens(&t.to_wire().to_string()))
-            .sum::<u64>();
-    (messages, input_estimate)
+        .sum();
+    let tools: u64 = tools
+        .iter()
+        .map(|t| estimate_tokens(&t.to_wire().to_string()))
+        .sum();
+    messages + tools
+}
+
+/// The tokens a local model's slot reserves for a request.
+fn prompt_tokens(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) -> u32 {
+    let tools: Vec<String> = tools.iter().map(|t| t.to_wire().to_string()).collect();
+    crate::runtime::whole(crate::runtime::prompt_tokens(
+        messages,
+        tools.iter().map(String::as_str),
+    ))
 }
 
 impl RatioHost {
@@ -260,7 +393,7 @@ impl RatioHost {
         self.convs.current(&frame.path, context)
     }
 
-    /// The checks of a `model.chat` and the start of its request.
+    /// The checks of a `model.chat`, and what its request is made from.
     pub(super) fn begin_chat(
         self: &Arc<Self>,
         frame: &FrameCtx,
@@ -294,10 +427,10 @@ impl RatioHost {
         let name = self.chat_model_name(frame, req)?;
         let entry = self.model(&name)?.clone();
         entry.refuse_unavailable()?;
-        let (view, spans) = self.convs.view_with_spans(&owner, id)?;
+        let snapshot = self.convs.snapshot(&owner, id)?;
         self.refuse_pending(id)?;
         let tools = self.offered_specs(frame, req.tools.as_ref());
-        let labels = chat_labels(&view, req, &entry, &name)?;
+        let labels = chat_labels(&snapshot.view, req, &entry, &name)?;
         let opts = options_of(&req.options);
         let (seam, sampling_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
         self.admit(frame, &entry)?;
@@ -308,77 +441,28 @@ impl RatioHost {
         }
         // The safe point only once every check passed: a refused call takes nothing in. What
         // it takes in is unlabelled, so the labels checked above still hold.
-        let (view, spans) = if main {
+        let snapshot = if main {
             self.take_safe_point();
-            self.convs.view_with_spans(&owner, id)?
+            self.convs.snapshot(&owner, id)?
         } else {
-            (view, spans)
+            snapshot
         };
-        let (messages, input_estimate) = request_messages(&view, &tools);
-        let context = self
-            .context_accounting
-            .as_ref()
-            .map(|accounting| accounting.request(&messages, &tools, spans));
-        let remote = entry.location != Location::Local;
-        let local = entry.model.local;
-        let offered: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
-        let prompt_tokens = entry.model.local.then(|| {
-            crate::runtime::whole(crate::runtime::prompt_tokens(
-                &messages,
-                tools
-                    .iter()
-                    .map(|t| t.to_wire().to_string())
-                    .collect::<Vec<_>>()
-                    .iter()
-                    .map(String::as_str),
-            ))
-        });
-        let route = crate::runtime::Route {
-            main,
-            conv: (!main).then_some(id),
-        };
-        self.requests.count();
-        let ask_again = Some(AskAgain {
-            turn: Arc::clone(&self.requests),
-            max_steps: self.info.max_steps,
-            gate: self.gate.clone(),
-            ledgers: frame.ledgers.clone(),
-            node: frame.node,
-        });
-        let stream = self.start_stream(
-            frame,
-            cx,
-            StreamRequest {
-                entry,
-                messages,
-                tools,
-                max_tokens: req.max_tokens,
-                own_cap,
-                thinking,
-                input_estimate,
-                labels,
-                usage: self.usage.clone(),
-                seam,
-                raw: None,
-                extras: Arc::default(),
-                observe: None,
-                prompt_tokens,
-                route,
-                context,
-                ask_again,
-            },
-            main,
-        );
+        self.tell_labelled(&snapshot.view);
         Ok(ChatCall {
             host: Arc::clone(self),
-            stream,
+            frame: frame.clone(),
+            cx,
+            entry,
+            snapshot,
+            tools,
+            max_tokens: req.max_tokens,
+            seam,
             owner,
             conv: id,
             labels,
             main,
-            remote,
-            local,
-            offered,
+            own_cap,
+            thinking,
         })
     }
 

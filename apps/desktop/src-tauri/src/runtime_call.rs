@@ -6,6 +6,9 @@
 //!   upgrade of the user's own (`runtime.install`, `runtime.update`, `runtime.set_server`,
 //!   `runtime.update_external`); the panel shows what will be downloaded (source, size and
 //!   SHA-256 digests) before it calls;
+//! - Settings → Web and browser's local search (`local_search.install`, `local_search.update`,
+//!   `local_search.use`, `local_search.remove`); the card shows what will be downloaded and sends
+//!   the commit it showed;
 //! - the model dialog's save of a local model's `extra_args` (`models.set_config`), a command-line
 //!   tail the daemon starts a model server with;
 //! - Settings → API (`api.set`, `api.token`), which turns the OpenAI-compatible API on, chooses
@@ -64,11 +67,15 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 77] = [
+const METHODS: [&str; 83] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
     "runtime.update_external",
+    "local_search.install",
+    "local_search.update",
+    "local_search.use",
+    "local_search.remove",
     "models.set_config",
     "api.set",
     "api.token",
@@ -136,6 +143,8 @@ const METHODS: [&str; 77] = [
     "models.download",
     "models.test",
     "models.bench",
+    "models.tune",
+    "models.tune_cancel",
     "models.unload",
     "initiative.review",
     "session.attach",
@@ -490,6 +499,10 @@ mod tests {
             "runtime.install",
             "runtime.update",
             "runtime.set_server",
+            "local_search.install",
+            "local_search.update",
+            "local_search.use",
+            "local_search.remove",
             "api.set",
             "api.token",
             "mcp.save",
@@ -533,7 +546,9 @@ mod tests {
             "extensions.plugin_dirs",
             "mcp.servers",
             "hooks",
+            "web",
             "web.search",
+            "web.local.engines",
             "browser.cookies",
             "models.local.enabled",
             "daemon.port",
@@ -558,6 +573,7 @@ mod tests {
         }
         for method in [
             "runtime.status",
+            "local_search.status",
             "config.set",
             "models.hf_search",
             "plugins.approve",

@@ -4,16 +4,50 @@
 //! and `meta.setting`; stage 3 adds `tools.refuse`, `session.info`, `session.plan` and
 //! `context.pending`. Any other built-in is `Unsupported`, naming it. Tool calls are not
 //! operations: they reach `call_tool` (`gate.rs`).
+//!
+//! Stage 7 adds `memory.*` and `session.*`. A built-in that is one of the agent's tools runs as
+//! that tool; one that reads memory or acts on the session's files is decided under its tool's or
+//! pseudo-tool's name and run here ([`HostTool`](super::HostTool)). Ratio gives a host no way to
+//! build an enum value, so a memory's `scope`, `kind` and `confidence` are their names as text.
+//!
+//! **Private memories.** While `ratio.secrets` is on, what is read from an entry the user marked
+//! private is labelled ([`PRIVATE_MEMORY`]), and the session's record of the call does not hold
+//! it. The entry is in no index and no recalled block, and a tool call that would read it as
+//! plain text is refused: early in `gate.rs`, and by the agent's memory tools themselves for the
+//! calls of a program or a subagent.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ::ratio::frame::FrameCtx;
-use ::ratio::host::{HostError, Operation, SinkRule, operation_rule};
+use ::ratio::frame::{FrameCtx, Mode};
+use ::ratio::host::{
+    DeniedBy, EffectCtx, HostError, HostFuture, Operation, SinkRule, operation_rule,
+};
 use ::ratio::{Labels, Value};
 use imperium_api::framing::ratio::frame_data;
+use imperium_memory::{Entry, Scope as MemoryScope, environment};
+use serde_json::json;
 
-use super::{ConvMessage, MAIN_CONVERSATION, ModelEntry, RatioHost};
+use super::{HostToolKind, MAIN_CONVERSATION, ModelEntry, RatioHost, ready};
+use crate::{CheckpointError, SessionMemory, TurnCheckpoints};
+
+/// The label source of a memory the user marked private.
+pub(super) const PRIVATE_MEMORY: Labels = Labels::source(1);
+
+/// The label source of an answer the program asked for as a secret (`session.ask`).
+const SECRET_ANSWER: Labels = Labels::source(2);
+
+/// The most hits a memory search answers with.
+const MAX_HITS: usize = 50;
+
+/// The most characters of a memory's body a hit carries.
+const SNIPPET_CHARS: usize = 240;
+
+/// The most characters of a checkpoint's label or a branch's title.
+const MAX_LABEL_CHARS: usize = 200;
+
+/// What a checkpoint's handle starts with, before its number.
+const CHECKPOINT: &str = "checkpoint:";
 
 /// The longest a `meta.setting` value may be (Ratio chapter 06): a longer one is refused when
 /// it is read.
@@ -40,6 +74,38 @@ fn labelled(op: &Operation) -> bool {
     op.secret || op.args.iter().any(|(_, v)| !v.scan().is_empty())
 }
 
+/// Refuses an operation that would take a labelled value to a sink, whatever Ratio's own guard
+/// did.
+///
+/// # Errors
+///
+/// `Denied { by: secrecy }`.
+pub(super) fn refuse_secret(op: &Operation) -> Result<(), HostError> {
+    if labelled(op) && operation_rule(&op.builtin) == SinkRule::Refuse {
+        return Err(HostError::secrecy(format!(
+            "Imperium refuses a secret to `{}`",
+            op.builtin
+        )));
+    }
+    Ok(())
+}
+
+/// An error's message, for the session's record of the call.
+pub(super) fn message_of(error: &HostError) -> String {
+    match error {
+        HostError::Denied { message, .. }
+        | HostError::Timeout { message }
+        | HostError::NotFound { message }
+        | HostError::Unsupported { message }
+        | HostError::Invalid { message }
+        | HostError::RateLimited { message } => message.clone(),
+        HostError::ToolFailed { message, .. } | HostError::ModelFailed { message } => {
+            message.value.clone()
+        }
+        HostError::Cancelled(_) => "the call was cancelled".to_owned(),
+    }
+}
+
 /// A message of the main conversation, as stage 1 keeps it (append-only; the engine owns
 /// conversations with handles, forks and digests from stage 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +121,10 @@ pub struct RunRecord {
     pub metrics: Vec<(String, f64, BTreeMap<String, String>)>,
     /// `eval.label`: key and value (a later value for a key replaces the earlier one).
     pub labels: BTreeMap<String, String>,
+    /// `eval.score`: name, value from 0 to 1 and the reason, when the program gave one.
+    pub scores: Vec<(String, f64, Option<String>)>,
+    /// `eval.expect`: name and whether it held.
+    pub expectations: Vec<(String, bool)>,
 }
 
 /// A plan step's status by its name in Ratio's `StepStatus`.
@@ -69,17 +139,11 @@ fn step_status(status: &imperium_protocol::session::StepStatus) -> &'static str 
     }
 }
 
-/// The most metrics one turn records.
+/// The most metrics, and the most scores and expectations, one turn records.
 const MAX_METRICS: usize = 10_000;
 
 impl RatioHost {
     pub(super) fn answer(&self, frame: &FrameCtx, op: &Operation) -> Result<Value, HostError> {
-        if labelled(op) && operation_rule(&op.builtin) == SinkRule::Refuse {
-            return Err(HostError::secrecy(format!(
-                "Imperium refuses a secret to `{}`",
-                op.builtin
-            )));
-        }
         match &*op.builtin {
             "context.main" => Ok(Value::int(MAIN_CONVERSATION)),
             "context.current" => Ok(Value::int(self.current_conversation(frame)?.0 as i64)),
@@ -127,7 +191,8 @@ impl RatioHost {
                 let id = self.main_arg(op)?;
                 let turn = arg(op, "turn").ok_or_else(|| invalid("`turn` is missing"))?;
                 self.once_per_turn(op)?;
-                let (text, spans) = self.preamble.message(turn_text(turn));
+                let (message, data) = turn_parts(turn);
+                let (text, spans) = self.preamble.message_with_data(message, &data);
                 self.convs.append_turn_message(text, turn.scan(), spans)?;
                 self.note_labelled(id);
                 debug_assert_eq!(id, MAIN_CONVERSATION);
@@ -166,15 +231,14 @@ impl RatioHost {
             "context.notice" => {
                 let id = self.conv_arg(op)?;
                 let owner = self.owner_of(frame, id);
-                let mut text = text_arg(op, "text").unwrap_or_default();
+                let text = text_arg(op, "text").unwrap_or_default();
                 let data = arg(op, "data").filter(|d| !d.is_none());
-                if let Some(data) = data.and_then(Value::as_text) {
-                    text.push_str("\n\n");
-                    text.push_str(&frame_data("notice", data));
-                }
+                let framed = data
+                    .and_then(Value::as_text)
+                    .map(|data| frame_data("notice", data));
                 let labels = data.map_or(Labels::NONE, Value::scan);
                 self.convs
-                    .append(&owner, id, ConvMessage::new("user", text, labels))?;
+                    .append_notice(&owner, id, text, framed.as_deref(), labels)?;
                 self.note_labelled(id);
                 Ok(Value::unit())
             }
@@ -286,6 +350,29 @@ impl RatioHost {
                     record.metrics.push((name, value, tags));
                 }
                 Ok(Value::unit())
+            }
+            "eval.score" => {
+                let name = text_arg(op, "name").unwrap_or_default();
+                let value = arg(op, "value")
+                    .and_then(|v| v.as_float().or_else(|| v.as_int().map(|i| i as f64)))
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .ok_or_else(|| invalid("a score is a number from 0 to 1"))?;
+                let mut record = self.record();
+                if record.scores.len() < MAX_METRICS {
+                    record.scores.push((name, value, text_arg(op, "reason")));
+                }
+                Ok(Value::unit())
+            }
+            "eval.expect" => {
+                let held = arg(op, "cond")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| invalid("`cond` is missing"))?;
+                let mut record = self.record();
+                if record.expectations.len() < MAX_METRICS {
+                    let name = text_arg(op, "name").unwrap_or_default();
+                    record.expectations.push((name, held));
+                }
+                Ok(Value::bool(held))
             }
             // A tool the agent has (or the turn's change set, when the session has one) that
             // the frame's scope, as Imperium recorded it, allows. A call to it may still be
@@ -417,10 +504,7 @@ impl RatioHost {
             Value::list(items.iter().map(|t| Value::text(t)).collect())
                 .map_err(|fault| invalid(&format!("`session.info`: {fault:?}")))
         };
-        let mode = self
-            .frames
-            .scope_of(&frame.path)
-            .map_or(self.scope.mode, |s| s.mode);
+        let mode = self.frame_mode(frame);
         Value::record(vec![
             ("id", Value::text(&info.id)),
             ("title", Value::text(&info.title)),
@@ -504,23 +588,943 @@ impl RatioHost {
     }
 }
 
+/// `memory.*`.
+impl RatioHost {
+    /// What holds for the frame's next call: the session's mode now, within the frame's own
+    /// limit. An unknown mode name falls to the strictest.
+    fn frame_mode(&self, frame: &FrameCtx) -> Mode {
+        let limit = self
+            .frames
+            .scope_of(&frame.path)
+            .map_or(self.scope.mode, |s| s.mode);
+        self.mode.as_ref().map_or(limit, |now| {
+            Mode::named(now().as_str())
+                .unwrap_or(Mode::Plan)
+                .meet(limit)
+        })
+    }
+
+    pub(super) fn memory_operation(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        match &*op.builtin {
+            "memory.links" => return ready(links(op)),
+            "memory.used" => return ready(texts(&super::lock(&self.memories_used))),
+            "memory.search_sessions" => {
+                return ready(Err(HostError::unsupported(
+                    "`memory.search_sessions`: the search answers with text, not records; call it \
+                     through `tools.call_tool(\"search_sessions\", arguments)`",
+                )));
+            }
+            _ => {}
+        }
+        let Some(memory) = self.memory.clone() else {
+            return ready(Err(HostError::unsupported(format!(
+                "`{}`: this session has no memory (`memory.enabled`)",
+                op.builtin
+            ))));
+        };
+        match &*op.builtin {
+            "memory.search" => self.search_memory(frame, cx, memory, op, false),
+            "memory.recall" => self.search_memory(frame, cx, memory, op, true),
+            "memory.read" => self.read_memory(frame, cx, memory, op),
+            "memory.remember" => {
+                let entry = arg(op, "entry").map(|entry| self.json_of(entry));
+                let arguments = memory_arguments(&entry.unwrap_or_default());
+                // What the tool refuses is the entry's own fault: a limit, a name, a secret.
+                self.memory_write(frame, cx, "memory_remember", arguments, |message| {
+                    HostError::Invalid { message }
+                })
+            }
+            "memory.edit" => self.change_memory(frame, cx, &memory, op, "memory_edit"),
+            "memory.forget" => self.change_memory(frame, cx, &memory, op, "memory_forget"),
+            "memory.propose" => ready(self.propose_memory(op)),
+            "memory.index" => ready(self.memory_index(&memory, op)),
+            "memory.environment" => ready(match &memory.environment {
+                Some(environment) => {
+                    Ok(Value::text(&environment::for_context(&environment.read())))
+                }
+                None => Err(not_found("this session is not in an environment")),
+            }),
+            other => ready(Err(HostError::unsupported(format!(
+                "`{other}` is not answered by RatioHost yet"
+            )))),
+        }
+    }
+
+    /// A value as JSON, enum values by their names.
+    fn json_of(&self, value: &Value) -> serde_json::Value {
+        let prepared = super::lock(&self.prepared).clone();
+        match prepared {
+            Some(prepared) => {
+                serde_json::from_str(&::ratio::interp::to_json_text(&prepared, value))
+                    .unwrap_or_default()
+            }
+            None => value.as_text().map(Into::into).unwrap_or_default(),
+        }
+    }
+
+    /// An optional enum or text argument by its name.
+    fn name_arg(&self, op: &Operation, name: &str) -> Option<String> {
+        arg(op, name)
+            .filter(|v| !v.is_none())
+            .and_then(|v| self.json_of(v).as_str().map(str::to_owned))
+    }
+
+    fn scope_arg(&self, op: &Operation) -> Result<Option<MemoryScope>, HostError> {
+        self.name_arg(op, "scope")
+            .map(|name| {
+                MemoryScope::parse(&name)
+                    .ok_or_else(|| invalid(&format!("no memory scope `{name}`")))
+            })
+            .transpose()
+    }
+
+    /// The label of what is read from `entry`.
+    fn memory_label(&self, entry: &Entry) -> Labels {
+        if entry.private && self.secrecy.is_some() {
+            PRIVATE_MEMORY
+        } else {
+            Labels::NONE
+        }
+    }
+
+    /// `memory.search` and `memory.recall`, decided as `memory_search`.
+    fn search_memory(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        memory: SessionMemory,
+        op: &Operation,
+        recall: bool,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let (query, most) = if recall { ("text", 5) } else { ("query", 8) };
+        let query = text_arg(op, query).unwrap_or_default();
+        let limit = arg(op, "limit").and_then(Value::as_int).unwrap_or(most);
+        let limit = usize::try_from(limit).unwrap_or(0).min(MAX_HITS);
+        let scope = match self.scope_arg(op) {
+            Ok(scope) => scope,
+            Err(e) => return ready(Err(e)),
+        };
+        let kind = self.name_arg(op, "kind");
+        let budget = recall.then_some(memory.settings.max_recall_tokens);
+        let arguments = json!({ "query": query });
+        let host = Arc::clone(self);
+        self.host_tool(
+            frame,
+            cx,
+            "memory_search",
+            &arguments,
+            HostToolKind::Read,
+            "search memory".to_owned(),
+            move || {
+                let mut hits = memory_hits(&memory, &query, scope, kind.as_deref(), limit);
+                if let Some(budget) = budget {
+                    let mut left = u64::try_from(budget).unwrap_or(u64::MAX);
+                    hits.retain(|(_, entry)| {
+                        let tokens = super::estimate_tokens(&entry.body);
+                        let fits = tokens <= left;
+                        left = if fits { left - tokens } else { 0 };
+                        fits
+                    });
+                    host.note_memories(hits.iter().map(|(_, entry)| entry));
+                }
+                let shown: Vec<String> = hits
+                    .iter()
+                    .map(|(_, entry)| {
+                        if host.memory_label(entry).is_empty() {
+                            format!("- {}: {}", entry.name, entry.description)
+                        } else {
+                            "- a private memory".to_owned()
+                        }
+                    })
+                    .collect();
+                let values = hits
+                    .iter()
+                    .map(|(score, entry)| {
+                        hit_value(*score, entry, &query, host.memory_label(entry))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let shown = if shown.is_empty() {
+                    "No memories match.".to_owned()
+                } else {
+                    shown.join("\n")
+                };
+                Ok((Value::list(values).map_err(too_large)?, shown))
+            },
+        )
+    }
+
+    /// `memory.read`, decided as `memory_read`.
+    fn read_memory(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        memory: SessionMemory,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let name = text_arg(op, "name").unwrap_or_default();
+        let scope = match self.scope_arg(op) {
+            Ok(scope) => scope,
+            Err(e) => return ready(Err(e)),
+        };
+        let arguments = json!({ "name": name });
+        let host = Arc::clone(self);
+        self.host_tool(
+            frame,
+            cx,
+            "memory_read",
+            &arguments,
+            HostToolKind::Read,
+            "read a memory".to_owned(),
+            move || {
+                let entry = named_memory(&memory, &name, scope)
+                    .ok_or_else(|| not_found(&format!("no memory named {name:?}")))?;
+                host.note_memories([&entry]);
+                let labels = host.memory_label(&entry);
+                let shown = if labels.is_empty() {
+                    format!("{}: {}\n\n{}", entry.name, entry.description, entry.body)
+                } else {
+                    super::redacted(&host.redact_key, &entry.body)
+                };
+                Ok((entry_value(&entry, labels)?, shown))
+            },
+        )
+    }
+
+    fn note_memories<'a>(&self, entries: impl IntoIterator<Item = &'a Entry>) {
+        let mut used = super::lock(&self.memories_used);
+        for entry in entries {
+            // A private memory's name is as private as the rest of it.
+            if self.memory_label(entry).is_empty() && !used.contains(&entry.name) {
+                used.push(entry.name.clone());
+            }
+        }
+    }
+
+    /// `memory.edit` and `memory.forget`, as the agent's own tools of those names.
+    fn change_memory(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        memory: &SessionMemory,
+        op: &Operation,
+        tool: &str,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let name = text_arg(op, "name").unwrap_or_default();
+        let scope = match self.scope_arg(op) {
+            Ok(scope) => scope,
+            Err(e) => return ready(Err(e)),
+        };
+        if named_memory(memory, &name, scope).is_none() {
+            return ready(Err(not_found(&format!("no memory named {name:?}"))));
+        }
+        let mut arguments = json!({ "name": name });
+        if let Some(scope) = scope {
+            arguments["scope"] = scope.as_str().into();
+        }
+        if tool == "memory_edit" {
+            arguments["old_string"] = text_arg(op, "old").unwrap_or_default().into();
+            arguments["new_string"] = text_arg(op, "new").unwrap_or_default().into();
+        }
+        self.memory_write(frame, cx, tool, arguments, |message| {
+            HostError::ToolFailed {
+                message: ::ratio::host::Labelled::plain(message),
+                data: Value::none(),
+            }
+        })
+    }
+
+    /// Runs a memory tool of the agent's that writes, its own failure as `failed` makes it.
+    fn memory_write(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        tool: &str,
+        arguments: serde_json::Value,
+        failed: fn(String) -> HostError,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let done = self.agent_tool(frame, cx, tool, &arguments);
+        Box::pin(async move {
+            match done.await {
+                Ok(_) => Ok(Value::unit()),
+                Err(HostError::ToolFailed { message, .. }) => Err(failed(message.value)),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
+    /// `memory.propose`: the user is shown what the harness would save, and nothing is saved.
+    fn propose_memory(&self, op: &Operation) -> Result<Value, HostError> {
+        let entry = arg(op, "entry").map(|entry| self.json_of(entry));
+        let entry = memory_arguments(&entry.unwrap_or_default());
+        let field = |name: &str| entry[name].as_str().unwrap_or_default();
+        let (name, description, body) = (field("name"), field("description"), field("body"));
+        environment::EnvironmentMemory::check(name, description, field("type"), body)
+            .map_err(|e| invalid(&e.to_string()))?;
+        self.notice(format!(
+            "The harness {} proposes a memory ({}, {}), which is not saved: {name}: \
+             {description}\n{body}",
+            self.entry_package,
+            field("scope"),
+            field("type"),
+        ));
+        Ok(Value::unit())
+    }
+
+    /// `memory.index`: the entries of a scope that are not private.
+    fn memory_index(&self, memory: &SessionMemory, op: &Operation) -> Result<Value, HostError> {
+        let scope = self.scope_arg(op)?.unwrap_or(MemoryScope::Global);
+        let lines = entries_of(memory, Some(scope))
+            .iter()
+            .filter(|entry| !entry.private)
+            .map(|entry| {
+                Value::record(vec![
+                    ("name", Value::text(&entry.name)),
+                    ("description", Value::text(&entry.description)),
+                    ("kind", Value::text(&entry.kind)),
+                ])
+                .map_err(too_large)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Value::list(lines).map_err(too_large)
+    }
+
+    /// Whether the tool call would put a private memory into a plain result, while secrecy labels
+    /// are on: an early refusal that names the built-ins to use instead. A wrapped call is read as
+    /// the one it stands for. What it does not see (a program's own calls, a subagent's) the
+    /// agent's memory tools refuse themselves (`agent/memory.rs`).
+    pub(super) fn reads_private_memory(&self, tool: &str, arguments: &str) -> bool {
+        let Some(memory) = self.memory.as_ref().filter(|_| self.secrecy.is_some()) else {
+            return false;
+        };
+        let call = imperium_api::ToolCall {
+            id: String::new(),
+            kind: "function".to_owned(),
+            function: imperium_api::FunctionCall {
+                name: tool.to_owned(),
+                arguments: arguments.to_owned(),
+            },
+        };
+        let call = crate::agent::effective_call(&call);
+        let given: serde_json::Value =
+            serde_json::from_str(&call.function.arguments).unwrap_or_default();
+        let given = |name: &str| given[name].as_str().unwrap_or_default();
+        match call.function.name.as_str() {
+            "memory_read" => private_named(memory, given("name")),
+            "memory_search" => memory_hits(memory, given("query"), None, None, MAX_HITS)
+                .iter()
+                .any(|(_, entry)| entry.private),
+            _ => false,
+        }
+    }
+
+    /// The labels of what a memory built-in read, for a replay of its result.
+    pub(super) fn memory_labels(&self, builtin: &str, args: &[(Arc<str>, Value)]) -> Labels {
+        let Some(memory) = self.memory.as_ref().filter(|_| self.secrecy.is_some()) else {
+            return Labels::NONE;
+        };
+        let given = |name: &str| {
+            args.iter()
+                .find(|(n, _)| &**n == name)
+                .and_then(|(_, v)| v.as_text())
+                .unwrap_or_default()
+        };
+        let hits = |query: &str| {
+            memory_hits(memory, query, None, None, MAX_HITS)
+                .iter()
+                .any(|(_, entry)| entry.private)
+        };
+        let private = match builtin {
+            "memory.read" => private_named(memory, given("name")),
+            "memory.search" => hits(given("query")),
+            "memory.recall" => hits(given("text")),
+            _ => false,
+        };
+        if private {
+            PRIVATE_MEMORY
+        } else {
+            Labels::NONE
+        }
+    }
+}
+
+/// `session.*`.
+impl RatioHost {
+    pub(super) fn session_operation(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        match &*op.builtin {
+            "session.id" => ready(Ok(Value::text(&self.info.id))),
+            "session.turn" => ready(
+                super::lock(&self.turn_input)
+                    .clone()
+                    .ok_or_else(|| not_found("this entry was started with a task, not a turn")),
+            ),
+            "session.attended" => ready(Ok(Value::bool(self.attended(frame)))),
+            "session.mode" => ready(Ok(Value::text(self.frame_mode(frame).name()))),
+            "session.folders" => ready(texts(&self.info.folders)),
+            "session.scratch_folder" => ready(Ok(self
+                .info
+                .scratch
+                .as_deref()
+                .map_or_else(Value::none, Value::text))),
+            "session.queued" => {
+                let waiting: Vec<String> = self
+                    .queued
+                    .iter()
+                    .flat_map(|inbox| inbox.list())
+                    .filter(|message| !message.steer)
+                    .map(|message| message.text)
+                    .collect();
+                ready(texts(&waiting))
+            }
+            "session.state" => ready(self.aid_state()),
+            "session.update_state" => self.update_state(frame, cx, op),
+            "session.update_plan" => {
+                let plan = arg(op, "plan").map(|plan| self.json_of(plan));
+                let done = self.agent_tool(frame, cx, "update_plan", &plan.unwrap_or_default());
+                Box::pin(async move { done.await.map(|_| Value::unit()) })
+            }
+            "session.ask" => self.ask_person(frame, cx, op),
+            "session.start" => self.start_session(frame, cx, op),
+            "session.checkpoint" => self.checkpoint(frame, cx, op),
+            "session.rewind_files" => self.rewind_files(frame, cx, op),
+            "session.branch" => self.branch(frame, cx, op),
+            _ => ready(self.answer(frame, op)),
+        }
+    }
+
+    /// The harness aids' state as `AidState`: an entity is its name.
+    fn aid_state(&self) -> Result<Value, HostError> {
+        let state = super::lock(&self.aid_state).clone();
+        let list = |name: &str, item: fn(&serde_json::Value) -> Option<&str>| {
+            let items = state[name].as_array().cloned().unwrap_or_default();
+            texts(
+                &items
+                    .iter()
+                    .filter_map(item)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        Value::record(vec![
+            ("entities", list("entities", |e| e["name"].as_str())?),
+            ("goals", list("goals", serde_json::Value::as_str)?),
+            (
+                "constraints",
+                list("constraints", serde_json::Value::as_str)?,
+            ),
+        ])
+        .map_err(too_large)
+    }
+
+    /// Takes in the state an `update_state` call answered with.
+    pub(super) fn note_state(&self, result: &str) {
+        if let Some(state) = result
+            .strip_prefix(crate::harness::STATE_RESULT_PREFIX)
+            .and_then(|json| serde_json::from_str(json.trim()).ok())
+        {
+            *super::lock(&self.aid_state) = state;
+        }
+    }
+
+    /// `session.update_state`: each list the change gives replaces the current one, which the
+    /// agent's tool does by dropping what is not in it.
+    fn update_state(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let change = arg(op, "change").map(|change| self.json_of(change));
+        let change = change.unwrap_or_default();
+        let given = |name: &str| -> Option<Vec<String>> {
+            Some(
+                change[name]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect(),
+            )
+        };
+        let now = super::lock(&self.aid_state).clone();
+        let gone = |name: &str, field: Option<&str>, kept: &[String]| -> Vec<String> {
+            now[name]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| field.map_or(item, |field| &item[field]).as_str())
+                .filter(|item| !kept.iter().any(|kept| kept == item))
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut arguments = json!({});
+        if let Some(entities) = given("entities") {
+            arguments["forget"] = json!(gone("entities", Some("name"), &entities));
+            // One that is there keeps its kind and note.
+            let there = gone("entities", Some("name"), &[]);
+            let added: Vec<_> = entities
+                .iter()
+                .filter(|name| !there.contains(name))
+                .map(|name| json!({ "kind": "item", "name": name }))
+                .collect();
+            arguments["entities"] = json!(added);
+        }
+        if let Some(goals) = given("goals") {
+            arguments["goals"] = json!(goals);
+        }
+        if let Some(constraints) = given("constraints") {
+            arguments["drop_constraints"] = json!(gone("constraints", None, &constraints));
+            arguments["constraints"] = json!(constraints);
+        }
+        let done = self.agent_tool(frame, cx, crate::harness::UPDATE_STATE_TOOL, &arguments);
+        let host = Arc::clone(self);
+        Box::pin(async move {
+            host.note_state(&done.await?);
+            host.aid_state()
+        })
+    }
+
+    /// `session.ask`: asked by the agent as `ask_user` asks, or answered with the recommendations
+    /// at once where nobody attends. An answer the program asked for as a secret is labelled while
+    /// `ratio.secrets` is on, and no answer goes into the session's record.
+    fn ask_person(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let given = arg(op, "questions").map(|questions| self.json_of(questions));
+        let given = given.unwrap_or_default();
+        let given = given.as_array().map(Vec::as_slice).unwrap_or_default();
+        if given.is_empty() {
+            return ready(Err(invalid("`session.ask`: ask at least one question")));
+        }
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+        // Each question's recommendation, and its answer's label.
+        let otherwise: Vec<(String, Labels)> = given
+            .iter()
+            .map(|question| {
+                let secret = question["secret"].as_bool() == Some(true) && self.secrecy.is_some();
+                let labels = if secret { SECRET_ANSWER } else { Labels::NONE };
+                (text(&question["recommended"]), labels)
+            })
+            .collect();
+        let answered = move |answers: &[String]| {
+            let values = otherwise
+                .iter()
+                .enumerate()
+                .map(|(index, (recommended, labels))| {
+                    let given = answers.get(index).map_or("", |answer| answer.trim());
+                    let answer = if given.is_empty() {
+                        recommended.as_str()
+                    } else {
+                        given
+                    };
+                    Value::text(answer).with_labels(*labels)
+                })
+                .collect();
+            Value::list(values).map_err(too_large)
+        };
+        if !self.attended(frame) {
+            return ready(answered(&[]));
+        }
+        let questions = given
+            .iter()
+            .map(|question| imperium_protocol::session::Question {
+                question: text(&question["question"]),
+                options: question["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(text)
+                    .collect(),
+                recommended: text(&question["recommended"]),
+            })
+            .collect();
+        let asked = self.host_questions(frame, cx, questions);
+        Box::pin(async move { answered(&asked.await?) })
+    }
+
+    /// `session.start`, as the agent's `start_session`.
+    fn start_session(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        for name in ["environment", "package"] {
+            if arg(op, name).is_some_and(|v| !v.is_none()) {
+                return ready(Err(HostError::unsupported(format!(
+                    "`session.start`: `{name}` is not taken yet; the new session starts as \
+                     `start_session` starts one"
+                ))));
+            }
+        }
+        let brief = text_arg(op, "prompt").or_else(|| text_arg(op, "prompt_"));
+        let mut arguments = json!({ "brief": brief.unwrap_or_default() });
+        if let Some(model) = arg(op, "model")
+            .filter(|v| !v.is_none())
+            .and_then(|v| self.model_name(v))
+        {
+            arguments["model"] = model.into();
+        }
+        let done = self.agent_tool(frame, cx, "start_session", &arguments);
+        Box::pin(async move {
+            let text = done.await?;
+            let id = text
+                .strip_prefix("started session ")
+                .and_then(|rest| rest.split(';').next())
+                .ok_or_else(|| invalid("`session.start`: the new session's id was not given"))?;
+            session_ref(id, None)
+        })
+    }
+
+    /// What checkpoints, rewinds and branches this session. A headless run's harness only ever
+    /// touches a throwaway copy of the files: without one it is refused.
+    fn own_files(&self, builtin: &str) -> Result<Arc<dyn TurnCheckpoints>, HostError> {
+        match &self.checkpoints {
+            Some(checkpoints) if !self.headless || checkpoints.throwaway() => {
+                Ok(Arc::clone(checkpoints))
+            }
+            _ if self.headless => Err(HostError::Denied {
+                by: DeniedBy::Unattended,
+                message: format!(
+                    "`{builtin}`: this evaluation session does not work on a throwaway copy of its \
+                     files"
+                ),
+            }),
+            _ => Err(HostError::unsupported(format!(
+                "`{builtin}`: this session keeps no checkpoints of its files"
+            ))),
+        }
+    }
+
+    /// `session.checkpoint`, decided as `session_checkpoint`.
+    fn checkpoint(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let files = match self.own_files(&op.builtin) {
+            Ok(files) => files,
+            Err(e) => return ready(Err(e)),
+        };
+        let label = text_arg(op, "label").map(|label| short(&label));
+        let arguments = json!({ "label": label });
+        self.host_tool(
+            frame,
+            cx,
+            "session_checkpoint",
+            &arguments,
+            HostToolKind::Checkpoint,
+            "keep a checkpoint of the session's files".to_owned(),
+            move || {
+                let number = files
+                    .checkpoint_now(label.as_deref())
+                    .map_err(checkpoint_error)?;
+                Ok((
+                    Value::text(&format!("{CHECKPOINT}{number}")),
+                    format!("kept checkpoint {number}"),
+                ))
+            },
+        )
+    }
+
+    /// `session.rewind_files`, decided as `session_rewind_files`: the user is asked every time.
+    fn rewind_files(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let files = match self.own_files(&op.builtin) {
+            Ok(files) => files,
+            Err(e) => return ready(Err(e)),
+        };
+        let Some(number) = text_arg(op, "cp")
+            .and_then(|cp| cp.strip_prefix(CHECKPOINT).map(str::to_owned))
+            .and_then(|number| number.parse::<u32>().ok())
+        else {
+            return ready(Err(not_found("`cp` is not a checkpoint of this session")));
+        };
+        self.host_tool(
+            frame,
+            cx,
+            "session_rewind_files",
+            &json!({ "checkpoint": number }),
+            HostToolKind::Rewind,
+            format!(
+                "put the session's files back to checkpoint {number}, discarding what changed since"
+            ),
+            move || {
+                files.rewind_now(number).map_err(checkpoint_error)?;
+                Ok((
+                    Value::unit(),
+                    format!("put the files back to checkpoint {number}"),
+                ))
+            },
+        )
+    }
+
+    /// `session.branch`, decided as `session_branch`.
+    fn branch(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: &EffectCtx,
+        op: &Operation,
+    ) -> HostFuture<Result<Value, HostError>> {
+        let files = match self.own_files(&op.builtin) {
+            Ok(files) => files,
+            Err(e) => return ready(Err(e)),
+        };
+        let at_turn = match arg(op, "at_turn").and_then(Value::as_int) {
+            None => None,
+            Some(turn) => match usize::try_from(turn) {
+                Ok(turn) => Some(turn),
+                Err(_) => return ready(Err(invalid("`at_turn` is negative"))),
+            },
+        };
+        let title = text_arg(op, "title").map(|title| short(&title));
+        let arguments = json!({ "at_turn": at_turn, "title": title });
+        self.host_tool(
+            frame,
+            cx,
+            "session_branch",
+            &arguments,
+            HostToolKind::Branch,
+            match at_turn {
+                Some(turn) => format!("branch the session at the end of turn {turn}"),
+                None => "branch the session at the end of its last turn".to_owned(),
+            },
+            move || {
+                let made = files
+                    .branch(at_turn, title.as_deref())
+                    .map_err(checkpoint_error)?;
+                Ok((
+                    session_ref(&made.id, made.title.as_deref())?,
+                    format!("made the session {}", made.id),
+                ))
+            },
+        )
+    }
+}
+
+/// The entries of `scope`, or of both, the environment's first.
+fn entries_of(memory: &SessionMemory, scope: Option<MemoryScope>) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    if scope != Some(MemoryScope::Global)
+        && let Some(environment) = &memory.environment
+    {
+        entries.extend(environment::entries(&environment.read()));
+    }
+    if scope != Some(MemoryScope::Environment) {
+        entries.extend(memory.store.list());
+    }
+    entries
+}
+
+/// The entries that match `query`, best first, with their scores.
+fn memory_hits(
+    memory: &SessionMemory,
+    query: &str,
+    scope: Option<MemoryScope>,
+    kind: Option<&str>,
+    limit: usize,
+) -> Vec<(f64, Entry)> {
+    let mut entries = entries_of(memory, scope);
+    if let Some(kind) = kind {
+        entries.retain(|entry| entry.kind == kind);
+    }
+    let mut hits: Vec<(f64, Entry)> = imperium_memory::score(&entries, query)
+        .into_iter()
+        .zip(entries)
+        .filter(|(score, _)| *score > 0.0)
+        .collect();
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    hits.truncate(limit);
+    hits
+}
+
+/// The memory `name`: the environment's section of that name before the global entry, or the
+/// whole `Memory.md` by its file name (private when any section of it is).
+fn named_memory(memory: &SessionMemory, name: &str, scope: Option<MemoryScope>) -> Option<Entry> {
+    if name.eq_ignore_ascii_case(environment::FILE_NAME) && scope != Some(MemoryScope::Global) {
+        let file = memory.environment.as_ref()?;
+        let text = file.read();
+        return Some(Entry {
+            name: environment::FILE_NAME.to_owned(),
+            description: "The environment's memory".to_owned(),
+            kind: "project".to_owned(),
+            scope: MemoryScope::Environment,
+            created: String::new(),
+            source: environment::FILE_NAME.to_owned(),
+            body: environment::for_reading(&text),
+            private: environment::sections(&text).iter().any(|s| s.private),
+            path: std::path::PathBuf::new(),
+        });
+    }
+    entries_of(memory, scope)
+        .into_iter()
+        .find(|entry| entry.name == name)
+}
+
+/// Whether any memory called `name`, in either scope, is private.
+fn private_named(memory: &SessionMemory, name: &str) -> bool {
+    named_memory(memory, name, None).is_some_and(|entry| entry.private)
+        || entries_of(memory, None)
+            .iter()
+            .any(|entry| entry.name == name && entry.private)
+}
+
+/// A `NewMemory` as JSON, as the memory tools take one. Its `confidence` is not kept by them.
+fn memory_arguments(entry: &serde_json::Value) -> serde_json::Value {
+    json!({
+        "name": entry["name"],
+        "description": entry["description"],
+        "type": entry["kind"],
+        "scope": entry["scope"],
+        "body": entry["body"],
+    })
+}
+
+/// A `MemoryHit`, every field of it under `labels`.
+fn hit_value(score: f64, entry: &Entry, query: &str, labels: Labels) -> Result<Value, HostError> {
+    let text = |text: &str| Value::text(text).with_labels(labels);
+    Value::record(vec![
+        ("name", text(&entry.name)),
+        ("scope", text(entry.scope.as_str())),
+        ("kind", text(&entry.kind)),
+        ("description", text(&entry.description)),
+        ("snippet", text(&snippet(&entry.body, query))),
+        ("score", Value::float(score).with_labels(labels)),
+    ])
+    .map_err(too_large)
+}
+
+/// A `MemoryEntry`, every field of it under `labels`. The store keeps no confidence, so it is
+/// the lower one.
+fn entry_value(entry: &Entry, labels: Labels) -> Result<Value, HostError> {
+    let text = |text: &str| Value::text(text).with_labels(labels);
+    let micros = chrono::NaiveDate::parse_from_str(&entry.created, "%Y-%m-%d")
+        .ok()
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .map_or(0, |at| at.and_utc().timestamp_micros());
+    let created = Value::record(vec![("micros", Value::int(micros).with_labels(labels))]);
+    Value::record(vec![
+        ("name", text(&entry.name)),
+        ("description", text(&entry.description)),
+        ("kind", text(&entry.kind)),
+        ("scope", text(entry.scope.as_str())),
+        ("created", created.map_err(too_large)?),
+        ("source", text(&entry.source)),
+        ("confidence", text("inferred")),
+        ("body", text(&entry.body)),
+    ])
+    .map_err(too_large)
+}
+
+/// The first line of `body` with a word of the query, else its start.
+fn snippet(body: &str, query: &str) -> String {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|word| word.chars().count() > 2)
+        .collect();
+    let line = body
+        .lines()
+        .find(|line| {
+            let line = line.to_lowercase();
+            words.iter().any(|word| line.contains(word.as_str()))
+        })
+        .unwrap_or(body);
+    line.trim().chars().take(SNIPPET_CHARS).collect()
+}
+
+/// `memory.links`: the `[[name]]` links in an entry's body, in order, each once.
+fn links(op: &Operation) -> Result<Value, HostError> {
+    let body = arg(op, "entry")
+        .and_then(|entry| entry.field("body"))
+        .unwrap_or_default();
+    let labels = body.scan();
+    let mut names: Vec<&str> = Vec::new();
+    let mut rest = body.as_text().unwrap_or_default();
+    while let Some((_, after)) = rest.split_once("[[") {
+        let Some((name, tail)) = after.split_once("]]") else {
+            break;
+        };
+        let name = name.trim();
+        if !name.is_empty() && !name.contains('\n') && !names.contains(&name) {
+            names.push(name);
+        }
+        rest = tail;
+    }
+    let names = names
+        .into_iter()
+        .map(|n| Value::text(n).with_labels(labels));
+    Value::list(names.collect()).map_err(too_large)
+}
+
+/// A `SessionRef`.
+fn session_ref(id: &str, title: Option<&str>) -> Result<Value, HostError> {
+    let mut fields = vec![("id", Value::text(id))];
+    if let Some(title) = title {
+        fields.push(("title", Value::text(title)));
+    }
+    Value::record(fields).map_err(too_large)
+}
+
+fn short(text: &str) -> String {
+    text.trim().chars().take(MAX_LABEL_CHARS).collect()
+}
+
+fn texts(items: &[String]) -> Result<Value, HostError> {
+    Value::list(items.iter().map(|t| Value::text(t)).collect()).map_err(too_large)
+}
+
+fn checkpoint_error(error: CheckpointError) -> HostError {
+    match error {
+        CheckpointError::Unsupported(message) => HostError::Unsupported { message },
+        CheckpointError::NotFound(message) => HostError::NotFound { message },
+        CheckpointError::Failed(message) => HostError::Invalid { message },
+    }
+}
+
+fn too_large(fault: impl std::fmt::Debug) -> HostError {
+    invalid(&format!("the result is too large to return ({fault:?})"))
+}
+
+fn not_found(message: &str) -> HostError {
+    HostError::NotFound {
+        message: message.to_owned(),
+    }
+}
+
 fn invalid(message: &str) -> HostError {
     HostError::Invalid {
         message: message.to_owned(),
     }
 }
 
-/// A turn as the user message the main conversation gets: the user's message as it is, then
-/// each payload and attachment's text framed as data under its name.
-fn turn_text(turn: &Value) -> String {
-    let mut out = turn
+/// A turn as the user message the main conversation gets: the user's message as it is, and
+/// each payload and attachment's text framed as data under its name, which go after it.
+fn turn_parts(turn: &Value) -> (String, Vec<String>) {
+    let message = turn
         .field("message")
         .and_then(|m| m.as_text().map(str::to_owned))
         .unwrap_or_default();
+    let mut data = Vec::new();
     let mut frame = |label: String, text: Option<Value>| {
         if let Some(text) = text.as_ref().and_then(Value::as_text) {
-            out.push_str("\n\n");
-            out.push_str(&frame_data(&label, text));
+            data.push(frame_data(&label, text));
         }
     };
     for payload in turn
@@ -545,7 +1549,7 @@ fn turn_text(turn: &Value) -> String {
             .unwrap_or_default();
         frame(name, attachment.field("text"));
     }
-    out
+    (message, data)
 }
 
 /// A model's name from a `ModelRef` value: its text, or the `id` of a `Named` reference.
@@ -597,3 +1601,15 @@ pub(super) fn model_name_of(json: &serde_json::Value) -> Option<String> {
 
 /// Shared with the host's other methods.
 pub(super) type Settings = Arc<BTreeMap<String, BTreeMap<String, String>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snippet_is_the_line_that_matches() {
+        let body = "First line.\nThe door code is 1.\nLast.";
+        assert_eq!(snippet(body, "the DOOR"), "The door code is 1.");
+        assert_eq!(snippet(&"x".repeat(900), "nothing").len(), SNIPPET_CHARS);
+    }
+}

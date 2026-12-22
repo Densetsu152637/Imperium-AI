@@ -245,7 +245,9 @@ impl DaemonState {
             let name = &own.or(web.api_key.as_ref())?.secret;
             self.secrets.load(name).ok().flatten()
         };
+        let local = self.local_search();
         let config = SearchConfig {
+            local: Some(&local),
             searxng_url: &web.searxng_url,
             api_key: &key,
         };
@@ -398,7 +400,7 @@ impl DaemonState {
 
     /// Waits for the root agent's turn to end, returning its reply. Permission requests from
     /// any of the session's agents are queued as approval requests, since nobody may be
-    /// watching the session. Archiving the session ends the wait with an error.
+    /// watching the session. Archiving or deleting the session ends the wait with an error.
     pub async fn wait_for_turn(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -434,13 +436,13 @@ impl DaemonState {
                 }
             }
         };
-        // Archiving stops the session, so its turn never ends; the handle held here would keep
-        // that turn waiting for a resume.
+        // Archiving or deleting stops the session, so its turn never ends; the handle held here
+        // would keep that turn waiting for a resume.
         let ended = async {
             tokio::select! {
                 biased;
                 ended = turn => ended,
-                () = self.until_archived(session.id()) => Err("the session was archived".to_string()),
+                why = self.until_gone(session) => Err(why),
             }
         };
         let outcome = crate::autofix::review::in_time(session.id(), timeout, ended).await;
@@ -454,17 +456,39 @@ impl DaemonState {
         }
     }
 
-    /// Waits until the session `id` is archived.
-    pub(crate) async fn until_archived(&self, id: &str) {
-        while !self.is_archived(id) {
+    /// Whether `session` is still what runs under its id: not archived or deleted, nor followed
+    /// by another run of it (unarchived again, moved).
+    pub(crate) fn is_live(&self, session: &Arc<Session>) -> bool {
+        self.session(session.id())
+            .is_some_and(|live| Arc::ptr_eq(&live, session))
+    }
+
+    /// Waits until `session` is gone ([`DaemonState::is_live`]) and says why. A stopped turn of
+    /// it never ends then, so whatever waits for the turn ends its wait with this.
+    pub(crate) async fn until_gone(&self, session: &Arc<Session>) -> String {
+        while self.is_live(session) {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        // Archiving writes the record before the session leaves the map, and lists it as
+        // archived after that: the record tells the two apart at every moment.
+        let archived = || {
+            let record = std::fs::read_to_string(self.meta_path(session.id())).ok()?;
+            let record: serde_json::Value = serde_json::from_str(&record).ok()?;
+            Some(record["archived"] == true)
+        };
+        if self.session(session.id()).is_some() {
+            "the session was started again".to_string()
+        } else if archived() == Some(true) {
+            "the session was archived".to_string()
+        } else {
+            "the session was deleted".to_string()
         }
     }
 
     /// Answers a session's permission request through the approval queue. A request declined there
     /// is denied with a comment: nobody is watching the session to say what to do instead, so its
     /// turn goes on rather than stopping as it does on a bare No. A request of a session archived
-    /// meanwhile is denied without asking, with a bare No: its turn is over.
+    /// or deleted meanwhile is denied without asking, with a bare No: its turn is over.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -472,10 +496,26 @@ impl DaemonState {
         tool: &str,
         summary: String,
     ) {
-        // Held while the card is queued: archiving lists the session here and then takes its
-        // cards back, so a card is either taken back there or not queued at all.
-        let archived = self.archived_map();
-        if archived.contains_key(session.id()) {
+        // The approvals list can be answered from more places than a session can, and this yes is
+        // the user's own, given in the session (`session.respond`).
+        if tool == imperium_engine::FLAGGED_CLASSIFIER_REQUEST {
+            let _ = session.respond(
+                request_id,
+                PermissionDecision::deny_with("only the user can allow this, in the session"),
+            );
+            return;
+        }
+        // Held while the card is queued: archiving and deleting take the session out of this map
+        // and then take its cards back, so a card is either taken back there or not queued at all.
+        let live = self
+            .sessions
+            .lock()
+            .expect("session map lock is never poisoned by a panic while held");
+        if !live
+            .get(session.id())
+            .is_some_and(|live| Arc::ptr_eq(live, session))
+        {
+            drop(live);
             let _ = session.respond(request_id, PermissionDecision::Deny);
             return;
         }
@@ -485,7 +525,7 @@ impl DaemonState {
             session.id(),
             format!("{tool} in session {}: {summary}", session.id()),
         );
-        drop(archived);
+        drop(live);
         // Subscribed before the task starts, so a withdrawal from here on is not missed; the task
         // looks for an earlier one itself.
         let mut events = session.subscribe();
@@ -649,6 +689,25 @@ impl DaemonState {
                     workspace.isolation_label()
                 )));
             }
+        }
+        // The paths the user calls secret, while they have secrecy labels on: a command that
+        // names one asks every time, and is refused where nobody can answer.
+        if settings.ratio.secrets.enabled {
+            let roots: Vec<String> = workspace
+                .roots()
+                .iter()
+                .map(|root| imperium_tools::plain_path(root))
+                .collect();
+            let attended = eval.is_none() && session_attended(&options);
+            let permissions = workspace.permissions().clone().with_secrecy(
+                imperium_policy::permissions::Secrecy::new(
+                    &settings.ratio.secret_paths,
+                    &roots,
+                    None,
+                    attended,
+                ),
+            );
+            workspace = workspace.with_permissions(permissions);
         }
         // A session bound to an agent is limited by the agent's profile, and fails closed.
         let bound = options.agent_id.as_deref().map(|agent_id| {
@@ -1026,6 +1085,14 @@ impl DaemonState {
             daemon: self.me.clone(),
             session_id: id.clone(),
         }));
+        // Where the bundled pack's tools are, for every agent. Not where commands run elsewhere
+        // (a remote runtime or a container), which cannot see the pack.
+        if !remote
+            && !matches!(workspace.sandbox(), Sandbox::Container { .. })
+            && let Some(note) = context.as_deref().and_then(helpers::BundledTools::of)
+        {
+            tools.push(Arc::new(note));
+        }
         // An evaluation session offers its own tools: the engine's and the offline web tools.
         if let Some(eval) = &eval {
             tools = eval.tools.clone();
@@ -1204,6 +1271,20 @@ impl DaemonState {
                 harness
             }
         };
+        // The harnesses subagents may run share the run's (or the session's) limits and caps.
+        let subagent_base = match &eval {
+            Some(eval) => eval.subagent_base(settings).map_err(CreateError::Harness)?,
+            None => crate::harnesses::HarnessBase::interactive(settings),
+        };
+        let run_subagents = match &eval {
+            Some(eval) => self.run_subagents(
+                eval,
+                settings,
+                Path::new(project_dir),
+                options.environment_id.as_deref(),
+            )?,
+            None => None,
+        };
         // The selected profile's tools and instructions apply to the root the way an agent file's
         // do to a subagent (narrowing only); an evaluation's own `--agent` file comes first.
         // A resumed session takes them from its record, not from the profile as it is now.
@@ -1326,6 +1407,8 @@ impl DaemonState {
                         hints: flags.harness,
                         clarify: flags.harness,
                         tool_loading: flags.tool_loading,
+                        // A run is judged with the workflow it names, whole.
+                        workflow_core: imperium_config::HarnessMode::Off,
                         result_spill: flags.result_spill,
                         clear_stale_results: flags.clear_stale_results,
                         parallel_reads: flags.parallel_reads,
@@ -1389,10 +1472,9 @@ impl DaemonState {
                     enabled: settings.ratio.enabled,
                     offered: settings.harness.offered.clone(),
                     settings: self.settings().harness.settings.clone(),
-                    base: eval.as_ref().map_or_else(
-                        || crate::harnesses::HarnessBase::interactive(settings),
-                        |eval| eval.subagent_base(settings),
-                    ),
+                    base: subagent_base,
+                    run: run_subagents,
+                    trust: eval.as_ref().map(|eval| eval.trust(settings)),
                 })
                     as Arc<dyn imperium_engine::ratio::SubagentHarnesses>),
                 // An evaluation session is given no runner (code mode there waits for the
@@ -1955,6 +2037,16 @@ impl DaemonState {
         let crate::harnesses::Choice::Ratio(selection) = choice else {
             return Ok((None, agent));
         };
+        let trust_sites = eval
+            .trust(settings)
+            .check(
+                &selection.resolved,
+                self.paths.config_dir(),
+                &self.harness_sources(Some(project), settings, environment_id),
+            )
+            .map_err(|error| {
+                CreateError::Harness(format!("--harness {spec} was refused: {error}"))
+            })?;
         // Without the secret store the run's tape names labelled values under a key of its
         // own (as a key the store cannot keep would): the tape then replays only in this run.
         let tape_key = match crate::ratio_state::user_tape_key(self.secrets().as_ref()) {
@@ -1966,12 +2058,77 @@ impl DaemonState {
         };
         eval.harness_for(
             selection.resolved,
+            trust_sites,
             settings,
             selection.settings,
             tape_key.as_ref(),
         )
         .map(|harness| (Some(Arc::new(harness)), agent))
         .map_err(CreateError::Harness)
+    }
+
+    /// The harness a run chose for its subagents (`--subagent-harness`: a profile, a package, a
+    /// file or `native`), selected and checked as the root's is. A profile that also sets a
+    /// model, tools or instructions is refused: only its package and settings would apply, and a
+    /// narrowing is never dropped silently.
+    fn run_subagents(
+        &self,
+        eval: &crate::eval::Prepared,
+        settings: &imperium_config::Settings,
+        project: &Path,
+        environment_id: Option<&str>,
+    ) -> Result<Option<crate::eval::RunSubagents>, CreateError> {
+        use crate::harnesses::Choice;
+        let Some(spec) = &eval.subagent_harness else {
+            return Ok(None);
+        };
+        let refused = |error: String| {
+            CreateError::Harness(format!("--subagent-harness {spec} was refused: {error}"))
+        };
+        let force = eval.force_subagent_harness;
+        let choice = self
+            .select_harness(spec, settings, Some(project), environment_id)
+            .map_err(refused)?;
+        if let Some(agent) = choice.agent()
+            && let Some(what) = crate::harnesses::start_only(agent)
+        {
+            return Err(refused(format!(
+                "the profile {} sets {what}, which this does not apply; name its package instead",
+                agent.name
+            )));
+        }
+        let (harness, info) = match choice {
+            Choice::Native { .. } => (None, imperium_protocol::methods::HarnessInfo::native()),
+            Choice::Ratio(selection) => {
+                let resolved = &selection.resolved;
+                if !resolved.program.has_task() && resolved.program.turn_entry().is_none() {
+                    return Err(refused(format!(
+                        "{} has neither a `@task` nor a `@turn` entry",
+                        resolved.program.name
+                    )));
+                }
+                eval.trust(settings)
+                    .check(
+                        resolved,
+                        self.paths.config_dir(),
+                        &self.harness_sources(Some(project), settings, environment_id),
+                    )
+                    .map_err(refused)?;
+                let info = super::harness::info(&selection);
+                let harness = crate::eval::RunHarness {
+                    program: selection.resolved.program,
+                    source: selection.resolved.source,
+                    settings: selection.settings,
+                };
+                (Some(Box::new(harness)), info)
+            }
+        };
+        eval.run
+            .set_subagent_harness(imperium_protocol::methods::EvalSubagentHarness {
+                harness: info,
+                forced: force,
+            });
+        Ok(Some(crate::eval::RunSubagents { harness, force }))
     }
 }
 

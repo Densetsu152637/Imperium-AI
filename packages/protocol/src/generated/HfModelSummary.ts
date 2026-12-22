@@ -31,4 +31,10 @@ parameters?: number,
 /**
  * The repository ships a chat template or is tagged conversational: an instruct model.
  */
-chat: boolean, };
+chat: boolean, 
+/**
+ * Why the model reads as one whose refusals were removed (abliterated, uncensored), such as
+ * `the repository name says "abliterated"`: it never decides auto-mode permissions unless the user
+ * allows it. Absent when nothing says so.
+ */
+refusals_removed?: string, };

@@ -738,3 +738,74 @@ async fn a_harness_session_with_a_secret_store_has_no_memory_only_notice() {
     let id = created["session_id"].as_str().unwrap().to_owned();
     assert_eq!(memory_notices(&state, &id).await, Vec::<String>::new());
 }
+
+/// RatioHost stage 5: a session's harness turn is recorded, and `harnesses.replay` runs it again
+/// from its tape: the same reply and no model call, refused once the package has changed.
+#[tokio::test]
+async fn a_recorded_harness_turn_is_replayed_with_no_model_call() {
+    use imperium_protocol::session::SessionEvent;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = recording_model(Arc::clone(&requests)).await;
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon_at(home.path(), &url, "[ratio]\nenabled = true");
+    let config = imperium_config::Paths::under(home.path())
+        .config_dir()
+        .to_path_buf();
+    let package = config.join("harnesses/probe/main.ratio");
+    std::fs::create_dir_all(package.parent().unwrap()).unwrap();
+    std::fs::write(&package, ONE_CALL).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let mut user = connect(&state);
+    let created = rpc(
+        &mut user,
+        "session.create",
+        json!({"project_dir": project.path().to_string_lossy(), "harness": "user:probe"}),
+    )
+    .await
+    .expect("created");
+    let id = created["session_id"].as_str().unwrap().to_owned();
+    let session = state.session(&id).expect("the session runs");
+    let mut events = session.subscribe();
+    session.send("hello".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match events.recv().await.unwrap().event {
+                SessionEvent::TurnCompleted { .. } => break,
+                SessionEvent::TurnFailed { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn ends");
+    let called = requests.lock().unwrap().len();
+    assert_eq!(called, 1, "one model call");
+
+    let turn = |turn: u32| json!({"session_id": id, "turn": turn});
+    let replayed = rpc(&mut user, "harnesses.replay", turn(1)).await.unwrap();
+    assert_eq!(replayed["ok"], true, "{replayed:#}");
+    assert_eq!(replayed["harness"]["name"], "user:probe");
+    assert_eq!(replayed["status"], "done");
+    assert!(!replayed["reply"].as_str().unwrap().is_empty());
+    assert_eq!(replayed["diverged"], json!([]));
+    assert_eq!(replayed["entries"], replayed["replayed"], "{replayed:#}");
+    assert!(!replayed["events"].as_array().unwrap().is_empty());
+    // The session is given its title in the background meanwhile; that call is not the replay's.
+    let mut asked = requests.lock().unwrap().clone();
+    asked.retain(|body| !body.to_string().contains("You name chat sessions"));
+    assert_eq!(asked.len(), called, "no model is called: {asked:?}");
+
+    let missing = rpc(&mut user, "harnesses.replay", turn(2))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("it has 1"), "{missing}");
+    let elsewhere = json!({"session_id": "../other", "turn": 1});
+    let refused = rpc(&mut user, "harnesses.replay", elsewhere).await;
+    assert!(refused.unwrap_err().contains("no session"));
+
+    std::fs::write(&package, format!("{ONE_CALL}\nconst MARK = \"b\"\n")).unwrap();
+    let changed = rpc(&mut user, "harnesses.replay", turn(1))
+        .await
+        .unwrap_err();
+    assert!(changed.contains("changed since"), "{changed}");
+}

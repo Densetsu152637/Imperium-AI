@@ -81,6 +81,16 @@ pub(crate) enum ModelsCommand {
         #[arg(long, conflicts_with = "results")]
         warm: bool,
     },
+    /// Find the fastest server settings for a llama.cpp model that fit in memory, and load it
+    /// with them from then on. Loads the model many times; what you set yourself is not changed.
+    /// Ctrl+C cancels.
+    Tune {
+        /// A local model id (from `imperium models local`).
+        model: String,
+        /// Longest the search may take, in minutes (default 30).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1440))]
+        minutes: Option<u32>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -123,6 +133,7 @@ pub(crate) fn run(command: ModelsCommand) -> anyhow::Result<()> {
         },
         ModelsCommand::Use { model } => local::use_model(model),
         ModelsCommand::Test { model, prompt } => local::test_model(model, prompt),
+        ModelsCommand::Tune { model, minutes } => local::tune(model, minutes),
         ModelsCommand::Bench {
             model,
             results,

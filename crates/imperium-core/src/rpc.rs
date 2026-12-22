@@ -110,6 +110,9 @@ use imperium_protocol::methods::{
     ModelConfig, ModelConfigParams, ModelSetConfig, ModelSetConfigParams,
 };
 use imperium_protocol::methods::{
+    ModelTune, ModelTuneCancel, ModelTuneCancelParams, ModelTuneCancelResult, ModelTuneStatus,
+};
+use imperium_protocol::methods::{
     ModelUnload, ModelUnloadParams, ModelUnloadResult, SystemResources, SystemResourcesParams,
     SystemResourcesSubscribe, SystemResourcesSubscribeParams, SystemResourcesSubscribeResult,
 };
@@ -156,6 +159,7 @@ mod environments;
 pub(crate) mod errors;
 mod files;
 mod harnesses;
+mod local_search;
 mod models;
 mod pets;
 mod policy;
@@ -449,6 +453,7 @@ impl Connection {
         let permitted = match notification.method.as_str() {
             imperium_protocol::methods::RESOURCES_CHANGED => self.watches_resources(),
             imperium_protocol::methods::MODEL_BENCH_PROGRESS => self.allowed.is_none(),
+            imperium_protocol::methods::MODEL_TUNE_PROGRESS => self.allowed.is_none(),
             // Suggestions, reasons and sources are the user's own business, not a phone's.
             imperium_protocol::initiative::INITIATIVE_CHANGED
             | imperium_protocol::initiative::INITIATIVE_NOTICE => self.allowed.is_none(),
@@ -581,6 +586,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_models(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_local_search(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_environments(&mut c) {
@@ -1259,6 +1267,30 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": "web.allow_domains", "value": ["x.example"]}),
             ),
+            // Where searches go, and the engines that see them.
+            (
+                ConfigSet::NAME,
+                json!({"key": "web", "value": {"search": "brave"}}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "web.search", "value": "brave"}),
+            ),
+            (
+                ConfigSet::NAME,
+                json!({"key": "web.local.engines", "value": ["bing"]}),
+            ),
+            // Programs the daemon downloads and runs.
+            (
+                "local_search.install",
+                json!({"commit": "0123456789abcdef0123456789abcdef01234567"}),
+            ),
+            (
+                "local_search.update",
+                json!({"commit": "0123456789abcdef0123456789abcdef01234567"}),
+            ),
+            ("local_search.use", json!({"commit": "0123456789ab"})),
+            ("local_search.remove", json!({})),
             (
                 ConfigSet::NAME,
                 json!({"key": "github.autofix.push", "value": "auto"}),
@@ -1873,6 +1905,8 @@ mod tests {
     /// The user-only access calls: each hands out or changes a way into this machine.
     fn user_only_calls() -> Vec<(&'static str, Value)> {
         vec![
+            (ModelTune::NAME, json!({"model": "nope"})),
+            (ModelTuneCancel::NAME, json!({"run_id": "tune-1"})),
             (PhonePair::NAME, json!({})),
             (PhoneDevices::NAME, json!({})),
             (PhoneRevoke::NAME, json!({"id": "d1"})),
@@ -2620,6 +2654,13 @@ mod tests {
             json!({"harness": "user:consul"}),
         ));
         assert_eq!(error_code(&source), Some(codes::FORBIDDEN));
+        let replayed = settle(connection.handle_text(&request(
+            8,
+            "harnesses.replay",
+            json!({"session_id": "s", "turn": 1}),
+        )))
+        .await;
+        assert_eq!(error_code(&replayed), Some(codes::FORBIDDEN));
         let tested = connection.handle_text(&request(
             5,
             "harnesses.check",
@@ -2702,12 +2743,11 @@ mod tests {
         // Every other runtime setting is the user's too, and so is a key nobody has classified.
         for (id, key) in [
             (13, "runtime.llamacpp.idle_unload_s"),
-            (14, "web.search"),
+            (14, "models.local.enabled"),
             (15, "hooks"),
             (16, "mcp.servers"),
             (17, "browser.cookies"),
             (18, "extensions.lazy"),
-            (19, "models.local.enabled"),
             (20, "daemon.port"),
             (21, "something.new"),
             // Spelt another way, a key is not the one an agent may set.

@@ -127,6 +127,12 @@ pub fn compatible(main: &GgufInfo, draft: &GgufInfo) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a draft raises net speed: the same workload takes less time with it than without.
+/// False when either time is unknown.
+pub fn draft_pays(without_seconds: Option<f64>, with_seconds: Option<f64>) -> bool {
+    matches!((without_seconds, with_seconds), (Some(without), Some(with)) if with < without)
+}
+
 /// Decides what `launch.draft` comes to for `main`, among the `installed` models, before memory
 /// is considered.
 pub fn resolve(main: &LocalModel, launch: &ModelLaunch, installed: &[LocalModel]) -> Drafting {

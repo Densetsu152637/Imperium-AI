@@ -13,11 +13,13 @@ use imperium_local::runtime::{
     Roots, SOURCE_CUSTOM, SOURCE_DETECTED, llama_cpp_ref, resolve, server_path,
 };
 use imperium_local::runtime_check::home_dir;
-use imperium_local::scan::{Format, Skipped, scan};
+use imperium_local::scan::{Format, Scan, Skipped, scan};
 use imperium_local::supervisor::{CPU_LANE_SLOTS, CpuLane, LoadedStatus, Runtimes, Supervisor};
 use imperium_protocol::methods::{
     GpuInfo, HardwareInfo, LocalModelListResult, LocalModelRow, RuntimeInfo, SkippedModel,
 };
+
+pub(crate) mod tune;
 
 use crate::residency::{MachineProbe, MemoryProbe, ResidencyController};
 
@@ -44,6 +46,8 @@ pub struct LocalRuntime {
     /// The data folder, where an approved `ncm-server` is recorded
     /// ([`imperium_local::ncm_runtime`]); `None` in tests.
     ncm_data: Option<PathBuf>,
+    /// Tuning runs and the tuned-profile files ([`tune`]).
+    tuning: Arc<tune::Tuning>,
 }
 
 fn set_server(
@@ -68,6 +72,17 @@ pub(crate) fn scan_folders(paths: &Paths, settings: &Settings) -> Vec<PathBuf> {
         folders.push(downloads);
     }
     folders
+}
+
+/// Scans `folders`, with what the Hub's card tags said of the downloaded models put on them.
+fn scan_marked(paths: &Paths, settings: &Settings, folders: &[PathBuf]) -> Scan {
+    let mut found = scan(folders);
+    crate::hub_tags::mark(
+        paths.data_dir(),
+        &settings.models.download_dir(paths.data_dir()),
+        &mut found.models,
+    );
+    found
 }
 
 /// The local models pinned to the CPU lane by `placement = "cpu"` rows of the model table, with
@@ -107,6 +122,7 @@ impl LocalRuntime {
             launcher: None,
             vllm_available: VLLM_NATIVE,
             ncm_data: None,
+            tuning: Arc::new(tune::Tuning::new(None)),
         }
     }
 
@@ -119,7 +135,7 @@ impl LocalRuntime {
         if folders.is_empty() {
             return None;
         }
-        let found = scan(&folders);
+        let found = scan_marked(paths, settings, &folders);
         let hardware = probe(&settings.hardware);
         let llamacpp = &settings.runtime.llamacpp;
         let (pack, server) = server_path(llamacpp, &Roots::of(paths), &hardware);
@@ -178,7 +194,12 @@ impl LocalRuntime {
             launcher: Some(launcher),
             vllm_available,
             ncm_data: Some(paths.data_dir().to_path_buf()),
+            tuning: Arc::new(tune::Tuning::new(Some(paths.data_dir().to_path_buf()))),
         };
+        local
+            .supervisor
+            .set_use_tuned_profiles(settings.models.local.tuned_profiles);
+        local.refresh_tuned();
         local.detect_if_missing(paths, settings);
         Some(local)
     }
@@ -237,6 +258,7 @@ impl LocalRuntime {
     /// `detected`).
     pub fn set_server(&self, label: String, server: PathBuf) {
         set_server(&self.server, self.launcher.as_deref(), label, server);
+        self.refresh_tuned();
     }
 
     /// When neither a custom `llama-server` nor an installed build is there, looks for a
@@ -255,6 +277,7 @@ impl LocalRuntime {
         let hardware = self.hardware.clone();
         let llamacpp = settings.runtime.llamacpp.clone();
         let roots = Roots::of(paths);
+        let (supervisor, tuning) = (Arc::clone(&self.supervisor), Arc::clone(&self.tuning));
         tokio::spawn(async move {
             let resolved = resolve(&llamacpp, &roots, &hardware, home_dir().as_deref()).await;
             if resolved.source != SOURCE_DETECTED {
@@ -272,6 +295,8 @@ impl LocalRuntime {
                     resolved.label(),
                     resolved.server,
                 );
+                let server = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                tune::refresh(&tuning, &supervisor, &hardware, &server);
             }
         });
     }
@@ -281,10 +306,21 @@ impl LocalRuntime {
     /// saves (see `DaemonState::rescan_local_models`), so a save made meanwhile is not undone.
     pub fn rescan(&self, paths: &Paths, settings: &Settings) {
         let folders = scan_folders(paths, settings);
-        let found = scan(&folders);
+        let found = scan_marked(paths, settings, &folders);
         tracing::info!(models = found.models.len(), "local models scanned again");
         self.supervisor.set_models(found.models);
         *self.scanned.lock().unwrap_or_else(PoisonError::into_inner) = (folders, found.skipped);
+        self.refresh_tuned();
+    }
+
+    /// Hands the supervisor the tuned profiles that are still valid.
+    pub(crate) fn refresh_tuned(&self) {
+        tune::refresh(
+            &self.tuning,
+            &self.supervisor,
+            &self.hardware,
+            &self.server(),
+        );
     }
 
     /// `gpu`, `partial`, `cpu`, or `none`: how a model with `placement` would load.
@@ -304,6 +340,8 @@ impl LocalRuntime {
         self.supervisor.set_cpu_pinned(cpu_pins(settings));
         self.supervisor
             .set_model_settings(settings.runtime.llamacpp.models.clone());
+        self.supervisor
+            .set_use_tuned_profiles(settings.models.local.tuned_profiles);
     }
 
     /// The memory local models may use.
@@ -404,6 +442,7 @@ impl LocalRuntime {
             repo: model.repo.clone(),
             mmproj: model.mmproj.as_ref().map(|path| path.display().to_string()),
             problem: self.model_problem(model),
+            refusals_removed: model.refusals_removed(),
             architecture: model.info.architecture.clone(),
             quantization: model.info.quantization_label(&model.path),
             parts: model.parts,

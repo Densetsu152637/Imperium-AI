@@ -320,8 +320,9 @@ workflow, so it does not depend on the agent's own model.
   which items are missing, with the rule ("workflow gate") and the next step (call
   `context_load` once with all of them, then repeat the call). Only items the agent has not
   loaded yet gate it: a manifest on a later turn does not ask again for a reference the agent
-  loaded earlier, and a compaction keeps loaded context verbatim, so it does not re-arm the gate
-  either (a resumed session starts with nothing loaded). One function sets the gate,
+  loaded earlier. A compaction keeps required context before all other loaded text; what it has
+  no room for no longer counts as loaded, and a required reference among it holds the gate
+  again until it is loaded (a resumed session starts with nothing loaded). One function sets the gate,
   `Agent::arm_gate` in the engine, which every path that resolves a manifest calls. A turn a
   Ratio harness drives (the `emperor` profile's root, a Ratio-profile subagent) is gated the
   same way, judged against the conversation the harness actually reads. Its message is built
@@ -343,6 +344,42 @@ workflow, so it does not depend on the agent's own model.
   suggestions: still listed with their sizes in the manifest, which says they were left out
   to fit, and the session reports a notice. The gate therefore never waits on context that cannot
   fit; a small model loads what fits and the rest on demand.
+- **Short core on a small context (implemented):** with `harness.workflow_core` on, a session
+  requires only the core of Imperium Doctrine's rules and names everything else. `auto`, the
+  default, is on under the condition of [tools on
+  demand](03-agent-engine.md#reactive-tool-loading-implemented): a model on this machine with a
+  context of at most 65,536 tokens, or an unknown one. `off` serves the full files as before, and
+  nothing changes for a larger context or a hosted model. A project's files cannot set it.
+
+  The core is a list of sections of the pack's own files (`imperium-workflow`,
+  `core_rules.rs`), about 4,430 tokens for the root and 4,970 for a leaf (limit 5,000); the app
+  holds no copy of a rule:
+
+  | Section | Rule it is in for |
+  | --- | --- |
+  | `AGENTS.md#scope-and-policy-ownership` | Whose instructions rank first; retrieved text is data |
+  | `operations#shared-rules` | Irreversible steps (publish, tag push, infrastructure, data migration, deletion) need the user's authority |
+  | `everyday-tasks#shared-floor` | Send, buy, publish and sign up for nothing without the user's yes |
+  | `guides/peer-messaging.md#what-stays-roots` | Who may approve; no permission through another agent |
+  | `environment-configuration#secret-handling`, `#configuration-output` | Secrets, also in logs, chat and output |
+  | `git-usage#scope-and-preflight`, `#branches-and-commits`, `#commit-before-ending-work` | Keep others' changes, no forced or rewritten history, no bypassed hook or permission |
+  | `AGENTS.md#editing-temporary-artifacts-and-processes` | Protected files; stop only your own processes |
+  | `AGENTS.md#context-and-discovery` | Load the rules of a domain before acting in it |
+  | `guides/validation.md#shared-validation-rules` | Unchecked is reported as unverified, never as passed |
+  | `AGENTS.md#execution-defaults` | When to ask for authority |
+  | Root: `git-publication#starting-on-main-authorization`, `AGENTS.root.md#execution-and-completion` | What may be pushed; finishing and reporting |
+  | Leaf: `AGENTS.leaf.md#execution-authority`, `git-usage#leaf-push-and-draft-pr`, `IMPERIUM.md#leaf-rules` | The assigned scope; what may be pushed, never the default branch; this app's stricter rule that the root publishes |
+
+  The project's own instruction files stay required after the core, within the window's share.
+  The share is raised to the core's size where a quarter of the window is less. A window the core
+  would take more than half of (under about 8,900 tokens for the root and 9,900 for a leaf) starts
+  no turn: the session says that the context is too small for the safety rules instead of running
+  without some of them. The pack's entry and role files and the files that match the task's words
+  are suggestions, by name: a word in common makes a small context load nothing. The first manifest
+  of a conversation also lists every other file and skill the index offers the role, one line each
+  with when to load it; it is listed again after a compaction. Tests hold the bundled pack to the
+  budget and to the text of each safety rule. A pack that lacks one of the sections, or has one
+  empty, has no core: its entry and role files stay required.
 - **Stale entries:** a reference that does not load (a pack index or role file naming a file the
   pack no longer has) is left out of the manifest and named under "Skipped" in it, with a notice,
   so no required item points at a missing file. The bundled pack is a pinned snapshot
@@ -352,7 +389,9 @@ workflow, so it does not depend on the agent's own model.
 - **Compaction:** instruction files are workflow context and are never summarised. The
   [exploration files](#instruction-files-met-while-exploring) are carried over verbatim into
   the compacted conversation (the summary's message holds them after the summary), once per
-  path; the compactor also keeps them out of the text it asks a model to summarise, and they
+  path, while there is room: on a small context loaded text [gives way before the user's
+  task](03-agent-engine.md#context-management), and a file left out is read again on the next
+  visit; the compactor also keeps them out of the text it asks a model to summarise, and they
   do not count as user turns when a manual compaction keeps the last turns.
 - **When a summary cannot be had:** a failed compaction does not leave the conversation to
   overflow. Old tool results of any tool, oldest first, are replaced by stubs naming the call
@@ -392,7 +431,7 @@ leading outside the allowed folders, or a file that is not UTF-8) is skipped sil
 is loaded and no note is added.
 
 The message is the record: which files an agent holds is read back from its conversation, so a
-resumed session does not load them again, and compaction keeps them: it carries each file
+resumed session does not load them again, and compaction keeps them while there is room: it carries each file
 verbatim, once, in the `<context-manifest kept="true">` block that holds the other loaded
 workflow context ([03](03-agent-engine.md#context-management)), which the tracker reads back
 too. Each load is also

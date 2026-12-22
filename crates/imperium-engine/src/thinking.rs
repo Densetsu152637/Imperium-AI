@@ -228,7 +228,7 @@ impl ThinkingWatch {
 
     /// Why the thinking was ended, if it was.
     #[cfg(test)]
-    pub(crate) fn stopped(&self) -> Option<ThinkingStop> {
+    fn stopped(&self) -> Option<ThinkingStop> {
         self.stopped
     }
 

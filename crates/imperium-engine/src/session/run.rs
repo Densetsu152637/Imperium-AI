@@ -170,6 +170,7 @@ fn build_shared(
         attachments: config.attachments,
         auto_permissions: config.auto_permissions,
         auto_guard: Mutex::default(),
+        flagged_models: Default::default(),
         user_requests: Mutex::default(),
         descriptions: Mutex::new(std::collections::HashMap::new()),
         labels: Mutex::default(),
@@ -521,6 +522,7 @@ pub(super) fn harness_name(shared: &Shared) -> String {
 /// handle was dropped) or `stopped`. They run detached, so ending never waits for them.
 pub(super) fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
     crate::knowledge::session_closed(shared);
+    shared.controls.set_over();
     shared.runtime.drop_saved_pools();
     shared.observe_in(
         &shared.workspace,

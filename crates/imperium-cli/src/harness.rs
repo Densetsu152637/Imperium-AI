@@ -1,10 +1,13 @@
-//! `imperium harness list | check | test`: the Ratio harnesses the daemon can run, read-only.
+//! `imperium harness list | check | test | replay`: the Ratio harnesses the daemon can run,
+//! read-only, and a session's recorded turn run again.
 //! Selecting one is `imperium run --harness`, `session.create`'s `harness` or
 //! `session.control` `set_harness`; no command installs, edits or deletes a package.
 
 use anyhow::bail;
 use imperium_protocol::methods::{
-    HarnessesCheck, HarnessesCheckParams, HarnessesCheckResult, HarnessesList, HarnessesListParams,
+    HARNESS_REPLAY_PROTOCOL, HarnessesCheck, HarnessesCheckParams, HarnessesCheckResult,
+    HarnessesList, HarnessesListParams, HarnessesReplay, HarnessesReplayParams,
+    HarnessesReplayResult, replays_harness_turns,
 };
 
 use crate::rpc::{block_on, connect};
@@ -128,4 +131,94 @@ pub fn test(name: &str) -> anyhow::Result<()> {
         bail!("{} test(s) failed", report.failed);
     }
     Ok(())
+}
+
+/// Runs turn `turn` of `session` again from its tape: an error when it does not go as recorded.
+pub fn replay(session: String, turn: u32, json: bool) -> anyhow::Result<()> {
+    let result = block_on(async {
+        let (mut client, _) = connect().await?;
+        let protocol = client.daemon().protocol;
+        if !replays_harness_turns(protocol) {
+            bail!(
+                "the daemon speaks protocol {protocol}, but `imperium harness replay` needs \
+                 {HARNESS_REPLAY_PROTOCOL} or later: restart or upgrade the daemon"
+            );
+        }
+        let params = HarnessesReplayParams {
+            session_id: session,
+            turn,
+        };
+        Ok(client.call::<HarnessesReplay>(params).await?)
+    })?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        for line in replayed(&result) {
+            println!("{line}");
+        }
+    }
+    if !result.ok {
+        bail!("turn {turn} did not replay as it was recorded");
+    }
+    Ok(())
+}
+
+/// What a replayed turn came to, for a terminal.
+fn replayed(result: &HarnessesReplayResult) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Turn {} on {}: {} of {} effects answered from the tape",
+        result.turn,
+        clean(&result.harness.name),
+        result.replayed,
+        result.entries
+    )];
+    if result.redacted > 0 {
+        lines.push(format!(
+            "{} secret value(s) are on the tape by their digest only",
+            result.redacted
+        ));
+    }
+    for key in &result.diverged {
+        lines.push(format!("Stopped at {}", clean(key)));
+    }
+    if let Some(error) = &result.error {
+        lines.push(format!("Raised {}", clean(error)));
+    }
+    if let Some(reply) = &result.reply {
+        let status = clean(result.status.as_deref().unwrap_or_default());
+        lines.push(format!("Replied ({status}):"));
+        lines.extend(reply.lines().map(clean));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replayed_turn_is_told_without_control_characters() {
+        let result = HarnessesReplayResult {
+            harness: imperium_protocol::methods::HarnessInfo {
+                name: "user:probe".into(),
+                ..Default::default()
+            },
+            turn: 2,
+            ok: true,
+            reply: Some("one\u{1b}[31m\ntwo".into()),
+            status: Some("done".into()),
+            entries: 5,
+            replayed: 5,
+            ..HarnessesReplayResult::default()
+        };
+        assert_eq!(
+            replayed(&result),
+            [
+                "Turn 2 on user:probe: 5 of 5 effects answered from the tape",
+                "Replied (done):",
+                "one[31m",
+                "two",
+            ]
+        );
+    }
 }

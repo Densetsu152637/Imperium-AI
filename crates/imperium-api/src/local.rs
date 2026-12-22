@@ -278,6 +278,12 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn reasons(&self, _model: &str) -> Option<bool> {
         None
     }
+    /// Why the model reads as one whose refusals were removed, from its file name, metadata and
+    /// repository; `None` when nothing says so or the runtime cannot tell. Such a model never
+    /// decides auto-mode permissions on its own.
+    fn refusals_removed(&self, _model: &str) -> Option<String> {
+        None
+    }
     /// Why `holder`'s call for a model waits, while it waits in [`LocalModels::acquire`];
     /// `None` when it does not wait or the runtime does not say.
     fn wait_reason(&self, _holder: &str) -> Option<LocalWait> {

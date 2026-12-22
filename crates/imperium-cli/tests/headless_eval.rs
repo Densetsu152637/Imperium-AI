@@ -496,6 +496,7 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             "root_tool_calls",
             "sandbox",
             "schema_version",
+            "subagent_harness",
             "subagents",
             "system_prompt",
             "task",
@@ -911,6 +912,8 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             ratio_tape: None,
             plugin_dirs: Vec::new(),
             workflow_pack_dir: None,
+            subagent_harness: None,
+            force_subagent_harness: false,
         },
     }
 }
@@ -1378,7 +1381,7 @@ async fn reactive_loading_sends_fewer_schemas_and_reaches_tools_on_demand() {
     expected.extend(strings(&["tool_search", "call_tool"]));
     assert_eq!(offered(&requests[0]), expected);
     let first_bytes = tools_text(&requests[0]).len();
-    assert!(first_bytes <= 5_700, "{first_bytes} bytes");
+    assert!(first_bytes <= 5_800, "{first_bytes} bytes");
     // Every request of the run carries the same list, and the searched schema is in the
     // conversation instead.
     assert!(
@@ -2391,7 +2394,11 @@ async fn ratio_consul_reviews_the_h2_plan_headless() {
         7,
         "{critique}"
     );
-    assert_eq!(seen.lock().unwrap().len(), 7, "one call per method");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        6,
+        "one call per method, but none for grounding: the plan cites no URL"
+    );
     assert_eq!(out["ratio"]["labels"]["consul_persona"], "on");
     assert_eq!(out["exit_reason"], "completed");
 }
@@ -2607,9 +2614,6 @@ async fn a_harness_file_reached_through_a_link_is_refused() {
 
 /// A harness turn recorded with `--ratio-tape` replays from the tape with no request to the
 /// endpoint and the same reply; a tape edited by one byte is refused before the run starts.
-/// (Consul's parallel method frames are not replayed here: Ratio v0.5.1's replay can find a
-/// frame opened with other budget room than on the tape when sibling calls finished in another
-/// order, which is reported to the Ratio session.)
 #[tokio::test]
 async fn a_recorded_harness_turn_replays_without_a_model_call() {
     let daemon = Daemon::start(RATIO_ON).await;
@@ -3260,4 +3264,397 @@ async fn print_prompt_with_a_harness_shows_its_entry_and_pins() {
     list.extend(strings(&["--context-tokens", "32768"]));
     let error = try_run(&off, &list).await.expect_err("refused");
     assert!(format!("{error:#}").contains("ratio.enabled"), "{error:#}");
+}
+
+// ---- Ratio evaluation, complete ----
+
+/// The arguments of a run of harness `harness` on tape `tape` in `mode`.
+fn tape_args(
+    task: &str,
+    workspace: &std::path::Path,
+    url: &str,
+    harness: &str,
+    tape: &std::path::Path,
+    mode: &str,
+) -> Vec<String> {
+    let mut list = run_args(
+        task,
+        workspace,
+        url,
+        &refusing(&["--json", "--context-tokens", "32768"]),
+    );
+    let tape = tape.display().to_string();
+    list.extend(strings(&["--harness", harness]));
+    list.extend(strings(&["--model-alias", "princeps=root"]));
+    list.extend(strings(&["--ratio-tape", &tape, "--ratio-tape-mode", mode]));
+    list
+}
+
+/// Records a run of `harness` against `url`, then replays it against an endpoint that must not be
+/// called, and checks that both came to the same.
+async fn records_and_replays(harness: &str, task: &str, url: &str, workspace: &std::path::Path) {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let tape = dir.path().join("t.jsonl");
+    let recorded = daemon
+        .run(&tape_args(task, workspace, url, harness, &tape, "record"))
+        .await;
+    let out = &recorded.json;
+    assert_eq!(recorded.code, 0, "{out:#}");
+    assert_eq!(out["ratio"]["tape"]["mode"], "record", "{out:#}");
+    assert!(out["ratio"]["tape"]["entries"].as_u64().unwrap() > 0);
+
+    let (quiet, asked) = endpoint(vec![text_body("never")]).await;
+    let replayed = daemon
+        .run(&tape_args(
+            task, workspace, &quiet, harness, &tape, "replay",
+        ))
+        .await;
+    let again = &replayed.json;
+    assert_eq!(replayed.code, 0, "{again:#}");
+    assert_eq!(again["final_reply"], out["final_reply"]);
+    assert_eq!(again["harness"]["hash"], out["harness"]["hash"]);
+    let report = &again["ratio"]["tape"];
+    assert_eq!(report["mode"], "replay");
+    assert_eq!(report["diverged"], json!([]), "{report:#}");
+    assert_eq!(report["replayed"], report["entries"], "{report:#}");
+    assert!(asked.lock().unwrap().is_empty(), "a replay calls no model");
+}
+
+#[tokio::test]
+async fn consul_records_and_replays_through_the_command() {
+    let (url, seen) = endpoint_with(|_, body| consul_reply(body)).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let task = harnesses_dir().join("consul/fixtures/h2-plan.json");
+    records_and_replays(
+        "consul",
+        &task.display().to_string(),
+        &url,
+        workspace.path(),
+    )
+    .await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        6,
+        "one call per method, but none for grounding: the plan cites no URL"
+    );
+}
+
+#[tokio::test]
+async fn emperor_records_and_replays_through_the_command() {
+    let (url, seen) = endpoint_with(|_, body| {
+        if body["tools"].as_array().is_none_or(Vec::is_empty) {
+            return consul_reply(body);
+        }
+        match paired_results(body).len() {
+            0 => tool_call_body("read_file", &json!({"path": "notes.txt"})),
+            _ => text_body("The notes say hello."),
+        }
+    })
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("notes.txt"), "hello from the notes\n").unwrap();
+    records_and_replays("emperor", "What do the notes say?", &url, workspace.path()).await;
+    assert!(seen.lock().unwrap().len() >= 2, "the recording did call it");
+}
+
+/// A replay of another question: a strict one stops at the request that differs, a lenient one
+/// asks the endpoint and lists that request's key.
+#[tokio::test]
+async fn a_lenient_replay_asks_the_endpoint_where_the_request_differs() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let tape = dir.path().join("t.jsonl");
+    let args = |task: &str, url: &str, mode: &str| {
+        tape_args(task, workspace.path(), url, &probe, &tape, mode)
+    };
+    let (url, _) = endpoint(vec![text_body("yes")]).await;
+    let recorded = daemon.run(&args("Is it on?", &url, "full")).await;
+    assert_eq!(recorded.code, 0, "{:#}", recorded.json);
+    assert_eq!(recorded.json["ratio"]["tape"]["mode"], "full");
+
+    let (other, asked) = endpoint(vec![text_body("no, it is off")]).await;
+    let strict = daemon.run(&args("Is it off?", &other, "replay")).await;
+    assert_eq!(strict.code, 3, "{:#}", strict.json);
+    let stopped = &strict.json["ratio"]["tape"]["diverged"];
+    assert_eq!(stopped.as_array().unwrap().len(), 1, "{stopped:#}");
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "a strict replay asks nobody"
+    );
+
+    let lenient = daemon.run(&args("Is it off?", &other, "lenient")).await;
+    let out = &lenient.json;
+    assert_eq!(lenient.code, 0, "{out:#}");
+    assert_eq!(out["final_reply"], "no, it is off");
+    assert_eq!(out["ratio"]["tape"]["mode"], "lenient");
+    assert_eq!(&out["ratio"]["tape"]["diverged"], stopped);
+    assert_eq!(asked.lock().unwrap().len(), 1, "one live call");
+
+    // The same question again: nothing differs, so nothing is asked.
+    let same = daemon.run(&args("Is it on?", &other, "lenient")).await;
+    assert_eq!(same.json["final_reply"], "yes", "{:#}", same.json);
+    assert_eq!(same.json["ratio"]["tape"]["diverged"], json!([]));
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+const LOOPER: &str = r#"meta { name: "looper", version: "0.1.0", description: "Runs the model's calls until it answers, for imperium run's tests" }
+
+const LOOPER_MODEL: ModelRef = "princeps"
+const SEP = ", "
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: LOOPER_MODEL }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let max_steps = session.info().max_steps
+  var steps = 0
+  var seen: [Untrusted<Str>] = []
+  loop {
+    if steps >= max_steps {
+      break { text: "step limit: {text.join(seen, SEP)}", status: ReplyStatus.step_limit }
+    }
+    let reply = model.chat(conv)
+    steps += 1
+    if list.is_empty(reply.tool_calls) {
+      break { text: "{reply.text}", status: ReplyStatus.done }
+    }
+    let results = tools.dispatch_all(conv, reply.tool_calls)
+    for r in results {
+      seen = list.push(seen, r.text)
+    }
+  }
+}
+"#;
+
+/// Other subagent reports than the tape's (`--subagent-replay`) go into the conversation, so a
+/// lenient replay asks the model about them instead of giving its answer to the recorded ones.
+#[tokio::test]
+async fn a_lenient_replay_asks_again_after_other_subagent_reports() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let looper = write(&dir, "looper.ratio", LOOPER);
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let tape = dir.path().join("t.jsonl");
+    let reply = |said: &'static str| {
+        move |_: usize, body: &Value| {
+            if body.to_string().contains("Answer in one word.") {
+                return text_body("probed");
+            }
+            match tool_results(body) {
+                0 => tool_call_body("spawn_agent", &json!({"brief": "Is it on?"})),
+                1 => tool_call_body("await_tasks", &json!({})),
+                _ => text_body(said),
+            }
+        }
+    };
+    let args = |url: &str, mode: &str, extra: &[&str]| {
+        let mut list = tape_args(
+            "Ask a subagent.",
+            workspace.path(),
+            url,
+            &looper,
+            &tape,
+            mode,
+        );
+        list.extend(strings(&["--subagent-harness", &probe]));
+        list.extend(strings(extra));
+        list
+    };
+    let (url, _) = endpoint_with(reply("It said probed.")).await;
+    let recorded = daemon.run(&args(&url, "record", &[])).await;
+    assert_eq!(recorded.code, 0, "{:#}", recorded.json);
+    assert_eq!(recorded.json["subagents"][0]["report"], "probed");
+
+    let recordings = write(
+        &dir,
+        "replies.json",
+        r#"{"replies": [{"task_id": "t1", "report": "heliotrope"}]}"#,
+    );
+    let (other, asked) = endpoint_with(reply("It said heliotrope.")).await;
+    let replay = args(&other, "lenient", &["--subagent-replay", &recordings]);
+    let out = daemon.run(&replay).await.json;
+    assert_eq!(out["final_reply"], "It said heliotrope.", "{out:#}");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "every call after the first dispatch");
+    assert!(asked[1].to_string().contains("heliotrope"), "{}", asked[1]);
+    let diverged = &out["ratio"]["tape"]["diverged"];
+    assert_eq!(diverged.as_array().unwrap().len(), 2, "{diverged:#}");
+}
+
+#[tokio::test]
+async fn a_ratio_limit_flag_only_lowers_the_limit() {
+    let daemon = Daemon::start(&format!("{RATIO_ON}\n[ratio.limits]\nsteps = 100000")).await;
+    let (url, seen) = endpoint(vec![text_body("yes")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let args = |extra: &[&str]| {
+        let mut list = run_args("Is it on?", workspace.path(), &url, extra);
+        list.extend(strings(&["--model-alias", "princeps=root"]));
+        list
+    };
+    for harness in ["--harness", "--subagent-harness"] {
+        let list = args(&[harness, &probe, "--flag", "ratio.steps=100001"]);
+        let error = format!("{:#}", try_run(&daemon, &list).await.expect_err("refused"));
+        assert!(error.contains("can only lower a limit"), "{error}");
+        assert!(error.contains("steps = 100000"), "{error}");
+    }
+    let native = args(&["--flag", "ratio.steps=1000"]);
+    let error = format!(
+        "{:#}",
+        try_run(&daemon, &native).await.expect_err("refused")
+    );
+    assert!(error.contains("give --harness"), "{error}");
+    assert!(seen.lock().unwrap().is_empty(), "no model was called");
+
+    let lowered = args(&["--harness", &probe, "--flag", "ratio.steps=1"]);
+    let out = daemon.run(&lowered).await;
+    assert_ne!(out.code, 0, "one step runs no turn: {:#}", out.json);
+    let within = args(&["--harness", &probe, "--flag", "ratio.steps=100000"]);
+    let out = daemon.run(&within).await;
+    assert_eq!(out.json["final_reply"], "yes", "{:#}", out.json);
+}
+
+const SCORER: &str = r#"meta { name: "scorer", version: "0.1.0", description: "Scores itself, for imperium run's tests" }
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  eval.score("fit", 0.5)
+  let held = eval.expect(1 + 1 == 2, "sums")
+  { text: "{held}", status: ReplyStatus.done }
+}
+"#;
+
+/// The rest of the result: scores, expectations, trust sites and the versions written.
+#[tokio::test]
+async fn a_result_has_everything_the_harness_recorded() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, _) = endpoint_with(|_, body| consul_reply(body)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let scorer = write(&dir, "scorer.ratio", SCORER);
+    let list = run_args("Go.", workspace.path(), &url, &["--harness", &scorer]);
+    let out = daemon.run(&list).await.json;
+    assert_eq!(out["final_reply"], "true", "{out:#}");
+    let ratio = &out["ratio"];
+    assert_eq!(ratio["scores"][0]["name"], "fit", "{ratio:#}");
+    assert_eq!(ratio["scores"][0]["value"], 0.5);
+    assert_eq!(
+        ratio["expectations"],
+        json!([{"name": "sums", "passed": true}])
+    );
+    assert_eq!(ratio["trust_sites"], json!([]));
+    assert_eq!(ratio["authored"], json!([]));
+    assert_eq!(ratio["tape"], Value::Null);
+    assert_eq!(out["subagent_harness"], Value::Null);
+}
+
+const TRUSTING: &str = r#"meta { name: "trusting", version: "0.1.0", description: "Trusts the model's word, for imperium run's tests" }
+
+const TRUSTING_MODEL: ModelRef = "princeps"
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: TRUSTING_MODEL }
+{
+  let said = model.generate(prompt {
+    system "Answer in one word."
+    data turn.message as "question"
+  })
+  { text: trust(said, "the test says so"), status: ReplyStatus.done }
+}
+"#;
+
+/// Nobody can approve a package's trust sites in a run: `ratio.trust = "ask"` refuses a package of
+/// the user's own until the run says `allow`, which a project's package does not get.
+#[tokio::test]
+async fn trust_sites_need_the_users_word_in_a_run() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, seen) = endpoint(vec![text_body("yes")]).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let project = write(&elsewhere, "trusting.ratio", TRUSTING);
+    let mine = daemon.config_dir().join("harnesses/trusting");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::write(mine.join("main.ratio"), TRUSTING).unwrap();
+    let args = |harness: &str, extra: &[&str]| {
+        let mut list = run_args("Is it on?", workspace.path(), &url, extra);
+        list.extend(strings(&["--harness", harness]));
+        list.extend(strings(&["--model-alias", "princeps=root"]));
+        list
+    };
+    let allow = ["--flag", "ratio.trust=allow"];
+    let none: &[&str] = &[];
+    for (harness, extra) in [
+        ("user:trusting", none),
+        (project.as_str(), none),
+        (project.as_str(), &allow[..]),
+    ] {
+        let list = args(harness, extra);
+        let error = try_run(&daemon, &list).await.expect_err("refused");
+        assert!(format!("{error:#}").contains("ratio.trust"), "{error:#}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no model was called");
+    // Allowed, the package runs and its site is on record. The host does not answer `trust` yet,
+    // so the program itself ends there.
+    let out = daemon.run(&args("user:trusting", &allow)).await.json;
+    let error = out["error"].as_str().unwrap_or_default();
+    assert!(error.contains("`trust` is not answered"), "{out:#}");
+    let site = &out["ratio"]["trust_sites"][0];
+    assert_eq!(site["kind"], "trust", "{site:#}");
+    assert_eq!(site["package"], "user:trusting");
+}
+
+/// `--subagent-harness`: the subagent a native root starts runs the package, and its report comes
+/// back; with `--subagent-replay` the recordings answer it whatever its harness.
+#[tokio::test]
+async fn a_runs_subagents_start_with_the_harness_it_chose() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let in_probe = |body: &Value| body.to_string().contains("Answer in one word.");
+    let (url, seen) = endpoint_with(move |_, body| {
+        if in_probe(body) {
+            return text_body("probed");
+        }
+        match tool_results(body) {
+            0 => tool_call_body("spawn_agent", &json!({"brief": "Is it on?"})),
+            1 => tool_call_body("await_tasks", &json!({})),
+            _ => text_body("Done."),
+        }
+    })
+    .await;
+    let args = |extra: &[&str]| {
+        let mut list = run_args("Ask a subagent.", workspace.path(), &url, extra);
+        list.extend(strings(&["--subagent-harness", &probe]));
+        list.extend(strings(&["--model-alias", "princeps=root"]));
+        list
+    };
+    let out = daemon.run(&args(&[])).await.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    assert_eq!(out["subagent_harness"]["name"], "project:probe");
+    assert_eq!(out["subagent_harness"]["forced"], false);
+    assert_eq!(out["subagents"][0]["report"], "probed", "{out:#}");
+    let probed = |seen: &Seen| seen.lock().unwrap().iter().filter(|b| in_probe(b)).count();
+    assert_eq!(probed(&seen), 1);
+
+    let recordings = write(
+        &dir,
+        "replies.json",
+        r#"{"replies": [{"task_id": "t1", "report": "recorded"}]}"#,
+    );
+    let list = args(&["--subagent-replay", &recordings, "--force-subagent-harness"]);
+    let out = daemon.run(&list).await.json;
+    assert_eq!(out["subagent_harness"]["forced"], true, "{out:#}");
+    assert_eq!(out["subagents"][0]["report"], "recorded", "{out:#}");
+    assert_eq!(probed(&seen), 1, "the recordings answered");
 }

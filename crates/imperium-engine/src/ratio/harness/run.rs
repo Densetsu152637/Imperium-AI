@@ -190,6 +190,7 @@ fn finish_turn(
     mut opened: Vec<String>,
     spent: &Spent,
     carved: Option<carve::CarveHold>,
+    setup: Option<TurnSetup>,
 ) -> HarnessRun {
     let appended = *crate::ratio::lock(&host.turn_appended);
     let mut turn = match outcome {
@@ -202,6 +203,8 @@ fn finish_turn(
             notices: outcome.notices,
             record: host.run_record(),
             tape: outcome.tape,
+            tape_report: outcome.tape_report,
+            setup,
         },
         Err(message) => HarnessTurn {
             labels: host.main_labels(),
@@ -209,6 +212,8 @@ fn finish_turn(
             notices: host.take_notices(),
             record: host.run_record(),
             tape: None,
+            tape_report: None,
+            setup: None,
         },
     };
     // After every turn, completed or not: the store's records as one batch.
@@ -256,10 +261,54 @@ fn tape_mode(harness: &Harness) -> Option<TapeMode> {
         HarnessTape::Record => TapeMode::Record {
             key: harness.keys.tape(),
         },
+        HarnessTape::RecordFull => TapeMode::RecordFull {
+            key: harness.keys.tape(),
+        },
         HarnessTape::Replay(text) => TapeMode::Replay {
             tape: text.clone(),
             key: harness.keys.tape(),
         },
+        HarnessTape::Lenient(text) => TapeMode::Lenient {
+            tape: text.clone(),
+            key: harness.keys.tape(),
+        },
+    })
+}
+
+/// Whether a package of `source` may replace the main system prompt: only the ones Imperium
+/// ships and the user's own.
+fn may_replace(source: &str) -> bool {
+    matches!(source, "std" | "user (shipped)" | "user")
+}
+
+/// What the turn is run with, for a replay of its recording with no session; `None` when it is
+/// not recorded, and for a subagent, whose scope is also its parent's.
+fn setup_of(
+    harness: &Harness,
+    side: &AgentSide,
+    models: &[ModelEntry],
+    aliases: &BTreeMap<String, String>,
+    text: &str,
+    index: i64,
+) -> Option<TurnSetup> {
+    let recorded = matches!(
+        harness.tape,
+        Some(HarnessTape::Record | HarnessTape::RecordFull)
+    );
+    (recorded && side.parent.is_none()).then(|| TurnSetup {
+        message: text.to_owned(),
+        index,
+        may_replace: may_replace(&harness.source),
+        mode: (side.mode)().as_str().to_owned(),
+        tools: scope::tool_names(side).map(|names| names.into_iter().map(str::to_owned).collect()),
+        changes: side.changes.is_some(),
+        attended: side.attended,
+        cost_cap: harness.cost_cap,
+        token_cap: harness.token_cap,
+        models: super::super::SetupModel::all(models, aliases),
+        steps: harness.limits.steps,
+        heap: harness.limits.heap,
+        call_depth: harness.limits.call_depth,
     })
 }
 
@@ -299,6 +348,8 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
                 notices: Vec::new(),
                 record: RunRecord::default(),
                 tape: None,
+                tape_report: None,
+                setup: None,
                 labels: ::ratio::Labels::NONE,
             };
             return HarnessRun {
@@ -310,6 +361,7 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     };
     let mut config = HostConfig::new(side.runtime.clone(), scope);
     let (models, aliases) = turn_models(harness, &side);
+    let setup = setup_of(harness, &side, &models, &aliases, text, index);
     config.models = models;
     config.aliases = aliases;
     config.gate = side.gate.clone();
@@ -322,19 +374,26 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.history.clone_from(&side.history);
     config.history_spans.clone_from(&side.history_spans);
     config.context_accounting = Some(side.context_accounting.clone());
-    // Only the packages Imperium ships and the user's own may replace the system prompt.
     config.entry_package = harness.program.name.clone();
-    config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");
+    config.entry_may_replace = may_replace(&harness.source);
     config.text = side.text.clone();
     config.observer = side.observer.clone();
     config.dispatcher = side.dispatcher.clone();
     config.redact_key = Some(harness.keys.redact());
     config.tool_specs = side.tools.clone();
     config.info = side.info.clone();
+    config.mode = Some(Arc::clone(&side.mode));
     config.plan = side.plan.clone();
     config.preamble = side.preamble.clone();
     config.safe_points = side.safe_points.clone();
     config.effort = Some(Arc::clone(&side.effort));
+    config.watch.clone_from(&harness.watch);
+    config.recorded_subagents = side.recorded_subagents;
+    config.memory = side.memory.clone();
+    config.secrecy = side.secrecy.clone();
+    config.checkpoints = side.checkpoints.clone();
+    config.aid_state.clone_from(&side.aid_state);
+    config.queued = side.queued.clone();
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),
@@ -359,7 +418,7 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     )
     .await;
     cancel_on_drop.disarm();
-    finish_turn(harness, &host, outcome, opened, &spent, carved)
+    finish_turn(harness, &host, outcome, opened, &spent, carved, setup)
 }
 
 #[cfg(test)]

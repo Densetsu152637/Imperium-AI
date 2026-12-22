@@ -31,6 +31,7 @@ import type {
   HandshakeResult,
   HarnessInfo,
   LocalModelListResult,
+  LocalSearchStatusResult,
   ModelRow,
   PermissionsResult,
   PetListResult,
@@ -395,6 +396,24 @@ export class FakeDaemon {
       };
     });
     this.on("session.skills", () => ({ skills: [] }));
+    // Local search: another provider is chosen and nothing is installed, so its card offers nothing.
+    this.on(
+      "local_search.status",
+      (): LocalSearchStatusResult => ({
+        state: "not_installed",
+        selected: false,
+        commit: null,
+        previous: null,
+        pinned: "0".repeat(40),
+        update_available: false,
+        offer: null,
+        job: null,
+        engines: [],
+        problem: null,
+        licence: "AGPL-3.0",
+        source: "https://github.com/searxng/searxng",
+      }),
+    );
     this.on("config.describe", (): ConfigDescribeResult => ({ entries: this.config, user_file: "/config/imperium.toml" }));
     this.on("session.subscribe", (): SessionSubscribeResult => ({ history: [] }));
     this.on("mods.list", (): ModListResult => ({ mods: [], problems: [] }));
