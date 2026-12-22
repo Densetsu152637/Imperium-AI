@@ -410,7 +410,7 @@ pub const EVAL_SANDBOX_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion
 /// apply the changes nor honour a grant), so the CLI refuses any of them there.
 pub const EVAL_SANDBOX_RUN_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
     major: 0,
-    minor: 118,
+    minor: 119,
 };
 
 /// Whether a daemon speaking `protocol` runs an evaluation's commands in a throwaway sandbox.
@@ -819,6 +819,25 @@ mod tests {
         assert!(!keeps_eval_commands_off_the_host(ProtocolVersion {
             major: EVAL_SANDBOX_PROTOCOL.major,
             minor: EVAL_SANDBOX_PROTOCOL.minor - 1,
+        }));
+    }
+
+    /// 0.118 is the `scope_ejected` session event and 0.119 the throwaway sandbox: a merge that
+    /// gives both one number would make the older daemon look up to date.
+    #[test]
+    fn eval_sandboxes_need_a_daemon_since_0_119() {
+        assert_eq!(
+            EVAL_SANDBOX_RUN_PROTOCOL,
+            ProtocolVersion {
+                major: 0,
+                minor: 119
+            }
+        );
+        assert!(runs_eval_sandboxes(PROTOCOL_VERSION));
+        assert!(runs_eval_sandboxes(EVAL_SANDBOX_RUN_PROTOCOL));
+        assert!(!runs_eval_sandboxes(ProtocolVersion {
+            major: EVAL_SANDBOX_RUN_PROTOCOL.major,
+            minor: EVAL_SANDBOX_RUN_PROTOCOL.minor - 1,
         }));
     }
 }

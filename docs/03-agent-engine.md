@@ -178,16 +178,20 @@ already ejected only when it names a scope the agent's scope book ejected, never
 alone; stale-result clearing leaves such results alone only with task scopes on.
 
 The agent keeps a scope index, one line per ejected scope (id, title, outcome, the source labels,
-`trusted` or `untrusted`, and the summary's first line; the newest 40). A compaction summarises old
+`trusted` or `untrusted`, the stored copy's fingerprint, and the summary's first line; the
+newest 40). A compaction summarises old
 summary blocks away with their turns; the index is put in a `<scope-index>` block in the first
 kept user message, after the session state and the plan, so the scopes can still be found, with
 their labels and trust. That one place is the index: a `<scope-index>` block in any other message,
 or anywhere else in that one, is text. A restored conversation reads the index back from that
 block and the summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
 above every id the book and the store hold (a name in the conversation counts only for a scope the
-store holds, so a forged huge id cannot use the ids up). Ids are never reused while the store
-keeps their files; a copy of a session without its `.scopes` folder can reuse ids its
-conversation still names, so recalling a scope will check that the stored scope is the one named.
+store holds, so a forged huge id cannot use the ids up). The floor also counts the agent's own
+`scope_ejected` events in the session's journal (below), which code writes and no text can forge.
+So ids are never reused while either the store keeps their files or the journal keeps their
+events; only a copy of a session without both can give an id its conversation still names to new
+work, and a recall never mistakes the one for the other: each stored copy has a fingerprint that
+its summary block and index line carry (below).
 An agent whose ids ran out opens no more scopes.
 
 The full material of a scope has a place to live before anything uses it: the scope store,
@@ -219,6 +223,57 @@ No migration is needed for the per-agent layout: the store is in no release (and
 flat `<N>.json` directly in `<session id>.scopes/` can only be left by a development build. It is
 ignored: never read or copied to a branch (only an agent's folder is), though it still counts
 against the budget until the session is deleted.
+
+With the setting on the agent also has three tools (with it off they are not in its list).
+`recall_scope { id, part?, range? }` reads one of the agent's own ejected scopes back from its
+own folder of the store; it is the only way in, takes an id and never a path, and needs no
+approval (it reads what the session already held). A Ratio frame narrower than the session (its
+mode, rules, folders or tool set) refuses it, since the scope may hold what that frame could not
+have read ([05](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)). The id is a number, which names the agent's
+own scope of that number, or a full name as its summary block writes it (`t1/7` in subagent
+`t1`); a name of another agent's scope is refused, so a subagent never reads the root's scopes,
+nor the root a subagent's, nor one subagent another's. A scope is read only when the agent's
+scope book ejected it (one still in the conversation, or one never stored, is an error that
+says which), and only when the stored copy is the scope the conversation names. When ejection stores a
+scope it gives the stored copy a fingerprint (64 bits of a SHA-256 of its id, title, time and
+parts, each part with its label and untrusted and local-only flags), kept in the scope's file and
+written by code into its summary block (`fingerprint="..."`) and its index line. A recall needs
+every summary block and index line that names the id to carry one and the same fingerprint, and
+the stored copy to have exactly it. Each ejection is also journalled as a `scope_ejected` event (the
+agent, the scope's name and the fingerprint), and the agent's scope book keeps every fingerprint
+each id was stored with, read back from the journal when the session or a subagent is resumed. When
+two marks disagree, when the book has recorded more than one fingerprint for the id (the id was used
+again after the store was lost; the book still knows after compaction has dropped the older block
+and the index kept only the newest line), or when the store's copy has another fingerprint (the
+store was lost or replaced), the scope is "no longer available" and nothing is returned. Incoming
+text is defanged, so no tool result can carry a block or index line with a fingerprint of its own,
+and an index line's fingerprint field counts only as 16 lowercase hex digits or `none` (anything
+else there is read as the older form's summary, with no fingerprint). So only the scopes
+the conversation still names, by a summary block or a line of its scope index (the newest 40),
+can be recalled; one that nothing names any more is "no longer available" too. The `id`
+parameter takes an integer or a string, so `"7"` and `"t1/7"` (the form a subagent's blocks
+write) are accepted as they are; leading zeros are read as a number in both (`"07"` and
+`"t1/07"` name scope 7). `part` is `summary`, `files` or `call:<n>`; every result when left out. The result is a
+`<recalled-scope id="<name>">` frame marked as reference data, with each result in a `<recalled-part>` that
+repeats its tool, arguments, source label and untrusted flag from the store; the text is the
+stored text exactly, except that an opening of the frame's tags, a scope summary or index, the
+plan or the session state, or a stub, has its first bracket swapped for a look-alike. A result
+that only a model on this machine may read is withheld from any other model, which is told so
+and given the scope's summary in its place. A recall stays within the result-spill threshold:
+longer material comes in pages, each saying which `range` reads on, so nothing is copied out of
+the store. Like every tool result it is defanged on the way in. A recall belongs to the scope
+that asked, leaves with it (keeping the labels and flags of what it read back: the recall's own
+label is the harness's, raised to the highest label it read back), and an old recall is cleared
+like an old file read. The three names are the agent's own only while the setting is on: then
+another tool of one of those names (a built-in integration's) is not offered and a call runs the
+agent's tool, a recall is never saved to the results folder, and old recalls are cleared. With the
+setting off the names mean nothing special: a tool of one of them (an outside tool's, say) is
+offered, saved and kept like any other. MCP and plugin tools are named `mcp__<server>__<tool>`, so
+they never clash. `begin_task { title }` and `end_task` let a model that works without a plan
+bound a task itself: what it reads between them is one scope (inside a plan step at most),
+ejected when the task ends, and their replies name it as its blocks do (`3`, or `t1/3` in a
+subagent); `end_task` with no task open is an error. Both are refused in a turn woken by review
+comments, as `update_plan` is: the title and summary go to the scope index, which later turns read.
 
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
@@ -2113,7 +2168,7 @@ the allowed changes are written back. The run folder is deleted then, and in any
 session (a client that goes, a deleted session); a daemon that was killed leaves one whose lock
 is free, which the next run sweeps. A failure to make the sandbox fails closed: no tier is
 installed and the commands stay refused, or the run is refused when the workspace or a grant
-must not be used. `--sandbox-*` options need protocol 0.118.
+must not be used. `--sandbox-*` options need protocol 0.119.
 An evaluation in an environment reached through a runtime's client (a Docker container
 through `docker exec`, WSL or SSH) is refused when the session is made, since every tool would
 fail. `imperium run` checks the daemon's protocol in the handshake first: a daemon older than

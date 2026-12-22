@@ -51,6 +51,7 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod recall;
 mod rejections;
 mod result;
 mod sampling;
@@ -370,6 +371,10 @@ pub(crate) struct Agent {
     /// For a harness subagent: the frame its run is charged to (that of the call that started or
     /// resumed it; none for a native or the user's).
     run_frame: Option<crate::ratio::RunFrame>,
+    /// The largest id of this agent's scopes that the journal's `scope_ejected` events name: a
+    /// restored book's new scopes start above it (and above the store's), so while the journal
+    /// survives an id is never given out twice.
+    scope_journal_floor: crate::scope::ScopeId,
 }
 
 /// A subagent's Ratio harness (RatioHost stage 6): the package it runs instead of the native
@@ -658,6 +663,7 @@ impl Agent {
             cancelled: false,
             ratio_cancel: None,
             run_frame: None,
+            scope_journal_floor: crate::scope::UNSCOPED,
         }
     }
 
