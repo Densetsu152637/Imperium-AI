@@ -9,7 +9,7 @@ use axum::Router;
 use axum::routing::post;
 use imperium_engine::{LoopGuardConfig, ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
-use imperium_protocol::session::SessionEvent;
+use imperium_protocol::session::{PermissionDecision, SessionEvent};
 use imperium_tools::Workspace;
 
 fn sse(chunk: serde_json::Value) -> String {
@@ -51,11 +51,23 @@ async fn endpoint(script: impl Fn(usize) -> String + Send + Sync + 'static) -> E
 }
 
 /// Runs one turn and returns its notices and how it ended (`Ok(steps)` or `Err(message)`).
+/// Nothing in it may ask for approval.
 async fn run(
     endpoint: Endpoint,
     dir: &std::path::Path,
     max_steps: u32,
     loop_guard: LoopGuardConfig,
+) -> (Vec<String>, Result<u32, String>) {
+    run_answering(endpoint, dir, max_steps, loop_guard, None).await
+}
+
+/// [`run`], giving `answer` to every approval request (`None`: a request fails the test).
+async fn run_answering(
+    endpoint: Endpoint,
+    dir: &std::path::Path,
+    max_steps: u32,
+    loop_guard: LoopGuardConfig,
+    answer: Option<PermissionDecision>,
 ) -> (Vec<String>, Result<u32, String>) {
     let config = SessionConfig {
         id: "test".into(),
@@ -116,7 +128,12 @@ async fn run(
             SessionEvent::Notice { message } => notices.push(message),
             SessionEvent::TurnCompleted { steps, .. } => return (notices, Ok(steps)),
             SessionEvent::TurnFailed { message } => return (notices, Err(message)),
-            SessionEvent::PermissionRequested { tool, .. } => panic!("asked to run {tool}"),
+            SessionEvent::PermissionRequested {
+                request_id, tool, ..
+            } => match answer {
+                Some(answer) => session.respond(request_id, answer).unwrap(),
+                None => panic!("asked to run {tool}"),
+            },
             _ => {}
         }
     }
@@ -203,4 +220,74 @@ async fn detection_can_be_switched_off() {
     .await;
     let (notices, end) = run(endpoint, dir.path(), 0, LoopGuardConfig::off()).await;
     assert_eq!(end, Ok(21), "{notices:?}");
+}
+
+/// A persistent agent's turn whose writes are all turned down, each a different call.
+#[tokio::test]
+async fn different_denied_calls_are_nudged_then_end_the_turn_blocked_on_approval() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| {
+        sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":format!("call-{n}"),
+            "function":{"name":"write_file",
+                "arguments":format!(r#"{{"path":"out-{n}.txt","content":"x"}}"#)}}]}}]}))
+    })
+    .await;
+    let (notices, end) = run_answering(
+        endpoint,
+        dir.path(),
+        0,
+        LoopGuardConfig::default(),
+        Some(PermissionDecision::Deny),
+    )
+    .await;
+    let message = end.unwrap_err();
+    assert!(
+        message.starts_with("stopped: blocked on approval"),
+        "{message}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("loop guard: blocked on approval")),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn edit_test_rounds_with_failing_tests_are_never_a_loop() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| {
+        if n >= 20 {
+            return text_body("done");
+        }
+        let (name, arguments) = if n % 2 == 0 {
+            (
+                "write_file",
+                format!(r#"{{"path":"a.txt","content":"edit {n}"}}"#),
+            )
+        } else {
+            // The failing test.
+            ("read_file", r#"{"path":"missing-test.txt"}"#.to_string())
+        };
+        sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":format!("call-{n}"),
+            "function":{"name":name,"arguments":arguments}}]}}]}))
+    })
+    .await;
+    let (notices, end) = run_answering(
+        endpoint,
+        dir.path(),
+        0,
+        LoopGuardConfig::default(),
+        Some(PermissionDecision::Allow),
+    )
+    .await;
+    assert_eq!(end, Ok(21), "{notices:?}");
+    assert!(
+        notices
+            .iter()
+            .all(|notice| !notice.starts_with("loop guard")),
+        "{notices:?}"
+    );
 }
