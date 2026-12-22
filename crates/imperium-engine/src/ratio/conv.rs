@@ -20,7 +20,9 @@ use ::ratio::frame::Context;
 use ::ratio::host::{ConvId, Digest, HostError};
 use ::ratio::{Labels, Value};
 
-use crate::breakdown::Spans;
+use imperium_api::ChatMessage;
+
+use crate::breakdown::{Category, Spans};
 
 /// The handle `context.main()` answers: the agent's main conversation.
 pub const MAIN_CONVERSATION: i64 = 1;
@@ -261,6 +263,15 @@ pub struct ConvView {
     pub system: String,
     pub messages: Vec<ConvMessage>,
     pub labels: Labels,
+}
+
+/// A conversation as a request on it starts from.
+pub(super) struct Snapshot {
+    pub(super) view: ConvView,
+    /// Categories by place in the request: the system message is 0, also when it is empty.
+    pub(super) spans: HashMap<usize, Spans>,
+    /// The digest after each message.
+    pub(super) heads: Vec<Digest>,
 }
 
 /// The session's conversations.
@@ -524,14 +535,29 @@ impl Conversations {
         Ok(i64::try_from(removed).unwrap_or(i64::MAX))
     }
 
-    /// Appends a message written by the program or the engine.
+    /// Appends a message written by the program or the engine. A user message is recorded as a
+    /// notice, not as the user's words, unless it is steering or the conversation's first: that
+    /// one is the task of a conversation the program made.
     ///
     /// # Errors
     ///
     /// Another frame's conversation.
     pub fn append(&self, frame: &str, id: i64, message: ConvMessage) -> Result<(), HostError> {
         let mut table = self.table();
-        Self::writable(&mut table, frame, id)?.push(message);
+        let conv = Self::writable(&mut table, frame, id)?;
+        if message.role == "user" {
+            let first = conv.messages.iter().all(|m| m.role != "user");
+            let steering =
+                crate::queue::is_steering_message(&ChatMessage::user(message.text.clone()));
+            let category = if first || steering {
+                Category::User
+            } else {
+                Category::Notice
+            };
+            let whole = vec![(category, 0..message.text.len())];
+            conv.spans.insert(conv.messages.len(), whole);
+        }
+        conv.push(message);
         Ok(())
     }
 
@@ -620,25 +646,23 @@ impl Conversations {
         Ok(conv.view())
     }
 
-    /// A request snapshot with categories indexed into the chat request, including its
-    /// leading system message when present.
-    pub(super) fn view_with_spans(
-        &self,
-        frame: &str,
-        id: i64,
-    ) -> Result<(ConvView, HashMap<usize, Spans>), HostError> {
+    /// What a request on the conversation starts from: its view, categories and digests.
+    pub(super) fn snapshot(&self, frame: &str, id: i64) -> Result<Snapshot, HostError> {
         let mut table = self.table();
         let conv = Self::writable(&mut table, frame, id)?;
-        let system_offset = usize::from(!conv.system.is_empty());
         let mut spans: HashMap<_, _> = conv
             .spans
             .iter()
-            .map(|(&index, spans)| (index + system_offset, spans.clone()))
+            .map(|(&index, spans)| (index + 1, spans.clone()))
             .collect();
-        if system_offset != 0 && !conv.system_spans.is_empty() {
+        if !conv.system.is_empty() && !conv.system_spans.is_empty() {
             spans.insert(0, conv.system_spans.clone());
         }
-        Ok((conv.view(), spans))
+        Ok(Snapshot {
+            view: conv.view(),
+            spans,
+            heads: conv.heads.clone(),
+        })
     }
 
     /// A read-only view for counting and digests (any frame).

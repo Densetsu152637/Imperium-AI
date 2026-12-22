@@ -1,5 +1,6 @@
 //! A `model.chat`: the conversation's request, its stream collected into a reply.
 
+use super::conv::Snapshot;
 use super::requests::options_of;
 use super::*;
 
@@ -156,28 +157,122 @@ pub(super) async fn collect(
 /// A chat call that passed its checks and is ready to run.
 pub(super) struct ChatCall {
     pub(super) host: Arc<RatioHost>,
-    pub(super) stream: models::HostStream,
+    pub(super) frame: FrameCtx,
+    pub(super) cx: EffectCtx,
+    pub(super) entry: ModelEntry,
+    /// The conversation as the call found it.
+    pub(super) snapshot: Snapshot,
+    pub(super) tools: Vec<imperium_api::ToolSpec>,
+    pub(super) max_tokens: Option<u64>,
+    pub(super) seam: RequestSeam,
     pub(super) owner: String,
     pub(super) conv: i64,
     pub(super) labels: Labels,
     pub(super) main: bool,
-    pub(super) remote: bool,
 }
 
 impl ChatCall {
-    /// Reads the reply to its end; the caller appends it once it is delivered.
-    pub(super) async fn run(mut self) -> Result<Collected, HostError> {
+    /// Sends the conversation, fitted to the model's window, and reads the reply to its end; the
+    /// caller appends it once it is delivered.
+    pub(super) async fn run(self) -> Result<Collected, HostError> {
+        let (messages, spans) = fit::fitted(&self).await?.into_request();
+        let estimated = fit::request_tokens(&messages, &self.tools);
+        let context = self
+            .host
+            .context_accounting
+            .as_ref()
+            .map(|accounting| accounting.request(&messages, &self.tools, spans));
+        let route = crate::runtime::Route {
+            main: self.main,
+            conv: (!self.main).then_some(self.conv),
+        };
+        let request = StreamRequest {
+            max_tokens: self.max_tokens,
+            seam: self.seam.clone(),
+            route,
+            context,
+            ..self.request(messages, self.tools.clone())
+        };
+        let input_estimate = request.input_estimate;
+        let mut stream = self
+            .host
+            .start_stream(&self.frame, self.cx.clone(), request, self.main);
         let sink = self.main.then(|| self.host.text.clone()).flatten();
-        let got = collect(&mut self.stream, sink.as_ref()).await?;
+        let mut got = collect(&mut stream, sink.as_ref()).await?;
         if got.end.finish == ::ratio::host::Finish::Cancelled {
             // A cancelled call adds nothing to the conversation.
-            return Err(HostError::Cancelled(if self.remote {
-                ::ratio::host::CancelOutcome::Abandoned
-            } else {
-                ::ratio::host::CancelOutcome::Aborted
-            }));
+            return Err(self.cancelled());
         }
+        // Imperium's own estimate, used when the provider reported nothing, says nothing new.
+        let reported = got.end.usage.input_tokens;
+        if reported != input_estimate {
+            self.host
+                .fits
+                .observe(&self.entry.spec, estimated, reported);
+        }
+        self.host.fits.settle(self.conv, &mut got.end.usage);
         Ok(got)
+    }
+
+    /// A request of `messages` to the call's model with nothing set beyond what every one has.
+    fn request(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<imperium_api::ToolSpec>,
+    ) -> StreamRequest {
+        StreamRequest {
+            entry: self.entry.clone(),
+            max_tokens: None,
+            input_estimate: input_estimate(&messages, &tools),
+            labels: self.labels,
+            usage: self.host.usage.clone(),
+            seam: RequestSeam::default(),
+            raw: None,
+            extras: Arc::default(),
+            observe: None,
+            prompt_tokens: self
+                .entry
+                .model
+                .local
+                .then(|| prompt_tokens(&messages, &tools)),
+            route: crate::runtime::Route::default(),
+            context: None,
+            messages,
+            tools,
+        }
+    }
+
+    /// Starts the model's summary of older messages, asked for by `messages`.
+    pub(super) fn start_summary(&self, messages: Vec<ChatMessage>) -> models::HostStream {
+        let request = self.request(messages, Vec::new());
+        self.host
+            .start_stream(&self.frame, self.cx.clone(), request, self.main)
+    }
+
+    /// Asks the session's budgets whether the call's model may be called now.
+    pub(super) fn admit(&self) -> Result<(), HostError> {
+        self.host.admit(&self.frame, &self.entry)
+    }
+
+    /// How a cancelled call to the model ends.
+    pub(super) fn cancelled(&self) -> HostError {
+        HostError::Cancelled(if self.entry.location == Location::Local {
+            ::ratio::host::CancelOutcome::Aborted
+        } else {
+            ::ratio::host::CancelOutcome::Abandoned
+        })
+    }
+
+    /// Tells the session something about the call as it runs.
+    pub(super) fn notice(&self, message: String) {
+        (self.entry.calls.emit)(imperium_protocol::session::SessionEvent::Notice { message });
+    }
+
+    /// Tells the watch the text a request carries in place of messages labelled secret.
+    pub(super) fn tell_secret(&self, text: &str, labels: Labels) {
+        if let Some(watch) = self.host.watch.as_ref().filter(|_| !labels.is_empty()) {
+            watch.labelled(text);
+        }
     }
 }
 
@@ -202,25 +297,26 @@ fn chat_labels(
     Ok(labels)
 }
 
-/// The messages a `model.chat` sends for the conversation's `view` (its system message first),
-/// and Imperium's estimate of the request's input with the offered `tools`.
-fn request_messages(view: &ConvView, tools: &[imperium_api::ToolSpec]) -> (Vec<ChatMessage>, u64) {
-    let mut messages = Vec::with_capacity(view.messages.len() + 1);
-    if !view.system.is_empty() {
-        messages.push(ChatMessage::System {
-            content: view.system.clone(),
-        });
-    }
-    messages.extend(view.messages.iter().map(chat_message));
-    let input_estimate = messages
+/// Imperium's estimate of a request's input, for the usage of a reply that reports none.
+fn input_estimate(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) -> u64 {
+    let messages: u64 = messages
         .iter()
         .map(|m| estimate_tokens(&m.to_wire().to_string()))
-        .sum::<u64>()
-        + tools
-            .iter()
-            .map(|t| estimate_tokens(&t.to_wire().to_string()))
-            .sum::<u64>();
-    (messages, input_estimate)
+        .sum();
+    let tools: u64 = tools
+        .iter()
+        .map(|t| estimate_tokens(&t.to_wire().to_string()))
+        .sum();
+    messages + tools
+}
+
+/// The tokens a local model's slot reserves for a request.
+fn prompt_tokens(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) -> u32 {
+    let tools: Vec<String> = tools.iter().map(|t| t.to_wire().to_string()).collect();
+    crate::runtime::whole(crate::runtime::prompt_tokens(
+        messages,
+        tools.iter().map(String::as_str),
+    ))
 }
 
 impl RatioHost {
@@ -236,7 +332,7 @@ impl RatioHost {
         self.convs.current(&frame.path, context)
     }
 
-    /// The checks of a `model.chat` and the start of its request.
+    /// The checks of a `model.chat`, and what its request is made from.
     pub(super) fn begin_chat(
         self: &Arc<Self>,
         frame: &FrameCtx,
@@ -270,10 +366,10 @@ impl RatioHost {
         let name = self.chat_model_name(frame, req)?;
         let entry = self.model(&name)?.clone();
         entry.refuse_unavailable()?;
-        let (view, spans) = self.convs.view_with_spans(&owner, id)?;
+        let snapshot = self.convs.snapshot(&owner, id)?;
         self.refuse_pending(id)?;
         let tools = self.offered_specs(frame, req.tools.as_ref());
-        let labels = chat_labels(&view, req, &entry, &name)?;
+        let labels = chat_labels(&snapshot.view, req, &entry, &name)?;
         let opts = options_of(&req.options);
         let (seam, sampling_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
         self.admit(frame, &entry)?;
@@ -282,63 +378,26 @@ impl RatioHost {
         }
         // The safe point only once every check passed: a refused call takes nothing in. What
         // it takes in is unlabelled, so the labels checked above still hold.
-        let (view, spans) = if main {
+        let snapshot = if main {
             self.take_safe_point();
-            self.convs.view_with_spans(&owner, id)?
+            self.convs.snapshot(&owner, id)?
         } else {
-            (view, spans)
+            snapshot
         };
-        self.tell_labelled(&view);
-        let (messages, input_estimate) = request_messages(&view, &tools);
-        let context = self
-            .context_accounting
-            .as_ref()
-            .map(|accounting| accounting.request(&messages, &tools, spans));
-        let remote = entry.location != Location::Local;
-        let prompt_tokens = entry.model.local.then(|| {
-            crate::runtime::whole(crate::runtime::prompt_tokens(
-                &messages,
-                tools
-                    .iter()
-                    .map(|t| t.to_wire().to_string())
-                    .collect::<Vec<_>>()
-                    .iter()
-                    .map(String::as_str),
-            ))
-        });
-        let route = crate::runtime::Route {
-            main,
-            conv: (!main).then_some(id),
-        };
-        let stream = self.start_stream(
-            frame,
-            cx,
-            StreamRequest {
-                entry,
-                messages,
-                tools,
-                max_tokens: req.max_tokens,
-                input_estimate,
-                labels,
-                usage: self.usage.clone(),
-                seam,
-                raw: None,
-                extras: Arc::default(),
-                observe: None,
-                prompt_tokens,
-                route,
-                context,
-            },
-            main,
-        );
+        self.tell_labelled(&snapshot.view);
         Ok(ChatCall {
             host: Arc::clone(self),
-            stream,
+            frame: frame.clone(),
+            cx,
+            entry,
+            snapshot,
+            tools,
+            max_tokens: req.max_tokens,
+            seam,
             owner,
             conv: id,
             labels,
             main,
-            remote,
         })
     }
 

@@ -26,6 +26,10 @@ use crate::agent::effective_call;
 use crate::breakdown::{Category, PART_SEPARATOR, Spans, estimate_tokens, restored_spans};
 use crate::instructions;
 
+mod notices;
+
+pub(crate) use notices::{inlined_references, notices_block};
+
 /// The most tokens the user's current task keeps, and the share of the budget (one part in this
 /// many) it never exceeds. A longer one is shortened in the middle, with a mark.
 const TASK_TOKENS: u64 = 4_096;
@@ -288,7 +292,7 @@ fn carried_requests(summary: &str) -> Vec<String> {
 /// The summary a model wrote, with the tags of the engine's own blocks broken: text it repeats
 /// from a tool result cannot pose as the user's request.
 pub(crate) fn defang(summary: &str) -> String {
-    [TASK_OPEN, FILES_OPEN, SUMMARY_CLOSE]
+    [TASK_OPEN, FILES_OPEN, notices::NOTICES_OPEN, SUMMARY_CLOSE]
         .iter()
         .fold(summary.to_string(), |text, tag| {
             text.replace(*tag, &tag.replace('<', "\u{2039}"))
@@ -301,6 +305,7 @@ fn escape(text: &str) -> String {
     text.replace(TASK_OPEN, "<\\current-task>")
         .replace(TASK_CLOSE, "<\\/current-task>")
         .replace(FILES_OPEN, "<\\working-files>")
+        .replace(notices::NOTICES_OPEN, "<\\app-notices>")
         .replace(SUMMARY_CLOSE, "<\\/conversation-summary>")
         .replace(REQUEST, "\n\\[request]\n")
 }
