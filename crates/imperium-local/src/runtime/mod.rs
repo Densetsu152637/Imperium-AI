@@ -35,6 +35,7 @@ use crate::runtime_check::{self, RuntimeCheck};
 mod builds;
 mod download;
 mod extract;
+pub(crate) mod github;
 mod release;
 mod resolve;
 mod roots;

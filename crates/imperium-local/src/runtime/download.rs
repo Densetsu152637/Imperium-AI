@@ -14,14 +14,11 @@ pub(super) async fn download(
 ) -> Result<(), InstallError> {
     let expected = expected_sha256(asset)?;
     let fail = |error: String| InstallError::Download(asset.name.clone(), error);
-    let response = http
+    let request = http
         .get(&asset.url)
         .header("Accept", "application/octet-stream")
-        .header("User-Agent", USER_AGENT)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| fail(error.to_string()))?;
+        .header("User-Agent", USER_AGENT);
+    let response = github::send(request).await.map_err(fail)?;
     let mut out = std::fs::File::create(file).map_err(io(file.display().to_string()))?;
     let mut hasher = Sha256::new();
     let mut body = response.bytes_stream();
