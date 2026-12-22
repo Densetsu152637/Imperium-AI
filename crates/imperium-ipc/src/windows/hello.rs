@@ -213,12 +213,17 @@ mod tests {
     }
 
     /// What the prototype answers on a CI runner, where Hello is never set up: unavailable, so an
-    /// approval there would be `dialog-only`. Printed so the CI log records it. Outside CI it
-    /// would prompt whoever runs the tests, so it is skipped there.
+    /// approval there would be `dialog-only`. Printed so the CI log records it. Anywhere Hello is
+    /// set up it would prompt whoever is at the desktop, so it runs only when
+    /// `IMPERIUM_TEST_WINDOWS_HELLO` is `1`, which the hosted Windows job sets. `CI` is not
+    /// enough: a local run of the CI checks sets it too.
     #[test]
     fn a_runner_without_windows_hello_is_unavailable() {
-        if std::env::var_os("CI").is_none() {
-            println!("skipped: outside CI this would raise a real Windows Hello prompt");
+        if std::env::var("IMPERIUM_TEST_WINDOWS_HELLO").as_deref() != Ok("1") {
+            println!(
+                "skipped: this can raise a real Windows Hello prompt; set \
+                 IMPERIUM_TEST_WINDOWS_HELLO=1 where Hello is not set up"
+            );
             return;
         }
         let answer = hello_check("approve a test plugin", Duration::from_secs(20));
