@@ -3,5 +3,14 @@
   "identifier": "default",
   "description": "The main window may call the app's own commands and nothing else: no fs, shell, http or dialog plugin",
   "windows": ["main"],
-  "permissions": ["allow-app-ready"]
+  "permissions": [
+    "allow-app-ready",
+    "allow-computers",
+    "allow-open-link",
+    "allow-pair",
+    "allow-reconnect",
+    "allow-rpc-call",
+    "allow-rpc-subscribe",
+    "allow-unpair"
+  ]
 }

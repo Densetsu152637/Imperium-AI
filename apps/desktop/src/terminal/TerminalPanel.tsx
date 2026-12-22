@@ -22,6 +22,7 @@ import { EmptyState, IconButton, Notice, Tabs, tabPanelProps, useConfirm } from 
 
 import { LoadingState } from "../components/LoadingState";
 import { attachedUrl } from "../daemon/userCall.ts";
+import { fileCaller } from "../files/caller.ts";
 import { openAt } from "../files/openAt.ts";
 import { useSettings } from "../settings/settings";
 import { bindingFor } from "../settings/shortcuts.ts";
@@ -367,7 +368,7 @@ async function followLink(latest: Latest, says: Says, address: string, visible: 
   const view = latest.current;
   if (!view) return;
   const roots = address.startsWith("file:")
-    ? await view.client.call<FilesRootsResult>("files.roots", { session_id: view.sessionId }).then(
+    ? await fileCaller(view.client).call<FilesRootsResult>("files.roots", { session_id: view.sessionId }).then(
         (answer) => answer.roots,
         () => [],
       )
@@ -381,7 +382,7 @@ async function followLink(latest: Latest, says: Says, address: string, visible: 
     confirmLabel: file ? "Open file" : "Open link",
   });
   if (!yes) return;
-  if (verdict.kind === "file") return openAt(verdict.root, verdict.path);
+  if (verdict.kind === "file") return openAt(verdict.root, verdict.path, verdict.line, verdict.column);
   await openExternal(verdict.address).catch((failure: unknown) => says.note(`Link not opened. ${String(failure)}`));
 }
 

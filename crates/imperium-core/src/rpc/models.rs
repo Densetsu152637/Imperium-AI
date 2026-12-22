@@ -104,6 +104,7 @@ impl Connection {
                 |_: LocalModelListParams| {
                     let state = Arc::clone(&self.state);
                     async move {
+                        state.check_runtime_support().await;
                         let mut listing = state.local_models();
                         if let Some(hardware) = listing.hardware.as_mut() {
                             let dir = state.settings().models.download_dir(state.data_dir());
@@ -145,10 +146,22 @@ impl Connection {
             ModelRescan::NAME => call_later::<ModelRescan, _>(c.params.take(), c.later, |_| {
                 crate::onboarding::rescan_models(Arc::clone(&self.state))
             }),
-            ModelUse::NAME => call::<ModelUse>(c.params.take(), |params: ModelUseParams| {
-                self.user_only_setting_gate("change models.default")?;
-                crate::onboarding::use_model(&self.state, params)
-            }),
+            ModelUse::NAME => match self.user_only_setting_gate("change models.default") {
+                Err(refused) => call::<ModelUse>(c.params.take(), |_: ModelUseParams| Err(refused)),
+                Ok(()) => call_later::<ModelUse, _>(c.params.take(), c.later, |params| {
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        // What the runtime cannot run is known before the model is chosen.
+                        state.check_runtime_support().await;
+                        crate::local::refuse_unusable_default(
+                            &state,
+                            "models.default",
+                            &Value::String(params.model.clone()),
+                        )?;
+                        crate::onboarding::use_model(&state, params)
+                    }
+                }),
+            },
             // Adding an endpoint writes the user's settings whether or not it becomes the
             // default (`models.default`): an endpoint of the same name has its `base_url` and its
             // `<id>-api-key` secret replaced, which would send the user's work and key elsewhere.

@@ -1,0 +1,166 @@
+/* Buttons, fields and the select, on the shared tokens (docs/22, spacing, shape and size). */
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  min-height: var(--control-h);
+  padding: 0 var(--sp-3);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-full);
+  color: inherit;
+  font: inherit;
+  font-size: var(--fs-md);
+  cursor: pointer;
+}
+
+button:active:not(:disabled) {
+  background: var(--surface-active);
+}
+
+button:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: default;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  font-weight: var(--fw-medium);
+}
+
+button.primary:active:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+button.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+button.ghost:active:not(:disabled) {
+  background: var(--state-press);
+}
+
+button.danger {
+  color: var(--danger);
+}
+
+button.icon-only {
+  width: var(--control-h);
+  padding: 0;
+}
+
+button.link {
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--link);
+}
+
+.lucide {
+  flex: none;
+  width: var(--icon);
+  height: var(--icon);
+}
+
+.field {
+  width: 100%;
+  min-height: var(--control-h);
+  padding: 0 var(--control-pad);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  color: inherit;
+  font: inherit;
+}
+
+.field[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.field-label {
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+}
+
+.field-hint,
+.field-error {
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+
+.field-error {
+  color: var(--danger);
+}
+
+button.select {
+  justify-content: space-between;
+  min-width: 0;
+  background: var(--surface-sunken);
+  border-color: var(--border-control);
+  border-radius: var(--radius-sm);
+}
+
+.select-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-list {
+  position: fixed;
+  z-index: var(--z-popover);
+  max-width: calc(100vw - 2 * var(--sp-4));
+  margin: 0;
+  padding: var(--sp-1);
+  overflow-y: auto;
+  list-style: none;
+  background: var(--surface-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--elev-2);
+  outline: none;
+}
+
+.select-list.above {
+  transform: translateY(-100%);
+}
+
+.select-option {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--row-h);
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-md);
+}
+
+.select-option.active {
+  background: var(--state-hover);
+}
+
+.select-check {
+  flex: none;
+  width: var(--icon);
+}
+
+.select-option-text {
+  display: flex;
+  flex-direction: column;
+}
+
+.select-option-description {
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}

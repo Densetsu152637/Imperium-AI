@@ -34,7 +34,8 @@ repo: string | null,
  */
 mmproj: string | null, 
 /**
- * Why it cannot be used on this machine, when it cannot (such as vLLM models off Linux).
+ * Why it cannot be used on this machine, when it cannot (such as vLLM models off Linux, or
+ * a model the installed llama.cpp is too old for), with what to do about it.
  */
 problem: string | null, 
 /**
@@ -48,9 +49,10 @@ refusals_removed?: string, architecture: string | null, quantization: string | n
  */
 required_bytes: number, 
 /**
- * How the model would load on this machine when nothing else is loaded.
+ * How the model would load on this machine when nothing else is loaded; `gpu (experts in
+ * RAM)` when `cpu_moe_layers` keeps expert tensors out of the GPU.
  */
-placement: "gpu" | "partial" | "cpu" | "none", 
+placement: "gpu" | "gpu (experts in RAM)" | "partial" | "cpu" | "none", 
 /**
  * Layers on the GPU: the loaded server's, else what loading it now would give (the
  * planner's estimate under its settings, beside the models loaded).
@@ -109,13 +111,15 @@ pool_reserved_tokens: number,
 /**
  * False when the model may not be used: the user switched it off ("Use this model" in the
  * model configuration dialog, `models.disabled`), or local models are off
- * (`models.local.enabled`, see [`LocalModelListResult::local_enabled`]). It is not routed
- * to, offered to agents, or selectable.
+ * (`models.local.enabled`, see [`LocalModelListResult::local_enabled`]), or the installed
+ * llama.cpp is too old for it (`problem` says so). It is not routed to, offered to agents,
+ * or selectable.
  */
 enabled: boolean, 
 /**
  * The model's own switch alone, whatever the global one says: false when the user switched
- * this model off. A model runs when `own_enabled` and the global switch are both on.
+ * this model off. A model runs when `own_enabled` and the global switch are both on and it
+ * has no `problem`.
  */
 own_enabled: boolean, 
 /**

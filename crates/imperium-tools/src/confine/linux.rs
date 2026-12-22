@@ -1,5 +1,5 @@
-//! The Linux profile: bubblewrap, resolved by absolute path (never through `PATH`), started from
-//! an empty root. Only the environment root (at its own path) and the system library folders are
+//! The Linux profile: bubblewrap, found at a fixed path by the lookup the OS tier uses
+//! ([`imperium_sandbox::bubblewrap_program`], never through `PATH`), started from an empty root. Only the environment root (at its own path) and the system library folders are
 //! bound, read-only; there is no `/home` and no `/etc`. The builders are plain functions over
 //! values so they are tested on every OS; only the parts that run `bwrap` are Linux-only.
 
@@ -8,11 +8,9 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{Launch, Profile, Unavailable};
+use imperium_sandbox::{BWRAP_FIXED_PATHS, PROBE_TIME_LIMIT, output_within};
 
-/// Where `bwrap` is looked for, in order. Never `PATH`: a writable folder early in it would
-/// replace the sandbox.
-const BWRAP: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
+use super::{Launch, Profile, Unavailable};
 
 /// The system folders a dynamically linked program needs, bound as they exist.
 const SYSTEM: [&str; 4] = ["/usr", "/lib", "/lib64", "/lib32"];
@@ -24,12 +22,12 @@ pub(crate) enum SystemEntry {
     Link { path: PathBuf, target: PathBuf },
 }
 
-/// The first of [`BWRAP`] that `is_file` accepts.
-pub(crate) fn locate(is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    BWRAP
-        .iter()
-        .map(PathBuf::from)
-        .find(|candidate| is_file(candidate))
+/// The refusal where there is no bubblewrap to run.
+fn missing() -> Unavailable {
+    Unavailable::new(format!(
+        "bubblewrap was not found as a root-owned program at {}; install the bubblewrap package",
+        BWRAP_FIXED_PATHS.join(", ")
+    ))
 }
 
 /// The system folders that exist on this host, folder or link.
@@ -124,14 +122,14 @@ pub(crate) fn probe_program(is_file: impl Fn(&Path) -> bool) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/usr/bin/true"))
 }
 
-/// Runs the probe with `bwrap`; the reason on failure.
+/// Runs the probe with `bwrap`, for at most [`PROBE_TIME_LIMIT`]; the reason on failure.
 pub(crate) fn run_probe(bwrap: &Path, system: &[SystemEntry]) -> Result<(), String> {
-    let output = std::process::Command::new(bwrap)
+    let mut command = std::process::Command::new(bwrap);
+    command
         .env_clear()
-        .args(probe_args(system, &probe_program(Path::is_file)))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("{} could not be started: {error}", bwrap.display()))?;
+        .args(probe_args(system, &probe_program(Path::is_file)));
+    let output = output_within(&mut command, PROBE_TIME_LIMIT)
+        .map_err(|error| format!("{} could not be run: {error}", bwrap.display()))?;
     if output.status.success() {
         return Ok(());
     }
@@ -151,10 +149,7 @@ pub(crate) fn available_with(
     probe: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<(), Unavailable> {
     let Some(bwrap) = locate() else {
-        return Err(Unavailable::new(format!(
-            "bubblewrap was not found at {} or {}; install the bubblewrap package",
-            BWRAP[0], BWRAP[1]
-        )));
+        return Err(missing());
     };
     probe(&bwrap).map_err(Unavailable::new)
 }
@@ -162,7 +157,9 @@ pub(crate) fn available_with(
 #[cfg(target_os = "linux")]
 pub(crate) fn available() -> Result<(), Unavailable> {
     let system = system_entries();
-    available_with(|| locate(Path::is_file), |bwrap| run_probe(bwrap, &system))
+    available_with(imperium_sandbox::bubblewrap_program, |bwrap| {
+        run_probe(bwrap, &system)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -171,12 +168,7 @@ pub(crate) fn launch(
     program: &Path,
     args: &[OsString],
 ) -> Result<Launch, Unavailable> {
-    let Some(bwrap) = locate(Path::is_file) else {
-        return Err(Unavailable::new(format!(
-            "bubblewrap was not found at {} or {}; install the bubblewrap package",
-            BWRAP[0], BWRAP[1]
-        )));
-    };
+    let bwrap = imperium_sandbox::bubblewrap_program().ok_or_else(missing)?;
     Ok(Launch {
         program: bwrap,
         args: bwrap_args(profile, &system_entries(), program, args),
@@ -319,25 +311,12 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_is_found_by_absolute_path_only() {
-        assert_eq!(
-            locate(|path| path == Path::new("/bin/bwrap")),
-            Some(PathBuf::from("/bin/bwrap"))
-        );
-        assert_eq!(
-            locate(|_| true),
-            Some(PathBuf::from("/usr/bin/bwrap")),
-            "the first location wins"
-        );
-        assert_eq!(locate(|_| false), None);
-        assert!(BWRAP.iter().all(|path| path.starts_with('/')));
-    }
-
-    #[test]
     fn a_missing_bwrap_is_unavailable_with_a_reason() {
         let error = available_with(|| None, |_| Ok(())).unwrap_err();
         assert!(error.reason.contains("bubblewrap was not found"), "{error}");
-        assert!(error.reason.contains("/usr/bin/bwrap"), "{error}");
+        for path in BWRAP_FIXED_PATHS {
+            assert!(error.reason.contains(path), "{error}");
+        }
     }
 
     #[test]
@@ -364,6 +343,6 @@ mod tests {
         assert!(error.contains("could not create a sandbox"), "{error}");
         assert!(error.contains("AppArmor"), "{error}");
         let missing = run_probe(Path::new("/nonexistent/bwrap"), &[]).unwrap_err();
-        assert!(missing.contains("could not be started"), "{missing}");
+        assert!(missing.contains("could not be run"), "{missing}");
     }
 }

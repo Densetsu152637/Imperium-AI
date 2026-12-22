@@ -43,7 +43,7 @@ use std::{
         process::CommandExt as _,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::OnceLock,
     thread::JoinHandle,
 };
@@ -55,8 +55,8 @@ use imperium_script::windows::{
 };
 
 use crate::{
-    Backend, HostPaths, Probe, ProbeReason, Run, RunPaths, RunRoot, SandboxError, SandboxSpec,
-    check_read_grant,
+    Backend, HostPaths, PROBE_TIME_LIMIT, Probe, ProbeReason, Run, RunPaths, RunRoot, SandboxError,
+    SandboxSpec, check_read_grant, output_within,
     paths::{canonical, key, within},
 };
 
@@ -343,14 +343,12 @@ impl AppContainer {
             "cmd.exe".into(),
             vec!["/D".into(), "/C".into(), script.into()],
         );
-        let output = self
-            .command(&spec)
-            .map_err(|error| match error {
-                SandboxError::Unavailable(reason) => reason,
-                error => ProbeReason::Other(error.to_string()),
-            })?
-            .stdin(Stdio::null())
-            .output()
+        let mut command = self.command(&spec).map_err(|error| match error {
+            SandboxError::Unavailable(reason) => reason,
+            error => ProbeReason::Other(error.to_string()),
+        })?;
+        // A probe that hangs has failed, as on Linux.
+        let output = output_within(&mut command, PROBE_TIME_LIMIT)
             .map_err(|error| other("cannot start the launcher", &error))?;
         if output.status.success() {
             return if run.paths().workspace.join("probe-write").is_file() {

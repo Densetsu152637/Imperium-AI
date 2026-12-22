@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Set the default | Settings -> Models -> "Default model" (`models.default`) pick a spec, or Local models row "Use" | New sessions start on it; "default" badge in Local models; applies without restart |
+| 1 | Set the default | Settings -> Models -> "Default model" (`models.default`) pick a spec, or Local models row "Make default" | New sessions start on it; "default" badge in Local models; applies without restart |
 | 2 | Clear it | "reset" on the row | New sessions show Model select with "No model - Pick one later; messages wait until then" |
 | 3 | Default turned off | Switch the default model off in Local models | New session shows "Your default model is off; pick one." |
 | 4 | Suggestion card | In a session an entry "Model download suggestion" appears with a table Model, Quant, Size, Fit, a progress area and buttons "Download", "Not now", "Don't ask again" | "Download" starts a job (progress "<label> progress"), then the card offers to switch the session; "Not now" hides this one ("Not now."); "Don't ask again" turns the setting off |
@@ -20,13 +20,15 @@ Steps
 Settings covered here (app settings)
 `houseModelsDismissed`.
 
+A model the installed llama.cpp is too old for shows "cannot run here", with the build it needs and the update command below its row; "Make default" and "Test" are unavailable. After an update the row is usable again. When such a model was the default, a warning above the model folders says that it no longer is, and why. A model with experts in RAM shows "experts of N layers in RAM" in its fit.
+
 Success criteria
 
 - The default survives restart and drives New session; dismissed cards stay dismissed; suggestion setting persists.
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
-| 1 | Chosen model has a problem (no runtime) | Use disabled with the reason |
+| 1 | Chosen model has a problem (no runtime) | "Make default" unavailable with the reason |
 | 4 | Download fails | Card shows the failure with Retry via Download; session continues |
 | 4 | Disk space insufficient | Fit column says so; Download still allowed or disabled (record) |
 | 6 | Text mentions Emperor/Consul as models while the Doctrine says Emperor is a Ratio profile and Princeps is the model | Stale wording: suspected issue S-11 |
@@ -44,3 +46,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-23 LAND-547: "Use" is "Make default"; models the runtime is too old for. Not walked.

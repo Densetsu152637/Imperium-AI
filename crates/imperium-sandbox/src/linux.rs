@@ -16,26 +16,24 @@
 //! command. The memory and process caps come from the `imperium-limits` unit the caller starts
 //! this command in, and the cgroup it joins is inherited by everything in the sandbox.
 //!
-//! bubblewrap is looked for at `/usr/bin/bwrap` and `/usr/local/bin/bwrap` before `PATH`, so a
-//! folder a project puts first on `PATH` cannot supply it; [`BWRAP_ENV`] names it outright.
+//! bubblewrap is the root-owned program at a fixed path that every part of the workspace uses
+//! ([`bubblewrap_program`]), never one found through `PATH`, so a folder a project puts on `PATH`
+//! cannot supply it; [`BWRAP_ENV`] names it outright.
 
 use std::{
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use crate::{
-    Backend, Probe, ProbeReason, Run, RunRoot, SandboxError, SandboxSpec, seccomp,
-    system_program_folders,
+    BWRAP_FIXED_PATHS, Backend, PROBE_TIME_LIMIT, Probe, ProbeReason, Run, RunRoot, SandboxError,
+    SandboxSpec, bubblewrap_program, output_within, seccomp, system_program_folders,
 };
 
 /// The descriptor bubblewrap reads its seccomp program from.
 const SECCOMP_FD: &str = "9";
-
-/// Where bubblewrap is looked for first, in order, before `PATH`.
-pub const BWRAP_FIXED_PATHS: [&str; 2] = ["/usr/bin/bwrap", "/usr/local/bin/bwrap"];
 
 /// Names the bubblewrap program outright (an absolute path), in place of the search; a path that
 /// is not an absolute path to a file leaves the sandbox without one (`bubblewrap missing`).
@@ -139,8 +137,8 @@ fn untrusted_reason(program: &Path, untrusted: &[&Path]) -> Option<String> {
 }
 
 impl Bubblewrap {
-    /// Takes the program [`BWRAP_ENV`] names, else looks for `bwrap` at
-    /// [`BWRAP_FIXED_PATHS`], else on `PATH`.
+    /// Takes the program [`BWRAP_ENV`] names, else the one at a fixed path
+    /// ([`bubblewrap_program`]).
     #[must_use]
     pub fn discover(root: RunRoot) -> Self {
         Self::discover_excluding(root, &[])
@@ -161,9 +159,8 @@ impl Bubblewrap {
         }
     }
 
-    /// Looks for `bwrap` on `search` alone (a `PATH`-shaped list), or, when `None`, at
-    /// [`BWRAP_FIXED_PATHS`] and then on the process's own `PATH`. A test seam for "bubblewrap
-    /// is not installed".
+    /// Looks for `bwrap` on `search` alone (a `PATH`-shaped list), or, when `None`, only at the
+    /// fixed paths ([`bubblewrap_program`]). A test seam for "bubblewrap is not installed".
     #[must_use]
     pub fn discover_in(root: RunRoot, search: Option<&OsStr>) -> Self {
         Self::discover_in_excluding(root, search, &[])
@@ -178,11 +175,7 @@ impl Bubblewrap {
     ) -> Self {
         let program = match search {
             Some(search) => find_program("bwrap", search),
-            None => BWRAP_FIXED_PATHS
-                .iter()
-                .map(PathBuf::from)
-                .find(|path| path.is_file())
-                .or_else(|| find_program("bwrap", &std::env::var_os("PATH")?)),
+            None => bubblewrap_program(),
         };
         Self::with_program(root, program, untrusted)
     }
@@ -225,14 +218,15 @@ impl Bubblewrap {
         self.program.as_deref()
     }
 
-    /// Whether the program in use was found on `PATH` (or named by [`BWRAP_ENV`]) rather than
-    /// at one of [`BWRAP_FIXED_PATHS`].
+    /// Whether the program in use was named by [`BWRAP_ENV`] (or found on a test's search list)
+    /// rather than at one of [`BWRAP_FIXED_PATHS`], or where one of them links to.
     #[must_use]
     pub fn program_is_from_path(&self) -> bool {
         self.program.as_deref().is_some_and(|program| {
-            !BWRAP_FIXED_PATHS
-                .iter()
-                .any(|fixed| program == Path::new(fixed))
+            !BWRAP_FIXED_PATHS.iter().any(|fixed| {
+                program == Path::new(fixed)
+                    || fs::canonicalize(fixed).is_ok_and(|resolved| resolved == program)
+            })
         })
     }
 
@@ -394,12 +388,9 @@ fn refuse_live_grant(grant: &Path) -> Result<(), SandboxError> {
 }
 
 fn read_version(program: &Path) -> Option<BubblewrapVersion> {
-    let output = Command::new(program)
-        .arg("--version")
-        .env_clear()
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut command = Command::new(program);
+    command.arg("--version").env_clear();
+    let output = output_within(&mut command, PROBE_TIME_LIMIT).ok()?;
     BubblewrapVersion::parse(String::from_utf8_lossy(&output.stdout).trim())
 }
 
@@ -457,10 +448,8 @@ impl Backend for Bubblewrap {
             .command(&spec)
             .map_err(|error| ProbeReason::Other(error.to_string()))
             .and_then(|mut command| {
-                command
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|error| ProbeReason::Other(format!("cannot start it: {error}")))
+                output_within(&mut command, PROBE_TIME_LIMIT)
+                    .map_err(|error| ProbeReason::Other(format!("cannot run it: {error}")))
             });
         drop(run);
         match outcome {
@@ -795,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_paths_are_preferred_to_path() {
+    fn only_a_fixed_path_supplies_bubblewrap() {
         let mut found = backend(None);
         assert!(!found.program_is_from_path());
         found.program = Some(PathBuf::from("/home/me/project/bin/bwrap"));
@@ -804,16 +793,10 @@ mod tests {
             found.program(),
             Some(Path::new("/home/me/project/bin/bwrap"))
         );
-        // With no search list given, a fixed path that exists wins over anything on `PATH`.
+        // With no search list given, it is the shared lookup's program or none.
         let discovered = Bubblewrap::discover_in(RunRoot::new(PathBuf::from("/var/empty")), None);
-        if let Some(fixed) = BWRAP_FIXED_PATHS
-            .iter()
-            .map(PathBuf::from)
-            .find(|path| path.is_file())
-        {
-            assert_eq!(discovered.program(), Some(fixed.as_path()));
-            assert!(!discovered.program_is_from_path());
-        }
+        assert_eq!(discovered.program(), bubblewrap_program().as_deref());
+        assert!(!discovered.program_is_from_path());
     }
 
     #[test]

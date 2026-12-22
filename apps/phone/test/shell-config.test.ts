@@ -52,6 +52,33 @@ test("no fs, shell, http or dialog plugin is used", () => {
   assert.doesNotMatch(pkg, forbidden);
 });
 
+test("the page cannot open links itself: the opener is called by the app's own command only", () => {
+  assert.match(read("src/lib.rs"), /open_js_links_on_click\(false\)/);
+  assert.ok(capability.permissions.every((permission) => !permission.includes("opener:")));
+  assert.doesNotMatch(readFileSync(new URL("../package.json", import.meta.url), "utf8"), /plugin-opener/);
+});
+
+test("the end-to-end entry point is behind a feature that is off and refuses a release build", () => {
+  // The phone workflow also builds a release APK and looks for it there (ci/e2e-absent.sh).
+  const manifest = read("Cargo.toml");
+  assert.match(manifest, /^e2e = \[\]$/m);
+  assert.doesNotMatch(manifest, /^default\s*=/m);
+  const lib = read("src/lib.rs");
+  const uses = [...lib.matchAll(/^.*\be2e\b(?!`).*$/gm)].map((match) => match[0].trim());
+  assert.deepEqual(uses, ['#[cfg(feature = "e2e")]', "mod e2e;", '#[cfg(feature = "e2e")]', "e2e::start(app.handle().clone());"]);
+  assert.match(lib, /#\[cfg\(feature = "e2e"\)\]\r?\nmod e2e;/);
+  assert.match(read("src/e2e.rs"), /#\[cfg\(not\(debug_assertions\)\)\]\r?\ncompile_error!/);
+});
+
+test("the end-to-end scripts look for what the app writes and reads", () => {
+  const entry = read("src/e2e.rs");
+  const script = (name: string) => readFileSync(new URL(`ci/${name}`, import.meta.url), "utf8");
+  const value = (name: string) => new RegExp(`const ${name}: &str = "([^"]+)";`).exec(entry)?.[1];
+  assert.ok(script("android-e2e.sh").includes(`uri_name=${value("URI_FILE")}\n`));
+  assert.ok(script("android-e2e.sh").includes(`app_id=${conf.identifier}`));
+  assert.ok(script("e2e-absent.sh").includes(`mark=${value("LOG_MARK")}\n`));
+});
+
 test("the iOS smoke script waits for the ready line in the app's unified log", () => {
   // Tauri on iOS redirects stderr to os_log under the bundle id, so simctl's output files miss it.
   const smoke = readFileSync(new URL("ci/ios-smoke.sh", import.meta.url), "utf8");

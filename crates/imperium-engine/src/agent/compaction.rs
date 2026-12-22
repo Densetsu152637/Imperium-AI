@@ -138,14 +138,17 @@ impl Agent {
             return 0;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let mut trimmed = compact::trim_results(&self.messages, keep, need, &|content| {
-            self.already_ejected(content)
+        let ejected = |content: &str| self.already_ejected(content);
+        let held = self.held_results();
+        let mut trimmed = compact::trim_results(&self.messages, keep, need, &ejected, &|index| {
+            held.pinned.contains(&index) || held.needed.contains(&index)
         });
         let mut freed: u64 = trimmed.iter().map(|result| result.freed_tokens).sum();
-        if freed < need && keep > 1 {
-            // Not enough outside the usual recent turns: only the newest turn is kept whole.
-            trimmed = compact::trim_results(&self.messages, 1, need, &|content| {
-                self.already_ejected(content)
+        if freed < need && (keep > 1 || !held.needed.is_empty()) {
+            // Not enough outside the usual recent turns: only the newest turn is kept whole, and
+            // what a later plan step needs gives way too. What the user pinned never does.
+            trimmed = compact::trim_results(&self.messages, 1, need, &ejected, &|index| {
+                held.pinned.contains(&index)
             });
             freed = trimmed.iter().map(|result| result.freed_tokens).sum();
         }
@@ -230,10 +233,14 @@ impl Agent {
             return false;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let stale =
+        let held = self.held_results();
+        let mut stale =
             compact::stale_results(&self.messages, keep, self.scopes.enabled(), &|content| {
                 self.already_ejected(content)
             });
+        stale.retain(|result| {
+            !held.pinned.contains(&result.index) && !held.needed.contains(&result.index)
+        });
         let freed: u64 = stale.iter().map(|result| result.freed_tokens).sum();
         let after = tokens.saturating_sub(freed);
         if stale.is_empty() || after >= trigger * compact::BELOW_TRIGGER_PERCENT / 100 {
@@ -439,7 +446,8 @@ impl Agent {
         // the files' paths, and the plan. Loaded reference text gives way before any of it.
         let limits = kept::limits(budget);
         let notes_all = kept::notes(&self.messages, &self.spans, self.messages.len(), limits);
-        let pinned_all = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
+        // With task scopes on, without the references of work that is over.
+        let pinned_all = self.carried_context(self.messages.len());
         // The plan is put back after the summary too, so it is part of the base as well.
         let plan_tokens = lock(&self.plan)
             .as_ref()
@@ -453,7 +461,19 @@ impl Agent {
         // What the workflow requires is kept before every other reference.
         let required = lock(&self.required).clone();
         let required_tokens = kept::required_tokens(&pinned_all, &required);
-        let Some(shares) = kept::shares(budget, trigger, base, required_tokens, |room| {
+        // Results the user pinned or a later plan step needs stay as they are, in up to half of
+        // the room a compaction aims to free and never in a useful summary's, so that a pin can
+        // never keep a conversation from being compacted.
+        let useful = kept::useful_summary(budget);
+        let mut aim = budget * compact::TARGET_PERCENT / 100;
+        if let Some(trigger) = trigger {
+            aim = aim.min(trigger * compact::BELOW_TRIGGER_PERCENT / 100);
+        }
+        let room = (aim.saturating_sub(base) / 2).min(budget.saturating_sub(base + useful));
+        self.sync_pins();
+        let (keep, keep_tokens) = self.keep_through(&before.messages, room);
+        let fixed = base + keep_tokens;
+        let Some(shares) = kept::shares(budget, trigger, fixed, required_tokens, |room| {
             kept::fit_references(&pinned_all, room, &required).tokens()
         }) else {
             // Without room for a useful summary the agent would go on blind: say so instead.
@@ -474,10 +494,9 @@ impl Agent {
             .collect();
         let shares = shares.leaving_room(
             budget,
-            base + carried.tokens(),
+            fixed + carried.tokens(),
             kept::required_tokens(&pinned_all, &again),
         );
-        let useful = kept::useful_summary(budget);
         let keep_from = if force {
             match compact::recent_turns_start(&self.messages, compact::KEEP_TURNS) {
                 Some(start) => Some(start),
@@ -502,13 +521,22 @@ impl Agent {
             let after_summary = kept::join(&[&notes, &loaded]);
             let written = kept::defang(&self.defang_incoming(summary.clone()));
             let block = compact::summary_block(&written, &after_summary);
-            let references = kept::fit_references(
-                &compact::pinned_context(&self.messages, &self.spans, cut),
-                shares.references,
-                &required,
+            let references =
+                kept::fit_references(&self.carried_context(cut), shares.references, &required);
+            let compact::Rebuilt {
+                mut messages,
+                mut spans,
+                kept: results,
+            } = compact::rebuild_keeping(
+                &self.messages,
+                &self.spans,
+                cut,
+                &block,
+                &references.text,
+                &keep,
             );
-            let (mut messages, mut spans) =
-                compact::rebuild(&self.messages, &self.spans, cut, &block, &references.text);
+            // With results kept after it, the summary is a message of its own.
+            let merged = results.added == 0 && compact::merges(&self.messages, cut);
             if self.can_delegate {
                 reattach_state(&mut messages, &mut spans, &self.state);
             }
@@ -522,11 +550,10 @@ impl Agent {
             let after_tokens = after.total();
             if after_tokens <= budget {
                 let summarised_messages = u32::try_from(cut - 1).unwrap_or(u32::MAX);
-                let merged = compact::merges(&self.messages, cut);
                 self.messages = messages;
                 self.spans = spans;
                 // The tags were by message index, which the rebuild moved.
-                self.scopes.rebuilt(cut, merged);
+                self.scopes.rebuilt(cut, merged, &results);
                 self.last_reported = None;
                 self.last_call = None;
                 // The earlier `tool_search` results are gone: parameters are advised again.
@@ -558,7 +585,7 @@ impl Agent {
                 });
             }
             // What the summary took: its message, less the kept message it went into.
-            let host = if compact::merges(&self.messages, cut) {
+            let host = if merged {
                 before.messages[cut]
             } else {
                 compact::MESSAGE_FORMATTING

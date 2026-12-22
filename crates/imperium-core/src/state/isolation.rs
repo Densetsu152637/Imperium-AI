@@ -22,7 +22,9 @@ impl std::fmt::Debug for OsTierProbe {
 
 impl DaemonState {
     /// Resolves an unset `isolation.tier` with `probe`, which runs at most once, and only when
-    /// the tier is unset; the daemon calls this at start, before any session. Until it is
+    /// the tier is unset; the daemon calls this at start, before any session. With
+    /// `isolation.os_backend = "landlock"` the commands would not use the program `probe` tries,
+    /// so [`imperium_tools::probe_landlock_tier`] runs in its place. Until it is
     /// called, an unset tier stays at its `policy` placeholder with no notice (settings built
     /// for tests).
     pub fn resolve_isolation_default(
@@ -45,7 +47,11 @@ impl DaemonState {
         let fallback = match self.isolation_probe.get() {
             Some(probe) if settings.isolation.tier_unset => {
                 let result = self.isolation_probed.get_or_init(|| {
-                    let result = (probe.0)();
+                    let result = if settings.isolation.os_backend == "landlock" {
+                        imperium_tools::probe_landlock_tier(settings.isolation.network)
+                    } else {
+                        (probe.0)()
+                    };
                     match &result {
                         Ok(()) => tracing::info!(
                             "isolation.tier is not set: commands run in the OS sandbox (os)"

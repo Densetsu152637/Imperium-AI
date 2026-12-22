@@ -14,7 +14,7 @@ Steps
 | 4 | Pair | Terminal: `imperium phone pair` | Prints an eight-digit code valid two minutes (and a pairing URI and the TLS fingerprint when the network listener is on) |
 | 5 | On the phone | Open the phone page at `/`, enter the code | Phone shows approvals, activity and running sessions; a one-time code is spent |
 | 6 | Approve from the phone | Trigger a permission request on the desktop (SES-04) | The phone shows Approve and Decline; answering resolves it on the desktop too |
-| 7 | List and revoke | `imperium phone devices`, `imperium phone revoke <id>` | The device disappears; its token can no longer connect |
+| 7 | List and revoke | `imperium phone devices`, `imperium phone revoke <id>` | The device disappears; a connected phone is cut off at once, and its token can no longer connect |
 | 8 | Network listener | Turn on "Allow the phone listener on the network" and use a non-loopback address | Restart; the listener serves HTTPS/WSS with a self-signed certificate; pairing prints the fingerprint to compare on the phone |
 | 9 | Refuse risky values | Set a non-loopback `phone.bind` with the network switch off | Save refuses with the daemon message (loopback only unless allowed) |
 
@@ -53,3 +53,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Gap G-3 recorded (no pairing or device list in the desktop UI).
 - 2026-12-22 CLOSE-1: step 1, the settings table and a branch cover `phone.public_url` and `phone pair --qr`. Not walked.
+- 2026-12-23 LAND-547: step 7, revoking cuts off a connected phone. Not walked.

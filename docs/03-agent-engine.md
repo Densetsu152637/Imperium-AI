@@ -194,6 +194,17 @@ work, and a recall never mistakes the one for the other: each stored copy has a 
 its summary block and index line carry (below).
 An agent whose ids ran out opens no more scopes.
 
+Two things keep a finished scope's results in the conversation. The user can pin a scope or a single
+tool result (`scope.pin`, `scope.unpin`), and a plan step's results, with those of a task or subagent
+inside it, stay while an unfinished step names it in `depends_on`. Steps are matched by the engine's
+own ids, so a retitled step is a new one: the old step's results are let go, and a notice says so.
+Pinned and needed results also stay when old results are cleared and when the conversation is
+compacted. A compaction keeps them as tool results after their own calls, within half of the room it
+aims to free, and tells the user what did not fit. A pin by call id keeps every result with that id.
+After a restart a pinned scope is known by the calls it held; a dependency hold is not brought back,
+so a compaction may then summarise what it kept. A reference loaded with `context_load` inside a
+scope that is over is not carried through a compaction.
+
 The full material of a scope has a place to live before anything uses it: the scope store,
 `<data>/sessions/<session id>.scopes/`, beside the results folder. Each agent of the session has a
 folder of its own in it (`root/` for the root agent, `agent-<key>/` for a subagent), because every
@@ -223,6 +234,16 @@ No migration is needed for the per-agent layout: the store is in no release (and
 flat `<N>.json` directly in `<session id>.scopes/` can only be left by a development build. It is
 ignored: never read or copied to a branch (only an agent's folder is), though it still counts
 against the budget until the session is deleted.
+
+The store is closed to agents. File tools refuse every `<data>/sessions/<id>.scopes` folder and
+`<data>/keys` in every permission mode, searches leave them out, a command that names them asks, and
+the OS and container tiers do not show them. Each file carries a tag, a keyed hash of its content,
+its session, its agent's folder and its name. The keys are in `<data>/keys/scope-store.key`; a new
+one takes over after 90 days and the old ones still verify. A file that does not verify (changed,
+copied from elsewhere, signed with a lost key, or older than the tags) is read as web text,
+untrusted and local-only, and stays so through a rewrite or a branch. Limits: on Windows without an
+isolation tier a command can still reach both folders, and any process of the same user can read the
+key.
 
 With the setting on the agent also has three tools (with it off they are not in its list).
 `recall_scope { id, part?, range? }` reads one of the agent's own ejected scopes back from its
@@ -258,8 +279,9 @@ write) are accepted as they are; leading zeros are read as a number in both (`"0
 repeats its tool, arguments, source label and untrusted flag from the store; the text is the
 stored text exactly, except that an opening of the frame's tags, a scope summary or index, the
 plan or the session state, or a stub, has its first bracket swapped for a look-alike. A result
-that only a model on this machine may read is withheld from any other model, which is told so
-and given the scope's summary in its place. A recall stays within the result-spill threshold:
+that only a model on this machine may read is withheld from any other model, which is told so.
+The scope's summary was written from that result, so it is refused too, naming the scope by its id,
+title, outcome and labels. A recall stays within the result-spill threshold:
 longer material comes in pages, each saying which `range` reads on, so nothing is copied out of
 the store. Like every tool result it is defanged on the way in. A recall belongs to the scope
 that asked, leaves with it (keeping the labels and flags of what it read back: the recall's own

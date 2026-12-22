@@ -3,11 +3,13 @@
 // (kept, and no longer shown) or rejected (reverted in the working tree). Under the files, a
 // commit message prefilled from the session's title, *Commit*, and *Open pull request*; both ask
 // before running unless a permission rule allows them. The checkpoint picker's menu also rewinds
-// the session to a checkpoint (files, conversation, or both).
+// the session to a checkpoint (files, conversation, or both). A row's *Open file* shows the file in
+// the Files panel at its first changed line; that panel's *Show diff* (`openDiff`) shows the row here.
 
-import { History, RefreshCw } from "lucide-react";
-import { useId, useState } from "react";
-import type { SessionReviewResult } from "@imperium/protocol";
+import { FileText, History, RefreshCw } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import type { ReviewFile, SessionReviewResult } from "@imperium/protocol";
 
 import { EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
@@ -15,10 +17,12 @@ import { LoadingState } from "../components/LoadingState";
 import { Menu, type MenuItem } from "../components/Menu";
 import { Select } from "../components/Select";
 import type { DaemonClient, SessionState } from "@imperium/client";
+import { onOpenRequest, openAt, takeDiffRequest } from "../files/openAt.ts";
 import { checkpointLabel, filesIn, reviewBlocked } from "../review/review";
+import { changedFileAt, firstChangedLine, linkResolver, onLinkResolver, reviewPath } from "../sessions/links.ts";
 import { ReviewCommit } from "./review/ReviewCommit";
 import { ReviewFileView } from "./review/ReviewFiles";
-import { useHunkAction, useReviewState, useRewind, useRewindItems, useRun, useShipActions } from "./review/reviewHooks";
+import { useHunkAction, useReviewState, useRewind, useRewindItems, useRun, useShipActions, type ReviewState } from "./review/reviewHooks";
 
 /** The bar: the checkpoint the review is since, Refresh, and the rewind menu. */
 function ReviewBar({
@@ -81,6 +85,101 @@ function NoReview({ reason }: { reason: string | null | undefined }) {
   );
 }
 
+/** Opens a changed file in the Files panel at its first changed line; the reason when it does not open. */
+async function openChanged(file: ReviewFile): Promise<string | null> {
+  const resolver = linkResolver();
+  if (!resolver) return `${file.path} did not open: Imperium Core is not connected.`;
+  const verdict = await resolver.resolveNow(reviewPath(file));
+  // Another session was opened meanwhile: the file is not one of its own.
+  if (linkResolver() !== resolver) return null;
+  if (verdict.kind !== "file") return `${file.path} did not open: ${verdict.reason}`;
+  openAt(verdict.root, verdict.path, firstChangedLine(file));
+  return null;
+}
+
+type Rows = RefObject<HTMLUListElement | null>;
+
+/**
+ * *Open file* of the changed file in row `index`, drawn into the row's own tools (its first
+ * `.review-tools`). A portal, because the row's component is being rewritten by the open UIX/5
+ * change; it becomes one of the row's tools once that is in.
+ */
+function OpenFileTool({ rows, index, file, onResult }: { rows: Rows; index: number; file: ReviewFile; onResult: (problem: string | null) => void }) {
+  const [tools, setTools] = useState<Element | null>(null);
+  useLayoutEffect(() => setTools(rows.current?.children.item(index)?.querySelector(".review-tools") ?? null));
+  if (!tools) return null;
+  return createPortal(
+    <IconButton
+      icon={FileText}
+      size="sm"
+      className="row-tool"
+      label="Open file"
+      tooltip="Open the file in the Files panel, at its first change"
+      onClick={(event) => {
+        // The row's own click folds it.
+        event.preventDefault();
+        void openChanged(file).then(onResult);
+      }}
+    />,
+    tools,
+  );
+}
+
+/** Brings a changed file's row into view, unfolded (a `details`, or a button that says it is folded), with the keyboard on it. */
+function showRow(row: Element | null | undefined): void {
+  if (!row) return;
+  const details = row.querySelector("details");
+  if (details) details.open = true;
+  row.querySelector<HTMLElement>('button[aria-expanded="false"]')?.click();
+  row.scrollIntoView({ block: "start" });
+  row.querySelector<HTMLElement>("summary, button")?.focus({ preventScroll: true });
+}
+
+/** Takes the diffs asked for (`openDiff`) and shows each one's row. True when the last one has no row. */
+function useDiffRequests({ review, since, setSince }: ReviewState, sessionId: string | null, rows: Rows): boolean {
+  const resolver = useSyncExternalStore(onLinkResolver, linkResolver, linkResolver);
+  const [wanted, setWanted] = useState<string | null>(null);
+  const [absent, setAbsent] = useState(false);
+  /** The review on screen when the checkpoint was changed for a request: the one that follows holds the answer. */
+  const outdated = useRef<SessionReviewResult | null>(null);
+
+  useEffect(() => {
+    setWanted(null);
+    setAbsent(false);
+  }, [sessionId]);
+  useEffect(() => {
+    const take = () => {
+      const path = takeDiffRequest();
+      if (path === null) return;
+      setAbsent(false);
+      setWanted(path);
+    };
+    take();
+    return onOpenRequest(take);
+  }, []);
+
+  useEffect(() => {
+    if (wanted === null || !review || !resolver || review === outdated.current) return;
+    // *Changed in this session* counts from the session's start, so the row is looked for there.
+    if (since !== null) {
+      outdated.current = review;
+      setSince(null);
+      return;
+    }
+    let live = true;
+    void changedFileAt(review.files, wanted, resolver).then((found) => {
+      if (!live) return;
+      setWanted(null);
+      setAbsent(found === null);
+      if (found) showRow(rows.current?.children.item(review.files.indexOf(found)));
+    });
+    return () => {
+      live = false;
+    };
+  }, [wanted, review, resolver, since, setSince, rows]);
+  return absent;
+}
+
 /** The review pane of the open session. */
 export function ReviewPanel({
   session,
@@ -99,6 +198,8 @@ export function ReviewPanel({
   const { review, error, notice, command, pending, commitMessage, load } = state;
   const { working, run } = useRun(state.setError);
   const actOnHunk = useHunkAction(client, sessionId, state, run);
+  const rows = useRef<HTMLUListElement>(null);
+  const diffAbsent = useDiffRequests(state, sessionId, rows);
 
   const repos = review?.repos ?? [];
   const chosenRepo = repo && repos.includes(repo) ? repo : (repos[0] ?? null);
@@ -129,6 +230,7 @@ export function ReviewPanel({
       />
       {error && <Notice tone="danger">{error}</Notice>}
       {notice && <Notice tone={notice.tone}>{notice.text}</Notice>}
+      {diffAbsent && <Notice tone="info">That file has no changes left to review.</Notice>}
       {!review && !error && !busy && <LoadingState inline label="Loading changes…" />}
       {review && files.length === 0 && (
         <EmptyState
@@ -148,7 +250,7 @@ export function ReviewPanel({
           {blocked}
         </p>
       )}
-      <ul className="review-files" aria-label="Changed files">
+      <ul ref={rows} className="review-files" aria-label="Changed files">
         {files.map((file) => (
           <ReviewFileView
             key={`${file.repo}\u0000${file.path}`}
@@ -159,6 +261,12 @@ export function ReviewPanel({
           />
         ))}
       </ul>
+      {files.map(
+        (file, index) =>
+          file.status !== "deleted" && (
+            <OpenFileTool key={`${file.repo}\u0000${file.path}`} rows={rows} index={index} file={file} onResult={state.setError} />
+          ),
+      )}
       {repoFiles.length > 0 && (
         <ReviewCommit
           repos={repos}

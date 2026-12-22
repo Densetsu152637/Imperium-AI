@@ -122,7 +122,8 @@ export function placementText(estimate: Extract<MemoryEstimate, { kind: "local" 
           : "Some layers on the GPU";
       return `${layers}, the rest on the CPU (slower)`;
     }
-    case "gpu": {
+    case "gpu":
+    case "gpu (experts in RAM)": {
       const all = estimate.layers !== null ? `All ${estimate.layers} layers on the GPU` : "All layers on the GPU";
       return estimate.moeLayers > 0 ? `${all}, with the experts of the first ${layersText(estimate.moeLayers)} in RAM` : all;
     }
