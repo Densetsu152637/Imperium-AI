@@ -14,6 +14,8 @@ pub(super) enum Ended {
     /// The program ran to its end or raised; its worker is gone.
     Done(Result<(), ScriptError>),
     Stopped,
+    /// The user answered one of its calls with a bare No, and it made another.
+    Declined,
     TooManyCalls(usize),
     /// The wall budget ran out while the program's call of this tool ran; the call was stopped.
     OutOfTime(String),
@@ -111,6 +113,11 @@ pub(super) fn assemble(ended: &Ended, printed: Printed, made: &[Made]) -> (bool,
         Ended::Stopped => {
             parts.push("The session was stopped; the program did not finish.".to_string());
         }
+        Ended::Declined => parts.push(
+            "The user declined one of the program's calls and stopped the turn; the program was \
+             ended at its next call."
+                .to_string(),
+        ),
         Ended::TooManyCalls(limit) => parts.push(format!(
             "The program made more than {limit} tool calls (harness.script_calls) and was stopped."
         )),

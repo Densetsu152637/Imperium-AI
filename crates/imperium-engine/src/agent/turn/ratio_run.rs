@@ -320,7 +320,9 @@ impl Agent {
         )
     }
 
-    /// Runs the harness's turn, serving the tool calls its program sends back meanwhile.
+    /// Runs the harness's turn, serving the tool calls its program sends back meanwhile. After
+    /// the user's bare No, the calls still queued (parallel branches send theirs at once) are
+    /// dropped unstarted: the session's mode could run them without asking anyone.
     async fn drive_ratio(
         &mut self,
         harness: &crate::ratio::Harness,
@@ -337,6 +339,11 @@ impl Agent {
             tokio::select! {
                 done = &mut turn => break done,
                 Some(job) = jobs.recv() => {
+                    if self.turn_declined() {
+                        // Its reply goes with it, which tells the program it did not run.
+                        drop(job);
+                        continue;
+                    }
                     self.serve_dispatch(job, watch).await;
                     if self.turn_declined() {
                         watch.stop(super::run::DECLINED_NOTICE);
