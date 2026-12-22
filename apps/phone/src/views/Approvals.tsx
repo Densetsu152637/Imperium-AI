@@ -1,0 +1,55 @@
+import { ApprovalCard, EmptyState, Notice } from "@imperium/ui";
+import { ShieldCheck } from "lucide-react";
+import { useState } from "react";
+
+import { describe } from "../bridge/errors.ts";
+import type { ApprovalItem } from "../state/phone.ts";
+
+/** When it was asked, in the phone's own time; the computer's text when that is not a time. */
+function askedAt(requestedAt: string): string {
+  const at = new Date(requestedAt);
+  return Number.isNaN(at.getTime()) ? requestedAt : `Asked ${at.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`;
+}
+
+export function Approvals({
+  approvals,
+  onRespond,
+  onDismiss,
+}: {
+  approvals: ApprovalItem[];
+  onRespond: (id: number, approve: boolean) => Promise<void>;
+  onDismiss: (id: number) => void;
+}) {
+  const [failure, setFailure] = useState<string | null>(null);
+  const respond = (id: number, approve: boolean) => {
+    setFailure(null);
+    onRespond(id, approve).catch((reason: unknown) => setFailure(describe(reason)));
+  };
+  return (
+    <>
+      {failure !== null && (
+        <Notice tone="danger" title="The answer was not sent">
+          {failure}
+        </Notice>
+      )}
+      {approvals.length === 0 ? (
+        <EmptyState icon={ShieldCheck} title="Nothing to approve" body="Requests that need your yes or no appear here." />
+      ) : (
+        <ul className="list" aria-label="Requests">
+          {approvals.map((approval) =>
+            approval.closed === undefined ? (
+              <ApprovalCard key={approval.id} approval={approval} origin={askedAt(approval.requested_at)} onRespond={respond} />
+            ) : (
+              <li key={approval.id} className="approval-card-item stack">
+                <ApprovalCard kind={approval.kind} summary={approval.summary} command={approval.text} answered="closed" decisionText={approval.closed} />
+                <button type="button" className="ghost small" onClick={() => onDismiss(approval.id)}>
+                  Dismiss
+                </button>
+              </li>
+            ),
+          )}
+        </ul>
+      )}
+    </>
+  );
+}

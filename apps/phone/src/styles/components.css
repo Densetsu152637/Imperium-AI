@@ -1,0 +1,346 @@
+/* The shared components' classes that the phone shows: badge, notice, states, tooltip, dialog,
+   approval card, tool calls, thinking, tabs. */
+.badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: calc(1 * var(--px)) var(--sp-2);
+  background: var(--surface-active);
+  border-radius: var(--radius-xs);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+}
+
+.badge.tone-accent {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.badge.tone-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.badge.tone-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.badge.tone-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.notice-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-md);
+}
+
+.notice-box.tone-ok {
+  background: var(--ok-soft);
+}
+
+.notice-box.tone-warn {
+  background: var(--warn-soft);
+}
+
+.notice-box.tone-danger {
+  background: var(--danger-soft);
+}
+
+.notice-box.tone-warn .notice-icon {
+  color: var(--warn);
+}
+
+.notice-box.tone-danger .notice-icon {
+  color: var(--danger);
+}
+
+.notice-text {
+  flex: 1;
+  min-width: 60%;
+}
+
+.notice-title {
+  font-weight: var(--fw-semibold);
+}
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-6);
+  text-align: center;
+}
+
+.empty-state-icon {
+  width: var(--icon-lg);
+  height: var(--icon-lg);
+  color: var(--text-subtle);
+}
+
+.empty-state-title {
+  font-weight: var(--fw-medium);
+}
+
+.empty-state-body {
+  color: var(--text-muted);
+  font-size: var(--fs-md);
+}
+
+.loading-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  padding: var(--sp-6);
+  color: var(--text-muted);
+  font-size: var(--fs-md);
+}
+
+.tooltip {
+  position: fixed;
+  z-index: var(--z-popover);
+  max-width: calc(100vw - 2 * var(--sp-4));
+  padding: var(--sp-1) var(--sp-2);
+  background: var(--surface-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-sm);
+}
+
+.tooltip-anchor {
+  display: contents;
+}
+
+/* The dialog is a full-screen sheet on a phone (docs/22, layout). */
+.settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay);
+  background: var(--scrim);
+}
+
+.settings-window {
+  height: 100%;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  overflow-y: auto;
+  background: var(--surface-overlay);
+}
+
+.settings-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--dialog-gutter);
+}
+
+.settings-content-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.settings-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+
+.card,
+.approval-card {
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.approval-card-item {
+  list-style: none;
+}
+
+.approval-card-head,
+.approval-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.approval-card-actions > button {
+  flex: 1;
+}
+
+.approval-card-origin {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.approval-card-command {
+  max-height: 40vh;
+  padding: var(--sp-2) var(--sp-3);
+  overflow: auto;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.approval-card-decision {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--text-muted);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+}
+
+/* Tool calls and reasoning: one quiet row each, opened by a tap. */
+.tool,
+.thinking {
+  font-size: var(--fs-sm);
+}
+
+.tool > summary,
+.tool.plain,
+.thinking-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--control-h);
+  color: var(--text-muted);
+}
+
+.tool > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.tool > summary::-webkit-details-marker {
+  display: none;
+}
+
+.thinking-toggle {
+  padding: 0;
+  background: none;
+  border: none;
+}
+
+.thinking-toggle[aria-expanded="true"] .thinking-chevron {
+  transform: rotate(90deg);
+}
+
+.thinking-pulse {
+  width: var(--sp-1);
+  height: var(--sp-1);
+  border-radius: var(--radius-full);
+  background: var(--accent-strong);
+  animation: pulse var(--dur-pulse) var(--ease-standard) infinite;
+}
+
+.tool-name {
+  flex: none;
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
+  color: var(--text-subtle);
+}
+
+.tool-summary,
+.tool-current {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Opened, the row shows its whole text: the truncated line is then not the only copy. */
+.tool[open] > summary .tool-summary {
+  white-space: normal;
+}
+
+.tool-duration,
+.tool-label {
+  flex: none;
+  color: var(--text-subtle);
+}
+
+.tool-icon.failed,
+.tool.failed > summary,
+.tool.plain.failed {
+  color: var(--danger);
+}
+
+.tool-icon.ok {
+  color: var(--ok);
+}
+
+.tool-body,
+.tool-group-calls,
+.thinking-body {
+  padding-left: var(--sp-3);
+  border-left: 1px solid var(--border-strong);
+}
+
+.tool-text pre,
+.thinking-body pre {
+  max-height: 50vh;
+  padding: var(--sp-2);
+  overflow: auto;
+  background: var(--code-bg);
+  border-radius: var(--radius-sm);
+}
+
+.tabs-list {
+  display: flex;
+}
+
+.tabs-list .tabs-tab {
+  position: relative;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-1);
+  background: transparent;
+  border: none;
+  border-top: 2px solid transparent;
+  border-radius: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}
+
+/* Wash, bar and weight: the selection never rests on colour alone. */
+.tabs-list .tabs-tab.active {
+  background: var(--accent-soft);
+  border-top-color: var(--accent-strong);
+  color: var(--text);
+  font-weight: var(--fw-medium);
+}
+
+.tabs-badge {
+  position: absolute;
+  top: var(--sp-1);
+  left: calc(50% + var(--sp-2));
+  min-width: var(--icon);
+  padding: 0 var(--sp-1);
+  background: var(--danger-soft);
+  border-radius: var(--radius-full);
+  color: var(--danger);
+  font-weight: var(--fw-semibold);
+}
