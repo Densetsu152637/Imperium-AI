@@ -595,8 +595,8 @@ impl Agent {
     }
 
     /// One summary call: `request` to `model`, with no tools; a local model writes it without
-    /// thinking first and under [`MAX_LOCAL_SUMMARY_REPLY`]. The summary, or why there is none (a budget stop, an unreachable model, a failed call, an
-    /// empty reply). The call counts toward budgets like any other. Fails only when the user
+    /// thinking first and under [`MAX_LOCAL_SUMMARY_REPLY`]. The summary, or why there is none (a
+    /// budget stop, an unreachable model, a failed call, an empty reply). The call counts toward budgets like any other. Fails only when the user
     /// stops the session.
     pub(super) async fn complete_summary(
         &self,
