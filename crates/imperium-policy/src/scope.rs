@@ -120,7 +120,8 @@ fn narrows(scope: &CallScope) -> bool {
 /// check; a verdict of [`ScopeVerdict::Within`] leaves the call to the session's own decision.
 ///
 /// The caller passes `scope.mode` as [`PermissionMode::Full`] when the frame's mode allows all
-/// that the session's mode allows at the time of the call (it adds nothing). In a frame that narrows the session, a call on
+/// that the session's mode allows at the time of the call (it adds nothing), but never for a tool
+/// that runs other tools, whose calls come later. In a frame that narrows the session, a call on
 /// [`Target::Other`] is refused ([`ScopeRefusal::Unchecked`]) unless a frame's deny rule
 /// refuses it first, or the caller calls it read-only (`CallKind::Other { asks: false }`,
 /// for a tool that reads or plans and runs no other tool).

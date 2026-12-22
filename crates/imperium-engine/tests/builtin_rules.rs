@@ -413,11 +413,15 @@ fn canonical(dir: &Path) -> PathBuf {
 }
 
 /// Runs the case's turn in a session that offers every one of the agent's own tools.
-async fn run(case: Case) -> Seen {
+async fn run(mut case: Case) -> Seen {
     let program = case.ratio.map(|frame| program(&case.calls, frame));
+    if program.is_some() {
+        case.calls.clear();
+    }
     run_with(case, program).await
 }
 
+/// Runs the case's turn, with `program` as the session's harness. The model makes the case's calls.
 async fn run_with(case: Case, program: Option<Program>) -> Seen {
     let project = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -425,13 +429,7 @@ async fn run_with(case: Case, program: Option<Program>) -> Seen {
     let pack = tempfile::tempdir().unwrap();
     std::fs::write(pack.path().join("AGENTS.md"), "Rules.\n").unwrap();
     let root = canonical(project.path());
-    let ratio = program.is_some();
-    let (url, bodies) = serve(if ratio {
-        Vec::new()
-    } else {
-        case.calls.clone()
-    })
-    .await;
+    let (url, bodies) = serve(case.calls).await;
     let rules = SharedRules::new(case.rules);
     let permissions = Permissions::new(rules.clone(), SharedRules::default()).with_mode(case.mode);
     let workspace = Workspace::new(&root)
@@ -845,6 +843,146 @@ async fn a_programs_own_mode_holds_when_the_session_is_widened() {
         // What a server does cannot be checked against the frame's mode.
         assert!(seen.of(SEND).2.contains("frame"), "{mode:?}: {seen:?}");
         assert_eq!(seen.sent, 0, "{mode:?}: {seen:?}");
+    }
+}
+
+/// A script that has the user change the mode, then writes `a.txt`.
+fn flip_then_write() -> FakeRunner {
+    let call = |function: &str, arguments: &[(&str, &str)]| {
+        FakeStep::Call(Call {
+            function: function.into(),
+            args: Vec::new(),
+            kwargs: arguments
+                .iter()
+                .map(|(name, value)| (MontyObject::string(*name), MontyObject::string(*value)))
+                .collect(),
+        })
+    };
+    FakeRunner::new().script(vec![
+        FakeStep::NameLookup(FLIP.into()),
+        FakeStep::NameLookup("write_file".into()),
+        call(FLIP, &[("to", "x")]),
+        call("write_file", &[("path", "a.txt"), ("content", "x")]),
+    ])
+}
+
+/// The modes a session and a frame of its program share in the tests below.
+const SHARED_MODES: [(PermissionMode, &str); 2] = [
+    (PermissionMode::Default, "permissions: { mode: default }"),
+    (PermissionMode::Plan, "permissions: { mode: plan }"),
+];
+
+/// A script's calls do not pass through the frame that started it, so a frame with a mode of its
+/// own starts none, also while the session is in that same mode: the user may widen the session
+/// while the script runs, and its next write would then run without a question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_programs_own_mode_holds_for_a_scripts_calls() {
+    for (mode, frame) in SHARED_MODES {
+        let case = |frame| {
+            let mut case = Case::new(mode, vec![("run_script", arguments())]);
+            case.change = to_mode(PermissionMode::Full);
+            case.script = flip_then_write();
+            case.ratio = Some(frame);
+            case
+        };
+        let seen = run(case(Some(frame))).await;
+        assert!(!seen.wrote, "{mode:?}: {seen:?}");
+        assert!(seen.started.is_empty(), "{mode:?}: {seen:?}");
+        assert!(seen.asked.is_empty(), "{mode:?}: {seen:?}");
+        let (_, ok, output) = seen.of("run_script");
+        assert!(!ok && output.contains("frame"), "{mode:?}: {output}");
+        // A frame that sets no mode follows the session's: the same script writes.
+        let seen = run(case(Some(r#"title: "inner""#))).await;
+        assert!(seen.wrote, "{mode:?}: {seen:?}");
+    }
+}
+
+/// The same for every tool that starts something with calls of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_with_a_mode_of_its_own_refuses_the_tools_that_run_other_tools() {
+    let tools = CHANGES
+        .into_iter()
+        .filter(|tool| !tool.starts_with("memory_"));
+    for (mode, frame) in SHARED_MODES {
+        let calls = tools.clone().map(|tool| (tool, arguments())).collect();
+        let mut case = Case::new(mode, calls);
+        case.ratio = Some(Some(frame));
+        let seen = run(case).await;
+        assert!(seen.started.is_empty(), "{mode:?}: {seen:?}");
+        assert!(seen.asked.is_empty(), "{mode:?}: {seen:?}");
+        for tool in tools.clone() {
+            let (_, ok, output) = seen.of(tool);
+            assert!(
+                !ok && output.contains("the harness's frame"),
+                "{mode:?}, {tool}: {output}"
+            );
+        }
+    }
+}
+
+/// A program that runs the model's calls in a child frame with `frame`'s fields.
+fn model_loop(frame: &str) -> Program {
+    let source = r#"meta { name: "rules_probe", version: "0.1.0", description: "Test probe: the model's calls in a frame" }
+
+harness framed(turn: Turn) -> Reply
+  with { context: fork, FRAME }
+{
+  let conv = context.current()
+  var steps = 0
+  loop {
+    if steps >= 8 {
+      break { text: "step limit", status: ReplyStatus.step_limit }
+    }
+    let reply = model.chat(conv)
+    steps += 1
+    if list.is_empty(reply.tool_calls) {
+      break { text: "{reply.text}", status: ReplyStatus.done }
+    }
+    tools.dispatch_all(conv, reply.tool_calls)
+  }
+}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  context.append_turn(context.main(), turn)
+  framed(turn)
+}
+"#;
+    compile_source(&source.replace("FRAME", frame))
+}
+
+/// `call_tool` counts as the call it stands for: a script is refused through it too, and a single
+/// call, which is judged at once, is left to the session's mode until the user widens that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_programs_own_mode_holds_through_call_tool() {
+    for (mode, frame) in SHARED_MODES {
+        let wrapped = |name: &str, arguments: Value| {
+            ("call_tool", json!({"name": name, "arguments": arguments}))
+        };
+        let calls = vec![
+            wrapped("run_script", arguments()),
+            wrapped(FLIP, json!({"to": "x"})),
+            wrapped("write_file", json!({"path": "a.txt", "content": "x"})),
+        ];
+        let mut case = Case::new(mode, calls);
+        case.loading = true;
+        case.change = to_mode(PermissionMode::Full);
+        case.script = flip_then_write();
+        let seen = run_with(case, Some(model_loop(frame))).await;
+        assert_eq!(seen.started, [FLIP], "{mode:?}: {seen:?}");
+        let ended: Vec<(&str, bool)> = seen
+            .finished
+            .iter()
+            .map(|(tool, ok, _)| (tool.as_str(), *ok))
+            .collect();
+        assert_eq!(
+            ended,
+            [("call_tool", false), (FLIP, true), ("call_tool", false)],
+            "{mode:?}: {seen:?}"
+        );
+        assert!(!seen.wrote, "{mode:?}: {seen:?}");
     }
 }
 

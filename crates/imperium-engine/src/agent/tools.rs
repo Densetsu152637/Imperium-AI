@@ -1323,8 +1323,12 @@ impl Agent {
     /// native loop reads them. A tool outside the file tools and commands has no target a frame
     /// can check (`Target::Other`): in a frame narrower than the session it is refused, since
     /// what it does in turn (a script's or a subagent's calls, an MCP server's) never passes
-    /// through the frame.
-    fn scope_verdict(&self, call: &crate::ratio::DispatchCall) -> ScopeVerdict {
+    /// through the frame. `tool_call` is the same call as `run_tool` takes it.
+    fn scope_verdict(
+        &self,
+        call: &crate::ratio::DispatchCall,
+        tool_call: &ToolCall,
+    ) -> ScopeVerdict {
         // A frame whose tool set is narrower than the session's cannot hold a tool that runs
         // other tools to it: their calls would never be checked against its set. Nor can it hold
         // a recall, whose stored results may be those of tools its set leaves out. A tool a
@@ -1340,9 +1344,13 @@ impl Agent {
         let mut scope = crate::ratio::call_scope(&call.scope);
         // The frame's mode is a limit the program set (a turn's scope starts without one, see
         // `ratio::authority`). One that allows all the session's mode allows now adds nothing
-        // to it: the session's judge decides that mode's calls, with its own wording.
+        // to it: the session's judge decides that mode's calls, with its own wording. That holds
+        // for a call that is judged now. A tool that runs other tools makes calls the frame never
+        // sees, and the user may widen the session before them, so there the limit stays.
         let session = Mode::named(self.workspace.permissions().mode().as_str());
-        if session.is_some_and(|session| session.within(call.scope.mode)) {
+        if session.is_some_and(|session| session.within(call.scope.mode))
+            && !self.fans_out(tool_call)
+        {
             scope.mode = PermissionMode::Full;
         }
         let (kind, target) = match Invocation::parse(&call.name, &call.arguments) {
@@ -1371,6 +1379,18 @@ impl Agent {
             ),
         };
         decide_scope(&scope, &call.name, kind, &target)
+    }
+
+    /// Whether a call runs other tools, or starts agents that do, which the session's mode
+    /// decides when they are made. `call_tool` counts as the call it stands for, read as
+    /// `run_call` reads it: that one call is judged at once. One that stands for none runs
+    /// nothing.
+    fn fans_out(&self, call: &ToolCall) -> bool {
+        self.unwrap_call(call).is_ok_and(|(inner, _)| {
+            let engine = self.engine_name(&inner.function.name);
+            let name = engine.as_deref().unwrap_or(&inner.function.name);
+            name != crate::agent::catalog::CALL_TOOL && FAN_OUT.contains(&name)
+        })
     }
 
     /// Runs a call of the session's Ratio harness exactly as the native loop runs a model's:
@@ -1428,7 +1448,7 @@ impl Agent {
             });
             return;
         }
-        let verdict = self.scope_verdict(&call);
+        let verdict = self.scope_verdict(&call, &tool_call);
         *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
         // A subagent this call starts is never wider than the frame it was made in.
         self.dispatch_scope = Some(Arc::clone(&call.scope));
@@ -1441,9 +1461,9 @@ impl Agent {
                     ScopeRefusal::Paths => (DeniedBy::Attenuation, "the harness frame's folders"),
                     ScopeRefusal::Unchecked => (
                         DeniedBy::Attenuation,
-                        "the harness's frame, which narrows the session (its mode, rules or \
-                         folders) and can check only a file tool's path or a command, so no \
-                         other tool runs inside it",
+                        "the harness's frame, which has limits of its own (its mode, rules or \
+                         folders) and can check only a file tool's path or a command, not what \
+                         this tool does",
                     ),
                 };
                 let text = format!("{name} was refused by {what}; it did not run.");
@@ -2408,8 +2428,9 @@ const HARNESS_READS: &[&str] = &[
 ];
 
 /// The tools that run other tools (a program's calls, a subagent's, the wrapped call), or
-/// start agents that do: a frame narrower than the session in its tool set refuses them, as
-/// their calls would not be checked against it.
+/// start agents that do: a frame narrower than the session in its tool set, or with a mode of its
+/// own, refuses them, as their calls would not be checked against it. For the mode, `call_tool`
+/// counts as the call it wraps ([`Agent::fans_out`]).
 const FAN_OUT: &[&str] = &[
     script::RUN_SCRIPT,
     crate::agent::catalog::CALL_TOOL,
