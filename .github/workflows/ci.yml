@@ -214,6 +214,8 @@ jobs:
           # The real-browser tests (the proxy's, an `off` context's own proxy among them) use the
           # Chrome the hosted runners have installed, and fail rather than skip without it.
           IMPERIUM_REQUIRE_BROWSER: '1'
+          # Hosted Windows runners have no Windows Hello, so its presence check raises no prompt.
+          IMPERIUM_TEST_WINDOWS_HELLO: ${{ runner.os == 'Windows' && '1' || '0' }}
         run: bash scripts/check-rust.sh
 
   # A pull request into a release train runs lint and typechecking only.

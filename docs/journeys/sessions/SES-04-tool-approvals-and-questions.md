@@ -29,7 +29,7 @@ Success criteria
 Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 1 | Two requests at once (subagents) | Each is listed separately, with the agent's name badge for non-root agents; answering one leaves the other pending |
-| 2 | Daemon drops before the answer | Failure toast; request re-offered after reconnect or marked expired |
+| 2 | Daemon drops before the answer | After it is back the card is closed ("Withdrawn: the daemon stopped during this turn"; questions read "Closed: ..."); an answer sent from another window that still shows it is refused with the reason; a new request gets a card of its own |
 | 2 | Answer from another client (phone, CLI) first | This client's card becomes answered without a second prompt |
 | 4 | Session is read-only or capped | "Always…" and "Deny with a comment…" absent |
 | 4, 5 | Imperium Core refuses to save the rule or switch the mode | Failure toast; the request keeps its buttons |
@@ -62,3 +62,4 @@ What changed
 - 2026-12-22 PP/4/fix-r1: step 4: a web fetch and a media tool offer no session allowance either, and a web fetch no "Always allow"; not yet walked.
 - 2026-12-22 65/3b: step 10 added (withdrawn requests); not yet walked.
 - UX-PROJECTS-MOVE/fix-r1: a session moved to "Unsorted" is not offered "Always allow <pattern>"; edge branch added at step 5.
+- 2026-12-22 #709: the branch "Daemon drops before the answer" says what the cards show. Not walked.

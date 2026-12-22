@@ -13,7 +13,7 @@ Steps
 | 3 | Markdown off | Toggle "Render Markdown" off | Replies show raw text with asterisks and pipes; the session drawer "Session options" has its own "Render Markdown" switch which overrides per session |
 | 4 | Wrap code | Toggle "Wrap long code lines" on | Code blocks and tool output wrap instead of scrolling sideways |
 | 5 | Follow output | Toggle "Follow new output" off | While the agent writes, the view stays where it is; "Jump to latest" appears |
-| 6 | Push-to-talk key | Select each of Ctrl+Space, Alt+Space, Ctrl+Shift+Space, F8, "Off (mic button only)" | The composer tooltip names the key; choosing a key already used by a rebound shortcut shows a warn notice "<key> is used by the <action> shortcut. Change that shortcut in Keyboard first." and the setting is not changed |
+| 6 | Push-to-talk key | Press Change and hold a combination (for example Ctrl+Shift+J or F9); Esc cancels; "Turn off" leaves the mic button only; Reset returns to Ctrl+Space | The row shows "Press the new keys…", then the chosen keys, and the composer tooltip names them. A combination used by sending (any Enter combination), a shortcut (its current keys or its default) or text editing shows a warn notice naming it ("Ctrl+K is already used by the Command palette shortcut.") and the saved key is not changed; a plain letter is refused with "Hold Ctrl (Cmd on macOS) or Alt as well" |
 | 7 | Reset | Click "reset" beside a changed row | Row returns to its default (Enter, on, off, on, Ctrl+Space) and the link disappears |
 | 8 | Persist | Reload / restart | All choices persist (app settings document) |
 
@@ -46,4 +46,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 FU-a/ptt: step 6: the key is recorded, not picked from a list; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: step 2: the Send and Queue tooltips follow the send key (S-03).

@@ -615,6 +615,12 @@ pub(super) async fn verify_envelope_turn(connection: &mut Connection, subscripti
                     writes.push(ok);
                 }
                 SessionEvent::TurnCompleted { .. } => break,
+                // The bare No to the unlisted write ends the turn there.
+                SessionEvent::TurnFailed { message }
+                    if prompts.len() == 1 && message.starts_with("You declined a call") =>
+                {
+                    break;
+                }
                 SessionEvent::TurnFailed { message } => panic!("the turn failed: {message}"),
                 _ => {}
             }

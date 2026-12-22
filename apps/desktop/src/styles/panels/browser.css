@@ -26,8 +26,9 @@
   gap: var(--sp-2);
 }
 
-/* Browser and preview: a toolbar that wraps, then the page. The panel is the container; under
-   22 rem the address field takes a row of its own. */
+/* Browser and preview: a toolbar (Browser's wraps), then the page. The panel is the container; under
+   22 rem Browser's address field takes a row of its own. Their text is a panel's (--fs-sm), as in
+   Review and Resources, and their address is the shared field (`.field`, icons.css). */
 .browser,
 .preview {
   display: flex;
@@ -35,6 +36,7 @@
   gap: var(--sp-2);
   min-width: 0;
   min-height: 0;
+  font-size: var(--fs-sm);
 }
 
 .browser-bar,
@@ -64,19 +66,32 @@
   min-width: 0;
 }
 
+/* The field is as tall as the small controls beside it. */
 .browser-address input,
 .preview-bar input {
   flex: 1 1 10rem;
+  width: auto;
   min-width: 0;
+  min-height: var(--control-h-sm);
+  padding-block: 0;
 }
 
 .browser-give {
   flex: none;
 }
 
+/* Preview's bar is one row at every width: its field gives way, so a stacked panel that holds
+   one row of controls is never blank. */
+.preview-bar {
+  flex-wrap: nowrap;
+}
+
+.preview-bar input {
+  flex-basis: 0;
+}
+
 @container (max-width: 22rem) {
-  .browser-address,
-  .preview-bar input {
+  .browser-address {
     flex-basis: 100%;
   }
 
@@ -131,10 +146,9 @@
   font-size: var(--fs-sm);
 }
 
+/* The page's title and address wrap, so the address is never cut short. */
 .browser-view figcaption {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   margin-bottom: var(--sp-1);
 }
 
@@ -211,12 +225,11 @@
   grid-area: bar;
 }
 
+/* The detail wraps: what the budget does when used up is at its end, and must not be cut off. */
 .budget-row-detail {
   grid-area: detail;
   font-size: var(--fs-xs);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* Under 22 rem the budget's label sits over its bar. */

@@ -235,29 +235,61 @@ impl Closing {
     }
 
     /// Whether the access list part of `sddl` lets the worker's container in: no access list at
-    /// all (`D:NO_ACCESS_CONTROL`, everyone may do anything), or an allow entry (effective or
-    /// inheritable) for `ALL APPLICATION PACKAGES` (`AC`), `ALL RESTRICTED APPLICATION PACKAGES`
-    /// or the worker's package SID. Another container's package or capability SID (the CAS
-    /// container's grant on its runtime folder) does not reach the worker and is
-    /// kept.
+    /// all (no `D:` part, or `D:NO_ACCESS_CONTROL`: everyone may do anything), or an allow entry
+    /// (effective or inheritable) for `ALL APPLICATION PACKAGES` (`AC`), `ALL RESTRICTED
+    /// APPLICATION PACKAGES` or the worker's package SID. Another container's package or
+    /// capability SID (the CAS container's grant on its runtime folder) does not reach the worker
+    /// and is kept.
     #[must_use]
     pub fn opens(&self, sddl: &str) -> bool {
-        dacl_part(sddl).is_some_and(|dacl| {
+        dacl_part(sddl).is_none_or(|dacl| {
             dacl.contains("NO_ACCESS_CONTROL") || entries(dacl).any(|ace| self.allows(ace))
         })
     }
 
+    /// Whether `sddl` is the access list of a folder whose closing was finished: protected, not
+    /// open to the worker's container, and holding the entry [`Self::finished`] adds.
+    #[must_use]
+    pub fn is_finished(&self, sddl: &str) -> bool {
+        is_protected(sddl) && !self.opens(sddl) && self.has_finished_entry(sddl)
+    }
+
+    /// Whether `sddl` holds the entry [`Self::finished`] adds.
+    #[must_use]
+    pub fn has_finished_entry(&self, sddl: &str) -> bool {
+        dacl_part(sddl)
+            .into_iter()
+            .flat_map(entries)
+            .any(|ace| self.finishes(ace))
+    }
+
     /// The protected access list `D:P...` holding `sddl`'s entries, inherited ones made explicit,
-    /// without the entries [`Self::opens`] finds. When no allow entry would remain (none at all,
-    /// only deny entries, or `sddl` has no access list), full control for the owner, `SYSTEM`, the
-    /// Administrators and the daemon's user is added after what remains, so nobody is locked out.
+    /// without the entries [`Self::opens`] finds and without the entry of [`Self::finished`], so
+    /// a folder being closed again is not taken for a finished one. When no allow entry would
+    /// remain (none at all, only deny entries, or `sddl` has no access list), full control for the
+    /// owner, `SYSTEM`, the Administrators and the daemon's user is added after what remains, so
+    /// nobody is locked out.
     #[must_use]
     pub fn closed(&self, sddl: &str) -> String {
+        format!("D:P{}", self.kept(sddl))
+    }
+
+    /// [`Self::closed`], with one entry in front that records that everything the folder holds
+    /// was checked: it denies the folder itself (it is not inherited) to the worker's package
+    /// SID, which nothing allows anyway. The protected list alone is no such record, because it
+    /// is set before the check, and stays when the check fails or the daemon ends before it.
+    #[must_use]
+    pub fn finished(&self, sddl: &str) -> String {
+        format!("D:P(D;;FA;;;{}){}", self.package, self.kept(sddl))
+    }
+
+    /// The entries of [`Self::closed`].
+    fn kept(&self, sddl: &str) -> String {
         let mut kept = String::new();
         let null = dacl_part(sddl).is_none_or(|dacl| dacl.contains("NO_ACCESS_CONTROL"));
         if !null {
             for ace in dacl_part(sddl).into_iter().flat_map(entries) {
-                if self.allows(ace) {
+                if self.allows(ace) || self.finishes(ace) {
                     continue;
                 }
                 let mut fields: Vec<String> = ace.split(';').map(str::to_owned).collect();
@@ -280,7 +312,14 @@ impl Closing {
                 self.user
             ));
         }
-        format!("D:P{kept}")
+        kept
+    }
+
+    /// Whether one entry is the one [`Self::finished`] adds.
+    fn finishes(&self, ace: &str) -> bool {
+        let fields: Vec<&str> = ace.split(';').collect();
+        matches!(fields.as_slice(), ["D", "", _, _, _, sid, ..]
+            if sid.eq_ignore_ascii_case(&self.package))
     }
 
     /// Whether one entry (`type;flags;rights;object;inherited object;sid`) allows a SID that
@@ -310,8 +349,18 @@ impl Closing {
 /// own access check, which refuses whatever names none of its SIDs, did. So the daemon's folders
 /// name none of them.
 pub fn close_to_containers(path: &Path, current: &str, closing: &Closing) -> Result<(), String> {
-    let closed = closing.closed(current);
-    let descriptor = Descriptor::from_sddl(&closed).map_err(|err| {
+    set_protected(path, &closing.closed(current))
+}
+
+/// Records on the folder `path`, whose access list is `current`, that everything it holds was
+/// found closed ([`Closing::finished`]). Call it only after that check.
+pub fn finish_closing(path: &Path, current: &str, closing: &Closing) -> Result<(), String> {
+    set_protected(path, &closing.finished(current))
+}
+
+/// Sets `path`'s access list to `closed`, a protected one, which Windows propagates.
+fn set_protected(path: &Path, closed: &str) -> Result<(), String> {
+    let descriptor = Descriptor::from_sddl(closed).map_err(|err| {
         format!(
             "cannot close {} to AppContainers ({closed}): {err}",
             path.display()
@@ -531,7 +580,29 @@ mod tests {
         assert!(closing.opens("D:(A;;FR;;;S-1-15-2-1)"));
         assert!(closing.opens("D:(A;;FR;;;S-1-15-2-2)"));
         assert!(!closing.opens("D:(A;;FA;;;S-1-5-21-1-2-3-1001)"));
-        assert!(!closing.opens(""));
+        // No access list part at all is no access control, not a closed file.
+        assert!(closing.opens(""));
+        // An access list with no entry closes the file to everyone.
+        assert!(!closing.opens("D:"));
+    }
+
+    #[test]
+    fn a_closed_folder_is_finished_only_with_its_own_entry() {
+        let closing = closing();
+        let closed = closing.closed("D:AI(A;OICIID;FA;;;SY)");
+        assert_eq!(closed, "D:P(A;OICI;FA;;;SY)");
+        assert!(!closing.is_finished(&closed));
+        let finished = closing.finished(&closed);
+        assert_eq!(finished, "D:P(D;;FA;;;S-1-15-2-11-22)(A;OICI;FA;;;SY)");
+        assert!(closing.is_finished(&finished));
+        // Closing it again drops the record, and finishing it again does not repeat it.
+        assert_eq!(closing.closed(&finished), closed);
+        assert_eq!(closing.finished(&finished), finished);
+        // Opened or unprotected since, or another entry: not finished.
+        assert!(!closing.is_finished(&format!("{finished}(A;;FR;;;AC)")));
+        assert!(!closing.is_finished("D:AI(D;;FA;;;S-1-15-2-11-22)(A;OICI;FA;;;SY)"));
+        assert!(!closing.is_finished("D:P(D;;FA;;;S-1-15-2-99-88)(A;OICI;FA;;;SY)"));
+        assert!(!closing.is_finished("D:P(D;OICI;FA;;;S-1-15-2-11-22)(A;OICI;FA;;;SY)"));
     }
 
     #[test]

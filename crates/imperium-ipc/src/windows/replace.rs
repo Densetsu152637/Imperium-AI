@@ -564,12 +564,13 @@ fn copy_streams(old: &std::fs::File, new: &std::fs::File) -> io::Result<()> {
             FILE_OPEN,
             None,
         )?;
-        // A stream has the access list of its file, which `new` was made with.
+        // A stream has the access list of its file, which `new` was made with. `new` may delete the
+        // file, and Windows opens a stream of it only for someone who shares that.
         let mut to = open_relative(
             new,
             name,
             FILE_GENERIC_WRITE,
-            FILE_SHARE_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
             FILE_CREATE,
             None,
         )?;
@@ -628,8 +629,10 @@ fn streams_listed(list: &[u8]) -> Option<Vec<StreamEntry>> {
         let name_at = offset_of!(FILE_STREAM_INFO, StreamName);
         let name: Vec<u16> = entry
             .get(name_at..name_at + length)?
-            .chunks_exact(2)
-            .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|unit| u16::from_ne_bytes(*unit))
             .collect();
         let colon = u16::from(b':');
         // Only a name that starts with a colon is a stream of the file it is opened from.

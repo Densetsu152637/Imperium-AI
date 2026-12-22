@@ -246,9 +246,10 @@ impl Agent {
     /// have.
     pub(crate) fn select_model(&mut self, target: ResolvedModel) -> ContextFit {
         let from = std::mem::replace(&mut self.model, target);
+        let capped = self.shared.workspace.permissions().is_capped();
         self.shared
             .agents
-            .register(&self.id, &self.role, &self.model);
+            .register(&self.id, &self.role, &self.model, capped);
         self.refresh_harness_text();
         self.refresh_loader_text();
         // The calibration related the heuristic to the old model's counts, and the exact count
@@ -695,8 +696,10 @@ impl Agent {
     ) -> Result<T, SwitchError> {
         let mut stop = self.shared.controls.stop_signal();
         tokio::select! {
-            output = work => Ok(output),
+            // The stop first: work that comes up after it is not begun.
+            biased;
             Ok(_) = stop.wait_for(|stopped| *stopped) => Err(SwitchError::Summary("stopped".into())),
+            output = work => Ok(output),
         }
     }
 

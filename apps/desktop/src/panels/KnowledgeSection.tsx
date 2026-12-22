@@ -6,7 +6,7 @@
 // Retire. The logic is in knowledge.ts.
 
 import { BookOpen, Send } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import {
   KNOWLEDGE_BADGE,
@@ -26,6 +26,7 @@ import {
 } from "@imperium/client";
 import { Badge, type BadgeTone, Notice } from "@imperium/ui";
 import { Field } from "../components/Field";
+import { Tooltip } from "../components/Tooltip";
 
 type Props = {
   session: SessionState;
@@ -56,6 +57,7 @@ export function KnowledgeSection({ session, task, onKeep, onRetire, onAsk }: Pro
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reasonId = useId();
 
   const run = (action: () => Promise<unknown>, done?: () => void) => {
     setBusy(true);
@@ -91,27 +93,25 @@ export function KnowledgeSection({ session, task, onKeep, onRetire, onAsk }: Pro
                 autoFocus
               />
             </Field>
-            <button
-              type="submit"
-              className="primary small"
-              disabled={busy || problem !== null}
-              title={problem ?? undefined}
-            >
-              Keep
+            <button type="submit" className="primary small" disabled={busy || problem !== null} aria-describedby={problem ? reasonId : undefined}>
+              {busy ? "Keeping…" : "Keep"}
             </button>
             <button type="button" className="ghost small" onClick={() => setOpening(false)}>
               Cancel
             </button>
           </form>
         ) : (
-          <button
-            type="button"
-            className="ghost small"
-            onClick={() => setOpening(true)}
-            title="Other agents can then ask it questions instead of reading what it read again"
-          >
-            <BookOpen aria-hidden="true" /> Keep as knowledge
-          </button>
+          <Tooltip text="Other agents can then ask it questions instead of reading what it read again">
+            <button type="button" className="ghost small" onClick={() => setOpening(true)}>
+              <BookOpen aria-hidden="true" /> Keep as knowledge
+            </button>
+          </Tooltip>
+        )}
+        {/* Why Keep cannot run, in words under the form. */}
+        {opening && problem && (
+          <p className="muted knowledge-reason" id={reasonId}>
+            {problem}
+          </p>
         )}
         {error && <Notice tone="danger">{error}</Notice>}
       </section>
@@ -130,15 +130,11 @@ export function KnowledgeSection({ session, task, onKeep, onRetire, onAsk }: Pro
         </Badge>
         <span className="knowledge-topic">{card.topic}</span>
         {onRetire && !archived && (
-          <button
-            type="button"
-            className="ghost small"
-            disabled={busy}
-            onClick={() => run(() => onRetire(task.taskId))}
-            title="Stop keeping it as a knowledge agent; it stays a finished subagent"
-          >
-            Retire
-          </button>
+          <Tooltip text="Stop keeping it as a knowledge agent; it stays a finished subagent">
+            <button type="button" className="ghost small" disabled={busy} onClick={() => run(() => onRetire(task.taskId))}>
+              {busy ? "Working…" : "Retire"}
+            </button>
+          </Tooltip>
         )}
       </div>
       <dl className="knowledge-facts">
@@ -200,15 +196,16 @@ export function KnowledgeSection({ session, task, onKeep, onRetire, onAsk }: Pro
             placeholder={`Ask ${task.title} a question`}
             aria-label={`Ask ${task.title} a question`}
           />
-          <button
-            type="submit"
-            className="primary small"
-            disabled={busy || problem !== null}
-            title={problem ?? undefined}
-          >
-            <Send aria-hidden="true" /> Ask
+          <button type="submit" className="primary small" disabled={busy || problem !== null} aria-describedby={problem ? reasonId : undefined}>
+            <Send aria-hidden="true" /> {busy ? "Working…" : "Ask"}
           </button>
         </form>
+      )}
+      {/* Why Ask cannot run, in words under the form. */}
+      {onAsk && !archived && problem && (
+        <p className="muted knowledge-reason" id={reasonId}>
+          {problem}
+        </p>
       )}
       {error && <Notice tone="danger">{error}</Notice>}
     </section>

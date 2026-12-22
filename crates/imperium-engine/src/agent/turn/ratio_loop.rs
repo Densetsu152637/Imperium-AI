@@ -99,6 +99,12 @@ impl crate::ratio::SafePoints for RatioLoopWatch {
     fn notices(&self) -> Vec<String> {
         self.end_round().into_iter().collect()
     }
+
+    fn refused(&self, tool: &str) {
+        let mut state = lock(&self.state);
+        state.guard.record_unlisted(tool);
+        state.pending = true;
+    }
 }
 
 #[cfg(test)]

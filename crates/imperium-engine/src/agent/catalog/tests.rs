@@ -561,8 +561,6 @@ fn no_other_raw_call_name_comparison_remains() {
         "if serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err() {",
         "&c.function.name,",
         "Labelled::new(c.function.arguments.clone(), labels),",
-        "if c.function.arguments.trim().is_empty() {",
-        "c.function.arguments = \"{}\".to_owned();",
     ];
     for (file, text) in files {
         if allowed.contains(&file.as_str()) {

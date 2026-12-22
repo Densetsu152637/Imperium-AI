@@ -11,6 +11,7 @@ import { Badge, Notice } from "@imperium/ui";
 import { Row, RowNote } from "../components/SettingsRow";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
+import { Tooltip } from "../components/Tooltip";
 import { insideTauri } from "../daemon/connection";
 import type { AppSettings, UpdateInterval } from "../settings/settings";
 import { noReleaseMessage, switchMessage } from "./updateSwitch";
@@ -159,10 +160,12 @@ export function UpdateControl({ updates, onOpen }: { updates: Updates | null; on
           <RotateCw aria-hidden="true" /> Restart to update
         </button>
       )}
-      <button className="ghost update-version" onClick={onOpen} title="Updates">
-        v{status.current_version}
-        {status.installed_channel === "experimental" && <Badge tone="accent">experimental</Badge>}
-      </button>
+      <Tooltip text="Updates">
+        <button className="ghost update-version" onClick={onOpen}>
+          v{status.current_version}
+          {status.installed_channel === "experimental" && <Badge tone="accent">experimental</Badge>}
+        </button>
+      </Tooltip>
     </>
   );
 }
@@ -192,12 +195,16 @@ export function UpdateSettings({
     <>
       <Row label="Installed version" description={`v${status.current_version} · ${status.installed_channel} channel`}>
         <div className="row-actions">
-          <button onClick={updates.check} disabled={busy} title="Look for a newer build now; it downloads and waits for a restart. A build from the other channel is only offered, and installs after you confirm.">
-            <RefreshCw aria-hidden="true" /> Check for updates
-          </button>
-          <button className="primary" onClick={updates.installNow} disabled={busy} title="Check now, and install and restart if there is a newer build. A build from the other channel asks you to confirm first.">
-            <Download aria-hidden="true" /> {busy ? "Updating…" : "Check and install"}
-          </button>
+          <Tooltip text="Look for a newer build now; it downloads and waits for a restart. A build from the other channel is only offered, and installs after you confirm.">
+            <button onClick={updates.check} disabled={busy}>
+              <RefreshCw aria-hidden="true" /> Check for updates
+            </button>
+          </Tooltip>
+          <Tooltip text="Check now, and install and restart if there is a newer build. A build from the other channel asks you to confirm first.">
+            <button className="primary" onClick={updates.installNow} disabled={busy}>
+              <Download aria-hidden="true" /> {busy ? "Updating…" : "Check and install"}
+            </button>
+          </Tooltip>
         </div>
       </Row>
       <RowNote sub>

@@ -1016,7 +1016,12 @@ mod tests {
             ("system_pressure", "stopped")
         );
         assert!(!report.message.contains("SECRET"), "{}", report.message);
-        assert!(report.message.contains("tool2"), "{}", report.message);
+        // A browser is named by what it is, not by its command line.
+        assert!(
+            report.message.contains("stopped browser (browser)"),
+            "{}",
+            report.message
+        );
     }
 
     #[test]
