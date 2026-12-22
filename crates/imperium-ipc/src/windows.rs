@@ -12,6 +12,7 @@ mod elevate;
 mod hello;
 mod links;
 mod process;
+pub mod replace;
 mod reveal;
 mod tcp_table;
 
