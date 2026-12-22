@@ -1,0 +1,375 @@
+//! The machine pool: the user's own computers, paired on the local network. Behind the `pool`
+//! feature, which no release build has.
+//!
+//! A pairing goes one way. The computer that will take work shows a one-time code and the one
+//! that will send work enters it ([`pairing`]); the first then records the second with the right
+//! `serves` and the second records the first with `uses`, and nothing else. The other direction
+//! is a second pairing. Each computer is known by its Noise public key, never by an account or a
+//! name, and what is agreed is kept in `<data>/pool/` ([`peers`], [`audit`]).
+//!
+//! The connection a pairing was made over stays open as its channel ([`channel`]) until either
+//! side takes the right away, the network drops it or a daemon stops. It carries only
+//! that: no call of the daemon's protocol can arrive on it, so a paired computer cannot act on
+//! this one through it. Nothing here opens a connection by itself, and nothing goes past the
+//! local network ([`is_lan`]).
+
+mod audit;
+mod channel;
+mod pairing;
+mod peers;
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use imperium_config::{SecretError, SecretName, SecretStore};
+use imperium_protocol::methods::{PoolPeer, PoolRight};
+use imperium_remote_proto::keys::{KEY_LEN, NoiseKeypair};
+use tokio::sync::oneshot;
+
+use crate::DaemonState;
+use crate::tls_listener::TlsError;
+use audit::{About, Audit, Event};
+pub use pairing::{CODE_LIFETIME, PairingCode, accept, begin};
+use peers::{Peer, Peers};
+
+/// The secret that holds this computer's Noise private key.
+const KEY_SECRET: &str = "imperium.remote.noise";
+
+/// How long one message to a paired computer may take. Closing a channel takes at most two.
+const TELL: Duration = Duration::from_millis(400);
+
+/// Why a pool call failed. No variant holds a code or a key.
+#[derive(Debug, thiserror::Error)]
+pub enum PoolError {
+    #[error("this is not a pairing code: copy all of what `imperium pool pair` shows")]
+    NotACode,
+    #[error("this code was made on this computer: enter it on the other one")]
+    OwnCode,
+    #[error("{0} is not an address on a local network, and the pool works only on one")]
+    NotLan(IpAddr),
+    #[error("this computer has no address on a local network")]
+    NoLanAddress,
+    #[error(
+        "could not reach the computer that made the code, so it may have expired or been used already ({0})"
+    )]
+    Unreachable(String),
+    #[error("the other computer refused the code: it is wrong, has expired or was used already")]
+    Refused,
+    #[error("could not listen on {address}: {source}")]
+    Listen {
+        address: SocketAddr,
+        source: std::io::Error,
+    },
+    #[error("this computer's key, the secret `imperium.remote.noise`: {0}")]
+    Key(String),
+    #[error("the listener's certificate: {0}")]
+    Certificate(#[from] TlsError),
+    #[error("the pool's records in {path}: {source}")]
+    Records {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl PoolError {
+    /// Whether the caller can do something about it: another code, another address.
+    pub(crate) fn is_the_callers(&self) -> bool {
+        matches!(
+            self,
+            PoolError::NotACode
+                | PoolError::OwnCode
+                | PoolError::NotLan(_)
+                | PoolError::NoLanAddress
+                | PoolError::Unreachable(_)
+                | PoolError::Refused
+        )
+    }
+}
+
+/// Whether `ip` is on a local network (or this computer): the private, link-local and loopback
+/// ranges.
+fn is_lan(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What [`Pool::revoke`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revoked {
+    pub found: bool,
+    /// The other computer confirmed that it dropped its side of every right taken away.
+    pub peer_told: bool,
+}
+
+/// An open channel: closed by sending on `close`, which answers whether the peer was told.
+struct OpenChannel {
+    number: u64,
+    peer: String,
+    right: PoolRight,
+    close: oneshot::Sender<oneshot::Sender<bool>>,
+}
+
+/// One daemon's side of the pool.
+pub struct Pool {
+    peers: Peers,
+    audit: Audit,
+    key: Mutex<Option<Arc<NoiseKeypair>>>,
+    /// The code that waits to be used; at most one.
+    offer: Mutex<Option<pairing::OpenOffer>>,
+    channels: Mutex<Vec<OpenChannel>>,
+    last_number: Mutex<u64>,
+}
+
+/// The pool of each daemon in this process: one, outside tests.
+static POOLS: Mutex<Vec<(Weak<DaemonState>, Arc<Pool>)>> = Mutex::new(Vec::new());
+
+/// The pool of `daemon`, read from its data folder on first use.
+pub fn of(daemon: &Arc<DaemonState>) -> Result<Arc<Pool>, PoolError> {
+    let mut pools = lock(&POOLS);
+    pools.retain(|(owner, _)| owner.strong_count() > 0);
+    let owner = Arc::downgrade(daemon);
+    if let Some((_, pool)) = pools.iter().find(|(known, _)| known.ptr_eq(&owner)) {
+        return Ok(Arc::clone(pool));
+    }
+    let dir = daemon.data_dir().join("pool");
+    let pool = Arc::new(Pool {
+        peers: Peers::load(dir.join("peers.json"))?,
+        audit: Audit::new(dir),
+        key: Mutex::new(None),
+        offer: Mutex::new(None),
+        channels: Mutex::new(Vec::new()),
+        last_number: Mutex::new(0),
+    });
+    pools.push((owner, Arc::clone(&pool)));
+    Ok(pool)
+}
+
+impl Pool {
+    pub fn peers(&self) -> Vec<PoolPeer> {
+        self.peers
+            .list()
+            .iter()
+            .map(|peer| self.describe(peer))
+            .collect()
+    }
+
+    fn describe(&self, peer: &Peer) -> PoolPeer {
+        PoolPeer {
+            id: peer.id.clone(),
+            name: peer.name.clone(),
+            serves: peer.serves,
+            uses: peer.uses,
+            connected: lock(&self.channels)
+                .iter()
+                .any(|channel| channel.peer == peer.id),
+            paired_at: peer.paired_at.clone(),
+        }
+    }
+
+    /// Takes `right` (or, with `None`, both) from the computer `id` and closes the channels that
+    /// stood for it, telling the other side to drop its half. The right is gone here whatever the
+    /// other side does.
+    pub async fn revoke(&self, id: &str, right: Option<PoolRight>) -> Result<Revoked, PoolError> {
+        // The right first, then the channels: see `open_channel`.
+        let (lost, saved) = self.peers.clear(id, right);
+        let Some((peer, lost)) = lost else {
+            return Ok(Revoked {
+                found: false,
+                peer_told: false,
+            });
+        };
+        let answers: Vec<_> = lost
+            .iter()
+            .filter_map(|right| {
+                let (answer, told) = oneshot::channel();
+                let channel = self.take_channel(id, *right)?;
+                channel.close.send(answer).ok().map(|()| told)
+            })
+            .collect();
+        let mut told = 0;
+        for answer in answers {
+            told += usize::from(answer.await.unwrap_or(false));
+        }
+        for right in &lost {
+            let about = about(&peer, *right);
+            self.audit.record(Event::Revoked, Some(about), None);
+        }
+        saved?;
+        Ok(Revoked {
+            found: true,
+            peer_told: told == lost.len(),
+        })
+    }
+
+    /// Drops `right`, whose other half the other computer took back. Whether that was saved.
+    fn revoked_by_peer(&self, peer: &Peer, right: PoolRight) -> bool {
+        let (lost, saved) = self.peers.clear(&peer.id, Some(right));
+        if lost.is_some() {
+            self.audit
+                .record(Event::RevokedByPeer, Some(about(peer, right)), None);
+        }
+        if let Err(error) = &saved {
+            tracing::error!(%error, "a paired computer revoked its pairing, which could not be saved");
+        }
+        saved.is_ok()
+    }
+
+    /// This computer's Noise key, made and stored on first use. One that is stored but is not a
+    /// key is an error, never replaced: every paired computer knows this one by it.
+    fn key(&self, secrets: &dyn SecretStore) -> Result<Arc<NoiseKeypair>, PoolError> {
+        let mut held = lock(&self.key);
+        if let Some(key) = &*held {
+            return Ok(Arc::clone(key));
+        }
+        let failed = |error: SecretError| PoolError::Key(error.to_string());
+        let name = SecretName::internal(KEY_SECRET);
+        let key = match secrets.load(&name).map_err(failed)? {
+            Some(stored) => {
+                let private: [u8; KEY_LEN] = URL_SAFE_NO_PAD
+                    .decode(stored)
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| PoolError::Key("it does not hold a key".into()))?;
+                NoiseKeypair::from_private(&private)
+            }
+            None => {
+                let key = NoiseKeypair::generate();
+                let private = URL_SAFE_NO_PAD.encode(key.private_bytes().as_slice());
+                secrets.store(&name, &private).map_err(failed)?;
+                key
+            }
+        };
+        let key = Arc::new(key);
+        *held = Some(Arc::clone(&key));
+        Ok(key)
+    }
+
+    /// A number no other offer or channel of this pool has.
+    fn next_number(&self) -> u64 {
+        let mut last = lock(&self.last_number);
+        *last += 1;
+        *last
+    }
+
+    fn take_channel(&self, peer: &str, right: PoolRight) -> Option<OpenChannel> {
+        let mut channels = lock(&self.channels);
+        let at = channels
+            .iter()
+            .position(|channel| channel.peer == peer && channel.right == right)?;
+        Some(channels.swap_remove(at))
+    }
+
+    /// Keeps `link` open as the channel of `peer` for `right`, in place of an earlier one.
+    ///
+    /// The channel is listed before the right is looked at, and [`Pool::revoke`] takes the right
+    /// before it looks at the list, so a revocation at the same moment always closes it.
+    fn open_channel<S: channel::Frames>(
+        self: &Arc<Self>,
+        peer: Peer,
+        right: PoolRight,
+        mut link: channel::Link<S>,
+    ) {
+        let number = self.next_number();
+        let (close, closing) = oneshot::channel();
+        // Dropping the earlier one's `close` ends it without a word to the peer.
+        drop(self.take_channel(&peer.id, right));
+        lock(&self.channels).push(OpenChannel {
+            number,
+            peer: peer.id.clone(),
+            right,
+            close,
+        });
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            let audit = |event, note| pool.audit.record(event, Some(about(&peer, right)), note);
+            if pool.peers.has(&peer.id, right) {
+                audit(Event::ChannelOpened, None);
+                let drop_half = || pool.revoked_by_peer(&peer, right);
+                let end = channel::hold(link, closing, drop_half).await;
+                audit(Event::ChannelClosed, Some(end.as_str()));
+            } else {
+                // Revoked while the pairing was finishing: the other side has its half by now.
+                link.say(&channel::Message::Revoked).await;
+            }
+            lock(&pool.channels).retain(|channel| channel.number != number);
+        });
+    }
+}
+
+fn about(peer: &Peer, right: PoolRight) -> About<'_> {
+    About {
+        peer: &peer.id,
+        name: &peer.name,
+        right,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use imperium_config::MemorySecrets;
+
+    #[test]
+    fn only_local_addresses_are_on_the_lan() {
+        for ip in [
+            "192.168.1.20",
+            "10.0.0.2",
+            "172.16.3.4",
+            "169.254.1.1",
+            "127.0.0.1",
+            "::1",
+            "fd00::2",
+            "fe80::1",
+            "::ffff:192.168.1.20",
+        ] {
+            assert!(is_lan(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "0.0.0.0",
+            "::",
+            "2001:db8::1",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_lan(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    fn pool(dir: &std::path::Path) -> Pool {
+        Pool {
+            peers: Peers::load(dir.join("peers.json")).unwrap(),
+            audit: Audit::new(dir.to_path_buf()),
+            key: Mutex::new(None),
+            offer: Mutex::new(None),
+            channels: Mutex::new(Vec::new()),
+            last_number: Mutex::new(0),
+        }
+    }
+
+    #[test]
+    fn the_key_is_made_once_and_a_damaged_one_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::new();
+        let made = pool(dir.path()).key(&secrets).unwrap().public();
+        assert_eq!(pool(dir.path()).key(&secrets).unwrap().public(), made);
+
+        let name = SecretName::internal(KEY_SECRET);
+        secrets.store(&name, "not a key").unwrap();
+        assert!(matches!(
+            pool(dir.path()).key(&secrets),
+            Err(PoolError::Key(_))
+        ));
+        assert_eq!(secrets.load(&name).unwrap().as_deref(), Some("not a key"));
+    }
+}

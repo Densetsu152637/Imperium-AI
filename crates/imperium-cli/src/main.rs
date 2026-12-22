@@ -28,6 +28,8 @@ mod pack;
 mod permissions;
 mod phone;
 mod plugins;
+#[cfg(feature = "pool")]
+mod pool;
 mod project;
 mod pull;
 mod remote;
@@ -132,6 +134,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Harness { command } => commands::harness::run(command),
         Command::Api { command } => commands::api::run(command),
         Command::Phone { command } => commands::phone::run(command),
+        #[cfg(feature = "pool")]
+        Command::Pool { command } => pool::run(command),
         Command::Cloud { command } => commands::cloud::run(command),
         Command::Remote { command } => commands::remote::run(command),
         Command::Server { command } => commands::server::run(command),

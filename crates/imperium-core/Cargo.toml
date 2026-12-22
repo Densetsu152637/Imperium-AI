@@ -47,6 +47,8 @@ imperium-script = { version = "0.2.0", path = "../imperium-script" }
 # The desktop app's terminals (`terminal.rs`) and, on Linux, the hidden `pty-supervisor`
 # subcommand.
 imperium-pty = { version = "0.2.0", path = "../imperium-pty" }
+# The machine pool's Noise channel and pairing secret (feature `pool`).
+imperium-remote-proto = { path = "../imperium-remote-proto", optional = true }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
 # A headless run's throwaway sandbox: its run folder, copy, extraction and backend.
@@ -67,6 +69,8 @@ sysinfo = { version = "0.38.4", default-features = false, features = ["network",
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# The connecting side of a machine pool pairing (feature `pool`).
+tokio-tungstenite = { version = "0.30.0", optional = true }
 tower-service = "0.3.3"
 toml = "1.2.1"
 tracing = "0.1.44"
@@ -108,6 +112,9 @@ winreg = "0.56.0"
 testing = []
 # The barriers the file tools and the judged open park at in tests (`imperium_tools::file_locks::hooks`).
 test-hooks = ["imperium-tools/test-hooks"]
+# The machine pool (`pool/`): pairing the user's own computers on the local network. Off by default
+# and in release builds (`scripts/check-rust.sh` checks); this crate's tests turn it on.
+pool = ["dep:imperium-remote-proto", "dep:tokio-tungstenite", "imperium-protocol/pool"]
 
 [lints]
 workspace = true
@@ -123,7 +130,7 @@ imperium-api = { path = "../imperium-api", features = ["cloud-test-origins"] }
 imperium-client = { path = "../imperium-client" }
 imperium-cloud-fake = { path = "../imperium-cloud-fake" }
 imperium-config = { path = "../imperium-config" }
-imperium-core = { path = ".", features = ["testing", "test-hooks"] }
+imperium-core = { path = ".", features = ["testing", "test-hooks", "pool"] }
 imperium-github = { path = "../imperium-github", features = ["test-host"] }
 imperium-github-fake = { path = "../imperium-github-fake" }
 imperium-tools = { path = "../imperium-tools", features = ["test-support", "test-hooks"] }
