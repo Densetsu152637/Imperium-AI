@@ -293,10 +293,7 @@ fn setup_of(
         index,
         may_replace: may_replace(&harness.source),
         mode: side.mode.as_str().to_owned(),
-        tools: side
-            .dispatcher
-            .as_ref()
-            .map(|_| side.tools.iter().map(|t| t.name.clone()).collect()),
+        tools: scope::tool_names(side).map(|names| names.into_iter().map(str::to_owned).collect()),
         changes: side.changes.is_some(),
         attended: side.attended,
         cost_cap: harness.cost_cap,
@@ -383,6 +380,11 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.safe_points = side.safe_points.clone();
     config.watch.clone_from(&harness.watch);
     config.recorded_subagents = side.recorded_subagents;
+    config.memory = side.memory.clone();
+    config.secrecy = side.secrecy.clone();
+    config.checkpoints = side.checkpoints.clone();
+    config.aid_state.clone_from(&side.aid_state);
+    config.queued = side.queued.clone();
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),

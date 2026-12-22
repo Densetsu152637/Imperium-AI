@@ -33,6 +33,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 
+pub use crate::floor::Secrecy;
 use crate::migrate::{Scope, convert_rules};
 use crate::read_only;
 use crate::rules::{
@@ -288,6 +289,8 @@ pub struct Permissions {
     mirror: Option<Arc<Mirror>>,
     /// What a subagent's `git push` does (`permissions.subagent_push`), for the session.
     subagent_push: SubagentPush,
+    /// The paths the user calls secret, while `ratio.secrets.enabled`.
+    secrecy: Option<Arc<Secrecy>>,
 }
 
 impl PartialEq for Permissions {
@@ -302,6 +305,7 @@ impl PartialEq for Permissions {
             && self.folders == other.folders
             && self.mirror == other.mirror
             && self.subagent_push == other.subagent_push
+            && self.secrecy == other.secrecy
     }
 }
 
@@ -383,6 +387,20 @@ impl Permissions {
             subagent_push,
             ..self
         }
+    }
+
+    /// The same rules with the user's secret paths in force (`ratio.secrets.enabled`): a command
+    /// that names one asks every time, and is refused in an unattended session.
+    pub fn with_secrecy(self, secrecy: Secrecy) -> Self {
+        Permissions {
+            secrecy: Some(Arc::new(secrecy)),
+            ..self
+        }
+    }
+
+    /// The user's secret paths; `None` while secrecy labels are off.
+    pub fn secrecy(&self) -> Option<&Arc<Secrecy>> {
+        self.secrecy.as_ref()
     }
 
     /// Who makes a call, for [`Self::judge`]: the root agent, or a subagent held to this
@@ -968,7 +986,23 @@ impl Permissions {
                 floored: true,
             };
         }
-        let mut floored = floor_override.unwrap_or_else(|| safety_floor(kind, target));
+        // A command that names a path the user calls secret could read it and send it on: it is
+        // floored, so no rule, allowance or mode lifts the question.
+        let mut secret = false;
+        if let (CallKind::Execute, Target::Command(line), Some(secrecy)) =
+            (kind, target, &self.secrecy)
+            && crate::floor::names_secret_path(line, secrecy)
+        {
+            if !secrecy.attended() {
+                return Judgement {
+                    decision: Decision::Refuse(Refusal::SecretPath),
+                    rule,
+                    floored: true,
+                };
+            }
+            secret = true;
+        }
+        let mut floored = secret || floor_override.unwrap_or_else(|| safety_floor(kind, target));
         if let (CallKind::Execute, Target::Command(line), true) = (kind, target, caller.subagent) {
             let git = crate::git_rules::scan(line);
             if git.push && caller.subagent_push == SubagentPush::Deny {
@@ -1143,6 +1177,9 @@ pub enum Refusal {
     /// A subagent's command would `git push` ([`Caller`]): refused in every mode, whatever a
     /// rule says, unless the user set `permissions.subagent_push` to `ask`.
     SubagentPush,
+    /// A command names a path of `ratio.secret_paths` in an unattended session, where nobody can
+    /// be asked ([`Permissions::with_secrecy`]).
+    SecretPath,
 }
 
 /// Who makes a call: the root agent, or a subagent, which the floor holds to one rule more. Only

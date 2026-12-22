@@ -26,6 +26,35 @@ pub struct ChangeScan {
     pub unwatched: usize,
 }
 
+/// Why a checkpoint, rewind or branch a harness asked for was not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckpointError {
+    /// The session cannot do it at all (no git repository, no journal).
+    Unsupported(String),
+    /// There is no such checkpoint or turn.
+    NotFound(String),
+    /// It was tried and failed.
+    Failed(String),
+}
+
+impl CheckpointError {
+    /// What went wrong, for a person or a model.
+    pub fn message(&self) -> &str {
+        match self {
+            CheckpointError::Unsupported(message)
+            | CheckpointError::NotFound(message)
+            | CheckpointError::Failed(message) => message,
+        }
+    }
+}
+
+/// A session branched from this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchedSession {
+    pub id: String,
+    pub title: Option<String>,
+}
+
 /// Called around each root turn. `before_turn` and `after_turn` may block (they can read every
 /// file in the session's folders), so the session runs them on the blocking pool. The turn does
 /// not wait for `before_turn`: its model call starts beside it, and only a tool call waits for
@@ -48,5 +77,35 @@ pub trait TurnCheckpoints: std::fmt::Debug + Send + Sync {
     /// say answers why, so that "nothing changed" is never confused with "unknown".
     fn changes(&self, _limit: usize, _deadline: std::time::Instant) -> Result<ChangeScan, String> {
         Err("this session records no checkpoint of its files".to_string())
+    }
+    /// Whether the session's folders are a throwaway copy, made for one run and discarded after
+    /// it. Only then may a headless session's harness checkpoint, rewind or branch.
+    fn throwaway(&self) -> bool {
+        false
+    }
+    /// Records the files as they are now, during a turn, and returns the checkpoint's number.
+    /// May block, as the two below may.
+    fn checkpoint_now(&self, _label: Option<&str>) -> Result<u32, CheckpointError> {
+        Err(CheckpointError::Unsupported(
+            "this session records no checkpoint of its files".to_string(),
+        ))
+    }
+    /// Puts the files back to checkpoint `number`, during a turn, first keeping them as they are
+    /// as a checkpoint of its own. The caller asked the user.
+    fn rewind_now(&self, _number: u32) -> Result<(), CheckpointError> {
+        Err(CheckpointError::Unsupported(
+            "this session records no checkpoint of its files".to_string(),
+        ))
+    }
+    /// Branches the session into a new one at the end of root turn `at_turn` (from 0; `None`: the
+    /// last that ended). This session is unchanged.
+    fn branch(
+        &self,
+        _at_turn: Option<usize>,
+        _title: Option<&str>,
+    ) -> Result<BranchedSession, CheckpointError> {
+        Err(CheckpointError::Unsupported(
+            "this session cannot be branched".to_string(),
+        ))
     }
 }

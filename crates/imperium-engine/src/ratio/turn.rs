@@ -222,6 +222,9 @@ pub(super) async fn run_taped(
     };
     host.load(&program.prepared);
     host.new_turn();
+    if let EntryInput::Turn(_) = input {
+        host.note_turn_input(value.clone());
+    }
     host.start_entry(origin);
     let session = Session {
         scope: host.session_scope(),

@@ -230,6 +230,7 @@ impl Agent {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
+            scratch: self.workspace.scratch().map(|p| p.display().to_string()),
             model: model.spec.clone(),
             turn_index: i64::try_from(index).unwrap_or(0),
             // 0 is no cap (`agents.max_steps`), but a harness reads this as a count: Ratio's
@@ -293,6 +294,12 @@ impl Agent {
             // Set by the turn, which owns the loop watch.
             safe_points: None,
             recorded_subagents: self.shared.replay.is_some(),
+            memory: self.shared.memory.clone(),
+            secrecy: self.workspace.permissions().secrecy().cloned(),
+            // They are the session's own: a subagent's harness gets none.
+            checkpoints: self.shared.checkpoints.clone().filter(|_| sub.is_none()),
+            aid_state: self.state.json(),
+            queued: Some(Arc::clone(&self.inbox)),
         }
     }
 
