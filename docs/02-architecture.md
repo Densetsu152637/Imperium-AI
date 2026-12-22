@@ -471,7 +471,7 @@ Core method groups: `session.*`, `agent.*`, `task.*`, `model.*`, `runtime.*`, `t
 
 | Crate                 | Responsibility                                                         |
 | --------------------- | ---------------------------------------------------------------------- |
-| `imperium-api`        | Shared types and traits: chat messages, tool specs, usage and pricing, the local-model and tool-provider interfaces, Markdown front matter (implemented) |
+| `imperium-api`        | Shared types and traits: chat messages, tool specs, usage and pricing, the local-model and tool-provider interfaces, Markdown front matter, file pattern matching (implemented) |
 | `imperium-client`     | The client of the daemon protocol, used by the CLI and the tests (implemented) |
 | `imperium-ipc`        | Same-user local sockets: Unix domain socket, Windows named pipe (`unsafe` for the pipe's ACL and the pipe client's process handle); the replacement of a saved file by handle (Windows) and the copy of its access list (macOS) |
 | `imperium-limits`     | Cap units for the processes Imperium starts: a Job Object per unit nested under session and total jobs (Windows), a cgroup v2 child of a delegated subtree or rlimits and a tree poll (Linux), a tree poll (macOS); the Linux launcher, and the code-mode worker's cgroup and watchdog; `unsafe` only in its Windows and macOS modules and the Linux inotify registration. Commands (foreground and background `run_command`, scheduled commands, environment runtimes) run in its units; the other spawn sites follow |

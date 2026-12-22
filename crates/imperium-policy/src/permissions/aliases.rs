@@ -29,20 +29,21 @@ pub(super) fn rule_path_matches(
     absolute: &str,
     relative: Option<&str>,
 ) -> bool {
+    let blocks = rule.action != RuleAction::Allow;
     let written = expand_home(&rule.pattern).replace('\\', "/");
     let written = written.trim().trim_start_matches("./");
     if !is_absolute_pattern(written) {
-        return path_matches(written, absolute, relative);
+        return path_matches(written, absolute, relative, blocks);
     }
     let plain = without_verbatim(written);
-    let as_written =
-        path_matches(written, absolute, relative) || path_matches(&plain, absolute, None);
-    if as_written || rule.action == RuleAction::Allow {
+    let as_written = path_matches(written, absolute, relative, blocks)
+        || path_matches(&plain, absolute, None, blocks);
+    if as_written || !blocks {
         return as_written;
     }
     resolved_spellings(&plain)
         .iter()
-        .any(|pattern| path_matches(pattern, absolute, None))
+        .any(|pattern| path_matches(pattern, absolute, None, blocks))
 }
 
 /// `path` (with `/` separators) without Windows' verbatim prefix: `//?/C:/x` becomes `C:/x` and

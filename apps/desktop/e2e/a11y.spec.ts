@@ -39,8 +39,11 @@ test("a listed element beside a new one fails for the new one only, and a journe
   // The panel bodies are Tab stops once they clip (layout/scrollStop.ts): the app's list no longer excuses them.
   expect(sortViolations([scroll], "J4").unknown).toEqual([scroll]);
   const row = { rule: "nested-interactive", impact: "serious", help: "", targets: ["summary"] };
-  expect(sortViolations([row], "J9").unknown).toEqual([]);
-  expect(sortViolations([row], "J4").unknown).toEqual([row]);
+  const bound: KnownViolation[] = [{ rule: "nested-interactive", targets: [/^summary$/], where: ["J9"], stage: "fixture", what: "buttons inside a summary" }];
+  expect(sortViolations([row], "J9", bound).unknown).toEqual([]);
+  expect(sortViolations([row], "J4", bound).unknown).toEqual([row]);
+  // The Review panel's file rows no longer nest their buttons (UIX/5): the app's list excuses it nowhere.
+  expect(sortViolations([row], "J9").unknown).toEqual([row]);
   // A rule that is not listed at all.
   const contrast = { rule: "color-contrast", impact: "serious", help: "", targets: [".muted"] };
   expect(sortViolations([contrast], "J9").unknown).toEqual([contrast]);

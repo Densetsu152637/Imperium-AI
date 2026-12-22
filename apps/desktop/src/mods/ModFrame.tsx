@@ -7,7 +7,7 @@
 // policy would block a `srcdoc` frame's scripts; in a plain browser it uses `srcdoc`.
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { prefersReducedMotion } from "../settings/settings";
 
 import type { PetPackage } from "@imperium/mod-sdk";
@@ -273,9 +273,13 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
 
   const [handshake] = useState(createFrameHandshake);
 
+  // The frame says it is ready, and offers its port, exactly once and as soon as it runs. Both
+  // listeners are layout effects, so they are there in the same task that puts the frame (or its new
+  // document) in the page; a plain effect runs in a later task, which WebKit's frames can beat.
+
   // Hands the frame page its document when it says it is ready (desktop app only), once: the
   // document holds the token, and a later "ready" could only be mod code asking for it.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!page) return;
     const onMessage = (message: MessageEvent) => {
       const target = frame.current?.contentWindow;
@@ -288,7 +292,7 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
   }, [page, document, token, handshake]);
 
   // Requests from the frame. Only its own window is believed, and only for what it was granted.
-  useEffect(() => {
+  useLayoutEffect(() => {
     handle.current = (raw, viaPort) => {
       const target = frame.current?.contentWindow;
       const data = raw as { kind?: unknown; id?: unknown; method?: unknown; params?: unknown } | null;
