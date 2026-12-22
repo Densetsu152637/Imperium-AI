@@ -628,8 +628,10 @@ fn streams_listed(list: &[u8]) -> Option<Vec<StreamEntry>> {
         let name_at = offset_of!(FILE_STREAM_INFO, StreamName);
         let name: Vec<u16> = entry
             .get(name_at..name_at + length)?
-            .chunks_exact(2)
-            .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|unit| u16::from_ne_bytes(*unit))
             .collect();
         let colon = u16::from(b':');
         // Only a name that starts with a colon is a stream of the file it is opened from.
