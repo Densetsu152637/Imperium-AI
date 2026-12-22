@@ -98,9 +98,22 @@ impl Agent {
         // calls, `await_tasks`, and usage-limit pauses run without one. The model is
         // loaded here if needed.
         let prompt_tokens = self.prompt_estimate(&run.tool_texts);
-        let ticket = match self.client(&run.holder, prompt_tokens, uncapped).await {
-            Ok(ticket) => ticket,
-            Err(message) => return ControlFlow::Break(self.fail_turn(message, run.total)),
+        let mut stop = self.shared.controls.stop_signal();
+        let opened = tokio::select! {
+            biased;
+            Ok(_) = stop.wait_for(|stopped| *stopped) => None,
+            opened = self.client(&run.holder, prompt_tokens, uncapped) => Some(opened),
+        };
+        let ticket = match opened {
+            Some(Ok(ticket)) => ticket,
+            Some(Err(message)) => return ControlFlow::Break(self.fail_turn(message, run.total)),
+            // Stopped while it waited for a slot (or for room in the KV pool): it leaves the
+            // queue, nothing was sent, and it asks again on resume.
+            None => {
+                self.hold_while_stopped(&mut run.attached, &run.holder)
+                    .await;
+                return ControlFlow::Continue(None);
+            }
         };
         let queue_wait = ticket.queue_wait();
         let streaming = self.stream_request(&ticket, &run.tools).await;

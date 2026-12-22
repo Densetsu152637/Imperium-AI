@@ -1,9 +1,9 @@
 {
   "name": "fix-round",
   "source": "workflows/fix-round.js",
-  "description": "Doctrine CI fix round: classify a failing check as flake, infra or real, route a real failure or a merge conflict to one implementer, gate the fix diff with a critic until converged; returns the reviewed commit, never pushes, merges or reruns.",
+  "description": "Doctrine CI fix round: classify a failing check as flake, infra or real, prepare a handoff for the recorded PR implementer and critic on real failures and conflicts, never pushes, merges or reruns.",
   "tiers": [1, 2, 3],
-  "phases": ["Classify", "Fix", "Review"],
+  "phases": ["Classify", "Fix", "Review", "Handoff"],
   "roles": {
     "debugger": { "profile": "doctrine:debugger", "phases": ["Classify"] },
     "critic": { "profile": "doctrine:critic", "phases": ["Classify", "Review"] },
@@ -16,12 +16,14 @@
       "repoKey": { "type": "string", "description": "stable owner/repository identifier for writer-cap enforcement in writer briefs" },
       "worktree": { "type": "string" },
       "branch": { "type": "string" },
+      "headBranch": { "type": "string" },
       "pr": { "type": "string" },
       "kind": { "type": "string" },
       "check": {
         "type": "object",
         "properties": {
           "name": { "type": "string" },
+          "checkId": { "type": "string" },
           "os": { "type": "string" },
           "log": { "type": "string" },
           "logPath": { "type": "string" },
@@ -31,6 +33,8 @@
       "base": { "type": "string" },
       "head": { "type": "string" },
       "register": { "type": "string" },
+      "standalone": { "type": "boolean", "description": "allow classifier dispatch for non-PR work" },
+      "classification": { "type": "object", "description": "root-supplied current-head classification with decisive evidence" },
       "known": { "type": "boolean" },
       "securityBoundary": { "type": "boolean" },
       "prior": { "type": "array", "items": { "type": "string" } },
@@ -40,7 +44,7 @@
       "checks": { "type": "array", "items": { "type": "object" } },
       "worktreeHead": { "type": "string" },
       "preflight": { "type": "array", "items": { "type": "string" } },
-      "slotAssignment": { "type": "object" },
+      "slotAssignment": { "type": ["object", "array"], "items": { "type": "object" } },
       "maxRounds": { "type": "number" }
     },
     "required": ["repo", "branch", "check", "head"]
@@ -50,7 +54,7 @@
     "properties": {
       "kind": { "type": "string", "enum": ["ci", "conflict"] },
       "class": { "type": ["string", "null"] },
-      "status": { "type": "string", "enum": ["fixed", "unverified", "skipped-stale", "rerun-recommended", "unconverged", "failed"] },
+      "status": { "type": "string", "enum": ["handoff", "fixed", "unverified", "unconverged", "skipped-stale", "rerun-recommended", "failed"] },
       "commit": { "type": ["string", "null"] },
       "head": { "type": ["string", "null"] },
       "worktree": { "type": ["string", "null"] },
@@ -105,14 +109,15 @@
         },
         "required": ["signature", "cause", "check"]
       },
-      "pushed": { "type": "boolean" }
+      "pushed": { "type": "boolean" },
+      "handoff": { "type": "object" }
     },
     "required": ["kind", "class", "status", "commit", "head", "worktree", "rounds", "open", "rerun", "registerEntry", "ciMustCover", "pushed"]
   },
   "tierRules": {
-    "1": "One debugger classifies the check, one implementer fixes it and one critic reviews the fix, in one round with no refuting critic: 3 agents for one unit.",
-    "2": "As tier 1 with up to three fix and review rounds, and a flake or infra call checked by a refuting critic.",
-    "3": "As tier 2 with up to five fix and review rounds."
+    "1": "Classify supplied CI evidence once. Explicit standalone work retains implementation and review. PR work goes to the recorded pair.",
+    "2": "As tier 1, with a handoff to the recorded critic to check a flake or infra classification.",
+    "3": "As tier 2. Carry the requested limit into the fix handoff."
   },
   "maxAgents": { "1": 3 },
   "effects": { "writes": "worktree", "pushes": false, "merges": false, "opensPrs": false }

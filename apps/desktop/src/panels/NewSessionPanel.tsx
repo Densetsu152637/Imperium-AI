@@ -168,7 +168,7 @@ export function NewSessionPanel({
     ? "Imperium Core is not connected. Reconnect from the bar at the top of the window."
     : !environment
       ? environments.length === 0
-        ? "Create an environment first (Environments → + New environment)"
+        ? "Create an environment first (Projects → New environment)"
         : "Choose an environment"
       : environment.folders.length === 0 && !environment.builtin
         ? `Add a folder to ${environment.name} first`

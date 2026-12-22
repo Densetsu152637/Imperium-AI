@@ -8,14 +8,14 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Start a session | In the Sessions panel click "New session" (or Ctrl+K -> "New session") | The New session view: heading "New session", "In **Home**", message box (aria "First message") with placeholder "What should the agent do? (Enter starts the session)", footer selects Environment, Model, Profile |
+| 1 | Start a session | In the Projects panel click "New session" (or Ctrl+K -> "New session") | The New session view: heading "New session", "In **Home**", message box (aria "First message") with placeholder "What should the agent do? (Enter starts the session)", footer selects Environment, Model, Profile |
 | 2 | Understand what is missing | Read the view | Card "Set up a model": "Sessions need a model. Use models you already have, download one, or connect an API." with three actions: "Add folder", "Download", "Connect". The house-model card "Imperium's own models" may show above it (see ONB-02 edge) |
 | 3a | Use my own models | Click "Add folder" | A native folder picker opens (browser preview: a text prompt for an absolute path). Choose the models folder. The model lists refresh; the card disappears once a local model is usable; Model select shows the models |
 | 3b | Download one | Click "Download" | The model dialog opens on Local models with the Hugging Face form (see MOD-01) |
 | 3c | Connect an API | Click "Connect" | Form "Connect an API endpoint": Name (placeholder openrouter), Base URL (<https://openrouter.ai/api/v1>), API key ("kept in the system keychain"), Model (optional, openai/gpt-4.1-mini). Note "With a model, it becomes the default for new sessions." Fill and submit |
 | 4 | Pick the model | Open the Model select | The new model is listed (favourites first); choose it (or it is already the default) |
 | 5 | Send the first message | Type "Say hello" in "First message", press Enter (or click "Start session") | The session opens in the Session panel; the user message shows; status badge changes Working then Idle; an assistant reply streams in |
-| 6 | Check persistence | Reload/restart the app | The session is in the Sessions list; the default model persists (Settings -> Models "Default model") |
+| 6 | Check persistence | Reload/restart the app | The session is under its project in the Projects panel; the default model persists (Settings -> Models "Default model") |
 
 Success criteria
 

@@ -3,7 +3,8 @@
 use super::*;
 
 /// What a card says its backend enforces of a schema and returns, from its client's support (an
-/// `ncm:` row, which has no schema route, enforces none).
+/// `ncm:` row, which has no schema route, enforces none, and returns no log probabilities until
+/// its server reports that it does).
 fn card_support(support: imperium_models::SeamSupport, ncm: bool) -> (Structured, bool) {
     let structured = match support.schema {
         Some(_) if ncm => Structured::None,
@@ -11,7 +12,7 @@ fn card_support(support: imperium_models::SeamSupport, ncm: bool) -> (Structured
         Some(imperium_models::Enforced::Grammar) => Structured::Grammar,
         None => Structured::None,
     };
-    (structured, support.logprobs)
+    (structured, support.logprobs && !ncm)
 }
 
 /// The card of an alias that resolved to a model of its own: the run's card with that model's
@@ -351,4 +352,32 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     .await;
     cancel_on_drop.disarm();
     finish_turn(harness, &host, outcome, opened, &spent, carved)
+}
+
+#[cfg(test)]
+mod card_support_tests {
+    use super::*;
+
+    fn support() -> imperium_models::SeamSupport {
+        imperium_models::SeamSupport {
+            schema: Some(imperium_models::Enforced::Native),
+            logprobs: true,
+            ..imperium_models::SeamSupport::default()
+        }
+    }
+
+    // Once an NCM server reports the capability, the expected value follows that report
+    // instead of the `ncm:` prefix.
+    #[test]
+    fn an_ncm_row_returns_no_logprobs_whatever_the_client_says() {
+        assert_eq!(card_support(support(), true), (Structured::None, false));
+    }
+
+    #[test]
+    fn a_row_that_is_not_ncm_keeps_the_clients_support() {
+        assert_eq!(
+            card_support(support(), false),
+            (Structured::JsonSchema, true)
+        );
+    }
 }

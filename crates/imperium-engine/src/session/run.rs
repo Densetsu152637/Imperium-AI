@@ -32,6 +32,7 @@ pub(super) async fn run(
     mut commands: mpsc::UnboundedReceiver<Command>,
     started: Started,
     model: Arc<Mutex<Option<String>>>,
+    restart: Restart,
 ) {
     let loaded_skills = announce_start(&config, &started.emitter).await;
     let settings = LoopSettings {
@@ -57,9 +58,8 @@ pub(super) async fn run(
         return session_ended(&shared, &settings.id, "closed");
     };
     let messages_path = crate::journal::messages_path(&settings.journal_path);
-    if settings.resume {
-        restore_root(&shared, &mut root, &messages_path);
-    }
+    // A turn a stop halted before the restart goes on once the session is resumed.
+    let mut held = settings.resume && restore_root(&shared, &mut root, &messages_path, restart);
     let queue = shared.inboxes.open(ROOT_AGENT);
     let mut stop = shared.controls.stop_signal();
     let mut idle = Loop {
@@ -71,8 +71,15 @@ pub(super) async fn run(
         messages_path,
     };
     loop {
-        let message = match idle.next_message(&mut root, &queue, &mut stop).await {
+        let message = match idle.next_message(&mut root, &queue, &mut stop, held).await {
             Next::Message(message) => message,
+            Next::Held => {
+                held = false;
+                if let Err(reason) = idle.finish_held_turn(&mut root).await {
+                    return session_ended(&shared, &settings.id, reason);
+                }
+                continue;
+            }
             Next::Again => continue,
             Next::End(reason) => return session_ended(&shared, &settings.id, reason),
         };
@@ -244,13 +251,26 @@ async fn open_root(
     Some(root)
 }
 
-/// Brings a resumed session's root agent back to where the restart cut it off.
-fn restore_root(shared: &Shared, root: &mut Agent, messages_path: &std::path::Path) {
-    if let Some(messages) = std::fs::read_to_string(messages_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-    {
-        root.restore(messages);
+/// Brings a resumed session's root agent back to where the restart cut it off. Returns whether
+/// a turn the user had stopped is held, to go on when the session is resumed.
+fn restore_root(
+    shared: &Shared,
+    root: &mut Agent,
+    messages_path: &std::path::Path,
+    restart: Restart,
+) -> bool {
+    let Restart { cut_off, held } = restart;
+    let is_held = held.is_some();
+    if let Some(held) = held {
+        root.restore(held.messages);
+    } else {
+        shared.drop_held_turn();
+        if let Some(messages) = std::fs::read_to_string(messages_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+        {
+            root.restore(messages);
+        }
     }
     shared
         .emitter
@@ -265,14 +285,28 @@ fn restore_root(shared: &Shared, root: &mut Agent, messages_path: &std::path::Pa
     if shared.emitter.switched_since_last_turn() {
         root.mark_unfitted();
     }
-    // A turn the restart cut off never finished; say so, so clients stop waiting for it.
-    if shared.emitter.turn_was_running() {
+    // A turn the restart cut off never finished; say so, so clients stop waiting for it. A
+    // stopped turn whose conversation was kept has not ended: it goes on.
+    let failure = match cut_off {
+        CutOff::Running => Some("the daemon stopped during this turn"),
+        CutOff::Stopped if !is_held => {
+            Some("this stopped turn could not be kept across the restart; send the message again")
+        }
+        CutOff::Stopped | CutOff::No => None,
+    };
+    if let Some(message) = failure {
         shared.emitter.emit(
             ROOT_AGENT,
             SessionEvent::TurnFailed {
-                message: "the daemon stopped during this turn".into(),
+                message: message.into(),
             },
         );
+    }
+    // A resume that no turn followed leaves no status behind.
+    if cut_off == CutOff::No
+        && let Some(event) = shared.controls.turn_dropped()
+    {
+        shared.emitter.emit_raw(ROOT_AGENT, event);
     }
     // Subagents the restart cut off end their task, and can be resumed from where they
     // last saved their conversation.
@@ -294,6 +328,7 @@ fn restore_root(shared: &Shared, root: &mut Agent, messages_path: &std::path::Pa
         );
     }
     shared.agents.mark_interrupted(&interrupted);
+    is_held
 }
 
 /// Passes the user's answer to a permission request on. An answer to a request that was taken

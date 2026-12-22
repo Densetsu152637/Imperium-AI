@@ -1,19 +1,18 @@
 {
   "name": "implement-node",
   "source": "workflows/implement-node.js",
-  "description": "One plan node delivered by one implementer in its own worktree, then critic rounds (find, refute, fix) until convergence; the implementer pushes its own feature branch and opens a draft PR, and nothing marks it ready or merges.",
+  "description": "One plan node delivered by one implementer in its own worktree, then one independent critic on the initial head, with a root handoff for open work; the implementer pushes its own feature branch and opens a draft PR, and nothing marks it ready or merges.",
   "tiers": [1, 2, 3],
-  "phases": ["Implement", "Review", "Fix", "Close"],
+  "phases": ["Implement", "Review", "Handoff"],
   "roles": {
-    "implementer": { "profile": "doctrine:implementer", "phases": ["Implement", "Fix"] },
-    "critic": { "profile": "doctrine:critic", "phases": ["Review"] },
-    "verifier": { "profile": "doctrine:critic", "phases": ["Review"] },
-    "documenter": { "profile": "doctrine:documenter", "phases": ["Close"] },
-    "scout": { "profile": "doctrine:explorer", "phases": ["Close"] }
+    "implementer": { "profile": "doctrine:implementer", "phases": ["Implement"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Review"] }
   },
   "args": {
     "type": "object",
     "properties": {
+      "owners": { "type": "object" },
+      "completion": { "type": "object" },
       "id": { "type": "string", "description": "node id, e.g. DCT-SWARM/1" },
       "brief": { "type": "string", "description": "the node's goal and scope" },
       "acceptance": { "type": "array", "items": { "type": "string" }, "description": "boolean acceptance checks" },
@@ -21,6 +20,7 @@
       "repoKey": { "type": "string", "description": "stable owner/repository identifier for writer-cap enforcement in writer briefs" },
       "base": { "type": "string", "description": "base ref, default origin/main" },
       "branch": { "type": "string", "description": "branch to create" },
+      "handoffOnly": { "type": "boolean", "description": "prepare root’s initial assignment without dispatch" },
       "worktree": { "type": "string", "description": "absolute path of an existing worktree" },
       "checks": { "type": "array", "items": { "type": "string" }, "description": "focused checks to run green before each commit" },
       "noBuilds": { "type": "boolean", "description": "skip builds and heavy tests; rely on CI" },
@@ -32,6 +32,7 @@
       "criticModel": { "type": "string", "description": "model for the critic, default haiku" },
       "improve": { "type": ["boolean", "string"], "description": "after convergence, at most 3 ranked improvements; \"force\" overrides the skip rules" },
       "combined": { "type": "boolean", "description": "needs improve: the critic rounds return improvements in the same call" },
+      "diffLines": { "type": "integer", "description": "changed-line count supplied by root or the implementer" },
       "diffKind": { "type": "string", "description": "implementation (default), mechanical, docs or policy; sets the improvement-pass skip rule" }
     },
     "required": ["id", "brief", "acceptance", "branch"]
@@ -40,7 +41,7 @@
     "type": "object",
     "properties": {
       "id": { "type": "string" },
-      "status": { "type": "string", "enum": ["converged", "unconverged", "failed"] },
+      "status": { "type": "string", "enum": ["converged", "unconverged", "failed", "handoff"] },
       "branch": { "type": ["string", "null"] },
       "worktree": { "type": ["string", "null"] },
       "commit": { "type": ["string", "null"] },
@@ -95,6 +96,7 @@
       },
       "fixedUnreviewed": { "type": "boolean" },
       "pushed": { "type": "boolean" },
+      "handoff": { "type": "object" },
       "close": { "type": "object" },
       "improvements": {
         "type": "array",
@@ -119,9 +121,9 @@
     "required": ["id", "status", "rounds", "open", "pushed"]
   },
   "tierRules": {
-    "1": "One node: one implementer, one critic round, no separate verifier, and at most one fixer, within an agent budget of 3. A fix made by the last agent is reported with fixedUnreviewed true.",
-    "2": "One node: one implementer, then up to 3 critic rounds; each round with findings gets a refuting verifier and a fixer.",
-    "3": "As tier 2, with up to 5 critic rounds unless maxRounds is set."
+    "1": "One initial implementer and one independent critic, with required follow-up handed to root.",
+    "2": "Same PR pair, with close and improvement settings carried into the handoff.",
+    "3": "Same PR pair. The handoff carries the requested limit for further review rounds."
   },
   "maxAgents": { "1": 3 },
   "effects": { "writes": "worktree", "pushes": true, "merges": false, "opensPrs": true }

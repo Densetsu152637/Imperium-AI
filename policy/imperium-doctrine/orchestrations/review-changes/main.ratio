@@ -7,7 +7,7 @@ meta {
 import std:workflow
 import user:wf_support as host
 
-type Args = { range?: Str, repo?: Str, brief?: Str, dimensions?: [Str], tier?: Int, batch?: Int }
+type Args = { pr?: Str, base?: Str, head?: Str, currentHead?: Str, range?: Str, repo?: Str, brief?: Str, dimensions?: [Str], tier?: Int, batch?: Int }
 type Settings = { range: Str, checkout: Str, intent: Str, tier: Int, batch: Int, dimensions: [Str]? }
 type Dimension = { name: Str, focus: Str }
 type Scope = { files: Int, summary: Str, securityBoundary: Bool, dimensions: [Dimension] }
@@ -21,7 +21,8 @@ type Votes = { verdicts: [Vote] }
 type Disputed = { finding: Candidate, a: Vote?, b: Vote? }
 type Batch = { confirmed: [Confirmed], incomplete: Bool }
 type Coverage = { files: Int?, failedDimensions: [Str], unverifiedBatches: Int }
-type Output = { range: Str, dimensions: [Str], securityBoundary: Bool?, verdict: Str, findings: [Confirmed], rejected: Int, coverage: Coverage, error?: Str }
+type Handoff = { action: Str, pr: Str, repo: Str?, base: Str, head: Str, range: Str, brief: Str?, dimensions: [Str]? }
+type Output = { range: Str, dimensions: [Str], securityBoundary: Bool?, verdict: Str, findings: [Confirmed], rejected: Int, coverage: Coverage, error?: Str, handoff?: Handoff }
 type Host = {
   scope: fn(workflow.AgentOpts, Untrusted<Str>) -> Scope?,
   find: fn(workflow.AgentOpts, Untrusted<Str>) -> Findings?,
@@ -172,6 +173,23 @@ fn expanded(s: Settings, adapter: Host, scope: Scope) -> Output {
 fn execute(a: Args, adapter: Host) -> Output {
   let s: Settings = { range: a.range ?? "origin/main...HEAD", checkout: if let repo = a.repo { "the checkout at {repo}" } else { "the current checkout" },
     intent: if let brief = a.brief { " Intended behaviour: {brief}" } else { "" }, tier: a.tier ?? 2, batch: math.max(1, a.batch ?? 12), dimensions: a.dimensions }
+  if let pr = a.pr {
+    let base = a.base ?? ""
+    let head = a.head ?? ""
+    let range = a.range ?? "{base}...{head}"
+    let exact = "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
+    let empty_coverage: Coverage = {files: none, failedDimensions: [], unverifiedBatches: 0}
+    let matching_width = re.is_match("^[0-9a-fA-F]{40}[.][.][.][0-9a-fA-F]{40}$", range)
+      or re.is_match("^[0-9a-fA-F]{64}[.][.][.][0-9a-fA-F]{64}$", range)
+    if pr == "" or not re.is_match(exact, base) or not re.is_match(exact, head) or not matching_width
+      or range != "{base}...{head}" or (a.currentHead ?? head) != head {
+      return {range, dimensions: [], securityBoundary: none, verdict: "incomplete", findings: [], rejected: 0,
+        coverage: empty_coverage, error: "PR review requires exact matching base and head revisions."}
+    }
+    return {range, dimensions: [], securityBoundary: none, verdict: "incomplete", findings: [], rejected: 0,
+      coverage: empty_coverage, handoff: {action: "resume-pr-review", pr, repo: a.repo, base, head, range,
+        brief: a.brief, dimensions: a.dimensions}}
+  }
   if s.tier <= 1 { return compact(s, adapter) }
   workflow.phase("review-changes", "Scope")
   let intent = if let brief = a.brief { " against this intent: {brief}" } else { "" }
@@ -200,6 +218,16 @@ test "a failed verifier cannot produce a clean critic gate" {
   })
   assert_eq(answer.verdict, "incomplete")
   assert_eq(answer.coverage.unverifiedBatches, 1)
+}
+
+test "PR range handoff rejects a symbolic head" {
+  let answer = execute({pr: "5", base: "1111111111111111111111111111111111111111", head: "HEAD"}, {
+    scope: |options, brief| raise fail("Unexpected", options.label),
+    find: |options, brief| raise fail("Unexpected", options.label),
+    vote: |options, brief| raise fail("Unexpected", options.label),
+  })
+  assert_eq(answer.verdict, "incomplete")
+  assert(maybe.is_none(answer.handoff))
 }
 
 /// Accept the workflow arguments as JSON in the host task brief.

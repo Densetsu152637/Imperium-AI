@@ -9,7 +9,7 @@ import type { LayoutShape } from "../src/layout/shapes.ts";
 
 const SHAPE: LayoutShape = {
   arrangement: [
-    { id: "left", panels: ["projects", "sessions"] },
+    { id: "left", panels: ["project-list", "review"] },
     { id: "main", panels: ["session"] },
     { id: "right", panels: ["agents", "mod:nursery:pets"] },
   ],
@@ -18,7 +18,7 @@ const SHAPE: LayoutShape = {
 };
 
 /** What importing makes of a shape that never placed the Files panel: it is closed. */
-const withFilesClosed = (shape: LayoutShape): LayoutShape => ({ ...shape, hidden: [...shape.hidden, "files"] });
+const withFilesClosed = (shape: LayoutShape): LayoutShape => ({ ...shape, hidden: [...shape.hidden, "files", "terminal"] });
 
 const valid = () => JSON.parse(presetText(makePreset(SHAPE, "Wide review"))) as Record<string, unknown>;
 const refused = (data: unknown) => {
@@ -118,7 +118,7 @@ test("odd mod and panel ids (spaces, slashes, colons, long) survive export and i
   const odd = "mod:my mod/é@1:a:panel one";
   const long = `mod:long:${"p".repeat(200)}`;
   const shape: LayoutShape = {
-    arrangement: [{ id: "left", panels: ["projects", odd, long] }],
+    arrangement: [{ id: "left", panels: ["project-list", odd, long] }],
     hidden: [],
     modules: { agents: [odd] },
   };
@@ -136,9 +136,9 @@ test("a preset that never placed the Files panel leaves it closed; one that plac
     assert.ok(result.ok);
     return result.ok ? result.preset.shape.hidden : [];
   };
-  assert.deepEqual(closed(valid()), ["usage", "mod:clock:tick", "files"]);
-  assert.deepEqual(closed({ ...valid(), arrangement: null, hidden: [] }), ["files"]);
-  assert.deepEqual(closed({ ...valid(), hidden: ["files"] }), ["files"]);
-  const placed = { ...valid(), arrangement: [{ id: "main", panels: ["session", "files"] }], hidden: [] };
+  assert.deepEqual(closed(valid()), ["usage", "mod:clock:tick", "files", "terminal"]);
+  assert.deepEqual(closed({ ...valid(), arrangement: null, hidden: [] }), ["files", "terminal"]);
+  assert.deepEqual(closed({ ...valid(), hidden: ["files"] }), ["files", "terminal"]);
+  const placed = { ...valid(), arrangement: [{ id: "main", panels: ["session", "files", "terminal"] }], hidden: [] };
   assert.deepEqual(closed(placed), []);
 });

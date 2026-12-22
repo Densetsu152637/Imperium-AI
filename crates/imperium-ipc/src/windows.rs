@@ -13,6 +13,7 @@ mod hello;
 mod links;
 mod process;
 mod reveal;
+mod tcp_table;
 
 pub use admin_only::{Guard, other_writer, restrict_folder_to_administrators};
 pub use dll::harden_dll_search;
@@ -21,6 +22,7 @@ pub use hello::hello_check;
 pub use links::link_count;
 pub use process::{ClientProcess, client_process};
 pub use reveal::reveal;
+pub use tcp_table::{TcpSocket, tcp_sockets};
 
 use std::ffi::c_void;
 use std::io;

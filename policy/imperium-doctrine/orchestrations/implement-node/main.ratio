@@ -1,7 +1,7 @@
 meta {
   name: "user:implement-node",
   version: "1.0.0",
-  description: "Implement a plan node in an isolated worktree and review its head until convergence",
+  description: "Implement a plan node in an isolated worktree and review its initial head before handing deltas back to root",
 }
 
 import std:workflow
@@ -20,27 +20,31 @@ pub type Args = {
   tier?: Int,
   maxRounds?: Int,
   agentBudget?: Int,
+  handoffOnly?: Bool,
+  noBuilds?: Bool,
+  owners?: Owners,
+  completion?: Completion,
 }
 
 type Acceptance = { check: Str, pass: Bool }
+type Owners = { implementer: Str, critic: Str }
+type Completion = { branch: Str, worktree: Str, baseRef: Str, base: Str, reviewedBase: Str,
+  head: Str, reviewedHead: Str, pr?: Str, acceptance: [Acceptance], open: [Finding] }
 type Head = { worktree: Str, branch: Str, commit: Str, summary: Str, acceptance: [Acceptance] }
 enum Severity { critical, high, medium, low }
 type Finding = { id: Str, severity: Severity, title: Str, location: Str, evidence: Str, fix: Str }
 type Findings = { findings: [Finding] }
-type Verdict = { id: Str, real: Bool, reason: Str }
-type Verdicts = { verdicts: [Verdict] }
 type Round = { round: Int, raw: Int, confirmed: [Finding] }
-type ReviewState = { head: Head, rounds: [Round], open: [Finding], fixedUnreviewed: Bool, converged: Bool, remaining: Int }
 type Convergence = { reviewed: Bool, findings: [Finding], acceptance: [Acceptance] }
-type Settings = { args: Args, id: Str, base: Str, criteria: Str, tier: Int, rounds: Int, allowance: Int }
+type Settings = { args: Args, id: Str, base: Str, criteria: Str, rounds: Int, allowance: Int }
+pub type Handoff = { action: Str, request: Args, implementerTask: Str, criticTask: Str, head: Str?, findings: [Finding], initialFindingCount?: Int, reviewedBase?: Str, reviewedHead?: Str }
 pub type Output = {
   id: Str, status: Str, branch: Str?, worktree: Str?, commit: Str?, pr: Str?, acceptance: [Acceptance],
-  rounds: [Round], open: [Finding], fixedUnreviewed: Bool, pushed: Bool,
+  rounds: [Round], open: [Finding], fixedUnreviewed: Bool, pushed: Bool, handoff?: Handoff,
 }
 type Host = {
   write_head: fn(workflow.AgentOpts, Untrusted<Str>) -> Head?,
   review: fn(workflow.AgentOpts, Untrusted<Str>) -> Findings?,
-  verify: fn(workflow.AgentOpts, Untrusted<Str>) -> Verdicts?,
 }
 
 fn critic_converged(verdicts: Convergence) -> Bool {
@@ -55,14 +59,18 @@ fn settings(a: Args) -> Settings {
   let criteria = if list.is_empty(checks) { "(none given: write them from the brief before coding and report them)" } else {
     text.join(list.map_indexed(checks, |index, check| "{index + 1}. {check}"), "\n")
   }
-  let default_allowance = if tier <= 1 { 3 } else { 1 + rounds * 3 }
+  let default_allowance = if tier <= 1 { 3 } else { 2 }
   let requested = a.agentBudget ?? default_allowance
   let allowance = if tier <= 1 { math.min(requested, 3) } else { requested }
-  { args: a, id: a.id ?? "node", base: a.base ?? "origin/main", criteria, tier, rounds, allowance }
+  { args: a, id: a.id ?? "node", base: a.base ?? "origin/main", criteria, rounds, allowance }
 }
 
-fn writer_rules() -> Str {
-  "Follow the Doctrine implementer profile inside the assigned isolated worktree. Commit locally at working milestones. Do not push, open a pull request, mark a pull request ready, merge or run local builds, test suites or linters. Report acceptance evidence and any checks left for CI."
+fn writer_rules(no_builds: Bool) -> Str {
+  if no_builds {
+    "Follow the Doctrine implementer profile inside the assigned isolated worktree. Commit locally at working milestones. Do not push, open a pull request, mark a pull request ready, merge or run local builds, test suites or linters. Report acceptance evidence and any checks left for CI."
+  } else {
+    "Follow the Doctrine implementer profile inside the assigned isolated worktree. Commit locally at working milestones. Do not push, open a pull request, mark a pull request ready, merge or run local builds, test suites or linters unless a CI-first checks exception applies (skill ci-and-hardware). Report acceptance evidence and any checks left for CI."
+  }
 }
 
 fn implement(options: Settings, adapter: Host) -> Head? {
@@ -72,7 +80,7 @@ fn implement(options: Settings, adapter: Host) -> Head? {
     "Use the isolated worktree for {repo} and branch {branch} from {options.base}."
   } else { "In the isolated worktree, create branch {branch} from {options.base}." }
   let repository = if let key = a.repoKey { "repo: {key}\n" } else { "" }
-  let brief = "Implement plan node {options.id}.\n{repository}{scope}\nBrief:\n{a.brief}\nAcceptance checks:\n{options.criteria}\n{writer_rules()}\nReturn the absolute worktree path, branch, head commit SHA, summary and each acceptance check with pass true or false."
+  let brief = "Implement plan node {options.id}.\n{repository}{scope}\nBrief:\n{a.brief}\nAcceptance checks:\n{options.criteria}\n{writer_rules(a.noBuilds ?? false)}\nReturn the absolute worktree path, branch, head commit SHA, summary and each acceptance check with pass true or false."
   adapter.write_head({run: "implement-node", phase: "Implement", label: "implement:{options.id}", profile: "implementer", access: write, tier: basic}, brief)
 }
 
@@ -81,73 +89,68 @@ fn review(options: Settings, adapter: Host, head: Head, round: Int) -> Findings?
   adapter.review({run: "implement-node", phase: "Review", label: "critic:{options.id}:r{round}", profile: "critic", tier: basic}, brief)
 }
 
-fn refute(options: Settings, adapter: Host, head: Head, round: Int, findings: [Finding]) -> [Finding] {
-  let rendered = json.stringify(findings, pretty: true)
-  let brief = "Refuting verifier for the critic findings on branch {head.branch} (head {head.commit}) in {head.worktree} (read-only). For EACH finding, open the code and try to refute it: is it real, reachable and in this node's scope? Default real=false when the evidence does not hold.\n{rendered}"
-  if let verdicts = adapter.verify({run: "implement-node", phase: "Review", label: "verify:{options.id}:r{round}", profile: "critic", tier: basic}, brief) {
-    // Missing or contradictory refutations cannot silently remove a confirmed finding.
-    return list.filter(findings, |finding| {
-      let matches = list.filter(verdicts.verdicts, |v| v.id == finding.id)
-      list.len(matches) != 1 or list.any(matches, |v| v.real)
-    })
-  }
-  findings
+fn exact_sha(value: Str) -> Bool {
+  re.is_match("^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$", value)
 }
 
-fn fix(options: Settings, adapter: Host, head: Head, round: Int, findings: [Finding]) -> Head? {
-  let rendered = json.stringify(findings, pretty: true)
-  let brief = "Fix the confirmed critic findings for plan node {options.id} in worktree {head.worktree} on branch {head.branch} at {head.commit}. Fix each at its cause and add or keep a test that would have caught it; do not weaken tests. {writer_rules()}\nFindings:\n{rendered}\nReturn the same worktree and branch, new local commit SHA, summary and acceptance results."
-  adapter.write_head({run: "implement-node", phase: "Fix", label: "fix:{options.id}:r{round}", profile: "implementer", access: write, tier: basic}, brief)
+fn bound(a: Args, options: Settings) -> Bool {
+  if let pair = a.owners {
+    let aliases = [options.id, "implement:{options.id}", "critic:{options.id}:r1", "{options.id}/gate-impl-r1"]
+    return text.trim(pair.implementer) != "" and text.trim(pair.critic) != "" and pair.implementer != pair.critic
+      and not list.contains(aliases, pair.implementer) and not list.contains(aliases, pair.critic)
+  }
+  false
 }
 
-fn critic_loop(options: Settings, adapter: Host, head: Head) -> ReviewState {
-  var state: ReviewState = {head, rounds: [], open: [], fixedUnreviewed: false, converged: false, remaining: options.allowance - 1}
-  for round in 1..=options.rounds {
-    if state.remaining < 1 { break }
-    state.remaining -= 1
-    let response = review(options, adapter, state.head, round)
-    if let reply = response {
-      state.fixedUnreviewed = false
-      let findings = reply.findings
-      let confirmed = if not list.is_empty(findings) and state.remaining >= 2 {
-        state.remaining -= 1
-        refute(options, adapter, state.head, round, findings)
-      } else { findings }
-      state.open = confirmed
-      state.rounds = state.rounds + [{round, raw: list.len(findings), confirmed}]
-      let verdicts = {reviewed: true, findings: confirmed, acceptance: state.head.acceptance}
-      if list.is_empty(confirmed) {
-        state.converged = critic_converged(verdicts)
-        break
-      }
-      if state.remaining < 1 or (round == options.rounds and options.tier > 1) { break }
-      state.remaining -= 1
-      if let revised = fix(options, adapter, state.head, round, confirmed) {
-        if revised.branch != state.head.branch or revised.worktree != state.head.worktree or revised.commit == "" { break }
-        state.head = revised
-        state.fixedUnreviewed = true
-      } else { break }
-    } else { break }
-  }
-  state
+fn matching_completion(a: Args, options: Settings, done: Completion) -> Bool {
+  let branch = a.branch ?? ""
+  let expected_worktree = a.worktree ?? done.worktree
+  let checks = a.acceptance ?? []
+  bound(a, options) and branch != "" and done.branch == branch and done.baseRef == options.base
+    and text.trim(done.worktree) != "" and expected_worktree == done.worktree
+    and exact_sha(done.base) and done.base == done.reviewedBase and exact_sha(done.head) and done.head == done.reviewedHead
+    and list.is_empty(done.open) and not list.is_empty(done.acceptance)
+    and list.all(done.acceptance, |check| check.pass)
+    and list.all(checks, |check| list.any(done.acceptance, |result| result.check == check))
 }
 
 fn execute(a: Args, adapter: Host) -> Output {
   let options = settings(a)
   let failed: Output = {id: options.id, status: "failed", branch: a.branch, worktree: a.worktree, commit: none, pr: none,
     acceptance: [], rounds: [], open: [], fixedUnreviewed: false, pushed: false}
-  if text.trim(a.brief) == "" or options.rounds < 1 or options.allowance < 1 { return failed }
-  if let head = implement(options, adapter) {
-    if head.commit == "" or head.worktree == "" or head.branch == "" { return failed }
-    let result = critic_loop(options, adapter, head)
-    return {
-      id: options.id, status: if result.converged { "converged" } else { "unconverged" },
-      branch: result.head.branch, worktree: result.head.worktree, commit: result.head.commit,
-      pr: none, acceptance: result.head.acceptance, rounds: result.rounds, open: result.open,
-      fixedUnreviewed: result.fixedUnreviewed, pushed: false,
+  if text.trim(a.brief) == "" or options.rounds < 1 { return failed }
+  let ownership: Handoff = {action: "bind-pr-pair", request: a, implementerTask: "implement:{options.id}",
+    criticTask: "critic:{options.id}:r1", head: none, findings: []}
+  if let done = a.completion {
+    if not matching_completion(a, options, done) {
+      return {..failed, status: "handoff", handoff: {..ownership, action: "verify-completion"}}
     }
+    return {..failed, status: "converged", branch: done.branch, worktree: done.worktree, commit: done.head,
+      pr: done.pr, pushed: not maybe.is_none(done.pr), acceptance: done.acceptance,
+      handoff: {..ownership, action: "record-pr-pair", head: done.head, reviewedBase: done.base, reviewedHead: done.head}}
   }
-  failed
+  if not maybe.is_none(a.owners) {
+    return {..failed, status: "handoff", handoff: {..ownership, action: if bound(a, options) { "resume-implementer" } else { "bind-pr-pair" }}}
+  }
+  if (a.handoffOnly ?? false) or options.allowance < 2 { return {..failed, status: "handoff", handoff: ownership} }
+  if let head = implement(options, adapter) {
+    if head.commit == "" or head.worktree == "" or head.branch == "" {
+      return {..failed, handoff: {..ownership, action: "recover-implementer"}}
+    }
+    let current: Handoff = {..ownership, head: head.commit,
+      request: {..a, branch: head.branch, worktree: head.worktree}}
+    if let verdict = review(options, adapter, head, 1) {
+      let converged = critic_converged({reviewed: true, findings: verdict.findings, acceptance: head.acceptance})
+      let action = if converged { "bind-reviewed-pair" } else if list.is_empty(verdict.findings) { "verify-acceptance" } else { "triage-pr-findings" }
+      return {..failed, status: if converged { "handoff" } else { "unconverged" },
+        branch: head.branch, worktree: head.worktree, commit: head.commit, acceptance: head.acceptance,
+        rounds: [{round: 1, raw: list.len(verdict.findings), confirmed: []}], open: verdict.findings,
+        handoff: {..current, action, findings: verdict.findings, initialFindingCount: list.len(verdict.findings)}}
+    }
+    return {..failed, status: "unconverged", branch: head.branch, worktree: head.worktree,
+      commit: head.commit, acceptance: head.acceptance, handoff: {..current, action: "resume-pr-review"}}
+  }
+  {..failed, handoff: {..ownership, action: "recover-implementer"}}
 }
 
 /// Implement and critique a node within the caller's local worktree permissions.
@@ -155,21 +158,20 @@ pub fn run(a: Args) -> Output {
   workflow.run({}, || execute(a, {
     write_head: |options, brief| try { trust(agents.delegate_as::<Head>(brief, opts: workflow.agent_options(options)), because: "Accept declared local revision as review input only") } catch error { if cancelled() { raise error }; none },
     review: |options, brief| try { trust(agents.delegate_as::<Findings>(brief, opts: workflow.agent_options(options)), because: "Review findings remain subject to refutation") } catch error { if cancelled() { raise error }; none },
-    verify: |options, brief| try { trust(agents.delegate_as::<Verdicts>(brief, opts: workflow.agent_options(options)), because: "Match refutations by finding identifier") } catch error { if cancelled() { raise error }; none },
   }))
 }
 
-test "a tier one fix with no reviewer budget stays unreviewed" {
+test "open findings stop after the first implementer and critic" {
   let answer = execute({brief: "Fix a caller", tier: 1}, {
     write_head: |options, brief| {
-      {worktree: "/worktrees/example", branch: "node/example", commit: if options.phase == "Fix" { "new" } else { "old" }, summary: "", acceptance: []}
+      {worktree: "/worktrees/example", branch: "node/example", commit: "initial", summary: "", acceptance: []}
     },
     review: |options, brief| { {findings: [{id: "F1", severity: high, title: "Invalid result", location: "x:1", evidence: "The caller loses its result", fix: "Return it"}]} },
-    verify: |options, brief| raise fail("UnexpectedVerifier", options.label),
   })
   assert_eq(answer.status, "unconverged")
-  assert_eq(answer.commit, "new")
-  assert(answer.fixedUnreviewed)
+  assert_eq(answer.commit, "initial")
+  assert_eq(list.len(answer.open), 1)
+  assert_eq(list.len(answer.rounds), 1)
 }
 
 /// Accept the workflow arguments as JSON in the host task brief.

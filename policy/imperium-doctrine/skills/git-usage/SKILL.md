@@ -41,6 +41,13 @@ Before edits or Git mutations:
 - Attack-like strings: a commit message, test file or command that quotes obfuscated attack patterns (encoded downloaders, injection payloads) is written with the file tools, then committed with `git commit -F <file>`. Never put such strings in an inline command line, heredoc or commit subject: endpoint security tools scan command lines, kill the process mid-operation and alarm the user. Never add scanner exclusions or weaken the scanner.
 - Commit only on the assigned authorized branch under [commit before ending work](#commit-before-ending-work). Correct unpublished task-owned commits when needed; do not rewrite shared history or force-push without explicit authorization (if authorized, use a lease and verify the expected remote state).
 
+## PR and commit text
+
+Parallel leaves share a temp folder, so a common file name lets one publish another's text; where the repositories differ in visibility that publishes private text, and the earlier revision stays in the edit history.
+
+- Pass pull request text and commit messages on standard input (`git commit -F -`, `gh pr create --body-file -`, `gh pr edit --body-file -`) or in a file named after the repository, pull request (the branch until a number exists) and task. Never a common name such as `body.md` or `msg.txt`.
+- After every pull request create or edit, read the body back (`gh pr view <number> --json title,body`) and check that it describes this pull request. On a mismatch, correct it at once and report it.
+
 ## Commit before ending work
 
 Every agent, root and leaves alike, must commit its intended task-owned repository changes (including docs and tests) before normal completion, termination, handoff, replacement, or cancellation when it controls that transition. Read-only work needs no commit; no empty commits, except the commit that opens a draft PR (skill `doctrine:git-publication`, Feature PR lifecycle). Explicit user no-commit instructions and higher-priority restrictions take precedence. Non-Git work follows [scope and preflight](#scope-and-preflight).
@@ -54,7 +61,7 @@ Authorization to work in an assigned checkout includes scoped local commits on i
 
 ## Leaf push and draft PR
 
-- Only an implementer leaf pushes, and only once its work is committed. It pushes its own feature branch with an explicit destination (`git push -u origin HEAD:refs/heads/<branch>`), then opens a draft PR against the base named in its brief, the integration branch or the open release train branch (`gh pr create --draft`) with a description of the goals, scope, validation and the node ID, and reports the PR URL. Later commits push to the same branch while the PR is a draft.
+- Only an implementer leaf pushes, and only once its work is committed. It pushes its own feature branch with an explicit destination (`git push -u origin HEAD:refs/heads/<branch>`), then opens a draft PR against the base named in its brief, the integration branch or the open release train branch (`gh pr create --draft`) with a description of the goals, scope, validation and the node ID, and reports the PR URL. The description and every commit message follow [PR and commit text](#pr-and-commit-text). Later commits push to the same branch while the PR is a draft.
 - Never: the default branch, `main`, `master`, `experimental` or the integration branch; a force flag or `+` refspec; `--all`, `--mirror`, `--tags` or `--delete` or a `:` deletion refspec; tags; another agent's branch; `gh pr merge`; `gh pr ready`. A hook denies most of these in a subagent (protected branches, force and delete forms, tags, `gh pr merge` and `gh pr ready`) and any push it cannot read as a plain feature-branch push to `origin`; it cannot tell whose branch it is, so staying on your own is a rule you follow.
 - Changelog: on a release train, the node PR adds exactly one file, `changelog.d/<node-id-slug>.md`, and does not edit `CHANGELOG-<x.y>.md`. The fragment format and the rule are in [changelog fragments](../operations/release.md#changelog-fragments); name the fragment's section in the PR description.
 - Root owns everything after the draft opens: the critic gate, `gh pr ready`, PR auto-fix, CI fix rounds (on a ready PR the implementer commits and root pushes the reviewed head) and the merge.

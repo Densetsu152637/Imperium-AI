@@ -16,11 +16,11 @@ Slow jobs (native builds per operating system, bundles, browsers) multiply CI co
 | Merge kind | Must be green on the exact head being merged |
 | ---------- | -------------------------------------------- |
 | PR into the integration branch | The standardised tests (one OS) |
-| Node PR into a release train branch | The cheap checks only (lint, format, typecheck, docs checks). The train PR takes the row for its own target |
-| PR that changes a security boundary, into the integration branch or as a release train PR | The standardised tests on both Windows and Linux, and a hand-merge (root merges it, never a merge train or host auto-merge) |
+| Node PR into a release train branch, security-boundary PRs included | The cheap checks only (lint, format, typecheck, docs checks). The train PR takes the row for its own target |
+| PR that changes a security boundary, straight into the integration branch or `main`, or a release train PR carrying one | The standardised tests on both Windows and Linux, and a hand-merge (root merges it, never a merge train or host auto-merge) |
 | Integration branch into the release branch, and every release tag | The full matrix: every leg of every job, macOS included |
 
-- A security-boundary node PR into a release train still runs only the cheap checks and keeps its own critic gate. Its two-OS tests and hand-merge apply to the train PR, as the release trains rule in git publication sets out.
+- A security-boundary node PR into a release train runs only the cheap checks. It still gets an attack-first review by a strong critic and a hand-merge once that review has converged; its two-OS tests run on the train PR, which is hand-merged too, as the release trains rule in git publication sets out.
 - Post-merge jobs never block a merge into the integration branch, whether red, unavailable or not yet run. They run on the integration branch after the merge and are caught under [post-merge catch](#post-merge-catch). Record which checks counted.
 - Leg outcomes: a leg is **red** when its job ran and finished failing; it is **unavailable** when it was cancelled, timed out waiting for a runner, found no runner, or was skipped by configuration. Unavailable is not red. For release merges and tags a red leg blocks and an unavailable one needs a rerun.
 - Merge trains and gate jobs: a train or aggregate gate that waits for every check run on its head would wait for post-merge jobs too. Configure it to count only the required checks (the standardised tests) for integration merges; where its script cannot yet do that, the full wait stands and changing the script is a follow-up.
