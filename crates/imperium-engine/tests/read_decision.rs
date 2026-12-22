@@ -184,7 +184,7 @@ async fn step(refusing: &[(&str, &str)]) -> Step {
     rules.extend(
         refusing
             .iter()
-            .map(|(tool, pattern)| rule(*tool, *pattern, RuleAction::Deny)),
+            .map(|(tool, pattern)| rule(tool, pattern, RuleAction::Deny)),
     );
     let workspace = Workspace::new(dir.path())
         .unwrap()
