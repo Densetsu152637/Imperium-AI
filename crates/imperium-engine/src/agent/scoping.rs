@@ -105,7 +105,10 @@ impl Agent {
         self.plan_ids = PlanIds::replay(&self.messages, self.plan_ids.max_id());
         let (floor, ejected) = if enabled {
             (
-                self.scopes.last_id().max(self.ejected_floor()),
+                self.scopes
+                    .last_id()
+                    .max(self.ejected_floor())
+                    .max(self.scope_journal_floor),
                 self.scope_store().ejected_ids(),
             )
         } else {

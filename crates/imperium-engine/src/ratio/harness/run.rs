@@ -30,6 +30,7 @@ fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRunti
         },
         structured,
         logprobs,
+        thinking_cap: false,
         prices: model.pricing.as_ref().map(|p| ::ratio::frame::Prices {
             input: micros(p.input_usd_per_mtok),
             output: micros(p.output_usd_per_mtok),
@@ -181,7 +182,8 @@ fn finish_turn(
     mut opened: Vec<String>,
     spent: &Spent,
     carved: Option<carve::CarveHold>,
-) -> (HarnessTurn, RatioUsage) {
+) -> HarnessRun {
+    let appended = *crate::ratio::lock(&host.turn_appended);
     let mut turn = match outcome {
         Ok(outcome) => HarnessTurn {
             labels: match &outcome.reply {
@@ -227,7 +229,17 @@ fn finish_turn(
             ..Amounts::default()
         });
     }
-    (turn, spent)
+    HarnessRun {
+        turn,
+        usage: Usage {
+            prompt_tokens: spent.input_tokens,
+            completion_tokens: spent.output_tokens,
+            cached_tokens: 0,
+            charged: None,
+            cost_unknown: false,
+        },
+        appended,
+    }
 }
 
 /// How the harness records or replays its tape this turn, if it does.
@@ -245,12 +257,7 @@ fn tape_mode(harness: &Harness) -> Option<TapeMode> {
 
 /// Runs one turn of `harness` for the message `text` (or, for a subagent with a task, its
 /// `@task` entry).
-pub(crate) async fn run(
-    harness: &Harness,
-    side: AgentSide,
-    text: &str,
-    index: i64,
-) -> (HarnessTurn, Usage) {
+pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i64) -> HarnessRun {
     let spent = Arc::new(Spent {
         total: Mutex::default(),
         calls: std::sync::atomic::AtomicU64::new(0),
@@ -286,7 +293,11 @@ pub(crate) async fn run(
                 tape: None,
                 labels: ::ratio::Labels::NONE,
             };
-            return (turn, Usage::default());
+            return HarnessRun {
+                turn,
+                usage: Usage::default(),
+                appended: false,
+            };
         }
     };
     let mut config = HostConfig::new(side.runtime.clone(), scope);
@@ -298,8 +309,11 @@ pub(crate) async fn run(
     config.headless = harness.headless;
     config.harness_settings = harness.settings.clone();
     config.changes = side.changes.clone();
-    config.system_default = side.system.clone();
-    config.history = side.history.clone();
+    config.system_default.clone_from(&side.system);
+    config.system_default_spans.clone_from(&side.system_spans);
+    config.history.clone_from(&side.history);
+    config.history_spans.clone_from(&side.history_spans);
+    config.context_accounting = Some(side.context_accounting.clone());
     // Only the packages Imperium ships and the user's own may replace the system prompt.
     config.entry_package = harness.program.name.clone();
     config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");
@@ -336,13 +350,5 @@ pub(crate) async fn run(
     )
     .await;
     cancel_on_drop.disarm();
-    let (turn, spent) = finish_turn(harness, &host, outcome, opened, &spent, carved);
-    let usage = Usage {
-        prompt_tokens: spent.input_tokens,
-        completion_tokens: spent.output_tokens,
-        cached_tokens: 0,
-        charged: None,
-        cost_unknown: false,
-    };
-    (turn, usage)
+    finish_turn(harness, &host, outcome, opened, &spent, carved)
 }

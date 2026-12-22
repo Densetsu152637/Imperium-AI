@@ -75,6 +75,23 @@ pub(super) fn check_tool_calls(calls: &[imperium_api::ToolCall]) -> Result<(), H
 }
 
 impl Collected {
+    /// Reads calls a local model wrote as text, as the native loop does, before the
+    /// conversation, Ratio's checks or the program see the reply: from here on they are calls
+    /// like any other.
+    fn read_text_calls(&mut self, local: bool, offered: &[String]) {
+        use crate::agent::call_repair;
+        if !call_repair::read_text_calls(local, &mut self.text, &mut self.tool_calls, offered) {
+            return;
+        }
+        self.tool_calls = std::mem::take(&mut self.tool_calls)
+            .into_iter()
+            .map(call_repair::vet_as_json)
+            .collect();
+        if self.end.finish == ::ratio::host::Finish::Done {
+            self.end.finish = ::ratio::host::Finish::ToolCalls;
+        }
+    }
+
     pub(super) fn into_response(self, labels: Labels, schema_asked: bool) -> ModelResponse {
         ModelResponse {
             // A secret request reaches a local model only, and its reply is secret.
@@ -134,17 +151,13 @@ pub(super) async fn collect(
                     end,
                     tokens: extras.tokens.clone(),
                     enforced: extras.enforced,
-                    // A call with no arguments is sent as `{}`, as the native loop reads it.
+                    // Repaired as the native loop repairs them, before the conversation, the
+                    // program or a dispatch reads them.
                     tool_calls: extras
                         .tool_calls
                         .iter()
                         .cloned()
-                        .map(|mut c| {
-                            if c.function.arguments.trim().is_empty() {
-                                c.function.arguments = "{}".to_owned();
-                            }
-                            c
-                        })
+                        .map(crate::agent::call_repair::vet_as_json)
                         .collect(),
                 });
             }
@@ -162,13 +175,17 @@ pub(super) struct ChatCall {
     pub(super) labels: Labels,
     pub(super) main: bool,
     pub(super) remote: bool,
+    /// Whether the model runs on this machine, and the tools it was offered: what decides
+    /// whether a call it wrote as text is read.
+    local: bool,
+    offered: Vec<String>,
 }
 
 impl ChatCall {
     /// Reads the reply to its end; the caller appends it once it is delivered.
     pub(super) async fn run(mut self) -> Result<Collected, HostError> {
         let sink = self.main.then(|| self.host.text.clone()).flatten();
-        let got = collect(&mut self.stream, sink.as_ref()).await?;
+        let mut got = collect(&mut self.stream, sink.as_ref()).await?;
         if got.end.finish == ::ratio::host::Finish::Cancelled {
             // A cancelled call adds nothing to the conversation.
             return Err(HostError::Cancelled(if self.remote {
@@ -177,6 +194,7 @@ impl ChatCall {
                 ::ratio::host::CancelOutcome::Aborted
             }));
         }
+        got.read_text_calls(self.local, &self.offered);
         Ok(got)
     }
 }
@@ -270,7 +288,7 @@ impl RatioHost {
         let name = self.chat_model_name(frame, req)?;
         let entry = self.model(&name)?.clone();
         entry.refuse_unavailable()?;
-        let view = self.convs.view(&owner, id)?;
+        let (view, spans) = self.convs.view_with_spans(&owner, id)?;
         self.refuse_pending(id)?;
         let tools = self.offered_specs(frame, req.tools.as_ref());
         let labels = chat_labels(&view, req, &entry, &name)?;
@@ -282,14 +300,20 @@ impl RatioHost {
         }
         // The safe point only once every check passed: a refused call takes nothing in. What
         // it takes in is unlabelled, so the labels checked above still hold.
-        let view = if main {
+        let (view, spans) = if main {
             self.take_safe_point();
-            self.convs.view(&owner, id)?
+            self.convs.view_with_spans(&owner, id)?
         } else {
-            view
+            (view, spans)
         };
         let (messages, input_estimate) = request_messages(&view, &tools);
+        let context = self
+            .context_accounting
+            .as_ref()
+            .map(|accounting| accounting.request(&messages, &tools, spans));
         let remote = entry.location != Location::Local;
+        let local = entry.model.local;
+        let offered: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
         let prompt_tokens = entry.model.local.then(|| {
             crate::runtime::whole(crate::runtime::prompt_tokens(
                 &messages,
@@ -322,6 +346,7 @@ impl RatioHost {
                 observe: None,
                 prompt_tokens,
                 route,
+                context,
             },
             main,
         );
@@ -333,6 +358,8 @@ impl RatioHost {
             labels,
             main,
             remote,
+            local,
+            offered,
         })
     }
 

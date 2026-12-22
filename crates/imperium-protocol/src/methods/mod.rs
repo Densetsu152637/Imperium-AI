@@ -37,6 +37,7 @@ mod files;
 mod harnesses;
 mod models;
 mod mods;
+mod permission_envelopes;
 mod pets;
 mod phone;
 mod plugins;

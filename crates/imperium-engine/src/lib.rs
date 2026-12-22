@@ -24,6 +24,7 @@ mod knowledge;
 mod launcher;
 mod loop_guard;
 mod model;
+mod permission_envelope;
 mod plan;
 mod queue;
 mod quiet;
@@ -31,6 +32,7 @@ pub mod ratio;
 #[cfg(feature = "testing")]
 mod read_gate;
 mod replay;
+mod report_inbox;
 mod review;
 mod runtime;
 mod sampling_summary;
@@ -44,6 +46,7 @@ mod scope;
     reason = "the recall and pin stages use what ejection only records"
 )]
 mod scope_eject;
+mod scope_recall;
 #[allow(
     dead_code,
     reason = "the ejection stage uses what this stage only stores"
@@ -73,11 +76,13 @@ pub use model::{
     CatalogModel, ModelError, ResolvedModel, Routed, TaskRequest, escalate, resolve_model, route,
     route_noted,
 };
-pub use queue::QueueError;
+pub use permission_envelope::validate_permission_envelope;
+pub use queue::{QueueError, turn_capped_id};
 pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 #[cfg(feature = "testing")]
 pub use read_gate::ReadGate;
 pub use replay::{ReplayAnswer, ReplayRequest, ReplayRole, SubagentReplay};
+pub use report_inbox::{ReportInbox, ReportRead};
 pub use review::{ReviewArgs, ReviewEffort, ReviewKind, ReviewTarget, review_prompt};
 pub use runtime::ModelRuntime;
 pub use scope_store::{inherit_scopes, scopes_dir};

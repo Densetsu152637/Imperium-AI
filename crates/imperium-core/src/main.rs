@@ -195,6 +195,9 @@ async fn run() -> anyhow::Result<()> {
     let secrets = open_secret_store(&paths, &settings)?;
     let daemon = DaemonState::with_secrets(paths.clone(), settings, local, secrets);
     daemon.remember_config(&config);
+    // An unset `isolation.tier` becomes `os` where the OS sandbox works here, else `policy` with
+    // a notice in each session; before any session starts or resumes.
+    daemon.resolve_isolation_default(imperium_tools::probe_os_tier);
     daemon.start_pets();
     daemon.reconcile_workspaces();
     // After the working folders are in place, before sessions resume and read `Memory.md`.

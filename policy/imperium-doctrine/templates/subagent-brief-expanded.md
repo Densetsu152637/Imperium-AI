@@ -1,6 +1,8 @@
 # Expanded assignment fields
 
-Extends the [compact brief](subagent-brief.md#compact-schema); selection is governed by [coordination](../guides/subagent-coordination.md#assignment-and-result-contracts).
+Role: root. Lane: core. Load when: an assignment needs the expanded brief fields.
+
+Extends the [compact brief](subagent-brief.md#compact-schema); selection is governed by [coordination](../skills/dispatch/coordination.md#assignment-and-result-contracts).
 
 ```text
 Detailed criteria, interfaces/contracts and cross-stream dependencies/owners:

@@ -7,10 +7,10 @@
 // policy would block a `srcdoc` frame's scripts; in a plain browser it uses `srcdoc`.
 
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { prefersReducedMotion } from "../settings/settings";
 
-import type { PetPackage, SessionSnapshot } from "@imperium/mod-sdk";
+import type { PetPackage } from "@imperium/mod-sdk";
 import type { ModInfo, PetListResult, PetStripResult, SessionEventParams } from "@imperium/protocol";
 
 import type { DaemonClient } from "@imperium/client";
@@ -19,7 +19,10 @@ import { getDoc, setDoc } from "../shared/store";
 import behaviourSource from "./behaviour.js?raw";
 import { Gate } from "./clientGate";
 import { recordFault } from "./faults";
+import { createFrameHandshake } from "./frameHandshake";
 import { modCommands } from "./modCommands";
+import { GESTURE_PORT, requestBridge } from "./requestBridge";
+import { recordGesture, selectSession, userIsActing, type ModHost } from "./selectRequest";
 
 type Listener = (params: SessionEventParams) => void;
 
@@ -55,12 +58,7 @@ const config = __CONFIG__;
 const listeners = {};
 const on = (kind, listener) => { (listeners[kind] ||= []).push(listener); };
 const waiting = new Map();
-let nextRequest = 1;
-const request = (method, params) => new Promise((resolve, reject) => {
-  const id = nextRequest++;
-  waiting.set(id, { resolve, reject });
-  window.parent.postMessage({ kind: "request", id, method, params }, "*");
-});
+__REQUEST__
 globalThis.__imperiumRequest = request;
 window.addEventListener("message", (message) => {
   if (message.source !== window.parent || !message.data) return;
@@ -85,6 +83,7 @@ globalThis.__imperiumDefine = (definition) => {
       subscribe: (listener) => on("session", listener),
       list: () => request("sessions.list"),
       selected: () => request("sessions.selected"),
+      select: (sessionId) => request("sessions.select", { sessionId }),
       onChange: (listener) => on("sessions.changed", (change) => listener(change.sessions, change.selected)),
     },
     pets: {
@@ -112,6 +111,7 @@ globalThis.__imperiumDefine = (definition) => {
   };
   try { definition.activate(ctx); } catch (error) { document.body.textContent = "This mod failed to start: " + error; }
 };
+document.currentScript?.remove();
 `;
 
 /** CSS custom properties the frame inherits from the app's theme. */
@@ -143,13 +143,13 @@ button, input, select, textarea { font: inherit; }`;
 
 const escapeScript = (text: string) => text.replace(/<\/script/gi, "<\\/script");
 
-function frameDocument(mod: ModInfo, panelId: string): string {
+function frameDocument(mod: ModInfo, panelId: string, token: string): string {
   const sdk = `data:text/javascript;base64,${btoa(SDK)}`;
   const behaviour = `data:text/javascript;base64,${btoa(behaviourSource)}`;
   const config = JSON.stringify({ panelId, permissions: mod.permissions }).replace(/</g, "\\u003c");
   return `<!doctype html><html${prefersReducedMotion() ? ' class="reduce-motion"' : ""}><head><meta charset="utf-8"><style>${themeCss()}</style>
 <script type="importmap">${JSON.stringify({ imports: { "@imperium/mod-sdk": sdk, "@imperium/behaviour": behaviour } })}</script>
-<script>${escapeScript(BRIDGE.replace("__CONFIG__", config))}</script>
+<script>${escapeScript(BRIDGE.replace("__REQUEST__", () => requestBridge(token)).replace("__CONFIG__", () => config))}</script>
 <script type="module">${BEHAVIOUR_START}</script>
 </head><body></body><script type="module">${escapeScript(mod.source)}</script></html>`;
 }
@@ -183,6 +183,7 @@ export function messagesFor(mod: ModInfo, { session_id, agent_id, event }: Sessi
 export const REQUEST_PERMISSION: Record<string, string> = {
   "sessions.list": "sessions:read",
   "sessions.selected": "sessions:read",
+  "sessions.select": "sessions:select",
   "pets.list": "pets:read",
   "pets.strip": "pets:read",
   "storage.get": "storage",
@@ -252,12 +253,17 @@ export async function petList(client: DaemonClient): Promise<PetPackage[]> {
 /** The page frames load in the desktop app, or null to use `srcdoc`. */
 const framePage = (): string | null => (insideTauri() ? convertFileSrc("frame.html", "imperium-mod") : null);
 
-/** What the app shows of itself to mods; the frame reads it through requests and pushes. */
-export type ModHost = { sessions: SessionSnapshot[]; selected: string | null; client: DaemonClient | null };
+export type { ModHost };
 
 export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: string; bus: ModBus; host: ModHost }) {
   const frame = useRef<HTMLIFrameElement>(null);
-  const document = useMemo(() => frameDocument(mod, panelId), [mod, panelId]);
+  // The token is new with each document; only the bridge of that document knows it.
+  const [document, token] = useMemo(() => {
+    const secret = crypto.randomUUID();
+    return [frameDocument(mod, panelId, secret), secret] as const;
+  }, [mod, panelId]);
+  const port = useRef<MessagePort | null>(null);
+  const handle = useRef<(data: unknown, viaPort: boolean) => void>(() => undefined);
   const latest = useRef(host);
   latest.current = host;
   // A frame can start before the app has connected; its daemon requests wait for the client.
@@ -265,26 +271,33 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
   useEffect(() => gate.set(host.client), [gate, host.client]);
   const page = useMemo(framePage, []);
 
-  // Hands the frame page its document when it says it is ready (desktop app only).
-  useEffect(() => {
+  const [handshake] = useState(createFrameHandshake);
+
+  // The frame says it is ready, and offers its port, exactly once and as soon as it runs. Both
+  // listeners are layout effects, so they are there in the same task that puts the frame (or its new
+  // document) in the page; a plain effect runs in a later task, which WebKit's frames can beat.
+
+  // Hands the frame page its document when it says it is ready (desktop app only), once: the
+  // document holds the token, and a later "ready" could only be mod code asking for it.
+  useLayoutEffect(() => {
     if (!page) return;
     const onMessage = (message: MessageEvent) => {
       const target = frame.current?.contentWindow;
       if (!target || message.source !== target || message.origin !== "null") return;
       if ((message.data as { kind?: unknown } | null)?.kind !== "imperium.frame-ready") return;
-      target.postMessage({ kind: "imperium.frame", html: document }, "*");
+      if (handshake.takeDocument(target, token)) target.postMessage({ kind: "imperium.frame", html: document }, "*");
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, document]);
+  }, [page, document, token, handshake]);
 
   // Requests from the frame. Only its own window is believed, and only for what it was granted.
-  useEffect(() => {
-    const onMessage = (message: MessageEvent) => {
+  useLayoutEffect(() => {
+    handle.current = (raw, viaPort) => {
       const target = frame.current?.contentWindow;
-      const data = message.data as { kind?: unknown; id?: unknown; method?: unknown; params?: unknown } | null;
-      // The frame's origin is opaque ("null"), so the sending window is what identifies it.
-      if (!target || message.source !== target || message.origin !== "null") return;
+      const data = raw as { kind?: unknown; id?: unknown; method?: unknown; params?: unknown } | null;
+      if (!target) return;
+      if (viaPort && data?.kind === "gesture") return recordGesture(mod.id);
       if (data?.kind !== "request" || typeof data.id !== "number" || typeof data.method !== "string") return;
       const { id, method } = data;
       const params = (typeof data.params === "object" && data.params !== null ? data.params : {}) as Record<string, unknown>;
@@ -306,6 +319,9 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
             return sessions;
           case "sessions.selected":
             return selected;
+          case "sessions.select":
+            // Only over the private port, and only while the user is at this very frame.
+            return selectSession(latest.current, params, mod.id, viaPort && userIsActing() && window.document.activeElement === frame.current);
           case "pets.list":
             return petList(await daemon());
           case "pets.strip":
@@ -324,9 +340,24 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
         (error: unknown) => reply({ error: error instanceof Error ? error.message : String(error) }),
       );
     };
+    const onMessage = (message: MessageEvent) => {
+      const target = frame.current?.contentWindow;
+      // The frame's origin is opaque ("null"), so the sending window is what identifies it.
+      if (!target || message.source !== target || message.origin !== "null") return;
+      const data = message.data as { kind?: unknown; token?: unknown } | null;
+      const offered = data?.kind === GESTURE_PORT ? message.ports[0] : undefined;
+      if (offered) {
+        if (!handshake.takePort(target, token, data?.token, offered)) return;
+        port.current?.close();
+        port.current = offered;
+        offered.onmessage = (event) => handle.current(event.data, true);
+        return;
+      }
+      handle.current(message.data, false);
+    };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [mod]);
+  }, [mod, token, handshake]);
 
   // Pushes the sessions and selection when they change, at most every PUSH_INTERVAL_MS and only
   // when the snapshot differs from the last one sent (streaming text changes nothing in it).

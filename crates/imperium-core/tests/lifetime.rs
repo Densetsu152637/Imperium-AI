@@ -355,7 +355,9 @@ enabled = true
 
     let holder = leased(&endpoint, "imperium models pull", None).await;
     let mut client = Client::connect(&endpoint, me()).await.unwrap();
-    client
+    // Downloading is the user's own call; the TCP client stands in for the user's process here.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let started = client
         .call::<ModelDownload>(ModelDownloadParams {
             repo: "acme/tiny-GGUF".into(),
             quant: None,
@@ -363,8 +365,9 @@ enabled = true
             revision: None,
             mmproj: false,
         })
-        .await
-        .unwrap();
+        .await;
+    imperium_core::treat_every_caller_as_the_user_for_tests(false);
+    started.unwrap();
     wait_for(|| {
         daemon
             .lifetime_status()

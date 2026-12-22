@@ -8,6 +8,7 @@ import type { DownloadJob, HfFilesResult, ModelDownloadsResult } from "@imperium
 import type { DaemonClient } from "@imperium/client";
 
 import { Badge, Notice } from "@imperium/ui";
+import { callGated } from "../../daemon/userCall";
 import { Select } from "../../components/Select";
 import { Spinner } from "../../components/LoadingState";
 import { shownJobs } from "../browser/browserModel";
@@ -100,7 +101,7 @@ export function HfDownload({
     setBusy(true);
     setError(null);
     try {
-      const job = await client.call<DownloadJob>("models.download", {
+      const job = await callGated<DownloadJob>(client, "models.download", {
         repo: files.repo,
         revision: files.revision,
         quant: variant,

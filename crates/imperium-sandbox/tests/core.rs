@@ -249,12 +249,19 @@ fn exclude_globs_leave_out_build_output() {
         ("target/debug/big", "xxxx"),
         ("web/node_modules/x/index.js", "1"),
         ("a.pyc", "c"),
+        ("web/my-cache/x", "1"),
         ("keep.txt", "k"),
     ]);
     let prepared = world.prepare(
         &ws,
         CopyOptions {
-            exclude: vec!["target/".into(), "node_modules".into(), "*.pyc".into()],
+            exclude: vec![
+                "target/".into(),
+                "node_modules".into(),
+                "*.pyc".into(),
+                // As in a deny rule, a name after `**/` also covers names that end with it.
+                "**/cache".into(),
+            ],
             ..CopyOptions::default()
         },
     );
@@ -264,7 +271,8 @@ fn exclude_globs_leave_out_build_output() {
     assert!(!copy.join("target").exists());
     assert!(!copy.join("web/node_modules").exists());
     assert!(!copy.join("a.pyc").exists());
-    assert_eq!(prepared.copy.excluded.len(), 3);
+    assert!(!copy.join("web/my-cache").exists());
+    assert_eq!(prepared.copy.excluded.len(), 4);
     assert!(
         prepared
             .copy
@@ -717,6 +725,9 @@ fn git_internals_floor_paths_and_hostile_names_are_refused() {
         "sub/.imperium/x",
         ".claude/settings.json",
         ".claude/settings.local.json",
+        ".claude/skills/x/SKILL.md",
+        ".mcp.json",
+        "plugins/p/hooks/hooks.json",
         "config/.env",
         "keys/server.key",
         "ok/fine.txt",
@@ -732,6 +743,9 @@ fn git_internals_floor_paths_and_hostile_names_are_refused() {
     assert_eq!(refusal_of(&result, "sub/.imperium/x"), floor);
     assert_eq!(refusal_of(&result, ".claude/settings.json"), floor);
     assert_eq!(refusal_of(&result, ".claude/settings.local.json"), floor);
+    assert_eq!(refusal_of(&result, ".claude/skills/x/SKILL.md"), floor);
+    assert_eq!(refusal_of(&result, ".mcp.json"), floor);
+    assert_eq!(refusal_of(&result, "plugins/p/hooks/hooks.json"), floor);
     assert_eq!(refusal_of(&result, "config/.env"), floor);
     assert_eq!(refusal_of(&result, "keys/server.key"), floor);
     assert_eq!(refusal_of(&result, "ok/fine.txt"), None);
@@ -748,6 +762,8 @@ fn git_internals_floor_paths_and_hostile_names_are_refused() {
     assert!(!ws.join(".git").exists());
     assert!(!ws.join(".imperium").exists());
     assert!(!ws.join(".claude").exists());
+    assert!(!ws.join(".mcp.json").exists());
+    assert!(!ws.join("plugins").exists());
     assert!(!ws.join("config/.env").exists());
     assert_eq!(get(&ws, "ok/fine.txt"), "planted");
 }
@@ -963,6 +979,56 @@ fn reserved_and_aliased_names_are_refused_by_their_spelling() {
     assert_eq!(refuse_reason("src/lib.rs", windows), None);
     assert_eq!(refuse_reason("Console.txt", windows), None);
     assert_eq!(refuse_reason("a/..b", posix), None);
+}
+
+/// What the daemon loads as a project's own configuration or extensions never comes back from
+/// a run, on any host and in any spelling.
+#[test]
+fn project_extension_files_are_refused_in_every_spelling() {
+    let floor = Some(RefusalReason::FloorPath);
+    for rules in [
+        HostRules::posix(),
+        HostRules::windows(),
+        HostRules::current(),
+    ] {
+        for path in [
+            ".mcp.json",
+            "sub/.mcp.json",
+            ".MCP.json",
+            ".claude/skills/x/SKILL.md",
+            ".claude/commands/go.md",
+            ".claude/agents/helper.md",
+            ".claude/hooks/pre.sh",
+            ".claude/settings.json",
+            ".claude/settings.team.json",
+            ".Claude/Skills/x/SKILL.md",
+            ".CLAUDE/COMMANDS/go.md",
+            ".claude\\skills\\x\\SKILL.md",
+            ".imperium/config.toml",
+            ".imperium/config.local.toml",
+            ".Imperium/Config.toml",
+            "plugins/p/hooks/hooks.json",
+            "plugins/p/.claude-plugin/plugin.json",
+            "plugins/p/HOOKS/Hooks.json",
+        ] {
+            // A Windows host refuses a `\\` in a name for that alone; elsewhere it is the floor.
+            let reason = refuse_reason(path, rules);
+            if rules.windows_names && path.contains('\\') {
+                assert!(reason.is_some(), "{path} {rules:?}");
+            } else {
+                assert_eq!(reason, floor, "{path} {rules:?}");
+            }
+        }
+        // Ordinary files that only share a name stay fine.
+        for path in [
+            "src/claude.rs",
+            "docs/mcp.json.md",
+            "hooks/readme.md",
+            "claude/x.md",
+        ] {
+            assert_eq!(refuse_reason(path, rules), None, "{path} {rules:?}");
+        }
+    }
 }
 
 #[test]

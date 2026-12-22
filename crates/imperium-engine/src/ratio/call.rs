@@ -76,6 +76,8 @@ struct Charge {
     queue_wait: Option<std::time::Duration>,
     /// What the provider reported, for the event; else the charge's own counts.
     reported: Option<imperium_api::Usage>,
+    /// The attempt's actual reply limit, for its context breakdown.
+    reserved_output: Option<u32>,
     done: bool,
 }
 
@@ -89,6 +91,7 @@ impl Charge {
             started: Instant::now(),
             queue_wait: None,
             reported: None,
+            reserved_output: None,
             done: false,
         }
     }
@@ -293,6 +296,7 @@ async fn attempt(
     let over = Arc::new(tokio::sync::Notify::new());
     let labels = req.labels;
     let max_tokens = max_tokens_to_send(req, &ticket, state);
+    charged.reserved_output = max_tokens;
     let request = ChatRequest {
         model: &req.entry.model_id,
         messages: &req.messages,
@@ -358,6 +362,7 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
     let counts = Arc::new(Counts::default());
     let mut retried = false;
     let mut state = CallState::default();
+    let mut asked_again = false;
     let item = loop {
         // Charged once per attempt whatever happens next, a dropped request included.
         let mut charged = Charge::new(&req, &counts);
@@ -383,6 +388,24 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
             charged.charge_quietly(&usage);
             *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
             continue;
+        }
+        // A chat answer with neither text nor a tool call is asked for once more; nothing of
+        // it reached the program. One cut at its length limit has its own resend.
+        if let Ended::Done(Ok(sent)) = &ended
+            && req.route != crate::runtime::Route::default()
+            && counts.deltas.load(Ordering::SeqCst) == 0
+            && sent.completion.text.trim().is_empty()
+            && sent.completion.tool_calls.is_empty()
+        {
+            if !asked_again && sent.completion.finish_reason.as_deref() != Some("length") {
+                asked_again = true;
+                let usage = reply_usage(&mut charged, &req, sent.completion.usage);
+                charged.charge(&usage);
+                continue;
+            }
+            (req.entry.calls.emit)(SessionEvent::Notice {
+                message: crate::turn_message::NO_ANSWER_NOTICE.to_string(),
+            });
         }
         break settle(ended, charged, &req, &counts, &tx, state.cut);
     };
@@ -419,6 +442,25 @@ fn resend_uncapped(
     wanted
 }
 
+/// What a reply that came back is charged: the provider's report, else Imperium's estimate.
+fn reply_usage(
+    charged: &mut Charge,
+    req: &StreamRequest,
+    reported: Option<imperium_api::Usage>,
+) -> Usage {
+    match reported {
+        Some(u) => {
+            charged.reported = Some(u);
+            Usage {
+                input_tokens: u.prompt_tokens,
+                output_tokens: u.completion_tokens,
+                cost: cost_of(&req.entry.card, u.prompt_tokens, u.completion_tokens),
+            }
+        }
+        None => charged.estimate(),
+    }
+}
+
 /// The last item of a call whose reply came back: its text (when the client gave it whole),
 /// its extras and its usage, charged.
 fn settle_reply(
@@ -450,18 +492,16 @@ fn settle_reply(
             return over_bound(usage);
         }
     }
-    let usage = match completion.usage {
-        Some(u) => {
-            charged.reported = Some(u);
-            Usage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cost: cost_of(&req.entry.card, u.prompt_tokens, u.completion_tokens),
-            }
-        }
-        None => charged.estimate(),
-    };
+    let usage = reply_usage(&mut charged, req, completion.usage);
     charged.charge(&usage);
+    if let Some(context) = &req.context {
+        (req.entry.calls.emit)(context.event(
+            &req.entry.model,
+            completion.usage,
+            charged.reserved_output,
+            &req.messages,
+        ));
+    }
     let finish = if !completion.tool_calls.is_empty() {
         Finish::ToolCalls
     } else if completion.finish_reason.as_deref() == Some("length") {

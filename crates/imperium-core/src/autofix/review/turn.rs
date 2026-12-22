@@ -15,7 +15,8 @@ use super::testing;
 use crate::DaemonState;
 use crate::budgets::SOURCE_AUTOFIX;
 
-const WAKE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// How long a wake turn may take.
+pub(super) const WAKE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// How the owner's turn ended.
 pub(super) enum Owned {
@@ -34,7 +35,8 @@ pub(super) enum Owned {
 /// wake's own turn runs), and a question the model asks the user is left for the user to
 /// answer. Turn events before the turn of `id` started (a turn of the user's own) are not the
 /// wake's: if one starts first, the wake message is taken back out of the queue and `Ok(true)`
-/// says so; `Ok(false)` is the wake's own turn ending.
+/// says so; `Ok(false)` is the wake's own turn ending. Archiving the session stops its turn for
+/// good, so callers also end the wait then ([`DaemonState::until_archived`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn follow(
     state: Option<&Arc<DaemonState>>,
@@ -118,17 +120,32 @@ pub(super) fn deny_waiting(state: &DaemonState, session: &Session) {
     state.approvals().deny_session(session.id(), "tool");
 }
 
-/// How long a wake turn of `session` may take.
-pub(super) fn wake_timeout(_session: &str) -> Duration {
+/// Runs `work` for at most `timeout`; `None` when the time ran out first.
+pub(crate) async fn in_time<T>(
+    _session: &str,
+    timeout: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
     #[cfg(feature = "testing")]
-    if let Some(timeout) = testing::timeout_for(_session) {
-        return timeout;
-    }
-    WAKE_TIMEOUT
+    let work = async {
+        let expiry = testing::turn_expiry(_session);
+        tokio::select! {
+            biased;
+            output = work => Some(output),
+            () = expiry.notified() => None,
+        }
+    };
+    #[cfg(not(feature = "testing"))]
+    let work = async { Some(work.await) };
+    tokio::time::timeout(timeout, work).await.ok().flatten()
 }
 
-/// Tells clients the session's mode may have changed (the cap shows as `ask`).
+/// Tells clients the session's mode may have changed (the cap shows as `ask`). Not for an
+/// archived session: its summary here would list it as running again.
 pub(super) fn announce_session(state: &DaemonState, session: &Session) {
+    if state.is_archived(session.id()) {
+        return;
+    }
     state.announce(SESSION_UPDATED, state.summary(session));
 }
 
@@ -220,17 +237,18 @@ pub(super) async fn owner_turn(
         announce_session(state, session);
         return Owned::NotStarted(stop.message);
     }
-    let id = session.reserve_message_id();
+    // The id marks the message as one that needs the cap: should it still wait in the queue when
+    // the daemon stops, the session does not restore it.
+    let id = imperium_engine::turn_capped_id(&session.reserve_message_id());
     if session.send_as(id.clone(), prompt.to_string()).is_err() {
         drop(hold);
         announce_session(state, session);
         return Owned::NotStarted("the session closed before it started".to_string());
     }
     let (mut started, mut reply) = (false, String::new());
-    let timeout = wake_timeout(session.id());
-    let outcome = tokio::time::timeout(
-        timeout,
-        follow(
+    let timeout = WAKE_TIMEOUT;
+    let ended = async {
+        let turn = follow(
             Some(state),
             session,
             &mut events,
@@ -239,16 +257,21 @@ pub(super) async fn owner_turn(
             &mut started,
             &mut reply,
             on_start,
-        ),
-    )
-    .await;
+        );
+        tokio::select! {
+            biased;
+            ended = turn => ended,
+            () = state.until_archived(session.id()) => Err("the session was archived".to_string()),
+        }
+    };
+    let outcome = in_time(session.id(), timeout, ended).await;
     match outcome {
-        Ok(Ok(true)) => {
+        Some(Ok(true)) => {
             drop(hold);
             announce_session(state, session);
             Owned::Raced
         }
-        Ok(result) => {
+        Some(result) => {
             // The root's turn ended; its subagents may still work under the same permissions.
             let settled = settle_agents(session, Some(timeout)).await;
             if !settled {
@@ -265,7 +288,7 @@ pub(super) async fn owner_turn(
                 Err(message) => Owned::Failed(message),
             }
         }
-        Err(_) => {
+        None => {
             // Stopping pauses the turn; it would go on uncapped if the cap were lifted now.
             stop_and_keep(state, session, hold, events, (&id, prompt), started);
             Owned::Failed(format!(
@@ -299,7 +322,7 @@ fn stop_and_keep(
 }
 
 /// Keeps `hold` until the woken turn has really ended (it may be paused, and runs capped when
-/// resumed) and the subagents are done, then lets go of it.
+/// resumed) and the subagents are done, or the session is archived, then lets go of it.
 pub(super) fn keep_until_done(
     state: Arc<DaemonState>,
     session: Arc<Session>,
@@ -313,7 +336,7 @@ pub(super) fn keep_until_done(
         // turn is followed to its end like one that had.
         if started || session.remove_queued(None, &id).is_err() {
             let mut reply = String::new();
-            let _ = follow(
+            let turn = follow(
                 None,
                 &session,
                 &mut events,
@@ -322,8 +345,11 @@ pub(super) fn keep_until_done(
                 &mut started,
                 &mut reply,
                 &|| {},
-            )
-            .await;
+            );
+            tokio::select! {
+                _ = turn => {}
+                () = state.until_archived(session.id()) => {}
+            }
         }
         settle_agents(&session, None).await;
         drop(hold);

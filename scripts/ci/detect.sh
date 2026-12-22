@@ -41,8 +41,9 @@ remote_proto_paths+=')'
 # - the CAS sidecar's checks (three OS legs of Python) run when the sidecar, the scripts it runs
 #   through, this script or the workflow change;
 # - the web job (lint, typecheck, unit tests and the end-to-end journeys in Chromium and WebKit) runs
-#   when the interface, the shared packages, the workspace's package files, its script, this script
-#   or the workflow change (the generated protocol types live in packages/).
+#   when the interface, the shared packages, the workspace's package files, its script, this script,
+#   the workflow or any JavaScript or TypeScript file (the lint's scope) change (the generated
+#   protocol types live in packages/).
 python_cas_exists="$(has sidecars/cas/pyproject.toml)"
 python_cas_paths='^('
 python_cas_paths+='sidecars/cas/|scripts/check-python\.sh|scripts/limited\.sh|'
@@ -51,7 +52,9 @@ python_cas_paths+=')'
 web_exists="$(has package.json)"
 web_paths='^('
 web_paths+='apps/desktop/|packages/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|'
-web_paths+='scripts/check-web\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml'
+web_paths+='scripts/check-web\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml|'
+# The paradigm lint covers JavaScript and TypeScript anywhere, not only under the folders above.
+web_paths+='.*\.[cm]?[jt]sx?$'
 web_paths+=')'
 
 # The Windows legs of the rust, limits and script-worker families. Everywhere but a pull request
@@ -97,6 +100,11 @@ docs_only=false
 base_green=false
 summary='no change set to classify, so everything runs'
 base="${DIFF_BASE:-}"
+if [[ "${EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/train/* ]]; then
+  # The temporary merge train validates the entire combined tree, regardless of changed paths.
+  base=''
+  summary='merge train push, so everything runs'
+fi
 if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
   { git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$base" 2>/dev/null; }; then
   # Without rename detection, a moved file lists its old path too, so moving watched code away
@@ -130,7 +138,7 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
       fi
     fi
   fi
-  # Only a pull request or a merge group may skip: a push to experimental or main runs everything.
+  # Only a pull request or a merge group may skip the code jobs.
   # An empty or unreadable diff runs everything too, and so does a path git has to quote.
   case "${EVENT_NAME:-}" in
     pull_request | merge_group)

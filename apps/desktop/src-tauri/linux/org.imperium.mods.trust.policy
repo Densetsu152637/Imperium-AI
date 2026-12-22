@@ -11,7 +11,7 @@
 -->
 <policyconfig>
   <vendor>Imperium</vendor>
-  <vendor_url>https://github.com/Densetsu152637/Imperium-AI</vendor_url>
+  <vendor_url>https://github.com/Densetsu152637/Imperium-App</vendor_url>
   <action id="org.imperium.mods.trust">
     <description>Trust an Imperium mod to run inside the app's own window</description>
     <message>Authentication is required to let an Imperium mod run inside the app's own window, where it can read and change everything the app can and act as you (the mod is named in the terminal that asked)</message>

@@ -25,6 +25,7 @@ import type {
   SkillInfo,
 } from "@imperium/protocol";
 
+import { callGated } from "../daemon/userCall.ts";
 import { message, plain } from "../shared/plainText.ts";
 
 /** The part of the daemon client the window uses, so tests can stand in for it. */
@@ -152,11 +153,14 @@ export function pluginsApi(client: Caller, environment: string | null, user: Cal
     install: (preview: Pick<PluginPreview, "id" | "sha256">, env?: string | null): Promise<PluginsInstallResult> =>
       client.call<PluginsInstallResult>("plugins.install", env ? { id: preview.id, sha256: preview.sha256, environment: env } : { id: preview.id, sha256: preview.sha256 }),
     update: (preview: Pick<PluginPreview, "id" | "sha256">): Promise<PluginsUpdateResult> =>
-      client.call<PluginsUpdateResult>("plugins.update", { name: preview.id, sha256: preview.sha256 }),
+      callGated<PluginsUpdateResult>(client, "plugins.update", { name: preview.id, sha256: preview.sha256 }),
     setEnabled: (name: string, enabled: boolean, env?: string | null): Promise<PluginsSetEnabledResult> =>
-      client.call<PluginsSetEnabledResult>("plugins.set_enabled", env ? { name, enabled, environment: env } : { name, enabled }),
+      // Switching one on is the user's own call; switching it off is anyone's.
+      enabled
+        ? callGated<PluginsSetEnabledResult>(client, "plugins.set_enabled", env ? { name, enabled, environment: env } : { name, enabled })
+        : client.call<PluginsSetEnabledResult>("plugins.set_enabled", env ? { name, enabled, environment: env } : { name, enabled }),
     uninstall: (name: string, deleteSecrets: boolean): Promise<PluginsUninstallResult> =>
-      client.call<PluginsUninstallResult>("plugins.uninstall", { name, delete_secrets: deleteSecrets }),
+      callGated<PluginsUninstallResult>(client, "plugins.uninstall", { name, delete_secrets: deleteSecrets }),
     undo: (id: number): Promise<ConfigUndoResult> => user.call<ConfigUndoResult>("config.undo", { id }),
     /** Write-only: the value goes to the daemon and is never read back. */
     setSecret: (name: string, variable: string, value: string): Promise<PluginsSecretResult> =>
@@ -166,11 +170,11 @@ export function pluginsApi(client: Caller, environment: string | null, user: Cal
     suggestions: (): Promise<PluginsSuggestionsResult | null> =>
       environment ? client.call<PluginsSuggestionsResult>("plugins.suggestions", { environment }) : Promise.resolve(null),
     addMarketplace: (source: string, revision?: string): Promise<MarketplaceInfo> =>
-      client.call<MarketplaceInfo>("plugins.marketplace_add", revision ? { source: source.trim(), revision: revision.trim() } : { source: source.trim() }),
+      callGated<MarketplaceInfo>(client, "plugins.marketplace_add", revision ? { source: source.trim(), revision: revision.trim() } : { source: source.trim() }),
     refresh: async (name?: string): Promise<MarketplaceRefresh[]> =>
       (await client.call<PluginsMarketplaceRefreshResult>("plugins.marketplace_refresh", name ? { name } : {})).refreshed,
     remove: (name: string): Promise<PluginsMarketplaceRemoveResult> =>
-      client.call<PluginsMarketplaceRemoveResult>("plugins.marketplace_remove", { name }),
+      callGated<PluginsMarketplaceRemoveResult>(client, "plugins.marketplace_remove", { name }),
     dismissOffer: async (key: string): Promise<PluginsDismissSuggestionResult> =>
       client.call<PluginsDismissSuggestionResult>("plugins.dismiss_suggestion", { environment: required(environment), key }),
     muteProject: async (sourceFolder: string): Promise<PluginsDismissSuggestionResult> =>
@@ -194,6 +198,35 @@ export const mutedOffers = (offers: Offers): Offers => ({ ...offers, muted: true
 export async function uninstallSequence(api: Api, name: string, deleteSecrets: boolean, scope: string | null) {
   const result = await api.uninstall(name, deleteSecrets);
   return { changeId: result.change_id, name: plain(name), installed: await api.installed(scope) };
+}
+
+/**
+ * Claims for one shown value that several requests can answer: each claim says later whether it is
+ * still the newest, so a slow answer never replaces one asked for after it.
+ */
+export function newestClaim(): () => () => boolean {
+  let claimed = 0;
+  return () => {
+    const mine = ++claimed;
+    return () => mine === claimed;
+  };
+}
+
+/** The actions under way. Both calls answer the newest one still running, or null. */
+export function runningActions() {
+  const running: { what: string }[] = [];
+  const current = () => running.at(-1)?.what ?? null;
+  return {
+    start(what: string) {
+      const action = { what };
+      running.push(action);
+      const finish = () => {
+        running.splice(running.indexOf(action), 1);
+        return current();
+      };
+      return { busy: current(), finish };
+    },
+  };
 }
 
 export type Draft = { source: string; revision: string };

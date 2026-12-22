@@ -1,0 +1,81 @@
+{
+  "name": "memory-prune",
+  "source": "workflows/memory-prune.js",
+  "description": "Checks each persistent memory entry's dated claims against current repository or file state and returns one disposition per entry; edits and records nothing.",
+  "tiers": [1, 2, 3],
+  "phases": ["List", "Check"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["List", "Check"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "memoryDir": { "type": "string", "description": "absolute path of the persistent memory directory" },
+      "ceiling": { "type": "string", "enum": ["light", "balanced", "heavy"], "description": "optional model ceiling, default heavy" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" }
+    },
+    "required": ["memoryDir"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "keep": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "file": { "type": "string" }, "evidence": { "type": "string" } },
+          "required": ["id", "file", "evidence"]
+        }
+      },
+      "update": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "file": { "type": "string" },
+            "evidence": { "type": "string" },
+            "correction": { "type": "string" }
+          },
+          "required": ["id", "file", "evidence", "correction"]
+        }
+      },
+      "delete": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "file": { "type": "string" }, "evidence": { "type": "string" } },
+          "required": ["id", "file", "evidence"]
+        }
+      },
+      "unchecked": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "file": { "type": "string" }, "reason": { "type": "string" } },
+          "required": ["id", "file", "reason"]
+        }
+      },
+      "contradictions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "ids": { "type": "array", "items": { "type": "string" } }, "evidence": { "type": "string" } },
+          "required": ["ids", "evidence"]
+        }
+      },
+      "verified": { "type": "boolean" },
+      "pushed": { "type": "boolean" },
+      "problem": { "type": "string" }
+    },
+    "required": ["keep", "update", "delete", "unchecked", "contradictions", "verified", "pushed"]
+  },
+  "tierRules": {
+    "1": "The first ten entries: one list explorer and one check explorer, at most 2 agents; the other entries are listed as unchecked.",
+    "2": "One list explorer, then one check explorer for each batch of ten entries, up to five batches (fifty entries).",
+    "3": "One list explorer, then one check explorer for every batch of ten entries."
+  },
+  "maxAgents": { "1": 2 },
+  "childBudget": {},
+  "effects": { "writes": "none", "pushes": false, "merges": false, "opensPrs": false }
+}

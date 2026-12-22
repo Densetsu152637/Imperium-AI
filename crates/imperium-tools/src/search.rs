@@ -13,7 +13,7 @@ use regex::RegexBuilder;
 use crate::remote_files::{self, Engine, join_path, path_order};
 use crate::{ToolError, Workspace};
 use imperium_api::RuleAction;
-use imperium_policy::permissions::glob;
+use imperium_api::glob::exact;
 
 /// Default and largest number of results one call returns.
 pub(crate) const DEFAULT_RESULTS: usize = 100;
@@ -170,8 +170,9 @@ fn walk(
             .unwrap_or(entry.path())
             .to_string_lossy()
             .replace('\\', "/");
-        // The browser profile is not searched at all, and not counted: it is no rule's doing.
-        if !keep(&relative) || workspace.refuses_access(&full) {
+        // What no file tool may read (the browser profile; under local files only the daemon's
+        // protected folders) is not searched at all, and not counted: it is no rule's doing.
+        if !keep(&relative) || workspace.withheld_from_walk(&full) {
             continue;
         }
         if withheld_by_rule(workspace, &[tool, "read_file"], &full) {
@@ -223,9 +224,9 @@ impl NamePattern {
         let name = relative.rsplit('/').next().unwrap_or(relative);
         self.0.iter().any(|pattern| {
             if pattern.contains('/') {
-                glob(pattern, relative, fold)
+                exact(pattern, relative, fold)
             } else {
-                glob(pattern, name, fold)
+                exact(pattern, name, fold)
             }
         })
     }
@@ -837,6 +838,11 @@ mod tests {
         assert_eq!(found, "no files match *.log");
         let found = glob_files(&workspace, "*.rs", &scope("src/nested")).unwrap();
         assert_eq!(found, "src/nested/deep.rs");
+        // A name after `**/` is the whole file name.
+        let found = glob_files(&workspace, "**/deep.rs", &scope(".")).unwrap();
+        assert_eq!(found, "src/nested/deep.rs");
+        let found = glob_files(&workspace, "**/eep.rs", &scope(".")).unwrap();
+        assert_eq!(found, "no files match **/eep.rs");
     }
 
     #[test]
@@ -998,6 +1004,45 @@ mod tests {
         assert!(!listed.contains("browser"), "{listed}");
         // Searching the profile itself is refused like reading it.
         assert!(grep_files(&workspace, &query, &scope("data/browser")).is_err());
+    }
+
+    #[test]
+    fn local_files_only_searches_leave_out_the_daemons_protected_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("fake-config");
+        let data = dir.path().join("fake-data");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(data.join("sessions")).unwrap();
+        std::fs::create_dir_all(data.join("scratch")).unwrap();
+        std::fs::write(config.join("config.toml"), "ALPHA secret\n").unwrap();
+        std::fs::write(data.join("sessions").join("s.jsonl"), "ALPHA\n").unwrap();
+        std::fs::write(data.join("scratch").join("notes.txt"), "ALPHA\n").unwrap();
+        std::fs::write(dir.path().join("notes.md"), "ALPHA\n").unwrap();
+        let workspace = Workspace::new(dir.path())
+            .unwrap()
+            .with_scratch(&data.join("scratch"))
+            .with_protected_folders([&config, &data])
+            .with_profile(imperium_policy::AgentProfile::new(
+                imperium_policy::profile::ProfileRules {
+                    local_files_only: true,
+                    ..Default::default()
+                },
+            ));
+        let query = GrepQuery {
+            pattern: "ALPHA".into(),
+            glob: None,
+            case_insensitive: false,
+            context: 0,
+        };
+        let found = grep_files(&workspace, &query, &scope(".")).unwrap();
+        assert!(found.contains("notes.md:1:"), "{found}");
+        assert!(found.contains("scratch"), "{found}");
+        assert!(!found.contains("config.toml"), "{found}");
+        assert!(!found.contains("s.jsonl"), "{found}");
+        let listed = glob_files(&workspace, "*", &scope(".")).unwrap();
+        assert!(listed.contains("notes.md"), "{listed}");
+        assert!(!listed.contains("config.toml"), "{listed}");
+        assert!(!listed.contains("s.jsonl"), "{listed}");
     }
 
     fn lines(printed: &[(usize, &str, bool)]) -> FileLines {

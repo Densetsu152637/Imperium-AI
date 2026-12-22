@@ -306,6 +306,8 @@ pub(super) struct StreamRequest {
     pub(super) prompt_tokens: Option<u32>,
     /// For a local model: which holder the call prefers.
     pub(super) route: Route,
+    /// Accounting for the exact conversation request, when it belongs to a session agent.
+    pub(super) context: Option<super::accounting::RequestContext>,
 }
 
 /// Who is told of one model call, and as whom.

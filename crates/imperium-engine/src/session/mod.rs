@@ -147,6 +147,12 @@ pub struct SessionOptions {
     /// Answers every subagent from recordings instead of running it (no model calls for
     /// subagents).
     pub replay: Option<Arc<dyn crate::SubagentReplay>>,
+    /// Optional host-owned storage for Doctrine result pointers.
+    pub report_inbox: Option<Arc<dyn crate::ReportInbox>>,
+    /// A local creator's scoped approval, held in memory for this session.
+    pub permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
+    /// The canonical workspace root frozen when the host authorized the envelope.
+    pub permission_envelope_root: Option<std::path::PathBuf>,
     /// Runs this agent file as the root agent instead of the standard one.
     pub root_agent: Option<imperium_extensions::AgentDef>,
     /// A harness variant's edits of the root agent's tools (drops, renames, descriptions and
@@ -244,6 +250,7 @@ pub struct Session {
     effort: SessionEffort,
     project_dir: String,
     isolation: String,
+    envelope_expiry: Option<u64>,
     /// The folders, grants, and sandbox the session's tools work in.
     workspace: Workspace,
     controls: Arc<Controls>,
@@ -252,6 +259,10 @@ pub struct Session {
     events: broadcast::Sender<AgentEvent>,
     /// Every event so far, so late subscribers can catch up.
     history: History,
+    /// The last id a request of an earlier run may have; 0 in a new session.
+    requests_before: u64,
+    /// How many events of the history an earlier run recorded; 0 in a new session.
+    replayed: usize,
     background: bool,
     inboxes: Arc<Inboxes>,
     agents: Arc<AgentStore>,

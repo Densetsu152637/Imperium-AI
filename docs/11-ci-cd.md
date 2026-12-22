@@ -8,22 +8,23 @@ updates.
 
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
-| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main` and `experimental`, merge queue | Required checks; single gate job `CI gate` (`CI gate (experimental)` on a pull request into `experimental`) |
+| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main`, `experimental` and `train/**`, merge queue | Required checks; `CI gate`, `CI gate (experimental)`, `CI gate (release train)` or `CI gate (staging)`, depending on the event |
 | `build.yml`         | Called by release workflows and `bundle-check.yml` only | Builds desktop bundles and CLI archives (all OSes, or the ones its `os` input names; `arch: x64` limits it to the x86-64 bundles) |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
 | `experimental.yml`  | CI finishing a push to `experimental` (`workflow_run`; docs-only commits build nothing), manual run on it | Experimental-channel GitHub pre-release, each OS built and published on its own after CI passed it; per-OS result report |
 | `nightly.yml`       | Daily, manual run | The resource-cap and script-worker measurements and the relay protocol fuzz run (informational) |
-| `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes, manual run | Plugin approval end to end with the OS presence check |
+| `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes and on temporary merge-train pushes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
 | `skill-corpus.yml`  | Weekly, manual run, same-repository pull requests that change the skill loader or its tests | Runs the skill loader over a fresh checkout of the public skills repository (needs the network; informational) |
 | `searxng-live.yml`  | Manual run, same-repository pull requests that change the SearXNG pin, launcher, install code or scripts | The managed local SearXNG on three operating systems: the spike against a fake engine, and the real install (informational) |
+| `phone.yml`         | Pull requests and pushes to `experimental` that change the phone app or what it reads, manual run | Builds the phone app's Android debug APK and an iOS simulator app and launches each on an emulator and a simulator (see [Mobile](#mobile)) |
 | `lookup-packs.yml`  | Weekly, manual run, same-repository pull requests that change the lock, the builders or the workflow | Builds the real lookup packs from their pinned upstream artifacts, twice, and checks they are identical and answer lookups (informational) |
 
 ### Checks (`ci.yml`)
 
-Jobs run only when the code they check exists (detected by `scripts/ci/detect.sh`), and the
-always-running `CI gate` job fails if any job failed, so it can be the single required check.
+Jobs run when their input code exists (detected by `scripts/ci/detect.sh`). Each base branch gets
+one CI gate that waits for the checks its merge rule requires.
 
 **Documentation-only changes on a green base skip the build and test jobs.** `detect.sh` lists
 the paths a pull request or merge group changes against its base with their status (the same
@@ -44,9 +45,10 @@ commit on `experimental` is a pull request merged after its gate passed. No fini
 none, one still running, or only cancelled ones. Pushes to `experimental` do not cancel a running
 CI (`cancel-in-progress` is false), but a queued run is cancelled when a newer push supersedes it,
 and a gate that was only cancelled never reached a verdict, so the pull request's gate decides.
-Only `CI gate` counts, so an informational check such as `github live check` cannot force a full
-run. A gate with any run not yet completed counts as pending (no verdict). A gate that failed or
-timed out (even beside a passed one), a pull request gate that was cancelled or still runs, no single matching pull request and any API error give
+Only `CI gate` and `CI gate (experimental)` count. `CI gate (release train)` covers node checks.
+`CI gate (staging)` applies only to temporary merge-train pushes. A gate with any run not yet
+completed counts as pending. A failed or timed-out gate (even beside a passed one), a cancelled or
+pending pull request gate, no single matching pull request and any API error give
 `base_green=false`. The job reads these with the default token and `checks: read` and
 `pull-requests: read`. Only `docs_only=true` with `base_green=true` sets `code=false`; any other
 docs-only change runs the full checks. Before this rule docs-only changes always skipped; the
@@ -88,14 +90,16 @@ families are `rust`, `script-worker`, `limits`, `python-cas` and `presence-e2e`;
 (`docs`, `web`, `python`, `deny`, `workflows`, `harnesses`, `server`, ...) is OS-independent. On a pull request
 into `experimental` only some of them gate (below); on every other event all of them must pass.
 
-**macOS legs run only for main, the main merge queue and tags; experimental needs Linux or Windows.**
+**macOS legs run for main, the main merge queue, tags and temporary merge-train branches.**
 
 `needs:` waits for every leg of a matrix job, so a stuck macOS runner would hold a gate that needs
-`rust`. Two gate jobs therefore exist, exclusive by their `if:`, and **they have different names**:
+`rust`. The gate jobs have distinct names, with the full gate using a separate name on release-node PRs:
 
 | Event | `CI gate` (`gate`) | `CI gate (experimental)` (`gate-any-os`) |
 | ----- | ------------------ | ---------------------------------------- |
 | Pull request into `experimental` | skipped | runs |
+| Pull request into `release/<version>` | runs as `CI gate (release train)` | skipped |
+| Push to `train/**` | runs as `CI gate (staging)` with every applicable job and OS leg | skipped |
 | Everything else (pull request into `main`, push, merge queue) | runs: needs every job, every leg (`scripts/ci/gate.sh`) | skipped |
 
 The names differ on purpose. Branch protection on `main` requires `CI gate`; GitHub counts a skipped
@@ -116,6 +120,58 @@ legs (the same test on different OSes) form a family: `rust`, `script-worker`, `
 and the presence headless probes. The Linux-only presence end-to-end test (`presence e2e (linux)`, 120
 minutes) is not a leg of that family but a required job that must succeed. `scripts/ci/test-gate-any-os.sh`
 (no network, no `jq`) and the `OS_FAMILIES` cases of `test-gate.sh` check both halves.
+
+### Temporary merge-train pushes
+
+Doctrine pushes the combined commit to a temporary `train/**` branch. Every push runs
+`CI gate (staging)` with the applicable jobs across all hosted OS legs, including Rust lint and the
+presence suite. Even a docs-only diff runs the full suite. The workflow uses read-only repository
+permissions and suppresses diagnostic artifact uploads for these pushes. Publishing and
+stability markers still run on their existing events.
+
+### Node PRs into a release train
+
+A PR targeting `release/<version>` uses `CI gate (release train)`. Every one runs the same light
+checks, whether or not it carries the `security` label or touches a sensitive path: change
+detection, Markdown and workflow checks, Rust format and clippy, web lint and typechecking, and
+the dependency-pin checks, as applicable. The Ratio rule still requires the released tag to agree
+with the workspace lock and harness pin. Build, test, bundle and optional live suites run on the
+train's own pull request. Manual bundle runs remain available.
+
+This repository's release trains hold up to 64 pull requests.
+
+One test run is the exception: **the protocol check**. A node pull request that changes Rust code
+(`.rs` files, Cargo manifests and lockfile, the toolchain file, `.cargo/`), the generated protocol
+types (`packages/protocol`), the protocol crate's files or `scripts/check-rust.sh` also runs
+`bash scripts/check-rust.sh protocol`, so stale generated types are caught on the pull request that
+caused them. It removes `packages/protocol/src/generated`, runs the tests of the `imperium-protocol`
+crate only (they write the types, tool schemas and method names; they compare nothing) and fails on
+any difference from what is checked in, including a file whose type no longer exists. It is a step of
+the `lint` job on one Linux runner, so it needs no second runner or toolchain setup (it builds the
+crate and its dependencies again: clippy's output is of little use to a test build), and
+`CI gate (release train)` requires its pass: a failed, cancelled, skipped or missing run does not
+pass, and neither does a diff that cannot be read (the check runs).
+
+The reason: nothing in a release train reaches `experimental` or `main` except through the train's
+own pull request, which runs and gates the full suites on the combined change. Running them on each
+node as well repeats that work without protecting either branch.
+
+`scripts/ci/detect-train.sh` (the base branch's copy) still recognises paths that decide or enforce
+authority. It only tells people: when a pull request into a train, or a train's pull request into
+`experimental`, touches such a path (or its changes cannot be read) and has no `security` label, the
+gate raises a warning and the job summary says that it needs a security review and a merge by hand.
+The gate does not fail and no further suites start. Maintainers merge security PRs by hand after
+critic review.
+
+A release train's own pull request (`release/*` into `experimental` or `main`) runs the full suites
+whatever paths changed and with or without the `security` label, and does not take the one-OS rule
+below: `rust`, `script-worker` and `limits` need Linux and Windows green, `deny`,
+`confine (ubuntu-24.04)`, `sandbox-noble` and `limits-dbus` gate, and so does the Linux presence
+test when it applies. A missing, skipped or cancelled job does not pass. Into `main` every job
+gates, macOS included.
+
+A security change that goes straight to `experimental` or `main`, outside a train, keeps the full
+requirement described below.
 
 ### Merge rule on a pull request into `experimental`
 
@@ -153,8 +209,16 @@ green Linux leg (any `ubuntu` leg) **and** a green Windows leg of `rust`, `scrip
 request's labels live (`pull-requests: read`) and fails closed when it cannot: a label added after the run started
 makes the gate fail until CI re-runs on it. `test-gate-any-os.sh` has the cases.
 
-**Draft pull requests** run `detect`, `lint`, `docs`, `workflows` and `source branch` only (detect's `draft`
-output; `heavy` is `code` and not a draft, and every build and test job asks for it). The gate passes a draft
+**Base changes.** Changing a pull request's base, by hand or by GitHub when a merged train branch is
+deleted, re-runs CI and the bundle check (the `pull_request` types include `edited`), so a pull request
+that leaves a release train is checked for its new base. The head keeps the old base's check runs until
+the new ones appear, among them a skipped `CI gate (experimental)`, which is not a pass: merge into
+`experimental` only on a successful `CI gate (experimental)` from a run started after the change.
+`edited` also fires on title and body edits, which therefore restart the run, a train's full suites
+included. They are not filtered out, because a skipped `CI gate` would satisfy `main`'s protection.
+
+**Draft pull requests** run `detect`, `lint`, `docs`, `workflows` and `source branch`. Ordinary
+release nodes also run the web lint/typecheck and pin checks, as applicable. The gate passes a draft
 on those, since a draft cannot merge; marking it ready for review (`ready_for_review`) starts the full run, which
 replaces the draft's. The bundle check does not run on drafts either.
 
@@ -371,7 +435,7 @@ The GitHub client in `imperium-github` is tested in CI against a fake server
 (`imperium-github-fake`), which only proves the client agrees with the fake. This job runs
 `crates/imperium-github/tests/live.rs` (`cargo test -p imperium-github --test live -- --ignored`)
 against the real API with the workflow's `GITHUB_TOKEN`, to catch GraphQL documents or REST
-shapes GitHub does not accept. It asserts, on `Densetsu152637/Imperium-AI`:
+shapes GitHub does not accept. It asserts, on `Densetsu152637/Imperium-App`:
 
 - `pr_status` on merged pull request #266: state `MERGED`, a 40-hex head SHA, a node id,
   checks that parse, known `mergeable` and `reviewDecision` values, and that the `rateLimit`
@@ -435,8 +499,9 @@ below) after its single-architecture build.
 **macOS experimental builds are paused and macOS ships from main.**
 
 **CI per OS.** The `ci-verdict` job reads, per OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
-read-only, `actions: read`), the `CI` workflow run of the same push (finished already when `workflow_run`
-started this run; a manual run waits up to 60 minutes) and applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
+read-only, `actions: read`), the triggering `CI` run of the push to `experimental`. Manual runs
+are available on the `experimental` branch and wait up to 60 minutes for its push CI at the same
+commit. The job applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
 
 - A job belongs to the OS its name names (`windows`, `macos`, `ubuntu` or `linux`, as in
   `rust (windows-latest)` or `presence-e2e / presence e2e (linux)`). A job naming no OS (`docs`,
@@ -454,8 +519,6 @@ started this run; a manual run waits up to 60 minutes) and applies `scripts/ci/c
   `detect`, or `detect` and `lint` (which needs only `detect`), or nothing, which
   `test-experimental-publish.sh` checks; a job list that is empty or lacks `detect` allows no
   early pass, and the OS waits for the whole run.
-
-**macOS legs run only for main, the main merge queue and tags; experimental needs Linux or Windows.**
 
 An OS that did not pass is not published for that version (the run summary says why), and its
 installs stay on their last good build. The stability markers (`experimental-stable-<os>`, the
@@ -680,10 +743,25 @@ Windows CUDA or macOS packs and was removed once the app switched to llama.cpp's
 
 vLLM is never packaged (see [04](04-models-and-routing.md#runtimes)).
 
-## Mobile (later)
+## Mobile
 
-When `apps/mobile` exists, `build.yml` gains Android (APK/AAB) and iOS (TestFlight) jobs.
-Signing material is stored as repository secrets.
+`phone.yml` builds `apps/phone` (Tauri 2 mobile) for every change under the paths it lists, so
+other pull requests do not pay for it. Four jobs, none signed:
+
+- `android-build` builds the debug APK for arm64 and x86_64 and uploads it
+  (`imperium-phone-debug-apk`).
+- `android-smoke` installs it on an API 34 x86_64 emulator and waits for `IMPERIUM_PHONE_READY` in
+  logcat, a line the page makes the native side write once it has rendered.
+- `ios-sim-build` generates the Xcode project (macOS only, so it is not committed yet) and builds
+  the simulator app.
+- `ios-sim-smoke` installs it on the newest iPhone simulator and waits for the same line in the
+  simulator's unified log (Tauri on iOS sends the app's stderr there).
+
+The Android project is committed under `apps/phone/src-tauri/gen/android`; its manifest turns
+backup off and excludes all app data from cloud backup and device transfer
+(`apps/phone/test/android-manifest.test.ts`). Release signing and the store builds come later:
+`build.yml` gains Android (APK/AAB) and iOS (TestFlight) jobs, with signing material stored as
+repository secrets.
 
 ## Secrets
 
@@ -747,7 +825,7 @@ engine, is informational, and is replaced by the real workflow when the install 
   a change there (a new pin, a new lock) needs the same review as any dependency change.
 - **The real install (`install` job).** On the three operating systems it runs the ignored
   `searxng_live` test of `imperium-local`, which calls the daemon's own install code
-  (`crates/imperium-local/src/searxng_env.rs`): the pinned uv (always downloaded, never one from `PATH`), the
+  (`crates/imperium-local/src/searxng_env.rs` and `searxng_env/`): the pinned uv (always downloaded, never one from `PATH`), the
   digest-checked source, the hashed wheels-only sync under the install environment allowlist, and a
   start under Granian, then waitress when Granian fails, that checks `/healthz` and that `/config`
   lists exactly the chosen engines and no plugin. It sends no query. It is informational until it

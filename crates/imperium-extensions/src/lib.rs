@@ -186,7 +186,17 @@ impl Extensions {
         folders: &[AgentFolder],
         load_skill: &dyn Fn(&str) -> Result<String, String>,
     ) {
-        let (found, mut notices) = agents::discover(folders);
+        self.add_filtered_pack_agents(folders, load_skill, &|_, text| Ok(text.to_string()));
+    }
+
+    /// Adds pack agents after filtering each definition at its original path.
+    pub fn add_filtered_pack_agents(
+        &mut self,
+        folders: &[AgentFolder],
+        load_skill: &dyn Fn(&str) -> Result<String, String>,
+        filter: &agents::AgentFilter<'_>,
+    ) {
+        let (found, mut notices) = agents::discover_with(folders, filter);
         self.notices.append(&mut notices);
         let mut merged = found;
         for agent in &mut merged {

@@ -275,6 +275,8 @@ struct Case {
     /// The session is capped (started from text other people wrote): every call but a read
     /// asks.
     capped: bool,
+    /// `harness.task_scope` on: the agent has the task scope tools.
+    task_scope: bool,
 }
 
 /// What a turn showed: the tool's end (`ok`, output), the permission requests (`user_only`),
@@ -397,6 +399,7 @@ async fn run(case: &Case, runner: Runner) -> Seen {
                     local: false,
                     structured: ratio::host::Structured::None,
                     logprobs: false,
+                    thinking_cap: false,
                 },
                 watch: Some(Arc::clone(&watch) as Arc<dyn HarnessWatch>),
                 keys: Keys::derive(&[7; 32]),
@@ -458,13 +461,15 @@ async fn run(case: &Case, runner: Runner) -> Seen {
             attended: true,
             attachments: Default::default(),
             auto_permissions: Default::default(),
-            harness: if case.script.is_some() {
-                imperium_config::HarnessSettings {
-                    code_mode: imperium_config::HarnessMode::On,
-                    ..Default::default()
+            harness: {
+                let mut settings = imperium_config::HarnessSettings::default();
+                if case.script.is_some() {
+                    settings.code_mode = imperium_config::HarnessMode::On;
                 }
-            } else {
-                Default::default()
+                if case.task_scope {
+                    settings.task_scope = imperium_config::HarnessMode::On;
+                }
+                settings
             },
             background: None,
             checkpoints: None,
@@ -552,6 +557,7 @@ fn case(what: &'static str, tool: &'static str, arguments: Value, expect: &'stat
         script: None,
         unanswered: false,
         capped: false,
+        task_scope: false,
     }
 }
 
@@ -953,6 +959,20 @@ async fn a_tool_outside_a_narrowed_frames_set_is_refused() {
     }
 }
 
+/// A name no tool of the session has gets the close names of the frame's own tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_tool_in_a_narrowed_frame_is_pointed_at_the_frames_tools() {
+    let mut c = case("frame hint", "read_fil", json!({"path": "a.txt"}), "");
+    c.mode = PermissionMode::Full;
+    c.frame = Some("tools: [read_file]");
+    let seen = framed_refuses(&c, &[Runner::Loop], "attenuation").await;
+    let sent = seen[0].bodies.last().unwrap()["messages"].to_string();
+    assert!(
+        sent.contains("Closest valid names: read_file."),
+        "the model was told: {sent}"
+    );
+}
+
 /// The fake interpreter's program: it writes `a.txt` through the agent's `write_file`.
 fn writing_script() -> FakeRunner {
     FakeRunner::new().script(vec![
@@ -1079,6 +1099,37 @@ async fn a_plan_mode_frame_can_plan_but_not_run_a_script() {
     );
     c.mode = PermissionMode::Full;
     c.script = Some(writing_script);
+    c.frame = Some("permissions: { mode: plan }");
+    framed_refuses(&c, &BOTH, "attenuation").await;
+}
+
+/// A narrowed plan-mode frame runs the tools that bound the agent's own work, without asking.
+/// `recall_scope` is not among them: what it hands back may be a command's output, which a
+/// plan-mode frame could not have got itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_mode_frame_runs_the_task_tools_but_not_a_recall() {
+    // No task is open, so `end_task`'s own answer is that there is none: it ran.
+    for (tool, arguments, reply, output) in [
+        ("begin_task", json!({"title": "look"}), "done: ok", "begun"),
+        ("end_task", json!({}), "done: failed", "no task is open"),
+    ] {
+        let mut c = case("a task tool in a plan-mode frame", tool, arguments, "");
+        c.mode = PermissionMode::Full;
+        c.task_scope = true;
+        c.frame = Some("permissions: { mode: plan }");
+        let seen = run(&c, Runner::Loop).await;
+        assert_eq!(seen.reply.as_deref(), Some(reply), "{tool}: {seen:?}");
+        assert!(seen.asked.is_empty(), "{tool}: {seen:?}");
+        assert!(seen.finished[0].1.contains(output), "{tool}: {seen:?}");
+    }
+    let mut c = case(
+        "recall_scope in a plan-mode frame",
+        "recall_scope",
+        json!({"id": "1"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.task_scope = true;
     c.frame = Some("permissions: { mode: plan }");
     framed_refuses(&c, &BOTH, "attenuation").await;
 }

@@ -208,6 +208,8 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
+// This crate selects ring on purpose; rustls deprecates it only for lacking post-quantum suites.
+#[allow(deprecated)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

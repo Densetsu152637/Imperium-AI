@@ -193,7 +193,7 @@ on new text, tool groups opening or closing, and Markdown re-rendering leave the
 alone (the browser's scroll anchoring keeps what is on screen still). A quiet **Jump to latest**
 pill with a down arrow floats over the bottom of the transcript while it is not at the end; it
 shows how many items arrived since following stopped, or a dot when only streamed text did.
-Choosing it, scrolling back to within 32 px of the bottom, sending a message, or opening another
+Choosing it, scrolling back down to within 32 px of the bottom, sending a message, or opening another
 session or subagent follows again. A session search hit stops following so the hit stays in view.
 The rules are pure functions in `packages/client/src/sessions/follow.ts` (tested in `packages/client/test/follow.test.ts`);
 `sessions/useFollowScroll.ts` wires them to the transcript for both views, and
@@ -2053,10 +2053,13 @@ lists *Native* (Imperium's own agent loop, no Ratio profile) and every package `
 reports with an `@turn` entry, `active` and no diagnostics, by name (*Consul*, *Emperor*, a user's
 own), each with its profile's description; `harness.offered` is not a filter, and Aedile,
 Apparitor and Quaestor (no `@turn`) never appear. Nothing is hard-coded: the list is the daemon's.
-It starts on `harness.select` (marked *Your default*; one that cannot run a session falls back to
-*Native* with a note saying so), and a pick is for that session only: the setting is not changed.
+Untouched, it shows what the environment's [default mode](03-agent-engine.md#session-modes-chat-and-code-implemented)
+runs (marked *Your default*): *Native* in Home, or with Ratio off; in a custom environment a
+`harness.select` other than native, else `std:default`. A `harness.select` that cannot run a
+session falls back to *Native* with a note saying so. A pick is for that session only: the setting
+is not changed.
 Once the user picks, the session is created with `session.create` `harness` set to that profile.
-An untouched picker sends no `harness`: the daemon applies `harness.select` itself, so where it
+An untouched picker sends no `harness`: the daemon applies the default itself, so where it
 cannot run (an environment's file turned Ratio off, a profile that no longer resolves) the session
 still starts, on the native loop with the daemon's notice, instead of being refused. A profile other
 than native is the user's own choice, so the desktop sends that create on the app's own connection
@@ -2131,6 +2134,13 @@ project and isolation tier) and *Usage limits* (how to wait when usage runs out:
 [context breakdown](#environments-and-sessions-implemented), session totals, and recent outputs
 there. Only one of them is open at a time; each closes with its button again or the panel's
 close button.
+
+**Session mode selector (implemented):** beside the model, a compact list of the session's
+[mode](03-agent-engine.md#session-modes-chat-and-code-implemented), *Chat* or *Code*. A switch
+takes effect at the next turn, so while a turn runs (or the session is archived) the selector
+stays but is greyed out and disabled, with the reason as its tooltip; a refusal from the daemon
+(work while Ratio is off) is shown beside it. New sessions start in the environment's default
+mode.
 
 **Effort selector (implemented):** beside the model, a compact list of the session's
 [reasoning effort](04-models-and-routing.md#reasoning-effort) (*Low*, *Medium*, *High*, *Max

@@ -1,0 +1,61 @@
+{
+  "args": {
+    "problem": "How could two checkouts share one build cache safely?",
+    "context": "Both checkouts build the same toolchain; the cache must not leak between branches.",
+    "ideas": 2
+  },
+  "agents": {
+    "ideate:first principles": {
+      "ideas": [
+        { "title": "Key the cache on content hashes", "idea": "Derive every cache key from the input bytes, so two checkouts never share a stale output.", "test": "Build twice from identical inputs and confirm one cache hit." },
+        { "title": "Separate read and write roots", "idea": "Let checkouts read a shared store but write only their own partition.", "test": "Write from one checkout and confirm the other cannot overwrite it." }
+      ]
+    },
+    "ideate:cross-domain analogy": {
+      "ideas": [
+        { "title": "Borrow content-addressed storage", "idea": "Store artifacts by digest, as package managers do, so identical outputs are stored once.", "test": "Store two identical artifacts and count the bytes on disk." }
+      ]
+    },
+    "ideate:inversion": {
+      "ideas": [
+        { "title": "Share the inputs, not the outputs", "idea": "Share only the resolved dependency set and let each checkout compile its own outputs.", "test": "Measure the build time saved against a cold build." }
+      ]
+    },
+    "ideate:minimal viable": {
+      "ideas": [
+        { "title": "A read-only seed directory", "idea": "Copy a verified seed into each checkout at start and never share writes.", "test": "Start two checkouts from one seed and diff their caches after a build." }
+      ]
+    },
+    "ideate:failure-mode first": {
+      "ideas": [
+        { "title": "Fence every entry with its branch", "idea": "Record the branch and commit in each entry and refuse a hit from another branch.", "test": "Build branch A, then branch B, and check that B never reuses A." }
+      ]
+    },
+    "ideate:user and operator": {
+      "ideas": [
+        { "title": "A cache report for operators", "idea": "Print the hit rate and the bytes shared at the end of each build, so operators can see the effect.", "test": "Run two builds and check the printed hit rate." }
+      ]
+    },
+    "judge": {
+      "ideas": [
+        { "id": "L1-1", "lens": "first principles", "title": "Key the cache on content hashes", "idea": "Derive every cache key from the input bytes, so two checkouts never share a stale output.", "tier": "promising", "score": 8, "reason": "Removes the stale-output failure by construction; the test is cheap." },
+        { "id": "L2-1", "lens": "cross-domain analogy", "title": "Borrow content-addressed storage", "idea": "Store artifacts by digest, as package managers do, so identical outputs are stored once.", "tier": "promising", "score": 7, "reason": "Proven in package managers; the storage saving is measurable." }
+      ],
+      "synthesis": "Combine content-hash keys with digest storage, fenced by branch, and report the hit rate.",
+      "next": ["Prototype content-hash keys on one target", "Measure the hit rate on two checkouts"]
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "lens-failed": {
+      "tier": 2,
+      "agents": { "ideate:inversion": null },
+      "expect": { "labels": ["ideate:cross-domain analogy","ideate:failure-mode first","ideate:first principles","ideate:inversion","ideate:minimal viable","judge"], "return": {"failedLenses":["inversion"]} }
+    },
+    "judge-failed": {
+      "tier": 2,
+      "agents": { "judge": null },
+      "expect": { "labels": ["ideate:cross-domain analogy","ideate:failure-mode first","ideate:first principles","ideate:inversion","ideate:minimal viable","judge"], "return": {"synthesis":null,"next":[],"failedLenses":[]} }
+    }
+  }
+}

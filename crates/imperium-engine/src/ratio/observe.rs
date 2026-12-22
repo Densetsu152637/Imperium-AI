@@ -39,4 +39,7 @@ pub trait SafePoints: Send + Sync {
     fn steering(&self) -> Vec<String>;
     /// Background notices (a command that ended), taken in order.
     fn notices(&self) -> Vec<String>;
+    /// A model's call to `tool` that the host refused before the agent saw it: nothing ran, but
+    /// a model that keeps making it must be noticed.
+    fn refused(&self, _tool: &str) {}
 }

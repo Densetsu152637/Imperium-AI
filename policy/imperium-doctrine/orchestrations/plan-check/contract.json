@@ -1,0 +1,139 @@
+{
+  "name": "plan-check",
+  "source": "workflows/plan-check.js",
+  "description": "Checks a dependency-graph plan: pickup computes the ready set and critical path in code, gate lints the graph and runs a critic, consolidate drafts one merged plan and gates it; writes no file.",
+  "tiers": [1, 2, 3],
+  "phases": ["Read", "Pickup", "Gate", "Consolidate"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Read", "Pickup", "Consolidate"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Gate", "Consolidate"] },
+    "architect": { "profile": "doctrine:architect", "phases": ["Consolidate"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "mode": { "type": "string", "enum": ["pickup", "gate", "consolidate"], "description": "pickup, gate or consolidate" },
+      "plan": { "type": "string", "description": "absolute path of the plan document; the Read stage explorer reads its node table" },
+      "table": { "type": "string", "description": "verbatim node table text; skips the Read stage" },
+      "acceptance": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "checks": { "type": "array", "items": { "type": "string" } } },
+          "required": ["id", "checks"]
+        },
+        "description": "acceptance checks per node id, used with table"
+      },
+      "nodes": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "title": { "type": "string" },
+            "repo": { "type": "string" },
+            "status": { "type": "string", "enum": ["done", "in-progress", "in-review", "pending", "blocked", "deferred"] },
+            "deps": { "type": "array", "items": { "type": "string" } },
+            "gated": { "type": "boolean" },
+            "gate": { "type": "string" },
+            "acceptance": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["id", "status", "deps", "gated", "acceptance"]
+        },
+        "description": "node list in swarm-roadmap shape; skips the Read stage"
+      },
+      "goals": { "type": "array", "items": { "type": "string" }, "description": "goal node ids; pickup reports only them and their ancestors" },
+      "repos": { "type": "object", "description": "map from repo names to absolute checkout paths, for the in-progress row checks" },
+      "docs": { "type": "array", "items": { "type": "string" }, "description": "plan and roadmap documents to search (consolidate)" },
+      "repo": { "type": "string", "description": "repository whose plan location is searched (consolidate)" },
+      "scope": { "type": "string", "description": "the request or roadmap items to consolidate" },
+      "recordedConflict": { "type": "boolean", "description": "raises the architect to Frontier when the ceiling allows" },
+      "ceiling": { "type": "string", "enum": ["light", "balanced", "heavy"], "description": "capability ceiling, default heavy" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" }
+    },
+    "required": ["mode"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "mode": { "type": "string", "enum": ["pickup", "gate", "consolidate"] },
+      "status": { "type": "string" },
+      "ready": { "type": "array", "items": { "type": "string" } },
+      "blocked": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "id": { "type": "string" }, "reason": { "type": "string" } }, "required": ["id", "reason"] }
+      },
+      "waiting": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "id": { "type": "string" }, "by": { "type": "array", "items": { "type": "string" } } }, "required": ["id", "by"] }
+      },
+      "critical": { "type": "array", "items": { "type": "string" } },
+      "stale": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "recorded": { "type": "string" }, "observed": { "type": "string" }, "evidence": { "type": "string" } },
+          "required": ["id", "recorded", "observed", "evidence"]
+        }
+      },
+      "unverified": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "id": { "type": "string" }, "reason": { "type": "string" } }, "required": ["id", "reason"] }
+      },
+      "statusSummary": { "type": "object" },
+      "graphProblems": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "kind": { "type": "string" }, "id": { "type": "string" }, "detail": { "type": "string" } },
+          "required": ["kind", "id", "detail"]
+        }
+      },
+      "findings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "node": { "type": "string" },
+            "kind": { "type": "string" },
+            "detail": { "type": "string" },
+            "fix": { "type": "string" }
+          },
+          "required": ["id", "node", "kind", "detail", "fix"]
+        }
+      },
+      "refuted": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "id": { "type": "string" }, "reason": { "type": "string" } }, "required": ["id", "reason"] }
+      },
+      "draft": { "type": "string" },
+      "mergedPlans": { "type": "array", "items": { "type": "string" } },
+      "aliases": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "from": { "type": "string" }, "to": { "type": "string" } }, "required": ["from", "to"] }
+      },
+      "conflicts": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "locator": { "type": "string" }, "detail": { "type": "string" } }, "required": ["locator", "detail"] }
+      },
+      "verified": { "type": "boolean" },
+      "remaining": { "type": "array", "items": { "type": "string" } },
+      "wrote": { "type": "boolean", "enum": [false] },
+      "pushed": { "type": "boolean", "enum": [false] },
+      "reason": { "type": "string" }
+    },
+    "required": [
+      "mode", "status", "ready", "blocked", "waiting", "critical", "stale", "unverified", "statusSummary", "graphProblems",
+      "findings", "refuted", "draft", "mergedPlans", "aliases", "conflicts", "verified", "remaining", "wrote", "pushed", "reason"
+    ]
+  },
+  "tierRules": {
+    "1": "Pickup reads the plan once and checks no row; gate runs one critic with no refuting pass; consolidate runs find, architect and critic. At most 3 agents in every mode.",
+    "2": "Pickup checks the first 8 in-progress or in-review rows; gate and consolidate add one refuting pass when the critic has findings.",
+    "3": "Pickup checks every in-progress or in-review row; the refuting pass as tier 2."
+  },
+  "maxAgents": { "1": 3 },
+  "childBudget": {},
+  "effects": { "writes": "none", "pushes": false, "merges": false, "opensPrs": false }
+}

@@ -1,4 +1,6 @@
-//! `imperium session list|archive|unarchive`: the daemon's sessions, and archiving them.
+//! Daemon session commands.
+
+pub(crate) mod prepare_envelope;
 
 use imperium_protocol::methods::{
     ExportFormat, SessionControl, SessionControlParams, SessionExport, SessionExportParams,
@@ -79,6 +81,7 @@ pub fn set_archived(session_id: String, archived: bool) -> anyhow::Result<()> {
                 pinned: None,
                 title: None,
                 harness: None,
+                mode: None,
             })
             .await?;
         println!(

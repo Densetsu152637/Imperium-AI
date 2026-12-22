@@ -833,13 +833,32 @@ impl Agent {
     /// model the one it is served or planned with, or the table's when that is smaller (a table
     /// value larger than what the server holds would put compaction past the real limit).
     pub(super) fn known_window(&self, model: &ResolvedModel) -> Option<u64> {
-        let planned = self
-            .shared
+        let planned = self.planned_for(model);
+        let planned = match (planned, self.learned_for(model)) {
+            (Some(planned), Some(learned)) => Some(planned.min(learned)),
+            (planned, learned) => learned.or(planned),
+        };
+        crate::runtime::local_first_window(model.context_window, planned)
+    }
+
+    /// The window the local runtime plans `model` with, if it says.
+    pub(super) fn planned_for(&self, model: &ResolvedModel) -> Option<u64> {
+        self.shared
             .local
             .as_deref()
             .filter(|_| model.local)
-            .and_then(|local| local.planned_context(&model.model));
-        crate::runtime::local_first_window(model.context_window, planned)
+            .and_then(|local| local.planned_context(&model.model))
+    }
+
+    /// The window a local server's own refusal reported for `model`, if this agent has had one
+    /// and the runtime still plans the window it did then (a restart with a new pool starts
+    /// afresh).
+    pub(super) fn learned_for(&self, model: &ResolvedModel) -> Option<u64> {
+        let planned = self.planned_for(model);
+        self.learned_window
+            .as_ref()
+            .filter(|(id, _, then)| model.local && *id == model.model && *then == planned)
+            .map(|(_, window, _)| *window)
     }
 
     /// Tokens of reply a mid-turn compaction leaves free on this agent's model: a local model's
@@ -906,7 +925,7 @@ impl Agent {
             return output;
         };
         let name = effective_call(call).function.name.clone();
-        if !spill::applies_to(&name) {
+        if !spill::applies_to(&name, self.scopes.enabled()) {
             return output;
         }
         let threshold = spill::threshold_chars(
@@ -1990,6 +2009,11 @@ pub(super) async fn run_subagent(
         }
     }
     let wants_result = super::result::requested(&text);
+    let mut text = text;
+    if wants_result && let Some(guidance) = super::result::inbox_guidance(&agent) {
+        text.push_str("\n\n");
+        text.push_str(&guidance);
+    }
     let mut outcome = agent.run_turn(text, None).await;
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.
@@ -2209,7 +2233,8 @@ struct SubHarness {
 }
 
 /// Ends a paused (or otherwise finished) subagent without resuming it: it reports as cancelled
-/// and is no longer listed as paused. Its conversation stays, so it can still be resumed.
+/// and is no longer listed as paused. Its conversation stays, so it can still be resumed (by the
+/// rules of [`AgentStore::claim`](crate::agents::AgentStore::claim)).
 ///
 /// A harness subagent whose turn runs now is cancelled where it is: its evaluation stops (a
 /// tool call in flight finishes first), it takes no further turn, and it reports as cancelled
@@ -2264,7 +2289,9 @@ pub(crate) fn resume_subagent_as(
     if text.trim().is_empty() {
         return Err("the follow-up must not be empty".into());
     }
-    let before = shared.agents.claim(agent_id)?;
+    // One that worked under a review wake's permission limit is not continued without it.
+    let capped = shared.workspace.permissions().is_capped();
+    let before = shared.agents.claim(agent_id, capped)?;
     // A writer goes back to its worktrees (kept for the session, and recorded for a restart);
     // one whose worktrees are gone is not resumed in the delegator's folders instead.
     let mut tree = None;
@@ -2358,6 +2385,9 @@ pub(crate) fn resume_subagent_as(
     shared
         .emitter
         .with_history(|history| agent.rebuild_loaded(history, agent.messages()));
+    shared
+        .emitter
+        .with_history(|history| agent.restore_scope_fingerprints(history));
     agent.kind = shared.agents.kind(agent_id);
     if before.knowledge.is_some() {
         agent.can_ask = false;

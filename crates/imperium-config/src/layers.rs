@@ -289,6 +289,12 @@ impl Config {
             let _ = settings.sessions.drop_invalid_worktree_dir();
             let _ = settings.worktrees.drop_invalid();
         }
+        // `isolation.tier` unset anywhere: the daemon resolves the default by probing the OS tier.
+        settings.isolation.tier_unset = !self
+            .merged
+            .get("isolation")
+            .and_then(Value::as_table)
+            .is_some_and(|isolation| isolation.contains_key("tier"));
         // `models.local.enabled` unset anywhere: off, unless local models were set up before the
         // switch existed. The built-in defaults leave it unset on purpose.
         let explicit = self
@@ -759,6 +765,38 @@ mod tests {
 
     fn layer(source: Source, text: &str) -> Layer {
         Layer::new(source, text.parse().unwrap())
+    }
+
+    #[test]
+    fn an_isolation_tier_no_layer_sets_is_marked_unset() {
+        let fresh = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        assert!(fresh.isolation.tier_unset);
+        assert_eq!(fresh.isolation.tier, "policy");
+        // Another `[isolation]` key leaves the tier unset.
+        let network = Config::from_layers([
+            Layer::defaults(),
+            layer(Source::User("u".into()), "[isolation]\nnetwork = false"),
+        ])
+        .settings()
+        .unwrap();
+        assert!(network.isolation.tier_unset);
+        for set in [
+            layer(Source::User("u".into()), "[isolation]\ntier = 'policy'"),
+            layer(Source::User("u".into()), "[isolation]\ntier = 'os'"),
+        ] {
+            let settings = Config::from_layers([Layer::defaults(), set])
+                .settings()
+                .unwrap();
+            assert!(!settings.isolation.tier_unset);
+        }
+        let from_env = Config::from_layers(std::iter::once(Layer::defaults()).chain(
+            Layer::from_env([("IMPERIUM_ISOLATION__TIER".to_string(), "policy".to_string())]),
+        ))
+        .settings()
+        .unwrap();
+        assert!(!from_env.isolation.tier_unset);
+        // Settings built without a configuration count as set: nothing else is probed.
+        assert!(!crate::settings::IsolationSettings::default().tier_unset);
     }
 
     #[test]

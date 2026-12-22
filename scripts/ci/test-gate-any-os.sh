@@ -12,7 +12,7 @@ t=$'\t'
 expect() {
   local what="$1" want="$2" families="$3" got=0
   cat > "$file"
-  REQUIRED_JOBS="${REQUIRED_JOBS:-}" SECURITY="${SECURITY:-}" BOTH_OS_FAMILIES="${BOTH_OS_FAMILIES:-}" FAMILIES="$families" JOBS_FILE="$file" bash "$script" > /dev/null 2>&1 || got=$?
+  REQUIRED_JOBS="${REQUIRED_JOBS:-}" FULL_TRAIN="${FULL_TRAIN:-}" PRESENCE="${PRESENCE:-}" SECURITY="${SECURITY:-}" BOTH_OS_FAMILIES="${BOTH_OS_FAMILIES:-}" FAMILIES="$families" JOBS_FILE="$file" bash "$script" > /dev/null 2>&1 || got=$?
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: exit $got, expected $want" >&2
     exit 1
@@ -126,3 +126,43 @@ SECURITY= expect "no label set at all: one OS is enough" 0 "rust" <<EOF2
 rust (ubuntu-22.04)${t}completed${t}success
 EOF2
 unset BOTH_OS_FAMILIES
+
+# A release train's pull request: the full set gates even when the caller names nothing.
+train_jobs() { # train_jobs <job to fail, or none>
+  local job result
+  for job in 'rust (ubuntu-22.04)' 'rust (windows-latest)' 'script-worker (ubuntu-22.04)' \
+    'script-worker (windows-latest)' 'limits (ubuntu-22.04)' 'limits (windows-latest)' \
+    deny 'confine (ubuntu-24.04)' sandbox-noble limits-dbus; do
+    result=success
+    if [ "$job" = "$1" ]; then result=failure; fi
+    printf '%s\tcompleted\t%s\n' "$job" "$result"
+  done
+}
+FULL_TRAIN=true expect "full train: everything green" 0 "" < <(train_jobs none)
+for failing in 'rust (ubuntu-22.04)' 'rust (windows-latest)' 'script-worker (windows-latest)' \
+  'limits (windows-latest)' deny 'confine (ubuntu-24.04)' sandbox-noble limits-dbus; do
+  FULL_TRAIN=true expect "full train: $failing failed" 1 "" < <(train_jobs "$failing")
+done
+FULL_TRAIN=true expect "full train: no job listed yet" 2 "" < /dev/null
+for job in 'rust (windows-latest)' 'limits (ubuntu-22.04)' deny sandbox-noble limits-dbus; do
+  for result in skipped cancelled; do
+    FULL_TRAIN=true expect "full train: $job $result" 1 "" < <(train_jobs none |
+      awk -F'\t' -v j="$job" -v r="$result" 'BEGIN { OFS = "\t" } $1 == j { $3 = r } { print }')
+  done
+done
+# A missing leg of a family fails once the family is done; a missing single job is waited for, so the
+# gate never passes and fails at its deadline.
+FULL_TRAIN=true expect "full train: rust Windows leg missing" 1 "" < <(train_jobs none | grep -v '^rust (windows-latest)')
+for job in deny 'confine (ubuntu-24.04)' sandbox-noble limits-dbus; do
+  FULL_TRAIN=true expect "full train: $job missing" 2 "" < <(train_jobs none | grep -vF "$job")
+done
+P="$L"
+FULL_TRAIN=true PRESENCE=true expect "full train: the presence test passed" 0 "" < <(
+  train_jobs none
+  printf '%s\tcompleted\tsuccess\n' "$P"
+)
+FULL_TRAIN=true PRESENCE=true expect "full train: the presence test skipped" 1 "" < <(
+  train_jobs none
+  printf '%s\tcompleted\tskipped\n' "$P"
+)
+FULL_TRAIN=true PRESENCE=true expect "full train: the presence test missing" 2 "" < <(train_jobs none)

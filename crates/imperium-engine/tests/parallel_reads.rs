@@ -560,17 +560,17 @@ async fn a_stop_while_reads_run_changes_no_result() {
     .expect("all three reads reach the gate");
     session.stop();
 
-    // The reads that were cut off are read again in order, as in a sequential run, and the
-    // turn holds at the next model call until it is resumed.
+    // The reads that were cut off wait for the resume, and are then read again in order, as in
+    // a sequential run.
     let mut seen = Vec::new();
-    while seen
-        .iter()
-        .filter(|event| matches!(event, SessionEvent::ToolFinished { .. }))
-        .count()
-        < 3
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await
     {
-        seen.push(next(&mut events).await);
+        seen.push(event.event);
     }
+    assert!(!seen.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolStarted { .. } | SessionEvent::ToolFinished { .. }
+    )));
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
     session.resume_work();
     seen.extend(to_the_end(&mut events).await);

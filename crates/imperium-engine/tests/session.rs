@@ -919,7 +919,8 @@ async fn a_finished_subagents_background_commands_are_released() {
 /// subagent's.
 #[tokio::test]
 async fn only_the_root_prompt_carries_the_personality_after_the_reply_rules() {
-    const PERSONALITY: &str = "Personality: speak as Marcus Aurelius. MARKER-7f3a";
+    // The block as the daemon builds it: the personality, then the pack's voice rules.
+    const PERSONALITY: &str = "Personality: speak as Marcus Aurelius. MARKER-7f3a <voice-strength>VOICE-MARKER-2b9c</voice-strength>";
     let root_calls = Arc::new(AtomicUsize::new(0));
     let sub_calls = Arc::new(AtomicUsize::new(0));
     let systems = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -994,6 +995,7 @@ async fn only_the_root_prompt_carries_the_personality_after_the_reply_rules() {
     assert!(!others.is_empty());
     for system in others {
         assert!(!system.contains("MARKER-7f3a"), "{system}");
+        assert!(!system.contains("VOICE-MARKER-2b9c"), "{system}");
     }
 }
 
@@ -1113,4 +1115,55 @@ async fn a_foreground_command_gets_no_notice() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| notices(request).is_empty()));
+}
+
+/// A daemon that stops while a request waits, then a new request in the rebuilt session: the ids
+/// differ, and an answer to the old one runs nothing.
+#[tokio::test]
+async fn a_request_after_a_restart_is_not_answered_by_an_old_card() {
+    let write = tool_call_body("write_file", r#"{"path":"out.txt","content":"x"}"#);
+    let endpoint = scripted_endpoint(vec![write.clone(), write, text_body("Done.")]).await;
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let asked = |mut events: broadcast::Receiver<AgentEvent>| async move {
+        loop {
+            if let SessionEvent::PermissionRequested { request_id, .. } = next(&mut events).await {
+                return (request_id, events);
+            }
+        }
+    };
+    let first = start(endpoint.clone(), before.path());
+    let events = first.subscribe();
+    first.send("write it".into()).unwrap();
+    let (old, _) = asked(events).await;
+
+    // The journal as a daemon killed now leaves it.
+    let mut settings = config(
+        endpoint,
+        after.path(),
+        Workspace::new(after.path()).unwrap(),
+    );
+    settings.resume = true;
+    std::fs::create_dir_all(settings.journal_path.parent().unwrap()).unwrap();
+    std::fs::copy(
+        before.path().join(".journal/test.jsonl"),
+        &settings.journal_path,
+    )
+    .unwrap();
+    let rebuilt = Session::spawn(settings).unwrap();
+    let events = rebuilt.subscribe();
+    rebuilt.send("write it again".into()).unwrap();
+    let (new, mut events) = asked(events).await;
+    assert!(new > old, "{new} after {old}");
+    assert!(rebuilt.asked_before_start(old) && !rebuilt.asked_before_start(new));
+
+    // Answers are taken in order: the old one would have run the call before the denial.
+    rebuilt.respond(old, PermissionDecision::Allow).unwrap();
+    rebuilt.respond(new, PermissionDecision::Deny).unwrap();
+    loop {
+        if let SessionEvent::ToolFinished { ok, .. } = next(&mut events).await {
+            assert!(!ok, "the call was denied");
+            break;
+        }
+    }
+    assert!(!after.path().join("out.txt").exists());
 }

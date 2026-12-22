@@ -9,8 +9,12 @@ pub(super) struct Started {
     pub(super) inboxes: Arc<Inboxes>,
     pub(super) agents: Arc<AgentStore>,
     pub(super) slot: SharedSlot,
+    /// See [`Session::asked_before_start`].
+    pub(super) requests_before: u64,
     pub(super) effort: SessionEffort,
     pub(super) replay: Option<Arc<dyn crate::SubagentReplay>>,
+    pub(super) report_inbox: Option<Arc<dyn crate::ReportInbox>>,
+    pub(super) permission_envelope: Option<crate::permission_envelope::BoundEnvelope>,
     pub(super) root_agent: Option<imperium_extensions::AgentDef>,
     pub(super) tool_edits: imperium_protocol::methods::ToolEdits,
     pub(super) tool_watch: Option<Arc<dyn crate::ToolWatch>>,
@@ -41,6 +45,7 @@ pub(super) async fn run(
         checkpoints: config.checkpoints.clone(),
     };
     let (shared, bridge, root_agent) = build_shared(config, started, loaded_skills);
+    shared.inboxes.announce_dropped();
     shared
         .hook(
             HookEvent::SessionStart,
@@ -125,7 +130,7 @@ fn build_shared(
         session_id: config.id.clone(),
         controls: Arc::clone(&emitter.controls),
         emitter,
-        broker: PermissionBroker::default(),
+        broker: PermissionBroker::starting_after(started.requests_before),
         runtime: Arc::new(crate::runtime::ModelRuntime::new(
             config.clients,
             reqwest::Client::new(),
@@ -177,7 +182,7 @@ fn build_shared(
         background: config.background,
         tokens: TokenCounter::default(),
         artefacts: Artefacts::default(),
-        questions: QuestionBroker::default(),
+        questions: QuestionBroker::starting_after(started.requests_before),
         chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
         chunk_agents: AtomicUsize::new(0),
         snapshot_ready: tokio::sync::watch::channel(true).0,
@@ -186,6 +191,8 @@ fn build_shared(
         effort: started.effort,
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
         replay: started.replay,
+        report_inbox: started.report_inbox,
+        permission_envelope: started.permission_envelope,
         headless: started.headless,
         ratio_harness: Mutex::new(started.ratio_harness),
         escalation: crate::escalation::Escalation::new(started.escalation),
@@ -254,6 +261,9 @@ fn restore_root(shared: &Shared, root: &mut Agent, messages_path: &std::path::Pa
     shared
         .emitter
         .with_history(|history| root.restore_labels(history));
+    shared
+        .emitter
+        .with_history(|history| root.restore_scope_fingerprints(history));
     // A switch the restart came between and no turn followed is fitted by the next turn.
     if shared.emitter.switched_since_last_turn() {
         root.mark_unfitted();

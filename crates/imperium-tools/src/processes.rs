@@ -29,6 +29,8 @@ const MAX_READ: usize = 30_000;
 const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How long [`Processes::stop_all_now`] waits for the killed processes to be gone.
 const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
+/// How long [`Processes::stop_all_now`] waits for halted foreground commands to be gone.
+const FOREGROUND_HALT_WAIT: Duration = Duration::from_secs(10);
 /// How long the call that stops a remote command's process group may take (it waits up to three
 /// seconds inside the runtime for the group to end after TERM).
 const STOP_CALL: Duration = Duration::from_secs(8);
@@ -56,6 +58,34 @@ impl PartialEq for Processes {
 
 impl Eq for Processes {}
 
+/// A foreground command in flight (see [`Processes::foreground`]); it leaves the count when
+/// dropped.
+#[derive(Debug)]
+pub(crate) struct Foreground {
+    table: Processes,
+    halt: Arc<tokio::sync::Notify>,
+}
+
+impl Foreground {
+    /// The signal that [`Processes::stop_all_now`] sends; enable it before the command starts.
+    pub(crate) fn halted(&self) -> tokio::sync::futures::Notified<'_> {
+        self.halt.notified()
+    }
+
+    /// Whether the table was closed ([`Processes::stop_all_now`]): the command must not start.
+    /// Asked once `halted` is enabled, so a close is either seen here or signalled there.
+    pub(crate) fn closed(&self) -> bool {
+        lock(&self.table.0).closed
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        let mut table = lock(&self.table.0);
+        table.foreground = table.foreground.saturating_sub(1);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Table {
     next: u64,
@@ -63,6 +93,11 @@ struct Table {
     /// What foreground commands left running in their units (still capped); stopped with the
     /// session.
     lingering: Vec<imperium_limits::UnitHandle>,
+    /// Foreground commands in flight, and the signal that halts them.
+    foreground: usize,
+    halt: Arc<tokio::sync::Notify>,
+    /// Set by [`Processes::stop_all_now`]: the session is over, and no command starts any more.
+    closed: bool,
     /// This table's claim on its session's cap aggregate, which goes when the table does
     /// (unless the session has been loaded again since, with a table of its own).
     session: Option<crate::caps::SessionClaim>,
@@ -615,16 +650,25 @@ fn make_room(table: &mut Table) {
     }
 }
 
+/// Why no command starts in a closed table.
+pub(crate) fn session_over() -> ToolError {
+    ToolError::Io("stopped: the run ended".into())
+}
+
 impl Processes {
     /// Starts `command` in the background under the workspace's tier and returns its id.
     pub fn start(&self, workspace: &Workspace, command: &str) -> Result<String, ToolError> {
-        workspace.check_host_processes()?;
+        crate::sandbox::check_commands(workspace)?;
+        crate::control_text::check_command(workspace, command)?;
         if workspace.runtime().is_some() {
             return Err(ToolError::Invalid(
                 "a background command in a remote runtime starts with start_remote".into(),
             ));
         }
         let mut table = lock(&self.0);
+        if table.closed {
+            return Err(session_over());
+        }
         let running = table.entries.iter().filter(|entry| entry.active()).count();
         if running >= MAX_RUNNING {
             return Err(ToolError::Invalid(format!(
@@ -788,11 +832,15 @@ impl Processes {
         command: &str,
     ) -> Result<String, ToolError> {
         workspace.check_host_processes()?;
+        crate::control_text::check_command(workspace, command)?;
         let remote = workspace
             .remote_folders()
             .ok_or_else(|| ToolError::Io("not a remote workspace".into()))?;
         let tools = crate::remote_files::probe(workspace).await?;
         let mut table = lock(&self.0);
+        if table.closed {
+            return Err(session_over());
+        }
         let running = table.entries.iter().filter(|entry| entry.active()).count();
         if running >= MAX_RUNNING {
             return Err(ToolError::Invalid(format!(
@@ -935,6 +983,17 @@ impl Processes {
         }
     }
 
+    /// Registers a foreground command in flight: [`Processes::stop_all_now`] halts it (the
+    /// command and everything it started are killed) and waits for it to be gone.
+    pub(crate) fn foreground(&self) -> Foreground {
+        let mut table = lock(&self.0);
+        table.foreground += 1;
+        Foreground {
+            table: self.clone(),
+            halt: Arc::clone(&table.halt),
+        }
+    }
+
     /// Keeps what a foreground command left running in its unit, to stop it with the session.
     pub(crate) fn keep(&self, unit: imperium_limits::UnitHandle) {
         let mut table = lock(&self.0);
@@ -1052,7 +1111,16 @@ impl Processes {
     /// Like [`Processes::stop_all`], but the kills have finished when it returns, for a caller
     /// about to delete or move the folder the commands may be holding open. It blocks briefly
     /// (the kill runs helper programs), so call it from a blocking context or accept the pause.
+    /// It closes the table: an agent that has not halted yet starts no command after it.
     pub fn stop_all_now(&self) {
+        // A foreground command in flight is halted too, and waited for: it would otherwise keep
+        // writing the folder the caller is about to read back or delete.
+        let halt = {
+            let mut table = lock(&self.0);
+            table.closed = true;
+            Arc::clone(&table.halt)
+        };
+        halt.notify_waiters();
         let (kill, wait) = {
             let mut table = lock(&self.0);
             let mut kill = Vec::new();
@@ -1076,6 +1144,10 @@ impl Processes {
         let deadline = Instant::now() + KILL_CONFIRM_WAIT;
         while wait.iter().any(Killer::alive) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        let deadline = Instant::now() + FOREGROUND_HALT_WAIT;
+        while lock(&self.0).foreground > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -1437,6 +1509,28 @@ mod tests {
         );
         assert!(processes.active_commands().is_empty());
         assert_eq!(processes.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_command_starts_after_the_last_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        workspace.processes().stop_all_now();
+        let error = workspace
+            .processes()
+            .start(&workspace, "echo x > background.txt")
+            .unwrap_err();
+        assert!(error.to_string().contains("the run ended"), "{error}");
+        let error = crate::exec::run_command(
+            &workspace,
+            "echo x > foreground.txt",
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("the run ended"), "{error}");
+        assert!(!dir.path().join("background.txt").exists());
+        assert!(!dir.path().join("foreground.txt").exists());
     }
 
     /// Whether a process with this id exists.

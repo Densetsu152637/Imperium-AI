@@ -1439,7 +1439,7 @@ pub async fn run_capped(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<CappedOutput, ToolError> {
-    run_with(command, spec, stdin, timeout, None).await
+    run_with(command, spec, stdin, timeout, None, None).await
 }
 
 pub(crate) async fn run_with(
@@ -1448,7 +1448,16 @@ pub(crate) async fn run_with(
     stdin: Option<&[u8]>,
     timeout: Duration,
     container: Option<ContainerGuard>,
+    foreground: Option<&crate::processes::Foreground>,
 ) -> Result<CappedOutput, ToolError> {
+    // Registered before the command starts, so a halt sent meanwhile is not missed.
+    let mut notified = std::pin::pin!(foreground.map(crate::processes::Foreground::halted));
+    if let Some(notified) = notified.as_mut().as_pin_mut() {
+        notified.enable();
+    }
+    if foreground.is_some_and(crate::processes::Foreground::closed) {
+        return Err(crate::processes::session_over());
+    }
     let mut capped = Capped::spawn(command, spec, stdin.is_some(), container)?;
     let input = capped.stdin.take();
     // The readers run before anything is written: a command that answers while it still reads
@@ -1465,7 +1474,21 @@ pub(crate) async fn run_with(
     };
     // Writing and waiting are both inside the timeout.
     let waiting = async { tokio::join!(write, capped.wait()).1 };
-    let outcome = match tokio::time::timeout(timeout, waiting).await {
+    let halted = async {
+        match notified.as_mut().as_pin_mut() {
+            Some(notified) => notified.await,
+            None => std::future::pending().await,
+        }
+    };
+    let outcome = tokio::select! {
+        () = halted => {
+            // The run's folder is about to be read back or deleted: nothing may write it.
+            capped.kill().await;
+            out.task.abort();
+            err.task.abort();
+            return Err(ToolError::Io("stopped: the run ended".into()));
+        }
+        outcome = tokio::time::timeout(timeout, waiting) => match outcome {
         Ok(outcome) => outcome,
         Err(_) => {
             // The whole tree, and a container's guard then removes the container.
@@ -1474,6 +1497,7 @@ pub(crate) async fn run_with(
             err.task.abort();
             return Err(ToolError::Timeout(timeout.as_secs()));
         }
+        },
     };
     let drain = DRAIN.min(timeout);
     let stdout = out.finish(drain).await;
@@ -1923,13 +1947,62 @@ mod tests {
         let scope = CapScope::default();
         let spec = RunSpec::new(CapClass::Command, "echo", &scope, None);
         let command = crate::shell("echo hi");
-        let output = run_with(command, spec, None, Duration::from_secs(30), None)
+        let output = run_with(command, spec, None, Duration::from_secs(30), None, None)
             .await
             .unwrap();
         assert_eq!(output.code, Some(0));
         assert!(String::from_utf8_lossy(&output.stdout).contains("hi"));
         assert!(output.limited.is_none());
         assert!(output.leftovers.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_everything_now_halts_a_foreground_command_and_waits_for_it() {
+        halted_command_is_gone_when_the_stop_returns().await;
+    }
+
+    /// The same on one thread: the stop runs on a blocking thread, so the halted command's task
+    /// is still polled and the kill lands before the stop returns.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopping_everything_now_halts_a_foreground_command_on_one_thread_too() {
+        halted_command_is_gone_when_the_stop_returns().await;
+    }
+
+    #[cfg(unix)]
+    async fn halted_command_is_gone_when_the_stop_returns() {
+        let processes = crate::processes::Processes::default();
+        let foreground = processes.foreground();
+        let task = tokio::spawn(async move {
+            let scope = CapScope::default();
+            let spec = RunSpec::new(CapClass::Command, "sleep", &scope, None);
+            let command = crate::shell("sleep 30");
+            run_with(
+                command,
+                spec,
+                None,
+                Duration::from_secs(60),
+                None,
+                Some(&foreground),
+            )
+            .await
+            .map(|_| ())
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stopper = processes.clone();
+        let started = std::time::Instant::now();
+        tokio::task::spawn_blocking(move || stopper.stop_all_now())
+            .await
+            .unwrap();
+        // Well inside the wait for the kill: the halt was not left to run out its time.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(task.is_finished(), "the command outlived the stop");
+        // It was stopped by the halt, not by running out its time, and it is gone.
+        match task.await.unwrap() {
+            Err(ToolError::Io(text)) => assert!(text.contains("the run ended"), "{text}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Not a test: the child of the tests below (this test binary run again). It copies its
@@ -1977,6 +2050,7 @@ mod tests {
                 Some(&input),
                 Duration::from_secs(60),
                 None,
+                None,
             ),
         )
         .await
@@ -2004,6 +2078,7 @@ mod tests {
                 spec,
                 Some(&input),
                 Duration::from_secs(1),
+                None,
                 None,
             ),
         )

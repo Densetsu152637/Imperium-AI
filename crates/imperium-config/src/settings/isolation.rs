@@ -4,8 +4,16 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct IsolationSettings {
-    /// `policy` (tier 0), `os` (tier 1), or `container` (tier 2).
+    /// `policy` (tier 0), `os` (tier 1), or `container` (tier 2). Unset in every layer (see
+    /// [`Self::tier_unset`]), the daemon resolves it at start: `os` where the OS tier's probe
+    /// passes, else `policy` with a notice in each session.
     pub tier: String,
+    /// No configuration layer sets `tier`: the value above is only the built-in placeholder,
+    /// which the daemon replaces with the probed default. Set by [`crate::Config::settings`];
+    /// settings built any other way count as set, so nothing but a loaded configuration is
+    /// ever probed.
+    #[serde(skip)]
+    pub tier_unset: bool,
     /// What the OS tier (`os`) uses on Linux: `bwrap` (bubblewrap, the default) or `landlock`
     /// (the process restricts its own file and TCP access; works inside a container under
     /// Docker's default profiles, where bubblewrap does not). Ignored on macOS and by the other
@@ -21,6 +29,7 @@ impl Default for IsolationSettings {
     fn default() -> Self {
         IsolationSettings {
             tier: "policy".into(),
+            tier_unset: false,
             os_backend: "bwrap".into(),
             container_runtime: "docker".into(),
             container_image: "ubuntu:24.04".into(),

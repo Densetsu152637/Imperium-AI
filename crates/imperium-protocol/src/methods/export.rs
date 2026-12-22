@@ -128,6 +128,25 @@ pub struct SearchHighlight {
     pub end: u32,
 }
 
+/// An explicit, expiring approval for narrowly scoped actions in one local session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct PermissionEnvelope {
+    /// Exact paths relative to the working folder. A trailing slash grants a subtree.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Exact foreground command lines.
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// Git verbs the approved command lines may use.
+    #[serde(default)]
+    pub git_actions: Vec<String>,
+    /// The time after which this approval cannot be used.
+    #[ts(type = "number")]
+    pub expires_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SessionCreateParams {
@@ -187,6 +206,15 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub caller_key: Option<bool>,
+    /// An optional pre-approval from the local creator, scoped to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_envelope: Option<PermissionEnvelope>,
+    /// A single-use approval ID from `session.prepare_envelope`, bound to `project_dir`.
+    /// Requires the local user and cannot be combined with `permission_envelope`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_envelope_ref: Option<String>,
     /// With `project_dir`: an environment made for the folder (none had it as its working
     /// directory) is temporary (`EnvironmentInfo.temporary`). An environment that already
     /// had the folder is used as it is and stays the user's. Added in 0.110.
@@ -204,6 +232,14 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub release_on_idle: Option<bool>,
+    /// The session's mode: `chat` runs the native loop, `code` the harness `harness.select`
+    /// names (else `std:default`; needs `ratio.enabled`). Unset, the default of the
+    /// environment: chat in Home, code in any other environment when `ratio.enabled` allows,
+    /// else chat. A resumed session keeps its recorded mode. With `harness`, the two must
+    /// agree. Added in 0.120.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<SessionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -213,6 +249,12 @@ pub struct SessionCreateResult {
     /// `None` when no model was given and `models.default` is not set.
     pub model: Option<String>,
     pub isolation: String,
+    /// The notice of [`super::SessionSummary::isolation_notice`]: the session's commands run with
+    /// the user's own rights because the OS sandbox is not available here. Clients print it as a
+    /// warning. Added in 0.121.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub isolation_notice: Option<String>,
     /// The environment the session works in.
     #[serde(default)]
     pub environment_id: Option<String>,
@@ -231,6 +273,10 @@ pub struct SessionCreateResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub caller_key: Option<String>,
+    /// Audit identifier for the envelope when the daemon bound it to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_envelope_id: Option<String>,
 }
 
 /// An environment: a named set of folders sessions work in. The folders are the sandbox the

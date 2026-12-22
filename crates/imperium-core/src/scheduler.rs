@@ -458,6 +458,7 @@ async fn run_command(
     environment: Option<String>,
     timeout: Duration,
 ) -> Result<(bool, String), String> {
+    imperium_tools::check_host_command(command).map_err(|error| error.to_string())?;
     let mut process = imperium_tools::shell(command);
     process.current_dir(project);
     // A scheduled command runs under the command caps like an agent's, with no session; in an

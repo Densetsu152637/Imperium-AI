@@ -11,7 +11,7 @@ Steps
 | 1 | Open Mods | Settings -> "Mods" | Buttons "Install a mod..." (disabled without a client); a row per mod with a switch, badges (bundled, installed by an agent, modified); empty state "No mods are installed." with "Put one in the mods folder of the Imperium config folder." |
 | 2 | Toggle | Switch a mod | Its panels appear or disappear (Settings -> Panels / palette "Open <panel>"); the choice is stored by mod id |
 | 3 | Start installing | "Install a mod..." | Dialog "Install a mod": "Git URL or folder" (placeholder <https://example.com/my-mod.git>), "Branch, tag or commit (optional)", "Folder inside it (optional)"; buttons Cancel and the inspect action |
-| 4 | Review | Submit | The daemon inspects the source: shows name, version, what it contributes and a trust summary; title "Not trusted; nothing was installed" appears if refused; buttons "Trust and install" and "Back" |
+| 4 | Review | Submit | The daemon inspects the source: shows name, version, what it contributes and a trust summary (a mod asking for `sessions:select` is listed as "switch which session the app shows (and bring its window forward)"); title "Not trusted; nothing was installed" appears if refused; buttons "Trust and install" and "Back" |
 | 5 | Install | "Trust and install" | OS confirmation; dialog shows "Done"; the mod list refreshes |
 | 6 | Fault | A mod whose entry throws | Row shows "<id> was not loaded" with the reason; other mods keep working; the console shows the fault |
 | 7 | Modified mod | Edit a trusted mod's files on disk | The mod switches off ("modified": files changed since approval) until re-approved |
@@ -46,3 +46,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 NURSERY/dblclick-session: step 4: the review can list the permission to switch which session the app shows. Not walked.

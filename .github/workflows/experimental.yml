@@ -23,18 +23,19 @@ on:
 permissions:
   contents: read
 
-# A newer commit replaces one that is still waiting (queued); a build in progress finishes.
+# A newer experimental commit can replace queued work. Ignored manual runs use their own group.
 concurrency:
-  group: experimental
+  group: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/experimental' && format('experimental-ignored-{0}', github.run_id) || 'experimental' }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    # A push's CI run that finished (not one cancelled in the queue), from this repository. A manual
-    # run builds the branch tip, and waits for its CI to decide.
+    # Automatic runs follow a completed experimental push in this repository. Manual runs use the
+    # experimental branch tip and wait for that push's CI.
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' || (
-      github.event.workflow_run.event == 'push'
+      ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/experimental')
+      || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_branch == 'experimental'
       && github.event.workflow_run.conclusion != 'cancelled'
       && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-latest
@@ -77,6 +78,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       SHA: ${{ needs.prepare.outputs.sha }}
+      CI_RUN_ID: ${{ github.event.workflow_run.id }}
       CI_WAIT_MINUTES: ${{ github.event_name == 'workflow_run' && '2' || '60' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

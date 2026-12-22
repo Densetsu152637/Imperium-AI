@@ -21,6 +21,12 @@ fn made_spill_dir(config: &SessionConfig) -> Option<std::path::PathBuf> {
 }
 
 impl Session {
+    /// Whether this session can still use its creator's explicit permission envelope.
+    pub fn has_permission_envelope(&self) -> bool {
+        self.envelope_expiry
+            .is_some_and(|expiry| imperium_api::time::unix_ms() < expiry)
+    }
+
     /// Starts the session's root agent task. Must be called from within a Tokio runtime.
     pub fn spawn(config: SessionConfig) -> std::io::Result<Self> {
         Self::spawn_with(config, SessionOptions::default())
@@ -56,6 +62,25 @@ impl Session {
         let project_dir = config.workspace.root_display();
         let isolation = config.workspace.isolation_label();
         let workspace = config.workspace.clone();
+        let permission_envelope = options
+            .permission_envelope
+            .filter(|_| !config.resume)
+            .and_then(|envelope| {
+                crate::permission_envelope::BoundEnvelope::new(
+                    envelope,
+                    &workspace,
+                    options.permission_envelope_root.as_deref(),
+                )
+            });
+        let envelope_expiry = permission_envelope
+            .as_ref()
+            .map(|envelope| envelope.expires_at_ms());
+        let requests_before = if config.resume {
+            super::emitter::requests_before(&previous)
+        } else {
+            0
+        };
+        let replayed = previous.len();
         let history = History::default();
         history.lock().extend(previous);
         let controls = Arc::new(Controls::new(config.resume_policy.clone()));
@@ -89,9 +114,12 @@ impl Session {
                 inboxes: Arc::clone(&inboxes),
                 agents: Arc::clone(&agents),
                 slot: shared.clone(),
+                requests_before,
                 effort: effort.clone(),
                 bridge: Arc::clone(&bridge),
                 replay: options.replay,
+                report_inbox: options.report_inbox,
+                permission_envelope,
                 root_agent: options.root_agent,
                 tool_edits: options.tool_edits,
                 tool_watch: options.tool_watch,
@@ -111,12 +139,15 @@ impl Session {
             effort,
             project_dir,
             isolation,
+            envelope_expiry,
             workspace,
             controls,
             emitter,
             commands,
             events,
             history,
+            requests_before,
+            replayed,
             background,
             inboxes,
             agents,
@@ -306,12 +337,20 @@ impl Session {
 
     /// Stops all of the session's work: the root and every subagent halt at their next safe
     /// point (a tool call in flight finishes; a model request in flight is cancelled and sent
-    /// again on resume), holding no local-model slot, and queued messages wait. The stop is
-    /// journalled, so it survives a restart. Stopping a stopped session changes nothing.
+    /// again on resume), holding no local-model slot, and queued messages wait. A turn a Ratio
+    /// harness runs, the root's or a subagent's, has no safe point to go on from: it is
+    /// cancelled, with every call it has open, and reports so. The stop is journalled, so it
+    /// survives a restart. Stopping a stopped session changes nothing.
     pub fn stop(&self) {
-        self.stop_processes();
+        // Set before the commands end: an agent whose command was ended starts nothing more.
         if !self.controls.is_stopped() {
             self.emitter.emit(ROOT_AGENT, SessionEvent::WorkStopped {});
+        }
+        self.stop_processes();
+        // After the stop is set: a harness turn that registers from here on sees it and cancels
+        // itself (`Agent::run_ratio_turn`), so none slips between the two.
+        if let Some(shared) = self.shared.0.get() {
+            crate::ratio::cancel_runs(&shared.ratio_cancels);
         }
     }
 
@@ -334,7 +373,8 @@ impl Session {
     }
 
     /// Like [`Session::stop_processes`], with the kills finished when it returns (before the
-    /// session's scratch folder is deleted).
+    /// session's scratch folder is deleted), and for good: this run of the session starts no
+    /// command after it.
     pub fn stop_processes_now(&self) {
         self.workspace.processes().stop_all_now();
     }
@@ -684,6 +724,21 @@ impl Session {
             .0
             .get()
             .is_some_and(|shared| shared.broker.expired(request_id))
+    }
+
+    /// Whether the permission request or question `request_id` was asked before the session was
+    /// last rebuilt from its record (a daemon restart), and not since. What waits for an answer is
+    /// held in memory alone, a bridged call's and a stopped turn's request included, so nothing
+    /// waits for one to it. A request this run raised is never one of these, whatever its id.
+    pub fn asked_before_start(&self, request_id: u64) -> bool {
+        request_id <= self.requests_before
+            && !self.history.lock()[self.replayed..].iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SessionEvent::PermissionRequested { request_id: id, .. }
+                    | SessionEvent::QuestionsAsked { request_id: id, .. } if *id == request_id
+                )
+            })
     }
 
     /// Starts a tool call for an outside caller (the MCP bridge) and returns its id at once;

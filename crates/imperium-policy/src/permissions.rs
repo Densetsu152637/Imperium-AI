@@ -31,6 +31,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use imperium_api::glob::{exact, wide};
 use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 
 use crate::migrate::{Scope, convert_rules};
@@ -284,6 +285,8 @@ pub struct Permissions {
     repository: Arc<RuleSet>,
     opt_ins: OptIns,
     folders: Folders,
+    /// Set for a session that works in a copy of a folder ([`Self::with_paths_mirrored`]).
+    mirror: Option<Arc<Mirror>>,
     /// What a subagent's `git push` does (`permissions.subagent_push`), for the session.
     subagent_push: SubagentPush,
 }
@@ -298,11 +301,58 @@ impl PartialEq for Permissions {
             && self.repository == other.repository
             && self.opt_ins == other.opt_ins
             && self.folders == other.folders
+            && self.mirror == other.mirror
             && self.subagent_push == other.subagent_push
     }
 }
 
 impl Eq for Permissions {}
+
+/// A folder a session works on a copy of: what names the copy (`to`) also stands for the
+/// original (`from`) when deny and ask rules are matched.
+#[derive(Debug, PartialEq, Eq)]
+struct Mirror {
+    /// The original's spellings, normalised.
+    from: Vec<String>,
+    /// The copy's spellings, normalised.
+    to: Vec<String>,
+    /// The original as given and normalised, for command lines.
+    from_text: Vec<String>,
+    /// The copy as given and normalised, longest first, for command lines.
+    to_text: Vec<String>,
+}
+
+impl Mirror {
+    /// The paths of the original that the normalised `path` in the copy stands for.
+    fn original_paths(&self, path: &str) -> Vec<String> {
+        let Some(to) = self.to.iter().find(|to| path_under(path, to)) else {
+            return Vec::new();
+        };
+        // What follows the copy's folder, taken by segments: folding case can change lengths.
+        let rest = path
+            .match_indices('/')
+            .nth(to.matches('/').count())
+            .map_or("", |(at, _)| &path[at..]);
+        self.from
+            .iter()
+            .map(|from| format!("{from}{rest}"))
+            .collect()
+    }
+
+    /// `line` with the copy's folder written as the original's, one line per spelling; none
+    /// when it does not name the copy.
+    fn original_lines(&self, line: &str) -> Vec<String> {
+        self.to_text
+            .iter()
+            .filter(|to| line.contains(to.as_str()))
+            .flat_map(|to| {
+                self.from_text
+                    .iter()
+                    .map(move |from| line.replace(to.as_str(), from))
+            })
+            .collect()
+    }
+}
 
 /// One scope's rules, with the folder its `/` patterns are relative to.
 struct ScopeRules {
@@ -440,6 +490,38 @@ impl Permissions {
         }
     }
 
+    /// The same rules for a session that works in the copy `to` of the folder `from` (given
+    /// in each of its spellings): a deny or ask rule of any scope that matches a path or a
+    /// command of the original also matches the same one of the copy, whatever form the rule
+    /// takes and also after a saved change. Allow rules are not carried over (the copy gets no
+    /// more freedom than the original).
+    pub fn with_paths_mirrored(self, from: &[&str], to: &str) -> Self {
+        let trimmed = |path: &str| path.trim_end_matches(['/', '\\']).to_string();
+        let mut to_text = vec![trimmed(to)];
+        if let Some(real) = resolved_form(std::path::Path::new(to)) {
+            to_text.push(trimmed(&real.to_string_lossy()));
+        }
+        let to_paths: Vec<String> = to_text.iter().map(|path| normalise_path(path)).collect();
+        let mut from_text: Vec<String> = from.iter().map(|path| trimmed(path)).collect();
+        let from_paths: Vec<String> = from_text.iter().map(|path| normalise_path(path)).collect();
+        to_text.extend(to_paths.iter().cloned());
+        from_text.extend(from_paths.iter().cloned());
+        for list in [&mut to_text, &mut from_text] {
+            list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            list.dedup();
+        }
+        let mirror = Mirror {
+            from: from_paths,
+            to: to_paths,
+            from_text,
+            to_text,
+        };
+        Permissions {
+            mirror: Some(Arc::new(mirror)),
+            ..self
+        }
+    }
+
     /// The same rules, starting in `mode` (a handle of its own, not shared with `self`).
     pub fn with_mode(self, mode: PermissionMode) -> Self {
         Permissions {
@@ -523,7 +605,8 @@ impl Permissions {
         }
     }
 
-    /// Whether any scope's rules of `kind` match `call`.
+    /// Whether any scope's rules of `kind` match `call`; a deny or ask rule also when it
+    /// matches what `call` names in the original of a copy.
     fn any_matches(
         &self,
         scopes: &[ScopeRules],
@@ -531,11 +614,23 @@ impl Permissions {
         kind: RuleKind,
         call: &Call<'_>,
     ) -> bool {
-        scopes.iter().any(|scope| {
-            scope
-                .rules
-                .matches(kind, call, &self.context(cwd, &scope.anchor))
-        })
+        let matches = |call: &Call<'_>| {
+            scopes.iter().any(|scope| {
+                scope
+                    .rules
+                    .matches(kind, call, &self.context(cwd, &scope.anchor))
+            })
+        };
+        if matches(call) {
+            return true;
+        }
+        match (&self.mirror, call) {
+            (Some(mirror), Call::Path { tool, path }) if kind != RuleKind::Allow => mirror
+                .original_paths(path)
+                .iter()
+                .any(|path| matches(&Call::Path { tool: *tool, path })),
+            _ => false,
+        }
     }
 
     /// What the rules say about a call to `tool` on `target`; `None` when no rule matches.
@@ -609,6 +704,13 @@ impl Permissions {
         let analyses = [analyse(line, Dialect::Posix), analyse(line, Dialect::Cmd)];
         let read_only = self.read_only_verdict(scopes, cwd, line);
         let read_rule = read_only.and_then(|verdict| verdict.rule);
+        // In a copy, deny and ask rules also read the line as naming the original.
+        let originals: Vec<CommandAnalysis> = self
+            .mirror
+            .iter()
+            .flat_map(|mirror| mirror.original_lines(line))
+            .flat_map(|line| [analyse(&line, Dialect::Posix), analyse(&line, Dialect::Cmd)])
+            .collect();
         for (kind, action) in [
             (RuleKind::Deny, RuleAction::Deny),
             (RuleKind::Ask, RuleAction::Ask),
@@ -633,6 +735,7 @@ impl Permissions {
                 || redirected
                 || analyses
                     .iter()
+                    .chain(&originals)
                     .any(|analysis| self.any_matches(scopes, cwd, kind, &Call::Command(analysis)))
             {
                 return (Some(action), read_only);
@@ -1540,8 +1643,8 @@ pub fn safety_floor(kind: CallKind, target: &Target) -> bool {
                 || project_extension_file(absolute)
                 || in_protected_dir(absolute)
                 || FLOOR_PATHS.iter().any(|pattern| {
-                    path_matches(pattern, absolute, None)
-                        || (fold && path_matches(pattern, &absolute.to_lowercase(), None))
+                    path_matches(pattern, absolute, None, true)
+                        || (fold && path_matches(pattern, &absolute.to_lowercase(), None, true))
                 })
         }
         _ => false,
@@ -1602,7 +1705,7 @@ fn patternless(rule: &PermissionRule) -> bool {
 
 fn tool_matches(rule: &PermissionRule, tool: &str) -> bool {
     let wanted = rule.tool.trim();
-    wanted == "*" || glob(wanted, tool, false)
+    wanted == "*" || action_glob(rule.action)(wanted, tool, false)
 }
 
 fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
@@ -1616,7 +1719,7 @@ fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
         Target::Path { absolute, relative } => {
             aliases::rule_path_matches(rule, absolute, relative.as_deref())
         }
-        Target::Command(line) => prefix_matches(&rule.pattern, &command_words(line)),
+        Target::Command(line) => prefix_matches(rule, &command_words(line)),
         Target::Other => false,
     }
 }
@@ -1652,7 +1755,7 @@ fn evaluate_command(
             if risky && rule.action == RuleAction::Allow {
                 return false;
             }
-            prefix_matches(&rule.pattern, &words)
+            prefix_matches(rule, &words)
         }));
     }
     if decisions.contains(&Some(RuleAction::Deny)) {
@@ -1767,10 +1870,11 @@ fn program_name(word: &str) -> String {
     }
 }
 
-/// Whether `pattern`'s words start `words`. A pattern word may use `*` and `?`; a final `*`
-/// word matches the rest of the line, including nothing.
-fn prefix_matches(pattern: &str, words: &[String]) -> bool {
-    let wanted = command_words(pattern);
+/// Whether the words of `rule`'s pattern start `words`. A pattern word may use `*` and `?`; a
+/// final `*` word matches the rest of the line, including nothing. A deny or ask rule's words
+/// match widely, an allow rule's exactly.
+fn prefix_matches(rule: &PermissionRule, words: &[String]) -> bool {
+    let wanted = command_words(&rule.pattern);
     let wanted = match wanted.split_last() {
         Some((last, rest)) if last == "*" => rest,
         _ => wanted.as_slice(),
@@ -1778,10 +1882,11 @@ fn prefix_matches(pattern: &str, words: &[String]) -> bool {
     if wanted.len() > words.len() {
         return false;
     }
+    let matches = action_glob(rule.action);
     wanted
         .iter()
         .zip(words)
-        .all(|(want, word)| glob(want, word, false))
+        .all(|(want, word)| matches(want, word, false))
 }
 
 /// The home folder, for `~` in grants and patterns: `HOME`, else `USERPROFILE`, as text; a value
@@ -1817,17 +1922,17 @@ fn is_absolute_pattern(pattern: &str) -> bool {
 /// at any depth (`.env`, `*.pem`); an absolute pattern (or one starting with `~`) matches the
 /// absolute path; any other pattern matches the path relative to the working directory. `*` and
 /// `?` stay within one path segment, `**` crosses segments, and `dir/**` also matches `dir`.
-/// Matching ignores case on Windows. The pattern is compared as written; a rule's pattern goes
-/// through [`aliases::rule_path_matches`], which also compares its resolved spelling.
-fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
+/// `blocks` says whether the pattern blocks (matches widely) or permits (matches exactly), see
+/// [`rule_glob`]. The pattern is compared as written; a rule's pattern goes through
+/// [`aliases::rule_path_matches`], which also compares its resolved spelling.
+fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>, blocks: bool) -> bool {
     let pattern = expand_home(pattern).replace('\\', "/");
     let pattern = pattern.trim().trim_start_matches("./");
-    let fold = cfg!(windows);
     let try_match = |text: &str| {
-        glob(pattern, text, fold)
+        rule_glob(pattern, text, blocks)
             || pattern
                 .strip_suffix("/**")
-                .is_some_and(|dir| glob(dir, text, fold))
+                .is_some_and(|dir| rule_glob(dir, text, blocks))
     };
     if !pattern.contains('/') {
         let name = absolute.rsplit('/').next().unwrap_or(absolute);
@@ -1839,50 +1944,25 @@ fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
     relative.is_some_and(try_match)
 }
 
-/// Glob matching: `**` matches anything, `*` anything but `/`, `?` one character but `/`.
-pub fn glob(pattern: &str, text: &str, fold: bool) -> bool {
-    let normalize = |s: &str| -> Vec<char> {
-        if fold {
-            s.chars().flat_map(char::to_lowercase).collect()
-        } else {
-            s.chars().collect()
-        }
-    };
-    let pattern = normalize(pattern);
-    let text = normalize(text);
-    // matches[i][j]: pattern[i..] matches text[j..].
-    let (p, t) = (pattern.len(), text.len());
-    let mut matches = vec![vec![false; t + 1]; p + 1];
-    matches[p][t] = true;
-    for i in (0..p).rev() {
-        let double = pattern[i] == '*' && pattern.get(i + 1) == Some(&'*');
-        for j in (0..=t).rev() {
-            matches[i][j] = match pattern[i] {
-                '*' if double => {
-                    // `**` (and a following `/`, so `a/**/b` matches `a/b`) matches any run.
-                    let next = if pattern.get(i + 2) == Some(&'/') {
-                        i + 3
-                    } else {
-                        i + 2
-                    };
-                    matches[i + 2][j]
-                        || (next != i + 2 && matches[next][j])
-                        || (j < t && matches[i][j + 1])
-                }
-                '*' => {
-                    // The second star of a `**` is handled by the first.
-                    if i > 0 && pattern[i - 1] == '*' {
-                        matches[i + 1][j]
-                    } else {
-                        matches[i + 1][j] || (j < t && text[j] != '/' && matches[i][j + 1])
-                    }
-                }
-                '?' => j < t && text[j] != '/' && matches[i + 1][j + 1],
-                c => j < t && text[j] == c && matches[i + 1][j + 1],
-            };
-        }
+/// How the tool names and command words of a rule with `action` match: exactly in one that
+/// permits, widely in one that blocks. See [`imperium_api::glob`].
+pub(crate) fn action_glob(action: RuleAction) -> fn(&str, &str, bool) -> bool {
+    if action == RuleAction::Allow {
+        exact
+    } else {
+        wide
     }
-    matches[0][0]
+}
+
+/// One comparison of a path rule. A rule that blocks (deny, ask) matches widely and ignores case
+/// on Windows and macOS, whose disks usually do; one that permits (allow) matches exactly and
+/// ignores case on Windows only. See [`imperium_api::glob`].
+pub(crate) fn rule_glob(pattern: &str, text: &str, blocks: bool) -> bool {
+    if blocks {
+        wide(pattern, text, cfg!(any(windows, target_os = "macos")))
+    } else {
+        exact(pattern, text, cfg!(windows))
+    }
 }
 
 /// The rule "always allow" would add for a call: the program and its subcommand for a simple
@@ -2078,7 +2158,7 @@ pub fn over_broad_command(pattern: &str) -> Option<String> {
     let matches = |name: &str| {
         names.iter().any(|first| {
             if first.contains(['*', '?']) {
-                glob(first, name, true)
+                exact(first, name, true)
             } else {
                 first == name
             }
@@ -2103,7 +2183,7 @@ pub fn over_broad_command(pattern: &str) -> Option<String> {
         let runs = match second.as_deref() {
             None => subcommands.first(),
             Some(second) => subcommands.iter().find(|sub| {
-                second == **sub || (second.contains(['*', '?']) && glob(second, sub, true))
+                second == **sub || (second.contains(['*', '?']) && exact(second, sub, true))
             }),
         };
         if let Some(sub) = runs {
@@ -2510,6 +2590,88 @@ mod tests {
     use RuleAction::{Allow, Ask, Deny};
 
     #[test]
+    fn a_deny_on_an_original_path_covers_the_copy_but_an_allow_does_not_travel() {
+        let rules = Permissions::new(
+            SharedRules::new(vec![
+                rule("read_file", "/orig/secrets/**", Deny),
+                rule("read_file", "/orig/ask.txt", Ask),
+                rule("read_file", "/orig/open/**", Allow),
+                rule("read_file", "/elsewhere/x", Deny),
+                rule("read_file", "/orig-other/x", Deny),
+            ]),
+            SharedRules::default(),
+        )
+        .with_paths_mirrored(&["/orig"], "/copy");
+        let target = |p: &str| path(p, Some("rel"));
+        assert_eq!(
+            rules.evaluate("read_file", &target("/copy/secrets/key")),
+            Some(Deny)
+        );
+        assert_eq!(
+            rules.evaluate("read_file", &target("/copy/ask.txt")),
+            Some(Ask)
+        );
+        assert_eq!(rules.evaluate("read_file", &target("/copy/open/a")), None);
+        assert_eq!(rules.evaluate("read_file", &target("/copy/x")), None);
+        assert_eq!(rules.evaluate("read_file", &target("/copy-other/x")), None);
+        // The original's own rules stand.
+        assert_eq!(
+            rules.evaluate("read_file", &target("/orig/secrets/key")),
+            Some(Deny)
+        );
+    }
+
+    #[test]
+    fn every_scopes_deny_and_ask_rules_cover_the_copy() {
+        let lists = |allow: &[&str], ask: &[&str], deny: &[&str]| {
+            let owned = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let (rules, skipped) = parse_lists(&owned(allow), &owned(ask), &owned(deny));
+            assert_eq!(skipped, Vec::<String>::new());
+            rules
+        };
+        let user = SharedLists::new(lists(
+            &["Read(//home/u/project/open/**)"],
+            &["Read(~/project/ask/**)"],
+            &[
+                "Read(//home/u/project/private/**)",
+                "Read(~/project/tilde/**)",
+                "Read(//home/**/deep.txt)",
+                "Bash(/home/u/project/deploy.sh *)",
+            ],
+        ));
+        let rules = Permissions::new(SharedRules::default(), SharedRules::default())
+            .with_user_lists(user.clone())
+            .with_fixed_rules(vec![rule("read_file", "/home/u/project/fixed/**", Deny)])
+            .with_repository_rules(lists(
+                &[],
+                &["Read(~/project/repo-ask/**)"],
+                &["Read(//home/u/project/repo/**)"],
+            ))
+            .with_home("/home/u")
+            .with_paths_mirrored(&["/home/u/project"], "/copy");
+        let read = |p: &str| rules.evaluate("read_file", &path(p, Some("rel")));
+        for denied in ["private/a", "tilde/a", "x/deep.txt", "fixed/a", "repo/a"] {
+            assert_eq!(read(&format!("/copy/{denied}")), Some(Deny), "{denied}");
+        }
+        assert_eq!(
+            rules.evaluate("write_file", &path("/copy/private/a", Some("rel"))),
+            Some(Deny)
+        );
+        assert_eq!(read("/copy/ask/a"), Some(Ask));
+        assert_eq!(read("/copy/repo-ask/a"), Some(Ask));
+        assert_eq!(read("/copy/open/a"), None);
+        assert_eq!(read("/copy/plain"), None);
+        assert_eq!(read("/copy-other/private/a"), None);
+        assert_eq!(
+            rules.evaluate("run_command", &command("/copy/deploy.sh now")),
+            Some(Deny)
+        );
+        // A rule saved while the session runs covers the copy too.
+        user.set(lists(&[], &[], &["Read(//home/u/project/late/**)"]));
+        assert_eq!(read("/copy/late/a"), Some(Deny));
+    }
+
+    #[test]
     fn fixed_rules_add_to_the_users_rules_and_never_weaken_them() {
         let path = Target::Path {
             absolute: "/p/secret.txt".into(),
@@ -2556,17 +2718,39 @@ mod tests {
 
     #[test]
     fn globs_keep_single_stars_within_a_segment() {
-        assert!(glob("*.rs", "main.rs", false));
-        assert!(!glob("*.rs", "src/main.rs", false));
-        assert!(glob("src/**", "src/a/b.rs", false));
-        assert!(glob("src/**/*.rs", "src/main.rs", false));
-        assert!(glob("src/**/*.rs", "src/a/b/main.rs", false));
-        assert!(!glob("src/**/*.rs", "lib/main.rs", false));
-        assert!(glob("a?c", "abc", false));
-        assert!(!glob("a?c", "a/c", false));
-        assert!(glob("mcp__github__*", "mcp__github__get_issue", false));
-        assert!(glob("SRC/*.RS", "src/a.rs", true));
-        assert!(!glob("SRC/*.RS", "src/a.rs", false));
+        assert!(exact("*.rs", "main.rs", false));
+        assert!(!exact("*.rs", "src/main.rs", false));
+        assert!(exact("src/**", "src/a/b.rs", false));
+        assert!(exact("src/**/*.rs", "src/main.rs", false));
+        assert!(exact("src/**/*.rs", "src/a/b/main.rs", false));
+        assert!(!exact("src/**/*.rs", "lib/main.rs", false));
+        assert!(exact("a?c", "abc", false));
+        assert!(!exact("a?c", "a/c", false));
+        assert!(exact("mcp__github__*", "mcp__github__get_issue", false));
+        assert!(exact("SRC/*.RS", "src/a.rs", true));
+        assert!(!exact("SRC/*.RS", "src/a.rs", false));
+    }
+
+    #[test]
+    fn the_shipped_secret_patterns_cover_the_same_files_at_any_depth() {
+        let floored = |absolute: String| {
+            let target = Target::Path {
+                absolute,
+                relative: None,
+            };
+            safety_floor(CallKind::Edit, &target)
+        };
+        for pattern in FLOOR_PATHS {
+            // Names only: matched against the file name, so `**/` has no part in them.
+            assert!(!pattern.contains('/') && !pattern.contains("**"));
+            let name = pattern.replace('*', "x");
+            for folder in ["", "/work", "/work/a/b", "C:/work/a"] {
+                assert!(floored(format!("{folder}/{name}")), "{folder}/{name}");
+            }
+        }
+        for name in ["prod.env", "my.npmrc", "my-secrets.enc", "old-id_rsa"] {
+            assert!(!floored(format!("/work/a/{name}")), "{name}");
+        }
     }
 
     #[test]

@@ -20,9 +20,10 @@ other="0000000000000000000000000000000000000001"
 # The branch the check runs for (RATIO_PIN_BRANCH); `fresh` trees are in the release-tag form.
 BR=main
 export RATIO_EXPERIMENTAL_CONTAINS=1
-tagname="v0.7.0"
+# Use the locked crate version as the release tag in the synthetic tag fixture.
+tagname="$(awk -F '"' '$0 == "name = \"ratio-lang\"" { getline; print "v" $2; exit }' "$source_root/Cargo.lock")"
 
-# A tree with the files the check reads, as the repository has them (rev pins).
+# A tree with the files the check reads, in the rev form of the repository's pin.
 freshrev() {
   rm -rf "$work/t"
   mkdir -p "$work/t/harnesses/driver" "$work/t/crates/imperium-engine"
@@ -30,9 +31,12 @@ freshrev() {
   cp "$source_root/harnesses/RATIO_REV" "$work/t/harnesses/"
   cp "$source_root/harnesses/driver/Cargo.toml" "$work/t/harnesses/driver/"
   cp "$source_root/crates/imperium-engine/Cargo.toml" "$work/t/crates/imperium-engine/"
+  # If the checkout uses a tag, convert only Ratio entries to the rev form.
+  sed -i.bak -E "/^ratio-lang = /s/tag = \"v[0-9]+\.[0-9]+\.[0-9]+\"/rev = \"$rev\"/" "$work/t/crates/imperium-engine/Cargo.toml"
+  sed -i.bak -E "s|(git\+https://github\.com/Densetsu152637/Ratio)\?tag=v[0-9]+\.[0-9]+\.[0-9]+#|\1?rev=$rev#|" "$work/t/Cargo.lock"
 }
 
-# The same tree in the release-tag form: `tag = "v0.7.0"` and a lock from that tag.
+# The same tree in the release-tag form: `tag = "$tagname"` and a lock from that tag.
 fresh() {
   freshrev
   sed -i.bak -E "s/rev = \"$rev\"/tag = \"$tagname\"/" "$work/t/crates/imperium-engine/Cargo.toml"
@@ -73,7 +77,7 @@ sed -i.bak -E "s/rev = \"$rev\"/rev = \"$other\"/" "$engine"
 fails "a manifest rev that is not RATIO_REV, on experimental"
 freshrev
 BR=experimental
-sed -i.bak -E '0,/^ratio-lang = /s/rev = "([^"]+)"/tag = "v0.7.0", rev = "\1"/' "$engine"
+sed -i.bak -E '0,/^ratio-lang = /s/rev = "([^"]+)"/tag = "'"$tagname"'", rev = "\1"/' "$engine"
 fails "a tag beside the rev on experimental"
 freshrev
 BR=experimental
@@ -184,11 +188,7 @@ printf '\n[ patch."https://github.com/Densetsu152637/Ratio" ]\nratio-eval = { pa
 fails "a [ patch ] header with spaces"
 
 fresh
-awk -v rev="$rev" '
-  /^name = "ratio-syntax"$/ { print; skip = 1; next }
-  skip && /^source = / { skip = 0; next }
-  { print }
-' "$source_root/Cargo.lock" >"$work/t/Cargo.lock"
+sed -i.bak '/^name = "ratio-syntax"$/,+2 { /^source = /d; }' "$work/t/Cargo.lock"
 fails "a Ratio crate in the lock with no source"
 
 fresh

@@ -2,13 +2,13 @@
 
 Written 2026-12-20 (UX-JOURNEYS/map-1) from the code on `origin/experimental` at `89f6d003e`, under the Imperium Doctrine user-journeys skill rules: one journey per file, `docs/journeys/<area>/<id>-<slug>.md`, ids stable. These journeys describe the UI as it is now, so a navigator agent can walk the running app, judge each step against the expected result, and say whether the UI needs rework. None has been walked yet: every status below is "written, not walked".
 
-Counts: **71 journeys** (68 desktop-app journeys, 3 light CLI journeys), **241 daemon settings** (every row of the registry table `crates/imperium-config/src/registry/table.rs`), **40 app settings** (`apps/desktop/src/settings/settings.ts`), and every other configuration group mapped (CLI-03). Settings unmapped: **0**.
+Counts: **72 journeys** (68 desktop-app journeys, 4 CLI journeys), **243 daemon settings** (every row of the registry table `crates/imperium-config/src/registry/table.rs`), **40 app settings** (`apps/desktop/src/settings/settings.ts`), and every other configuration group mapped (CLI-03). Settings unmapped: **0**.
 
 ## How to walk
 
 ### Launch the app
 
-Pick the method that fits the journey. User-only settings, stated plainly: only the Tauri window (method A) can change them, because they go through the Tauri shell's own connection. Settings that only the user may change (198 of the 241 daemon keys, plus permissions, API, budgets, runtime installs, connectors, and plugin approvals) go through the Tauri shell's own connection, so they can only be walked in method A.
+Pick the method that fits the journey. User-only settings, stated plainly: only the Tauri window (method A) can change them, because they go through the Tauri shell's own connection. Settings that only the user may change (200 of the 243 daemon keys, plus permissions, API, budgets, runtime installs, connectors, and plugin approvals) go through the Tauri shell's own connection, so they can only be walked in method A.
 
 | Method | Commands | Use for | Limits |
 | --- | --- | --- | --- |
@@ -52,6 +52,7 @@ Keyboard only: every control reachable by Tab in reading order with a visible fo
 | [CLI-01](cli/CLI-01-install-first-run-and-update.md) | Install, first run, the daemon and updates (light pass) | desktop user who also opens a terminal now and then | install Imperium, confirm the app, the `imperium` command and the daemon work together, find the daemon endpoint, and update | CLI flows | written, not walked | - |
 | [CLI-02](cli/CLI-02-imperium-config-and-secrets.md) | `imperium config` and `imperium secret` (light pass) | user who edits settings from a terminal or scripts them | read where a setting comes from, set and unset it, review and undo what agents changed, and store secrets that settings refer to | CLI flows | written, not walked | - |
 | [CLI-03](cli/CLI-03-file-only-settings.md) | Settings that only the config file (or a dedicated screen or CLI command) edits (light pass) | advanced user maintaining `config | change the settings that `imperium config set` and the Settings rows do not offer, and confirm the daemon reports and honours them | CLI flows | written, not walked | - |
+| [CLI-04](cli/CLI-04-prepare-permission-envelope.md) | Prepare a permission envelope | local operator | review and approve a one-use permission envelope for a specific project directory | CLI flows | written, not walked | - |
 | [ENV-01](environments/ENV-01-create-and-edit-environment.md) | Create and edit an environment (name, colour, icon, pet, folders) | developer adding a project | create an environment for a project folder, personalise it, edit it later, and have unsaved edits protected | Environments | written, not walked | - |
 | [ENV-02](environments/ENV-02-runtime-and-worktree-overrides.md) | Runtime (this machine, Docker, WSL, SSH) and per-environment worktree settings | developer whose tools must run in a container | point an environment at a runtime, prove it is reachable, and set its worktree behaviour | Environments | written, not walked | - |
 | [ENV-03](environments/ENV-03-memory-working-folder-and-config-file.md) | Environment memory, working folder and the environment's configuration file | user curating what an environment's agents remember and how the project narrows settings | edit Memory.md, understand the working folder, and read which of the project's `.imperium/config.toml` lines are applied or refused | Environments | written, not walked | - |
@@ -105,7 +106,7 @@ Keyboard only: every control reachable by Tab in reading order with a visible fo
 | [SET-11](settings/SET-11-media-image-and-voice.md) | Media (image generation) and voice (transcription) | user generating images and dictating prompts | choose the image backend (OpenAI-style or ComfyUI) and its model/endpoint/workflow, and set push-to-talk transcription (hosted or local whisper) wi... | Daemon settings panes | written, not walked | - |
 | [SET-12](settings/SET-12-isolation.md) | Command isolation: tier, OS backend, container and network | security-minded user choosing how commands are sandboxed | choose the isolation tier (policy, os, container), the OS backend, container runtime/image and sandbox network | Daemon settings panes | written, not walked | - |
 | [SET-13](settings/SET-13-github-autofix-and-automerge.md) | GitHub: auto-fix, auto-merge and gh login | developer letting an agent fix failing CI on a pull request | enable auto-fix with its limits, set push and comment policy, allow auto-merge with a preferred method, and control which environments keep the use... | Daemon settings panes | written, not walked | - |
-| [SET-14](settings/SET-14-pets.md) | Pets (the Nursery) | user enjoying the Nursery pets | turn pets on, choose a pet, add pet folders, and tune sleep and fidget behaviour | Daemon settings panes | written, not walked | - |
+| [SET-14](settings/SET-14-pets.md) | Pets (the Nursery) | user enjoying the Nursery pets | turn pets on, choose a pet, add pet folders, tune sleep and fidget behaviour, and open a pet's session | Daemon settings panes | written, not walked | - |
 | [SET-15](settings/SET-15-sessions-resume-attachments-terminals.md) | Sessions: archiving, checkpoints, usage-limit resume, attachments and terminals | user tuning session housekeeping | set auto-archive, agent state keep, checkpoints, the default usage-limit behaviour, attachment limits and image description, and terminals | Daemon settings panes | written, not walked | - |
 | [SHL-01](shell/SHL-01-appearance-and-themes.md) | Appearance: themes, palettes, accent, transparency, scale, density and fonts | user personalising the look | change every Appearance setting, see each applied live, keep readable contrast, and make the window solid when needed | Shell: themes, notifications, keys, layout, daemon, updates | partly walked | b0ff5314 (changed steps only: method C fake daemon, plain-browser mode for WT-02, Chromium 1440x900 and 560x800, light and dark; UX-REWORK/shell-1) |
 | [SHL-02](shell/SHL-02-notifications-and-sounds.md) | Notifications, sounds and the window-title mark | user running long sessions in the background | be told about approvals, finished turns, failures, budgets, downloads, updates and agent suggestions the way they prefer | Shell: themes, notifications, keys, layout, daemon, updates | written, not walked | - |
@@ -125,9 +126,9 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ## Coverage
 
-### Daemon settings (registry): 241 keys, each mapped to one journey
+### Daemon settings (registry): 243 keys, each mapped to one journey
 
-Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 1, SET-05: 16, SET-06: 24, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
+Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
 | Daemon setting key | Settings pane | Journey |
 | --- | --- | --- |
@@ -250,6 +251,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `memory.session_search_scope` | Memory | SET-09 |
 | `memory.embedding_model` | Memory | SET-09 |
 | `policy.personality` | Personality | SET-04 |
+| `policy.voice_strength` | Personality | SET-04 |
 | `workflow.enabled` | Workflow | SET-10 |
 | `workflow.packs` | Workflow | SET-10 |
 | `workflow.default_pack` | Workflow | SET-10 |
@@ -429,7 +431,7 @@ Found while reading the code; none has been seen in the running app. Each says w
 
 | Id | Where | What looks wrong | Confirm by |
 | --- | --- | --- | --- |
-| S-01 | `apps/desktop/src/daemon/userCall.ts`, used by `SettingsWindow`, `PermissionsSection`, `ApiSection`, `BudgetsEditor`, `RuntimeCard`, connectors, plugins | `userCaller.call` calls the Tauri `invoke` directly, with no browser fallback, although the file's header says a browser preview makes these calls as ordinary ones (that is `callAsUser`, which only some screens use). In method B every user-only setting (198 of 241 keys), permission save, API change, budget save, runtime install and connector edit would fail with a bridge error. When attached to a non-local daemon the app also refuses them by design, with an unseen message | Change `Port`, a permission rule and a budget in method B and A; record the error text |
+| S-01 | `apps/desktop/src/daemon/userCall.ts`, used by `SettingsWindow`, `PermissionsSection`, `ApiSection`, `BudgetsEditor`, `RuntimeCard`, connectors, plugins | `userCaller.call` calls the Tauri `invoke` directly, with no browser fallback, although the file's header says a browser preview makes these calls as ordinary ones (that is `callAsUser`, which only some screens use). In method B every user-only setting (200 of 243 keys), permission save, API change, budget save, runtime install and connector edit would fail with a bridge error. When attached to a non-local daemon the app also refuses them by design, with an unseen message | Change `Port`, a permission rule and a budget in method B and A; record the error text |
 | S-02 | `ConfigRow`, `SettingsWindow.setConfigValue` | After a failed save the typed text stays in the field and the only cue is a danger notice at the top of the window, possibly scrolled out of view; the row does not revert | Enter an invalid path in a long pane and scroll |
 | S-03 | `panels/Composer.tsx` send button tooltip | The tooltip always says "(Enter)" even when Settings -> Chat "Send with" is Ctrl+Enter | Set Ctrl+Enter and hover Send |
 | S-04 | `panels/Composer.tsx` mic button | The microphone button is always drawn, even with no speech-to-text configured (`voice.transcription`), so first use ends in an error strip | Fresh install, click the mic |

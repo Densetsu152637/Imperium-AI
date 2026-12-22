@@ -156,15 +156,15 @@ async fn a_topic_choice_stops_and_restores_session_events() {
     tokio::spawn(async move { axum::serve(model_listener, app).await });
 
     let data = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
     let config =
         format!("[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{base_url}\"\n");
     let endpoint = start_daemon(daemon_with(&config, data.path())).await;
     let mut client = Client::connect(&endpoint, me()).await.unwrap();
+    // In Home, whose sessions are chats: only the user may name a mode, and this is loopback TCP.
     let session = client
         .call::<SessionCreate>(SessionCreateParams {
             environment_id: None,
-            project_dir: Some(project.path().to_string_lossy().into_owned()),
+            project_dir: None,
             model: None,
             ..SessionCreateParams::default()
         })
