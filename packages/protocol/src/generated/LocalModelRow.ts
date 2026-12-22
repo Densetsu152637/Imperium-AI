@@ -36,7 +36,13 @@ mmproj: string | null,
 /**
  * Why it cannot be used on this machine, when it cannot (such as vLLM models off Linux).
  */
-problem: string | null, architecture: string | null, quantization: string | null, parts: number, size_bytes: number, context_length: number | null, 
+problem: string | null, 
+/**
+ * Why the model reads as one whose refusals were removed (abliterated, uncensored), such as
+ * `the file name says "abliterated"`: it never decides auto-mode permissions unless the user
+ * allows it. Absent when nothing says so.
+ */
+refusals_removed?: string, architecture: string | null, quantization: string | null, parts: number, size_bytes: number, context_length: number | null, 
 /**
  * Memory needed with the model's KV pool and settings.
  */

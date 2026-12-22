@@ -36,6 +36,8 @@ pub(crate) struct Shared {
     pub auto_permissions: imperium_config::AutoPermissionSettings,
     /// How far the classifier has fallen back to asking, for its cooldown.
     pub auto_guard: Mutex<crate::agent::AutoGuard>,
+    /// What was said and asked about models whose refusals were removed.
+    pub flagged_models: crate::agent::FlaggedModels,
     /// The user's last typed requests, as they arrived (never what a turn's message carries
     /// besides them), for the auto-mode classifier. Empty when a session starts or resumes, and so
     /// after a conversation rewind, which continues in a new session (`fork_session`): requests

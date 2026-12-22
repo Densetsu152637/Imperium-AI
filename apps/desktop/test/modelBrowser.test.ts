@@ -577,3 +577,21 @@ test("a press outside the menu closes it; on the menu, its chevron or a Select's
   assert.equal(closesMenu(inSelectList, false, false), false);
   assert.equal(closesMenu(null, false, false), true);
 });
+
+test("a model whose refusals were removed says so, with the reason, on its card and in its details", () => {
+  const model = { author: "acme", downloads: 0, likes: 0, gated: false, tags: [], chat: true };
+  const [flagged, clean] = searchItems(
+    [
+      { ...model, repo: "acme/Qwen3.5-9B-GGUF", refusals_removed: 'a card tag says "uncensored"' },
+      { ...model, repo: "acme/Qwen4-35B-GGUF" },
+    ],
+    [],
+  );
+  assert.equal(flagged.refusalsRemoved, 'a card tag says "uncensored"');
+  assert.match(cardLabel(flagged), /refusals removed: a card tag says "uncensored"/);
+  assert.equal(clean.refusalsRemoved, null);
+  assert.doesNotMatch(cardLabel(clean), /refusals/);
+  const badge = (value: string) => new RegExp(`\\{${value} && \\(\\s*<Badge tone="warn" title=\\{refusalsRemovedTitle\\(${value}\\)\\}>\\s*refusals removed`);
+  assert.match(src("models/browser/ResultCard.tsx"), badge("item\\.refusalsRemoved"));
+  assert.match(src("models/browser/RepoTitle.tsx"), badge("refusalsRemoved"));
+});

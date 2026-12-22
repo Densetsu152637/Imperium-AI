@@ -312,6 +312,12 @@ pub struct HfModelSummary {
     pub parameters: Option<u64>,
     /// The repository ships a chat template or is tagged conversational: an instruct model.
     pub chat: bool,
+    /// Why the model reads as one whose refusals were removed (abliterated, uncensored), such as
+    /// `the repository name says "abliterated"`: it never decides auto-mode permissions unless the user
+    /// allows it. Absent when nothing says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refusals_removed: Option<String>,
 }
 
 /// `models.recommend`: models to download for this machine, best first: Hub search results
@@ -386,6 +392,12 @@ pub struct ModelRecommendation {
     pub known_publisher: bool,
     /// Why it was ranked where it is, in words.
     pub reason: String,
+    /// Why the model reads as one whose refusals were removed (abliterated, uncensored), such as
+    /// `the repository name says "abliterated"`: it never decides auto-mode permissions unless the user
+    /// allows it. Absent when nothing says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refusals_removed: Option<String>,
 }
 
 /// `models.remove`: deletes a model Imperium downloaded (recorded when its download finished),

@@ -9,7 +9,7 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Open the browser | Titlebar "Model browser" | Dialog "Model browser" with "Find a model": search box "Search models on Hugging Face", filters (aria "Filters": "Format", "Task", "Sort"); before searching a "Working out what fits..." line then recommended models for this machine (or "Nothing to recommend; search instead.") |
-| 2 | Search | Type "qwen3 8b gguf", Enter | Result cards with name, downloads, fit indicator; "No models match." when none |
+| 2 | Search | Type "qwen3 8b gguf", Enter | Result cards with name, downloads, fit indicator, and a "refusals removed" badge on a repository whose name or card tags say so (its tooltip says which); "No models match." when none |
 | 3 | Read a model | Open a card | Detail "Model details": title, the Memory of the chosen quantisation (aria "Memory of <name>", "Context length", "KV cache type" controls), "Model card" (uploader's text, with the note "Model card, written by the uploader and not checked by Imperium." and, if over 64 KiB, "The card is longer than 64 KiB; the rest is on the Hub.") |
 | 4 | Choose a quantisation | List "Quantizations" | Each option shows size and a fit verdict for this machine; picking one updates the memory estimate |
 | 5 | Download | Button "Download <name>, <size>" (aria) | Row becomes a progress group "Downloading <name>" with progress bar "<name> progress" and "Cancel download of <name>"; the Downloads tray (aria "Model downloads", heading "Downloads") shows it app-wide |
@@ -46,3 +46,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 AUTO-NOABLIT: steps 2 and 3: the "refusals removed" badge on the card and in the details. Not yet walked.

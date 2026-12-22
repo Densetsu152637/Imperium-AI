@@ -313,6 +313,23 @@ async fn model_cards_are_capped_and_a_missing_one_is_empty() {
     assert_eq!((card.text.as_str(), card.truncated), ("", false));
 }
 
+#[tokio::test]
+async fn card_tags_are_read_and_an_answer_without_them_is_an_error() {
+    use serde_json::json;
+    let tags = async |info: serde_json::Value| {
+        let mut fake = repo(&[]);
+        fake.info = info;
+        let (url, _) = serve(fake).await;
+        Hub::new(&url, None).tags("o/r").await
+    };
+    let read = tags(json!({"id": "o/r", "tags": ["gguf", "uncensored"]})).await;
+    assert_eq!(read.unwrap(), ["gguf", "uncensored"]);
+    assert!(tags(json!({"tags": []})).await.unwrap().is_empty());
+    for info in [json!({"id": "o/r"}), json!({"tags": null}), json!([])] {
+        assert!(tags(info.clone()).await.is_err(), "{info}");
+    }
+}
+
 /// A header with a large array of numbers (skipped by seeking) and a vocabulary (read)
 /// before the architecture's fields, followed by "weights".
 fn big_header() -> Vec<u8> {

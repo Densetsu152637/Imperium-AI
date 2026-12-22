@@ -2099,6 +2099,25 @@ fn tiny_gguf() -> Vec<u8> {
     bytes
 }
 
+/// [`tiny_gguf`] with one key: `general.name`, saying the model is uncensored.
+fn tiny_uncensored_gguf() -> Vec<u8> {
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend(1u64.to_le_bytes());
+    let text = |text: &str| {
+        let mut out = (text.len() as u64).to_le_bytes().to_vec();
+        out.extend(text.as_bytes());
+        out
+    };
+    let (key, value) = (text("general.name"), text("Tiny Uncensored"));
+    bytes.extend(key);
+    // A string.
+    bytes.extend(8u32.to_le_bytes());
+    bytes.extend(value);
+    bytes
+}
+
 /// A Hugging Face Hub with `acme/tiny-GGUF` (Q4_K_M, and a Q8_0 served slowly) and
 /// `acme/gated` (needs a token), a search and a model card that tries to give orders.
 async fn fake_hub() -> String {
@@ -2109,7 +2128,10 @@ async fn fake_hub() -> String {
     use sha2::Digest;
     let files: Arc<Vec<(String, Vec<u8>)>> = Arc::new(vec![
         ("tiny-Q4_K_M.gguf".into(), tiny_gguf()),
-        ("tiny-Q8_0.gguf".into(), [tiny_gguf(), vec![0; 64]].concat()),
+        (
+            "tiny-Q8_0.gguf".into(),
+            [tiny_uncensored_gguf(), vec![0; 64]].concat(),
+        ),
     ]);
     let listed = Arc::clone(&files);
     let tree = move |UrlPath((_, name, _)): UrlPath<(String, String, String)>,
@@ -2154,8 +2176,10 @@ async fn fake_hub() -> String {
              "pipeline_tag": "text-generation", "gguf": {"total": 1_000_000}}
         ]))
     };
+    let info = || async { axum::Json(json!({"tags": ["gguf", "conversational"]})) };
     let app = Router::new()
         .route("/api/models", get(search))
+        .route("/api/models/{owner}/{name}", get(info))
         .route("/api/models/{owner}/{name}/tree/{revision}", get(tree))
         .route("/{owner}/{name}/resolve/{revision}/{*path}", get(resolve));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2370,6 +2394,18 @@ async fn a_model_is_found_downloaded_and_removed_through_the_harness() {
         .cloned()
         .unwrap_or_else(|| panic!("{local}"));
     assert_eq!(row["repo"], "acme/tiny-GGUF");
+    // Flagged from its metadata, though its file name is clean; the other one is not.
+    assert!(row["refusals_removed"].is_null(), "{row}");
+    let flagged = local["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "tiny-Q8_0")
+        .unwrap_or_else(|| panic!("{local}"));
+    assert_eq!(
+        flagged["refusals_removed"],
+        "general.name says \"uncensored\""
+    );
     let models = harness.ok("list_models", json!({})).await;
     assert!(
         models["models"]

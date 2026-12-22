@@ -1,6 +1,9 @@
 // One result card of the model browser's list.
 
+import { Badge } from "@imperium/ui";
 import { Download, Heart, Lock, Star } from "lucide-react";
+
+import { refusalsRemovedTitle } from "../local/overview";
 
 import { cardFacts, type ListItem } from "./browserModel";
 
@@ -16,6 +19,11 @@ export function ResultCard({ item }: { item: ListItem }) {
       <span className="model-result-head" aria-hidden="true">
         <strong className="model-result-name">{item.name}</strong>
         {item.gated && <Lock className="model-result-lock" />}
+        {item.refusalsRemoved && (
+          <Badge tone="warn" title={refusalsRemovedTitle(item.refusalsRemoved)}>
+            refusals removed
+          </Badge>
+        )}
         {item.recommended && (
           <span className="model-result-marker">
             <Star /> Recommended

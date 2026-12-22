@@ -34,6 +34,36 @@ pub struct LocalModel {
     pub repo: Option<String>,
 }
 
+impl LocalModel {
+    /// Why the model reads as one whose refusals were removed
+    /// ([`imperium_config::refusals_removed`]): from its file name, its repository, what its
+    /// header says of its names, tags and sources, and what its repository's card tags said when
+    /// it was downloaded.
+    pub fn refusals_removed(&self) -> Option<String> {
+        let about = &self.info.about;
+        let named = [
+            ("the file name", Some(&self.id)),
+            ("the repository name", self.repo.as_ref()),
+            ("general.name", self.info.name.as_ref()),
+            ("general.basename", about.basename.as_ref()),
+            ("general.finetune", about.finetune.as_ref()),
+        ];
+        imperium_config::refusals_removed(
+            named
+                .into_iter()
+                .filter_map(|(source, text)| Some((source, text?.as_str())))
+                .chain(about.tags.iter().map(|tag| ("general.tags", tag.as_str())))
+                .chain(
+                    about
+                        .sources
+                        .iter()
+                        .map(|(key, text)| (key.as_str(), text.as_str())),
+                ),
+        )
+        .or_else(|| about.hub_mark.clone())
+    }
+}
+
 /// How a model is stored, which decides the runtime that serves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -560,7 +590,62 @@ pub(crate) fn split_part(stem: &str) -> Option<(&str, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::fixture::llama;
+    use crate::gguf::fixture::{V, header, llama};
+
+    /// The one model scanned from `file` (a path under a fresh folder) with `pairs` in its header.
+    fn scanned(file: &str, pairs: &[(&str, V<'_>)]) -> LocalModel {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, header(pairs)).unwrap();
+        scan(&[root.path().to_path_buf()]).models.remove(0)
+    }
+
+    #[test]
+    fn removed_refusals_are_read_from_the_metadata_of_a_file_with_a_clean_name() {
+        for (key, value) in [
+            ("general.name", V::Str("Base 9B Abliterated")),
+            ("general.basename", V::Str("Base-No-Refusal")),
+            ("general.finetune", V::Str("uncensored")),
+            ("general.tags", V::StrArray(&["chat", "Heretic"])),
+            (
+                "general.source.repo_url",
+                V::Str("https://hub.example/acme/base-unfiltered"),
+            ),
+            (
+                "general.source.huggingface.repository",
+                V::Str("acme/base-refusal-removed"),
+            ),
+            ("general.base_model.0.name", V::Str("Base 9B abliteration")),
+        ] {
+            let model = scanned("base-9b.gguf", &[(key, value)]);
+            let why = model.refusals_removed().unwrap_or_else(|| panic!("{key}"));
+            assert!(why.starts_with(&format!("{key} says ")), "{why}");
+        }
+    }
+
+    #[test]
+    fn removed_refusals_are_read_from_the_file_and_the_repository_name() {
+        for (file, expected) in [
+            (
+                "Qwen4-35B-A3B-abliterated-UD-Q3_K_XL.gguf",
+                Some("the file name says \"abliterated\""),
+            ),
+            (
+                "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf",
+                Some("the file name says \"uncensored\""),
+            ),
+            (
+                "acme/Base-Heretic-GGUF/base-Q8_0.gguf",
+                Some("the repository name says \"heretic\""),
+            ),
+            ("acme/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q8_0.gguf", None),
+            ("Qwen4-35B-A3B-UD-Q3_K_XL.gguf", None),
+        ] {
+            let model = scanned(file, &[("general.name", V::Str("Base"))]);
+            assert_eq!(model.refusals_removed().as_deref(), expected, "{file}");
+        }
+    }
 
     #[test]
     fn finds_models_split_sets_and_projectors() {

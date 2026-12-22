@@ -65,8 +65,9 @@ mod turn;
 
 use crate::runtime::{DEFAULT_WINDOW_TOKENS, currency_of, millis, token_usage};
 use crate::thinking::ThinkingAllowance;
-pub(crate) use auto::AutoGuard;
+pub use auto::FLAGGED_CLASSIFIER_REQUEST;
 use auto::{AutoGate, builtin_input, provider_input};
+pub(crate) use auto::{AutoGuard, FlaggedModels};
 use catalog::*;
 pub(crate) use catalog::{CALL_TOOL, TOOL_SEARCH, effective_call, first_sentence};
 #[cfg(test)]

@@ -62,6 +62,7 @@ mod tool_edits;
 pub mod turn_changes;
 mod turn_message;
 
+pub use agent::FLAGGED_CLASSIFIER_REQUEST;
 pub use agents::agents_dir;
 pub use branch::{BranchPlan, mark_turn, plan_branch, plan_branch_at_end, turns_path};
 pub use budget_gate::{BudgetGate, BudgetVerdict};
