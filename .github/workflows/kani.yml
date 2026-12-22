@@ -31,7 +31,7 @@ jobs:
     name: kani proofs
     runs-on: ubuntu-24.04
     # Every harness runs twice (its proof and its mutant), each run at most 5 minutes.
-    timeout-minutes: 110
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

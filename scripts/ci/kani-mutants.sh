@@ -23,13 +23,16 @@ failures=0
 # Harness | file | function | text in that function | the mutant's text
 harnesses=(
   "p1_nested_caret_is_an_unquoted_double_caret|forms.rs|nested_caret|if !quoted && |if "
-  "p3_alias_form_is_a_stream_or_a_short_name|forms.rs|short_name|(1..=6)|(2..=6)"
+  "p3_short_name_is_an_8_3_name|forms.rs|short_name|(1..=6)|(2..=6)"
+  "p3_alias_form_is_a_stream_or_a_short_name|forms.rs|alias_form|contains(\":$\")|contains(\"$:\")"
   "p3_a_revision_is_not_an_alias|forms.rs|alias_form|word.contains(['/', '\\\\']) && |"
+  "p4_a_normalised_path_is_folded|../rules/paths.rs|normalise_path_for|else if !absolute|else if absolute"
   "p4_a_path_let_through_is_in_the_folder|words.rs|below|rest.strip_prefix('/')|Some(rest)"
   "unquoted_wildcard_does_not_panic|forms.rs|unquoted_wildcard|chars.next();|chars.next().unwrap();"
   "brace_expansion_does_not_panic|forms.rs|brace_expansion|chars.next();|chars.next().unwrap();"
-  "unknown_variable_does_not_panic_for_sh|forms.rs|known_at|raw[start..]|raw[start + 3..]"
-  "unknown_variable_does_not_panic_for_cmd|forms.rs|cmd_variables|raw[open + 1..close]|raw[open + 2..close]"
+  "posix_variables_are_offsets_of_a_dollar|forms.rs|posix_variables|found.push(at)|found.push(at + 1)"
+  "known_at_does_not_panic_at_a_mark|forms.rs|known_at|raw[start..]|raw[start + 3..]"
+  "cmd_variables_are_offsets_of_the_mark|forms.rs|cmd_variables|raw[open + 1..close]|raw[open + 2..close]"
 )
 
 restore() {
