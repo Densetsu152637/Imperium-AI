@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use ::ratio::CancelToken;
 use ::ratio::frame::{
     Admission, Amounts, Ledgers, MIN_REPLY_TOKENS, ModelCall, NodeId, Reservation,
 };
@@ -51,8 +50,6 @@ pub(super) struct AskAgain {
     /// `agents.max_steps`; 0 is no cap.
     pub(super) max_steps: u32,
     pub(super) gate: Option<Arc<dyn BudgetGate>>,
-    /// The turn's cancellation. The call's own token fires only once the evaluation runs again.
-    pub(super) stopped: CancelToken,
     /// The calling frame's ledger.
     pub(super) ledgers: Ledgers,
     pub(super) node: NodeId,
@@ -68,10 +65,6 @@ impl AskAgain {
         if let Some(gate) = &self.gate
             && gate.check(&req.entry.spec) != BudgetVerdict::Go
         {
-            return None;
-        }
-        // Asking the budgets can take long enough for a stop to arrive.
-        if self.stopped.is_cancelled() {
             return None;
         }
         // Admitted as Ratio admitted the first: a call, its input and its whole reply.
@@ -626,19 +619,17 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
                 let used = charged.charge_attempt(&ended);
                 // The call was taken back meanwhile (the user's No, a stop): nothing more is
                 // asked of the model.
-                let taken_back = || cx.cancel.is_cancelled() || ask.stopped.is_cancelled();
-                let taken = (!taken_back()).then(|| ask.take(&req)).flatten();
-                if let Some(taken) = taken {
-                    second = Some(taken);
-                    add_usage(&mut spent, &used);
-                    *lock(&req.extras) = Extras::default();
-                    continue;
-                }
-                if taken_back() {
+                if cx.cancel.is_cancelled() {
                     break StreamItem::End(StreamEnd {
                         usage: used,
                         finish: Finish::Cancelled,
                     });
+                }
+                if let Some(taken) = ask.take(&req) {
+                    second = Some(taken);
+                    add_usage(&mut spent, &used);
+                    *lock(&req.extras) = Extras::default();
+                    continue;
                 }
             }
             (req.entry.calls.emit)(SessionEvent::Notice {

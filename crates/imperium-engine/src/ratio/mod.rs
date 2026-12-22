@@ -213,9 +213,6 @@ pub struct HostConfig {
     pub(crate) aid_state: String,
     /// The messages waiting for later turns (`session.queued`).
     pub(crate) queued: Option<Arc<crate::queue::Inbox>>,
-    /// The token the turn's evaluation runs under, so a host call can see a stop that the
-    /// evaluation, busy polling that very call, has not passed on to the call yet.
-    pub(crate) cancel: ::ratio::CancelToken,
 }
 
 /// What `session.info` answers about the session the harness runs in.
@@ -273,7 +270,6 @@ impl HostConfig {
             checkpoints: None,
             aid_state: String::new(),
             queued: None,
-            cancel: ::ratio::CancelToken::new(),
         }
     }
 }
@@ -309,8 +305,6 @@ pub struct RatioHost {
     answered: AtomicBool,
     /// This turn's `model.chat` requests.
     requests: Arc<call::TurnRequests>,
-    /// [`HostConfig::cancel`].
-    cancel: ::ratio::CancelToken,
     text: Option<Arc<dyn TextSink>>,
     observer: Option<Arc<dyn Observer>>,
     safe_points: Option<Arc<dyn SafePoints>>,
@@ -480,7 +474,6 @@ impl RatioHost {
             turn_appended: Mutex::new(false),
             answered: AtomicBool::new(false),
             requests: Arc::default(),
-            cancel: config.cancel,
             text: config.text,
             observer: config.observer,
             safe_points: config.safe_points,

@@ -365,7 +365,6 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.models = models;
     config.aliases = aliases;
     config.gate = side.gate.clone();
-    config.cancel = side.cancel.clone();
     config.usage = Some(spent.clone() as Arc<dyn UsageSink>);
     config.headless = harness.headless;
     config.harness_settings = harness.settings.clone();
