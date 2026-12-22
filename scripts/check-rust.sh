@@ -102,6 +102,11 @@ for package in imperium-core imperium-cli imperium-desktop; do
     echo "$package enables imperium-web's test-support feature in a normal build." >&2
     exit 1
   fi
+  # Nor the daemon's own test hooks, one of which lets an evaluation client act as the user.
+  if grep -F 'imperium-core feature "testing"' <<<"$tree"; then
+    echo "$package enables imperium-core's testing feature in a normal build." >&2
+    exit 1
+  fi
 done
 # Positive controls: with dev edges the features are listed, so the greps above match the real
 # format.
@@ -113,6 +118,10 @@ grep -qF 'imperium-github feature "test-host"' <<<"$tree" || {
 tree="$(cargo tree --locked -p imperium-core --edges all,features)"
 grep -qF 'imperium-web feature "test-support"' <<<"$tree" || {
   echo "cargo tree no longer lists imperium-web's test-support feature; fix the leak check." >&2
+  exit 1
+}
+grep -qF 'imperium-core feature "testing"' <<<"$tree" || {
+  echo "cargo tree no longer lists imperium-core's testing feature; fix the leak check." >&2
   exit 1
 }
 cargo clippy --workspace --all-targets --locked -- -D warnings
