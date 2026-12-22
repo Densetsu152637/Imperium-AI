@@ -265,6 +265,7 @@ test.describe("panel empty states at 1440x900", () => {
       ["Models", "Add one in Settings → Models"],
       ["Usage", "No budgets yet. Add them in Settings → Budgets."],
       ["Worktrees", "Git worktrees of your environments appear here."],
+      ["Review", "the harness has no repository."],
     ];
     for (const [name, hint] of hints) {
       const text = panel(page, name).getByText(hint);
@@ -276,6 +277,18 @@ test.describe("panel empty states at 1440x900", () => {
       });
       expect(inside, `${name}: "${hint}" is clipped`).toBe(true);
     }
+  });
+
+  test("a compact empty state adds no side padding to its panel's, so its line has the body's whole width to wrap in", async ({ page }) => {
+    await openApp(page);
+    const widths = await panel(page, "Agents")
+      .getByText("Subagents appear here when the agent delegates work.")
+      .evaluate((element) => {
+        const body = element.closest(".panel-body")!;
+        const style = getComputedStyle(body);
+        return { line: element.closest(".empty-state")!.getBoundingClientRect().width, body: body.clientWidth - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight) };
+      });
+    expect(Math.abs(widths.line - widths.body)).toBeLessThanOrEqual(1);
   });
 });
 
@@ -511,5 +524,72 @@ test.describe("the rail's rows (UIX/3)", () => {
     await page.keyboard.press("Shift+Tab");
     await expect(row).toBeFocused();
     await expect(lines.first()).toHaveText("Fix the parser");
+  });
+
+  test("in a narrow rail a session's row gives the time's place to its title, and the tooltip says the time", async ({ page, daemon }) => {
+    daemon.sessions = [fakeSession("s1", "Fix the parser"), fakeSession("s2", "Write the changelog")];
+    await page.setViewportSize({ width: 860, height: 900 });
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    const row = projects.locator("button.session-row-main").filter({ hasText: "Fix the parser" });
+    await expect(row.locator(".session-ago")).toBeHidden();
+    // The title is whole, not three letters and an ellipsis.
+    const name = await row.locator(".name").evaluate((element) => ({ shown: element.clientWidth, needed: element.scrollWidth }));
+    expect(name.needed, "the title is cut").toBeLessThanOrEqual(name.shown);
+    // The ⋯ menu still sits beside the title, never over it.
+    const more = projects.getByRole("button", { name: "More for Fix the parser" });
+    expect((await edges(row.locator(".name"))).right).toBeLessThanOrEqual((await edges(more)).left + 0.5);
+    await row.hover();
+    await expect(page.getByRole("tooltip").locator(".tooltip-line").last()).toHaveText(/^Last active: \S/);
+
+    // Wide again, the row draws the time.
+    await page.mouse.move(700, 450);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(row.locator(".session-ago")).toBeVisible();
+  });
+});
+
+test.describe("the session panel's hidden header (UIX/3)", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, store: { layout: DEFAULT_LAYOUT } });
+
+  test("Tab from the focus home lands on the panel's ⋯ menu, which shows while it holds focus or is open", async ({ page }) => {
+    await openApp(page);
+    const session = panel(page, "Session");
+    const header = session.locator("> .panel-header");
+    const more = session.getByRole("button", { name: "Session options", exact: true }).first();
+    /** Whether the button is drawn where a user can see it: a control's size, unclipped, and on top at its centre. */
+    const seen = () =>
+      more.evaluate((button) => {
+        const box = button.getBoundingClientRect();
+        const clip = getComputedStyle(button.closest(".panel-header")!).clipPath;
+        const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return box.width >= 24 && box.height >= 24 && clip === "none" && !!top && button.contains(top);
+      });
+    expect(await seen(), "at rest the header is hidden").toBe(false);
+
+    // Settings opened from the page and closed again: focus is on the focus home, the session pane.
+    await page.keyboard.press("Control+,");
+    await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("[data-focus-home]")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(more).toBeFocused();
+    // Polled: while the closing dialog still fades out, its picture is what lies on top.
+    await expect.poll(seen, "the focused ⋯ menu is not drawn").toBe(true);
+    // The bar lies inside the session's pane.
+    const [bar, pane] = [await edges(header), await edges(session)];
+    expect(bar.left).toBeGreaterThanOrEqual(pane.left);
+    expect(bar.right).toBeLessThanOrEqual(pane.right);
+    expect(bar.top).toBeGreaterThanOrEqual(pane.top);
+
+    // Open, focus is in the menu and the bar stays; closed and left, it hides again.
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await expect.poll(seen).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(more).not.toBeFocused();
+    await expect.poll(seen).toBe(false);
   });
 });

@@ -1,7 +1,8 @@
 // One session row of the Projects panel: the session's title (renamed in place), its status, its age, and
 // its ⋯ menu. The rest (place, model and cost, worktrees) is in the row's tooltip, on hover and on
-// keyboard focus. What the row says and offers is worked out by the pure helpers below; the panel
-// (NavigationPanels.tsx) owns which row is selected or being renamed.
+// keyboard focus, and so is the age, which a narrow panel's row leaves out. What the row says and
+// offers is worked out by the pure helpers below; the panel (NavigationPanels.tsx) owns which row
+// is selected or being renamed.
 
 import { Archive, ArchiveRestore, Download, Pencil, Pin, PinOff, Trash } from "lucide-react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
@@ -39,8 +40,19 @@ const nameOf = (session: SessionState, env: EnvironmentInfo | null): Named => {
   return { place, persistent, title: persistent ? agentTitle(place, agentOfSession(env, session.summary.session_id)) : sessionTitle(session) };
 };
 
-/** Everything but the time, one fact to a line, for the row's tooltip. `titleOf` names the session a branch came from. */
-const hoverLines = (session: SessionState, { title, place, persistent }: Named, titleOf: (sessionId: string) => string | null): string[] =>
+/** The row's time in words, for its tooltip: a narrow panel's row does not draw it. Null when `at` is not a time. */
+export const agoLine = (at: number | null | undefined, archived: boolean, now = Date.now()): string | null => {
+  const ago = formatAgo(at, now);
+  return ago ? `${archived ? "Archived" : "Last active"}: ${ago}` : null;
+};
+
+/** One fact to a line, for the row's tooltip: the title first, the time last. `titleOf` names the session a branch came from. */
+const hoverLines = (
+  session: SessionState,
+  { title, place, persistent }: Named,
+  at: number | null | undefined,
+  titleOf: (sessionId: string) => string | null,
+): string[] =>
   [
     title,
     statusText(session),
@@ -50,6 +62,7 @@ const hoverLines = (session: SessionState, { title, place, persistent }: Named, 
     session.summary.started_by ? startedByNote(session.summary.started_by) : null,
     branchNote(session.summary, titleOf),
     ...(session.summary.worktrees ?? []).map((tree) => `Worktree ${tree.path} (${tree.branch})`),
+    agoLine(at, !!session.summary.archived),
   ].filter((line): line is string => !!line);
 
 /** The row's tooltip: each line on its own, long paths wrapping. */
@@ -153,7 +166,7 @@ export function SessionRow({
             onBlur={(event) => finishRename(event.currentTarget)}
           />
         ) : (
-          <Tooltip text={hoverText(hoverLines(session, named, titleOf))}>
+          <Tooltip text={hoverText(hoverLines(session, named, at, titleOf))}>
             <button
               className={`row-main nav-row-main session-row-main${selected ? " selected" : ""}`}
               aria-current={selected ? "true" : undefined}

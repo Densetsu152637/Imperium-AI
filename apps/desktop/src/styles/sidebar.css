@@ -448,9 +448,11 @@ button.select.sessions-sort {
   flex: none;
 }
 
-/* Narrow panels: session rows drop the project/model line, the limits stack. */
+/* Narrow panels: session rows drop the project/model line, the limits stack. A session's row
+   gives the time's place to its title; the time stays in the row's tooltip (SessionRow.tsx). */
 @container (max-width: 16rem) {
-  .list .row-meta .detail {
+  .list .row-meta .detail,
+  .session-row-main > .session-ago {
     display: none;
   }
 }

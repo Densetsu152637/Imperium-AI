@@ -329,3 +329,22 @@ button.icon-only.panel-tool .lucide {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+/* That hidden header holds a Tab stop, the panel's ⋯ menu. While a control in it holds focus or
+   has its menu open, the header shows as a small raised bar over the pane's top corner, so focus
+   is never on something unseen (docs/22, Accessibility: focus is visible). */
+.panel[data-panel="session"] > .panel-header:focus-within,
+.panel[data-panel="session"] > .panel-header:has(.panel-menu-button.open) {
+  top: var(--sp-2);
+  right: var(--sp-2);
+  z-index: var(--z-sticky);
+  gap: var(--sp-2);
+  width: auto;
+  height: var(--panel-header-h);
+  padding: 0 var(--sp-2) 0 var(--sp-3);
+  overflow: visible;
+  clip-path: none;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+}

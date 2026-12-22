@@ -53,3 +53,4 @@ What changed
 - UX-PROJECTS: sessions are listed under their project in one Projects panel; search covers every session.
 - 2026-12-22 UIX/3: step 1: the selected row is wash, bar and weight, and a project's folders are in a tooltip (no native title); step 2: the row's "More for" button is visible at rest and no longer takes the place of the time, the pin mark or the count.
 - 2026-12-22 UIX/3/fix-r1: step 1: a session row's details (status, place, model and cost, worktrees) are in the shared tooltip, reached by keyboard focus too, not a native title.
+- 2026-12-22 UIX/3/walk-fix-r1: step 1: in a rail narrower than 16 rem a session's row drops its time and gives the room to the title (at 860 px the titles read "Wri…"); the time is the tooltip's last line ("Last active: …"). Walked at 860 px in chromium.
