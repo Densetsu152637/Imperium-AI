@@ -107,7 +107,7 @@ import user:emperor {
   new_gate, gate_after, gate_unreviewed, improves_now, after_improvement, open_findings,
   progress_due, change_of, diff_review_due, diff_sends_back, exhausted, out_of_rounds,
   changes_unseen, diff_cut, diff_window, risk_lines, with_risks, MAX_DIFF_CHARS, whole_upto, finish,
-  parse_changes, pending_files, all_risks, MAX_LISTED, ChangeSet, FileChange, small_change
+  parse_changes, pending_files, all_risks, MAX_LISTED, ChangeSet, FileChange, small_change, narrows
 }
 
 const PLAN_JSON = r"""
@@ -726,14 +726,17 @@ pub fn improve_unconverged() -> Untrusted<Str> {
 
 fn edits_of(n: Int, lines: Int) -> Untrusted<Str> {
   let body = text.repeat("+x\n", lines)
-  text.join(["File: f{i}.txt (written in full)\n@@ -0,0 +1 @@\n{body}" for i in list.range(0, n)], "\n")
+  text.join(["File: f{i}.txt (edited)\n@@ -0,0 +1 @@\n{body}" for i in list.range(0, n)], "\n")
 }
 
 /// Which changes are small, without a model: each case's result, in order.
 pub fn small_cases() -> [Bool] {
   let edit = change_of(edit_call(FIRST_EDIT)).unwrap_or("")
   let same_file = text.join(["File: a.txt (edited)\n-x{i}\n+y{i}" for i in list.range(0, 5)], "\n")
-  let listed: ToolCall = { id: "c1", name: "write_file", arguments: json.encode({ path: "a.md", content: "File: b\nFile: c\nFile: d\nFile: e" }) }
+  let listed: ToolCall = { id: "c1", name: "edit_file", arguments: json.encode({ path: "a.md", old_string: "a", new_string: "File: b\nFile: c\nFile: d\nFile: e" }) }
+  let written: ToolCall = { id: "c1", name: "write_file", arguments: json.encode({ path: "a.md", content: "one line" }) }
+  let undecoded = edit_call(r"""{"path": "a.md", "old": "a", "new": "b"}""")
+  let guarded = [".github/workflows/ci.yml", "src/auth/check.rs", "Permissions.kt", ".claude/x.md", "hooks/pre.py", "a\\.env", "../a.md", "Cargo.toml"]
   [
     small_change(edit),
     small_change(edits_of(3, 50)),
@@ -742,6 +745,13 @@ pub fn small_cases() -> [Bool] {
     small_change(same_file),
     small_change(change_of(listed).unwrap_or("")),
     not small_change(diff_window([edit, text.repeat("A", MAX_DIFF_CHARS)])),
+    not small_change(change_of(written).unwrap_or("")),
+    not small_change(change_of(undecoded).unwrap_or("")),
+    not small_change(change_of(edit_call(SECOND_EDIT)).unwrap_or("")),
+    not list.any(guarded, |p| small_change("File: {p} (edited)\n-a\n+b")),
+    not small_change("File: a.md\nb (edited)\n-a\n+b"),
+    not small_change(text.join([edit, change_of(written).unwrap_or("")], "\n")),
+    narrows(edit, true) and not narrows(edit, false),
   ]
 }
 

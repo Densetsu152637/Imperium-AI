@@ -229,6 +229,13 @@ fn a_change_is_small_by_its_files_and_changed_lines() {
         "a file edited five times is one file",
         "text inside a file cannot pass for a file line",
         "a change cut to fit the review is not small",
+        "a file written in full is not",
+        "an edit whose arguments did not decode is not",
+        "an edit of every occurrence is not",
+        "no edit of a sensitive path is",
+        "a path that breaks the file line is not",
+        "one large part makes the whole change large",
+        "only a local model's review is narrowed",
     ];
     let ran = cases("small_cases", &names);
     assert!(ran.systems.is_empty(), "the size is read without a model call");

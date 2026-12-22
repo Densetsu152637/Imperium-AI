@@ -1967,6 +1967,8 @@ model's own call id.
   no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
   names as text, `effort` is none, and `context.pending` reports nothing pending (steering that
   arrives while the model writes its last reply joins at the next turn's first safe point).
+  `model.resolve` says what a model of the session is (its id, window, whether it reasons and whether
+  it runs on this machine) without loading it, with `location` as text and no tier.
 - **Not yet.** The typed tool built-ins (`tools.read_file`, `tools.run_command` and the rest)
   answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
   by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it
