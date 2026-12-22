@@ -968,3 +968,40 @@ fn a_tool_call_cut_in_its_arguments_is_made_again_with_the_whole_context() {
     assert_eq!(caps, [Some(4_000), None]);
     assert!(runtime_.acquired.lock().unwrap()[1].1.uncapped);
 }
+
+#[test]
+fn a_resend_after_a_cut_tool_call_has_a_cap_again() {
+    let rt = runtime();
+    let (runtime_, client, host, _, _) = thinking_host(
+        &rt,
+        Some(5),
+        [
+            Step::Call("Writing it.", r#"{"path":"a.txt","content":"ab"#, "length"),
+            Step::Think("hm ", 50, None),
+        ],
+    );
+    let (deltas, end) = drain(&mut call(&host, admitted()));
+    assert_eq!(deltas, ["Writing it.", "ok"], "the program gets the rest");
+    assert!(matches!(end, StreamItem::End(_)), "{end:?}");
+    let seen = client.seen.lock().unwrap();
+    let caps: Vec<_> = seen.iter().map(|s| s.max_tokens).collect();
+    assert_eq!(caps, [Some(4_000), None, Some(4_000)]);
+    let acquired = runtime_.acquired.lock().unwrap();
+    let uncapped: Vec<_> = acquired.iter().map(|a| a.1.uncapped).collect();
+    assert_eq!(uncapped, [false, true, false]);
+}
+
+#[test]
+fn a_tool_call_cut_before_its_arguments_is_made_again() {
+    let rt = runtime();
+    let (_, client, host, _, _) = thinking_host(
+        &rt,
+        Some(50),
+        [
+            Step::Call("Writing it.", "", "length"),
+            Step::Call("Writing it.", r#"{"path":"a.txt"}"#, "tool_calls"),
+        ],
+    );
+    drain(&mut call(&host, admitted()));
+    assert_eq!(client.asked.lock().unwrap().len(), 2);
+}

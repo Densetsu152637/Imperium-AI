@@ -5,6 +5,10 @@ use imperium_api::Effort;
 use imperium_models::ReasoningStyle;
 
 use super::*;
+use crate::thinking::ThinkingAllowance;
+
+/// The effort of the agent whose turn a program runs, read at each call.
+pub(crate) type EffortNow = Arc<dyn Fn() -> Effort + Send + Sync>;
 
 /// How one model call may think.
 #[derive(Debug, Clone, Copy, Default)]
@@ -13,8 +17,8 @@ pub(super) struct Thinking {
     pub(super) effort: Option<Effort>,
     /// A local model answers without thinking first.
     pub(super) off: bool,
-    /// The most tokens a local model may think; `None` is no limit.
-    pub(super) allowance: Option<u32>,
+    /// The most a local model may think; `None` is no limit.
+    pub(super) allowance: Option<ThinkingAllowance>,
 }
 
 /// What a program set.
@@ -25,10 +29,11 @@ enum Asked {
 }
 
 impl RatioHost {
-    /// The thinking of a call to `entry`: the call's own `opts`, else the frame's settings. `cap`
-    /// is the program's hard cap (`thinking.budget_tokens`, 0 is no thinking); a local call may
-    /// think up to the lower of it and the user's allowance. An effort the model or its endpoint
-    /// cannot take is left out, with a notice.
+    /// The thinking of a call to `entry`: the call's own `opts`, else the frame's settings, else
+    /// for a local model the effort of the agent now. `cap` is the program's hard cap
+    /// (`thinking.budget_tokens`, 0 is no thinking); a local call may think up to the lower of it
+    /// and what its effort allows. An effort the model or its endpoint cannot take is left out,
+    /// with a notice.
     pub(super) fn thinking_for(
         &self,
         frame: &FrameCtx,
@@ -53,7 +58,9 @@ impl RatioHost {
         let effort = match asked {
             Some(Asked::Off) => takes.then_some(Effort::Low),
             Some(Asked::At(effort)) => takes.then_some(effort),
-            None => None,
+            None => (takes && entry.model.local)
+                .then(|| self.effort.as_ref().map(|now| now()))
+                .flatten(),
         };
         // Off is met by a model that does not think, and by Anthropic's, which think only when
         // asked to.
@@ -79,15 +86,21 @@ impl RatioHost {
         let cap = cap
             .filter(|cap| *cap > 0)
             .map(|cap| u32::try_from(cap).unwrap_or(u32::MAX));
-        let allowance = entry.calls.runtime.thinking_allowance(&entry.model);
+        let runtime = &entry.calls.runtime;
+        // In force also for a model not known to reason, should it think all the same.
+        let in_force = match asked {
+            Some(Asked::At(effort)) => effort,
+            _ => self.effort.as_ref().map(|now| now()).unwrap_or_default(),
+        };
         Thinking {
             effort,
-            // `low` turns a local model's thinking off, as it does in the native loop.
-            off: matches!(asked, Some(Asked::Off | Asked::At(Effort::Low))),
-            allowance: match (cap, allowance) {
-                (Some(cap), Some(allowance)) => Some(cap.min(allowance)),
-                (cap, allowance) => cap.or(allowance),
-            },
+            off: asked == Some(Asked::Off),
+            allowance: ThinkingAllowance::new(
+                in_force,
+                runtime.thinking_allowance(&entry.model),
+                cap,
+                runtime.reply_cap(&entry.model),
+            ),
         }
     }
 

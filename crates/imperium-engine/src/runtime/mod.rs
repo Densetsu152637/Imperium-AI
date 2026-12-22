@@ -44,6 +44,8 @@ pub(crate) struct CallSpec<'a> {
     /// Reserve the whole context and send no `max_tokens`: the retry of a reply that a
     /// reservation cut short.
     pub uncapped: bool,
+    /// Tokens to reserve beyond the model's reply cap, for a call that may think for long.
+    pub extra_reply: u32,
     /// Where the call ranks in a local model's queue.
     pub priority: Priority,
     /// The agent id events about the call carry.
@@ -334,8 +336,8 @@ impl ModelRuntime {
         self.local_for(model)?.reply_cap(&model.model)
     }
 
-    /// The most tokens a local `model` may think in one call; `None` for an endpoint and when
-    /// thinking is not limited.
+    /// The most tokens a local `model` may think in one call at medium effort; `None` for an
+    /// endpoint and when thinking is not limited.
     pub(crate) fn thinking_allowance(&self, model: &ResolvedModel) -> Option<u32> {
         self.local_for(model)?.thinking_allowance(&model.model)
     }

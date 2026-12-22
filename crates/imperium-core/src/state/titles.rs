@@ -246,6 +246,7 @@ async fn generate(
                         priority: Priority::Background,
                         prompt_tokens: Some(512),
                         uncapped: false,
+                        extra_reply: 0,
                     },
                 )
                 .await;

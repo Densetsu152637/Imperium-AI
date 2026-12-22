@@ -44,19 +44,29 @@ pub(super) struct CallState {
 
 /// Whether the request's cap is the model's own reply limit, which Ratio fills in when the
 /// program sets none (or a higher one): being cut there is for Imperium to make good.
-fn at_reply_limit(req: &StreamRequest) -> bool {
+pub(super) fn at_reply_limit(req: &StreamRequest) -> bool {
     !req.own_cap && req.max_tokens.is_some() && req.max_tokens == req.entry.card.max_output
 }
 
-/// Whether a tool call was cut in the middle of its arguments.
+/// Whether a reply that was cut holds a tool call cut in its arguments, or before them: with none
+/// yet it would run as a call with no arguments.
 fn broken_call(reply: &Completion) -> bool {
-    reply.tool_calls.iter().any(|call| {
-        let arguments = call.function.arguments.trim();
-        !arguments.is_empty() && serde_json::from_str::<serde_json::Value>(arguments).is_err()
-    })
+    reply
+        .tool_calls
+        .iter()
+        .any(|call| serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_err())
 }
 
 impl CallState {
+    /// The tokens the next lease reserves beyond the model's reply limit: what the thinking needs
+    /// beside the answer, for a call that thinks and that its program does not cap.
+    pub(super) fn extra_reply(&self, req: &StreamRequest) -> u32 {
+        if self.quiet || req.thinking.off || !at_reply_limit(req) {
+            return 0;
+        }
+        (req.thinking.allowance).map_or(0, |allowance| allowance.extra_reply())
+    }
+
     /// Whether the last attempt was cut by a limit the program did not set.
     pub(super) fn cut_here(&self, req: &StreamRequest) -> bool {
         self.cut || at_reply_limit(req)
@@ -92,7 +102,7 @@ impl CallState {
         }
         let reply = reply.filter(|reply| cut_at_limit(reply) && at_reply_limit(req))?;
         let broken = broken_call(reply);
-        // With no allowance the user lets the thinking go on, past the reply limit too.
+        // With no limit the user lets the thinking go on, past the reply limit too.
         let unanswered =
             reply.text.is_empty() && reply.tool_calls.is_empty() && thinking.tokens() > 0;
         if broken || unanswered {
@@ -149,10 +159,13 @@ impl CallState {
     }
 
     /// The next attempt sends `messages` with thinking off, on a lease of its own size: never
-    /// uncapped, whatever the attempt before was.
+    /// uncapped, whatever the attempt before was, and always with a cap of its own.
     fn next(&mut self, req: &StreamRequest, messages: Vec<ChatMessage>) {
         self.quiet = true;
         self.uncapped = false;
+        self.whole = false;
+        // They hold what the program already read, so what follows is new to it.
+        self.muted = false;
         self.extra_prompt = extra_tokens(&req.messages, &messages);
         self.messages = Some(messages);
     }

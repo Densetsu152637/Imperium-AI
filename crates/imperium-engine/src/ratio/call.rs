@@ -15,9 +15,9 @@ use imperium_protocol::session::SessionEvent;
 use tokio::sync::mpsc;
 
 use super::models::{Extras, ModelEntry, StreamRequest, UsageSink, cost_of, sleep_until};
-use super::resend::CallState;
+use super::resend::{CallState, at_reply_limit};
 use crate::runtime::{CallError, CallSpec, CallTicket, Held};
-use crate::thinking::ThinkingWatch;
+use crate::thinking::{ThinkingWatch, most_tokens};
 
 /// How the request's future ended.
 pub(super) enum Ended<T> {
@@ -304,6 +304,7 @@ async fn open_ticket(
             .prompt_tokens
             .map(|tokens| tokens.saturating_add(state.extra_prompt)),
         uncapped: state.uncapped,
+        extra_reply: state.extra_reply(req),
         priority: calls.priority,
         agent: &calls.agent,
     };
@@ -316,7 +317,8 @@ async fn open_ticket(
 
 /// The `max_tokens` a request is sent with. A local model's is its program's own, or the
 /// lease's reservation when the program set none (a reply that reservation cuts short is the
-/// local model's, not the program's: `state.cut` says so).
+/// local model's, not the program's: `state.cut` says so). With the model's own reply limit, which
+/// Ratio filled in, the whole reservation is sent: it holds the thinking beside the answer.
 fn max_tokens_to_send(
     req: &StreamRequest,
     ticket: &CallTicket,
@@ -326,17 +328,34 @@ fn max_tokens_to_send(
         return None;
     }
     let asked = req.max_tokens.map(|m| u32::try_from(m).unwrap_or(u32::MAX));
-    if !req.entry.model.local || state.uncapped {
+    if !req.entry.model.local {
         return asked;
     }
+    if state.uncapped {
+        return asked.map(|asked| with_thinking(req, state, asked));
+    }
     match (ticket.max_tokens(), asked) {
+        (Some(room), Some(_)) if at_reply_limit(req) => Some(room),
         (Some(room), Some(asked)) => Some(asked.min(room)),
         (Some(room), None) => {
             state.cut = true;
             Some(room)
         }
-        (None, asked) => asked,
+        (None, asked) => asked.map(|asked| with_thinking(req, state, asked)),
     }
+}
+
+/// `asked`, the model's reply limit, and what the call may think beyond it, on a lease that sets
+/// no cap: as far as the window goes, since some servers refuse a request for more.
+fn with_thinking(req: &StreamRequest, state: &CallState, asked: u32) -> u32 {
+    let more = asked.saturating_add(state.extra_reply(req));
+    let prompt = req
+        .prompt_tokens
+        .unwrap_or(0)
+        .saturating_add(state.extra_prompt);
+    let left = most_tokens(Some(more), req.entry.card.window, prompt);
+    left.and_then(|left| u32::try_from(left).ok())
+        .map_or(more, |left| left.max(asked))
 }
 
 /// Opens a ticket on the runtime and sends the request on its client, until the reply ends, the
@@ -351,11 +370,7 @@ async fn attempt(
     state: &mut CallState,
 ) -> Attempted {
     state.cut = false;
-    counts.begin(if req.entry.model.local {
-        ThinkingWatch::local(req.thinking.allowance)
-    } else {
-        ThinkingWatch::counting()
-    });
+    counts.begin(ThinkingWatch::counting());
     let (_held, ticket) = match open_for(cx, req, state).await {
         Ok(opened) => opened,
         Err(not_opened) => return not_opened.into_ended(),
@@ -365,6 +380,17 @@ async fn attempt(
     let labels = req.labels;
     let max_tokens = max_tokens_to_send(req, &ticket, state);
     charged.reserved_output = max_tokens;
+    if req.entry.model.local {
+        let most = most_tokens(
+            max_tokens,
+            req.entry.card.window,
+            req.prompt_tokens
+                .unwrap_or(0)
+                .saturating_add(state.extra_prompt),
+        );
+        let allowance = req.thinking.allowance;
+        counts.begin(ThinkingWatch::local(allowance.map(|a| a.within(most))));
+    }
     let request = ChatRequest {
         model: &req.entry.model_id,
         messages: state.messages.as_deref().unwrap_or(&req.messages),

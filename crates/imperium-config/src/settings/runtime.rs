@@ -171,9 +171,10 @@ pub struct LlamaCppSettings {
     /// Most tokens one reply may generate before it is retried without a cap; 0 = no cap.
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u32,
-    /// Most tokens a local model may think in one call before the thinking is ended and the call
-    /// sent once more with thinking off; 0 = no limit. It bounds one call's thinking, never how
-    /// many calls an agent makes.
+    /// Most tokens a local model may think in one call at medium effort before the thinking is
+    /// ended and the call sent once more with thinking off; low, high and max scale it (a quarter,
+    /// twice, four times). 0 = no limit at any effort. It bounds one call's thinking, never how many
+    /// calls an agent makes.
     #[serde(default = "default_max_thinking_tokens")]
     pub max_thinking_tokens: u32,
     /// Settings of single local models, by model id.

@@ -919,8 +919,7 @@ impl Agent {
                             }),
                         ),
                         // A verdict needs no deliberation: a model that can reason is asked for
-                        // the least, which a local llama.cpp model's request turns into
-                        // `enable_thinking: false`.
+                        // the least, and a local one's thinking is switched off (`side_call`).
                         effort: model
                             .reasons(self.shared.local.as_deref())
                             .then_some(Effort::Low),

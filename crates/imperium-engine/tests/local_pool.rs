@@ -10,7 +10,10 @@ use std::time::Duration;
 use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest, LocalWait};
 use imperium_api::{Effort, FunctionCall, ToolCall, Usage};
 use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
-use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, ModelError, StreamDelta};
+use imperium_models::{
+    ChatFuture, ChatRequest, Completion, Endpoint, ModelError, RequestSeam, SeamCompletion,
+    SeamFuture, StreamDelta,
+};
 use imperium_protocol::session::{LocalWaitReason, SessionEvent};
 use imperium_tools::Workspace;
 
@@ -23,8 +26,12 @@ struct Pool {
     requests: Mutex<Vec<LocalRequest>>,
     /// Leases carry no cap, as for a model with no output cap or a prompt that fills the context.
     never_cap: bool,
-    /// The most tokens a call may think.
+    /// The most tokens a call may think at medium effort.
     allowance: Option<u32>,
+    /// The most tokens of a reply, as the runtime tells it.
+    reply_cap: Option<u64>,
+    /// Leases name no slot, as vLLM's.
+    slotless: bool,
 }
 
 impl LocalModels for Pool {
@@ -34,6 +41,10 @@ impl LocalModels for Pool {
 
     fn thinking_allowance(&self, _model: &str) -> Option<u32> {
         self.allowance
+    }
+
+    fn reply_cap(&self, _model: &str) -> Option<u64> {
+        self.reply_cap
     }
 
     fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
@@ -49,7 +60,8 @@ impl LocalModels for Pool {
         Box::pin(async move {
             self.requests.lock().unwrap().push(request);
             let cap = (!request.uncapped && !self.never_cap).then_some(CAP);
-            Ok(LocalLease::new("http://fake/v1".into(), Some(0), cap, ()))
+            let slot = (!self.slotless).then_some(0);
+            Ok(LocalLease::new("http://fake/v1".into(), slot, cap, ()))
         })
     }
 }
@@ -64,23 +76,47 @@ struct Script {
     rewrite_stall: Duration,
     /// How many of the next calls think without end before they would answer.
     thinkers: AtomicUsize,
+    /// How many calls answer from the script before the thinkers.
+    think_after: usize,
     /// The effort of each request.
     efforts: Mutex<Vec<Option<Effort>>>,
+    /// Whether each request switched thinking off.
+    switched_off: Mutex<Vec<bool>>,
 }
 
 impl ChatClient for Script {
+    fn stream_seam<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        seam: &'a RequestSeam,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> SeamFuture<'a> {
+        self.switched_off.lock().unwrap().push(seam.thinking_off);
+        Box::pin(async move {
+            Ok(SeamCompletion {
+                completion: self.stream_deltas(request, on_delta).await?,
+                ..SeamCompletion::default()
+            })
+        })
+    }
+
     fn stream_deltas<'a>(
         &'a self,
         request: ChatRequest<'a>,
         on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
     ) -> ChatFuture<'a> {
-        self.efforts.lock().unwrap().push(request.effort);
-        let thinks = self
-            .thinkers
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
+        let calls = {
+            let mut efforts = self.efforts.lock().unwrap();
+            efforts.push(request.effort);
+            efforts.len()
+        };
+        let thinks = calls > self.think_after
+            && self
+                .thinkers
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
         Box::pin(async move {
             if thinks {
                 self.seen.lock().unwrap().push((
@@ -360,8 +396,10 @@ async fn a_local_reply_cut_by_its_reservation_is_retried_once_uncapped() {
 
 #[tokio::test]
 async fn thinking_past_the_allowance_is_sent_once_more_without_thinking_and_never_uncapped() {
+    // With no slot, as on vLLM: thinking is switched off all the same.
     let pool = Arc::new(Pool {
         allowance: Some(5),
+        slotless: true,
         ..Pool::default()
     });
     let script = Arc::new(Script {
@@ -404,6 +442,8 @@ async fn thinking_past_the_allowance_is_sent_once_more_without_thinking_and_neve
         );
     }
     assert_eq!(script.efforts.lock().unwrap()[1], Some(Effort::Low));
+    assert_eq!(*script.switched_off.lock().unwrap(), [false, true]);
+    assert!(told[0].contains("medium effort"), "{told:?}");
 
     // The reasoning helped that one resend and is no part of the conversation.
     turn(&session, &mut events, "again").await;
@@ -434,6 +474,153 @@ async fn a_model_that_thinks_on_with_thinking_off_fails_the_turn_and_says_why() 
         "{seen:?}"
     );
     assert_eq!(script.seen.lock().unwrap().len(), 2, "one resend");
+}
+
+#[tokio::test]
+async fn thinking_after_a_cut_reply_is_resent_with_a_cap_again() {
+    let pool = Arc::new(Pool {
+        allowance: Some(5),
+        ..Pool::default()
+    });
+    let script = Arc::new(Script {
+        thinkers: AtomicUsize::new(1),
+        think_after: 1,
+        ..Script::default()
+    });
+    let replies = [reply("cut", "length"), reply("the answer", "stop")];
+    script.replies.lock().unwrap().extend(replies);
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&pool, &script, dir.path());
+    let mut events = session.subscribe();
+    turn(&session, &mut events, "a hard one").await;
+    let caps: Vec<_> = script.seen.lock().unwrap().iter().map(|s| s.0).collect();
+    assert_eq!(caps, [Some(CAP), None, Some(CAP)]);
+}
+
+/// The tokens each call reserved beyond the model's reply cap.
+fn extra_replies(pool: &Pool) -> Vec<u32> {
+    let requests = pool.requests.lock().unwrap();
+    requests.iter().map(|request| request.extra_reply).collect()
+}
+
+#[tokio::test]
+async fn the_thinking_limit_follows_the_sessions_effort_from_its_next_call() {
+    for (allowance, expected) in [
+        // Low and medium fit the reply cap of 8,192 beside 4,096 for the answer; high (8,192)
+        // and max (16,384) reserve more.
+        (Some(4_096), [0, 0, 4_096, 12_288]),
+        // 0 in the settings: no limit, so nothing to reserve for it.
+        (None, [0, 0, 0, 0]),
+    ] {
+        let pool = Arc::new(Pool {
+            allowance,
+            reply_cap: Some(8_192),
+            ..Pool::default()
+        });
+        let script = Arc::new(Script::default());
+        let dir = tempfile::tempdir().unwrap();
+        let session = start(&pool, &script, dir.path());
+        let mut events = session.subscribe();
+        for effort in Effort::ALL {
+            script
+                .replies
+                .lock()
+                .unwrap()
+                .push_back(reply("ok", "stop"));
+            session.set_effort(effort);
+            turn(&session, &mut events, "think").await;
+        }
+        assert_eq!(extra_replies(&pool), expected);
+        assert!(
+            script.switched_off.lock().unwrap().iter().all(|off| !off),
+            "low thinks briefly, not never"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_low_effort_ends_thinking_sooner_and_the_notice_names_the_level() {
+    let pool = Arc::new(Pool {
+        allowance: Some(40),
+        ..Pool::default()
+    });
+    let script = Arc::new(Script {
+        thinkers: AtomicUsize::new(1),
+        ..Script::default()
+    });
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(reply("ok", "stop"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&pool, &script, dir.path());
+    session.set_effort(Effort::Low);
+    let mut events = session.subscribe();
+    let seen = turn(&session, &mut events, "a hard one").await;
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, SessionEvent::Notice { message }
+                if message.contains("the limit at low effort is 10"))),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_subagent_thinks_to_the_limit_of_its_own_effort() {
+    let pool = Arc::new(Pool {
+        allowance: Some(4_096),
+        reply_cap: Some(8_192),
+        ..Pool::default()
+    });
+    let script = Arc::new(Script::default());
+    script.replies.lock().unwrap().push_back(Ok(Completion {
+        tool_calls: vec![ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "spawn_agent".into(),
+                arguments: r#"{"brief":"think hard","effort":"max"}"#.into(),
+            },
+        }],
+        finish_reason: Some("tool_calls".into()),
+        usage: usage(900, 50),
+        ..Completion::default()
+    }));
+    // The root and the subagent answer in either order, and the report wakes the root.
+    let answers = (0..8).map(|_| reply("ok", "stop"));
+    script.replies.lock().unwrap().extend(answers);
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&pool, &script, dir.path());
+    let mut events = session.subscribe();
+    turn(&session, &mut events, "delegate it").await;
+    for _ in 0..200 {
+        if extra_replies(&pool).contains(&12_288) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let extra = extra_replies(&pool);
+    assert_eq!(extra[0], 0, "the root thinks at the session's medium");
+    assert_eq!(
+        extra.iter().filter(|extra| **extra == 12_288).count(),
+        1,
+        "the subagent's one call: {extra:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cut_reply_that_goes_round_in_circles_is_not_started_again() {
+    let pool = Arc::new(Pool::default());
+    let script = Arc::new(Script::default());
+    let circles = "and then the retry runs twice, ".repeat(100);
+    let replies = [reply(&circles, "length"), reply("more", "stop")];
+    script.replies.lock().unwrap().extend(replies);
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&pool, &script, dir.path());
+    let mut events = session.subscribe();
+    turn(&session, &mut events, "go").await;
+    assert_eq!(pool.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
