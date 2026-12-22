@@ -194,23 +194,10 @@ const FRAGMENTS: &[&str] = &[
     "e\u{301}",
 ];
 
-/// Whether `text` may hit a defect P0 leaves out until it is fixed: Windows' path rules cut the
-/// text after a `\\?\` or `\\.\` prefix at its fourth byte, which panics inside a letter of more
-/// than one byte (see `known_defect_a_verbatim_path_can_split_a_letter`).
-fn known_defect(text: &str) -> bool {
-    let flat: String = text
-        .chars()
-        .filter(|c| !"\"'^".contains(*c))
-        .map(|c| if c == '\\' { '/' } else { c })
-        .collect();
-    cfg!(windows) && !text.is_ascii() && (flat.contains("/?/") || flat.contains("/./"))
-}
-
 #[test]
-#[ignore = "known defect: normalise_path_for panics here; drop known_defect with its fix"]
-fn known_defect_a_verbatim_path_can_split_a_letter() {
-    // Three letters, and the fourth byte is inside the last one.
-    let _ = normalise_path_for("//?/ab\u{20ac}", true);
+fn a_long_windows_path_with_a_wide_letter_does_not_panic() {
+    // The fourth byte after the prefix is inside the last letter.
+    assert_eq!(normalise_path_for("//?/ab\u{20ac}", true), "//?/ab\u{20ac}");
 }
 
 #[test]
@@ -221,9 +208,6 @@ fn p0_no_input_makes_the_screen_panic() {
         1 => any::<String>(),
     ];
     check(512, &input, |text| {
-        if known_defect(&text) {
-            return Ok(());
-        }
         for local in [true, false] {
             let scope = machine.scope(local);
             // Only a panic fails here: what the answer should be is the other properties' part.
