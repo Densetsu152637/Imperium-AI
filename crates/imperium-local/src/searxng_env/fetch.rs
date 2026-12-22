@@ -7,8 +7,10 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
-/// The API the source archive and uv are read from.
+/// The API the source archive is read from.
 pub const GITHUB_API: &str = "https://api.github.com";
+/// Where uv's release files have their fixed addresses.
+pub(super) const GITHUB: &str = "https://github.com";
 /// Hosts a download may be served from, redirects included.
 pub const DOWNLOAD_HOSTS: &[&str] = &[
     "api.github.com",
@@ -62,15 +64,12 @@ impl HttpFetch {
 impl Fetch for HttpFetch {
     fn get(&self, url: &str, accept: &str, file: &Path) -> Result<(), String> {
         self.handle.block_on(async {
-            let response = self
+            let request = self
                 .client
                 .get(url)
                 .header("Accept", accept)
-                .header("User-Agent", USER_AGENT)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|error| error.to_string())?;
+                .header("User-Agent", USER_AGENT);
+            let response = crate::runtime::github::send(request).await?;
             let mut out = std::fs::File::create(file).map_err(|error| error.to_string())?;
             let mut body = response.bytes_stream();
             while let Some(chunk) = body.next().await {
