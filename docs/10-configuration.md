@@ -58,7 +58,12 @@ them.
   applies at once, as the model dialog's save does; a setting a local model does not have is
   refused. `config explain` takes the same key.
   With a daemon running they go through `config.set`, so settings it applies at once take
-  effect; otherwise they write the user file directly.
+  effect; otherwise they write the user file directly, except when the command runs for one of
+  the daemon's agents (it, or a process it descends from, carries the daemon's spawned mark, or
+  an ancestor is the daemon), since only the daemon judges such a caller's change. An offline
+  change is also refused when the command cannot read its process tree to the top, and so
+  cannot tell whether an agent runs it. This is usual on Windows, even in your own terminal.
+  In either case nothing is written; start the daemon, or edit `config.toml` by hand.
 
 ### Editing settings from the app
 
@@ -328,7 +333,7 @@ listed; edit them in the file.
 | `limits.mode` | `"enforce"` | What happens when a process Imperium started reaches its cap: `"enforce"`, `"warn"` or `"off"` (no caps; the watchdog keeps its own switch). Only you can change it (see [resource caps](05-tools-and-isolation.md#resource-caps-implemented-in-part)); a project's file and an environment variable can only move it towards `enforce`. The caps apply to commands (not yet to MCP servers, hooks, the browser or daemon tools) |
 | `limits.<class>.memory_mb`, `.processes`, `.cpu_percent` | `"auto"`, `"auto"`, `0` | Caps of one unit of a class: `commands`, `mcp`, `hooks`, `browser` or `internal`. Memory and processes are `"auto"` or a number (at least 64 MiB, at least 8); CPU is 0 (no cap) or 5 to 100 percent of the whole machine, not enforced on macOS or on Linux without a cgroup. Named servers (`limits.mcp.servers."<name>".memory_mb`) and one environment's commands (`limits.environments."<id>".commands.memory_mb`) are edited in the file |
 | `limits.session.memory_mb`, `.processes`, `limits.total.memory_mb`, `.processes` | `"auto"` | Caps of every unit of one session together, and of all of them |
-| `limits.models.mode`, `limits.models.margin_mb` | `"warn"`, `2048` | Local model servers' own mode and the margin added to their cap |
+| `limits.models.mode`, `limits.models.margin_mb` | `"warn"`, `2048` | Local model servers' own mode (`"enforce"`, `"warn"` or `"off"`) and the margin added to their cap, which is 1.5 times the planner's estimate plus the margin |
 | `limits.watchdog.enabled`, `limits.watchdog.reserve_mb` | `true`, `"auto"` | The low-memory watchdog's switch and the free memory it keeps (8% of RAM, at least 2 GiB) |
 
 Configuration is read when the daemon starts; restart it after editing.

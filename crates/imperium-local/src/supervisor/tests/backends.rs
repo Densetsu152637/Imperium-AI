@@ -31,6 +31,7 @@ async fn claims_of_another_session_count_as_busy() {
 #[test]
 fn llama_server_shares_one_kv_pool() {
     let spec = LaunchSpec {
+        estimate_bytes: 0,
         cpu_moe_layers: 0,
         draft: None,
         backend: Arc::new(LlamaCpp::default()),
@@ -61,6 +62,7 @@ fn llama_server_shares_one_kv_pool() {
     );
     // With the whole pool as the context the cap cannot bind, so it is left out.
     let whole = LaunchSpec {
+        estimate_bytes: 0,
         context: 32768,
         ..spec.clone()
     };
@@ -72,6 +74,7 @@ fn llama_server_shares_one_kv_pool() {
     );
     // vLLM takes the per-session context and the slots; it has no pool.
     let vllm = LaunchSpec {
+        estimate_bytes: 0,
         backend: Arc::new(Vllm::default()),
         format: Format::Safetensors,
         ..spec

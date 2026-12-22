@@ -29,6 +29,7 @@ import type {
   VoiceTranscribeResult,
 } from "@imperium/protocol";
 
+import { attachToSession } from "../daemon/userCall";
 import {
   addMention,
   addUploading,
@@ -52,6 +53,8 @@ import { IconButton } from "../components/IconButton";
 import type { DaemonClient } from "@imperium/client";
 import { insideTauri } from "../daemon/connection";
 import { useSettings } from "../settings/settings";
+import { kept } from "../sessions/keptDrafts";
+import { useKept } from "../sessions/useKept";
 import { activeMention, composeMessage, insertMention, mentionToken, syncMentions, withoutMention } from "../sessions/mentions";
 import {
   activeSlash,
@@ -82,6 +85,8 @@ const UPLOAD_LIMIT = 12 * 1024 * 1024;
 
 type Props = {
   sessionId: string;
+  /** Whose unsent message this box holds; the session's by default. */
+  draftKey?: string;
   busy: boolean;
   hidden: boolean;
   client: DaemonClient | null;
@@ -108,9 +113,11 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 
 /** Matches the picker asks for at a time. */
 const MENTION_LIMIT = 8;
+const NO_CHIPS: Chip[] = [];
 
 export function Composer({
   sessionId,
+  draftKey = sessionId,
   busy,
   hidden,
   client,
@@ -124,8 +131,8 @@ export function Composer({
   offline = false,
 }: Props) {
   const settings = useSettings();
-  const [draft, setDraft] = useState("");
-  const [chips, setChips] = useState<Chip[]>([]);
+  const [draft, setDraft] = useKept(draftKey, "");
+  const [chips, setChips] = useKept(`${draftKey}:chips`, NO_CHIPS);
   const [dragging, setDragging] = useState(false);
   const [ptt, setPtt] = useState<PttState>({ phase: "idle" });
   const [now, setNow] = useState(Date.now());
@@ -148,14 +155,11 @@ export function Composer({
   // Esc closed the `/` picker; it opens again once the message no longer starts with a name.
   const [slashDismissed, setSlashDismissed] = useState(false);
 
-  // The session shown now, so a send that fails after a switch gives nothing back here.
-  const sessionRef = useRef(sessionId);
-  sessionRef.current = sessionId;
+  // Where a recording's text goes: the message box it was started in.
+  const recordInto = useRef(setDraft);
 
-  // A different session starts with an empty composer.
+  // Each session has its own unsent message (useKept); what was looked up for one is dropped.
   useEffect(() => {
-    setDraft("");
-    setChips([]);
     setFound({ files: [], truncated: false });
     setSkills(null);
   }, [sessionId]);
@@ -248,7 +252,9 @@ export function Composer({
 
   // A message branched from comes back for editing.
   useEffect(() => {
-    if (!prefill) return;
+    // Applied once: coming back to the session must not overwrite the edited message.
+    if (!prefill || kept.read(`${draftKey}:prefill`, 0) === prefill.nonce) return;
+    kept.write(`${draftKey}:prefill`, prefill.nonce, 0);
     setDraft(prefill.text);
     requestAnimationFrame(() => field.current?.focus());
   }, [prefill?.nonce]);
@@ -262,14 +268,14 @@ export function Composer({
         return;
       }
       try {
-        const result = await client.call<SessionAttachResult>("session.attach", { session_id: sessionId, ...params });
+        const result = await attachToSession<SessionAttachResult>(client, { session_id: sessionId, ...params });
         const drawn = preview ?? (result.image_data ? await thumbnail(result.image_data) : undefined);
         setChips((all) => markReady(all, key, result, drawn));
       } catch (error) {
         setChips((all) => markFailed(all, key, message(error)));
       }
     },
-    [client, sessionId],
+    [client, sessionId, setChips],
   );
 
   const attachFiles = useCallback(
@@ -295,7 +301,7 @@ export function Composer({
         })();
       });
     },
-    [stage],
+    [stage, setChips],
   );
 
   const attachPaths = useCallback(
@@ -306,7 +312,7 @@ export function Composer({
         void stage(key, { name: baseName(path), path });
       }
     },
-    [stage],
+    [stage, setChips],
   );
 
   const choose = async () => {
@@ -361,7 +367,7 @@ export function Composer({
         mime: audio.type || "audio/webm",
       });
       const caret = field.current?.selectionStart ?? Number.MAX_SAFE_INTEGER;
-      setDraft((current) => {
+      recordInto.current((current) => {
         const next = insertTranscript(current, caret, result.text);
         requestAnimationFrame(() => {
           field.current?.focus();
@@ -382,6 +388,7 @@ export function Composer({
       pttRef.current = state;
       setPtt(state);
       if (effect === "start") {
+        recordInto.current = setDraft;
         starting.current = recorder.current.start().catch((error) => {
           recorder.current.discard();
           dispatch({ type: "failed", message: microphoneError(error) });
@@ -392,7 +399,7 @@ export function Composer({
         void Promise.resolve(starting.current).then(() => recorder.current.discard());
       }
     },
-    [transcribe],
+    [transcribe, setDraft],
   );
 
   // The key works while focus is in this composer's session panel.
@@ -469,11 +476,10 @@ export function Composer({
       // the message box never loses text silently (FIX-SEND).
       const sentDraft = draft;
       const sentChips = chips;
-      const sentTo = sessionId;
+      // The setters are bound to the session it was sent from, shown or not.
       const restore = () => {
-        const here = sessionRef.current === sentTo;
-        setDraft((current) => restoreAfterFailure(current, sentDraft, here));
-        setChips((current) => restoreAfterFailure(current, sentChips, here));
+        setDraft((current) => restoreAfterFailure(current, sentDraft, true));
+        setChips((current) => restoreAfterFailure(current, sentChips, true));
       };
       void Promise.resolve(result).then((ok) => {
         if (!shouldClearDraft(ok)) restore();

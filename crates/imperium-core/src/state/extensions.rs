@@ -292,10 +292,10 @@ impl DaemonState {
         plugin_dirs.extend(settings.extensions.plugin_dirs.iter().cloned());
         // Plugins in `extensions.plugin_dirs` skip the load-time gate, and a trusted project's own
         // `.imperium/config.toml` can add folders to an environment's list, which only this merge
-        // sees: no file tool writes into any of them (a hook there would run next session unasked).
+        // sees: no file tool or sandboxed command writes into any of them (a hook there would run
+        // next session unasked).
         for dir in &settings.extensions.plugin_dirs {
-            imperium_policy::permissions::protect_dir(dir);
-            imperium_policy::permissions::refuse_writes_under(dir);
+            super::protect::guard_plugin_dir(dir);
         }
         let mut downloaded = imperium_extensions::plugins::agent_installed_folders(&plugin_dirs);
         // The load-time gate: a plugin it withholds loads nothing, whatever `disabled_plugins` says.

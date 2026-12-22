@@ -143,7 +143,7 @@ pub fn add_with(
         })
         .transpose()?;
     check_token(token)?;
-    let file = endpoint_file(paths, name);
+    let file = endpoint_file(paths, name)?;
     if file.exists() {
         bail!(
             "a remote named {name} is already recorded ({}); remove it first with `imperium remote remove {name}`",
@@ -182,7 +182,7 @@ pub fn add_with(
 /// The recorded TLS remote `name`, without its token; `None` when there is no such record or it
 /// is an SSH forward.
 pub fn tls_record(paths: &Paths, name: &str) -> anyhow::Result<Option<RemoteRecord>> {
-    let file = endpoint_file(paths, name);
+    let file = endpoint_file(paths, name)?;
     match imperium_protocol::discovery::read_remote(&file) {
         Ok(record) if is_tls(&record) => Ok(Some(record)),
         Ok(_) | Err(imperium_protocol::discovery::EndpointError::NotRunning(_)) => Ok(None),
@@ -224,7 +224,7 @@ pub fn remove_with(paths: &Paths, secrets: &dyn SecretStore, name: &str) -> anyh
             "there is no TLS remote named {name} (an SSH forward ends when `imperium remote connect` does)"
         );
     }
-    std::fs::remove_file(endpoint_file(paths, name))
+    std::fs::remove_file(endpoint_file(paths, name)?)
         .with_context(|| format!("could not remove the record of {name}"))?;
     let secret = token_secret(name)?;
     secrets.delete(&secret).with_context(|| {
@@ -479,7 +479,7 @@ mod tls_tests {
         // The token is a secret of this machine, and nowhere else.
         let secret: SecretName = "remote.box.token".parse().unwrap();
         assert_eq!(secrets.load(&secret).unwrap().as_deref(), Some(TOKEN));
-        let record = std::fs::read_to_string(endpoint_file(&paths, "box")).unwrap();
+        let record = std::fs::read_to_string(endpoint_file(&paths, "box").unwrap()).unwrap();
         assert!(!record.contains(TOKEN), "{record}");
         assert!(record.contains(&pin));
         let lines = list_lines(&paths).join("\n");
@@ -528,11 +528,11 @@ mod tls_tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(!endpoint_file(&paths, "two").exists());
+        assert!(!endpoint_file(&paths, "two").unwrap().exists());
 
         remove_with(&paths, &secrets, "box").unwrap();
         assert!(secrets.load(&secret).unwrap().is_none());
-        assert!(!endpoint_file(&paths, "box").exists());
+        assert!(!endpoint_file(&paths, "box").unwrap().exists());
         assert!(list_lines(&paths).is_empty());
         assert!(remove_with(&paths, &secrets, "box").is_err());
     }
@@ -549,7 +549,7 @@ mod tls_tests {
             socket: None,
         };
         write_private(
-            &endpoint_file(&paths, "fwd"),
+            &endpoint_file(&paths, "fwd").unwrap(),
             &serde_json::to_string(&forward).unwrap(),
         )
         .unwrap();
@@ -558,7 +558,7 @@ mod tls_tests {
         assert!(tls_record(&paths, "missing").unwrap().is_none());
         assert!(remove_with(&paths, &MemorySecrets::new(), "fwd").is_err());
         assert!(
-            endpoint_file(&paths, "fwd").exists(),
+            endpoint_file(&paths, "fwd").unwrap().exists(),
             "an SSH forward is left alone"
         );
         assert_eq!(

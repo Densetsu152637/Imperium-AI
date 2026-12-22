@@ -76,6 +76,8 @@ struct Charge {
     queue_wait: Option<std::time::Duration>,
     /// What the provider reported, for the event; else the charge's own counts.
     reported: Option<imperium_api::Usage>,
+    /// The attempt's actual reply limit, for its context breakdown.
+    reserved_output: Option<u32>,
     done: bool,
 }
 
@@ -89,6 +91,7 @@ impl Charge {
             started: Instant::now(),
             queue_wait: None,
             reported: None,
+            reserved_output: None,
             done: false,
         }
     }
@@ -293,6 +296,7 @@ async fn attempt(
     let over = Arc::new(tokio::sync::Notify::new());
     let labels = req.labels;
     let max_tokens = max_tokens_to_send(req, &ticket, state);
+    charged.reserved_output = max_tokens;
     let request = ChatRequest {
         model: &req.entry.model_id,
         messages: &req.messages,
@@ -462,6 +466,14 @@ fn settle_reply(
         None => charged.estimate(),
     };
     charged.charge(&usage);
+    if let Some(context) = &req.context {
+        (req.entry.calls.emit)(context.event(
+            &req.entry.model,
+            completion.usage,
+            charged.reserved_output,
+            &req.messages,
+        ));
+    }
     let finish = if !completion.tool_calls.is_empty() {
         Finish::ToolCalls
     } else if completion.finish_reason.as_deref() == Some("length") {

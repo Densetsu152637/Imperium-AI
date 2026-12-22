@@ -1,9 +1,9 @@
 # SET-14: Pets (the Nursery)
 
 Persona: user enjoying the Nursery pets; mouse and keyboard.
-Goal: turn pets on, choose a pet, add pet folders, and tune sleep and fidget behaviour.
+Goal: turn pets on, choose a pet, add pet folders, tune sleep and fidget behaviour, and open a pet's session from the Nursery.
 Entry state: Settings -> "Pets" pane open on a connected app with default values (fixture F-DEV).
-Preconditions: The Nursery mod enabled (EXT-03); a pet in a custom folder optional. Desktop dev build: every key not marked "user or agent" below is user-only and is saved through the app's own connection, so it fails in the browser preview (README S-01).
+Preconditions: The Nursery mod enabled (EXT-03); a pet in a custom folder optional. For steps 6-10: two sessions, one with a running subagent, and at least one extra pet added in the Nursery panel. Desktop dev build: every key not marked "user or agent" below is user-only and is saved through the app's own connection, so it fails in the browser preview (README S-01).
 Replaces: none.
 
 Steps (apply the Settings row protocol, README SRP, to every row in the table)
@@ -13,6 +13,11 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 3 | Prove the effect | Do the proof for each group (see "Effects to confirm") | The behaviour changes as described |
 | 4 | Reset | Click "Reset" on each changed row | The row returns to its default (shown as placeholder or "Default" in a select) and the button disappears |
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
+| 6 | See how to open a session | Open the "Nursery" and "Session nursery" panels | Each shows the hint "Double-click a pet, or focus it and press Enter, to open its session." A pet with a session is named "<name>: Enter opens its session, Space pats"; an extra pet is named "Pat <name>" |
+| 7 | Open a pet's session | Select the other session in the sidebar, then double-click a session pet or one of its subagent pets; repeat with your own pet | The main session panel switches to the pet's session (both clicks also pat it). Your own pet opens the session it follows. A double-click on an extra pet changes nothing |
+| 8 | Open by keyboard | Tab to a pet, press Enter, hold Enter, then press Space | Enter opens the session once (held Enter does not repeat) and does not pat; Space pats and does not switch; arrow keys still move the pet |
+| 9 | Drop, then double-click | Drag a pet, drop it, double-click it at once; wait a second and double-click again | The first double-click (within 400 ms of the drop) does not open; the later one does |
+| 10 | Open from a panel window | Detach or pin the Nursery panel into its own window, focus it and double-click a pet of another session | The main window switches to that session and comes forward. Desktop app only |
 
 Effects to confirm
 
@@ -41,10 +46,15 @@ Edge and error branches
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |
 | 2 | Agent-settable key changed by an agent | Appears in Settings -> Changes by agents when logged (POL-04); the row updates on reload |
 | 5 | Browser preview | User-only keys fail with an error from the app bridge (S-01) |
+| 7-10 | The pet's session is no longer listed | Nothing changes and no error is shown |
+| 7-10 | A second open within 500 ms | Ignored; the next one after that works |
+| 7-10 | The panel asks without a new press of yours inside it | Nothing changes; each press allows one switch |
+| 7-10 | You click Allow, Always allow or an answer within 500 ms of the switch | The click is ignored; click again |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
+| 6-10 | Tab to a pet; Enter opens its session, Space pats | The button name states both actions (`aria-keyshortcuts` is Enter) | hint text 4.5:1 | stays on the pet in the same window |
 
 Variants
 
@@ -54,3 +64,5 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/settings-1: step 1: descriptions no longer end in the key (S-20) and rows that apply after a restart carry a "Needs restart" badge (F-03); step 2 notice is "Restart to apply" and Esc saves a typed value; step 4 button reads "Reset"; the config file row is "Config file". Not walked.
+- 2026-12-22 NURSERY/dblclick-session: added steps 6-10 (double-click or Enter on a pet opens its session, the hint line, panel windows). Not walked.
+- 2026-12-22 PR-577: a switch needs your own press in the panel; permission buttons pause briefly after it. Not walked.

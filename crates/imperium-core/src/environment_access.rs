@@ -169,6 +169,57 @@ fn checked_folder(
     shown_path(&resolved)
 }
 
+/// The folders no environment may be given (filesystem roots, the home folder and any folder
+/// holding it, system folders, credential stores, the daemon's own data, the policy floor), as a
+/// guard for the environment store ([`crate::environments::FolderGuard`]). Each folder is judged
+/// as the caller wrote it and as it resolves; one that does not resolve on this machine (a
+/// remote runtime's path) is judged as written. Built once per call: the list reads the
+/// filesystem.
+pub(crate) fn protected_folder_guard(
+    state: &DaemonState,
+) -> impl Fn(&str, &str) -> Option<String> + use<> {
+    let list = folders::protected(state);
+    move |given: &str, stored: &str| {
+        let resolved = std::path::Path::new(stored)
+            .canonicalize()
+            .unwrap_or_else(|_| std::path::PathBuf::from(stored));
+        folders::refusal(given.trim(), &resolved, &list)
+            .or_else(|| folders::refusal(stored, &resolved, &list))
+            .or_else(|| {
+                // A WSL folder under `/mnt/<drive>` is a folder of this machine's own drive.
+                let windows = windows_form(stored)?;
+                folders::refusal(&windows, std::path::Path::new(&windows), &list)
+            })
+    }
+}
+
+/// The Windows spelling of a WSL path under `/mnt/<drive>` (`/mnt/c/Users/me` is
+/// `C:/Users/me`; the drive alone is `C:/`), the inverse of the runtime's path mapping: a
+/// remote runtime's folder never resolves here, so it would otherwise be judged only as
+/// written and match no entry of the protected list. `None` for any other path.
+fn windows_form(path: &str) -> Option<String> {
+    let rest = path.trim().replace('\\', "/");
+    let rest = rest.strip_prefix("/mnt/")?;
+    let (drive, inside) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut letters = drive.chars();
+    match (letters.next(), letters.next()) {
+        (Some(letter), None) if letter.is_ascii_alphabetic() => Some(format!(
+            "{}:/{}",
+            letter.to_ascii_uppercase(),
+            inside.trim_matches('/')
+        )),
+        _ => None,
+    }
+}
+
+/// Why `folder`, named by a caller that is not the user (a session's `project_dir`), may not
+/// be used as an environment's folder: `None` when it may. A folder that does not exist is left
+/// to the caller's own existence check.
+pub(crate) fn protected_folder_refusal(state: &DaemonState, folder: &str) -> Option<String> {
+    let guard = protected_folder_guard(state);
+    guard(folder, folder.trim())
+}
+
 /// A resolved path as shown to the user and compared: without the verbatim prefix (a UNC
 /// share becomes `\\server\share`), and refused when that leaves anything but an absolute path.
 fn shown_path(resolved: &std::path::Path) -> Result<String, ErrorObject> {
@@ -223,8 +274,11 @@ fn apply_folder(
     }
     let (env, stored, added) = state
         .environments()
-        .add_folder_stored(id, approved)
-        .map_err(invalid)?;
+        .add_folder_stored(id, approved, Some(&protected_folder_guard(state)))
+        .map_err(|error| match error {
+            crate::environments::EnvironmentError::Refused(reason) => refuse(reason),
+            other => invalid(other),
+        })?;
     // The store resolves the path once more: what this call kept must be what the user approved.
     if !folders::same_folder(&stored, approved) {
         if rolls_back(added) {

@@ -833,13 +833,32 @@ impl Agent {
     /// model the one it is served or planned with, or the table's when that is smaller (a table
     /// value larger than what the server holds would put compaction past the real limit).
     pub(super) fn known_window(&self, model: &ResolvedModel) -> Option<u64> {
-        let planned = self
-            .shared
+        let planned = self.planned_for(model);
+        let planned = match (planned, self.learned_for(model)) {
+            (Some(planned), Some(learned)) => Some(planned.min(learned)),
+            (planned, learned) => learned.or(planned),
+        };
+        crate::runtime::local_first_window(model.context_window, planned)
+    }
+
+    /// The window the local runtime plans `model` with, if it says.
+    pub(super) fn planned_for(&self, model: &ResolvedModel) -> Option<u64> {
+        self.shared
             .local
             .as_deref()
             .filter(|_| model.local)
-            .and_then(|local| local.planned_context(&model.model));
-        crate::runtime::local_first_window(model.context_window, planned)
+            .and_then(|local| local.planned_context(&model.model))
+    }
+
+    /// The window a local server's own refusal reported for `model`, if this agent has had one
+    /// and the runtime still plans the window it did then (a restart with a new pool starts
+    /// afresh).
+    pub(super) fn learned_for(&self, model: &ResolvedModel) -> Option<u64> {
+        let planned = self.planned_for(model);
+        self.learned_window
+            .as_ref()
+            .filter(|(id, _, then)| model.local && *id == model.model && *then == planned)
+            .map(|(_, window, _)| *window)
     }
 
     /// Tokens of reply a mid-turn compaction leaves free on this agent's model: a local model's

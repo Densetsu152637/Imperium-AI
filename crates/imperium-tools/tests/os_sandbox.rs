@@ -16,7 +16,7 @@ use std::process::Stdio;
 
 use imperium_tools::{
     GrantedPath, Sandbox, forget_daemon_paths, guard_from_commands, hide_from_os_sandbox,
-    leave_writable_in_guards,
+    leave_writable_in_guards, reopen_read_grants_under,
 };
 
 /// The tests register paths in the process-wide hide list and then delete them; run one at a
@@ -514,4 +514,84 @@ async fn a_guard_for_a_missing_config_folder_still_blocks_creating_a_config() {
     assert!(!cfg.join("config.toml").exists(), "{text}");
     assert!(!cfg.join("other.toml").exists(), "{text}");
     forget_daemon_paths([cfg]);
+}
+
+/// What the daemon loads as the project's own configuration (its `.imperium` settings, `.claude`
+/// skills and settings, `.mcp.json`) cannot be changed by a command, though the rest of the
+/// workspace stays writable.
+#[tokio::test]
+async fn a_command_cannot_change_the_projects_own_configuration() {
+    let _serial = SERIAL.lock().await;
+    let fixture = fixture(false);
+    let workspace = &fixture.workspace;
+    std::fs::create_dir_all(workspace.join(".imperium")).unwrap();
+    std::fs::create_dir_all(workspace.join(".claude/skills")).unwrap();
+    std::fs::write(workspace.join(".imperium/config.toml"), "# kept\n").unwrap();
+    std::fs::write(workspace.join(".mcp.json"), "{}").unwrap();
+    if !sandbox_works(workspace).await {
+        return;
+    }
+    for script in [
+        "echo x >> .imperium/config.toml",
+        "echo x > .imperium/config.local.toml",
+        "mkdir .claude/skills/new",
+        "echo x > .claude/settings.json",
+        "echo x >> .mcp.json",
+        "mv .claude .claude-old",
+        "rm .mcp.json",
+    ] {
+        let (ok, text) = in_sandbox(workspace, script).await.unwrap();
+        assert!(!ok, "{script} should fail: {text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".imperium/config.toml")).unwrap(),
+        "# kept\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".mcp.json")).unwrap(),
+        "{}"
+    );
+    assert!(!workspace.join(".claude/settings.json").exists());
+    assert!(!workspace.join(".claude/skills/new").exists());
+    let (ok, text) = in_sandbox(workspace, "echo x > other.txt").await.unwrap();
+    assert!(ok, "{text}");
+}
+
+/// A session's commands read the attachments it is granted, and no other session's, though the
+/// folder that holds both is hidden.
+#[tokio::test]
+async fn a_command_reads_its_own_sessions_attachments_and_no_others() {
+    let _serial = SERIAL.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let home_dir = std::fs::canonicalize(home.path()).unwrap();
+    let workspace = home_dir.join("work");
+    let attachments = home_dir.join("data/attachments");
+    let (own, other) = (attachments.join("1"), attachments.join("2"));
+    for folder in [&workspace, &own, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(workspace.join("inside.txt"), "visible").unwrap();
+    std::fs::write(own.join("mine.txt"), "OWN-ATTACHMENT").unwrap();
+    std::fs::write(other.join("theirs.txt"), TOKEN).unwrap();
+    if !sandbox_works(&workspace).await {
+        return;
+    }
+    hide_from_os_sandbox([attachments.clone()]);
+    reopen_read_grants_under([attachments.clone()]);
+    let grants = [GrantedPath {
+        path: own.clone(),
+        writable: false,
+    }];
+    let command = format!(
+        "cat '{}' '{}' 2>&1; echo x > '{}' 2>&1; echo",
+        own.join("mine.txt").display(),
+        other.join("theirs.txt").display(),
+        own.join("new.txt").display(),
+    );
+    let ran = run(&[&workspace], &grants, &command).await;
+    forget_daemon_paths([attachments]);
+    let (_, text) = ran.unwrap();
+    assert!(text.contains("OWN-ATTACHMENT"), "{text}");
+    assert!(!text.contains(TOKEN), "{text}");
+    assert!(!own.join("new.txt").exists(), "{text}");
 }

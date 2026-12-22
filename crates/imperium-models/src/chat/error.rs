@@ -90,10 +90,69 @@ impl ModelError {
         )
     }
 
-    /// Whether llama.cpp refused because the request does not fit its KV pool ("Context size
-    /// has been exceeded"), so sending it again without the output cap is worth trying.
+    /// Whether llama.cpp refused because the request does not fit its context ("Context size
+    /// has been exceeded" while generating; "request (N tokens) exceeds the available context
+    /// size (M tokens)", typed `exceed_context_size_error`, when the prompt alone is too large),
+    /// so sending it again smaller, or without the output cap, is worth trying.
     pub fn is_context_overflow(&self) -> bool {
-        self.to_string().contains("Context size has been exceeded")
+        let text = self.to_string();
+        text.contains("Context size has been exceeded") || self.is_prompt_too_large()
+    }
+
+    /// Whether llama.cpp refused the prompt alone as larger than its context, so only a smaller
+    /// prompt helps: dropping the output cap and sending it again would fail the same way.
+    pub fn is_prompt_too_large(&self) -> bool {
+        let text = self.to_string();
+        text.contains("exceed_context_size_error")
+            || text.contains("exceeds the available context size")
+    }
+
+    /// The context size (`n_ctx`, in tokens) the server reported in a context-overflow refusal,
+    /// which is the window it really has; `None` for any other error or a body without it.
+    pub fn context_limit(&self) -> Option<u64> {
+        let ModelError::Status { body, .. } = self else {
+            return None;
+        };
+        if !self.is_context_overflow() {
+            return None;
+        }
+        let from_json = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|json| {
+                let error = json.get("error").unwrap_or(&json);
+                error.get("n_ctx")?.as_u64()
+            });
+        // A plain-text refusal: "... exceeds the available context size (13056 tokens) ...".
+        let from_text = || {
+            let tail = body.split("context size (").nth(1)?;
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        };
+        from_json.or_else(from_text).filter(|limit| *limit > 0)
+    }
+
+    /// The prompt size, in tokens, the server counted when it refused the prompt as larger than
+    /// its context; `None` for any other error or a body without it.
+    pub fn refused_prompt_tokens(&self) -> Option<u64> {
+        let ModelError::Status { body, .. } = self else {
+            return None;
+        };
+        if !self.is_prompt_too_large() {
+            return None;
+        }
+        let from_json = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|json| {
+                let error = json.get("error").unwrap_or(&json);
+                error.get("n_prompt_tokens")?.as_u64()
+            });
+        // A plain-text refusal: "request (24065 tokens) exceeds ...".
+        let from_text = || {
+            let tail = body.split("request (").nth(1)?;
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        };
+        from_json.or_else(from_text).filter(|tokens| *tokens > 0)
     }
 
     /// What the gateway charged for a call that failed anyway (a charged `409`, a stream that

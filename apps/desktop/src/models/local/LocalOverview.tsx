@@ -17,7 +17,7 @@ import { IconButton } from "../../components/IconButton";
 import { Spinner } from "../../components/LoadingState";
 import { Switch } from "../../components/Switch";
 import { Tooltip } from "../../components/Tooltip";
-import { callAsUser } from "../../daemon/userCall";
+import { callAsUser, callGated } from "../../daemon/userCall";
 import { HiddenGroupRow, ModelMarkButtons } from "../../panels/ModelMarks";
 import { localDescription, localSpec, memoryPlan } from "../../panels/ModelSelect";
 import { ModelSetup, addModelFolder } from "../../panels/ModelSetup";
@@ -334,7 +334,7 @@ function ModelTable({
       return rest;
     });
     try {
-      const result = await client.call<ModelTestResult>("models.test", { model: localSpec(row) });
+      const result = await callGated<ModelTestResult>(client, "models.test", { model: localSpec(row) });
       setResults((all) => ({ ...all, [row.path]: result }));
       onChanged();
     } catch (failure) {
@@ -357,7 +357,7 @@ function ModelTable({
       setWorking(null);
     }
   };
-  const unload = (row: LocalModelRow) => client && void act(row, () => unloadModel(callOf(client), row).then(() => null));
+  const unload = (row: LocalModelRow) => client && void act(row, () => unloadModel((_, params) => callGated(client, "models.unload", params), row).then(() => null));
   // Deleting the user's files: the app's own connection (`models.remove` answers only to it).
   const remove = (row: LocalModelRow) => {
     setRemoving(null);

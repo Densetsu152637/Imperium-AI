@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use tokio::io::AsyncReadExt;
+
 use crate::edit_match::replace_matches;
 use crate::file_locks::{self, FileGuard, hooks};
 use crate::{ToolError, Workspace, remote_files};
@@ -225,6 +227,137 @@ async fn lock_target(workspace: &Workspace, path: &str) -> Result<(PathBuf, File
     )))
 }
 
+/// Opens the file a write was checked for, for reading and writing, without truncating it.
+///
+/// A link at the last part of the path is never followed (`O_NOFOLLOW`; on Windows the link
+/// itself is opened and refused), something other than a regular file is refused, and the
+/// path the open handle actually reached must still be a writable place in the workspace, so
+/// a link swapped in for the file or for a folder on the way after the checks ran makes the
+/// write fail rather than land outside.
+async fn open_checked(
+    workspace: &Workspace,
+    path: &str,
+    full: &Path,
+    create: bool,
+) -> Result<tokio::fs::File, ToolError> {
+    let io_error = |error: std::io::Error| ToolError::Io(format!("{path}: {error}"));
+    hooks::park("before_write", full).await;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true).write(true).create(create);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    // FILE_FLAG_OPEN_REPARSE_POINT: a link or junction is opened as itself, not followed.
+    options.custom_flags(0x0020_0000);
+    let file = options.open(full).await.map_err(|error| {
+        if is_link_refusal(&error) {
+            ToolError::Invalid(format!("{path}: is a symbolic link; not written"))
+        } else {
+            io_error(error)
+        }
+    })?;
+    let file = file.into_std().await;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() || is_name_surrogate(&metadata) {
+        return Err(ToolError::Invalid(format!(
+            "{path}: not a regular file; not written"
+        )));
+    }
+    // Windows: a cloud placeholder or compressed file carries a reparse tag that is not a link;
+    // the handle above bypassed the filter driver that serves it, so the write goes through an
+    // ordinary handle. The path check below still decides what it reached.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            let reopened = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(full)
+                .map_err(io_error)?;
+            if !reopened.metadata().map_err(io_error)?.is_file() {
+                return Err(ToolError::Invalid(format!(
+                    "{path}: not a regular file; not written"
+                )));
+            }
+            reopened
+        } else {
+            file
+        }
+    };
+    // A second name for the same file (a hard link a confined command made to a guarded file)
+    // is refused: the permission floor ran on this name, not on the other one.
+    if has_other_names(&metadata) {
+        return Err(ToolError::Invalid(format!(
+            "{path}: has more than one hard link; not written"
+        )));
+    }
+    // The checks ran on `full`, which is fully resolved; a handle that reached any other place
+    // (a folder swapped for a link after the checks) is refused, because the permission floor
+    // never ran on the place reached. Names are compared as the volume compares them: exactly
+    // where case matters, so a place whose name differs only in case is another place.
+    let reached = file_locks::final_path(&file).map_err(io_error)?;
+    if !file_locks::same_place(&reached, full) {
+        return Err(ToolError::OutsideWorkspace(path.to_string()));
+    }
+    // The workspace's own containment and refusal checks run again on the place reached. They
+    // only read the path, so no later swap changes their answer.
+    workspace.check_resolved(&reached, path, true)?;
+    Ok(tokio::fs::File::from_std(file))
+}
+
+/// Whether an open failed because the last part of the path is a link `O_NOFOLLOW` refused.
+fn is_link_refusal(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Whether the opened file is a link or junction (Windows opens it as itself, see
+/// [`open_checked`]). Only name surrogates count: a cloud file (OneDrive) keeps a reparse
+/// attribute while it is an ordinary file, and its writes are fine.
+fn is_name_surrogate(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Whether the file has other names (hard links). Not known on Windows, where the std API for
+/// the count is unstable; a confined Windows command cannot link into the workspace.
+fn has_other_names(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Replaces everything in an open file with `bytes`.
+async fn replace_contents(
+    file: &mut tokio::fs::File,
+    bytes: &[u8],
+    path: &str,
+) -> Result<(), ToolError> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let io_error = |error: std::io::Error| ToolError::Io(format!("{path}: {error}"));
+    file.set_len(0).await.map_err(io_error)?;
+    file.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(io_error)?;
+    file.write_all(bytes).await.map_err(io_error)?;
+    file.flush().await.map_err(io_error)?;
+    Ok(())
+}
+
 pub(crate) async fn write_file(
     workspace: &Workspace,
     path: &str,
@@ -240,9 +373,8 @@ pub(crate) async fn write_file(
             .await
             .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
     }
-    tokio::fs::write(&full, content)
-        .await
-        .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
+    let mut file = open_checked(workspace, path, &full, true).await?;
+    replace_contents(&mut file, content.as_bytes(), path).await?;
     Ok(format!(
         "wrote {} bytes to {}",
         content.len(),
@@ -267,11 +399,15 @@ pub(crate) async fn edit_file(
         return Ok(edited(&shown, count, replace_all));
     }
     let (full, _lock) = lock_target(workspace, path).await?;
-    let text = read_text(&full, path).await?;
-    let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
-    tokio::fs::write(&full, replaced)
+    let mut file = open_checked(workspace, path, &full, false).await?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
         .await
         .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ToolError::Invalid(format!("{path} is not UTF-8 text")))?;
+    let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
+    replace_contents(&mut file, replaced.as_bytes(), path).await?;
     Ok(edited(&workspace.display(&full), count, replace_all))
 }
 
@@ -336,13 +472,6 @@ pub(crate) async fn list_dir(
     }
     entries.sort();
     Ok(page_listing(&workspace.display(&full), &entries, offset))
-}
-
-async fn read_text(full: &Path, shown: &str) -> Result<String, ToolError> {
-    let bytes = tokio::fs::read(full)
-        .await
-        .map_err(|error| ToolError::Io(format!("{shown}: {error}")))?;
-    String::from_utf8(bytes).map_err(|_| ToolError::Invalid(format!("{shown} is not UTF-8 text")))
 }
 
 #[cfg(test)]
