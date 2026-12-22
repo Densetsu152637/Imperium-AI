@@ -1703,10 +1703,11 @@ impl Agent {
             }
         }
         *lock(&self.pending_rewrite) = None;
-        self.host_question
-            .store(tool.is_question(), Ordering::SeqCst);
+        let question = tool
+            .is_question()
+            .then(|| marks::Raised::new(&self.host_question));
         let output = self.run_provider(tool, call).await;
-        self.host_question.store(false, Ordering::SeqCst);
+        drop(question);
         // What the host runs was fixed before the hook saw the call, so it cannot be rewritten.
         if lock(&self.pending_rewrite).take().is_some() {
             return refuse(
@@ -1971,10 +1972,10 @@ impl Agent {
         });
         let mut rewritten = call.clone();
         rewritten.function.arguments = arguments;
-        *lock(&self.rewritten_from) = Some(original);
+        let mark = self.mark_rewritten(original);
         *lock(&self.ran_rewritten) = Some(rewritten.function.arguments.clone());
         let output = self.run_tool_once(&rewritten).await;
-        *lock(&self.rewritten_from) = None;
+        drop(mark);
         *lock(&self.pending_rewrite) = None;
         format!("{REWRITE_NOTE}{output}")
     }

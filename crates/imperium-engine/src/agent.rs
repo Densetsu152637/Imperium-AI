@@ -51,6 +51,7 @@ mod effort_policy;
 mod ejection;
 mod fork;
 mod left_out;
+mod marks;
 mod memory;
 mod parallel;
 mod prompts;
@@ -317,12 +318,12 @@ pub(crate) struct Agent {
     /// Shared with the turn's Ratio model calls, which read it before each request they send.
     declined_turn: Arc<std::sync::atomic::AtomicBool>,
     /// A program's own question to the user is open: their No is its answer and ends no turn.
-    host_question: std::sync::atomic::AtomicBool,
+    host_question: Arc<std::sync::atomic::AtomicBool>,
     /// What the turn running now has cost.
     turn_cost: turn::TurnCost,
     /// Set while a call from the MCP bridge runs: this agent's permission requests then say so
     /// in their summary, so clients that must not answer them (the harness) can tell.
-    bridged: std::sync::atomic::AtomicBool,
+    bridged: Arc<std::sync::atomic::AtomicBool>,
     /// Set by a `tool.before` hook that rewrote the call in flight: the new arguments, for
     /// `run_tool` to check as a new call.
     pending_rewrite: Mutex<Option<String>>,
@@ -330,7 +331,7 @@ pub(crate) struct Agent {
     /// ask rule asked: the tool's own policy (memory's) does not ask about it again.
     rule_approved: std::sync::atomic::AtomicBool,
     /// While a rewritten call runs: the arguments the model gave, as the user is shown them.
-    rewritten_from: Mutex<Option<String>>,
+    rewritten_from: Arc<Mutex<Option<String>>>,
     /// The arguments the latest call ran with when a hook rewrote them.
     ran_rewritten: Mutex<Option<String>>,
     /// Outputs of a step's file reads that ran ahead of their turn, by call id, with the call
@@ -401,7 +402,7 @@ pub(crate) struct Agent {
     call_started: std::sync::atomic::AtomicBool,
     call_args_failed: std::sync::atomic::AtomicBool,
     /// The `run_script` program running now, if any (see [`script`]).
-    program: Mutex<Option<script::Program>>,
+    program: Arc<Mutex<Option<script::Program>>>,
     /// The folders the file calls of the latest program worked in, which the turn loop loads
     /// instruction files for once the program's own call is done.
     program_touched: Mutex<Vec<PathBuf>>,
@@ -694,12 +695,12 @@ impl Agent {
             refused_by: Mutex::new(None),
             budget_stopped: false,
             declined_turn: Arc::default(),
-            host_question: std::sync::atomic::AtomicBool::new(false),
+            host_question: Arc::default(),
             turn_cost: turn::TurnCost::default(),
-            bridged: std::sync::atomic::AtomicBool::new(false),
+            bridged: Arc::default(),
             pending_rewrite: Mutex::new(None),
             rule_approved: std::sync::atomic::AtomicBool::new(false),
-            rewritten_from: Mutex::new(None),
+            rewritten_from: Arc::default(),
             ran_rewritten: Mutex::new(None),
             prefetched: Mutex::new(HashMap::new()),
             state: SessionState::default(),
@@ -725,7 +726,7 @@ impl Agent {
             reported_tools: Mutex::new(HashSet::new()),
             call_started: std::sync::atomic::AtomicBool::new(false),
             call_args_failed: std::sync::atomic::AtomicBool::new(false),
-            program: Mutex::new(None),
+            program: Arc::default(),
             program_touched: Mutex::new(Vec::new()),
             labelled: 0,
             ratio: None,
@@ -1002,17 +1003,12 @@ impl Agent {
             Err(error) => return (false, format!("error: {error}")),
         };
         self.last_tool_ok.store(false, Ordering::SeqCst);
-        self.bridged.store(true, Ordering::SeqCst);
+        let bridged = marks::Raised::new(&self.bridged);
         let output = self.run_tool(&call).await;
-        self.bridged.store(false, Ordering::SeqCst);
+        drop(bridged);
         (self.last_tool_ok.load(Ordering::SeqCst), output)
     }
 
-    /// Ends the marking of permission requests as bridged (a bridged call that was cut short
-    /// leaves it set).
-    pub(crate) fn end_bridged(&self) {
-        self.bridged.store(false, Ordering::SeqCst);
-    }
     /// Whether a person reads this session's turns; see [`is_attended`].
     fn attended(&self) -> bool {
         is_attended(&self.shared)
