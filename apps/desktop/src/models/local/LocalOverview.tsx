@@ -8,8 +8,8 @@
 // Local models panel; the model browser (models/browser) is where models are found.
 
 import { Check, FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
-import { useRef, useState } from "react";
-import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelUseResult } from "@imperium/protocol";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelTuneCancelResult, ModelTuneStatusResult, ModelUseResult, TuneRun } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
 import { Badge, EmptyState, Notice } from "@imperium/ui";
@@ -27,12 +27,14 @@ import { LOCAL_OFF_NOTE, localEnabled, offReason, rowIsOff, runRescan, setLocalE
 import { arrangeModels, markOf, type ModelMark } from "../modelPrefs";
 import { HfDownload } from "./HfDownload";
 import { RuntimeCard } from "./RuntimeCard";
+import { TuneState } from "./TuneState";
 import {
   answerDefaultOffer,
   canRemove,
   defaultOffer,
   defaultOfferAnswered,
   downloadFolders,
+  mergeTuneRun,
   removeFolder,
   removeModel,
   removeQuestion,
@@ -294,6 +296,37 @@ function LocalSwitchCard({
   );
 }
 
+/** The tuned models and tuning runs, kept current, with the calls that start and stop a run. */
+function useTuning(client: DaemonClient | null, onError: (error: string | null) => void) {
+  const [status, setStatus] = useState<ModelTuneStatusResult | null>(null);
+  const load = useCallback(() => {
+    client?.call<ModelTuneStatusResult>("models.tune_status", {}).then(setStatus, (failure) => onError(message(failure)));
+  }, [client, onError]);
+  useEffect(() => {
+    if (!client) return;
+    load();
+    // Follows runs started anywhere (the CLI, another window).
+    return client.onNotification((notification) => {
+      if (notification.method !== "models.tune_progress") return;
+      const run = notification.params as TuneRun;
+      setStatus((now) => now && { ...now, runs: mergeTuneRun(now.runs, run) });
+      if (run.state !== "running") load();
+    });
+  }, [client, load]);
+  const tune = (model: string) => {
+    if (!client) return;
+    onError(null);
+    callGated<TuneRun>(client, "models.tune", { model }).then(
+      (run) => setStatus((now) => now && { ...now, runs: mergeTuneRun(now.runs, run) }),
+      (failure) => onError(message(failure)),
+    );
+  };
+  const cancel = (runId: string) => {
+    if (client) callGated<ModelTuneCancelResult>(client, "models.tune_cancel", { run_id: runId }).catch((failure) => onError(message(failure)));
+  };
+  return { status, tune, cancel };
+}
+
 /**
  * The models found, each with Use (make it the default), Test (load it and send a prompt), Unload
  * while loaded, Remove for a download, Settings, and the favourite and hide toggles: favourites
@@ -323,6 +356,7 @@ function ModelTable({
   const [working, setWorking] = useState<string | null>(null);
   const { marks, toggle } = useModelMarks();
   const [offerAnswered, setOfferAnswered] = useState(() => defaultOfferAnswered(localStorage));
+  const tuning = useTuning(client, setError);
 
   if (listing.models.length === 0) {
     return (
@@ -381,6 +415,7 @@ function ModelTable({
     if (client) void act(row, () => removeModel(asUser(client), row).then(removedText));
   };
   const arranged = arrangeModels(listing.models, localSpec, marks);
+  const busyTuning = tuning.status?.runs.some((run) => run.state === "running") ?? false;
   const modelRows = (row: LocalModelRow, hidden: boolean) => {
     const spec = localSpec(row);
     return (
@@ -417,6 +452,19 @@ function ModelTable({
         onCancelRemove={() => setRemoving(null)}
         onSettings={() => onConfigure(row.id)}
         onMark={(mark) => toggle(spec, mark)}
+        tune={
+          row.runtime === "llamacpp" ? (
+            <TuneState
+              name={row.alias ?? row.id}
+              tuned={tuning.status?.models.find((one) => one.model === row.id)}
+              run={tuning.status?.runs.filter((one) => one.model === row.id).at(-1)}
+              inUse={tuning.status?.in_use ?? true}
+              disabled={!client || busyTuning || row.problem != null || rowIsOff(listing, row)}
+              onTune={() => tuning.tune(row.id)}
+              onCancel={tuning.cancel}
+            />
+          ) : null
+        }
       />
     );
   };
@@ -503,6 +551,7 @@ function ModelRows({
   onCancelRemove,
   onSettings,
   onMark,
+  tune,
 }: {
   row: LocalModelRow;
   isDefault: boolean;
@@ -531,6 +580,8 @@ function ModelRows({
   onConfirmRemove: () => void;
   onCancelRemove: () => void;
   onSettings: () => void;
+  /** The tuning line, for a llama.cpp model. */
+  tune: ReactNode;
 }) {
   const fit = `${placement(row)}${row.tokens_per_s != null ? ` · ${row.tokens_per_s.toFixed(1)} tok/s` : ""}`;
   const name = row.alias ?? row.id;
@@ -558,6 +609,7 @@ function ModelRows({
             </span>
             <span className="muted fit-inline">{fit}</span>
           </span>
+          {tune}
         </td>
         <td role="cell">{row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")}</td>
         <td role="cell">{gib(row.size_bytes)}</td>
