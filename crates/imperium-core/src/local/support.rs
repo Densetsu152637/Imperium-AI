@@ -32,6 +32,8 @@ struct Probed {
 #[derive(Debug, Clone)]
 struct Notice {
     spec: String,
+    /// Whether it could not be taken out of `models.default`.
+    still_set: bool,
     text: String,
 }
 
@@ -84,15 +86,29 @@ impl Support {
         supervisor.mark_support(known.as_ref().and_then(|known| known.build));
     }
 
-    /// The notice to show beside `settings`' default model: it goes once another one is chosen.
+    /// The notice to show beside `settings`' default model, while it is true of it: a model that
+    /// was cleared is not the default now, and one that could not be cleared still is.
     pub(super) fn default_notice(&self, settings: &Settings) -> Option<String> {
         let notice = lock(&self.notice).clone()?;
-        settings
-            .models
-            .default
-            .as_deref()
-            .is_none_or(|default| settings.models.spec_of(default) == notice.spec)
-            .then_some(notice.text)
+        let applies = match settings.models.default.as_deref() {
+            None => !notice.still_set,
+            Some(default) => notice.still_set && settings.models.spec_of(default) == notice.spec,
+        };
+        applies.then_some(notice.text)
+    }
+
+    /// Drops the notice once its model is none of the `unsupported` ones, so the model can be
+    /// the default again, and be cleared again.
+    fn forget_outdated_notice(&self, unsupported: &[(String, String)]) {
+        let mut notice = lock(&self.notice);
+        let outdated = notice.as_ref().is_some_and(|notice| {
+            !unsupported
+                .iter()
+                .any(|(id, _)| notice.spec == format!("{LLAMACPP_ENDPOINT}:{id}"))
+        });
+        if outdated {
+            *notice = None;
+        }
     }
 }
 
@@ -129,6 +145,8 @@ impl DaemonState {
         let Some(local) = self.local_runtime() else {
             return;
         };
+        let unsupported = local.supervisor.unsupported();
+        local.support.forget_outdated_notice(&unsupported);
         let settings = self.settings();
         let Some(default) = settings.models.default.as_deref() else {
             return;
@@ -137,10 +155,8 @@ impl DaemonState {
         let Some((LLAMACPP_ENDPOINT, id)) = spec.split_once(':') else {
             return;
         };
-        let Some((_, problem)) = local
-            .supervisor
-            .unsupported()
-            .into_iter()
+        let Some((_, problem)) = unsupported
+            .iter()
             .find(|(unsupported, _)| unsupported == id)
         else {
             return;
@@ -167,6 +183,7 @@ impl DaemonState {
             Ok(()) => Some("it is set outside your own settings".to_string()),
             Err(why) => Some(why),
         };
+        let still_set = kept.is_some();
         let text = match kept {
             None => format!("{spec} is no longer the default model: it {problem}."),
             Some(why) => format!(
@@ -177,6 +194,7 @@ impl DaemonState {
         tracing::warn!(%spec, "{text}");
         *lock(&local.support.notice) = Some(Notice {
             spec: spec.to_string(),
+            still_set,
             text,
         });
     }

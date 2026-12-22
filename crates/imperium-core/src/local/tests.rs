@@ -404,6 +404,54 @@ async fn a_default_that_becomes_unsupported_is_cleared_with_a_notice() {
 }
 
 #[tokio::test]
+async fn a_default_supported_again_has_no_notice_and_can_be_cleared_again() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon_defaulting_to_qwen4(home.path());
+    let supervisor = Arc::clone(&state.local_runtime().unwrap().supervisor);
+    let make_default = || {
+        let paths = Paths::under(home.path());
+        let default = serde_json::json!("llamacpp:qwen4");
+        imperium_config::set_user_setting(&paths, "models.default", &default, []).unwrap();
+        crate::onboarding::apply_saved(&state, |next, fresh| {
+            next.models.default.clone_from(&fresh.models.default);
+        })
+        .unwrap();
+        assert_eq!(
+            state.local_models().default_model.as_deref(),
+            Some("llamacpp:qwen4")
+        );
+    };
+    let assert_cleared = || {
+        state.clear_unsupported_default();
+        let listing = state.local_models();
+        assert_eq!(listing.default_model, None);
+        assert!(listing.default_notice.is_some());
+    };
+    supervisor.mark_support(Some(12_180));
+    assert_cleared();
+
+    // Set again by hand while it is still unsupported: the notice does not say it is not the
+    // default, and it is cleared again.
+    make_default();
+    assert_eq!(state.local_models().default_notice, None);
+    assert_cleared();
+
+    // The runtime is updated, and the model is made the default again.
+    supervisor.mark_support(Some(12_969));
+    state.clear_unsupported_default();
+    assert_eq!(state.local_models().default_notice, None);
+    make_default();
+    state.clear_unsupported_default();
+    let listing = state.local_models();
+    assert_eq!(listing.default_model.as_deref(), Some("llamacpp:qwen4"));
+    assert_eq!(listing.default_notice, None);
+
+    // A rollback clears it again.
+    supervisor.mark_support(Some(12_180));
+    assert_cleared();
+}
+
+#[tokio::test]
 async fn a_model_with_a_problem_is_refused_as_the_default() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon_defaulting_to_qwen4(home.path());
