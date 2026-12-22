@@ -145,7 +145,7 @@ impl Entry {
     fn names(&self, tool: &str) -> bool {
         if self.mapped.is_empty() {
             self.tool == tool
-                || (self.tool.contains('*') && permissions::glob(&self.tool, tool, false))
+                || (self.tool.contains('*') && imperium_api::glob::exact(&self.tool, tool, false))
         } else {
             self.mapped.contains(&tool)
         }

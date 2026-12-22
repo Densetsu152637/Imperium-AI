@@ -3,8 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+use imperium_api::glob::exact;
+
 use super::{Scope, Stop};
-use crate::permissions::{FLOOR_PATHS, glob};
+use crate::permissions::FLOOR_PATHS;
 use crate::read_only::CREDENTIAL_PATHS;
 use crate::rules::normalise_path_for;
 
@@ -296,7 +298,10 @@ pub(super) fn check_secret_markers(line: &str) -> Result<(), Stop> {
     }
     let tokens: Vec<&str> = line.split(separator).filter(|t| !t.is_empty()).collect();
     for (index, token) in tokens.iter().enumerate() {
-        if FLOOR_PATHS.iter().any(|pattern| glob(pattern, token, true)) {
+        if FLOOR_PATHS
+            .iter()
+            .any(|pattern| exact(pattern, token, true))
+        {
             return Err(Stop::Credentials);
         }
         let variable = token.starts_with('$')

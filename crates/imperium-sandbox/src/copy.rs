@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use imperium_policy::permissions::glob;
+use imperium_api::glob::{exact, wide};
 use serde::Serialize;
 
 use crate::{
@@ -98,6 +98,8 @@ pub struct CopyReport {
     pub copy_files: u64,
 }
 
+/// Whether an exclusion covers `rel`. Exclusions match widely, as deny rules do: `**/name` also
+/// leaves out names that end with `name`.
 fn excluded_by_glob(globs: &[String], rel: &str, is_dir: bool) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     globs.iter().any(|pattern| {
@@ -109,12 +111,12 @@ fn excluded_by_glob(globs: &[String], rel: &str, is_dir: bool) -> bool {
             return false;
         }
         if pattern.contains('/') {
-            glob(pattern, rel, FOLDS_CASE)
+            wide(pattern, rel, FOLDS_CASE)
                 || pattern
                     .strip_suffix("/**")
-                    .is_some_and(|dir| glob(dir, rel, FOLDS_CASE))
+                    .is_some_and(|dir| wide(dir, rel, FOLDS_CASE))
         } else {
-            glob(pattern, name, FOLDS_CASE)
+            wide(pattern, name, FOLDS_CASE)
         }
     })
 }
@@ -122,7 +124,7 @@ fn excluded_by_glob(globs: &[String], rel: &str, is_dir: bool) -> bool {
 pub(crate) fn is_extra_secret(name: &str) -> bool {
     EXTRA_SECRET_PATTERNS
         .iter()
-        .any(|pattern| glob(pattern, name, FOLDS_CASE))
+        .any(|pattern| exact(pattern, name, FOLDS_CASE))
 }
 
 pub(crate) fn is_secret(name: &str) -> bool {

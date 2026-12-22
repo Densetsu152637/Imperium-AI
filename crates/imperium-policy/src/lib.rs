@@ -13,6 +13,8 @@ pub mod migrate;
 pub mod packs;
 pub mod permissions;
 pub mod profile;
+#[cfg(test)]
+mod reach_tests;
 pub mod read_only;
 pub mod rules;
 pub mod scope;

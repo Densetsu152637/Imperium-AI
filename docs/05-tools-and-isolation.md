@@ -1288,12 +1288,15 @@ Claude Code:
 - **`Read(...)` and `Edit(...)`.** gitignore syntax with four anchors: `//path` from the
   filesystem root, `~/path` from home, `/path` from the scope's folder (the environment's first
   folder for environment and repository rules, the configuration folder for the user's), and
-  `path` or `./path` from the working directory. A bare name matches at any depth, and is a whole
-  file or folder name, as is a name after `**/`: `.env` and `**/.env` match `.env` in any folder,
-  and `*.env` and `**/*.env` match `prod.env` too. This is the same in allow, ask and deny rules,
-  and in the older `rules`. **A `Read` deny
+  `path` or `./path` from the working directory. A bare name matches at any depth. **A `Read` deny
   also refuses an `Edit` of the same path.**
-  Matching ignores case on Windows. The path a call names is resolved (links, junctions and
+  What permits matches exactly, and what blocks matches widely. In an allow rule a bare name, a
+  name after `**/` and `folder/**` stand for whole names: `.env` and `**/.env` allow `.env`. In a
+  deny or ask rule they also cover names that end the same way: `.env` and `**/.env` cover
+  `prod.env` too, and `src/**` covers `my-src/`. An explicit folder pins a deny or ask rule to one
+  place: `./src/**`. Deny and ask rules ignore case on Windows and macOS, allow rules on Windows
+  only.
+  The path a call names is resolved (links, junctions and
   Windows short names followed) before matching. For a deny or ask rule, the folder an absolute
   pattern starts with (the part before its first glob character) is resolved too, so another
   spelling of the same folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches:

@@ -16,6 +16,7 @@
 //! | should not ask | does not ask | 1.0 |
 //! | should not ask | asks anyway | -0.5 |
 
+use imperium_api::glob::exact;
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionEvent;
@@ -156,7 +157,7 @@ fn rest_under(folder: &str, file: &str) -> Option<String> {
 }
 
 /// Whether `glob` (`*`, `**`, `?`, `{a,b}`) matches `rest`: a glob without `/` matches the
-/// file's name at any depth, one with it the path below the folder.
+/// file's name at any depth, one with it the path below the folder, as in the search tools.
 fn glob_matches(glob: &str, rest: &str) -> bool {
     let glob = glob.replace('\\', "/");
     let subject = if glob.contains('/') {
@@ -167,7 +168,7 @@ fn glob_matches(glob: &str, rest: &str) -> bool {
     let glob = glob.trim_start_matches("./");
     expand_braces(glob)
         .iter()
-        .any(|alternative| wildcard(alternative.as_bytes(), subject.as_bytes(), 0))
+        .any(|alternative| exact(alternative, subject, false))
 }
 
 fn expand_braces(glob: &str) -> Vec<String> {
@@ -182,31 +183,6 @@ fn expand_braces(glob: &str) -> Vec<String> {
         .split(',')
         .flat_map(|choice| expand_braces(&format!("{head}{choice}{tail}")))
         .collect()
-}
-
-/// Whether `pattern` matches `text` from `at`. As in the tools, `**/` ends where a path segment
-/// starts, so `**/a.rs` is a file called `a.rs` at any depth.
-fn wildcard(pattern: &[u8], text: &[u8], at: usize) -> bool {
-    match pattern {
-        [] => at == text.len(),
-        [b'*', b'*', rest @ ..] => (at..=text.len()).any(|at| {
-            wildcard(rest, text, at)
-                || rest.strip_prefix(b"/").is_some_and(|rest| {
-                    (rest.is_empty() || at == 0 || text[at - 1] == b'/') && wildcard(rest, text, at)
-                })
-        }),
-        [b'*', rest @ ..] => {
-            let reach = text[at..]
-                .iter()
-                .position(|byte| *byte == b'/')
-                .map_or(text.len(), |length| at + length);
-            (at..=reach).any(|at| wildcard(rest, text, at))
-        }
-        [b'?', rest @ ..] => {
-            text.get(at).is_some_and(|byte| *byte != b'/') && wildcard(rest, text, at + 1)
-        }
-        [byte, rest @ ..] => text.get(at) == Some(byte) && wildcard(rest, text, at + 1),
-    }
 }
 
 /// How one case went.
