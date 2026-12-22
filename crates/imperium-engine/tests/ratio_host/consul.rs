@@ -53,7 +53,11 @@ fn consul_reviews_the_h2_plan_on_ratio_host() {
         critique["verdict"].as_str(),
         Some("accept" | "revise")
     ));
-    assert_eq!(lock(&seen).len(), 7, "one model call per method");
+    assert_eq!(
+        lock(&seen).len(),
+        6,
+        "one model call per method, but none for grounding: the plan cites no URL"
+    );
     // The main conversation: the user's message, then the critique.
     let main = host.main_conversation();
     assert_eq!(main.len(), 2);
@@ -128,6 +132,7 @@ fn arguments(builtin: &str) -> Vec<(&'static str, Value)> {
         "eval.metric" => vec![("name", Value::text("m")), ("value", Value::float(1.0))],
         "tools.has" => vec![("name", Value::text("web_search"))],
         "model.window" => vec![("model", Value::text("princeps"))],
+        "model.resolve" => vec![("m", Value::text("princeps"))],
         "meta.setting" => vec![
             ("key", Value::text("calculator")),
             ("package", Value::text("user:consul")),
@@ -176,6 +181,7 @@ fn every_engine_operation_of_consuls_program_is_answered() {
         "eval.is_headless",
         "tools.has",
         "model.window",
+        "model.resolve",
         "meta.setting",
     ] {
         assert!(

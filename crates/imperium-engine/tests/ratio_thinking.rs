@@ -23,16 +23,16 @@ const REPLY_CAP: u32 = 700;
 
 type Bodies = Arc<Mutex<Vec<Value>>>;
 
-/// A server that answers every call `yes` and keeps what it was sent.
-async fn serve() -> (String, Bodies) {
+/// A server that answers every call `reply` and keeps what it was sent.
+async fn serve(reply: &'static str) -> (String, Bodies) {
     let bodies = Bodies::default();
     let seen = Arc::clone(&bodies);
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| {
             seen.lock().unwrap().push(body);
-            async {
-                let chunk = json!({"choices":[{"delta":{"content":"yes"},"finish_reason":"stop"}]});
+            async move {
+                let chunk = json!({"choices":[{"delta":{"content":reply},"finish_reason":"stop"}]});
                 format!("data: {chunk}\n\ndata: [DONE]\n\n")
             }
         }),
@@ -85,6 +85,29 @@ impl LocalModels for Runtime {
     }
 }
 
+/// The Consul package this repository ships, for a profile that imports it.
+fn add_consul(registry: &mut MemoryRegistry) {
+    let package = PackageId::new(
+        Source::User,
+        ratio::PackageName::parse("consul").expect("a package name"),
+    );
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harnesses/consul");
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "ratio")
+        {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let file = RelPath::parse(name).unwrap();
+            if name == "main.ratio" {
+                registry.set_entry(&package, file.clone());
+            }
+            registry.add_file(&package, file, std::fs::read(&path).unwrap());
+        }
+    }
+}
+
 /// A session of the profile `source` on the model at `url`, `local` or hosted; its folder lives as
 /// long as it.
 fn start(
@@ -101,11 +124,12 @@ fn start(
     let main = RelPath::parse("main.ratio").unwrap();
     registry.set_entry(&package, main.clone());
     registry.add_file(&package, main, source.as_bytes().to_vec());
+    add_consul(&mut registry);
     let harness = Harness {
         program: compile(&registry, "user:thinker")
             .unwrap_or_else(|error| panic!("the profile does not compile: {error:?}")),
         source: "user".into(),
-        aliases: Default::default(),
+        aliases: [("princeps".to_owned(), None)].into(),
         settings: Default::default(),
         headless: false,
         cost_cap: None,
@@ -214,8 +238,8 @@ async fn run(session: &Session) -> Vec<SessionEvent> {
     }
 }
 
-async fn local() -> (String, Bodies, Arc<Runtime>) {
-    let (url, bodies) = serve().await;
+async fn local(reply: &'static str) -> (String, Bodies, Arc<Runtime>) {
+    let (url, bodies) = serve(reply).await;
     let runtime = Arc::new(Runtime {
         url: url.clone(),
         asked: Mutex::default(),
@@ -273,7 +297,7 @@ pub harness turn(turn: Turn) -> Reply
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_programs_thinking_reaches_the_model_and_its_calls_ask_for_the_reply_limit() {
-    let (url, bodies, runtime) = local().await;
+    let (url, bodies, runtime) = local("yes").await;
     let seen = turn(EFFORTS, &url, &runtime).await;
 
     let bodies = bodies.lock().unwrap();
@@ -340,7 +364,7 @@ pub harness turn(turn: Turn) -> Reply
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_session_is_told_once_that_its_answer_is_being_checked() {
-    let (url, _, runtime) = local().await;
+    let (url, _, runtime) = local("yes").await;
     let seen = turn(CHECKED, &url, &runtime).await;
     let at = |wanted: &dyn Fn(&SessionEvent) -> bool| seen.iter().position(wanted);
     let told: Vec<_> = seen
@@ -363,7 +387,7 @@ async fn the_session_is_told_once_that_its_answer_is_being_checked() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hosted_models_calls_carry_only_what_the_program_asks() {
-    let (url, bodies, runtime) = local().await;
+    let (url, bodies, runtime) = local("yes").await;
     let (session, _dir) = start(EFFORTS, &url, &runtime, false);
     run(&session).await;
     let bodies = bodies.lock().unwrap();
@@ -406,7 +430,7 @@ pub harness turn(turn: Turn) -> Reply
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_changed_session_effort_reaches_a_profiles_next_call_with_its_limit() {
-    let (url, bodies) = serve().await;
+    let (url, bodies) = serve("yes").await;
     let runtime = Arc::new(Runtime {
         url: url.clone(),
         asked: Mutex::default(),
@@ -428,4 +452,57 @@ async fn a_changed_session_effort_reaches_a_profiles_next_call_with_its_limit() 
     let asked = runtime.asked.lock().unwrap();
     let extra: Vec<_> = asked.iter().map(|request| request.extra_reply).collect();
     assert_eq!(extra, [4_096, 16_384]);
+}
+
+const REVIEW: &str = r#"meta { name: "thinker", version: "0.1.0", description: "review limits test" }
+
+import user:consul { consul, on_local, CriticMethod, Kind, PRINCEPS }
+
+const CHANGE = "File: stats.py (edited)\n@@ -1 +1 @@\n-return 0\n+return sum(values) / len(values)"
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let light = on_local(PRINCEPS)
+  let all = consul(CHANGE, Kind.diff, "Goal: average the values.", light: light) with { thinking: { off: light } }
+  let one = consul(CHANGE, Kind.diff, "Goal: average the values.", only: [CriticMethod.counter_model], light: light) with { thinking: { off: light } }
+  { text: "{list.len(all.failed) + list.len(one.failed)} failed", status: ReplyStatus.done }
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consuls_methods_answer_short_and_without_thinking_and_a_narrowed_review_asks_once() {
+    let (url, bodies, runtime) = local(r#"{"findings": []}"#).await;
+    turn(REVIEW, &url, &runtime).await;
+    let bodies = bodies.lock().unwrap();
+    // Counter-model and defeaters, then counter-model alone: the change cites no URL and holds no
+    // arithmetic, so grounding and reproduce ask nothing.
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+    for body in bodies.iter() {
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"], false,
+            "{body}"
+        );
+        // The method's own 1,500 is above this model's limit of 700.
+        assert_eq!(body["max_tokens"], REPLY_CAP, "{body}");
+        assert_eq!(
+            body["temperature"], 0.0,
+            "a method's own limit leaves the review's temperature: {body}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_reviewer_keeps_its_thinking_and_its_reply_length() {
+    let (url, bodies, runtime) = local(r#"{"findings": []}"#).await;
+    let (session, _dir) = start(REVIEW, &url, &runtime, false);
+    run(&session).await;
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+    for body in bodies.iter() {
+        for lighter in ["chat_template_kwargs", "reasoning_effort", "max_tokens"] {
+            assert!(body.get(lighter).is_none(), "{lighter}: {body}");
+        }
+    }
 }

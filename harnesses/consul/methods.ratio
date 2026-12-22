@@ -24,6 +24,8 @@ pub type Brief = {
   /// The verified clean shots (`clean_pool`), or none for a method that shows none or when the
   /// pool could not be built.
   shots: ExamplePool<Str>?,
+  /// The most tokens of one reply (`reply_cap`); none is the model's own limit.
+  most: Int?,
 }
 
 /// The Machiavelli persona slot. Kept here, apart from every role text, so a method's frozen
@@ -138,6 +140,16 @@ const REPRODUCE_SYSTEM = """
   Claim 2). Never compute or correct a number. If there is none, return an empty list.
   """
 
+/// The most tokens of one reply of a method of a light review: three findings with their quotes, with
+/// room to spare. A method answers one narrow question, so a longer reply is padding or a loop.
+const REPLY_TOKENS = 1500
+
+/// A method's reply limit in a `light` review, and none in any other. A hosted model's hidden
+/// reasoning counts toward its reply, so a small limit there could leave no answer.
+pub fn reply_cap(light: Bool) -> Int? {
+  if light { REPLY_TOKENS } else { none }
+}
+
 /// How many clean shots a method is shown: the ones of its artifact's kind nearest the artifact.
 const SHOTS_SHOWN = 2
 
@@ -247,7 +259,7 @@ fn ask(m: Method, system: Str, b: Brief) -> Reviewed {
     data b.artifact as "artifact"
     data b.sources as "sources you may cite"
     format MethodFindings
-  }, { quote: { ground: ["artifact"], repair: false } })
+  }, { sampling: { max_tokens: b.most }, quote: { ground: ["artifact"], repair: false } })
   settle(m, out, source_urls(b.sources))
 }
 
@@ -528,7 +540,7 @@ pub harness reproduce(b: Brief) -> [Finding]
     system REPRODUCE_SYSTEM
     data b.artifact as "artifact"
     format Rechecks
-  }, { quote: { ground: ["artifact"], repair: false } })
+  }, { sampling: { max_tokens: b.most }, quote: { ground: ["artifact"], repair: false } })
   let claims = claims_in(b.artifact)
   var out: [Finding] = []
   for q in r.arithmetic {
@@ -616,7 +628,8 @@ type CitedClaims = { claims: [Cited] }
 
 /// Grounding: every URL the artifact cites must be one of the given sources, compared as whole
 /// URLs with trailing punctuation removed (deterministic), and every claim that cites a given
-/// source must agree with it (`think.verify`, against that source's text only). A finding's
+/// source must agree with it (`think.verify`, against that source's text only). An artifact that
+/// cites no URL costs no model call. A finding's
 /// location is the claim or step the URL sits in. Cited paths and symbols are not checked yet: an
 /// eval workspace is empty, so a missing file there proves nothing.
 pub harness grounding(b: Brief) -> [Finding]
@@ -624,7 +637,12 @@ pub harness grounding(b: Brief) -> [Finding]
 {
   var out: [Finding] = []
   let given = source_urls(b.sources)
-  for link in cited_urls(b.artifact) {
+  let cited = cited_urls(b.artifact)
+  if list.is_empty(cited) {
+    // Nothing is cited, so there is no claim to copy out: no model call.
+    return []
+  }
+  for link in cited {
     if not list.contains(given, link) {
       out = list.push(out, grounded(location_of(b.artifact, link), "The artifact cites {link}, which is not among the given sources.", link, Basis.check, "Cite a given source or drop the claim."))
     }
@@ -633,7 +651,7 @@ pub harness grounding(b: Brief) -> [Finding]
     system "Copy out each claim in the artifact that cites a URL, with the URL exactly as written and where the claim is (Claim 2, Step 4). Do not judge them."
     data b.artifact as "artifact"
     format CitedClaims
-  })
+  }, { sampling: { max_tokens: b.most } })
   for c in list.take(claims.claims, 6) {
     let link = re.replace(r"[.,;:]+$", text.trim(c.url), "")
     if list.contains(given, link) {
@@ -675,7 +693,7 @@ pub harness rivals(b: Brief) -> [Finding]
     system RIVAL_NAME_SYSTEM
     data b.goals as "goals"
     data b.artifact as "artifact"
-  })
+  }, { sampling: { max_tokens: b.most } })
   if re.replace(r"[.!]+$", text.lower(text.trim(rival)), "") == "none" {
     return []
   }
@@ -687,7 +705,7 @@ pub harness rivals(b: Brief) -> [Finding]
     data rival as "the rival approach"
     data b.sources as "sources"
     data text.show(t.record) as "the debate so far"
-  })
+  }, { sampling: { max_tokens: b.most } })
   let result = think.debate(
     b.goals,
     sides: [
@@ -726,7 +744,7 @@ pub harness precedent(b: Brief) -> Reviewed
   let query = model.generate(prompt {
     system "Write one web search query, under ten words, for experience reports on the approach this artifact takes. Only the query."
     data b.artifact as "artifact"
-  })
+  }, { sampling: { max_tokens: b.most } })
   let hits = tools.web_search(text.truncate(text.trim(query), 120), count: 5)
   let out = model.generate_as::<MethodFindings>(prompt {
     system PRECEDENT_SYSTEM
@@ -735,7 +753,7 @@ pub harness precedent(b: Brief) -> Reviewed
     data b.artifact as "artifact"
     data text.show(hits) as "search results"
     format MethodFindings
-  }, { quote: { ground: ["artifact"], repair: false } })
+  }, { sampling: { max_tokens: b.most }, quote: { ground: ["artifact"], repair: false } })
   settle(Method.precedent, out, list.concat(source_urls(b.sources), cited_urls(text.show(hits))))
 }
 
@@ -760,7 +778,7 @@ pub harness delta(b: Brief, prior: ConsulCritique) -> (Reviewed, [Untrusted<Str>
     data b.artifact as "the revision"
     data b.sources as "sources you may cite"
     format DeltaOut
-  }, { quote: { ground: ["the revision"], repair: false } })
+  }, { sampling: { max_tokens: b.most }, quote: { ground: ["the revision"], repair: false } })
   (settle(Method.delta, { findings: out.findings }, source_urls(b.sources)), out.resolved)
 }
 
@@ -777,7 +795,7 @@ pub harness improvement(b: Brief, scope: Untrusted<Str>) -> ([Improvement], [Unt
     data scope as "scope asked for"
     data b.artifact as "artifact"
     format ImprovementOut
-  })
+  }, { sampling: { max_tokens: b.most } })
   (ranked(out), deferred(out))
 }
 
@@ -945,7 +963,7 @@ test "the arithmetic check has a claim to check in a real shot" {
 }
 
 test "a selection that fails leaves the method running without shots" {
-  let b: Brief = { artifact: "x", kind: ArtifactKind.plan, goals: "", sources: "", persona: false, shots: clean_pool() }
+  let b: Brief = { artifact: "x", kind: ArtifactKind.plan, goals: "", sources: "", persona: false, shots: clean_pool(), most: none }
   // k outside 0..16 is Invalid: the shots are dropped and nothing raises.
   let after_failure = shown_k(b, 99)
   let normal = shown_k(b, SHOTS_SHOWN)

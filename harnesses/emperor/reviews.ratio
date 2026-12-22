@@ -2,7 +2,11 @@
 // subagent's report. Each leaves the gate open and says so when a review fails or is incomplete.
 
 import user:consul {
-  Kind, Review, consul, improve, review_budget
+  CriticMethod, Kind, PRINCEPS, Review, consul, improve, on_local, review_budget
+}
+
+import "./changes.ratio" {
+  small_change
 }
 
 import "./gate.ratio" {
@@ -42,7 +46,8 @@ pub const OPEN_RISKS = "Before you finish: the risks below are still open (findi
 pub fn review_plan(conv: Conversation, p: Untrusted<Plan>, gate: Gate, scope: UserText, window: Int) -> Gate {
   eval.metric("emperor_plan_rounds", 1.0)
   let artifact = text.show(p)
-  match result(|| consul(artifact, Kind.plan, p.goal, prior: gate.prior) with { budget: review_budget(window) }) {
+  let light = on_local(PRINCEPS)
+  match result(|| consul(artifact, Kind.plan, p.goal, prior: gate.prior, light: light) with { budget: review_budget(window), thinking: { off: light } }) {
     Ok { value } => {
       let c = value
       if not list.is_empty(c.failed) {
@@ -76,7 +81,8 @@ pub fn review_plan(conv: Conversation, p: Untrusted<Plan>, gate: Gate, scope: Us
 @allow(model_guard)
 fn improve_plan(conv: Conversation, artifact: Untrusted<Str>, goals: Untrusted<Str>, c: Review, g: Gate, scope: UserText, window: Int) -> Gate {
   eval.metric("emperor_improvement_rounds", 1.0)
-  match result(|| improve(artifact, Kind.plan, goals, c, scope: scope) with { budget: review_budget(window) }) {
+  let light = on_local(PRINCEPS)
+  match result(|| improve(artifact, Kind.plan, goals, c, scope: scope, light: light) with { budget: review_budget(window), thinking: { off: light } }) {
     Ok { value } => {
       eval.metric("emperor_improvements", math.to_float(list.len(value.improvements)))
       if not (list.is_empty(value.improvements) and list.is_empty(value.out_of_scope)) {
@@ -90,12 +96,20 @@ fn improve_plan(conv: Conversation, artifact: Untrusted<Str>, goals: Untrusted<S
   progress(after_improvement(g), "plan")
 }
 
+/// The methods that review `changes`, or none for all of them. On a local model, where each further
+/// method costs the user a wait after the answer, a small change (`small_change`) gets one question:
+/// in what situation it fails.
+pub fn questions(changes: Untrusted<Str>, light: Bool) -> [CriticMethod]? {
+  if light and small_change(changes) { [CriticMethod.counter_model] } else { none }
+}
+
 /// The final-diff gate's review of the turn's changes, as a delta review from its second round.
 /// A failed or incomplete review leaves the gate open, and the open-risk notice says so.
 @allow(model_guard)
 pub fn review_diff(conv: Conversation, changes: Untrusted<Str>, goals: Untrusted<Str>, gate: Gate, window: Int) -> Gate {
   eval.metric("emperor_diff_rounds", 1.0)
-  match result(|| consul(changes, Kind.diff, goals, prior: gate.prior) with { budget: review_budget(window) }) {
+  let light = on_local(PRINCEPS)
+  match result(|| consul(changes, Kind.diff, goals, prior: gate.prior, only: questions(changes, light), light: light) with { budget: review_budget(window), thinking: { off: light } }) {
     Ok { value } => {
       let c = value
       if not list.is_empty(c.failed) {
@@ -129,7 +143,8 @@ pub fn review_report(conv: Conversation, report: Untrusted<Str>, briefs: [Untrus
     message
   }
   eval.metric("emperor_report_reviews", 1.0)
-  match result(|| consul(report, Kind.report, goals) with { budget: review_budget(window) }) {
+  let light = on_local(PRINCEPS)
+  match result(|| consul(report, Kind.report, goals, light: light) with { budget: review_budget(window), thinking: { off: light } }) {
     Ok { value } => {
       if not list.is_empty(value.failed) {
         context.notice(conv, "Consul's review of the subagent's report is incomplete. Check the report yourself before building on it.", data: json.stringify(value))

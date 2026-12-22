@@ -291,9 +291,11 @@ pub(super) fn options_of(options: &[(Arc<str>, Value)]) -> Option<Value> {
 
 /// A sampling field: the call's `opts.sampling`, else the frame's `sampling` setting.
 pub(super) fn sampling_value(frame: &FrameCtx, opts: Option<&Value>, name: &str) -> Option<Value> {
+    // A call that sets one field leaves the others to the frame: they are present with no value.
     opts.and_then(|o| o.field("sampling"))
         .filter(|s| !s.is_none())
         .and_then(|s| s.field(name))
+        .filter(|v| !v.is_none())
         .or_else(|| frame.settings.sampling.as_ref().and_then(|s| s.field(name)))
         .filter(|v| !v.is_none())
 }
