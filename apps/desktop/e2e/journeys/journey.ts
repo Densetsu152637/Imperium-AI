@@ -20,6 +20,8 @@ export type Journey = {
   store?: Record<string, unknown>;
   /** Console errors the journey causes on purpose (a daemon that went away, a refused call). */
   expectedErrors?: RegExp[];
+  /** Window sizes the end state is also saved at, after the plan's three (matrix.ts). */
+  extraSizes?: { width: number; height: number }[];
   run(context: JourneyContext): Promise<void>;
 };
 
@@ -52,11 +54,6 @@ export type Gap = { id: string; stage: string; what: string };
  * so the list cannot go stale.
  */
 export const KNOWN_GAPS = {
-  paletteFocus: {
-    id: "J14-focus-after-palette",
-    stage: "UIX/3",
-    what: "after the command palette runs a command, focus is on the page body (and returns there when Settings closes), so nothing shows where it is",
-  },
   subagentScroll: {
     id: "J16-scroll-kept",
     stage: "UIX/4",
