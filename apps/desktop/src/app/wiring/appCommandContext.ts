@@ -6,6 +6,7 @@ import { sessionTitle } from "@imperium/client";
 import { environmentOf, groupSessions } from "../../panels/NavigationPanels";
 import { adjacentSession, listedIds } from "../../sessions/cycle";
 import { getLayout } from "../../layout/state";
+import { approvalCounts } from "../../sessions/approvals";
 import { resolvedTheme } from "../../settings/settings";
 import { SETTINGS_SECTIONS } from "../../settings/sections";
 import { PANELS } from "../panelCatalog";
@@ -74,7 +75,7 @@ export const commandListings = (ctx: CommandCtx) => {
     localModels: data.localModels?.models ?? [],
     modelMarks: settings.modelMarks,
     panels: panelRows(ctx),
-    approvalsWaiting: data.approvals.length,
+    approvalsWaiting: approvalCounts(data.approvals).waiting,
     settingsSections: SETTINGS_SECTIONS,
     theme: resolvedTheme(settings.theme),
     canCheckUpdates: !!updates,

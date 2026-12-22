@@ -12,3 +12,9 @@ export const withdrawApproval = (all: readonly ApprovalItem[], { id, reason }: A
 
 /** The requests the user can still answer. */
 export const waitingApprovals = (all: readonly ApprovalItem[]): ApprovalItem[] => all.filter((approval) => approval.withdrawn === undefined);
+
+/** `listed` keeps the panel on screen (a withdrawn card stays readable); only `waiting` asks for the user. */
+export const approvalCounts = (all: readonly ApprovalItem[]): { listed: boolean; waiting: number } => ({
+  listed: all.length > 0,
+  waiting: waitingApprovals(all).length,
+});

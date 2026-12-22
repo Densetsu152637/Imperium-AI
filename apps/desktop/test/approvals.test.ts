@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import type { ApprovalInfo } from "@imperium/protocol";
 
-import { waitingApprovals, withdrawApproval } from "../src/sessions/approvals.ts";
+import { approvalCounts, waitingApprovals, withdrawApproval } from "../src/sessions/approvals.ts";
 
 const asked = (id: number): ApprovalInfo => ({ id, kind: "tool", summary: `request ${id}`, requested_at: "2026-01-01T00:00:00Z" });
 
@@ -18,4 +18,10 @@ test("a withdrawn request can no longer be answered and keeps its reason", () =>
 
 test("a withdrawal of a request that is not listed changes nothing", () => {
   assert.deepEqual(withdrawApproval([asked(1)], { id: 9, reason: "x" }), [asked(1)]);
+});
+
+test("a withdrawn card stays listed but no longer counts as waiting", () => {
+  assert.deepEqual(approvalCounts(withdrawApproval([asked(1)], { id: 1, reason: "x" })), { listed: true, waiting: 0 });
+  assert.deepEqual(approvalCounts([asked(1)]), { listed: true, waiting: 1 });
+  assert.deepEqual(approvalCounts([]), { listed: false, waiting: 0 });
 });

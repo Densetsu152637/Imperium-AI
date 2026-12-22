@@ -19,7 +19,7 @@ Steps
 | 7 | Approve from notification | With the window in the background | A system notification "needs approval" (if enabled); activating it focuses the window on the request; title gets a dot prefix if "Mark the window title" is on |
 | 8 | Capped session | Open a session started from untrusted review comments | The footer shows a warn badge "capped (review wake)"; its tooltip: "Every call that is not a read asks, whatever the mode or the rules say, and an approval covers one call only..."; the card offers Allow and Deny only |
 | 9 | Nothing pending | Open the Approvals panel when idle | Empty state "Nothing to approve - Requests that need your yes or no appear here." |
-| 10 | A request is taken back | With code mode on, leave a program's request unanswered past its approval wait (`harness.script_approval_wait_secs`) | The transcript card loses its buttons and reads "Withdrawn: <reason>". For unattended work, the Approvals panel card does the same and offers "Dismiss"; the title count drops |
+| 10 | A request is taken back | With code mode on, leave a program's request unanswered past its approval wait (`harness.script_approval_wait_secs`) | The transcript card loses its buttons and reads "Withdrawn: <reason>". For unattended work, the Approvals panel card does the same and offers "Dismiss" and stays until dismissed; the title count, the titlebar attention mark and the palette count drop, the first-run tour is no longer held, and "Approvals" (Mod+Shift+A) says there is nothing to approve when no other request waits |
 
 Success criteria
 
