@@ -110,15 +110,24 @@ impl Supervisor {
     }
 
     /// Before `id` is loaded for a call of `request`: has it start with a pool the call fits in,
-    /// up to its ceiling, so the call does not restart it at once.
-    pub(super) fn note_demand(&self, id: &str, request: &LocalRequest) {
-        let launch = self.launch(id);
+    /// up to its ceiling, so the call does not restart it at once. A model loaded for an agent's
+    /// own call ([`Reason::Call`], not a restore or a resize) also starts no smaller than the
+    /// pool it recently needed.
+    pub(super) fn note_demand(&self, id: &str, request: &LocalRequest, cause: Reason) {
+        let mut launch = self.launch(id);
         let slot_aware = self
             .model(id)
             .and_then(|model| self.backend(model.format).map(|b| b.slot_aware()))
             .unwrap_or(false);
         if launch.pool_fixed || !slot_aware {
             return;
+        }
+        let remembered = lock(&self.memory).remembered(id);
+        if cause == Reason::Call
+            && let Some(pool) = remembered
+        {
+            self.grow_to(id, pool);
+            launch = self.launch(id);
         }
         let Some(need) = context::demand(request.prompt_tokens, launch.max_output_tokens) else {
             return;
@@ -134,9 +143,25 @@ impl Supervisor {
         *pool = (*pool).max(target);
     }
 
-    /// Forgets what `id`'s calls asked of its pool: it starts small again when next loaded.
+    /// Forgets what `id`'s calls asked of its pool: it starts small again when next loaded,
+    /// unless a call loads it while the pool is still remembered.
     pub(super) fn shrink(&self, id: &str) {
-        lock(&self.grown).remove(id);
+        let grown = lock(&self.grown).remove(id);
+        if let Some(pool) = grown {
+            lock(&self.memory).remember(id, pool);
+        }
+    }
+
+    /// Sets how long the pool a model needed is remembered after it is shrunk or unloaded
+    /// ([`crate::elastic::REMEMBER_POOL_FOR`] by default); zero remembers nothing.
+    pub fn set_pool_memory(&self, remember_for: Duration) {
+        lock(&self.memory).remember_for = remember_for;
+    }
+
+    /// Sets how long after a load a model is not restarted to move it to the GPU
+    /// ([`crate::elastic::GROW_DWELL`] by default).
+    pub fn set_promote_dwell(&self, dwell: Duration) {
+        lock(&self.memory).promote_dwell = dwell;
     }
 
     /// What loading `model` needs with the settings it is started with.

@@ -228,9 +228,10 @@ impl Supervisor {
         waited: Duration,
     ) -> Result<LoadFlow, AcquireError> {
         let priority = adm.request.priority;
-        self.note_demand(adm.id, adm.request);
+        self.note_demand(adm.id, adm.request, adm.cause);
         // Behind a load or unload in flight, perhaps of another model.
-        adm.waiting.set(LocalWait::OtherModel);
+        let restart = self.restart_wait(adm.id);
+        adm.waiting.set(restart.unwrap_or(LocalWait::OtherModel));
         let swapping = Arc::clone(&self.swapping).lock_owned();
         let swapping = tokio::time::timeout_at(*deadline, swapping)
             .await
@@ -239,7 +240,7 @@ impl Supervisor {
             Plan::Retry => Ok(LoadFlow::Retry),
             Plan::Load(load) => {
                 adm.waiting.set(if load.victims.is_empty() {
-                    LocalWait::Loading
+                    restart.unwrap_or(LocalWait::Loading)
                 } else {
                     LocalWait::SavingContext
                 });
@@ -285,6 +286,7 @@ impl Supervisor {
         if entry.in_use() > 0
             || entry.growing
             || entry.promoting
+            || lock(&self.memory).just_loaded(id)
             || (entry.placement.all_layers_on_gpu && !entry.cpu_pinned)
             || state.loaded.values().any(|other| other.in_use() > 0)
         {
