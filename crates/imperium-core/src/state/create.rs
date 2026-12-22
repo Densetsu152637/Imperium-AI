@@ -406,7 +406,7 @@ impl DaemonState {
         timeout: std::time::Duration,
     ) -> Result<String, String> {
         let mut reply = String::new();
-        let outcome = tokio::time::timeout(timeout, async {
+        let outcome = crate::autofix::review::in_time(session.id(), timeout, async {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -436,9 +436,9 @@ impl DaemonState {
         })
         .await;
         match outcome {
-            Ok(Ok(())) => Ok(reply.trim().to_string()),
-            Ok(Err(message)) => Err(message),
-            Err(_) => Err(format!(
+            Some(Ok(())) => Ok(reply.trim().to_string()),
+            Some(Err(message)) => Err(message),
+            None => Err(format!(
                 "timed out after {} s (an approval may be waiting)",
                 timeout.as_secs()
             )),
