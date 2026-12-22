@@ -109,6 +109,10 @@ struct Seen {
     bodies: Vec<Value>,
     /// The arguments of each call that started, as the session's events show them.
     started: Vec<String>,
+    /// The user was asked to approve a call (which ends the turn here).
+    asked: bool,
+    /// The files under the project when the turn ended.
+    files: Vec<PathBuf>,
 }
 
 impl Seen {
@@ -150,6 +154,17 @@ async fn run_in(
     ratio: bool,
     deny: Vec<PermissionRule>,
 ) -> Seen {
+    run_as(script, loop_guard, ratio, deny, PermissionMode::Full).await
+}
+
+/// [`run_in`] in permission mode `mode`.
+async fn run_as(
+    script: Arc<Script>,
+    loop_guard: LoopGuardConfig,
+    ratio: bool,
+    deny: Vec<PermissionRule>,
+    mode: PermissionMode,
+) -> Seen {
     let dir = tempfile::tempdir().unwrap();
     let journal = tempfile::tempdir().unwrap();
     let root = PathBuf::from(imperium_tools::plain_path(
@@ -161,8 +176,8 @@ async fn run_in(
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "spaced out\n").unwrap();
     let (url, bodies) = serve(script).await;
-    let permissions = Permissions::new(SharedRules::new(deny), SharedRules::default())
-        .with_mode(PermissionMode::Full);
+    let permissions =
+        Permissions::new(SharedRules::new(deny), SharedRules::default()).with_mode(mode);
     let workspace = Workspace::new(&root).unwrap().with_permissions(permissions);
     let options = SessionOptions {
         ratio_harness: ratio.then(|| {
@@ -247,7 +262,7 @@ async fn run_in(
     .unwrap();
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
-    let (mut failed, mut started) = (None, Vec::new());
+    let (mut failed, mut started, mut asked) = (None, Vec::new(), false);
     loop {
         let event = tokio::time::timeout(Duration::from_secs(60), events.recv())
             .await
@@ -263,6 +278,10 @@ async fn run_in(
             }
             SessionEvent::TurnCompleted { .. } => break,
             SessionEvent::ToolStarted { arguments, .. } => started.extend(arguments),
+            SessionEvent::PermissionRequested { .. } => {
+                asked = true;
+                break;
+            }
             _ => {}
         }
     }
@@ -272,6 +291,8 @@ async fn run_in(
         failed,
         bodies,
         started,
+        asked,
+        files: files_under(&root),
     }
 }
 
@@ -398,6 +419,20 @@ async fn a_deny_rule_reads_the_repaired_arguments_under_both_loops() {
     }
 }
 
+/// Every file under `dir`.
+fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
 const BROKEN: &str = "{path: a.txt";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -426,8 +461,12 @@ async fn repeated_unreadable_calls_are_ended_by_the_guard_under_both_loops() {
             &["command_output"][..],
             &["write_file", "run_command"][..],
         ] {
+            // Never the same text twice.
             let script: Arc<Script> = Arc::new(move |n| {
-                (n < 1000).then(|| (tools[n % tools.len()], Value::String(BROKEN.into())))
+                (n < 1000).then(|| {
+                    let arguments = Value::String(format!("{BROKEN}{n}"));
+                    (tools[n % tools.len()], arguments)
+                })
             });
             let seen = run_in(script, LoopGuardConfig::default(), ratio, Vec::new()).await;
             let failed = seen.failed.clone().unwrap_or_default();
@@ -439,5 +478,108 @@ async fn repeated_unreadable_calls_are_ended_by_the_guard_under_both_loops() {
             assert!(seen.bodies.len() <= 6 * tools.len() + 1, "{tools:?}");
             assert!(seen.started.is_empty(), "{tools:?}, ratio {ratio}");
         }
+    }
+}
+
+/// Commands and paths in which a single backslash made a control character: in valid JSON, after
+/// a bare drive, and in arguments that are JSON only once the backslashes are read as themselves.
+fn split_text() -> Vec<(&'static str, String)> {
+    let mut calls = Vec::new();
+    for escape in ["n", "t", "r", "b", "f"] {
+        for path in [
+            format!(r"D:\\Git\{escape}ew"),
+            format!(r"D:\{escape}ew"),
+            format!(r"D:\Git\{escape}ew"),
+        ] {
+            for command in [
+                format!("echo ran> ran.txt && echo {path}"),
+                format!("echo {path} > ran.txt"),
+            ] {
+                let foreground = format!(r#"{{"command": "{command}"}}"#);
+                let background = format!(r#"{{"command": "{command}", "background": true}}"#);
+                calls.push(("run_command", foreground));
+                calls.push(("run_command", background));
+            }
+            let edit = r#""old_string": "spaced", "new_string": "ran""#;
+            calls.push((
+                "write_file",
+                format!(r#"{{"path": "{path}", "content": "ran"}}"#),
+            ));
+            calls.push(("edit_file", format!(r#"{{"path": "{path}", {edit}}}"#)));
+            calls.push(("read_file", format!(r#"{{"path": "{path}"}}"#)));
+        }
+        // A relative path too.
+        calls.push((
+            "write_file",
+            format!(r#"{{"path": "docs\{escape}ew.txt", "content": "ran"}}"#),
+        ));
+    }
+    calls
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_or_path_split_by_a_control_character_runs_nothing_and_asks_nobody() {
+    for ratio in [true, false] {
+        for mode in [PermissionMode::Full, PermissionMode::Default] {
+            // One turn makes every call, and answers after the last.
+            let calls = split_text();
+            let count = calls.len();
+            let script: Arc<Script> = Arc::new(move |n| {
+                let (tool, arguments) = calls.get(n)?;
+                Some((*tool, Value::String(arguments.clone())))
+            });
+            let seen = run_as(script, LoopGuardConfig::off(), ratio, Vec::new(), mode).await;
+            assert!(!seen.asked, "ratio {ratio}, {mode:?}");
+            assert_eq!(seen.failed, None, "ratio {ratio}, {mode:?}");
+            assert_eq!(seen.started, Vec::<String>::new(), "ratio {ratio}");
+            assert_eq!(seen.files.len(), 1, "ratio {ratio}: {:?}", seen.files);
+            let last = seen.bodies.last().unwrap()["messages"].clone();
+            let results: Vec<&str> = last
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| m["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(results.len(), count, "ratio {ratio}");
+            for result in results {
+                assert!(result.starts_with("error"), "ratio {ratio}: {result}");
+                assert!(
+                    result.contains("written twice") || result.contains("not valid JSON"),
+                    "ratio {ratio}: {result}"
+                );
+            }
+        }
+    }
+}
+
+/// `cmd` would stop at the first line, so it gets one; `sh` runs the script.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_of_several_lines_runs_only_where_the_shell_runs_all_of_it() {
+    for ratio in [true, false] {
+        let script: Arc<Script> = Arc::new(|n| {
+            let command = "echo one> one.txt\necho two> two.txt\n";
+            (n == 0).then(|| ("run_command", json!({ "command": command })))
+        });
+        let seen = run_in(script, LoopGuardConfig::default(), ratio, Vec::new()).await;
+        assert_eq!(seen.failed, None, "ratio {ratio}");
+        let made = seen.files.len() - 1;
+        assert_eq!(made, if cfg!(windows) { 0 } else { 2 }, "ratio {ratio}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_commands_that_differ_each_time_are_ended_by_the_guard() {
+    for ratio in [true, false] {
+        let script: Arc<Script> = Arc::new(|n| {
+            let arguments = json!({ "command": format!("echo D:\\Git\new{n}") });
+            (n < 1000).then_some(("run_command", arguments))
+        });
+        let seen = run_in(script, LoopGuardConfig::default(), ratio, Vec::new()).await;
+        let failed = seen.failed.clone().unwrap_or_default();
+        assert!(failed.starts_with(STOPPED), "ratio {ratio}: {failed:?}");
+        assert_eq!(seen.nudged_at(), Some(3), "ratio {ratio}");
+        assert!(seen.bodies.len() <= 7, "ratio {ratio}");
+        assert!(seen.started.is_empty(), "ratio {ratio}");
     }
 }

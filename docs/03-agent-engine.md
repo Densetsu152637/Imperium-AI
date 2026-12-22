@@ -400,9 +400,12 @@ the client (`crates/imperium-engine/src/agent/call_repair.rs`), without a model 
   since other tools are reached through `call_tool`.
 - **Invalid arguments.** Arguments that do not parse as JSON get one repair attempt (a code
   fence removed, trailing commas before `}` or `]` removed outside strings, then backslashes that
-  start no JSON escape read as themselves, as in an unescaped Windows path). Arguments that
+  start no JSON escape read as themselves, as in an unescaped Windows path; not when a string
+  would then hold a control character, since the text is unclear). Arguments that
   stay unparseable are left as they are, for the tool to answer with its own error; the loop
-  guard counts such a call whatever its tool, since it ran nothing. Empty
+  guard counts such a call whatever its tool and its text, since it ran nothing. Commands and
+  paths with control characters are refused in the same way
+  ([control characters](05-tools-and-isolation.md#control-characters-in-commands-and-paths)). Empty
   arguments stay an empty object, and valid arguments are untouched. The repair runs on every
   model's calls, hosted ones included, before the assistant message is stored, so the history,
   the permission checks, the hooks and the tool all read the repaired arguments. A Ratio

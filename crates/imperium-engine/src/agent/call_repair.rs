@@ -7,7 +7,7 @@
 //! 2. [`with_close_names`]: the result of a call to a tool that does not exist names the closest
 //!    valid tools.
 //! 3. [`vet`]: arguments that are not valid JSON get one repair attempt (code fences and
-//!    trailing commas removed, unescaped backslashes read as themselves); what stays unparseable
+//!    trailing commas removed, a Windows path's single backslashes read as themselves); what stays unparseable
 //!    is left to the tool's own reader. A Ratio turn uses [`vet_as_json`], which wraps those,
 //!    since Ratio takes only JSON arguments.
 
@@ -128,7 +128,8 @@ fn strip_fences(text: &str) -> &str {
 }
 
 /// `arguments` as valid JSON after one repair: fences stripped, trailing commas removed and, when
-/// that is not enough, backslashes that start no escape read as themselves (a Windows path).
+/// that is not enough, backslashes that start no escape read as themselves (a Windows path), as
+/// long as no string then holds a control character ([`imperium_tools::read_literal_backslashes`]).
 /// `None` when it still does not parse. Valid input is returned as it is.
 pub(crate) fn repair_arguments(arguments: &str) -> Option<String> {
     if serde_json::from_str::<Value>(arguments).is_ok() {
@@ -138,8 +139,8 @@ pub(crate) fn repair_arguments(arguments: &str) -> Option<String> {
     let fixed = remove_trailing_commas(stripped);
     // Written compactly, as Ratio writes a call's arguments again when it dispatches them.
     serde_json::from_str::<Value>(&fixed)
-        .or_else(|_| serde_json::from_str(&imperium_tools::with_literal_backslashes(&fixed)))
         .ok()
+        .or_else(|| imperium_tools::read_literal_backslashes(&fixed))
         .map(|value| value.to_string())
 }
 
@@ -471,15 +472,13 @@ and that is all it said."
         let fixed = vet(call("read_file", path)).function.arguments;
         let value: Value = serde_json::from_str(&fixed).unwrap();
         assert_eq!(value["path"], r"D:\Git Repositories\a.rs");
-        // Backslashes that happen to form an escape (`\n`, `\t`) are read again by the tool.
-        let path = r#"{"path": "D:\Git\notes\todo.md"}"#;
-        let fixed = vet_as_json(call("read_file", path)).function.arguments;
-        let Ok(imperium_tools::Invocation::ReadFile { path, .. }) =
-            imperium_tools::Invocation::parse("read_file", &fixed)
-        else {
-            panic!("{fixed}");
-        };
-        assert_eq!(path, r"D:\Git\notes\todo.md");
+        // One that may be an escape as well is not guessed at.
+        for escape in ["n", "t", "r", "b", "f"] {
+            let raw = format!(r#"{{"command": "echo D:\Git\{escape}ew"}}"#);
+            assert_eq!(vet(call("run_command", &raw)).function.arguments, raw);
+            let wrapped = vet_as_json(call("run_command", &raw)).function.arguments;
+            assert!(unreadable(&wrapped), "{wrapped}");
+        }
         // Together with a fence and a trailing comma.
         let all = "```json\n{\"path\": \"D:\\Git\", }\n```";
         let fixed = vet(call("read_file", all)).function.arguments;

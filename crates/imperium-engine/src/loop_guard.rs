@@ -123,17 +123,31 @@ impl LoopGuard {
 
     /// Notes a finished tool call: its name, its arguments as sent, and what it returned.
     pub(crate) fn record_call(&mut self, name: &str, arguments: &str, result: &str) {
-        // A call whose arguments could not be read ran nothing: it neither waits nor changes
-        // anything, whatever its tool.
-        let ran = !crate::agent::call_repair::unreadable(arguments);
+        // A call that could not be read, or whose command or path was refused as it stood, ran
+        // nothing: it neither waits nor changes anything, whatever its tool.
+        let ran = !crate::agent::call_repair::unreadable(arguments)
+            && !result
+                .strip_prefix("error: ")
+                .is_some_and(|why| why.starts_with(imperium_tools::NOTHING_RAN));
         if !self.config.enabled || (ran && WAITING.contains(&name)) {
             return;
         }
-        let canonical = canonical_arguments(arguments);
-        let call = Call {
-            key: hash(&(name, &canonical)),
-            result: hash(&result),
-            label: label(name, &canonical),
+        let call = if ran {
+            let canonical = canonical_arguments(arguments);
+            Call {
+                key: hash(&(name, &canonical)),
+                result: hash(&result),
+                label: label(name, &canonical),
+            }
+        } else {
+            // One entry per tool, whatever the text: a model that writes the broken call a
+            // little differently each time makes no progress either.
+            let label = format!("{name}(arguments that could not be used)");
+            Call {
+                key: hash(&label),
+                result: 0,
+                label,
+            }
         };
         let repeats_last = self.calls.back() == Some(&call);
         let novel = !self.calls.contains(&call);
@@ -353,13 +367,31 @@ mod tests {
             let mut guard = guard();
             let mut found = Vec::new();
             for turn in 0..names.len() * 6 {
-                found.extend(round(&mut guard, names[turn % names.len()], "{x", "error"));
+                // Never the same text twice.
+                let (name, broken) = (names[turn % names.len()], format!("{{x{turn}"));
+                found.extend(round(&mut guard, name, &broken, &format!("error {turn}")));
             }
             assert!(
                 matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
                 "{names:?}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn refused_commands_and_paths_are_counted_whatever_their_text() {
+        let mut guard = guard();
+        let mut found = Vec::new();
+        for turn in 0..6 {
+            let arguments = format!(r#"{{"command":"echo D:\new{turn}"}}"#);
+            let error = imperium_tools::ToolError::ControlText(format!("text {turn}"));
+            let answer = format!("error: {error}");
+            found.extend(round(&mut guard, "run_command", &arguments, &answer));
+        }
+        assert!(
+            matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
+            "{found:?}"
+        );
     }
 
     #[test]

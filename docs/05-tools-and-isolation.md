@@ -658,6 +658,22 @@ it looks binary. Every command sent to the runtime is one quoted `sh -c` string;
 follows `-e` and the file names follow `--` or arrive on standard input, never inside the
 script.
 
+### Control characters in commands and paths
+
+Commands and paths with control characters are refused, in both loops, before the permission
+rules, the hooks and any approval, and nothing runs. The model is told to write each backslash
+twice in JSON and is shown the text it sent, with the control characters named.
+
+- **Paths:** the path of a file tool (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`,
+  `grep`) holds none, on every system.
+- **Commands on Windows** (`cmd /C`: `run_command`, also in the background, and the preview's
+  server) hold none, except line ends at the end. Several commands are joined with `&&`.
+- **Commands in `sh`** (Linux, macOS, a container, WSL, SSH) may be scripts of several lines.
+  Only a control character directly after a drive (`D:`) or a segment of a drive path is refused.
+
+A scheduled command is checked in the same way when it runs. Hook commands, which come from the
+configuration and not from a model, are not checked.
+
 ### Background commands (implemented)
 
 `run_command` with `background: true` starts the command under the session's isolation tier
@@ -2390,8 +2406,8 @@ refuse anything outside all of them (after resolving `..` and symbolic links), a
 system prompt lists the further folders. A folder path may hold spaces (`D:\Git
 Repositories\Imperium-AI`), and the file tools read the looser spellings models write: a path in
 quotes or with surrounding whitespace, a `file://` URL, a JSON argument whose Windows backslashes
-are left unescaped (a `read_file` or `list_dir` path that would decode to a newline or tab, as
-`D:\new\tools` does, is read with literal backslashes), and on Windows a Git Bash (`/d/...`),
+are left unescaped (unless a string would then hold a
+[control character](#control-characters-in-commands-and-paths)), and on Windows a Git Bash (`/d/...`),
 WSL (`/mnt/d/...`), or `/D:/...` spelling of a drive path, or a drive path with stray
 separators or colons after the drive (`D:\://x`, `D://x`). The drive-path tidy applies to every
 tool that resolves a path (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`).

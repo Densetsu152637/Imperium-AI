@@ -1227,12 +1227,22 @@ impl Agent {
         if call.turn_appended {
             self.note_turn_appended();
         }
-        // Arguments no repair could read: nothing runs, and the model is told. The loop watch
+        // Arguments no repair could read, or a command or path with a control character: nothing
+        // runs, and the model is told before the frame's scope may ask anybody. The loop watch
         // still counts the call, so a model that keeps sending it is stopped.
-        if call_repair::unreadable(&call.arguments) {
-            let text = call_repair::unreadable_error(&name);
+        let refusal = if call_repair::unreadable(&call.arguments) {
+            Some(call_repair::unreadable_error(&name))
+        } else {
+            self.control_text_refusal(&tool_call)
+        };
+        if let Some(text) = refusal {
             let text = self.tool_finished(&tool_call, &name, false, text, None);
-            watch.record(&name, &call.arguments, &text);
+            let effective = effective_call(&tool_call);
+            watch.record(
+                &effective.function.name,
+                &effective.function.arguments,
+                &text,
+            );
             let _ = reply.send(crate::ratio::Dispatched {
                 text,
                 outcome: crate::ratio::CallOutcome::Failed,
@@ -1570,6 +1580,27 @@ impl Agent {
         None
     }
 
+    /// Why a call whose command or path holds a control character is not run, if it does: a file
+    /// tool's path, `run_command`'s command, and the command another tool would run (the
+    /// preview's server).
+    fn control_text_refusal(&self, call: &ToolCall) -> Option<String> {
+        let effective = effective_call(call);
+        let mapped = self.engine_name(&effective.function.name);
+        let name = mapped.as_deref().unwrap_or(&effective.function.name);
+        let arguments = &effective.function.arguments;
+        let command = match Invocation::parse(name, arguments) {
+            Err(error @ ToolError::ControlText(_)) => return Some(format!("error: {error}")),
+            Ok(Invocation::RunCommand { command, .. }) => command,
+            Err(ToolError::UnknownTool(_)) => {
+                let provider = self.provider_for(name)?;
+                provider.check(name, arguments).ok()?.command?
+            }
+            _ => return None,
+        };
+        let error = self.workspace.check_command_text(&command).err()?;
+        Some(format!("error: {error}"))
+    }
+
     pub(super) async fn run_tool_once(&mut self, call: &ToolCall) -> String {
         // A variant's renamed tool is the engine's again before any check looks at the name
         // (the shell lock, a fork's and a launcher's lists, the named agent's tools).
@@ -1610,6 +1641,10 @@ impl Agent {
         }
         if let Some(refusal) = self.early_refusal(name, true) {
             let refusal = self.denied(DeniedBy::Profile, refusal);
+            return self.tool_finished(call, name, false, refusal, None);
+        }
+        // Before the rules, the hooks and an approval; a hook's rewrite comes through here again.
+        if let Some(refusal) = self.control_text_refusal(call) {
             return self.tool_finished(call, name, false, refusal, None);
         }
         if name == script::RUN_SCRIPT {
