@@ -309,6 +309,17 @@ fn client_command(spec: &ProcessSpec) -> Command {
     command
 }
 
+/// What a client's resource unit is called. The program is one word here; quoted when it holds
+/// a space, so a reader of the label never takes part of a folder name for the program.
+fn client_label(spec: &ProcessSpec) -> String {
+    let program = if spec.program.contains(char::is_whitespace) {
+        format!("\"{}\"", spec.program)
+    } else {
+        spec.program.clone()
+    };
+    format!("{program} {}", spec.args.join(" "))
+}
+
 /// A background command's client, started by `caps::Capped::spawn`.
 struct CappedChild(crate::caps::Capped);
 
@@ -346,7 +357,7 @@ impl Runner for ProcessRunner {
         // Counted against the session and environment of the workspace that asked
         // ([`crate::caps::with_scope_sync`]), as a call is.
         let scope = crate::caps::current_scope();
-        let label = format!("{} {}", spec.program, spec.args.join(" "));
+        let label = client_label(spec);
         let run = crate::caps::RunSpec::new(crate::caps::CapClass::Command, &label, &scope, None);
         let mut capped =
             crate::caps::Capped::spawn(command, run, false, None).map_err(|error| match error {
@@ -432,7 +443,7 @@ impl Runner for ProcessRunner {
             // environment of the workspace that asked ([`crate::caps::with_scope`]); the
             // runtime's own limits are its own (the container's, the remote host's).
             let scope = crate::caps::current_scope();
-            let label = format!("{} {}", spec.program, spec.args.join(" "));
+            let label = client_label(spec);
             let run =
                 crate::caps::RunSpec::new(crate::caps::CapClass::Command, &label, &scope, None);
             let output = crate::caps::run_capped(command, run, stdin, timeout)
@@ -532,6 +543,19 @@ pub fn normalize_posix(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_label_quotes_a_program_path_with_a_space() {
+        let spaced = ProcessSpec::new(r"C:\Users\Jane Doe\bin\ssh.exe", ["-V"]);
+        assert_eq!(
+            client_label(&spaced),
+            r#""C:\Users\Jane Doe\bin\ssh.exe" -V"#
+        );
+        assert_eq!(
+            client_label(&ProcessSpec::new("docker", ["ps"])),
+            "docker ps"
+        );
+    }
 
     #[test]
     fn docker_runs_in_the_container_at_the_folder() {

@@ -369,7 +369,7 @@ impl Watchdog {
         });
         let message = format!(
             "Low memory: stopped {} ({}), which used {}. {}",
-            program(&unit.label),
+            unit_name(unit.class, &unit.label),
             unit.class.as_str(),
             gib(unit.memory_bytes),
             self.readings(free, reserve, reading, reader)
@@ -545,6 +545,36 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / GIB as f64)
 }
 
+/// The name of a unit for snapshots and notices. Not every label is a command line: an MCP
+/// server's is `MCP server <name>: <command>`, the browser's is a phrase and a model's is its
+/// id, so the class says how to read it. Anything else is read by [`program`].
+fn unit_name(class: Class, label: &str) -> String {
+    let fixed = match class {
+        Class::Mcp => label
+            .strip_prefix("MCP server ")
+            .map(|rest| rest.split_once(": ").map_or(rest, |(name, _)| name)),
+        Class::Browser => Some("browser"),
+        // A model registered by file has a path for an id: keep the last part only.
+        Class::Model => label.rsplit(['/', '\\']).next(),
+        _ => None,
+    };
+    fixed.map_or_else(|| program(label), shown)
+}
+
+/// `name` without control characters, cut to the length a row shows.
+fn shown(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(NAME_CHARS)
+        .collect();
+    if name.is_empty() {
+        UNNAMED.to_owned()
+    } else {
+        name
+    }
+}
+
 /// The program a description starts with, without its folders, arguments or leading
 /// `NAME=value` assignments, any of which may hold something private. A quoted program is read
 /// to its closing quote. A word that may run on into the following ones (part quoted, escaped,
@@ -555,10 +585,7 @@ fn program(label: &str) -> String {
     if name.contains('=') {
         return UNNAMED.to_owned();
     }
-    name.chars()
-        .filter(|c| !c.is_control())
-        .take(NAME_CHARS)
-        .collect()
+    shown(name)
 }
 
 /// The whole program word of a description, or `None` where its end cannot be told.
@@ -625,7 +652,7 @@ pub(crate) fn unit_rows(state: &LimitsState) -> Vec<UnitUsage> {
         .into_iter()
         .map(|unit| UnitUsage {
             class: unit.class.as_str().to_owned(),
-            name: program(&unit.label),
+            name: unit_name(unit.class, &unit.label),
             session_id: unit.session,
             memory_bytes: unit.usage.memory_bytes,
             memory_cap_bytes: unit.memory_cap_bytes,
@@ -1192,6 +1219,23 @@ mod tests {
         ] {
             assert_eq!(program(label), "a process", "{label}");
         }
+        for (class, label, name) in [
+            (Class::Mcp, "MCP server files: npx -y server", "files"),
+            (Class::Mcp, "MCP server my notes: TOKEN=abc run", "my notes"),
+            (Class::Mcp, "MCP server a\u{7}b: run", "ab"),
+            (Class::Browser, "the browser", "browser"),
+            (Class::Model, "org/model-GGUF", "model-GGUF"),
+            (
+                Class::Model,
+                r"C:\Users\Jane Doe\my model.gguf",
+                "my model.gguf",
+            ),
+            // Only the class that writes a fixed form is read as one.
+            (Class::Command, "MCP server files: npx", "MCP"),
+        ] {
+            assert_eq!(unit_name(class, label), name, "{label}");
+        }
+        assert_eq!(unit_name(Class::Mcp, &"n".repeat(60)), "n".repeat(60)[..40]);
         assert_eq!(shmem("MemFree: 1 kB\nShmem:  2048 kB\n"), Some(2048 * 1024));
     }
 }
