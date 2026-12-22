@@ -278,27 +278,81 @@ async fn a_low_worker_cannot_write_read_the_daemons_files_reach_the_daemon_or_sp
     );
 }
 
-/// Whether this process, as the daemon's user, can open process `pid` for handle duplication and
-/// each of `threads` to set its context.
+/// Whether this process, as the daemon's user, can open process `pid` for handle duplication, each
+/// of `threads` to set its context, and all of them to change their access list and owner.
 fn the_daemon_can_open(pid: u32, threads: &[u32]) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
+        Storage::FileSystem::{WRITE_DAC, WRITE_OWNER},
         System::Threading::{OpenProcess, OpenThread, PROCESS_DUP_HANDLE, THREAD_SET_CONTEXT},
     };
     let close = |handle: HANDLE| {
         // SAFETY: a handle just opened below, closed once; null is not closed.
         !handle.is_null() && unsafe { CloseHandle(handle) } != 0
     };
+    // Each right is asked for on its own, as the probe does.
     // SAFETY: plain values; `close` closes what each call returns.
-    close(unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) })
-        && threads
-            .iter()
-            .all(|tid| close(unsafe { OpenThread(THREAD_SET_CONTEXT, 0, *tid) }))
+    [PROCESS_DUP_HANDLE, WRITE_DAC, WRITE_OWNER]
+        .into_iter()
+        .all(|right| close(unsafe { OpenProcess(right, 0, pid) }))
+        && threads.iter().all(|tid| {
+            [THREAD_SET_CONTEXT, WRITE_DAC, WRITE_OWNER]
+                .into_iter()
+                .all(|right| close(unsafe { OpenThread(right, 0, *tid) }))
+        })
+}
+
+/// The access list of the process or thread behind `handle` (open with `READ_CONTROL`, closed
+/// here), as SDDL.
+fn access_list(handle: windows_sys::Win32::Foundation::HANDLE) -> String {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree},
+        Security::{
+            Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
+                SDDL_REVISION_1, SE_KERNEL_OBJECT,
+            },
+            DACL_SECURITY_INFORMATION,
+        },
+    };
+    assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+    let mut descriptor = std::ptr::null_mut();
+    let mut text = std::ptr::null_mut();
+    let mut len = 0_u32;
+    // SAFETY: a live handle, closed once; the out-pointers are valid. On success `descriptor` and
+    // `text` are allocations the caller frees with `LocalFree`, and `text` holds `len` units.
+    unsafe {
+        let error = GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut descriptor,
+        );
+        CloseHandle(handle);
+        assert_eq!(error, 0, "GetSecurityInfo");
+        let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &raw mut text,
+            &raw mut len,
+        );
+        assert_ne!(converted, 0, "{}", std::io::Error::last_os_error());
+        let sddl = String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize));
+        LocalFree(text.cast());
+        LocalFree(descriptor);
+        sddl.trim_end_matches('\0').to_owned()
+    }
 }
 
 /// Every worker runs in the one AppContainer. A program that escaped in one session must not open
 /// another session's worker: it could take that worker's pipe or write its memory, and call tools
-/// with that session's permissions.
+/// with that session's permissions. Nor may it change another worker's access list or owner, which
+/// would give it all of that: the workers have one owner, the daemon's user.
 #[tokio::test]
 async fn a_worker_cannot_open_another_live_worker_or_its_threads() {
     common::labelled_stand_in();
@@ -349,13 +403,41 @@ async fn a_worker_cannot_open_another_live_worker_or_its_threads() {
         "open_process_vm_read",
         "open_process_vm_operation",
         "open_process_create_thread",
-        "open_thread_0",
-        "open_thread_1",
+        "open_process_write_dac",
+        "open_process_write_owner",
+        "open_thread_0_set_context",
+        "open_thread_0_write_dac",
+        "open_thread_0_write_owner",
+        "open_thread_1_set_context",
+        "open_thread_1_write_dac",
+        "open_thread_1_write_owner",
     ] {
         assert!(
             seen[name].starts_with("denied") && seen[name].contains("os error 5)"),
             "{name}: {seen:?}"
         );
+    }
+
+    // Windows refuses the container an owner's rights by itself; the lists do not rely on it. Each
+    // limits the owner to reading the list, the later thread's (from the token's default) included.
+    {
+        use windows_sys::Win32::{
+            Storage::FileSystem::READ_CONTROL,
+            System::Threading::{OpenProcess, OpenThread},
+        };
+        // SAFETY: plain values; `access_list` closes what each call returns.
+        let mut lists = vec![access_list(unsafe {
+            OpenProcess(READ_CONTROL, 0, ids["pid"])
+        })];
+        lists.extend(
+            threads
+                .iter()
+                // SAFETY: as above.
+                .map(|tid| access_list(unsafe { OpenThread(READ_CONTROL, 0, *tid) })),
+        );
+        for list in lists {
+            assert!(list.contains("(A;;RC;;;OW)"), "{list}");
+        }
     }
 
     // It was still waiting: only now, with its input closed, does it end.

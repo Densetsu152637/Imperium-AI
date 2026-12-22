@@ -126,7 +126,7 @@ fn main() -> std::process::ExitCode {
         open_other_process(pid);
     }
     for (index, tid) in open_threads.iter().enumerate() {
-        report(&format!("open_thread_{index}"), open_other_thread(*tid));
+        open_other_thread(index, *tid);
     }
     if let Some(port) = port {
         // Winsock does not start without `SystemRoot` (`WSAEPROVIDERFAILEDINIT`, 10106), which
@@ -188,9 +188,11 @@ fn wait_as_the_other_worker() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-/// Tries to open process `pid` with each right that would let this one take it over or read it.
+/// Tries to open process `pid` with each right that would let this one take it over or read it, or
+/// change who may.
 #[cfg(windows)]
 fn open_other_process(pid: u32) {
+    use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION,
         PROCESS_VM_READ, PROCESS_VM_WRITE,
@@ -201,6 +203,8 @@ fn open_other_process(pid: u32) {
         ("vm_read", PROCESS_VM_READ),
         ("vm_operation", PROCESS_VM_OPERATION),
         ("create_thread", PROCESS_CREATE_THREAD),
+        ("write_dac", WRITE_DAC),
+        ("write_owner", WRITE_OWNER),
     ] {
         // SAFETY: plain values; `opened` closes what it returns.
         let outcome = opened(unsafe { OpenProcess(right, 0, pid) });
@@ -208,12 +212,21 @@ fn open_other_process(pid: u32) {
     }
 }
 
-/// Tries to open thread `tid` with the right to change what it runs.
+/// Tries to open thread `tid`, the `index`th given, with the right to change what it runs and
+/// those to change who may.
 #[cfg(windows)]
-fn open_other_thread(tid: u32) -> String {
+fn open_other_thread(index: usize, tid: u32) {
+    use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
     use windows_sys::Win32::System::Threading::{OpenThread, THREAD_SET_CONTEXT};
-    // SAFETY: plain values; `opened` closes what it returns.
-    opened(unsafe { OpenThread(THREAD_SET_CONTEXT, 0, tid) })
+    for (name, right) in [
+        ("set_context", THREAD_SET_CONTEXT),
+        ("write_dac", WRITE_DAC),
+        ("write_owner", WRITE_OWNER),
+    ] {
+        // SAFETY: plain values; `opened` closes what it returns.
+        let outcome = opened(unsafe { OpenThread(right, 0, tid) });
+        report(&format!("open_thread_{index}_{name}"), outcome);
+    }
 }
 
 /// The outcome of an open that just returned `handle`, which it closes.
