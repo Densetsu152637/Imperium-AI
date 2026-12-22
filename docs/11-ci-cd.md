@@ -138,6 +138,20 @@ the dependency-pin checks, as applicable. The Ratio rule still requires the rele
 with the workspace lock and harness pin. Build, test, bundle and optional live suites run on the
 train's own pull request. Manual bundle runs remain available.
 
+This repository's release trains hold up to 64 pull requests.
+
+One test run is the exception: **the protocol check**. A node pull request that changes Rust code
+(`.rs` files, Cargo manifests and lockfile, the toolchain file, `.cargo/`), the generated protocol
+types (`packages/protocol`), the protocol crate's files or `scripts/check-rust.sh` also runs
+`bash scripts/check-rust.sh protocol`, so stale generated types are caught on the pull request that
+caused them. It removes `packages/protocol/src/generated`, runs the tests of the `imperium-protocol`
+crate only (they write the types, tool schemas and method names; they compare nothing) and fails on
+any difference from what is checked in, including a file whose type no longer exists. It is a step of
+the `lint` job on one Linux runner, so it needs no second runner or toolchain setup (it builds the
+crate and its dependencies again: clippy's output is of little use to a test build), and
+`CI gate (release train)` requires its pass: a failed, cancelled, skipped or missing run does not
+pass, and neither does a diff that cannot be read (the check runs).
+
 The reason: nothing in a release train reaches `experimental` or `main` except through the train's
 own pull request, which runs and gates the full suites on the combined change. Running them on each
 node as well repeats that work without protecting either branch.
