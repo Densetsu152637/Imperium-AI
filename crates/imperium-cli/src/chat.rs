@@ -110,6 +110,7 @@ pub fn run(
                 permission_envelope_ref: None,
                 temporary_environment: None,
                 release_on_idle: None,
+                worktree_strict: None,
             })
             .await?;
         let mut session_id = session.session_id.clone();

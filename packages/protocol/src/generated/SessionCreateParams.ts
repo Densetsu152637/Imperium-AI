@@ -89,4 +89,10 @@ release_on_idle?: boolean,
  * else chat. A resumed session keeps its recorded mode. With `harness`, the two must
  * agree. Added in 0.120.
  */
-mode?: SessionMode, };
+mode?: SessionMode, 
+/**
+ * With `worktree: true`: when no worktree can be made (`worktrees.mode` is `off`, or no
+ * folder is in a git repository), refuse the request before a session, an environment or a
+ * folder is created, instead of sharing the folders. Ignored without `worktree: true`.
+ */
+worktree_strict?: boolean, };
