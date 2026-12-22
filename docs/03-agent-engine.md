@@ -2113,7 +2113,7 @@ the allowed changes are written back. The run folder is deleted then, and in any
 session (a client that goes, a deleted session); a daemon that was killed leaves one whose lock
 is free, which the next run sweeps. A failure to make the sandbox fails closed: no tier is
 installed and the commands stay refused, or the run is refused when the workspace or a grant
-must not be used. `--sandbox-*` options need protocol 0.103.
+must not be used. `--sandbox-*` options need protocol 0.118.
 An evaluation in an environment reached through a runtime's client (a Docker container
 through `docker exec`, WSL or SSH) is refused when the session is made, since every tool would
 fail. `imperium run` checks the daemon's protocol in the handshake first: a daemon older than
