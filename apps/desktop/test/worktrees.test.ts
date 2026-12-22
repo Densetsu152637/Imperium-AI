@@ -2,11 +2,12 @@
 // row offers, and how sizes and distances are worded. Run with `pnpm test` (node's test runner).
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { WorktreeInfo } from "@imperium/protocol";
 
-import { actionsFor, distance, folderName, formatBytes, groupByRepo, holdsWork, ownerLabel, shortRepo } from "../src/worktrees/model.ts";
+import { actionsFor, blockedLines, distance, folderName, formatBytes, groupByRepo, holdsWork, ownerLabel, shortRepo } from "../src/worktrees/model.ts";
 import { CONFIG_SECTIONS, SECTION_ICONS, SETTINGS_SECTIONS } from "../src/settings/sections.ts";
 
 const row = (extra: Partial<WorktreeInfo> = {}): WorktreeInfo => ({
@@ -120,4 +121,33 @@ test("Settings lists a Worktrees section with its own icon", () => {
   assert.equal(CONFIG_SECTIONS.worktrees, "Worktrees");
   assert.ok(SECTION_ICONS["config:worktrees"]);
   assert.ok(SETTINGS_SECTIONS.some((section) => section.id === "config:worktrees" && section.label === "Worktrees"));
+});
+
+test("a row says in words why each action that is off cannot run, led by the action's name", () => {
+  // Nothing is off: no line.
+  assert.deepEqual(blockedLines(actionsFor(row({ ahead: 1, behind: 2 }))), []);
+  // A level worktree of Imperium's: Sync and Merge are off, Remove runs.
+  assert.deepEqual(blockedLines(actionsFor(row())), ["Sync: Nothing new on the base line.", "Merge: Nothing to merge."]);
+  // The main checkout: all three, in the buttons' order.
+  assert.deepEqual(blockedLines(actionsFor(main())), [
+    "Sync: The main checkout is the base line.",
+    "Merge: Merge branches into the main checkout with git.",
+    "Remove: The main checkout is never removed.",
+  ]);
+  // Every action that is off has a line, whatever the row.
+  for (const one of [row(), main(), row({ owner: { kind: "external" }, ahead: 2, behind: 1 }), row({ dirty: true })]) {
+    const actions = actionsFor(one);
+    const off = [actions.sync, actions.merge, actions.remove].filter((action) => !action.enabled).length;
+    assert.equal(blockedLines(actions).length, off);
+  }
+  // A reason the model forgot still gives a line, not "undefined".
+  assert.deepEqual(blockedLines({ open: true, sync: { enabled: false }, merge: { enabled: true }, remove: { enabled: true, risky: false } }), [
+    "Sync: Not available.",
+  ]);
+});
+
+test("the Worktrees pane draws those lines as text in the row, not only in the buttons' tooltips", () => {
+  const pane = readFileSync(new URL("../src/panels/WorktreesPanel.tsx", import.meta.url), "utf8");
+  assert.match(pane, /const reasons = blockedLines\(actions\);/);
+  assert.match(pane, /reasons\.map\(\(line\) => \(\s*<span key=\{line\} className="worktree-reason">\s*\{line\}/);
 });

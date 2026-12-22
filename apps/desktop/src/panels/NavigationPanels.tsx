@@ -3,7 +3,8 @@
 // use every folder, and the first is the working directory. Environments are created and edited in
 // the environment window (EnvironmentWindow.tsx). Sessions that belong to no environment sit under
 // "Unsorted". A session row is one line: a status dot, its title, and how long ago it was active,
-// with the rest in its tooltip; double-click the title, or use the "more" menu, to rename it.
+// with the rest in its tooltip; double-click the title, or use the "more" menu, to rename it. A
+// project's row names its folders in its tooltip.
 // Pinned environments and sessions come first; archived sessions are kept apart in a collapsed
 // Archived group at the bottom. A search box above the list searches what was said and done in them
 // (SessionSearch.tsx).
@@ -15,6 +16,7 @@ import type { EnvironmentInfo, SessionStatus } from "@imperium/protocol";
 
 import { EmptyState } from "@imperium/ui";
 import { Menu } from "../components/Menu";
+import { Tooltip } from "../components/Tooltip";
 import { environmentById } from "../environments/byId";
 import { Select } from "../components/Select";
 import { ProjectIcon, environmentIcon, sameFolder } from "../environments/projectIcons";
@@ -125,9 +127,14 @@ function ArchivedSessions({ count, children }: { count: number; children: ReactN
   );
 }
 
-const envHoverText = (env: EnvironmentInfo): string =>
+/** What a project row's tooltip says: the environment's folders, one to a line, or why it has none. */
+const envHoverText = (env: EnvironmentInfo): ReactNode =>
   env.folders.length
-    ? env.folders.join("\n")
+    ? env.folders.map((folder, index) => (
+        <span key={index} className="tooltip-line">
+          {folder}
+        </span>
+      ))
     : env.builtin
       ? "Home: no project folders; sessions work in their own scratch folders"
       : "No folders yet";
@@ -175,18 +182,19 @@ function ProjectRow({
         >
           <Chevron aria-hidden="true" />
         </button>
-        <button
-          type="button"
-          className={`row-main nav-row-main${selected ? " selected" : ""}`}
-          aria-current={selected ? "true" : undefined}
-          title={env ? envHoverText(env) : "Sessions that belong to no environment"}
-          onClick={() => (env ? onSelect(env.id) : onOpenChange(!open))}
-          onDoubleClick={() => env && connected && actions.onEdit(env.id)}
-        >
-          {env && <ProjectIcon choice={environmentIcon(env)} />}
-          <span className="name">{name}</span>
-          {env?.pinned && <Pin className="pin-mark" aria-label="Pinned" />}
-        </button>
+        <Tooltip text={env ? envHoverText(env) : "Sessions that belong to no environment"}>
+          <button
+            type="button"
+            className={`row-main nav-row-main${selected ? " selected" : ""}`}
+            aria-current={selected ? "true" : undefined}
+            onClick={() => (env ? onSelect(env.id) : onOpenChange(!open))}
+            onDoubleClick={() => env && connected && actions.onEdit(env.id)}
+          >
+            {env && <ProjectIcon choice={environmentIcon(env)} />}
+            <span className="name">{name}</span>
+            {env?.pinned && <Pin className="pin-mark" aria-label="Pinned" />}
+          </button>
+        </Tooltip>
         <span className="session-group-count" aria-hidden="true">
           {sessions.length}
         </span>

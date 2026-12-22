@@ -24,7 +24,8 @@ Success criteria
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
-| 2 | Local models are off (`models.local.enabled` false) | Add folder works but local rows show "off"; the Models panel says "Local models are off by default, so the local rows below are off. Turn them on in Local models"; Local models has switch "Enabled: local models" |
+| 2 | Local models are off (`models.local.enabled` false) | "Add folder" and "Download" are disabled, each with "Turn on local models first" in words under it; "Connect" stays usable; the Models panel's "Local models" summary shows the badge "off" and the button "Open Local models"; Local models has switch "Enabled: local models" |
+| 2 | Imperium Core is not connected | All three actions are disabled, each with "Imperium Core is not connected" under it |
 | 3a | Folder has no models | Empty row in Local models: "No models in <folder> yet" with body "GGUF files and Hugging Face folders are recognised." |
 | 3c | Empty name/URL, bad URL, daemon rejects | Inline error notice in the form; nothing saved; fields keep their values |
 | 3c | Keychain unavailable (Linux without Secret Service) | Falls back to the encrypted file; walker confirms no error |
@@ -47,3 +48,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 UIX/5: a setup action that cannot run says why in words under its button (and as its description), not in a native title; the edge rows for local models off and for a lost connection follow that. Not yet walked.
