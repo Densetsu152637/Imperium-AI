@@ -409,40 +409,10 @@ fn validate(new: &NewEntry) -> Result<(), MemoryError> {
     Ok(())
 }
 
-/// A reason the text looks like it holds a credential, if it does.
+/// A reason the text looks like it holds a credential, if it does: any finding of
+/// [`imperium_api::secrets`], certain or not.
 pub fn looks_secret(text: &str) -> Option<&'static str> {
-    const PREFIXES: [(&str, &str); 8] = [
-        ("-----BEGIN", "a private key"),
-        ("sk-", "an API key"),
-        ("ghp_", "a GitHub token"),
-        ("github_pat_", "a GitHub token"),
-        ("xox", "a Slack token"),
-        ("AKIA", "an AWS key"),
-        ("AIza", "a Google API key"),
-        ("hf_", "a Hugging Face token"),
-    ];
-    for word in text.split(|c: char| c.is_whitespace() || "\"'`=:,;()[]{}<>".contains(c)) {
-        for (prefix, reason) in PREFIXES {
-            if word.starts_with(prefix) && word.len() >= prefix.len() + 16 {
-                return Some(reason);
-            }
-        }
-        if word.starts_with("-----BEGIN") {
-            return Some("a private key");
-        }
-        // Long unbroken runs of key-like characters with both letters and digits.
-        let keyish = word.len() >= 32
-            && word.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+' || b == b'/'
-            })
-            && word.bytes().any(|b| b.is_ascii_digit())
-            && word.bytes().any(|b| b.is_ascii_alphabetic())
-            && !word.contains('/');
-        if keyish {
-            return Some("a long token-like string");
-        }
-    }
-    None
+    imperium_api::secrets::any(text)
 }
 
 /// A stable folder name for a project: FNV-1a of its canonical path, in hex.
@@ -654,14 +624,27 @@ mod tests {
             "key",
             Scope::Global,
             "the key",
-            "token is sk-abcdefghijklmnopqrstuvwx",
+            &["token is sk-", "abcdefghijklmnopqrstuvwx"].concat(),
         ));
         assert!(matches!(key, Err(MemoryError::LooksSecret(_))));
         assert_eq!(
             looks_secret("see docs/backlog.md and https://example.com/a/b"),
             None
         );
-        assert!(looks_secret("ghp_0123456789abcdefghijABCDEFGHIJ").is_some());
+        assert!(looks_secret(&["ghp_", "0123456789abcdefghijABCDEFGHIJ"].concat()).is_some());
+        let jwt = [
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl",
+        ]
+        .concat();
+        let url = ["postgres://admin:", "hunter2", "@db.internal/app"].concat();
+        for (case, body) in [jwt, url].iter().enumerate() {
+            let saved = store.save(entry("key", Scope::Global, "the key", body));
+            assert!(
+                matches!(saved, Err(MemoryError::LooksSecret(_))),
+                "case {case}"
+            );
+        }
     }
 
     #[test]

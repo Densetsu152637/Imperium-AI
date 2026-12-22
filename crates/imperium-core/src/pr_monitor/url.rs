@@ -1,6 +1,7 @@
 //! Reading pull request URLs and git remotes, and checking a repository against a session's own
 //! `origin`.
 
+use imperium_api::secrets::authority_end;
 use imperium_engine::Session;
 use std::path::{Path, PathBuf};
 
@@ -35,18 +36,6 @@ pub(crate) fn parse_pr_url(url: &str) -> Result<(String, u64), String> {
         return Err(bad());
     }
     Ok((format!("{owner}/{name}"), number))
-}
-
-/// Where the authority of a URL ends in `rest` (the text after `scheme://`): at the first
-/// `/`, `?` or `#`, which is where git and curl end the host, or at a character no URL holds
-/// (a backslash, a quote, an angle bracket, white space) when the text is not a clean URL. The
-/// one parser every check of a remote's host goes through, so none ends the host later than git
-/// does (`https://evil.com?@github.com/o/r` is a host `evil.com`, not `github.com`).
-pub(crate) fn authority_end(rest: &str) -> usize {
-    rest.find(|c: char| {
-        c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '\\' | '`' | '<' | '>')
-    })
-    .unwrap_or(rest.len())
 }
 
 /// `owner/name` of a git remote URL on github.com (`https://`, `ssh://` or scp-style). A remote

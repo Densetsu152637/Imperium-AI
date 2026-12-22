@@ -98,7 +98,7 @@ pub(crate) async fn check_push_target(dir: &Path, repo: &str) -> Result<(), Stri
 /// Whether `target` is an https or ssh GitHub address of `repo`: plain `http://` and `git://`
 /// are refused, and so is an SSH host alias such as `git@github.com-work:owner/repo` (fail
 /// closed). The host is read as git reads it, ending at `/`, `?` or `#`
-/// ([`crate::pr_monitor::authority_end`]), and an address with a query, a fragment, a backslash
+/// ([`imperium_api::secrets::authority_end`]), and an address with a query, a fragment, a backslash
 /// or white space is refused outright.
 fn push_target_is(target: &str, repo: &str) -> bool {
     let target = target.trim();

@@ -1,7 +1,7 @@
 //! Types and traits shared between Imperium crates, so a crate can use another subsystem's
 //! vocabulary without depending on its implementation. Its only Imperium dependency is
-//! `imperium-cloud-client`, which supplies the API-key masking behind [`mask_keys`] and
-//! [`mask_keys_in_window`]; everything else may depend on this crate.
+//! `imperium-cloud-client`, which supplies the API-key format behind [`secrets`],
+//! [`mask_keys`] and [`mask_keys_in_window`]; everything else may depend on this crate.
 
 #![warn(unreachable_pub, missing_docs)]
 
@@ -17,6 +17,7 @@ mod local;
 pub mod markdown;
 mod permissions;
 mod pricing;
+pub mod secrets;
 pub mod time;
 mod tools;
 
@@ -36,9 +37,9 @@ pub use permissions::{
     PathGrant, PathMode, PermissionMode, PermissionRule, RuleAction, SubagentPush, UnknownMode,
 };
 pub use pricing::Pricing;
+pub use secrets::{mask_keys, mask_keys_in_window};
 pub use tools::{
     BrowserTabView, ContainedCall, PromptArgument, PromptFuture, PromptInfo, Sampler,
     SamplingFuture, SamplingMessage, SamplingReply, SamplingRequest, StartFuture, ToolCheck,
-    ToolContext, ToolEvent, ToolFuture, ToolGroup, ToolProvider, mask_keys, mask_keys_in_window,
-    parse_arguments, truncate_chars,
+    ToolContext, ToolEvent, ToolFuture, ToolGroup, ToolProvider, parse_arguments, truncate_chars,
 };

@@ -11,6 +11,7 @@ use std::pin::Pin;
 use serde::de::DeserializeOwned;
 
 use crate::ToolSpec;
+use crate::secrets::mask_keys;
 
 /// A provider's call: the text the model sees, or an error (shown as `error: <text>`).
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
@@ -313,22 +314,6 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
     format!("{kept}…")
 }
 
-/// `text` with every Imperium Cloud key (`imk_live_…`, `imk_test_…`, whole or cut short)
-/// masked: see `imperium_cloud_client::key::redact`.
-pub fn mask_keys(text: &str) -> std::borrow::Cow<'_, str> {
-    imperium_cloud_client::key::redact(text)
-}
-
-/// [`mask_keys`] for a window cut out of longer text, whose edges may cut a key in two: see
-/// `imperium_cloud_client::key::redact_window`.
-pub fn mask_keys_in_window(
-    text: &str,
-    cut_front: bool,
-    cut_back: bool,
-) -> std::borrow::Cow<'_, str> {
-    imperium_cloud_client::key::redact_window(text, cut_front, cut_back)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,8 +325,8 @@ mod tests {
         let text = format!("{{\"command\":\"curl -H 'Bearer {key}'\"}}");
         for limit in 0..text.len() + 2 {
             let cut = truncate_chars(&text, limit);
-            assert!(!cut.contains("aB3dE5gH7jK9mN1p"), "{limit}: {cut}");
-            assert!(!cut.contains("pQ3sT5vW7yZ01234"), "{limit}: {cut}");
+            assert!(!cut.contains("aB3dE5gH7jK9mN1p"), "limit {limit}");
+            assert!(!cut.contains("pQ3sT5vW7yZ01234"), "limit {limit}");
         }
     }
 
