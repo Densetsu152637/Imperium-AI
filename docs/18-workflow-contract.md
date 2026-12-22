@@ -352,7 +352,9 @@ workflow, so it does not depend on the agent's own model.
 - **Compaction:** instruction files are workflow context and are never summarised. The
   [exploration files](#instruction-files-met-while-exploring) are carried over verbatim into
   the compacted conversation (the summary's message holds them after the summary), once per
-  path; the compactor also keeps them out of the text it asks a model to summarise, and they
+  path, while there is room: on a small context loaded text [gives way before the user's
+  task](03-agent-engine.md#context-management), and a file left out is read again on the next
+  visit; the compactor also keeps them out of the text it asks a model to summarise, and they
   do not count as user turns when a manual compaction keeps the last turns.
 - **When a summary cannot be had:** a failed compaction does not leave the conversation to
   overflow. Old tool results of any tool, oldest first, are replaced by stubs naming the call
@@ -392,7 +394,7 @@ leading outside the allowed folders, or a file that is not UTF-8) is skipped sil
 is loaded and no note is added.
 
 The message is the record: which files an agent holds is read back from its conversation, so a
-resumed session does not load them again, and compaction keeps them: it carries each file
+resumed session does not load them again, and compaction keeps them while there is room: it carries each file
 verbatim, once, in the `<context-manifest kept="true">` block that holds the other loaded
 workflow context ([03](03-agent-engine.md#context-management)), which the tracker reads back
 too. Each load is also

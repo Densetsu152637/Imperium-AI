@@ -1,4 +1,5 @@
 use super::*;
+use crate::compact::kept;
 
 /// Tool arguments as JSON for hooks, or the raw text when they do not parse.
 /// Switching models and compacting the conversation; see [`compact`](crate::compact).
@@ -32,7 +33,7 @@ impl Agent {
     /// window. Never twice without progress: another attempt waits for two more messages, and
     /// a compaction that did not shrink the conversation stops them for the turn. A failure is
     /// a notice; the turn goes on with the conversation as it is. When it is skipped because the
-    /// system prompt, tools, and carried context alone take most of the trigger, one notice says
+    /// system prompt, tools, and current task alone take most of the trigger, one notice says
     /// so, once for the agent's lifetime (`compact_skip_noticed`), not once per turn.
     pub(super) async fn compact_near_limit(&mut self, tools: &[(Category, String)]) {
         let Some(at) = self.shared.auto_compact_at.filter(|at| *at > 0.0) else {
@@ -61,16 +62,18 @@ impl Agent {
         if self.clear_stale_results(tokens, trigger) {
             return;
         }
-        // What compaction cannot shrink: the system prompt, the tools, and the carried context.
+        // What never gives way: the system prompt, the tools, the current task and the paths of
+        // the files read and changed. Loaded reference text does.
         let fixed = estimate_tokens(&serde_json::to_string(&self.messages[0]).unwrap_or_default())
             + tools
                 .iter()
                 .map(|(_, text)| estimate_tokens(text))
                 .sum::<u64>()
-            + estimate_tokens(&compact::pinned_context(
+            + estimate_tokens(&kept::notes(
                 &self.messages,
                 &self.spans,
                 self.messages.len(),
+                kept::limits(compact::budget(window)),
             ));
         if !compact::worth_compacting(fixed, trigger) {
             // Summarising would not get the conversation under its trigger; ask again later.
@@ -79,8 +82,9 @@ impl Agent {
                 self.compact_skip_noticed = true;
                 self.emit(SessionEvent::Notice {
                     message: "the conversation is near its context limit, but compacting it would \
-                              not help: the system prompt, tools, and carried context alone take \
-                              most of the window"
+                              not help: the system prompt, tools, and current task alone take most \
+                              of the window, which leaves no room for a useful summary; use a \
+                              model with a larger context or start a new session"
                         .into(),
                 });
             }
@@ -417,23 +421,32 @@ impl Agent {
         if before_tokens <= budget && !force && !triggered {
             return Ok(unchanged);
         }
-        // The system prompt and the tools stay whatever happens, with at least a short summary.
-        // Workflow context loaded so far is carried over verbatim, so it is part of the base.
+        // What stays whatever happens: the system prompt, the tools, the user's current task and
+        // the files' paths, and the plan. Loaded reference text gives way before any of it.
+        let limits = kept::limits(budget);
+        let notes_all = kept::notes(&self.messages, &self.spans, self.messages.len(), limits);
         let pinned_all = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
         // The plan is put back after the summary too, so it is part of the base as well.
         let plan_tokens = lock(&self.plan)
             .as_ref()
             .and_then(crate::plan::block)
             .map_or(0, |block| estimate_tokens(&block));
-        let pinned_tokens = estimate_tokens(&pinned_all) + plan_tokens;
-        let base = before.fixed + before.messages[0] + compact::MESSAGE_FORMATTING + pinned_tokens;
-        if base + compact::MIN_SUMMARY_TOKENS > budget {
+        let base = before.fixed
+            + before.messages[0]
+            + compact::MESSAGE_FORMATTING
+            + estimate_tokens(&notes_all)
+            + plan_tokens;
+        let Some(shares) = kept::shares(budget, trigger, base, |room| {
+            kept::fit_references(&pinned_all, room).tokens()
+        }) else {
+            // Without room for a useful summary the agent would go on blind: say so instead.
             return Err(SwitchError::TooLarge {
                 model: target.spec.clone(),
-                needed: before.fixed + before.messages[0] + pinned_tokens,
+                needed: base,
                 budget,
             });
-        }
+        };
+        let useful = kept::useful_summary(budget);
         let keep_from = if force {
             match compact::recent_turns_start(&self.messages, compact::KEEP_TURNS) {
                 Some(start) => Some(start),
@@ -443,34 +456,27 @@ impl Agent {
         } else {
             None
         };
-        // Aim well under the budget so the conversation can go on; a third of that room goes
-        // to the summary and the rest to the most recent messages.
-        let mut aim = budget * compact::TARGET_PERCENT / 100;
-        if let Some(trigger) = trigger {
-            // Well under the trigger, or the next call would trigger it again.
-            aim = aim.min(trigger * compact::BELOW_TRIGGER_PERCENT / 100);
-        }
-        let free = aim.saturating_sub(base);
-        let allowance = (free / 3).clamp(compact::MIN_SUMMARY_TOKENS, compact::MAX_SUMMARY_TOKENS);
+        let allowance = shares.summary;
         // The tools looked up so far, as names, for the model to search again.
         let loaded = self.loaded_tools_block();
-        let mut cut = compact::choose_cut(
-            &self.messages,
-            &before,
-            free.saturating_sub(allowance),
-            keep_from,
-        );
+        let mut cut = compact::choose_cut(&self.messages, &before, shares.recent, keep_from);
         self.emit(SessionEvent::CompactionStarted {
             model: target.spec.clone(),
         });
         let (mut summary, mut summary_model) = self.summarise(target, cut, allowance).await?;
         for _ in 0..compact::MAX_ATTEMPTS {
             // The summary is written from the conversation's material: it may not pose as a
-            // scope's summary, stub or index either.
-            let block = compact::summary_block(&self.defang_incoming(summary.clone()), &loaded);
-            let pinned = compact::pinned_context(&self.messages, &self.spans, cut);
+            // scope's summary, stub or index, nor as the user's task that follows it.
+            let notes = kept::notes(&self.messages, &self.spans, cut, limits);
+            let after_summary = kept::join(&[&notes, &loaded]);
+            let written = kept::defang(&self.defang_incoming(summary.clone()));
+            let block = compact::summary_block(&written, &after_summary);
+            let references = kept::fit_references(
+                &compact::pinned_context(&self.messages, &self.spans, cut),
+                shares.references,
+            );
             let (mut messages, mut spans) =
-                compact::rebuild(&self.messages, &self.spans, cut, &block, &pinned);
+                compact::rebuild(&self.messages, &self.spans, cut, &block, &references.text);
             if self.can_delegate {
                 reattach_state(&mut messages, &mut spans, &self.state);
             }
@@ -502,8 +508,10 @@ impl Agent {
                     context_window: Some(window),
                     method: after.method,
                     summary_model: summary_model.clone(),
-                    kept_context: true,
+                    // A resumed session may load a skill again that was left out.
+                    kept_context: !references.dropped_skill,
                 });
+                self.give_up(&references);
                 return Ok(ContextFit {
                     tokens: after_tokens,
                     context_window: Some(window),
@@ -525,16 +533,17 @@ impl Agent {
             };
             let summary_tokens = after.messages[1]
                 .saturating_sub(host)
-                .saturating_sub(estimate_tokens(&pinned));
+                .saturating_sub(references.tokens())
+                .saturating_sub(estimate_tokens(&after_summary));
             let others = after_tokens.saturating_sub(summary_tokens);
-            if others + compact::MIN_SUMMARY_TOKENS <= budget {
+            if others + useful <= budget {
                 // A shorter summary is enough.
                 summary = compact::shorten(&summary, budget - others, summary_tokens);
                 continue;
             }
             // Keep fewer recent messages, summarising the ones no longer kept.
             let tail: u64 = before.messages[cut..].iter().sum();
-            let excess = others + compact::MIN_SUMMARY_TOKENS - budget;
+            let excess = others + useful - budget;
             let next = compact::choose_cut(
                 &self.messages,
                 &before,
@@ -556,6 +565,33 @@ impl Agent {
             model: target.spec.clone(),
             budget,
         })
+    }
+
+    /// After a compaction that left loaded reference text out: what it was may be loaded again,
+    /// and a notice says so. The workflow gate stays as it was, since the agent has read what it
+    /// required; asking for it again would fill the context it was taken out of.
+    fn give_up(&mut self, references: &kept::References) {
+        if references.dropped_skill {
+            let loaded = lock(&self.shared.loaded_skills);
+            lock(&self.skills_left_out).extend(
+                loaded
+                    .iter()
+                    .filter(|(agent, _)| *agent == self.id)
+                    .cloned(),
+            );
+        }
+        if references.dropped_instructions {
+            self.instructions = None;
+        }
+        if !references.dropped.is_empty() {
+            self.emit(SessionEvent::Notice {
+                message: format!(
+                    "left {} loaded reference(s) out of the conversation to keep room for the task; \
+                     the agent can load them again",
+                    references.dropped.len()
+                ),
+            });
+        }
     }
 
     /// Summarises the messages before `cut` (after the system prompt) in about `allowance`

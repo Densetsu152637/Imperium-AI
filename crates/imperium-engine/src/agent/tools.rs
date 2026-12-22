@@ -137,7 +137,7 @@ impl Agent {
         // The agent's permission profile only hides tools here (and refuses them again when
         // they are called): it never adds one.
         let profile = self.shared.workspace.profile();
-        let mut tools = specs();
+        let mut tools = specs_for(&self.workspace);
         if !profile.allows_shell() {
             tools.retain(|tool| !SHELL_TOOLS.contains(&tool.name.as_str()));
         }
@@ -632,7 +632,8 @@ impl Agent {
                 skill.full_name()
             )
         };
-        if lock(&self.shared.loaded_skills).contains(&key) {
+        let left_out = lock(&self.skills_left_out).contains(&key);
+        if !left_out && lock(&self.shared.loaded_skills).contains(&key) {
             return Ok(already());
         }
         // A skill of a workflow pack is served under this role's rules, which may refuse it,
@@ -641,6 +642,7 @@ impl Agent {
         if skill.eager {
             return Ok(already());
         }
+        lock(&self.skills_left_out).remove(&key);
         lock(&self.shared.loaded_skills).insert(key);
         self.emit(SessionEvent::ExtensionLoaded {
             kind: ExtensionKind::Skill,

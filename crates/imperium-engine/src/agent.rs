@@ -23,7 +23,7 @@ use imperium_protocol::session::{
     ToolLoadVia,
 };
 use imperium_protocol::tools as contract;
-use imperium_tools::{Access, Invocation, ToolError, Workspace, specs};
+use imperium_tools::{Access, CommandShell, Invocation, ToolError, Workspace, specs_for};
 use imperium_workflow::LoadManifest;
 use serde::Deserialize;
 use serde_json::json;
@@ -218,9 +218,16 @@ pub(crate) struct Agent {
     /// Required references from the latest manifest that are not loaded yet.
     unloaded: Mutex<Vec<String>>,
     /// References this agent loaded with `context_load`. A later turn's manifest asks again only
-    /// for the ones not in here: a compaction keeps what was loaded verbatim (`compact::
-    /// pinned_context`), so what the agent has read stays read for the agent's life.
+    /// for the ones not in here: a compaction keeps what was loaded verbatim while there is room
+    /// (`compact::kept`) and names what it left out, so what the agent has read stays read for
+    /// the agent's life.
     loaded: Mutex<HashSet<String>>,
+    /// Skills (as `Shared::loaded_skills` holds them) loaded before a compaction left skill
+    /// instructions out: `load_skill` gives their text again.
+    skills_left_out: Mutex<HashSet<(String, String)>>,
+    /// Whether the model's context is small enough to load tools on demand, with the model it
+    /// was decided for (`harness.tool_loading = "auto"`); decided once for each model.
+    small_context: Mutex<Option<(String, bool)>>,
     /// Required references a Ratio turn placed in its message, counted as loaded once the
     /// harness has appended that message (RATIO-CTX-GATE).
     inline_pending: Mutex<Vec<String>>,
@@ -448,6 +455,11 @@ impl Agent {
             prompt.push_str(&format!(" Your task id is {id}."));
             prompt
         };
+        // The model cannot see which shell runs its commands, and guesses wrong on Windows.
+        if workspace.profile().allows_shell() {
+            system.push(' ');
+            system.push_str(CommandShell::of(&workspace).prompt_sentence());
+        }
         // An environment's further folders are also open to the tools, by absolute path.
         let others = workspace.folders_display().split_off(1);
         if !others.is_empty() {
@@ -616,6 +628,8 @@ impl Agent {
             role: "leaf".into(),
             unloaded: Mutex::new(Vec::new()),
             loaded: Mutex::new(HashSet::new()),
+            skills_left_out: Mutex::new(HashSet::new()),
+            small_context: Mutex::new(None),
             inline_pending: Mutex::new(Vec::new()),
             last_call: None,
             last_reported: None,

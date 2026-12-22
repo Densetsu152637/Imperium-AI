@@ -5,6 +5,7 @@
 #![warn(unreachable_pub)]
 
 mod caps;
+mod command_shell;
 pub mod confine;
 mod edit_match;
 mod exec;
@@ -30,6 +31,7 @@ pub use caps::{
     groups_changed as cap_groups_changed, install as install_cap_source, run_capped,
     start_supervised,
 };
+pub use command_shell::{CommandShell, specs_for};
 pub use exec::{SPAWNED_MARK, program, shell};
 pub use files::HOSTED_UNKNOWN_WINDOW_TOKENS;
 pub use invocation::{Access, Invocation, ToolError, specs};
