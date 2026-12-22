@@ -43,6 +43,38 @@ test("requests announced while the list is on its way are kept, and answered one
   assert.deepEqual(ids(run([{ type: "answered", computer: "a", approval: 2, found: true }], state)), [3]);
 });
 
+// A computer numbers its requests from 1 again after a restart.
+const another: ApprovalInfo = { id: 1, kind: "push", summary: "another request 1", requested_at: "2026-12-22T01:00:00Z" };
+const shown = (state: PhoneState) => selectedComputer(state)!.approvals.map(({ summary, closed }) => [summary, closed]);
+
+test("nothing from an earlier connection can be answered on the next one", () => {
+  const listed = run([
+    { type: "listed", views: [view("a")] },
+    { type: "loaded", computer: "a", approvals: [approval(1)], sessions: [] },
+  ]);
+  const withdrawn = run([notified("approval.withdrawn", { id: 1, reason: "the session ended" })], listed);
+  const answered = run([{ type: "answered", computer: "a", approval: 1, found: false }], listed);
+  const announced = run([notified("approval.requested", approval(2))], listed);
+  for (const before of [listed, withdrawn, answered, announced]) {
+    const lost = run([{ type: "status", view: view("a", "offline") }], before);
+    assert.deepEqual(shown(lost), []);
+    const back = run([{ type: "status", view: view("a") }, { type: "loading", computer: "a" }], lost);
+    assert.deepEqual(shown(back), [], "none between the connection and its list");
+    assert.deepEqual(shown(run([{ type: "loaded", computer: "a", approvals: [another], sessions: [] }], back)), [["another request 1", undefined]]);
+  }
+  assert.deepEqual(shown(run([{ type: "status", view: view("a") }], listed)), [], "also when the loss itself was not seen");
+});
+
+test("a listed request with a known number and another time replaces the known one", () => {
+  const state = run([
+    { type: "listed", views: [view("a")] },
+    { type: "loaded", computer: "a", approvals: [approval(1)], sessions: [] },
+    { type: "answered", computer: "a", approval: 1, found: false },
+  ]);
+  assert.deepEqual(shown(run([{ type: "loaded", computer: "a", approvals: [approval(1)], sessions: [] }], state)), [["request 1", "Already answered"]]);
+  assert.deepEqual(shown(run([{ type: "loaded", computer: "a", approvals: [another], sessions: [] }], state)), [["another request 1", undefined]]);
+});
+
 test("a withdrawn or already answered request says so until dismissed", () => {
   const state = run([
     { type: "listed", views: [view("a")] },

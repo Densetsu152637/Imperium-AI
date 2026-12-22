@@ -105,6 +105,18 @@ async fn no_result_event_or_error_holds_the_token() {
         "the sentinel is the stored token"
     );
 
+    // Pairing again is refused, by a computer that repeats the token, whole or cut off.
+    let start = &SENTINEL[..SENTINEL.len() - 1];
+    for text in [SENTINEL, start] {
+        f.dialer
+            .answer_pairing(Err(LinkError::PairingRefused(format!("no {text}"))));
+        let refused = f.bridge.pair(entry(HOST, "aa"), "Phone", NOW).await;
+        let message = &refused.as_ref().unwrap_err().message;
+        assert!(!message.contains(start), "{message}");
+        seen.add_result(&refused);
+    }
+    assert_eq!(f.status(&id), LinkStatus::Connected, "the pairing stands");
+
     // Calls that work, fail, and break the connection.
     for method in ["session.list", "fails", "breaks"] {
         seen.add_result(&f.bridge.call(&id, method.into(), json!({})).await);

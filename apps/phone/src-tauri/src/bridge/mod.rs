@@ -27,6 +27,7 @@ use crate::pairing::{PairRequest, PairingEntry};
 
 pub use error::{BridgeError, ErrorKind};
 use link::{Command, LinkTask};
+use scrub::clean_cut_error;
 
 /// How many calls may wait for one computer before more are refused.
 const QUEUED_CALLS: usize = 64;
@@ -285,17 +286,27 @@ impl Bridge {
         now: u64,
     ) -> Result<ComputerView, BridgeError> {
         let request = entry.check(now)?;
-        let paired = self.shared.dialer.pair(&request, device).await?;
-        self.adopt(&request, paired.token)
+        match self.shared.dialer.pair(&request, device).await {
+            Ok(paired) => self.adopt(&request, paired.token),
+            Err(error) => Err(self.pairing_failed(&request, error.into())),
+        }
+    }
+
+    /// `error` as the page may see it. The computer may already be paired, and so know a token
+    /// that it could repeat in its refusal.
+    fn pairing_failed(&self, request: &PairRequest, error: BridgeError) -> BridgeError {
+        let id = record_for(&self.shared.registry().computers, request).id;
+        match self.shared.credentials.load(&id) {
+            Ok(Some(token)) => clean_cut_error(error, &token),
+            Ok(None) => error,
+            // What the computer wrote cannot be checked for a token that cannot be read.
+            Err(_) => BridgeError::new(error.kind, "the pairing failed"),
+        }
     }
 
     fn adopt(&self, request: &PairRequest, token: Token) -> Result<ComputerView, BridgeError> {
         let mut registry = self.shared.registry();
-        let computer = registry.computers.record_for(
-            request.address.host(),
-            &request.address.url(),
-            &request.pin.to_hex(),
-        );
+        let computer = record_for(&registry.computers, request);
         self.shared
             .credentials
             .store(&computer.id, token)
@@ -379,6 +390,15 @@ impl Bridge {
                 .map_or_else(BridgeError::unknown_computer, not_running))
         })
     }
+}
+
+/// The record a pairing by `request` belongs to: a known computer's, or a new one.
+fn record_for(computers: &ComputerStore, request: &PairRequest) -> Computer {
+    computers.record_for(
+        request.address.host(),
+        &request.address.url(),
+        &request.pin.to_hex(),
+    )
 }
 
 fn storage_failed(error: CredentialError) -> BridgeError {

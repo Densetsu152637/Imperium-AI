@@ -11,12 +11,18 @@ function askedAt(requestedAt: string): string {
   return Number.isNaN(at.getTime()) ? requestedAt : `Asked ${at.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`;
 }
 
+/** A number is used again after the computer restarts; the card of the earlier request is not. */
+const cardKey = ({ id, requested_at }: ApprovalItem): string => `${id} ${requested_at}`;
+
 export function Approvals({
   approvals,
+  connected,
   onRespond,
   onDismiss,
 }: {
   approvals: ApprovalItem[];
+  /** Without a connection it is not known what waits. */
+  connected: boolean;
   onRespond: (id: number, approve: boolean) => Promise<void>;
   onDismiss: (id: number) => void;
 }) {
@@ -33,14 +39,18 @@ export function Approvals({
         </Notice>
       )}
       {approvals.length === 0 ? (
-        <EmptyState icon={ShieldCheck} title="Nothing to approve" body="Requests that need your yes or no appear here." />
+        <EmptyState
+          icon={ShieldCheck}
+          title={connected ? "Nothing to approve" : "Not connected"}
+          body={connected ? "Requests that need your yes or no appear here." : "Requests appear here once this computer is connected."}
+        />
       ) : (
         <ul className="list" aria-label="Requests">
           {approvals.map((approval) =>
             approval.closed === undefined ? (
-              <ApprovalCard key={approval.id} approval={approval} origin={askedAt(approval.requested_at)} onRespond={respond} />
+              <ApprovalCard key={cardKey(approval)} approval={approval} origin={askedAt(approval.requested_at)} onRespond={respond} />
             ) : (
-              <li key={approval.id} className="approval-card-item stack">
+              <li key={cardKey(approval)} className="approval-card-item stack">
                 <ApprovalCard kind={approval.kind} summary={approval.summary} command={approval.text} answered="closed" decisionText={approval.closed} />
                 <button type="button" className="ghost small" onClick={() => onDismiss(approval.id)}>
                   Dismiss

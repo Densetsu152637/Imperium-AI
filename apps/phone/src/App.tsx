@@ -52,7 +52,12 @@ function ShownView({ view, computer, phone }: { view: View; computer: ComputerSt
   switch (view) {
     case "approvals":
       return (
-        <Approvals approvals={computer.approvals} onRespond={(approval, approve) => phone.respond(id, approval, approve)} onDismiss={(approval) => phone.dismiss(id, approval)} />
+        <Approvals
+          approvals={computer.approvals}
+          connected={computer.view.status === "connected"}
+          onRespond={(approval, approve) => phone.respond(id, approval, approve)}
+          onDismiss={(approval) => phone.dismiss(id, approval)}
+        />
       );
     case "sessions":
       return <Sessions sessions={computer.sessions} failed={computer.failure !== null} client={client} onRefresh={() => phone.refresh(id)} />;

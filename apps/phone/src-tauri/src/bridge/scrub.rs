@@ -9,6 +9,10 @@ use super::error::BridgeError;
 
 const REMOVED: &str = "<removed>";
 
+/// The shortest start of a token that is taken out at the end of a text that was cut. A shorter
+/// one says next to nothing about the token, and ordinary words could match it.
+const SHORTEST_CUT: usize = 8;
+
 fn scrub_text(text: &mut String, secret: &str) {
     if text.contains(secret) {
         *text = text.replace(secret, REMOVED);
@@ -58,8 +62,25 @@ pub(super) fn clean_error(mut error: BridgeError, token: &Token) -> BridgeError 
     error
 }
 
+/// `error` without `token`, when its text may have been cut to a length: a token the cut went
+/// through is not whole, so its start at the end of the text is taken out too.
+pub(super) fn clean_cut_error(error: BridgeError, token: &Token) -> BridgeError {
+    let mut error = clean_error(error, token);
+    let secret = token.expose();
+    let cut = (SHORTEST_CUT..secret.len())
+        .rev()
+        .filter_map(|length| secret.get(..length))
+        .find(|start| error.message.ends_with(start));
+    if let Some(start) = cut {
+        error.message.truncate(error.message.len() - start.len());
+        error.message.push_str(REMOVED);
+    }
+    error
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::error::ErrorKind;
     use super::*;
     use serde_json::json;
 
@@ -73,6 +94,19 @@ mod tests {
             cleaned,
             json!({"a": ["x <removed> y", 1, null], "<removed>": {"b": "<removed>"}})
         );
+    }
+
+    #[test]
+    fn a_token_that_a_cut_went_through_is_taken_out_too() {
+        let token = Token::new("0123456789abcdef");
+        let cleaned = |text: &str| {
+            clean_cut_error(BridgeError::new(ErrorKind::PairingRefused, text), &token).message
+        };
+        assert_eq!(cleaned("no 0123456789abcdef"), "no <removed>");
+        assert_eq!(cleaned("no 0123456789abcde"), "no <removed>");
+        assert_eq!(cleaned("no 01234567"), "no <removed>");
+        assert_eq!(cleaned("wrong code 012"), "wrong code 012");
+        assert_eq!(cleaned(""), "");
     }
 
     #[test]

@@ -39,9 +39,15 @@ export function usePhone(native: Native): Phone {
       const connected = client(computer);
       if (!connected) return;
       dispatch({ type: "loading", computer });
+      // An answer over a connection that is gone says nothing about the present one.
+      const isCurrent = () => client(computer) === connected;
       Promise.all([connected.call<ApprovalListResult>("approvals.list"), connected.call<SessionListResult>("session.list")]).then(
-        ([{ approvals }, { sessions }]) => dispatch({ type: "loaded", computer, approvals, sessions }),
-        (reason: unknown) => dispatch({ type: "load_failed", computer, message: describe(reason) }),
+        ([{ approvals }, { sessions }]) => {
+          if (isCurrent()) dispatch({ type: "loaded", computer, approvals, sessions });
+        },
+        (reason: unknown) => {
+          if (isCurrent()) dispatch({ type: "load_failed", computer, message: describe(reason) });
+        },
       );
     },
     [client],
@@ -113,8 +119,11 @@ export function usePhone(native: Native): Phone {
         dispatch({ type: "forgotten", computer });
       },
       respond: async (computer, approval, approve) => {
-        const { found } = (await native.call(computer, "approvals.respond", { id: approval, approve })) as ApprovalRespondResult;
-        dispatch({ type: "answered", computer, approval, found });
+        const connected = client(computer);
+        if (!connected) throw new Error("this computer is not connected");
+        const { found } = await connected.call<ApprovalRespondResult>("approvals.respond", { id: approval, approve });
+        // On another connection the number may already be another request's.
+        if (client(computer) === connected) dispatch({ type: "answered", computer, approval, found });
       },
       dismiss: (computer, approval) => dispatch({ type: "dismissed", computer, approval }),
     }),

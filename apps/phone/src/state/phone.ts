@@ -114,12 +114,14 @@ function notified(computer: ComputerState, method: string, params: unknown, at: 
   }
 }
 
+/** A computer numbers its requests from 1 on every start, so the number alone does not name one. */
+const isSame = (a: ApprovalInfo, b: ApprovalInfo): boolean => a.id === b.id && a.requested_at === b.requested_at;
+
 /** The list the computer gave, with what was announced or closed while it was on its way. */
 function mergeApprovals(computer: ComputerState, listed: ApprovalInfo[]): ApprovalItem[] {
-  const known = new Map(computer.approvals.map((approval) => [approval.id, approval]));
   const ids = new Set(listed.map(({ id }) => id));
   const kept = computer.approvals.filter(({ id, closed }) => !ids.has(id) && (closed !== undefined || computer.announced.includes(id)));
-  return [...listed.map((approval) => known.get(approval.id) ?? approval), ...kept];
+  return [...listed.map((approval) => computer.approvals.find((known) => isSame(known, approval)) ?? approval), ...kept];
 }
 
 const update = (state: PhoneState, id: string, change: (computer: ComputerState) => ComputerState): PhoneState => ({
@@ -151,7 +153,9 @@ export function reducePhone(state: PhoneState, action: PhoneAction): PhoneState 
         selected: action.view.id,
       };
     case "status": {
-      const next = upsert(state, action.view, (computer) => ({ ...computer, view: action.view }));
+      // Every change of the link ends the connection its requests came over. The next one may reach
+      // a restarted computer, where the same number is another request: none may be answered then.
+      const next = upsert(state, action.view, (computer) => ({ ...computer, view: action.view, approvals: [], announced: [] }));
       return { ...next, selected: next.selected ?? action.view.id };
     }
     case "forgotten": {

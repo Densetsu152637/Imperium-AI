@@ -193,6 +193,79 @@ async fn a_paired_phone_approves_a_queued_action() {
     assert!(tokio_tungstenite::connect_async(again).await.is_err());
 }
 
+/// Pairs a phone called `name` with the listener at `address` and connects it; its device id and
+/// its connection, past the handshake.
+async fn connected_phone(
+    daemon: &imperium_core::DaemonState,
+    address: std::net::SocketAddr,
+    name: &str,
+) -> (
+    String,
+    WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) {
+    let code = daemon.devices().new_code().code;
+    let paired: Value = reqwest::Client::new()
+        .post(format!("http://{address}/pair"))
+        .json(&json!({"code": code, "name": name}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = paired["token"].as_str().unwrap();
+    let mut request = format!("ws://{address}/rpc").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut phone, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    (paired["device_id"].as_str().unwrap().to_string(), phone)
+}
+
+/// Revoking a phone that is connected ends its connection, and no other phone's.
+#[tokio::test]
+async fn revoking_a_connected_phone_closes_its_connection() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = imperium_config::Config::from_layers([
+        imperium_config::Layer::defaults(),
+        imperium_config::Layer::new(
+            imperium_config::Source::User("test".into()),
+            "[phone]\nbind = \"127.0.0.1:0\"".parse().unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap();
+    let daemon =
+        imperium_core::DaemonState::new(imperium_config::Paths::under(home.path()), settings, None);
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let (lost, mut lost_phone) = connected_phone(&daemon, address, "Lost").await;
+    let (_, mut kept_phone) = connected_phone(&daemon, address, "Kept").await;
+
+    assert!(daemon.devices().revoke(&lost).unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Whatever was already on its way may still arrive; then the connection is over.
+        while let Some(Ok(message)) = lost_phone.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the computer closes the revoked phone's connection");
+
+    send(&mut kept_phone, 2, "system.ping", json!({})).await;
+    let pong = next(&mut kept_phone, Some(2), None).await;
+    assert!(pong["error"].is_null(), "{pong}");
+}
+
 /// Terminal panes: a paired phone gets no terminal. Every `terminal.*` call is refused with
 /// `-32005`, including on a session that has a terminal open, and nothing is opened.
 #[tokio::test]

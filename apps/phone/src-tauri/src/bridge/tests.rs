@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use imperium_phone_link::fake::{self, FakeListener, FakeTransport};
+use imperium_phone_link::fake::{self, FakeLink, FakeListener, FakeTransport};
 use imperium_phone_link::{Credential, LinkError, MemoryCredential, Paired, Token, Transport};
 use imperium_protocol::jsonrpc::{ErrorObject, Notification, Request, Response};
 use imperium_protocol::{PROTOCOL_VERSION, ProtocolVersion};
@@ -228,11 +228,10 @@ async fn a_queued_approval_arrives_and_is_answered() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_lost_computer_is_offline_and_connects_again() {
-    let f = fixture();
-    let (transport, mut listener) = f.dialer.computer(HOST);
-    let (ready, mut links) = tokio::sync::mpsc::unbounded_channel();
+/// A computer that completes each handshake and hands over its side of the link; dropping that
+/// closes the link, as the computer does when it stops or revokes the phone.
+fn handed_over(mut listener: FakeListener) -> mpsc::UnboundedReceiver<FakeLink> {
+    let (ready, links) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(mut link) = listener.accept().await {
             let request: Request = serde_json::from_str(&link.recv().await.unwrap()).unwrap();
@@ -242,9 +241,19 @@ async fn a_lost_computer_is_offline_and_connects_again() {
                 "server": false,
             });
             link.send(serde_json::to_string(&Response::success(request.id, result)).unwrap());
-            ready.send(link).unwrap();
+            if ready.send(link).is_err() {
+                return;
+            }
         }
     });
+    links
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_computer_is_offline_and_connects_again() {
+    let f = fixture();
+    let (transport, listener) = f.dialer.computer(HOST);
+    let mut links = handed_over(listener);
     let id = f.pair(HOST, "aa", "token").await;
     transport.fail_next(LinkError::Io("unreachable".into()));
     drop(links.recv().await.unwrap());
@@ -288,12 +297,12 @@ async fn a_computer_that_stops_answering_is_given_up_and_tried_again() {
 async fn a_revoked_phone_is_shown_unpaired_and_its_token_is_deleted() {
     let f = fixture();
     let (transport, listener) = f.dialer.computer(HOST);
-    fake::serve_daemon(listener, PROTOCOL_VERSION, named("a"));
+    let mut links = handed_over(listener);
     let id = f.pair(HOST, "aa", "old-token").await;
+    // What `imperium phone revoke` does to a connected phone: its token is no longer accepted and
+    // its link is closed. The app finds out by itself.
     transport.require_token(Token::new("new-token"));
-    // Starting again is what the app does after the computer closed the link.
-    f.bridge.shared.registry().links.remove(&id);
-    f.bridge.reconnect(&id).unwrap();
+    drop(links.recv().await.unwrap());
     f.wait_for(&id, LinkStatus::Unpaired).await;
     assert!(f.credentials.load(&id).unwrap().is_none());
     assert_eq!(

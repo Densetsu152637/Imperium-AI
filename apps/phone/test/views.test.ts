@@ -8,6 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import type { LinkStatus } from "../src/bridge/native.ts";
 import { Content, ExternalLink, OpenLink, webLink } from "../src/content.tsx";
+import { Approvals } from "../src/views/Approvals.tsx";
 import { LinkNotice } from "../src/views/LinkNotice.tsx";
 import { Settings } from "../src/views/Settings.tsx";
 
@@ -79,6 +80,14 @@ test("a revoked phone is told it is not paired", () => {
     }),
   );
   assert.match(settings, /Not paired/);
+});
+
+test("without a connection the app does not say that nothing waits", () => {
+  const empty = (connected: boolean) =>
+    renderToStaticMarkup(createElement(Approvals, { approvals: [], connected, onRespond: async () => undefined, onDismiss: () => undefined }));
+  assert.match(empty(true), /Nothing to approve/);
+  assert.doesNotMatch(empty(false), /Nothing to approve/);
+  assert.match(empty(false), /Not connected/);
 });
 
 test("a connected computer has no notice", () => {
