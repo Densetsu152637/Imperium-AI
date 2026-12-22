@@ -13,14 +13,17 @@
 //! active-process limit) the unit's job is terminated and the unit reported as limited. A session
 //! or total limit stops that group's largest unit, not whichever process allocated last.
 //!
-//! Every Win32 call here is unsafe, so this module (with `agent.rs`), and only this one on Windows,
+//! Every Win32 call here is unsafe, so this module (with `agent.rs` and
+//! `explorer.rs`), and only this one on Windows,
 //! allows it.
 //! Each block says why it is sound.
 #![allow(unsafe_code)]
 
 mod agent;
+mod explorer;
 
 pub use agent::{agent_job_unavailable, in_agent_job, spawn_in_agent_job};
+pub use explorer::is_explorer;
 
 use std::{
     collections::HashMap,

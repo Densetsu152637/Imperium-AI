@@ -15,7 +15,7 @@ use std::{io, ptr, sync::OnceLock};
 
 use tokio::process::{Child, Command};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, LocalFree, SetLastError},
+    Foundation::{ERROR_ALREADY_EXISTS, HANDLE, LocalFree, SetLastError},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
@@ -34,50 +34,28 @@ use crate::{Caps, LimitError};
 /// listed because an owner otherwise keeps the right to rewrite the list.
 const QUERY_ONLY: &str = "D:P(A;;0x4;;;OW)(A;;0x4;;;AU)";
 
-/// This process's agent job, made once and held until the process ends.
-enum AgentJob {
-    Held(Job),
-    /// It could not be made. Commands still run, in their own jobs, and a reader that finds no
-    /// job under the name cannot tell whose a process is.
-    Unavailable(io::Error),
-    /// Something else holds the name. A reader would take that job for this daemon's and an
-    /// agent's process for the user's, so nothing may start.
-    Taken(io::Error),
+/// A new agent job called `name`. No caps: kill-on-close, and no breakaway.
+///
+/// It fails when the job cannot be made or limited, and when any object already holds the name.
+fn create(name: &str) -> io::Result<Job> {
+    let job = create_named(name)?;
+    // On an error the job closes here, which takes its name away again.
+    job.limit(&Caps::default(), false)?;
+    Ok(job)
 }
 
-impl AgentJob {
-    fn create(name: &str) -> Self {
-        let job = match create_named(name) {
-            Ok(job) => job,
-            // An existing job whose access list refuses us (another of these) is "denied".
-            Err(error)
-                if [ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED]
-                    .iter()
-                    .any(|&code| error.raw_os_error() == Some(code.cast_signed())) =>
-            {
-                return Self::Taken(error);
-            }
-            Err(error) => return Self::Unavailable(error),
-        };
-        // No caps: kill-on-close, and no breakaway.
-        match job.limit(&Caps::default(), false) {
-            Ok(()) => Self::Held(job),
-            // Closing the job here takes its name away again.
-            Err(error) => Self::Unavailable(error),
-        }
-    }
-
-    fn enter(&self, process: HANDLE) -> Result<(), LimitError> {
-        match self {
-            Self::Held(job) => job
-                .assign_raw(process)
-                .map_err(|error| LimitError::new("assign", error)),
-            Self::Unavailable(_) => Ok(()),
-            Self::Taken(error) => Err(LimitError::new(
-                "job",
-                format!("the agent job's name is taken: {error}"),
-            )),
-        }
+/// Puts `process` in `job`. Without a job nothing may start, whatever the reason: a reader takes
+/// any job under the name for this daemon's, and an agent's command could make one there and so
+/// pass its own processes off as the user's.
+fn enter_job(job: &io::Result<Job>, process: HANDLE) -> Result<(), LimitError> {
+    match job {
+        Ok(job) => job
+            .assign_raw(process)
+            .map_err(|error| LimitError::new("assign", error)),
+        Err(error) => Err(LimitError::new(
+            "job",
+            format!("this daemon has no agent job: {error}"),
+        )),
     }
 }
 
@@ -143,9 +121,10 @@ fn create_named(name: &str) -> io::Result<Job> {
     Ok(job)
 }
 
-fn agent_job() -> &'static AgentJob {
-    static AGENT_JOB: OnceLock<AgentJob> = OnceLock::new();
-    AGENT_JOB.get_or_init(|| AgentJob::create(&job_name(std::process::id())))
+/// This process's agent job, made once and held until the process ends.
+fn agent_job() -> &'static io::Result<Job> {
+    static AGENT_JOB: OnceLock<io::Result<Job>> = OnceLock::new();
+    AGENT_JOB.get_or_init(|| create(&job_name(std::process::id())))
 }
 
 /// Makes this process's agent job now, so a reader finds it before the first command runs.
@@ -156,17 +135,13 @@ pub(super) fn prepare() {
 /// Puts a suspended process in this process's agent job. It goes in before any other job, which
 /// makes those jobs nest in this one.
 pub(super) fn enter(process: HANDLE) -> Result<(), LimitError> {
-    agent_job().enter(process)
+    enter_job(agent_job(), process)
 }
 
-/// Why this process has no working agent job, if it has none: agents' commands then cannot be
-/// told apart by their job (or, when the name is taken, are refused).
+/// Why this process has no agent job, if it has none: every command for an agent is then refused.
 #[must_use]
 pub fn agent_job_unavailable() -> Option<String> {
-    match agent_job() {
-        AgentJob::Held(_) => None,
-        AgentJob::Unavailable(error) | AgentJob::Taken(error) => Some(error.to_string()),
-    }
+    agent_job().as_ref().err().map(ToString::to_string)
 }
 
 /// Starts `command` with no unit of its own, in this process's agent job from its first
@@ -213,32 +188,43 @@ pub fn in_agent_job(daemon: u32, process: u32) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::os::windows::process::ExitStatusExt as _;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
 
     fn test_name(test: &str) -> String {
         format!(r"Local\ImperiumAgentJobTest-{test}-{}", std::process::id())
     }
 
-    #[test]
-    fn a_name_already_in_use_refuses_every_start() {
-        let name = test_name("taken");
-        let first = AgentJob::create(&name);
-        assert!(matches!(first, AgentJob::Held(_)));
-        let second = AgentJob::create(&name);
-        assert!(matches!(second, AgentJob::Taken(_)));
+    /// Asserts that nothing starts without `job`.
+    fn assert_refused(job: &io::Result<Job>) {
+        assert!(job.is_err());
         // Refused before the handle is looked at, so this process is not put anywhere.
         // SAFETY: a pseudo handle, always valid.
-        let refused = second.enter(unsafe { GetCurrentProcess() }).unwrap_err();
+        let refused = enter_job(job, unsafe { GetCurrentProcess() }).unwrap_err();
         assert_eq!(refused.stage, "job");
     }
 
     #[test]
-    fn a_job_that_cannot_be_made_is_unavailable_and_leaves_no_name() {
+    fn a_name_already_in_use_refuses_every_start() {
+        let name = test_name("taken");
+        let first = create(&name);
+        assert!(first.is_ok());
+        assert_refused(&create(&name));
+    }
+
+    #[test]
+    fn a_name_held_by_another_kind_of_object_refuses_every_start() {
+        let name = test_name("event");
+        let event_name = wide(&name);
+        // SAFETY: the NUL-terminated name outlives the call; the handle is owned at once.
+        let event = Handle(unsafe { CreateEventW(ptr::null(), 0, 0, event_name.as_ptr()) });
+        assert!(!event.0.is_null());
+        assert_refused(&create(&name));
+    }
+
+    #[test]
+    fn a_job_that_cannot_be_made_refuses_every_start() {
         // A folder that does not exist in the object namespace.
-        let job = AgentJob::create(r"Local\no-such-folder\job");
-        assert!(matches!(job, AgentJob::Unavailable(_)));
-        // SAFETY: a pseudo handle, always valid; an unavailable job assigns nothing.
-        assert!(job.enter(unsafe { GetCurrentProcess() }).is_ok());
+        assert_refused(&create(r"Local\no-such-folder\job"));
     }
 
     #[test]
