@@ -234,3 +234,149 @@ pub fn diff_window(edits: [Untrusted<Str>]) -> Untrusted<Str> {
     all
   }
 }
+
+/// The most commits of one report that are looked up.
+pub const MAX_COMMITS = 10
+
+/// The most failed claims of one report that are named.
+pub const MAX_PROBLEMS = 20
+
+/// What git says of one commit a subagent's result names. `found` is none when it could not be
+/// asked (not a commit id, no command tool, refused, failed or timed out).
+pub type CommitCheck = { sha: Untrusted<Str>, found: Bool?, files: [Untrusted<Str>] }
+
+/// The files a commit changed, or none when git could not list them.
+@allow(model_guard)
+fn commit_files(sha: Untrusted<Str>) -> [Untrusted<Str>]? {
+  let command = "git -c core.quotePath=false diff-tree --root --no-commit-id --name-only -r -m {sha}"
+  match result(|| tools.run_command(command, timeout: 60s)) {
+    Ok { value } => {
+      if value.timed_out or value.exit_code != 0 {
+        none
+      } else {
+        [line for line in text.lines(value.stdout) if not text.is_empty(text.trim(line))]
+      }
+    },
+    Err { error } => {
+      log.warn("a commit's files could not be listed", data: text.show(error))
+      none
+    },
+  }
+}
+
+/// Looks up a commit a result names, under the session's own command permissions. The id is
+/// checked to be hexadecimal before it goes into a command line.
+@allow(model_guard)
+pub fn check_commit(sha: Untrusted<Str>) -> CommitCheck {
+  let unknown: CommitCheck = { sha: sha, found: none, files: [] }
+  if not re.is_match(r"^[0-9a-fA-F]{7,40}$", sha) or not tools.has("run_command") {
+    return unknown
+  }
+  let command = "git cat-file -t {sha}"
+  match result(|| tools.run_command(command, timeout: 60s)) {
+    Ok { value } => {
+      if value.timed_out {
+        return unknown
+      }
+      if value.exit_code != 0 or text.trim(value.stdout) != "commit" {
+        let missing: CommitCheck = { sha: sha, found: false, files: [] }
+        return missing
+      }
+      if let files = commit_files(sha) {
+        let found: CommitCheck = { sha: sha, found: true, files: files }
+        return found
+      }
+      unknown
+    },
+    Err { error } => {
+      log.warn("a commit could not be looked up", data: text.show(error))
+      unknown
+    },
+  }
+}
+
+/// A path of a result or of git in one form: `/` separators, no leading `./`, no trailing `/`.
+pub fn plain_path(path: Untrusted<Str>) -> Untrusted<Str> {
+  let slashed = text.replace(text.trim(path), "\\", "/")
+  re.replace(r"/+$", re.replace(r"^(\./)+", slashed, ""), "")
+}
+
+/// Whether the claimed path (a file or a folder, relative or absolute) covers the touched file.
+pub fn same_path(claimed: Untrusted<Str>, touched: Untrusted<Str>) -> Bool {
+  let c = plain_path(claimed)
+  let t = plain_path(touched)
+  if text.is_empty(c) or text.is_empty(t) {
+    return false
+  }
+  if re.is_match(r"^([A-Za-z]:)?/", c) {
+    return c == t or text.ends_with(c, "/{t}")
+  }
+  c == t or text.ends_with(t, "/{c}") or text.starts_with(t, "{c}/")
+}
+
+/// The claims of a result that do not check out: a commit git does not have or could not be asked
+/// about, and a path that is in no claimed commit and not in the turn's change list. `unchecked`
+/// counts the commits past `MAX_COMMITS`. A path the harness cannot rule out is said to be
+/// unconfirmed, never confirmed.
+pub fn claim_problems(paths: [Untrusted<Str>], commits: [CommitCheck], unchecked: Int, changes: ChangeSet?) -> [Untrusted<Str>] {
+  var problems: [Untrusted<Str>] = []
+  var touched: [Untrusted<Str>] = []
+  var whole = false
+  if let set = changes {
+    touched = [f.path for f in set.files]
+    whole = set.complete
+  }
+  for c in commits {
+    if let found = c.found {
+      if found {
+        touched = list.concat(touched, c.files)
+      } else {
+        problems = list.push(problems, "commit {c.sha} was not found by git")
+      }
+    } else {
+      whole = false
+      problems = list.push(problems, "commit {c.sha} could not be checked")
+    }
+  }
+  if unchecked > 0 {
+    whole = false
+    problems = list.push(problems, "{unchecked} more commits were not checked")
+  }
+  for p in paths {
+    if not list.any(touched, same_path(p, _)) {
+      let why = if whole { "was not touched" } else { "could not be confirmed as touched" }
+      problems = list.push(problems, "path {p} {why}")
+    }
+  }
+  list.take(problems, MAX_PROBLEMS)
+}
+
+test "a claimed path matches the same file, a fuller path of it and its folder" {
+  assert(same_path("src/a.rs", "src/a.rs"), "the same path")
+  assert(same_path(".\\src\\a.rs", "src/a.rs"), "other separators")
+  assert(same_path("/work/repo/src/a.rs", "src/a.rs"), "an absolute claim")
+  assert(same_path("src/a.rs", "repo/src/a.rs"), "a change listed under its folder")
+  assert(same_path("src/", "src/a.rs"), "a claimed folder")
+  assert(not same_path("src/a.rs", "src/b.rs"), "another file")
+  assert(not same_path("a.rs", "src/data.rs"), "a name that only ends alike")
+  assert(not same_path("", "src/a.rs"), "an empty claim")
+}
+
+test "claims that check out name no problem" {
+  let commit: CommitCheck = { sha: "abc1234", found: true, files: ["src/a.rs"] }
+  assert(list.is_empty(claim_problems(["src/a.rs"], [commit], 0, none)), "the commit holds the path")
+}
+
+test "a missing commit and an untouched path are named" {
+  let change: FileChange = { path: "src/a.rs", status: ChangeStatus.modified, source: ChangeSource.subagent, large: false }
+  let set: ChangeSet = { files: [change], complete: true }
+  let gone: CommitCheck = { sha: "abc1234", found: false, files: [] }
+  let problems = claim_problems(["src/a.rs", "src/b.rs"], [gone], 0, set)
+  assert_eq(problems, ["commit abc1234 was not found by git", "path src/b.rs was not touched"])
+}
+
+test "what could not be checked is never taken as confirmed" {
+  let unknown: CommitCheck = { sha: "abc1234", found: none, files: [] }
+  let problems = claim_problems(["src/a.rs"], [unknown], 0, none)
+  assert_eq(problems, ["commit abc1234 could not be checked", "path src/a.rs could not be confirmed as touched"])
+}
