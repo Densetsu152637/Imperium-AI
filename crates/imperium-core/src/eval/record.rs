@@ -27,8 +27,11 @@ pub(crate) struct Record {
     pub first_root: Option<EvalRequest>,
     /// The root agent's latest request.
     pub last_root: Option<EvalRequest>,
-    /// The assistant message the latest root request got back (reasoning is not kept).
+    /// The assistant message the latest root request got back (reasoning is not kept): never the
+    /// reply to an earlier request that ended later.
     pub last_reply: Option<serde_json::Value>,
+    /// How many root requests were made: the number of the latest.
+    root_requests: u64,
     pub root: EvalLedger,
     pub subagents: EvalLedger,
     /// Calls whose endpoint reported no usage, which are counted from text length instead.
@@ -309,13 +312,14 @@ impl Recorder {
         // The variant's tool edits were applied by the engine, which reverses them on the
         // reply: what arrives here is what the model is sent, and what it answers.
         let tools = request.tools.to_vec();
+        let mut number = None;
         if root {
             let mut warnings = Vec::new();
             if let Some(ChatMessage::System { content }) = messages.first_mut() {
                 *content =
                     variant::edit_prompt(&self.variant, content, self.placeholders, &mut warnings);
             }
-            self.remember_request(&messages, &tools, warnings);
+            number = Some(self.remember_request(&messages, &tools, warnings));
         }
         let sent = ChatRequest {
             model: request.model,
@@ -343,18 +347,19 @@ impl Recorder {
         let usage = reported.unwrap_or_else(|| estimate(&messages, &completion));
         let priced = !self.unpriced.iter().any(|id| id == request.model);
         self.account(root, &usage, reported.is_none(), priced);
-        if root {
-            self.remember_reply(&completion);
+        if let Some(number) = number {
+            self.remember_reply(number, &completion);
         }
         Ok(completion)
     }
 
+    /// Keeps a root request and returns its number, which its reply is remembered with.
     fn remember_request(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
         warnings: Vec<String>,
-    ) {
+    ) -> u64 {
         let system_prompt = match messages.first() {
             Some(ChatMessage::System { content }) => content.clone(),
             _ => String::new(),
@@ -377,11 +382,19 @@ impl Recorder {
         record.last_root = Some(request);
         // The reply to this request is not known yet.
         record.last_reply = None;
+        record.root_requests += 1;
+        record.root_requests
     }
 
-    fn remember_reply(&self, completion: &Completion) {
+    /// Keeps the reply to the root request `number` while that is the latest one. A harness may
+    /// have several under way: the reply to another would be shown beside a request it does not
+    /// answer, and hidden or not by that request's secrets.
+    fn remember_reply(&self, number: u64, completion: &Completion) {
         let message = assistant_message(&completion.text, &completion.tool_calls);
-        lock(&self.record).last_reply = Some(message.to_wire());
+        let mut record = lock(&self.record);
+        if record.root_requests == number {
+            record.last_reply = Some(message.to_wire());
+        }
     }
 
     fn account(&self, root: bool, usage: &Usage, estimated: bool, priced: bool) {
@@ -495,6 +508,42 @@ mod tests {
         assert!(call["arguments"].as_str().unwrap().starts_with("[secret: "));
         let plain = request(vec![json!({"role": "user", "content": "hello"})]);
         assert_eq!(secrets.reply(Some(&plain), &reply), reply);
+    }
+
+    /// Two root requests at once, the one with a secret made first and answered last: its reply is
+    /// not taken for the other's, whose request would not hide it.
+    #[test]
+    fn a_reply_is_kept_only_with_the_request_it_answers() {
+        let recorder = Recorder {
+            inner: None,
+            record: Shared::default(),
+            variant: Arc::default(),
+            placeholders: Placeholders {
+                context_tokens: None,
+            },
+            pricing: None,
+            unpriced: Arc::from(Vec::new()),
+        };
+        let ask = |text: &str| {
+            let content = text.to_owned();
+            recorder.remember_request(&[ChatMessage::System { content }], &[], Vec::new())
+        };
+        let answer = |number: u64, text: &str| {
+            let completion = Completion {
+                text: text.to_owned(),
+                ..Completion::default()
+            };
+            recorder.remember_reply(number, &completion);
+        };
+        let labelled = ask("TOKEN=hunter2");
+        let plain = ask("hello");
+        answer(labelled, "the token is h-u-n-t-e-r-2");
+        assert_eq!(lock(&recorder.record).last_reply, None);
+        answer(plain, "hi");
+        answer(labelled, "the token is h-u-n-t-e-r-2");
+        let record = lock(&recorder.record);
+        assert_eq!(record.last_root.as_ref().unwrap().system_prompt, "hello");
+        assert_eq!(record.last_reply.as_ref().unwrap()["content"], "hi");
     }
 
     #[test]

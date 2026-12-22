@@ -3391,6 +3391,93 @@ async fn a_lenient_replay_asks_the_endpoint_where_the_request_differs() {
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
 
+const LOOPER: &str = r#"meta { name: "looper", version: "0.1.0", description: "Runs the model's calls until it answers, for imperium run's tests" }
+
+const LOOPER_MODEL: ModelRef = "princeps"
+const SEP = ", "
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: LOOPER_MODEL }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let max_steps = session.info().max_steps
+  var steps = 0
+  var seen: [Untrusted<Str>] = []
+  loop {
+    if steps >= max_steps {
+      break { text: "step limit: {text.join(seen, SEP)}", status: ReplyStatus.step_limit }
+    }
+    let reply = model.chat(conv)
+    steps += 1
+    if list.is_empty(reply.tool_calls) {
+      break { text: "{reply.text}", status: ReplyStatus.done }
+    }
+    let results = tools.dispatch_all(conv, reply.tool_calls)
+    for r in results {
+      seen = list.push(seen, r.text)
+    }
+  }
+}
+"#;
+
+/// Other subagent reports than the tape's (`--subagent-replay`) go into the conversation, so a
+/// lenient replay asks the model about them instead of giving its answer to the recorded ones.
+#[tokio::test]
+async fn a_lenient_replay_asks_again_after_other_subagent_reports() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let looper = write(&dir, "looper.ratio", LOOPER);
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let tape = dir.path().join("t.jsonl");
+    let reply = |said: &'static str| {
+        move |_: usize, body: &Value| {
+            if body.to_string().contains("Answer in one word.") {
+                return text_body("probed");
+            }
+            match tool_results(body) {
+                0 => tool_call_body("spawn_agent", &json!({"brief": "Is it on?"})),
+                1 => tool_call_body("await_tasks", &json!({})),
+                _ => text_body(said),
+            }
+        }
+    };
+    let args = |url: &str, mode: &str, extra: &[&str]| {
+        let mut list = tape_args(
+            "Ask a subagent.",
+            workspace.path(),
+            url,
+            &looper,
+            &tape,
+            mode,
+        );
+        list.extend(strings(&["--subagent-harness", &probe]));
+        list.extend(strings(extra));
+        list
+    };
+    let (url, _) = endpoint_with(reply("It said probed.")).await;
+    let recorded = daemon.run(&args(&url, "record", &[])).await;
+    assert_eq!(recorded.code, 0, "{:#}", recorded.json);
+    assert_eq!(recorded.json["subagents"][0]["report"], "probed");
+
+    let recordings = write(
+        &dir,
+        "replies.json",
+        r#"{"replies": [{"task_id": "t1", "report": "heliotrope"}]}"#,
+    );
+    let (other, asked) = endpoint_with(reply("It said heliotrope.")).await;
+    let replay = args(&other, "lenient", &["--subagent-replay", &recordings]);
+    let out = daemon.run(&replay).await.json;
+    assert_eq!(out["final_reply"], "It said heliotrope.", "{out:#}");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "every call after the first dispatch");
+    assert!(asked[1].to_string().contains("heliotrope"), "{}", asked[1]);
+    let diverged = &out["ratio"]["tape"]["diverged"];
+    assert_eq!(diverged.as_array().unwrap().len(), 2, "{diverged:#}");
+}
+
 #[tokio::test]
 async fn a_ratio_limit_flag_only_lowers_the_limit() {
     let daemon = Daemon::start(&format!("{RATIO_ON}\n[ratio.limits]\nsteps = 100000")).await;

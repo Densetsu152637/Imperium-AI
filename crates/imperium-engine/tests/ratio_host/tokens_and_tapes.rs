@@ -207,6 +207,17 @@ fn talk(
     answer: &'static str,
     tape: TapeMode,
 ) -> (TurnOutcome, Vec<String>, Vec<String>) {
+    talk_in(TALK, history, message, answer, tape)
+}
+
+/// [`talk`] with the harness `source`.
+fn talk_in(
+    source: &str,
+    history: Vec<imperium_engine::ratio::ConvMessage>,
+    message: &str,
+    answer: &'static str,
+    tape: TapeMode,
+) -> (TurnOutcome, Vec<String>, Vec<String>) {
     let rt = runtime();
     let (client, seen) = scripted(move |_| answer.to_owned());
     let told = Arc::new(Told::default());
@@ -217,7 +228,7 @@ fn talk(
     let host = RatioHost::new(config);
     let outcome = ratio::block_on(run_turn_with(
         &host,
-        &probe("talk", TALK),
+        &probe("talk", source),
         &TurnInput {
             message: message.to_owned(),
             index: 0,
@@ -278,6 +289,46 @@ fn a_labelled_value_is_on_the_tape_by_its_digest_only() {
         "{}",
         seen[0]
     );
+}
+
+/// The digest of a `model.chat` request names its conversation, not what it holds: a lenient
+/// replay still asks the model when the conversation, or the one it was forked from, has another
+/// message than on the tape, and answers from the tape when it has the same.
+#[test]
+fn a_lenient_replay_never_answers_another_conversation_from_the_tape() {
+    let forked = TALK.replace("model.chat(conv)", "model.chat(context.fork(conv))");
+    for source in [TALK, &forked] {
+        let record = TapeMode::Record { key: KEY };
+        let (recorded, _, _) = talk_in(source, Vec::new(), "Is it on?", "yes, on", record);
+        assert_eq!(text_of(&recorded), "yes, on");
+        let tape = recorded.tape.expect("a tape");
+        let chat: serde_json::Value = tape
+            .lines()
+            .find(|line| line.starts_with("{\"e\":") && line.contains("yes, on"))
+            .and_then(|line| serde_json::from_str(line).ok())
+            .expect("the entry of the reply");
+        let lenient = |message: &str| {
+            let mode = TapeMode::Lenient {
+                tape: tape.clone(),
+                key: KEY,
+            };
+            let (outcome, seen, _) = talk_in(source, Vec::new(), message, "no, off", mode);
+            let report = outcome.tape_report.clone().expect("a report");
+            (text_of(&outcome).to_owned(), seen, report)
+        };
+
+        let (reply, seen, report) = lenient("Is it off?");
+        assert_eq!(reply, "no, off");
+        assert_eq!(seen.len(), 1, "one live call");
+        assert!(seen[0].contains("Is it off?"), "{}", seen[0]);
+        let key = chat["e"].as_str().expect("its key").to_owned();
+        assert!(report.diverged.contains(&key), "{key}: {report:?}");
+
+        let (reply, seen, report) = lenient("Is it on?");
+        assert_eq!(reply, "yes, on");
+        assert!(seen.is_empty(), "nothing differs, so nothing is asked");
+        assert_eq!(report.diverged, Vec::<String>::new());
+    }
 }
 
 /// A turn recorded with every output replays with no model behind it, from its setup alone; one

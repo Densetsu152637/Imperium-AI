@@ -126,6 +126,9 @@ struct Conversation {
     labels: Vec<Labels>,
     /// The length a rollback may not go below (the main conversation's start of turn).
     floor: usize,
+    /// Whether it may hold something else than on the tape a replay answers from
+    /// ([`Conversations::depart`]).
+    departed: bool,
 }
 
 impl Conversation {
@@ -139,6 +142,7 @@ impl Conversation {
             heads: Vec::new(),
             labels: Vec::new(),
             floor: 0,
+            departed: false,
         }
     }
 
@@ -164,6 +168,7 @@ impl Conversation {
     fn copy_for(&self, owner: &str, upto: usize) -> Conversation {
         let mut copy = Conversation::new(Some(owner.to_owned()), self.system.clone());
         copy.system_spans.clone_from(&self.system_spans);
+        copy.departed = self.departed;
         for m in &self.messages[..upto] {
             copy.push(m.clone());
         }
@@ -657,6 +662,19 @@ impl Conversations {
         Ok(conv.labels())
     }
 
+    /// Notes, for a replay, that `id` no longer holds what it held on the tape. It stays so, a
+    /// rollback included, and every copy made of it from now on is noted too.
+    pub(super) fn depart(&self, id: i64) {
+        if let Some(conv) = self.table().convs.get_mut(&id) {
+            conv.departed = true;
+        }
+    }
+
+    /// Whether `id` was noted by [`Conversations::depart`], or copied from one that was.
+    pub(super) fn departed(&self, id: i64) -> bool {
+        self.table().convs.get(&id).is_some_and(|c| c.departed)
+    }
+
     /// The first labelled message of a conversation (for its `conversation_labelled` record).
     pub fn first_labelled(&self, id: i64) -> Option<(usize, Labels)> {
         let table = self.table();
@@ -674,5 +692,34 @@ impl Conversations {
             .get(&MAIN_CONVERSATION)
             .map(|c| c.messages.clone())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every way to copy a departed conversation gives a departed one; the others stay as they are.
+    #[test]
+    fn a_copy_of_a_departed_conversation_has_departed_too() {
+        let convs = Conversations::new(String::new());
+        let before = convs.fork("f", MAIN_CONVERSATION, None).unwrap();
+        convs
+            .append(
+                "",
+                MAIN_CONVERSATION,
+                ConvMessage::new("user", "hi", Labels::NONE),
+            )
+            .unwrap();
+        convs.depart(MAIN_CONVERSATION);
+        let fork = convs.fork("f", MAIN_CONVERSATION, None).unwrap();
+        let fork_at = convs.fork("f", fork, Some(0)).unwrap();
+        convs.open_frame("", Context::Main, "child", false, Context::Fork);
+        let own = convs.current("child", Context::Fork).unwrap().0 as i64;
+        for id in [MAIN_CONVERSATION, fork, fork_at, own] {
+            assert!(convs.departed(id), "{id}");
+        }
+        let made = convs.create("f", String::new());
+        assert!(!convs.departed(before) && !convs.departed(made));
     }
 }

@@ -10,6 +10,10 @@
 //!   lists the key it stopped at.
 //! - **A conversation to go on with.** A live `model.chat` sends the host's conversation, so a
 //!   lenient replay writes what the tape answered (messages, replies, tool results) to it too.
+//! - **Whether a conversation is still the tape's.** The digest of a `model.chat` request names
+//!   its conversation by number only, so the tape would answer whatever the conversation holds.
+//!   A lenient replay notes each conversation that got something else than on the tape, and
+//!   makes every later `model.chat` on it, or on a copy of it, a live call.
 //! - **Recorded subagents first** (`--subagent-replay`): a call that only starts or awaits
 //!   subagents goes past the tape to the engine, where the recordings answer it.
 
@@ -206,6 +210,37 @@ impl Replayer {
         }
         live
     }
+
+    /// Notes that `conv` no longer holds what it held on the tape: see the module documentation.
+    fn depart(&self, conv: Option<i64>) {
+        if let Some(conv) = conv {
+            self.live.convs.depart(conv);
+        }
+    }
+}
+
+/// The operations that make a conversation and answer its handle.
+const MAKES_CONVERSATION: &[&str] = &["context.new", "context.fork", "context.fork_at"];
+
+/// The operation that takes what waits for a conversation into it: the request is always the
+/// same, and only the answer says what was taken.
+const SAFE_POINT: &str = "context.safe_point";
+
+/// Whether the conversation operation `builtin` did to the host's conversation (`own`) what it did
+/// to the recorded one (`taped`).
+fn did_the_same(
+    builtin: &str,
+    taped: &Result<Value, HostError>,
+    own: &Result<Value, HostError>,
+) -> bool {
+    match (taped, own) {
+        (Ok(taped), Ok(own)) => {
+            builtin != SAFE_POINT
+                || ::ratio::tape::value_digest(taped) == ::ratio::tape::value_digest(own)
+        }
+        (Err(_), Err(_)) => true,
+        _ => false,
+    }
 }
 
 /// Whether `call` only starts or awaits subagents, so a run's recordings answer all of it. A
@@ -294,19 +329,22 @@ impl Host for Replayer {
         cx: EffectCtx,
         call: ToolInvocation,
     ) -> HostFuture<Result<ToolOutcome, HostError>> {
+        let conv = is_dispatch(&call.builtin)
+            .then(|| call.arg("conv").and_then(Value::as_int))
+            .flatten();
         if self.live.recorded_subagents && only_subagents(&call) {
+            // Nothing says whether the recordings are the reports the tape's turn had.
+            self.depart(conv);
             return Host::call_tool(Arc::clone(&self.live), frame, cx, call);
         }
         let key = cx.key.to_string();
-        let conv = is_dispatch(&call.builtin)
-            .then(|| call.arg("conv").and_then(Value::as_int))
-            .flatten()
-            .map(|conv| (conv, self.live.owner_of(&frame, conv)));
+        let owner = conv.map(|conv| self.live.owner_of(&frame, conv));
         let answer = Host::call_tool(Arc::clone(&self.tape), frame, cx, call);
-        if self.note(&key) || !self.follows() {
+        if self.note(&key) {
+            self.depart(conv);
             return answer;
         }
-        let Some((conv, owner)) = conv else {
+        let (true, Some(conv), Some(owner)) = (self.follows(), conv, owner) else {
             return answer;
         };
         let live = Arc::clone(&self.live);
@@ -354,9 +392,18 @@ impl Host for Replayer {
     ) -> HostFuture<Result<ModelResponse, HostError>> {
         let key = cx.key.to_string();
         let id = conv.0 as i64;
+        if self.lenient && self.live.convs.departed(id) {
+            let answer = Host::chat(Arc::clone(&self.live), frame, cx, conv, req);
+            self.note(&key);
+            return answer;
+        }
         let owner = self.live.owner_of(&frame, id);
         let answer = Host::chat(Arc::clone(&self.tape), frame, cx, conv, req);
-        if self.note(&key) || !self.follows() {
+        if self.note(&key) {
+            self.depart(Some(id));
+            return answer;
+        }
+        if !self.follows() {
             return answer;
         }
         let live = Arc::clone(&self.live);
@@ -387,19 +434,41 @@ impl Host for Replayer {
         }
         let key = cx.key.to_string();
         let on_conversation = op.builtin.starts_with("context.") || &*op.builtin == "tools.refuse";
+        let builtin = Arc::clone(&op.builtin);
+        let conv = op
+            .args
+            .iter()
+            .find(|(name, _)| on_conversation && &**name == "conv")
+            .and_then(|(_, conv)| conv.as_int());
         let again = (self.follows() && on_conversation).then(|| (frame.clone(), op.clone()));
         let answer = Host::operate(Arc::clone(&self.tape), frame, cx, op);
         if self.note(&key) {
+            if !MAKES_CONVERSATION.contains(&&*builtin) {
+                self.depart(conv);
+                return answer;
+            }
+            // Another request made it, so it is not the one the tape's turn went on with.
+            return Box::pin(async move {
+                let made = answer.await?;
+                self.depart(made.as_int());
+                Ok(made)
+            });
+        }
+        let Some((frame, op)) = again else {
+            return answer;
+        };
+        let own = self.live.answer(&frame, &op);
+        if !self.lenient {
             return answer;
         }
-        if let Some((frame, op)) = again {
-            let own = self.live.answer(&frame, &op);
-            // The conversation a live call changed answers for itself.
-            if self.lenient {
-                return ready(own);
+        // The conversation a live call changed answers for itself.
+        Box::pin(async move {
+            let taped = answer.await;
+            if !did_the_same(&builtin, &taped, &own) {
+                self.depart(conv);
             }
-        }
-        answer
+            own
+        })
     }
 
     fn approve(
@@ -763,6 +832,24 @@ mod tests {
             "{\"end\":\"01\"}\n",
         );
         assert_eq!(counted(tape), (1, 1));
+    }
+
+    #[test]
+    fn an_operation_did_the_same_when_it_ended_alike_and_took_the_same() {
+        let ok = |text: &str| Ok(Value::text(text));
+        let failed = || {
+            Err(HostError::Invalid {
+                message: "no".to_owned(),
+            })
+        };
+        assert!(did_the_same("context.append_turn", &ok("a"), &ok("a")));
+        assert!(did_the_same("context.append_turn", &failed(), &failed()));
+        assert!(!did_the_same("context.append_turn", &ok("a"), &failed()));
+        assert!(!did_the_same("context.append_turn", &failed(), &ok("a")));
+        // A position differs only after something else did, which was noted then.
+        assert!(did_the_same("context.mark", &ok("a"), &ok("b")));
+        assert!(did_the_same(SAFE_POINT, &ok("a"), &ok("a")));
+        assert!(!did_the_same(SAFE_POINT, &ok("a"), &ok("b")));
     }
 
     fn call(builtin: &str, tool: &str, calls: &[&str]) -> ToolInvocation {
