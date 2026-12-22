@@ -695,18 +695,24 @@ impl Connection {
         }
     }
 
+    /// Whether an evaluation session is asked for by the user: [`Self::is_the_user`], and in
+    /// tests also a client let in to act as the user, since their process is the daemon itself,
+    /// which no peer check takes for the user.
+    fn eval_is_the_users(&self) -> bool {
+        #[cfg(feature = "testing")]
+        if self.state.eval_as_user_over_tcp() && self.may_eval() {
+            return true;
+        }
+        self.is_the_user()
+    }
+
     /// What an evaluation session may be given by a caller that is not the user, the same as
     /// `session.create` and `set_permission_mode`: no folder the protected list holds (also
     /// judged by the store as it saves the environment), no mode that runs edits or everything
     /// unasked, no harness, agent profile or plugin folder of its own choosing, and no
     /// environment whose own permissions allow more.
     fn eval_gate(&self, params: &SessionEvalCreateParams) -> Result<(), ErrorObject> {
-        if self.is_the_user() {
-            return Ok(());
-        }
-        // Tests only: their process is the daemon itself, which no peer check takes for the user.
-        #[cfg(feature = "testing")]
-        if self.state.eval_as_user_over_tcp() && self.may_eval() {
+        if self.eval_is_the_users() {
             return Ok(());
         }
         if params.environment_id.is_none()
@@ -779,7 +785,7 @@ impl Connection {
                 params.environment_id.as_deref(),
                 params.project_dir.as_deref(),
                 Arc::new(prepared),
-                !self.is_the_user(),
+                !self.eval_is_the_users(),
             )
             .map_err(|error| {
                 let code = match &error {
