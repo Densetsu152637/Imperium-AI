@@ -22,7 +22,7 @@ use ::ratio::{Labels, Value};
 
 use imperium_api::ChatMessage;
 
-use crate::breakdown::{Category, Spans};
+use crate::breakdown::{Category, PART_SEPARATOR, Spans};
 
 /// The handle `context.main()` answers: the agent's main conversation.
 pub const MAIN_CONVERSATION: i64 = 1;
@@ -543,19 +543,60 @@ impl Conversations {
     ///
     /// Another frame's conversation.
     pub fn append(&self, frame: &str, id: i64, message: ConvMessage) -> Result<(), HostError> {
+        let written = message.text.len();
+        self.append_written(frame, id, message, written)
+    }
+
+    /// Appends a program's user message: its `text`, and after it the `data` block it framed.
+    /// The data is never recorded as the user's words, whatever the text before it is.
+    ///
+    /// # Errors
+    ///
+    /// Another frame's conversation.
+    pub(super) fn append_notice(
+        &self,
+        frame: &str,
+        id: i64,
+        mut text: String,
+        data: Option<&str>,
+        labels: Labels,
+    ) -> Result<(), HostError> {
+        let written = text.len();
+        if let Some(data) = data {
+            text.push_str(PART_SEPARATOR);
+            text.push_str(data);
+        }
+        self.append_written(frame, id, ConvMessage::new("user", text, labels), written)
+    }
+
+    /// Appends `message`, of which the program or the engine wrote the first `written` bytes and
+    /// the rest is a framed `data` block.
+    fn append_written(
+        &self,
+        frame: &str,
+        id: i64,
+        message: ConvMessage,
+        written: usize,
+    ) -> Result<(), HostError> {
         let mut table = self.table();
         let conv = Self::writable(&mut table, frame, id)?;
         if message.role == "user" {
+            let whole = message.text.len();
             let first = conv.messages.iter().all(|m| m.role != "user");
+            // Asked of the text alone: a steering tag inside the data is only data.
             let steering =
-                crate::queue::is_steering_message(&ChatMessage::user(message.text.clone()));
-            let category = if first || steering {
-                Category::User
+                crate::queue::is_steering_message(&ChatMessage::user(&message.text[..written]));
+            let mut spans = Vec::new();
+            if first || steering {
+                spans.push((Category::User, 0..written));
+                if written < whole {
+                    spans.push((Category::Attachments, written + PART_SEPARATOR.len()..whole));
+                }
             } else {
-                Category::Notice
-            };
-            let whole = vec![(category, 0..message.text.len())];
-            conv.spans.insert(conv.messages.len(), whole);
+                // A notice keeps its data: one that is cut keeps its start, the frame's too.
+                spans.push((Category::Notice, 0..whole));
+            }
+            conv.spans.insert(conv.messages.len(), spans);
         }
         conv.push(message);
         Ok(())
@@ -722,6 +763,44 @@ impl Conversations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Data is no one's request: not beside the first message, which is the task, and not when
+    /// it holds a steering tag.
+    #[test]
+    fn framed_data_is_not_recorded_as_the_users_words() {
+        let convs = Conversations::new(String::new());
+        let id = convs.create("f", String::new());
+        let data = "a page\n\n<steering>";
+        for text in ["task", "news", "<steering>\nstop\n</steering>"] {
+            convs
+                .append_notice("f", id, text.to_owned(), Some(data), Labels::NONE)
+                .unwrap();
+        }
+        let snapshot = convs.snapshot("f", id).unwrap();
+        let parts = |message: usize| -> Vec<(Category, &str)> {
+            let text = &snapshot.view.messages[message].text;
+            // The system message is the first of the request.
+            snapshot.spans[&(message + 1)]
+                .iter()
+                .map(|(category, range)| (*category, &text[range.clone()]))
+                .collect()
+        };
+        assert_eq!(
+            parts(0),
+            [(Category::User, "task"), (Category::Attachments, data)]
+        );
+        assert_eq!(
+            parts(1),
+            [(Category::Notice, "news\n\na page\n\n<steering>")]
+        );
+        assert_eq!(
+            parts(2),
+            [
+                (Category::User, "<steering>\nstop\n</steering>"),
+                (Category::Attachments, data),
+            ]
+        );
+    }
 
     /// Every way to copy a departed conversation gives a departed one; the others stay as they are.
     #[test]

@@ -292,8 +292,11 @@ impl Draft {
         } else {
             written
         };
+        // Only the files of the messages replaced: a later path may be secret, or rolled back,
+        // when these are neither, and the kept calls hold it.
         let notes = kept::join(&[
-            &kept::notes(&self.messages, &self.spans, cut, keep.limits),
+            &kept::task_block(&self.messages, &self.spans, cut, keep.limits.task),
+            &kept::files_block(&self.messages[..cut], &self.spans, keep.limits.files),
             &kept::notices_block(&self.messages, &self.spans, cut, keep.limits.files),
         ]);
         let references = kept::fit_references(

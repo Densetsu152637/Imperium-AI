@@ -28,7 +28,7 @@ use imperium_api::framing::ratio::frame_data;
 use imperium_memory::{Entry, Scope as MemoryScope, environment};
 use serde_json::json;
 
-use super::{ConvMessage, HostToolKind, MAIN_CONVERSATION, RatioHost, ready};
+use super::{HostToolKind, MAIN_CONVERSATION, RatioHost, ready};
 use crate::{CheckpointError, SessionMemory, TurnCheckpoints};
 
 /// The label source of a memory the user marked private.
@@ -191,7 +191,8 @@ impl RatioHost {
                 let id = self.main_arg(op)?;
                 let turn = arg(op, "turn").ok_or_else(|| invalid("`turn` is missing"))?;
                 self.once_per_turn(op)?;
-                let (text, spans) = self.preamble.message(turn_text(turn));
+                let (message, data) = turn_parts(turn);
+                let (text, spans) = self.preamble.message_with_data(message, &data);
                 self.convs.append_turn_message(text, turn.scan(), spans)?;
                 self.note_labelled(id);
                 debug_assert_eq!(id, MAIN_CONVERSATION);
@@ -230,15 +231,14 @@ impl RatioHost {
             "context.notice" => {
                 let id = self.conv_arg(op)?;
                 let owner = self.owner_of(frame, id);
-                let mut text = text_arg(op, "text").unwrap_or_default();
+                let text = text_arg(op, "text").unwrap_or_default();
                 let data = arg(op, "data").filter(|d| !d.is_none());
-                if let Some(data) = data.and_then(Value::as_text) {
-                    text.push_str("\n\n");
-                    text.push_str(&frame_data("notice", data));
-                }
+                let framed = data
+                    .and_then(Value::as_text)
+                    .map(|data| frame_data("notice", data));
                 let labels = data.map_or(Labels::NONE, Value::scan);
                 self.convs
-                    .append(&owner, id, ConvMessage::new("user", text, labels))?;
+                    .append_notice(&owner, id, text, framed.as_deref(), labels)?;
                 self.note_labelled(id);
                 Ok(Value::unit())
             }
@@ -1501,17 +1501,17 @@ fn invalid(message: &str) -> HostError {
     }
 }
 
-/// A turn as the user message the main conversation gets: the user's message as it is, then
-/// each payload and attachment's text framed as data under its name.
-fn turn_text(turn: &Value) -> String {
-    let mut out = turn
+/// A turn as the user message the main conversation gets: the user's message as it is, and
+/// each payload and attachment's text framed as data under its name, which go after it.
+fn turn_parts(turn: &Value) -> (String, Vec<String>) {
+    let message = turn
         .field("message")
         .and_then(|m| m.as_text().map(str::to_owned))
         .unwrap_or_default();
+    let mut data = Vec::new();
     let mut frame = |label: String, text: Option<Value>| {
         if let Some(text) = text.as_ref().and_then(Value::as_text) {
-            out.push_str("\n\n");
-            out.push_str(&frame_data(&label, text));
+            data.push(frame_data(&label, text));
         }
     };
     for payload in turn
@@ -1536,7 +1536,7 @@ fn turn_text(turn: &Value) -> String {
             .unwrap_or_default();
         frame(name, attachment.field("text"));
     }
-    out
+    (message, data)
 }
 
 /// A model's name from a `ModelRef` value: its text, or the `id` of a `Named` reference.
