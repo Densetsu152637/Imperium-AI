@@ -268,10 +268,18 @@ impl Hook {
                 .unwrap_or_default()
                 .to_string(),
             None => match &self.args {
-                Some(args) => std::iter::once(self.command.as_str())
-                    .chain(args.iter().map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                Some(args) => {
+                    // The program is one word here; quoted, so its end stays readable.
+                    let program = if self.command.contains(char::is_whitespace) {
+                        format!("\"{}\"", self.command)
+                    } else {
+                        self.command.clone()
+                    };
+                    std::iter::once(program.as_str())
+                        .chain(args.iter().map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
                 None => self.command.clone(),
             },
         }
@@ -486,6 +494,15 @@ mod tests {
             cwd: None,
             origin: "test".into(),
         }
+    }
+
+    #[test]
+    fn an_args_hook_description_quotes_a_program_path_with_spaces() {
+        let mut spaced = hook(HookEvent::ToolBefore, "", "/opt/my tools/run");
+        spaced.args = Some(vec!["--x".into()]);
+        assert_eq!(spaced.describe(), "\"/opt/my tools/run\" --x");
+        spaced.command = "node".into();
+        assert_eq!(spaced.describe(), "node --x");
     }
 
     #[test]

@@ -49,6 +49,8 @@ const OUTSIDERS: usize = 5;
 const EVENTS: usize = 20;
 /// Longest program name a row or an event carries, in characters.
 const NAME_CHARS: usize = 40;
+/// The name of a program that cannot be told apart from what follows it.
+const UNNAMED: &str = "a process";
 
 /// Free space on one volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,27 +546,49 @@ fn gib(bytes: u64) -> String {
 }
 
 /// The program a description starts with, without its folders, arguments or leading
-/// `NAME=value` assignments, any of which may hold something private. A value that may run on
-/// into the following words (quoted, escaped, substituted or empty) hides the whole name.
+/// `NAME=value` assignments, any of which may hold something private. A quoted program is read
+/// to its closing quote. A word that may run on into the following ones (part quoted, escaped,
+/// substituted or an unfinished bracket) hides the whole name, as does an assignment's.
 fn program(label: &str) -> String {
-    let word = label
-        .split_whitespace()
-        .find_map(|word| {
-            if !word.contains('=') {
-                Some(word)
-            } else if word.contains(['"', '\'', '`', '(', '{']) || word.ends_with(['\\', '=']) {
-                Some("a process")
-            } else {
-                None
-            }
-        })
-        .unwrap_or("a process");
-    let word = word.trim_matches(['"', '\'']);
+    let word = program_word(label).unwrap_or(UNNAMED);
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    if name.contains('=') {
+        return UNNAMED.to_owned();
+    }
     name.chars()
         .filter(|c| !c.is_control())
         .take(NAME_CHARS)
         .collect()
+}
+
+/// The whole program word of a description, or `None` where its end cannot be told.
+fn program_word(label: &str) -> Option<&str> {
+    let mut rest = label.trim_start();
+    loop {
+        if let Some(quote @ ('"' | '\'')) = rest.chars().next() {
+            let (word, after) = rest[1..].split_once(quote)?;
+            let ends = after
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || ";&|<>)".contains(c));
+            return ends.then_some(word);
+        }
+        let word = rest.split_whitespace().next()?;
+        let quoted = word.contains(['"', '\'', '`']);
+        if !word.contains('=') {
+            let open = |start, end| word.contains(start) && !word.contains(end);
+            let runs_on = quoted
+                || word.ends_with('\\')
+                || word.contains("$(")
+                || open('(', ')')
+                || open('{', '}');
+            return (!runs_on).then_some(word);
+        }
+        if quoted || word.contains(['(', '{']) || word.ends_with(['\\', '=']) {
+            return None;
+        }
+        rest = rest[word.len()..].trim_start();
+    }
 }
 
 static EVENT_LOG: Mutex<VecDeque<WatchdogEvent>> = Mutex::new(VecDeque::new());
@@ -1136,6 +1160,18 @@ mod tests {
         assert_eq!(program("A=b C=d \"/opt/x/cargo\" build"), "cargo");
         assert_eq!(program(r"C:\tools\node.exe server.js"), "node.exe");
         assert_eq!(program(""), "a process");
+        for (label, name) in [
+            (r#""C:\Users\Jane Doe\tools\run.exe" x"#, "run.exe"),
+            (
+                r#""C:\Program Files\nodejs\node.exe" server.js"#,
+                "node.exe",
+            ),
+            ("A=b '/home/jane doe/run' x", "run"),
+            (r#""${CLAUDE_PLUGIN_ROOT}/check.sh" --x"#, "check.sh"),
+            ("${CLAUDE_PLUGIN_ROOT}/check.sh", "check.sh"),
+        ] {
+            assert_eq!(program(label), name, "{label}");
+        }
         for label in [
             "TOKEN=\"abc def\" ./run",
             "TOKEN='abc def' ./run",
@@ -1145,6 +1181,14 @@ mod tests {
             "TOKEN=${OTHER:-abc def} ./run",
             "KEYS=(abc def) ./run",
             "$env:TOKEN= 'abc def'; ./run",
+            "\"/home/jane doe/run x",
+            "\"/home/jane doe\"/bin/run",
+            "/home/\"jane doe\"/run",
+            "/home/jane\\ doe/run",
+            "$(/home/jane doe/find)/run",
+            "${ROOT:-/home/jane doe}/run",
+            "(/home/jane doe/run)",
+            "\"TOKEN=abc def\" ./run",
         ] {
             assert_eq!(program(label), "a process", "{label}");
         }
