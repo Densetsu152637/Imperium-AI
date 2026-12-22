@@ -628,9 +628,14 @@ impl ScopeBook {
             .collect()
     }
 
-    /// Whether an unfinished step of the plan depends on the step of scope `id`.
+    /// Whether an unfinished step of the plan depends on the step of scope `id`, or of the scope
+    /// it sits in: what a task or a subagent found inside a step is that step's result too.
     pub(crate) fn is_needed(&self, id: ScopeId) -> bool {
         self.needed.contains_key(&id)
+            || self
+                .scope(id)
+                .and_then(|scope| scope.parent)
+                .is_some_and(|parent| self.needed.contains_key(&parent))
     }
 
     /// Whether scope `id` is over: closed, and neither pinned nor needed by the plan.
@@ -1143,6 +1148,61 @@ mod tests {
         assert!(book.is_needed(1));
         assert!(follow(&mut book, &mut ids, &dependent("read", Done, Done, "read")).is_empty());
         assert!(!book.is_needed(1) && book.is_over(1));
+    }
+
+    #[test]
+    fn a_task_and_a_subagents_report_inside_a_needed_step_are_kept_with_it() {
+        use StepStatus::{Done, InProgress, Pending};
+        // The step's scope is 1, the task's 2 and the report's 3.
+        let with_nested = |on: &str| {
+            let mut ids = PlanIds::default();
+            let mut book = ScopeBook::new(true, default_policies());
+            follow(
+                &mut book,
+                &mut ids,
+                &dependent("read", InProgress, Pending, on),
+            );
+            let task = ScopeEvent::BeginTask {
+                title: "look".into(),
+            };
+            book.handle(&task, 1);
+            book.handle(&ScopeEvent::EndTask, 2);
+            let report = ScopeEvent::SubagentFinished {
+                task_id: "t1".into(),
+                title: "subagent t1".into(),
+            };
+            book.handle(&report, 3);
+            for id in [2, 3] {
+                let scope = book.scope(id).unwrap();
+                assert_eq!(
+                    (scope.parent, scope.state),
+                    (Some(1), ScopeState::Closed),
+                    "{id}"
+                );
+            }
+            (ids, book)
+        };
+        let (mut ids, mut book) = with_nested("read");
+        // Kept while the step itself runs, and once it is done.
+        for status in [InProgress, Done] {
+            follow(
+                &mut book,
+                &mut ids,
+                &dependent("read", status, Pending, "read"),
+            );
+            for id in [2, 3] {
+                assert!(book.is_needed(id) && !book.is_over(id), "{id}");
+            }
+        }
+        follow(&mut book, &mut ids, &dependent("read", Done, Done, "read"));
+        for id in [2, 3] {
+            assert!(!book.is_needed(id) && book.is_over(id), "{id}");
+        }
+        // Inside a step nothing depends on, they go as before.
+        let (_, book) = with_nested("think");
+        for id in [2, 3] {
+            assert!(!book.is_needed(id) && book.is_over(id), "{id}");
+        }
     }
 
     #[test]

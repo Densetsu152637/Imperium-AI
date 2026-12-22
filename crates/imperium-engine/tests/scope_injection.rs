@@ -650,6 +650,33 @@ async fn a_file_read_a_later_step_depends_on_stays_until_that_step_is_done() {
     assert!(first.starts_with("<scope-summary id=\"1\""), "{first}");
 }
 
+/// [`DEPENDENT`], with step 1's read made in a task inside the step.
+const NESTED: &[(&str, &str)] = &[
+    DEPENDENT[0],
+    ("begin_task", r#"{"title":"look at a"}"#),
+    READ_A,
+    ("end_task", "{}"),
+    DEPENDENT[2],
+    DEPENDENT[4],
+    DEPENDENT[5],
+];
+
+#[tokio::test]
+async fn a_read_in_a_task_inside_a_step_a_later_step_depends_on_stays_with_that_step() {
+    let (fake, _dir, session) = scripted(NESTED).await;
+    turn(&session, "run the script").await;
+    let requests = fake.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 8);
+    // The task is over, then its step, then step 3 runs: the read stays all the while.
+    for after in [4, 5, 6] {
+        let read = result_of(&requests[after], "step-2");
+        assert!(read.contains("alpha-line 100"), "{after}: {read}");
+    }
+    // Step 3 is done, so the read goes, as the task's own scope.
+    let read = result_of(&requests[7], "step-2");
+    assert!(read.starts_with("<scope-summary id=\"2\""), "{read}");
+}
+
 const RETITLED: &[(&str, &str)] = &[
     DEPENDENT[0],
     READ_A,

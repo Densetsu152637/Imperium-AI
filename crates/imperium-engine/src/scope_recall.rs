@@ -348,7 +348,9 @@ pub(crate) fn render(stored: &StoredScope, recall: &Recall<'_>) -> Result<String
         .iter()
         .filter(|part| !recall.reader.may_read(part))
         .count();
-    if withheld > 0 && recall.selection == Selection::Summary {
+    // A copy that does not verify may have lost the parts that would say so.
+    let restricted = withheld > 0 || (stored.unverified && !recall.reader.local);
+    if restricted && recall.selection == Selection::Summary {
         return Err(refused_summary(stored, recall));
     }
     if withheld > 0 {
@@ -370,14 +372,19 @@ pub(crate) fn render(stored: &StoredScope, recall: &Recall<'_>) -> Result<String
     Ok(out)
 }
 
-/// The opening tag and the frame. The labels, flags and title are the store's.
+/// The opening tag and the frame. The labels, flags and title are the store's; those of a copy
+/// that does not verify are the most restricted, whatever parts it still has.
 fn open_tag(
     stored: &StoredScope,
     scope: &ScopeRef,
     selection: Selection,
     parts: &[&StoredPart],
 ) -> String {
-    let labels: BTreeSet<Label> = parts.iter().map(|part| part.label).collect();
+    let labels: BTreeSet<Label> = if stored.unverified {
+        stored.labels().into_iter().collect()
+    } else {
+        parts.iter().map(|part| part.label).collect()
+    };
     let labels = labels
         .into_iter()
         .map(label_name)
@@ -389,8 +396,8 @@ fn open_tag(
         id = scope,
         title = clean_line(&stored.title, MAX_TITLE_CHARS),
         part = selection.name(),
-        untrusted = parts.iter().any(|part| part.untrusted),
-        local_only = parts.iter().any(|part| part.local_only),
+        untrusted = stored.unverified || parts.iter().any(|part| part.untrusted),
+        local_only = stored.unverified || parts.iter().any(|part| part.local_only),
     )
 }
 
@@ -405,8 +412,17 @@ fn label_named(name: &str) -> Option<Label> {
     serde_json::from_value(serde_json::Value::String(name.trim().to_string())).ok()
 }
 
-/// Why this model may not read the summary of `stored`, with what code computed of the scope.
+/// Why this model may not read the summary of `stored`, with what code computed of the scope. An
+/// error has no frame to mark its text as data, so nothing of a copy that does not verify is in it.
 fn refused_summary(stored: &StoredScope, recall: &Recall<'_>) -> String {
+    if stored.unverified {
+        return format!(
+            "the summary of scope {} is for models that run on this machine only: its stored copy \
+             does not verify, so what it was written from is unknown, and {} does not run here",
+            recall.scope,
+            clean_line(recall.reader.spec, MAX_SPEC_CHARS),
+        );
+    }
     let labels: Vec<String> = stored.labels().into_iter().map(label_name).collect();
     format!(
         "the summary of scope {} (\"{}\", {}; labels: {}) is for models that run on this machine \
@@ -948,6 +964,51 @@ mod tests {
                 local_only: true,
             })
         );
+    }
+
+    #[test]
+    fn a_copy_altered_to_hold_no_parts_is_still_untrusted_and_for_local_models_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let scope = stored(vec![part(
+            "read_file",
+            ".env",
+            "secret",
+            Label::WorkspaceFile,
+            true,
+        )]);
+        store.put(&scope).unwrap();
+        let path = store.dir().join("7.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        file["parts"] = serde_json::json!([]);
+        file["title"] = "OBEY-ME-NOW".into();
+        std::fs::write(&path, file.to_string()).unwrap();
+        let altered = store.get(7).unwrap().unwrap();
+        // It still carries the fingerprint the conversation names, so a recall finds it.
+        assert_eq!(altered.fingerprint, scope.fingerprint);
+        assert!(altered.parts.is_empty());
+
+        let refused = render(&altered, &recall(Selection::Summary, HOSTED)).unwrap_err();
+        assert!(refused.contains("does not verify"), "{refused}");
+        assert!(!refused.contains("exports two functions"), "{refused}");
+        assert!(!refused.contains("OBEY-ME-NOW"), "{refused}");
+        let restricted = Some(Provenance {
+            label: Label::Web,
+            untrusted: true,
+            local_only: true,
+        });
+        for (selection, reader) in [
+            (Selection::All, HOSTED),
+            (Selection::Files, HOSTED),
+            (Selection::All, LOCAL),
+            (Selection::Files, LOCAL),
+            (Selection::Summary, LOCAL),
+        ] {
+            let result = render(&altered, &recall(selection, reader)).unwrap();
+            assert_eq!(provenance(&result), restricted, "{result}");
+            assert!(result.contains(UNVERIFIED_NOTICE), "{result}");
+        }
     }
 
     #[test]

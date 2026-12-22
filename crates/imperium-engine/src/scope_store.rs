@@ -308,7 +308,8 @@ impl StoredScope {
     }
 
     /// Marks a scope whose file did not verify: whatever it says of itself, its parts are the
-    /// most restricted kind.
+    /// most restricted kind. The file may have been altered to hold no parts, so a reader that
+    /// decides anything for the whole scope asks `unverified`, never the parts alone.
     fn distrust(&mut self) {
         self.unverified = true;
         for part in &mut self.parts {
@@ -323,8 +324,12 @@ impl StoredScope {
         self.untrusted = self.unverified || self.parts.iter().any(|part| part.untrusted);
     }
 
-    /// The labels of the parts, each once, in the order of [`Label`].
+    /// The labels of the parts, each once, in the order of [`Label`]. A scope that did not verify
+    /// is web text whatever parts its file still has (an altered file may have none).
     pub(crate) fn labels(&self) -> Vec<Label> {
+        if self.unverified {
+            return vec![Label::Web];
+        }
         let set: BTreeSet<Label> = self.parts.iter().map(|part| part.label).collect();
         set.into_iter().collect()
     }
@@ -990,8 +995,15 @@ fn regular_len(path: &Path) -> u64 {
 
 /// The scope file `text` as it stands: its format and id are checked, its tag is not.
 fn parse(text: &str, id: ScopeId) -> std::io::Result<StoredScope> {
-    let scope: StoredScope = serde_json::from_str(text)
-        .map_err(|error| std::io::Error::other(format!("scope {id} is not readable: {error}")))?;
+    // Where it fails, never serde's own message: that quotes the file, and a recall shows the
+    // error to the model outside any frame.
+    let scope: StoredScope = serde_json::from_str(text).map_err(|error| {
+        std::io::Error::other(format!(
+            "scope {id} is not readable: its file is not a stored scope (line {}, column {})",
+            error.line(),
+            error.column()
+        ))
+    })?;
     if scope.v != FORMAT_VERSION {
         return Err(std::io::Error::other(format!(
             "scope {id} is format {}, and this build reads format {FORMAT_VERSION}",
@@ -1982,6 +1994,7 @@ mod tests {
     /// What every unverified scope reads as, whatever its file says.
     fn assert_unverified(scope: &StoredScope) {
         assert!(scope.unverified && scope.untrusted, "{scope:?}");
+        assert_eq!(scope.labels(), [Label::Web]);
         for part in &scope.parts {
             assert!(part.untrusted && part.local_only, "{part:?}");
             assert_eq!(part.label, Label::Web);
@@ -2028,6 +2041,31 @@ mod tests {
         std::fs::write(store.file(8), bytes).unwrap();
         assert_unverified(&store.get(8).unwrap().unwrap());
         assert_eq!(store.index()[1].labels, [Label::Web]);
+    }
+
+    #[test]
+    fn a_file_altered_to_hold_no_parts_is_still_web_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(7, "as it was")).unwrap();
+        let text = std::fs::read_to_string(store.file(7)).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        file["parts"] = serde_json::json!([]);
+        std::fs::write(store.file(7), file.to_string()).unwrap();
+        let altered = store.get(7).unwrap().unwrap();
+        assert!(altered.parts.is_empty());
+        assert_unverified(&altered);
+    }
+
+    #[test]
+    fn the_error_for_a_file_that_does_not_parse_quotes_nothing_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        store.put(&stored(7, "as it was")).unwrap();
+        alter(&store, 7, "\"workspace_file\"", "\"OBEY-ME-NOW\"");
+        let error = store.get(7).unwrap_err().to_string();
+        assert!(error.contains("scope 7 is not readable"), "{error}");
+        assert!(!error.contains("OBEY-ME-NOW"), "{error}");
     }
 
     #[test]
