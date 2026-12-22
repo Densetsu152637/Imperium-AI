@@ -496,6 +496,8 @@ Ratio turns and harness tasks carry the same manifest and inline the required re
 the host-supplied message. Appending that message satisfies the context gate and records
 `context_loaded`, including for a harness turn that finishes without calling a tool.
 
+Attached files' text and recalled memories go in that message too, and attached images go beside it as image parts when the session's model reads images. They stay in the conversation for later turns.
+
 ### Audit
 
 Every manifest and every load is journaled (`context_manifest` and `context_loaded` events),

@@ -340,10 +340,15 @@ sees trusted pointer, mouse, focus and key events in the order a person makes th
 styles and menus work. An element is named by the `ref_N` a read gave it (`ref`), which is
 scrolled into view (`DOM.scrollIntoViewIfNeeded`) and resolved to the centre of the part of its
 box that is in the viewport (`DOM.getContentQuads`), or a point of the viewport is named with
-`x` and `y` (CSS pixels from its top left corner; a point outside the viewport is refused). There
+`x` and `y` (pixels of `browser_screenshot`'s image, from its top left corner; a point outside the viewport is refused). There
 are no CSS selectors: a call that passes a `selector` fails before anything is asked, with an
 error naming `ref` and `x` and `y`. The tools:
 
+- `browser_screenshot { tab? }` shows the model the tab's viewport as an image. `browser_zoom { region: [left, top, right, bottom], tab? }` shows part of it, enlarged up to 4 times; `region` is in the screenshot's pixels.
+- An image is at most 1568 pixels a side, 1.152 megapixels and 2,000,000 characters of base64. One call hands over at most 8 images.
+- `x` and `y` of the input tools are pixels of the screenshot. They are CSS pixels unless the window is larger than an image may be; then the screenshot is scaled down and the tools scale the point back.
+- Credential fields, card numbers and Imperium keys are black in the image, and so is every embedded frame, since what is inside cannot be checked. The result says so. The boxes are painted in the browser before the image is scaled or returned. If the page keeps changing what has to be hidden, or text its styles draw has to be hidden and has no box, the call fails and no image is returned. A secret drawn as a picture (an `<img>`, a canvas, a video) is not recognised.
+- A model that reads images is shown them after the round's tool results. For another model, a Ratio harness or the MCP bridge, the model that describes attachments writes a description into the result, under the same `[attachments]` settings. If nothing can describe the image, the result and a notice say it was not seen.
 - `browser_navigate { url }`: an http or https URL in the active tab (returns the page like
   `browser_open`), or `back` or `forward` through the tab's history (an error at either end);
   `browser_tab_new { url? }` opens a blank tab or one on a URL. `browser_open` stays as an alias
@@ -1021,6 +1026,8 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 `browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
+
+**Telling an agent's command from yours (Windows).** Every command, hook and MCP server the daemon runs for an agent starts in a Windows Job Object the daemon owns. Its children join it and cannot break away from it, and it ends with the daemon. `imperium` checks that job when it must know who is calling: a process in the job is an agent's. A process outside it counts as yours only when every running daemon has its job and its parents lead back to Windows Explorer or the top of the process tree, with no agent, daemon or Windows service among them. Otherwise `imperium` cannot tell and refuses. With no daemon running it cannot tell either, so `imperium config set` still asks you to start the daemon first. If the daemon cannot make its job, it does not run agents' commands. This check is a guard, not a boundary: a command that sets out to can still start a program outside the job, by asking Windows Explorer to start it or by naming one of your own programs as its parent, and `imperium` can then take that program for yours.
 
 ### Headless runs over SSH
 

@@ -35,6 +35,7 @@ Settings in this journey
 | `memory.session_search` | Session search | toggle | Index sessions in the background so they can be searched, and let agents search earlier sessions. | user or agent |
 | `memory.session_search_scope` | Agents search sessions in | select | environment, all | user only |
 | `memory.embedding_model` | Embedding model | text | Model table id or <endpoint>:<model> of an embedding model for search by meaning; empty searches by keyword only. | user only |
+| `memory.cloud` | Memories in hosted services | select | allow, index-only, deny | user only |
 
 Success criteria
 
