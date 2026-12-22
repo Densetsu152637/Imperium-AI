@@ -267,6 +267,64 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// *Full screen* in the slide show (`set_fullscreen`) is granted to the app's own pages in the
+    /// main and detached panel windows, and to nothing else.
+    #[test]
+    fn full_screen_is_granted_to_the_apps_own_pages_only() {
+        use tauri::test::{INVOKE_KEY, mock_builder};
+        use tauri::webview::InvokeRequest;
+
+        fn request(origin: &str, label: &str) -> InvokeRequest {
+            let mut headers = tauri::http::HeaderMap::new();
+            headers.insert("origin", origin.parse().unwrap());
+            InvokeRequest {
+                cmd: "plugin:window|set_fullscreen".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: origin.parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(
+                    serde_json::json!({"label": label, "value": true}),
+                ),
+                headers,
+                invoke_key: INVOKE_KEY.to_string(),
+            }
+        }
+
+        let app = mock_builder()
+            .build(context())
+            .expect("the app builds with the real capability files");
+        let window = |label: &str| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap()
+        };
+        let main = window("main");
+        let own = main.url().unwrap().origin().ascii_serialization();
+        for (label, webview) in [
+            ("main", main.clone()),
+            ("panel-files", window("panel-files")),
+        ] {
+            let answer = tauri::test::get_ipc_response(&webview, request(&own, label));
+            assert!(answer.is_ok(), "{label}: {:?}", answer.err());
+        }
+        for origin in [
+            "about:blank",
+            "data:text/html,frame",
+            "imperium-mod://frame/index.html",
+            "http://imperium-mod.localhost/index.html",
+            "https://example.com",
+        ] {
+            let error = tauri::test::get_ipc_response(&main, request(origin, "main"))
+                .expect_err(origin)
+                .to_string();
+            assert!(error.contains("not allowed"), "{origin}: {error}");
+        }
+        let error = tauri::test::get_ipc_response(&window("mod-frame"), request(&own, "mod-frame"))
+            .expect_err("frame")
+            .to_string();
+        assert!(error.contains("not allowed"), "{error}");
+    }
+
     #[test]
     fn a_saved_palette_is_a_known_name_or_nothing() {
         assert_eq!(known_palette(&DARK_PALETTES, Some("ember")), Some("ember"));
