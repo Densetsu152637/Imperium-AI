@@ -34,8 +34,11 @@
 //!
 //! A program's `effort` and `thinking` reach the model (`thinking.rs`); a local model's thinking
 //! is counted and ended at its cap (`resend.rs` says what follows), so the cap is enforced there
-//! and advisory on a hosted model. Host API 8 declines Ratio-defined tools.
-//! Imperium's harnesses grant no commitment keys until the host has a commitment store.
+//! and advisory on a hosted model.
+//!
+//! `commitments.*` (`ops.rs`) is answered from the session's [`CommitmentStore`], where a host has
+//! one ([`HostConfig::commitments`]), within the keys Imperium's own record of the frame allows.
+//! Imperium's harnesses grant no commitment keys yet: no session shares a store between its agents.
 //!
 //! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
 //! every asynchronous call runs as a task on Imperium's runtime and the returned future only
@@ -108,7 +111,11 @@ pub use observe::{CallDone, Observer, SafePoints, TextSink};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
 pub use program::{MainSystemText, Program, ProgramError, compile};
 pub use replay::{ReplayedTurn, SetupModel, TapeReport, TurnSetup, replay_turn};
-pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
+pub use store::{
+    AgentCommitments, AgentStore, Batch, BriefSlice, Commitment, CommitmentEntry, CommitmentKind,
+    CommitmentRecord, CommitmentStatus, CommitmentStore, DISCARDED, Head, Keys, MAX_BASIS,
+    MAX_STATEMENT_CHARS, MemoryJournal, Proposal, StoreJournal,
+};
 pub(crate) use thinking::EffortNow;
 pub use turn::{
     EntryInput, Reply, TapeMode, TaskStart, TurnExtras, TurnInput, TurnOutcome, run_entry,
@@ -206,6 +213,8 @@ pub struct HostConfig {
     pub recorded_subagents: bool,
     /// The user's global memory and the environment's `Memory.md` (`memory.*`).
     pub memory: Option<crate::SessionMemory>,
+    /// The session's commitments (`commitments.*`); `None` answers them `Unsupported`.
+    pub commitments: Option<AgentCommitments>,
     /// The user's secret paths while `ratio.secrets.enabled`; `None` labels nothing.
     pub secrecy: Option<Arc<imperium_policy::permissions::Secrecy>>,
     /// Checkpoints, rewinds and branches of the session (`session.checkpoint`, ...).
@@ -267,6 +276,7 @@ impl HostConfig {
             watch: None,
             recorded_subagents: false,
             memory: None,
+            commitments: None,
             secrecy: None,
             checkpoints: None,
             aid_state: String::new(),
@@ -333,6 +343,7 @@ pub struct RatioHost {
     /// ([`replay`]): those its tape did not answer.
     asked: Mutex<Option<std::collections::BTreeSet<String>>>,
     memory: Option<crate::SessionMemory>,
+    commitments: Option<AgentCommitments>,
     secrecy: Option<Arc<imperium_policy::permissions::Secrecy>>,
     checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
     aid_state: Mutex<serde_json::Value>,
@@ -497,6 +508,7 @@ impl RatioHost {
             recorded_subagents: config.recorded_subagents,
             asked: Mutex::new(None),
             memory: config.memory,
+            commitments: config.commitments,
             secrecy: config.secrecy,
             checkpoints: config.checkpoints,
             aid_state: Mutex::new(serde_json::from_str(&config.aid_state).unwrap_or_default()),
