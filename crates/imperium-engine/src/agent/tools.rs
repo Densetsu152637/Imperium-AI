@@ -89,7 +89,17 @@ impl Agent {
     /// plugins' tools join from the call after their activation.
     pub(super) fn offered_tools(&self) -> (Vec<ToolSpec>, Vec<(Category, String)>) {
         self.enforce_lock();
-        let (specs, groups) = self.tool_offered();
+        let (mut specs, mut groups) = self.tool_offered();
+        // Offered whatever narrows the other tools (it only delivers the report), and ahead of
+        // the outside tools, whose list may grow.
+        if let Some(tool) = self.report_tool() {
+            let at = groups
+                .iter()
+                .position(|group| *group != Category::ToolsBuiltin)
+                .unwrap_or(groups.len());
+            specs.insert(at, tool);
+            groups.insert(at, Category::ToolsBuiltin);
+        }
         // The variant's edits change what the model reads, so the accounting counts the tools
         // as sent (the engine keeps its own names in `specs`).
         let texts = match self.shown_tools(&specs) {
@@ -2132,6 +2142,11 @@ impl Agent {
         // tool runs (and so none changes a file) until they are.
         if !self.shared.snapshot_ready().await {
             return self.tool_finished(call, name, false, STOPPED_BEFORE_RUNNING.into(), None);
+        }
+        // The task's structured report: it changes nothing outside the conversation, so no
+        // permission or tool list decides it.
+        if let Some(output) = self.answer_report_call(call) {
+            return output;
         }
         // `tool_search` only reads the agent's own tool list, so neither a question's fork nor
         // an initiative review limits it (the tools it leads to are limited when they run).
