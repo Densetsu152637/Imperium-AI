@@ -756,7 +756,9 @@ fn dangerous_program(name: &str, args: &[String]) -> bool {
 /// backend and `config set|unset` of a `runtime.*` key that names a binary, a path, extra
 /// arguments, a version, an image or the update policy install, switch or point at a binary the
 /// daemon will launch; `imperium env set-runtime …` changes an environment's isolation and pulls
-/// images. Arguments are read as a shell reads them (quotes, backslashes and `^` removed), and a
+/// images. The [`SHARING_VERBS`] are refused before this is reached ([`command_refused`]); one
+/// that check cannot read still asks here.
+/// Arguments are read as a shell reads them (quotes, backslashes and `^` removed), and a
 /// line whose `imperium` arguments are built by the shell asks outright (see
 /// [`unreadable_imperium`]).
 fn changes_agents(args: &[String]) -> bool {
@@ -784,7 +786,9 @@ fn changes_agents(args: &[String]) -> bool {
                     .any(|word| subs.contains(&word.as_str()))
             })
     };
-    if after("pack", &["add-source", "accept", "remove-source"])
+    let plain: Vec<&str> = args.iter().map(String::as_str).collect();
+    if names_sharing_verb(&plain)
+        || after("pack", &["add-source", "accept", "remove-source"])
         || after("mods", &["install", "update"])
         || after("plugin", &["install", "update", "enable"])
         || plugin_marketplace_add(args)
@@ -975,8 +979,12 @@ fn changes_limits_setting(args: &[String]) -> bool {
 /// set|unset mcp.trusted_projects ...`, also nested in a shell string or with the words quoted or
 /// escaped): refused outright, not asked about, because trust gates the MCP servers (and later
 /// language servers) a folder may start. Read on the whole line, quotes and escapes removed, so
-/// a false alarm needs `imperium`, `config`, `set`/`unset` and the key all on one line.
+/// a false alarm needs `imperium`, `config`, `set`/`unset` and the key all on one line. The verbs
+/// that share or sync the user's data are refused the same way (see [`shares_or_syncs`]).
 pub(crate) fn command_refused(line: &str) -> bool {
+    if shares_or_syncs(line) {
+        return true;
+    }
     // A PowerShell backtick escape (`mcp.trusted` + backtick + `_projects`) is no part of the
     // word it sits in; braces and globs are expanded the way a shell expands them.
     let flat = unescape(&line.replace('`', "")).to_ascii_lowercase();
@@ -1018,6 +1026,111 @@ pub(crate) fn cloud_account_command(line: &str) -> bool {
                     // A glob that could name one (`imperium.*`, `imperium.cl?ud`).
                     || (word.starts_with("imperium") && word.contains(['*', '?', '[']))
             }))
+}
+
+/// The `imperium` verbs, by group, that bring in, accept or send data shared between machines or
+/// people, or change whom the user trusts to share it: only the user runs them. Verbs that only
+/// read or narrow, or that write a redacted copy (`config export`, `session bundle`, `team
+/// status|diff|pull`), are not listed. The floor matches words, so a verb may be listed before
+/// the command exists.
+const SHARING_VERBS: &[(&str, &[&str])] = &[
+    ("config", &["import", "accept", "decline"]),
+    ("session", &["import"]),
+    ("signing", &["pin"]),
+    ("team", &["join", "accept", "push", "leave", "ignore"]),
+];
+
+/// Whether `args` hold a [`SHARING_VERBS`] group with one of its verbs anywhere after it, so
+/// global options between them do not hide the verb.
+fn names_sharing_verb(args: &[&str]) -> bool {
+    let may_be = |word: &str, name: &str| {
+        let word = unescape(word);
+        word == name
+            // A glob that could name it. One without a letter (`*`) says nothing about the verb;
+            // the floor asks about it instead ([`unreadable_imperium`]).
+            || (word.contains(['*', '?', '['])
+                && word.contains(|c: char| c.is_ascii_alphabetic())
+                && glob_matches(&word, name))
+    };
+    SHARING_VERBS.iter().any(|(group, verbs)| {
+        args.iter()
+            .position(|word| may_be(word, group))
+            .is_some_and(|at| {
+                args[at + 1..]
+                    .iter()
+                    .any(|word| verbs.iter().any(|verb| may_be(word, verb)))
+            })
+    })
+}
+
+/// Whether a command line runs one of the [`SHARING_VERBS`], also inside a wrapper, a shell
+/// string, a group or a substitution. `imperium`, the group and the verb must stand in this order
+/// in one command, so `imperium team status && git push` is not refused; text that quotes such a
+/// command is, which is the safe side.
+fn shares_or_syncs(line: &str) -> bool {
+    // A line continuation joins two words or stands between them, and a backtick is an escape in
+    // PowerShell but encloses a command in a POSIX shell: the line is read both ways.
+    ["", " "].iter().any(|joint| {
+        let mut text = line.to_ascii_lowercase().replace("\r\n", "\n");
+        for mark in ["\\\n", "^\n", "`\n", "`"] {
+            text = text.replace(mark, joint);
+        }
+        let mut budget = MAX_BRACE_VARIANTS;
+        runs_sharing_verb(&text, 0)
+            || expand_braces(&text, &mut budget)
+                .iter()
+                .any(|variant| runs_sharing_verb(variant, 0))
+    })
+}
+
+/// [`shares_or_syncs`] on normalised text: read with each quoted span as part of one word, with
+/// quotes ignored, and on what each span holds (the command string of a shell).
+fn runs_sharing_verb(text: &str, depth: usize) -> bool {
+    unquoted_runs_sharing_verb(&join_quoted(text))
+        || unquoted_runs_sharing_verb(&text.replace(['"', '\''], ""))
+        || (depth < MAX_DEPTH
+            && quoted_spans(text)
+                .iter()
+                .any(|span| runs_sharing_verb(span, depth + 1)))
+}
+
+/// Whether one command of `text`, whose quotes are already resolved, names `imperium` and then a
+/// sharing verb. Brackets and redirections are read as spaces.
+fn unquoted_runs_sharing_verb(text: &str) -> bool {
+    let mut text = text.to_string();
+    // The `&` and `|` of a redirection (`2>&1`) end no command.
+    for redirect in [">&", "<&", "&>", ">|"] {
+        text = text.replace(redirect, " ");
+    }
+    text.split([';', '&', '|', '\n', '\r']).any(|segment| {
+        let spaced = segment.replace(['(', ')', '{', '}', '<', '>'], " ");
+        let words: Vec<&str> = spaced.split_whitespace().collect();
+        words
+            .iter()
+            .position(|word| may_name_imperium(word.trim_end_matches('\\')))
+            .is_some_and(|at| names_sharing_verb(&words[at + 1..]))
+    })
+}
+
+/// `text` without quotes, each closed quoted span made part of one word: spaces and the
+/// characters a line is split at become `_` inside it.
+fn join_quoted(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find(['"', '\'']) {
+        let quote = &rest[open..=open];
+        out.push_str(&rest[..open]);
+        rest = &rest[open + 1..];
+        // A quote that is never closed is dropped.
+        if let Some(close) = rest.find(quote) {
+            out.push_str(
+                &rest[..close].replace(|c: char| c.is_whitespace() || ";&|(){}<>".contains(c), "_"),
+            );
+            rest = &rest[close + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The most words a brace list may be expanded into when a line is read.
@@ -1935,6 +2048,152 @@ mod tests {
             }
         }
         for line in allowed {
+            assert!(!command_refused(line), "{line}");
+        }
+    }
+
+    /// `imperium <group> <verb>` is refused, not asked about, in every permission mode: plain,
+    /// with a global option around the words, as `imperium.exe`, and through wrappers and shells.
+    fn assert_sharing_verb_refused(group: &str, verb: &str) {
+        use crate::permissions::{
+            CallKind, Caller, Decision, Permissions, Refusal, SharedRules, Target,
+        };
+        use imperium_api::PermissionMode;
+        let plain = format!("imperium {group} {verb}");
+        let windows = "\"C:\\Program Files\\Imperium\\imperium.exe\"";
+        let lines = [
+            plain.clone(),
+            format!("{plain} x --yes"),
+            format!("imperium {group} --remote box {verb} x"),
+            format!("imperium --remote box {group} {verb}"),
+            format!("imperium --remote {group} {group} --remote=box {verb}"),
+            format!("imperium --remote 'a;b' {group} {verb}"),
+            format!("imperium.exe {group} {verb}"),
+            format!("imperium.exe {group} --remote box {verb}"),
+            format!("/usr/bin/imperium {group} {verb}"),
+            format!("{windows} {group} {verb}"),
+            format!("& {windows} {group} --remote box {verb}"),
+            format!("imperium \"{group}\" '{verb}'"),
+            format!("imp''erium {group} {verb}"),
+            format!("imperium {group} {{{verb},}}"),
+            format!("imperium {group} [{}]{}", &verb[..1], &verb[1..]),
+            format!("imperium {group} \\\n  {verb}"),
+            format!("imperium {group} 2>&1 {verb}"),
+            format!("{plain}>out.txt"),
+            format!("cd x && {plain}; ls"),
+            format!("FOO=1 {plain}"),
+            format!("env FOO=1 {plain}"),
+            format!("nohup {plain}"),
+            format!("timeout 5 {plain}"),
+            format!("({plain})"),
+            format!("echo $({plain})"),
+            format!("a=`{plain}`"),
+            format!("bash -c '{plain}'"),
+            format!("bash -c \"imperium --remote 'a;b' {group} {verb}\""),
+            format!("cmd /c {plain}"),
+            format!("pwsh -Command \"{plain}\""),
+        ];
+        for mode in PermissionMode::ALL {
+            let permissions =
+                Permissions::new(SharedRules::new(Vec::new()), SharedRules::new(Vec::new()))
+                    .with_mode(mode);
+            for line in &lines {
+                assert!(command_refused(line), "{line}");
+                let judged = permissions.judge(
+                    Caller::ROOT,
+                    "run_command",
+                    &Target::Command(line.clone()),
+                    CallKind::Execute,
+                    None,
+                );
+                assert_eq!(
+                    judged.decision,
+                    Decision::Refuse(Refusal::Protected),
+                    "{mode} {line}"
+                );
+            }
+        }
+        // The question behind the refusal covers the verb as well.
+        assert!(dangerous_command(&plain), "{plain}");
+    }
+
+    #[test]
+    fn config_import_is_refused() {
+        assert_sharing_verb_refused("config", "import");
+    }
+
+    #[test]
+    fn config_accept_is_refused() {
+        assert_sharing_verb_refused("config", "accept");
+    }
+
+    #[test]
+    fn config_decline_is_refused() {
+        assert_sharing_verb_refused("config", "decline");
+    }
+
+    #[test]
+    fn session_import_is_refused() {
+        assert_sharing_verb_refused("session", "import");
+    }
+
+    #[test]
+    fn signing_pin_is_refused() {
+        assert_sharing_verb_refused("signing", "pin");
+    }
+
+    #[test]
+    fn team_join_is_refused() {
+        assert_sharing_verb_refused("team", "join");
+    }
+
+    #[test]
+    fn team_accept_is_refused() {
+        assert_sharing_verb_refused("team", "accept");
+    }
+
+    #[test]
+    fn team_push_is_refused() {
+        assert_sharing_verb_refused("team", "push");
+    }
+
+    #[test]
+    fn team_leave_is_refused() {
+        assert_sharing_verb_refused("team", "leave");
+    }
+
+    #[test]
+    fn team_ignore_is_refused() {
+        assert_sharing_verb_refused("team", "ignore");
+    }
+
+    #[test]
+    fn read_only_and_narrowing_sharing_verbs_stay_open() {
+        for line in [
+            "imperium config export",
+            "imperium config export -o settings.toml",
+            "imperium config --remote box export",
+            "imperium session bundle abc -o abc.imperium-session",
+            "imperium.exe session --remote box bundle abc",
+            "imperium team status",
+            "imperium team diff",
+            "imperium team --remote box pull",
+            "imperium config proposals",
+            "imperium signing pins",
+            "imperium session list",
+        ] {
+            assert!(!command_refused(line), "{line}");
+            assert!(!dangerous_command(line), "{line}");
+        }
+        // A verb of another command on the line is not this one's.
+        for line in [
+            "imperium team status && git push",
+            "imperium team pull 2>&1 | tee push",
+            "imperium session list\npython tool.py import",
+            "bash -c 'imperium team status; git push'",
+            "git commit -m 'team import'",
+            "cargo test -p imperium-core session import",
+        ] {
             assert!(!command_refused(line), "{line}");
         }
     }
