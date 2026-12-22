@@ -1149,6 +1149,139 @@ impl Agent {
         ))
     }
 
+    /// `run_board`: gives one task to several peer agents on this agent's model, each with a slot
+    /// of its own, that share a board; waits for all of them and returns their answers. This agent
+    /// starts and collects them and has no place on the board.
+    pub(super) async fn run_board(&mut self, arguments: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Args {
+            task: String,
+            #[serde(default)]
+            agents: Option<u32>,
+        }
+        let args: Args = parse(arguments)?;
+        let task = args.task.trim();
+        if task.is_empty() {
+            return Err("task must not be empty".into());
+        }
+        let slots = self
+            .shared
+            .local
+            .as_deref()
+            .filter(|_| self.model.local)
+            .and_then(|local| local.slots(&self.model.model));
+        let count = crate::board::admit(
+            args.agents,
+            self.shared.harness.peer_board,
+            slots,
+            &self.model.spec,
+        )?;
+        if let Some(gate) = &self.shared.budget_gate
+            && let crate::BudgetVerdict::Blocked(message) = gate.check(&self.model.spec)
+        {
+            return Err(message);
+        }
+        let ids: Vec<String> = (0..count).map(|_| self.shared.next_task_id()).collect();
+        let board = Arc::new(crate::board::Board::new(&ids));
+        self.emit(SessionEvent::Notice {
+            message: format!(
+                "{}: {count} agents start on {} ({})",
+                board.id(),
+                self.model.spec,
+                ids.join(", ")
+            ),
+        });
+        // Every agent has its place before the first one runs.
+        for id in &ids {
+            self.shared.agents.set_board(id, Arc::clone(&board));
+        }
+        for (index, id) in ids.iter().enumerate() {
+            let brief = crate::board::brief(index + 1, ids.len(), task);
+            self.start_peer(id, brief, task);
+        }
+        // Asleep until they finish, so this agent's own slot is free for one of them.
+        let _waiting = self
+            .local_models()
+            .map(|local| local.waiting(&self.model.model, &self.holder()));
+        let mut reports = Vec::new();
+        for id in &ids {
+            // Kept in `tasks` while it runs: if this call is dropped, `await_tasks` still finds it.
+            // A steering message from the user pauses the agents, which ends the wait.
+            let Some(handle) = self.tasks.get_mut(id) else {
+                continue;
+            };
+            let joined = handle.await;
+            self.tasks.remove(id);
+            self.pausable_tasks.remove(id);
+            reports.push(match joined {
+                Ok(report) => report.render(REPORT_CHARS),
+                Err(error) => format!("## {id}\nthe subagent crashed: {error}"),
+            });
+        }
+        let summary = board.summary();
+        self.emit(SessionEvent::Notice {
+            message: summary.clone(),
+        });
+        Ok(format!("{summary}\n\n{}", reports.join("\n\n")))
+    }
+
+    /// Starts one agent of a board run on this agent's model, in this agent's folders and under
+    /// its permissions: an ordinary subagent that is not retried on another model.
+    fn start_peer(&mut self, id: &str, brief: String, task: &str) {
+        self.emit(SessionEvent::TaskSpawned {
+            task_id: id.to_string(),
+            brief: brief.clone(),
+            model: self.model.spec.clone(),
+            title: crate::title::task_title(None, task),
+            at_ms: Some(imperium_api::time::unix_ms()),
+        });
+        let mut agent = Agent::new_in(
+            id.to_string(),
+            Arc::clone(&self.shared),
+            self.model.clone(),
+            false,
+            "leaf".into(),
+            self.workspace.clone(),
+            None,
+        );
+        agent.labelled = self.labelled;
+        agent.inherit_loaded(&self.loaded_names());
+        self.launch_subagent(agent.pausable(), brief, id, None);
+    }
+
+    /// `board_post`: a note for the other agents of this agent's board.
+    pub(super) fn board_post(&self, arguments: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Args {
+            text: String,
+        }
+        let args: Args = parse(arguments)?;
+        let labels = self.labelled | self.shared.labels_of(&self.id);
+        self.own_board()?.post(&self.id, &args.text, labels)
+    }
+
+    /// `board_read`: what the other agents posted. A reader takes on the labels of what it read,
+    /// as it does those of a message from a labelled conversation.
+    pub(super) fn board_read(&self, arguments: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Args {
+            #[serde(default)]
+            from: Option<usize>,
+        }
+        let args: Args = parse(arguments)?;
+        let page = self.own_board()?.read(&self.id, args.from)?;
+        self.shared
+            .label_agent(&self.id, page.labels & !self.labelled);
+        Ok(page.text)
+    }
+
+    fn own_board(&self) -> Result<Arc<crate::board::Board>, String> {
+        self.shared
+            .agents
+            .board(&self.id)
+            .ok_or_else(|| "you have no place on a shared board".into())
+    }
+
     /// Pauses the agent, with no model calls, until the user answers the batch from any client.
     pub(super) async fn ask_user(&self, arguments: &str) -> Result<String, String> {
         #[derive(Deserialize)]

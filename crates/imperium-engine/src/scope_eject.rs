@@ -207,7 +207,10 @@ fn agent_tool_label(tool: &str) -> Option<Label> {
         | "keep_as_knowledge"
         | "ask_agent"
         | "list_knowledge_agents"
-        | "delegate_chunks" => Label::Subagent,
+        | "delegate_chunks"
+        | crate::board::RUN_BOARD
+        | crate::board::BOARD_READ
+        | crate::board::BOARD_POST => Label::Subagent,
         "ask_user" | "request_clarification" => Label::User,
         // A recall's own text is the harness's; what it read back keeps its stored labels (see
         // `material`).
