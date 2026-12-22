@@ -1046,6 +1046,26 @@ impl Agent {
         Some((decision, capped_when_asked))
     }
 
+    /// Asks the user, and nobody else, a yes-or-no question that is not about running a call: no
+    /// rule, allowance or pre-approval answers it, and a No does not end the turn. `None` when the
+    /// session was stopped first.
+    pub(super) async fn confirm_with_user(&self, tool: &str, question: &str) -> Option<Approval> {
+        let (request_id, answer) = self.shared.broker.request();
+        let offer = Offer {
+            options: approval_options(true, false, false, false),
+            rules: Vec::new(),
+            user_only: true,
+        };
+        let (reply, _) = self
+            .ask_once(request_id, answer, tool, question, offer)
+            .await?;
+        Some(match reply {
+            Reply::Decided(decision) if decision.allows() => Approval::Allowed,
+            Reply::Decided(_) => Approval::Declined(None),
+            Reply::Unanswered => Approval::TimedOut,
+        })
+    }
+
     /// Runs a provider's tool: its check, then `tool.before` hooks, the required-context rule,
     /// and approval, exactly as for the built-in tools.
     pub(super) async fn run_provider(

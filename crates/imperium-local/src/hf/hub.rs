@@ -3,7 +3,8 @@
 use super::error::HfError;
 use super::names::{check_path, check_repo, encode};
 use super::search::{
-    Card, MAX_CARD_BYTES, MAX_SEARCH_LIMIT, ModelSummary, Search, next_page, summary,
+    Card, MAX_CARD_BYTES, MAX_INFO_BYTES, MAX_SEARCH_LIMIT, ModelSummary, Search, next_page,
+    summary,
 };
 use super::variants::{RepoFile, Weights};
 use super::{DEFAULT_ENDPOINT, TOKEN_SECRET};
@@ -197,6 +198,25 @@ impl Hub {
             text: String::from_utf8_lossy(&bytes).into_owned(),
             truncated,
         })
+    }
+
+    /// The repository's card tags as the Hub's search reports them (its default branch's). An
+    /// answer without a list of tags is an error, never an empty list.
+    pub async fn tags(&self, repo: &str) -> Result<Vec<String>, HfError> {
+        #[derive(serde::Deserialize)]
+        struct Info {
+            tags: Vec<String>,
+        }
+        check_repo(repo)?;
+        let url = format!("{}/api/models/{repo}?expand%5B%5D=tags", self.endpoint);
+        let response = self.get(&url, None, repo, "main").await?;
+        let (bytes, _) = read_capped(response, MAX_INFO_BYTES, &url).await?;
+        serde_json::from_slice::<Info>(&bytes)
+            .map(|info| info.tags)
+            .map_err(|error| HfError::Http {
+                url,
+                message: format!("no list of tags: {error}"),
+            })
     }
 
     /// The repository's `config.json`, at most 1 MiB.

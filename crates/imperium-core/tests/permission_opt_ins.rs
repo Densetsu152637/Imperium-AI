@@ -114,3 +114,38 @@ fn the_opt_in_settings_are_off_and_only_the_user_turns_them_on() {
         );
     }
 }
+
+/// The classifier override is set by the user's own process alone, like the opt-ins: a token holder
+/// that is not one (the MCP bridge, a client over TCP, an agent's command) is refused, and so is
+/// its unset.
+#[test]
+fn the_flagged_classifier_setting_is_the_users_alone() {
+    const KEY: &str = "permissions.auto.flagged_model";
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path());
+    assert_eq!(state.settings().permissions.auto.flagged_model, None);
+    let mut stranger = handshake(Connection::new(Arc::clone(&state)));
+    for value in [json!("llamacpp:x-abliterated"), Value::Null] {
+        let refused = try_call(
+            &mut stranger,
+            "config.set",
+            json!({"key": KEY, "value": value}),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, -32013, "{}", refused.message);
+    }
+    let file = imperium_config::Paths::under(home.path()).user_config_file();
+    assert!(!file.exists(), "nothing was written");
+    let mut user = handshake(Connection::new(Arc::clone(&state)).as_desktop_app_for_tests());
+    try_call(
+        &mut user,
+        "config.set",
+        json!({"key": KEY, "value": "llamacpp:x-abliterated"}),
+    )
+    .unwrap_or_else(|error| panic!("{}", error.message));
+    let saved: toml::Table = std::fs::read_to_string(file).unwrap().parse().unwrap();
+    assert_eq!(
+        saved["permissions"]["auto"]["flagged_model"].as_str(),
+        Some("llamacpp:x-abliterated")
+    );
+}

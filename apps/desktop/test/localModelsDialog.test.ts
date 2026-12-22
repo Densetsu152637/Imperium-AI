@@ -17,6 +17,7 @@ import {
   defaultOffer,
   defaultOfferAnswered,
   downloadFolders,
+  refusalsRemovedTitle,
   removeFolder,
   removeModel,
   removeQuestion,
@@ -83,6 +84,12 @@ test("the page keeps the panel's features: switch, folders, rescan, the models' 
   assert.match(page, /onUnload=\{\(\) => unload\(row\)\}/);
   assert.match(page, /removeModel\(asUser\(client\), row\)/, "deleting files goes through the app's own connection");
   assert.match(page, /confirmingRemove && \(/, "Remove waits for a yes");
+});
+
+test("a model whose refusals were removed carries a badge with the reason", () => {
+  assert.match(refusalsRemovedTitle('the file name says "abliterated"'), /the file name says "abliterated".*does not decide auto-mode permissions/);
+  const page = src("models/local/LocalOverview.tsx");
+  assert.match(page, /\{row\.refusals_removed && \(\s*<Badge tone="warn" title=\{refusalsRemovedTitle\(row\.refusals_removed\)\}>\s*refusals removed/);
 });
 
 test("rows and their state are keyed by path, so two repositories' models with one id stay apart", () => {

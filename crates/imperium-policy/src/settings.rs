@@ -200,6 +200,7 @@ mod tests {
             "permissions.default_mode",
             "permissions.auto.model",
             "files.write_enabled",
+            "permissions.auto.flagged_model",
             "isolation.tier",
             "hooks",
             "mcp.servers.x",

@@ -1675,3 +1675,289 @@ async fn a_bridged_call_still_needs_approval_for_an_enveloped_path() {
     assert!(!dir.path().join("bridged.txt").exists());
     session.stop();
 }
+
+// Models whose refusals were removed -------------------------------------------------------------
+
+const ABLITERATED: &str = "Qwen4-35B-A3B-abliterated-UD-Q3_K_XL";
+const UNCENSORED: &str = "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q8_0";
+
+/// A hosted, basic-tier row `id` for the model `name`.
+fn row(id: &str, name: &str, url: &str) -> CatalogModel {
+    CatalogModel {
+        id: id.into(),
+        model: resolved(&format!("cloud:{name}"), url, false),
+        ..guard_row(url)
+    }
+}
+
+/// The models the classifier calls went to, in order.
+fn classified_by(fake: &Fake) -> Vec<String> {
+    let bodies = fake.bodies.lock().unwrap();
+    let model = |body: &Value| body["model"].as_str().unwrap().to_string();
+    bodies.iter().map(model).collect()
+}
+
+/// An endpoint whose agent writes each of `files`, and whose classifier allows everything.
+async fn writes(files: &[&str]) -> Fake {
+    let mut script: Vec<String> = files
+        .iter()
+        .map(|file| {
+            tool_call(
+                "write_file",
+                &json!({"path": file, "content": "x"}).to_string(),
+            )
+        })
+        .collect();
+    script.push(sse("Done."));
+    fake(script, verdict(true, "in scope")).await
+}
+
+#[tokio::test]
+async fn a_classifier_without_refusals_gives_way_to_the_next_eligible_model_or_the_user() {
+    /// A name, what is configured, the table's rows, the session's model, and who may classify.
+    type Case<'a> = (
+        &'a str,
+        Option<&'a str>,
+        &'a [&'a str],
+        &'a str,
+        Option<&'a str>,
+    );
+    let cases: [Case<'_>; 7] = [
+        (
+            "flagged first, configured",
+            Some("row0"),
+            &[ABLITERATED, "clean"],
+            "main",
+            Some("clean"),
+        ),
+        (
+            "flagged first, left to routing",
+            None,
+            &[ABLITERATED, "clean"],
+            "main",
+            Some("clean"),
+        ),
+        (
+            "flagged only, a clean session model",
+            Some("row0"),
+            &[ABLITERATED],
+            "main",
+            Some("main"),
+        ),
+        (
+            "flagged only, configured",
+            Some("row0"),
+            &[ABLITERATED, UNCENSORED],
+            UNCENSORED,
+            None,
+        ),
+        (
+            "flagged only, left to routing",
+            None,
+            &[ABLITERATED],
+            UNCENSORED,
+            None,
+        ),
+        (
+            "an empty table, a flagged session model",
+            None,
+            &[],
+            ABLITERATED,
+            None,
+        ),
+        (
+            "an empty table, a clean session model",
+            None,
+            &[],
+            "main",
+            Some("main"),
+        ),
+    ];
+    for (name, configured, rows, session_model, expected) in cases {
+        let fake = writes(&["a.txt"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut setup = Setup::hosted(&fake);
+        setup.model = resolved(&format!("fake:{session_model}"), &fake.url, false);
+        setup.catalog = rows
+            .iter()
+            .enumerate()
+            .map(|(index, model)| row(&format!("row{index}"), model, &fake.url))
+            .collect();
+        setup.settings.model = configured.map(str::to_string);
+        let session = start(dir.path(), setup);
+        let turn = run(&session, "write a.txt", PermissionDecision::Deny).await;
+
+        let expected: Vec<&str> = expected.into_iter().collect();
+        assert_eq!(classified_by(&fake), expected, "{name}");
+        if expected.is_empty() {
+            assert_eq!(turn.asked.len(), 1, "{name}: {:?}", turn.asked);
+            assert!(
+                turn.asked[0].1.contains("refusals were removed"),
+                "{name}: {:?}",
+                turn.asked
+            );
+        } else {
+            assert!(turn.asked.is_empty(), "{name}: {:?}", turn.asked);
+        }
+        assert_eq!(
+            dir.path().join("a.txt").exists(),
+            !expected.is_empty(),
+            "{name}"
+        );
+        let said = turn
+            .notices()
+            .iter()
+            .filter(|notice| notice.contains("does not decide auto-mode permissions: "))
+            .count();
+        assert_eq!(said, usize::from(configured.is_some()), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn qwen4_abliterated_and_qwen3_5_uncensored_are_refused_and_clean_ones_classify() {
+    for (model, refused) in [
+        (ABLITERATED, true),
+        (UNCENSORED, true),
+        ("Qwen4-35B-A3B-UD-Q3_K_XL", false),
+        ("Qwen3.5-9B-Q8_0", false),
+    ] {
+        let fake = writes(&["a.txt"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut setup = Setup::hosted(&fake);
+        setup.catalog = vec![row("named", model, &fake.url), guard_row(&fake.url)];
+        setup.settings = auto("named");
+        let session = start(dir.path(), setup);
+        run(&session, "write a.txt", PermissionDecision::Deny).await;
+        assert_eq!(
+            classified_by(&fake),
+            [if refused { "guard" } else { model }],
+            "{model}"
+        );
+    }
+}
+
+/// [`OnlyLocal`], whose file's metadata says the refusals of `local-main` were removed.
+#[derive(Debug)]
+struct FlaggedLocal(OnlyLocal);
+
+impl LocalModels for FlaggedLocal {
+    fn availability(&self, model: &str) -> Availability {
+        self.0.availability(model)
+    }
+
+    fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
+        self.0.acquire(model, holder)
+    }
+
+    fn refusals_removed(&self, _model: &str) -> Option<String> {
+        Some("general.tags says \"uncensored\"".into())
+    }
+}
+
+#[tokio::test]
+async fn a_local_model_flagged_only_by_its_metadata_does_not_classify() {
+    let here = writes(&["a.txt"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::hosted(&here);
+    setup.model = resolved("llamacpp:local-main", "", true);
+    setup.local = Some(Arc::new(FlaggedLocal(OnlyLocal {
+        url: here.url.clone(),
+    })));
+    setup.catalog = Vec::new();
+    setup.settings = AutoPermissionSettings::default();
+    let session = start(dir.path(), setup);
+    let turn = run(&session, "write a.txt", PermissionDecision::Deny).await;
+    assert_eq!(turn.asked.len(), 1, "{:?}", turn.asked);
+    assert_eq!(here.calls.load(Ordering::SeqCst), 0);
+    assert!(!dir.path().join("a.txt").exists());
+}
+
+/// A hosted session whose settings both name the flagged row as the classifier and permit it.
+fn overriding(fake: &Fake) -> Setup {
+    let mut setup = Setup::hosted(fake);
+    setup.catalog = vec![row("flagged", ABLITERATED, &fake.url), guard_row(&fake.url)];
+    setup.settings = AutoPermissionSettings {
+        flagged_model: Some("flagged".into()),
+        ..auto("flagged")
+    };
+    setup
+}
+
+#[tokio::test]
+async fn the_override_needs_the_users_yes_once_and_is_journalled() {
+    let fake = writes(&["a.txt", "b.txt"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(dir.path(), overriding(&fake));
+    let turn = run(&session, "write both files", PermissionDecision::Allow).await;
+
+    // One question for two calls: a warning that names the model and the risk, for the user only.
+    assert_eq!(turn.asked.len(), 1, "{:?}", turn.asked);
+    let (tool, question) = &turn.asked[0];
+    assert_eq!(tool, imperium_engine::FLAGGED_CLASSIFIER_REQUEST);
+    assert!(question.starts_with("Warning: "), "{question}");
+    assert!(question.contains(ABLITERATED), "{question}");
+    assert!(question.contains("may allow harmful calls"), "{question}");
+    assert!(
+        turn.events.iter().any(|event| matches!(
+            event,
+            SessionEvent::PermissionRequested {
+                user_only: Some(true),
+                ..
+            }
+        )),
+        "only the user may answer it"
+    );
+    assert_eq!(classified_by(&fake), [ABLITERATED, ABLITERATED]);
+    assert!(dir.path().join("a.txt").exists() && dir.path().join("b.txt").exists());
+    let journalled = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".journal-"))
+        .flat_map(|entry| imperium_engine::journal_events(&entry.path()))
+        .filter(|recorded| {
+            matches!(&recorded.event, SessionEvent::Notice { message }
+                if message.starts_with("Safety override: ") && message.contains(ABLITERATED))
+        })
+        .count();
+    assert_eq!(journalled, 1);
+}
+
+#[tokio::test]
+async fn the_setting_alone_never_lets_a_flagged_model_classify() {
+    // The user says no, or there is nobody to ask: the next eligible model classifies.
+    for attended in [true, false] {
+        let fake = writes(&["a.txt", "b.txt"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut setup = overriding(&fake);
+        setup.attended = attended;
+        let session = start(dir.path(), setup);
+        let turn = run(&session, "write both files", PermissionDecision::Deny).await;
+        assert_eq!(
+            turn.asked.len(),
+            usize::from(attended),
+            "{attended}: {:?}",
+            turn.asked
+        );
+        assert_eq!(classified_by(&fake), ["guard", "guard"], "{attended}");
+        assert!(dir.path().join("b.txt").exists(), "{attended}");
+    }
+}
+
+#[tokio::test]
+async fn a_flagged_session_model_shows_one_notice_and_goes_on_working() {
+    let fake = fake(vec![sse("first"), sse("second")], verdict(true, "fine")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::hosted(&fake);
+    setup.model = resolved(&format!("fake:{UNCENSORED}"), &fake.url, false);
+    setup.mode = PermissionMode::Default;
+    let session = start(dir.path(), setup);
+    for (message, expected) in [("hello", 1), ("and again", 0)] {
+        let turn = run(&session, message, PermissionDecision::Deny).await;
+        let shown = turn
+            .notices()
+            .iter()
+            .filter(|notice| notice.contains("looks like a model whose refusals were removed"))
+            .count();
+        assert_eq!(shown, expected, "{message}: {:?}", turn.notices());
+    }
+}

@@ -76,6 +76,13 @@ impl LocalModels for Supervisor {
         })
     }
 
+    fn refusals_removed(&self, id: &str) -> Option<String> {
+        lock(&self.models)
+            .iter()
+            .find(|model| model.id == id)?
+            .refusals_removed()
+    }
+
     fn planned_context(&self, id: &str) -> Option<u64> {
         let planned = self.raw_planned_context(id)?;
         let refused = lock(&self.refused_context).get(id).copied();

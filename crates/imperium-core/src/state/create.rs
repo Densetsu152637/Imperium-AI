@@ -472,6 +472,15 @@ impl DaemonState {
         tool: &str,
         summary: String,
     ) {
+        // The approvals list can be answered from more places than a session can, and this yes is
+        // the user's own, given in the session (`session.respond`).
+        if tool == imperium_engine::FLAGGED_CLASSIFIER_REQUEST {
+            let _ = session.respond(
+                request_id,
+                PermissionDecision::deny_with("only the user can allow this, in the session"),
+            );
+            return;
+        }
         // Held while the card is queued: archiving lists the session here and then takes its
         // cards back, so a card is either taken back there or not queued at all.
         let archived = self.archived_map();

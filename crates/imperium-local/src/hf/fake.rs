@@ -23,6 +23,8 @@ pub(crate) struct Repo {
     pub truncate_at: BTreeMap<String, usize>,
     /// What `/api/models` answers.
     pub search: Vec<serde_json::Value>,
+    /// What `/api/models/{owner}/{name}` answers.
+    pub info: serde_json::Value,
     /// Ignore `Range` and send whole files, as some servers do.
     pub ignore_ranges: bool,
 }
@@ -87,6 +89,14 @@ async fn search(
     axum::Json(repo.search.clone()).into_response()
 }
 
+async fn info(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    if !authorised(&shared, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let repo = shared.repo.lock().unwrap();
+    axum::Json(repo.info.clone()).into_response()
+}
+
 async fn resolve(
     State(shared): State<Arc<Shared>>,
     UrlPath((_owner, _name, _revision, path)): UrlPath<(String, String, String, String)>,
@@ -139,6 +149,7 @@ pub(crate) async fn serve(repo: Repo) -> (String, Arc<Shared>) {
     });
     let app = Router::new()
         .route("/api/models", get(search))
+        .route("/api/models/{owner}/{name}", get(info))
         .route("/api/models/{owner}/{name}/tree/{revision}", get(tree))
         .route("/{owner}/{name}/resolve/{revision}/{*path}", get(resolve))
         .with_state(Arc::clone(&shared));
