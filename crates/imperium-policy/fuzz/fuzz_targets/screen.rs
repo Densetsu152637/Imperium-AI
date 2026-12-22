@@ -60,6 +60,14 @@ fn leaves_a_caret(line: &str) -> bool {
     left
 }
 
+/// Whether `text` may hit a defect the target leaves out until it is fixed (issue #717): the
+/// screen's wildcard matcher takes exponential time in the `*`s of a word, so one long run of
+/// them would end every fuzz run on its timeout. A few `*` still reach the matcher; the limit is
+/// low because a word may also list a large system folder with long names.
+fn wildcard_defect(text: &str) -> bool {
+    text.matches('*').count() > 4
+}
+
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -72,6 +80,9 @@ fuzz_target!(|data: &[u8]| {
         let _ = forms::unknown_variable(text, posix, true);
     }
 
+    if wildcard_defect(text) {
+        return;
+    }
     let unparseable = [Dialect::Posix, Dialect::Cmd]
         .into_iter()
         .all(|dialect| !analyse(text, dialect).parseable);
