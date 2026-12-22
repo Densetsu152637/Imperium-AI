@@ -185,9 +185,11 @@ impl Agent {
                 ChatMessage::Assistant {
                     content,
                     tool_calls,
-                } if tool_calls.is_empty() => {
-                    ("assistant", content.as_ref().unwrap_or(&no_text), Vec::new())
-                }
+                } if tool_calls.is_empty() => (
+                    "assistant",
+                    content.as_ref().unwrap_or(&no_text),
+                    Vec::new(),
+                ),
                 _ => continue,
             };
             if let Some(parts) = self.spans.get(&index) {

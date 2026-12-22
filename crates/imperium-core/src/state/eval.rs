@@ -87,12 +87,8 @@ impl DaemonState {
         // folder that cannot be resolved here is refused further down.
         let named = match environment_id {
             Some(id) => self.environments().get(id),
-            None => project_dir.and_then(|dir| {
-                self.environments()
-                    .existing_for_folder(dir)
-                    .ok()
-                    .flatten()
-            }),
+            None => project_dir
+                .and_then(|dir| self.environments().existing_for_folder(dir).ok().flatten()),
         };
         if named.as_ref().is_some_and(|env| env.runtime.is_remote()) {
             return Err(CreateError::Runtime(

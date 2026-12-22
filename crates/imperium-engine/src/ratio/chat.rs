@@ -396,8 +396,7 @@ fn input_estimate(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) ->
 fn prompt_tokens(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) -> u32 {
     let tools: Vec<String> = tools.iter().map(|t| t.to_wire().to_string()).collect();
     let (texts, image_tokens) = countable(messages);
-    let text_tokens =
-        crate::runtime::prompt_tokens(&texts, tools.iter().map(String::as_str));
+    let text_tokens = crate::runtime::prompt_tokens(&texts, tools.iter().map(String::as_str));
     crate::runtime::whole(text_tokens + image_tokens as f64)
 }
 
