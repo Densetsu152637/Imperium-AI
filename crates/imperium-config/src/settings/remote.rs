@@ -14,6 +14,10 @@ pub struct PhoneSettings {
     /// fingerprint first.
     #[serde(default)]
     pub allow_lan: bool,
+    /// The `wss://` or `https://` address phones reach this computer at, for `imperium phone
+    /// pair --qr` without `--url`. Unset, the listener's own address is used.
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 
 /// `[remote]`: how clients on other computers reach the daemon.
