@@ -698,6 +698,128 @@ mod tests {
         assert!(!hit.load(Ordering::SeqCst), "the redirect was followed");
     }
 
+    /// The conversation after a call that made an image: the call, its result, and the image in
+    /// a user message after the result.
+    fn image_tool_result() -> Vec<imperium_api::ChatMessage> {
+        use imperium_api::ChatMessage;
+        let call = serde_json::from_value(serde_json::json!({
+            "id": "c1", "function": {"name": "browser_screenshot", "arguments": "{}"}
+        }))
+        .unwrap();
+        vec![
+            ChatMessage::user("look at the page"),
+            ChatMessage::Assistant {
+                content: None,
+                tool_calls: vec![call],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c1".into(),
+                content: "a screenshot".into(),
+            },
+            ChatMessage::User {
+                content: "<tool-images>".into(),
+                images: vec!["data:image/jpeg;base64,/9j/4AAQ".into()],
+            },
+        ]
+    }
+
+    #[track_caller]
+    fn assert_image_follows_its_tool_result(body: &Value) {
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4, "{body}");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "c1");
+        // The result is plain text, straight after the call it answers.
+        assert_eq!(
+            messages[2],
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "a screenshot"})
+        );
+        assert_eq!(
+            messages[3],
+            serde_json::json!({"role": "user", "content": [
+                {"type": "text", "text": "<tool-images>"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}}
+            ]})
+        );
+    }
+
+    /// The body the client `build` makes sends for `messages`.
+    async fn sent_by(
+        build: impl Fn(Endpoint) -> Arc<dyn ChatClient>,
+        messages: &[imperium_api::ChatMessage],
+        slot: Option<u32>,
+    ) -> Value {
+        use axum::routing::post;
+        let seen = Arc::new(Mutex::new(Value::Null));
+        let kept = Arc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                *kept.lock().unwrap() = body;
+                async { ([("content-type", "text/event-stream")], "data: [DONE]\n\n") }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let request = ChatRequest {
+            model: "m",
+            messages,
+            tools: &[],
+            slot,
+            max_tokens: None,
+            effort: None,
+        };
+        build(endpoint(&url))
+            .stream(request, &mut |_: &str| {})
+            .await
+            .unwrap();
+        let body = seen.lock().unwrap().clone();
+        body
+    }
+
+    #[tokio::test]
+    async fn an_openai_compatible_endpoint_is_sent_a_tools_image_after_its_result() {
+        let build = |endpoint| -> Arc<dyn ChatClient> {
+            Arc::new(OpenAiCompatible::new(reqwest::Client::new(), endpoint))
+        };
+        let body = sent_by(build, &image_tool_result(), None).await;
+        assert_image_follows_its_tool_result(&body);
+    }
+
+    #[tokio::test]
+    async fn a_local_llama_cpp_server_is_sent_a_tools_image_after_its_result() {
+        let build = |endpoint| -> Arc<dyn ChatClient> {
+            ChatClients::default()
+                .build("llamacpp", &reqwest::Client::new(), endpoint)
+                .unwrap()
+        };
+        let body = sent_by(build, &image_tool_result(), Some(2)).await;
+        assert_eq!(body["id_slot"], 2);
+        assert_image_follows_its_tool_result(&body);
+    }
+
+    /// Anthropic's endpoint is chosen by its address, so its body is built rather than sent.
+    #[test]
+    fn anthropics_endpoint_is_sent_a_tools_image_after_its_result() {
+        use crate::chat::{ReasoningStyle, request_body};
+        let messages = image_tool_result();
+        let style = ReasoningStyle::for_base_url("https://api.anthropic.com/v1");
+        assert_eq!(style, ReasoningStyle::AnthropicThinking);
+        let body = request_body(
+            ChatRequest {
+                model: "claude",
+                messages: &messages,
+                tools: &[],
+                slot: None,
+                max_tokens: None,
+                effort: Some(imperium_api::Effort::Medium),
+            },
+            style,
+        );
+        assert!(body["thinking"].is_object(), "{body}");
+        assert_image_follows_its_tool_result(&body);
+    }
+
     #[test]
     fn clients_offer_a_tokenizer_only_where_llama_cpp_may_answer() {
         let clients = ChatClients::default();

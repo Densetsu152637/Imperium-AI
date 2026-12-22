@@ -29,6 +29,9 @@ pub(crate) const MAX_TOTAL_BYTES: usize = 96 * 1024;
 /// What the journal's `context_loaded` references for these files start with.
 pub(crate) const REFERENCE_PREFIX: &str = "instructions:";
 
+/// Opens the message holding the images a tool round's calls made (`Agent::take_round_images`).
+pub(crate) const TOOL_IMAGES_OPEN: &str = "<tool-images>";
+
 const INTRO: &str = "Instruction files for directories you opened, outermost first. The nearest \
                      file comes last and takes precedence where they differ.";
 
@@ -144,9 +147,11 @@ pub(crate) fn wrap(blocks: &[String]) -> String {
     format!("{OPEN}\n{INTRO}\n\n{}\n{CLOSE}", blocks.join("\n\n"))
 }
 
-/// Whether `message` is one this module added.
+/// Whether `message` is one the engine added after a tool round and not a turn of the user's:
+/// this module's instruction files, or the images the round's calls made.
 pub(crate) fn is_message(message: &ChatMessage) -> bool {
-    matches!(message, ChatMessage::User { content, .. } if content.starts_with(OPEN))
+    matches!(message, ChatMessage::User { content, .. }
+        if content.starts_with(OPEN) || content.starts_with(TOOL_IMAGES_OPEN))
 }
 
 /// The instruction blocks (path and whole block) inside the wrappers in `content`.

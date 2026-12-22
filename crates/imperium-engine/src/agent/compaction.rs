@@ -12,8 +12,7 @@ impl Agent {
                     + self.messages[covered..]
                         .iter()
                         .map(|message| {
-                            let text = serde_json::to_string(message).unwrap_or_default();
-                            estimate_tokens(&text) + compact::MESSAGE_FORMATTING
+                            crate::runtime::content_tokens(message) + compact::MESSAGE_FORMATTING
                         })
                         .sum::<u64>()
             }

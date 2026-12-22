@@ -100,7 +100,72 @@ pub struct BrowserTabView {
     pub active: bool,
 }
 
-/// Something a call produced that the session reports to its clients.
+/// The most images of one call that reach the model.
+pub const MAX_TOOL_IMAGES: usize = 8;
+/// The longest base64 text of one [`ToolImage`]: about 1.5 MB of image, well under what the
+/// providers take (Anthropic refuses an image over 5 MB).
+pub const MAX_TOOL_IMAGE_CHARS: usize = 2_000_000;
+
+/// An image a call made for the model to look at (a page screenshot). Its size and type are
+/// checked when it is made, so whoever holds one may send it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    name: String,
+    data_url: String,
+}
+
+impl ToolImage {
+    /// The image `base64` of type `media_type` (`image/jpeg`, `image/png` or `image/webp`), called
+    /// `name` where the model is told what it is shown. `name` is the tool's own words, never text
+    /// from outside. Refused when it is empty, too large, not base64 or of another type.
+    pub fn new(name: &str, media_type: &str, base64: &str) -> Result<Self, String> {
+        if !matches!(media_type, "image/jpeg" | "image/png" | "image/webp") {
+            return Err(format!("{media_type} is not an image type models take"));
+        }
+        if base64.is_empty() {
+            return Err("the image is empty".into());
+        }
+        if base64.len() > MAX_TOOL_IMAGE_CHARS {
+            return Err(format!(
+                "the image is too large ({} characters of base64, at most {MAX_TOOL_IMAGE_CHARS})",
+                base64.len()
+            ));
+        }
+        if !base64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            return Err("the image is not base64".into());
+        }
+        Ok(ToolImage {
+            name: name.to_string(),
+            data_url: format!("data:{media_type};base64,{base64}"),
+        })
+    }
+
+    /// What the image is, in the tool's words.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The image as a `data:` URL.
+    pub fn data_url(&self) -> &str {
+        &self.data_url
+    }
+}
+
+impl fmt::Debug for ToolImage {
+    /// Without the image itself: it can show whatever was on a page.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolImage")
+            .field("name", &self.name)
+            .field("chars", &self.data_url.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Something a call produced besides its text: what the session reports to its clients, or an
+/// image for the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ToolEvent {
@@ -135,13 +200,17 @@ pub enum ToolEvent {
         /// The process serving the page, when the session started one.
         command: Option<String>,
     },
+    /// An image for the model that made the call, not for the clients. A model that reads images
+    /// is shown it after the tool results; for any other it is described in the call's result.
+    ModelImage(ToolImage),
 }
 
 /// What a call may use from the session.
 pub struct ToolContext<'a> {
     /// The project folder.
     pub root: &'a Path,
-    /// Reports an event to the session's clients, attributed to the calling agent.
+    /// Reports an event to the session's clients, attributed to the calling agent, or hands over
+    /// an image for the model ([`ToolEvent::ModelImage`]).
     pub emit: &'a (dyn Fn(ToolEvent) + Send + Sync),
     /// Answers a sampling request an outside server (MCP) makes while the call runs, by asking
     /// the user and then the session's model; `None` where there is no one to ask.
@@ -328,6 +397,20 @@ mod tests {
             assert!(!cut.contains("aB3dE5gH7jK9mN1p"), "limit {limit}");
             assert!(!cut.contains("pQ3sT5vW7yZ01234"), "limit {limit}");
         }
+    }
+
+    #[test]
+    fn a_tool_image_is_checked_when_it_is_made() {
+        let image = ToolImage::new("shot", "image/jpeg", "AAAA").unwrap();
+        assert_eq!(image.data_url(), "data:image/jpeg;base64,AAAA");
+        assert_eq!(image.name(), "shot");
+        assert!(!format!("{image:?}").contains("AAAA"));
+        assert!(ToolImage::new("shot", "text/html", "AAAA").is_err());
+        assert!(ToolImage::new("shot", "image/jpeg", "").is_err());
+        assert!(ToolImage::new("shot", "image/jpeg", "AA\"A").is_err());
+        let largest = "A".repeat(MAX_TOOL_IMAGE_CHARS);
+        assert!(ToolImage::new("shot", "image/png", &largest).is_ok());
+        assert!(ToolImage::new("shot", "image/png", &format!("{largest}A")).is_err());
     }
 
     #[test]

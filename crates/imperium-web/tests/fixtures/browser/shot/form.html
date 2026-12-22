@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fixture form</title>
+<style>
+  body { margin: 0; font: 32px sans-serif; background: #fff; color: #000; }
+  body > * { position: absolute; margin: 0; }
+  input, iframe, p { box-sizing: border-box; width: 420px; height: 70px; border: 0; }
+  input, iframe { background: #ffd; }
+  #password { left: 40px; top: 40px; }
+  #card { left: 40px; top: 140px; }
+  #saved { left: 40px; top: 240px; }
+  #split { left: 40px; top: 340px; }
+  #pay { left: 40px; top: 440px; }
+  #name { left: 540px; top: 40px; }
+  #target { right: 60px; bottom: 50px; width: 40px; height: 30px; border: 0; background: #f00; }
+  #count { left: 540px; top: 140px; }
+</style>
+</head>
+<body>
+<!-- Shown as text, as after "show password". -->
+<input id="password" name="password" value="hunter2-secret">
+<input id="card" value="5500 0000 0000 0004">
+<p id="saved">4111 1111 1111 1111</p>
+<p id="split"><span>4012</span> <span>8888</span> <span>8888</span> <span>1881</span></p>
+<iframe id="pay" title="Payment" srcdoc="<body style='background:#ffd'>4000 0000 0000 0002</body>"></iframe>
+<input id="name" value="Ada Lovelace">
+<p id="count">clicks=0</p>
+<button id="target" aria-label="Target"></button>
+<script>
+  let clicks = 0;
+  document.getElementById("target").addEventListener("click", () => {
+    clicks += 1;
+    document.getElementById("count").textContent = "clicks=" + clicks;
+  });
+</script>
+</body>
+</html>

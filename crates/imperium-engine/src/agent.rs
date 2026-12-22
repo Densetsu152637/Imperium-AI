@@ -267,6 +267,9 @@ pub(crate) struct Agent {
     /// The gate of the harness call this agent is running for its Ratio harness, if any: the
     /// call starts through it, and a pending approval registers its withdrawal with it.
     dispatch_gate: Mutex<Option<Arc<crate::ratio::CallGate>>>,
+    /// The images the calls of the running tool round made for this agent's model, which take
+    /// their place after the round's results; `None` outside a round, where nothing would.
+    round_images: Mutex<Option<attachments::RoundImages>>,
     /// What refused the call running now before it ran, for a harness call's outcome.
     refused_by: Mutex<Option<crate::ratio::CallOutcome>>,
     /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
@@ -632,6 +635,7 @@ impl Agent {
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
             dispatch_gate: Mutex::new(None),
+            round_images: Mutex::new(None),
             refused_by: Mutex::new(None),
             budget_stopped: false,
             declined_turn: std::sync::atomic::AtomicBool::new(false),

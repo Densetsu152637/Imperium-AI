@@ -1168,9 +1168,13 @@ impl Agent {
         let Some(started) = self.tool_started(call, name, summary) else {
             return finish(false, WITHDRAWN.into());
         };
-        let emit = |event: ToolEvent| {
-            if let Some(event) = tool_event(event) {
-                self.emit(event);
+        let made = Mutex::new(Vec::new());
+        let emit = |event: ToolEvent| match event {
+            ToolEvent::ModelImage(image) => lock(&made).push(image),
+            event => {
+                if let Some(event) = tool_event(event) {
+                    self.emit(event);
+                }
             }
         };
         let sampler = McpSampler { agent: self };
@@ -1189,6 +1193,8 @@ impl Agent {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),
         };
+        let images = std::mem::take(&mut *lock(&made));
+        let output = self.settle_tool_images(call, output, images).await;
         let output = self.after_tool(name, arguments, ok, output).await;
         self.tool_finished(call, name, ok, output, Some(started))
     }

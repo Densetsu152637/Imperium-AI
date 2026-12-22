@@ -26,7 +26,7 @@ use imperium_protocol::session::SessionEvent;
 
 use crate::ResolvedModel;
 
-pub(crate) use estimate::{message_tokens, prompt_tokens, text_tokens, whole};
+pub(crate) use estimate::{content_tokens, message_tokens, prompt_tokens, text_tokens, whole};
 pub(crate) use holders::{Held, Route, TurnHolders};
 #[cfg(test)]
 use telemetry::generation_speed;

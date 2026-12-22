@@ -23,6 +23,10 @@ use serde_json::Value;
 
 use crate::tabs::one_line;
 
+mod secrets;
+
+pub(crate) use secrets::Hidden;
+
 /// The most characters a tree or a page's text returns.
 pub(crate) const MAX_OUTPUT: usize = 50_000;
 /// The most nodes `browser_find` returns.
@@ -1670,6 +1674,8 @@ pub(crate) struct Page {
     pub url: String,
     pub title: String,
     pub nodes: Vec<Node>,
+    /// What an image of the page may not show.
+    pub hidden: Hidden,
     chunks: Vec<Chunk>,
 }
 
@@ -1717,6 +1723,7 @@ impl Page {
             document,
             url: dom.url.clone(),
             title: dom.title.clone(),
+            hidden: secrets::hidden_nodes(&dom, &tree, &nodes, snapshot),
             nodes,
             chunks: builder.chunks,
         })
