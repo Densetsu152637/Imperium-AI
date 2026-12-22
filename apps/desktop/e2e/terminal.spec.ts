@@ -197,12 +197,11 @@ test("Terminal: typing, correcting and pasting at a prompt wider than the termin
   await expect.poll(() => terminals.inputs.at(-1)).toBe("one\rtwo");
 
   // A shell with bracketed paste on gets the lines in one piece, without a question.
-  await terminals.print("t1", "\u001b[?2004h");
-  await expect
-    .poll(async () => {
-      await paste("one\ntwo");
-      return terminals.inputs.at(-1);
-    })
-    .toBe("\u001b[200~one\rtwo\u001b[201~");
+  // The query behind it is answered once the emulator has read both, so the mode is on by then.
+  const before = terminals.inputs.length;
+  await terminals.print("t1", "\u001b[?2004h\u001b[6n");
+  await expect.poll(() => terminals.inputs.slice(before).join("")).toMatch(/\u001b\[\d+;\d+R/);
+  await paste("one\ntwo");
+  await expect.poll(() => terminals.inputs.at(-1)).toBe("\u001b[200~one\rtwo\u001b[201~");
   await expect(question).toHaveCount(0);
 });
