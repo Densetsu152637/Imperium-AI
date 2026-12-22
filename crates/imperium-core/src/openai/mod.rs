@@ -37,7 +37,7 @@ use self::error::ApiError;
 use crate::{AccessToken, DaemonState};
 
 /// The secret that holds the API token.
-const TOKEN_SECRET: &str = "api.openai-token";
+pub(crate) const TOKEN_SECRET: &str = "api.openai-token";
 /// The user-config keys the server reads.
 const KEY_PREFIX: &str = "api.openai_compatible.";
 /// Where the search for a free port begins when the API is first enabled: above the ports

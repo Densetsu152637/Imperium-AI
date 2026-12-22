@@ -16,6 +16,8 @@ use serde::Serialize;
 
 use crate::state::DaemonState;
 
+mod redaction;
+
 /// Bumped when the JSON document changes shape.
 const DOCUMENT_VERSION: u32 = 1;
 

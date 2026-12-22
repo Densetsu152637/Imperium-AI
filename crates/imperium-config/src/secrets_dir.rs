@@ -212,6 +212,32 @@ impl SecretStore for DirectorySecrets {
         true
     }
 
+    fn stored_names(&self) -> Result<Option<Vec<SecretName>>, SecretError> {
+        let unlisted = |error: std::io::Error| SecretError::Unusable {
+            name: self.dir.display().to_string(),
+            reason: format!("the folder could not be listed ({})", error.kind()),
+        };
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(Vec::new()));
+            }
+            Err(error) => return Err(unlisted(error)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(unlisted)?;
+            // A link or a folder is never read as a secret, and neither is a file whose name no
+            // secret can have.
+            if entry.file_type().map_err(unlisted)?.is_file()
+                && let Some(name) = entry.file_name().to_str().and_then(SecretName::stored)
+            {
+                names.push(name);
+            }
+        }
+        Ok(Some(names))
+    }
+
     fn load_raw(&self, name: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
         self.read(name)
     }
@@ -240,6 +266,23 @@ mod tests {
         }
         let store = DirectorySecrets::new(dir.path());
         (dir, store)
+    }
+
+    #[test]
+    fn it_lists_the_files_a_secret_can_be_read_from() {
+        let (dir, store) = store_with(&[("one", b"1"), ("imperium.cloud", b"2"), ("Not-A", b"3")]);
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        let mut names: Vec<String> = store
+            .stored_names()
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["imperium.cloud", "one"]);
+        let missing = DirectorySecrets::new(dir.path().join("missing"));
+        assert_eq!(missing.stored_names().unwrap(), Some(Vec::new()));
     }
 
     /// Every file under `dir`, with its bytes, for before and after comparisons.
