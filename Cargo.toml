@@ -7,7 +7,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 license = "LicenseRef-MIT-No-AI"
-repository = "https://github.com/Densetsu152637/Imperium-AI"
+repository = "https://github.com/Densetsu152637/Imperium-App"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
