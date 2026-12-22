@@ -439,6 +439,28 @@ for base in experimental main; do
   expect "a direct pull request into $base is not a train" false "$(coverage full "$base" node true)"
   expect "a direct pull request into $base gets no light checks" false "$(coverage light "$base" node true)"
 done
+
+# The protocol check: a pull request into a release train that touches Rust code or the generated
+# types, never a documentation or web change, and not the train's own pull request (full suites).
+protocol() { # protocol <diff base> <base ref> <head ref>
+  DIFF_BASE="$1" BASE_REF="$2" HEAD_REF="$3" bash "$here/detect-train.sh" coverage |
+    sed -n 's/^protocol=//p'
+}
+for path in crates/imperium-core/src/pets.rs Cargo.lock crates/imperium-cli/Cargo.toml \
+  rust-toolchain.toml .cargo/config.toml packages/protocol/src/generated/Accepted.ts \
+  crates/imperium-protocol/schemas/tools/index.json scripts/check-rust.sh; do
+  change "$path" protocol
+  expect "$path runs the protocol check" true "$(protocol "$before" release/0.2.545 node)"
+done
+for path in docs/11-ci-cd.md changelog.d/node.md apps/desktop/src/App.tsx packages/ui/src/index.ts; do
+  change "$path" protocol
+  expect "$path does not run the protocol check" false "$(protocol "$before" release/0.2.545 node)"
+done
+expect "a missing diff runs the protocol check" true "$(protocol "" release/0.2.545 node)"
+expect "an unreadable diff runs the protocol check" true \
+  "$(protocol 0000000000000000000000000000000000000000 release/0.2.545 node)"
+expect "the train's own pull request does not run the light protocol check" false \
+  "$(protocol "" main release/0.2.545)"
 before="$(git rev-parse HEAD)"
 git mv crates/imperium-limits/src/lib.rs docs/old-limits.md
 git commit -qm "move a security path"
@@ -511,6 +533,10 @@ expect "the bundle check re-runs on a base change" true "$(
 full="steps.train.outputs.full == 'true' || "
 expect "ci.yml takes light and full from the branches alone" true \
   "$(wired 'bash scripts/ci/detect-train.sh coverage >> "$GITHUB_OUTPUT"')"
+expect "ci.yml runs the protocol check in compare mode when detect asks" true \
+  "$(wired 'bash scripts/check-rust.sh protocol')"
+expect "ci.yml gives the gate the protocol check's evidence" true \
+  "$(wired 'protocol: ${{ steps.protocol.outputs.passed }}')"
 expect "ci.yml takes only the sensitive-path answer from the base's detector" true \
   "$(wired "grep '^security=' <<< \"\$classified\" >> \"\$GITHUB_OUTPUT\"")"
 expect "a sensitive path does not start the full suites" false "$(wired "steps.train.outputs.security == 'true'")"

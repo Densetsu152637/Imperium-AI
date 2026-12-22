@@ -83,7 +83,7 @@ mod tests {
                 minor: 118
             }
         );
-        assert!(PROTOCOL_VERSION.minor >= crate::session::SCOPE_EJECTED_PROTOCOL.minor);
+        const { assert!(PROTOCOL_VERSION.minor >= crate::session::SCOPE_EJECTED_PROTOCOL.minor) };
     }
 
     /// Reads `source` for the method names (`const NAME: &'static str = "..."` in a `Method`
