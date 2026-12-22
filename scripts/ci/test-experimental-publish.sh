@@ -137,8 +137,8 @@ check "expected jobs: names or keys, top-level jobs only" \
   "$(bash scripts/ci/ci-expected-jobs.sh "$fixtures/workflow.yml" | tr '\n' ';')"
 real="$(bash scripts/ci/ci-expected-jobs.sh | tr '\n' ';')"
 case "$real" in
-  "detect;"*"CI gate;"*) ;;
-  *) check "expected jobs: ci.yml starts with detect and has the gate" "detect;...;CI gate;" "$real" ;;
+  "detect;"*"CI gate\${{"*) ;;
+  *) check "expected jobs: ci.yml starts with detect and has the gate" "detect;...;CI gate\${{..." "$real" ;;
 esac
 
 # --- updater-manifest.sh ----------------------------------------------------------------------

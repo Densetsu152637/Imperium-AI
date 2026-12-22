@@ -65,7 +65,7 @@ ENV HOME=/home/imperium \
 
 LABEL org.opencontainers.image.title="imperium-server" \
       org.opencontainers.image.description="The Imperium daemon as a long-lived server" \
-      org.opencontainers.image.source="https://github.com/Densetsu152637/Imperium-AI" \
+      org.opencontainers.image.source="https://github.com/Densetsu152637/Imperium-App" \
       org.opencontainers.image.licenses="see /opt/imperium/LICENSE"
 
 # The compose file mounts these; a plain `docker run` gets volumes of the same names' shape.
