@@ -531,7 +531,8 @@ mod tests {
             ax("2", "button", number, Some(2), &[]),
         ];
         let hidden = hidden_in(&rows, &tree);
-        assert_eq!(hidden.secrets, BTreeSet::from([2]));
+        // The control, and the two text nodes that draw the number; not the page's title.
+        assert_eq!(hidden.secrets, BTreeSet::from([2, 4, 6]));
         assert!(hidden.generated.is_empty());
     }
 
