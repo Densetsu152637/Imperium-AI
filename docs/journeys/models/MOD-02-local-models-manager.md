@@ -50,3 +50,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: an off, unusable or hidden model row reads in muted text at full opacity, its state in the "off" badge or problem line, so it passes 4.5:1 on light themes (F-05); row actions wrap inside the dialog (F-08).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: F-08 is partly done: row actions wrap inside the dialog, but the footer still offers Close, Apply and Save side by side (open for shell-2).
+- 2026-12-22 #639: with no default model set and local models on, a notice above the table offers the first model that can run, with "Make default" and "Not now"; once answered it is not shown again. A context that was never read shows "unknown". Not yet walked.

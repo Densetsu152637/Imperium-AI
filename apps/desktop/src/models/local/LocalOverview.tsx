@@ -7,7 +7,7 @@
 // shown as off, and nothing downloads, installs or starts (models/localModels.ts). It replaced the
 // Local models panel; the model browser (models/browser) is where models are found.
 
-import { Check, FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Check, FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useRef, useState } from "react";
 import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelUseResult } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
@@ -322,6 +322,7 @@ function ModelTable({
   const [removing, setRemoving] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
   const { marks, toggle } = useModelMarks();
+  const [offerAnswered, setOfferAnswered] = useState(() => defaultOfferAnswered(localStorage));
 
   if (listing.models.length === 0) {
     return (
@@ -421,6 +422,29 @@ function ModelTable({
   };
   return (
     <>
+      {offered && (
+        <Notice
+          tone="info"
+          className="local-offer"
+          action={
+            <div className="local-offer-actions">
+              <button
+                className="small"
+                disabled={!client}
+                onClick={() => {
+                  use(offered);
+                  answerOffer();
+                }}
+              >
+                Make default
+              </button>
+              <IconButton size="sm" icon={X} label="Not now" onClick={answerOffer} />
+            </div>
+          }
+        >
+          No default model is set. Use {offered.alias ?? offered.id} for new sessions?
+        </Notice>
+      )}
       <table className="table compact local-model-table" role="table">
         <thead role="rowgroup">
           <tr role="row">

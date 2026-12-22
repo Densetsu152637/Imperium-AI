@@ -72,6 +72,10 @@ and Settings → Models, where model folders are added
 the running daemon at once; the configuration layers kept for later model-settings saves are
 read again, so such a save never brings an old value back.
 
+While local models are on and no default model is set, the Local models page offers the first
+model that can run, with *Make default* and *Not now*; an answered offer is not made again. A
+context length that was never read is listed as unknown.
+
 | Method | CLI | Does |
 | --- | --- | --- |
 | `models.add_folder` `{path}` | `imperium models folders add <path>` | Adds an absolute folder to `models.folders` (once), scans at once (starting the local runtime if it was not running), returns `models.local` |
