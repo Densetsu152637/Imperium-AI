@@ -1,4 +1,5 @@
 use super::*;
+use crate::scope_eject::hidden;
 use crate::session::Reply;
 
 /// How a request for approval ended without the call being allowed, or that it was allowed.
@@ -1387,17 +1388,21 @@ impl Agent {
     }
 
     /// What a frame that asks before a call asks about, and the question: the summary the
-    /// session's own question has, and for a file change the change itself.
+    /// session's own question has, and for a file change the change itself. A character that
+    /// could hide or reorder the question is written as an escape.
     fn frame_question(&self, name: &str, arguments: &str) -> (Target, String) {
         const WHO: &str = "(the harness's frame asks before it runs)";
         // A tool outside the file tools and commands is shown with all it was given.
         let Ok(invocation) = Invocation::parse(name, arguments) else {
-            let question = rule_question(&format!("{name} {WHO}"), arguments);
+            let summary = format!("{} {WHO}", escaped(name, hidden));
+            let question = rule_question(&summary, &escaped_json(arguments));
             return (Target::Other, question);
         };
-        let summary = format!("{} {WHO}", invocation.summary());
+        // A command keeps its line breaks and tabs.
+        let summary = escaped(&invocation.summary(), hidden);
+        let summary = format!("{summary} {WHO}");
         let question = match file_change(&invocation) {
-            Some(change) => rule_question(&summary, &change.to_string()),
+            Some(change) => rule_question(&summary, &escaped_json(&change.to_string())),
             None => summary,
         };
         (self.target_of(&invocation), question)
@@ -2381,8 +2386,8 @@ pub(super) fn rule_question(summary: &str, arguments: &str) -> String {
 }
 
 /// What a file tool's call changes, from the parsed call: the content it writes, or the text it
-/// replaces. `None` for a call that changes no file. As JSON, so it stays on one line and a
-/// control character in it reaches no terminal.
+/// replaces. `None` for a call that changes no file. JSON keeps it on one line, but escapes only
+/// the control characters below U+0020: show it through [`escaped_json`].
 fn file_change(invocation: &Invocation) -> Option<serde_json::Value> {
     match invocation {
         Invocation::WriteFile { content, .. } => Some(json!({ "content": content })),
@@ -2398,6 +2403,28 @@ fn file_change(invocation: &Invocation) -> Option<serde_json::Value> {
         })),
         _ => None,
     }
+}
+
+/// `text` with each character that `unsafe_to_show` names written as `\uXXXX` (two of them for one
+/// above U+FFFF), so a terminal or an app shows the character instead of obeying it.
+fn escaped(text: &str, unsafe_to_show: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unsafe_to_show(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The text of a JSON value with every control character and every character that hides or
+/// reorders text escaped. JSON on one line stays valid and keeps its meaning.
+fn escaped_json(text: &str) -> String {
+    escaped(text, |c| c.is_control() || hidden(c))
 }
 
 /// What a call a hook rewrote starts its result with.

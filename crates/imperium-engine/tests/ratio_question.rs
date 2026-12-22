@@ -355,6 +355,48 @@ async fn a_frames_question_shows_another_tools_arguments() {
     assert_eq!(change_shown(request), json!({"goal": "tidy the shelf"}));
 }
 
+/// Characters that a terminal obeys, or that hide or reorder text, are escaped wherever the call
+/// puts them: in the content, the replaced text, the path, the command and another tool's
+/// arguments. The change that is shown still says what the call does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frames_question_escapes_what_could_alter_its_display() {
+    // DEL, the one-character CSI, a right-to-left override, an isolate, a zero-width space and a
+    // tag character, which JSON writes as two escapes.
+    const SNEAKY: &str = "a\u{7F}b\u{9B}2Kc\u{202E}d\u{2066}e\u{200B}f\u{E0041}g";
+    const SHOWN: &str = r"a\u007fb\u009b2Kc\u202ed\u2066e\u200bf\udb40\udc41g";
+    let calls = vec![
+        ("write_file", json!({"path": "a.txt", "content": SNEAKY})),
+        (
+            "edit_file",
+            json!({"path": "b\u{202E}.txt", "old_string": SNEAKY, "new_string": "after"}),
+        ),
+        ("update_plan", json!({"goal": SNEAKY})),
+        // No control character: `cmd` refuses a command with one before anything is asked.
+        ("run_command", json!({"command": "echo b\u{202E}c"})),
+    ];
+    let frame =
+        r#"permissions: { ask: ["write_file", "edit_file", "update_plan", "run_command"] }"#;
+    let seen = run(calls, Some(frame), no()).await;
+    let [write, edit, plan, command] = seen.asked.as_slice() else {
+        panic!("{seen:?}");
+    };
+    for request in &seen.asked {
+        let raw = |c: char| c.is_control() || (!c.is_ascii() && SNEAKY.contains(c));
+        assert!(!request.summary.contains(raw), "{request:?}");
+    }
+    for request in [write, edit, plan] {
+        assert!(request.summary.contains(SHOWN), "{request:?}");
+    }
+    assert_eq!(change_shown(write), json!({"content": SNEAKY}));
+    assert!(edit.summary.contains(r"b\u202e.txt"), "{edit:?}");
+    assert_eq!(
+        change_shown(edit),
+        json!({"old_string": SNEAKY, "new_string": "after", "replace_all": false})
+    );
+    assert_eq!(change_shown(plan), json!({"goal": SNEAKY}));
+    assert!(command.summary.contains(r"echo b\u202ec"), "{command:?}");
+}
+
 /// The request offers this call or no, and no rule to save. An answer it did not offer allows the
 /// call that was shown and nothing after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
