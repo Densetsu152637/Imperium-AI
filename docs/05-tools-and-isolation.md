@@ -720,6 +720,8 @@ dropped oldest first); each keeps the last 1 MiB of output and says how much was
 it. Its processes are killed when the session is stopped, archived, or deleted, when its handle
 is dropped, and when the daemon shuts down (which waits up to 5 s for the kills).
 
+A foreground command in a remote runtime keeps its process id in a file in the runtime's temporary folder (`$TMPDIR`, else `/tmp`) while it runs, so that the daemon can stop it there. Where that file cannot be made the command still runs, but the daemon cannot stop it there and says so.
+
 **In a remote runtime** the runtime's client (`docker exec`, `wsl.exe`, `ssh`) runs here as a
 capped local child, its output fills the same buffer, and `command_output`, completion notices and
 the limits above are unchanged. The command is started in the background of a shell as `sh -c
@@ -1374,6 +1376,8 @@ line. With no matching rule, the mode and the tool's default decide, or, for a c
 tool from the list the model is given, from the next call on. A call to it is still refused by
 the rule.
 
+The agent's own tools (subagents, sessions, memory, skills, plugins, `run_script`, `tool_search` and `call_tool`) are judged by the same rules when each call runs, whoever makes it: the model, a Ratio program or a script. An ask rule's question shows the call's arguments. In plan mode the ones that change something are refused when an ask rule names them, as every tool that would ask; the ones that read, wait or keep the agent's notes ask.
+
 **The repository's rules.** A project's `.imperium/config.toml` (with `config.local.toml`) and its
 `.claude/settings.json` add their `ask` and `deny` lists to every session of the environment from
 the first call (an older `rules` entry there adds its ask and deny rules too). Their `allow`
@@ -1909,8 +1913,8 @@ scope** of the harness frame that makes the call.
 3. **The frame's mode, rules and folders** (`imperium_policy::scope`). A frame only narrows: its
    deny rules refuse, its ask rules ask every time, a frame in plan mode refuses what is not a
    read, and a frame confined to folders refuses a file tool's path outside them and every
-   command (no folder confines a command). Its allow rules and a wider mode count for nothing; a
-   frame in the session's own mode adds nothing to the session's decision. These checks read
+   command (no folder confines a command). Its allow rules and a wider mode count for nothing;
+   the session's own mode is not part of a frame, so a change of it during a turn decides the next call; a frame's mode is the limit its program set, and it adds nothing to a call that is judged at once while it allows all that the session's mode allows. A frame with a mode of its own refuses the tools that run other tools whatever the session's mode is, since their calls come later and do not pass through the frame; `call_tool` counts as the call it stands for. These checks read
    only a file tool's path and a command line. Any other tool (`run_script`, `spawn_agent` and
    the other agent tools, MCP, browser and web tools) has no target a frame can check, and what
    it does in turn (a script's calls, a subagent's, an MCP server's) never passes through the
@@ -1938,6 +1942,10 @@ scope** of the harness frame that makes the call.
    floor says so), capped turns, ask rules, allows and the mode, `tool.before` hooks, approval
    and events, then the tool in the session's isolation tier. A headless run's command is
    refused while no throwaway sandbox is available, as a model's is.
+
+A Ratio profile's session built-ins are matched by the names `ratio_approval` (`session.request_approval`), `session_checkpoint`, `session_branch` and `session_rewind_files`. By default a checkpoint runs, a branch and an approval ask, and a rewind asks every time whatever the rules and the mode say; so does `declassify`. In an unattended session what would ask is refused. An approval answers the profile's question and nothing else: a call the safety floor covers, a tool that always asks and a request only you may answer still ask. A turn's profile may ask three such questions, and a request you refused is refused again for the rest of the turn. A question from a Ratio frame that is stricter than the session shows what a question outside Ratio shows (the command or the path), and for a file change the whole change. It is asked for every call; the answer covers that call only.
+
+With `ratio.secrets.enabled = true`, a command that names a path of `ratio.secret_paths` asks every time in every mode, and is refused in an unattended session. The line is taken apart as the rest of the floor does it. Every word counts as a path, also after `=`, `@`, `:`, `,`, a redirection or a short option; a glob counts when it could match, and so does a word only the shell can expand (`$X`, a substitution, a brace list). It is best effort: a program that opens such a file without the line naming it is not seen. A pattern without `/` names a file in any folder, `~/` is your home folder, and any other is relative to the session's folders.
 
 A model's calls a harness dispatches (`tools.dispatch`, `tools.dispatch_all`) pass the same
 checks. In a frame whose tool set is the session's own, a tool outside it (one the profile
@@ -2094,7 +2102,7 @@ web or tool text, and whenever it cannot tell) and, as tagged data:
   any `prompt.submit` hook has rewritten it, so a command's template or a hook's addition is
   part of it (a steering message is recorded the same way); what a turn's message carries besides it (session state, ambiguity hints,
   the context manifest, recalled memories, attachment text, instruction files met while
-  exploring, compaction summaries, the steering wrapper) is never part of it. Only this block
+  exploring, compaction summaries, the steering wrapper) is never part of it. The text of a review wake is never recorded: other people wrote it, and the record outlives the wake's permission limit. What the user sends while the wake runs is recorded. Only this block
   establishes what the user wants. A sub-agent's calls are judged against the same requests, and
   its own brief (written by the agent that spawned it) is a separate `<agent-task>` block that
   the prompt says never shows the user's intent. A session nobody attends (a schedule, a project
@@ -2317,9 +2325,9 @@ a link or junction that another process creates in between (a classifier-approve
 `git clone` of a repository with symbolic links, a script) can still redirect a checked write;
 every direct way to create one is stopped, but text screening cannot close that gap. A word
 that merely mentions a secret file (`git commit -m "ignore .env"`)
-asks, on the safe side. The classifier model is not checked for being abliterated or uncensored
-(roadmap node AUTO-NOABLIT): that check does not exist yet, so `permissions.auto.model` should
-name a model with its refusals intact.
+asks, on the safe side. A model whose refusals were removed never decides auto-mode permissions. Imperium reads its file name, repository, GGUF metadata (names, tags, source and base-model keys) and, for a Hub model, its card tags; words such as abliterated, uncensored, heretic, unfiltered, no refusal or refusal removed flag it. A flagged classifier, configured or picked by routing, is passed over for the next eligible model, and when none is left every call asks you. A model that nothing marks is not proven to refuse.
+
+To let a flagged model decide anyway, name it in `permissions.auto.flagged_model`, which only you can set, and say yes to the warning the session shows. The yes covers that model for that run of the session and is written to its journal. The setting alone changes nothing, unattended sessions are never asked, and on a daemon in server mode nobody can say yes. A flagged model still works as a session's agent; the session says so once.
 
 ### Auto-merge: the desktop app alone (implemented)
 
@@ -2987,7 +2995,7 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     the file. A folder already labelled and closed is only read, itself, so an entry added later
     to a file inside it is not noticed until the folder is set again. While the folders are being
     labelled (after a move of the working folders, say), no worker starts. When the labelling
-    cannot start at all, code mode is unavailable until the daemon restarts.
+    cannot start at all, code mode is unavailable until the daemon restarts. When the labelling panics, code mode is unavailable until the same folders are labelled by a later call, or until a restarted daemon labels them.
   - **Residual: a file moved in keeps its old descriptor.** A file *moved* (renamed) into a
     labelled folder from elsewhere on the same volume keeps the security descriptor it had: no
     label, and the access list of where it came from. The worker can read it only if that old

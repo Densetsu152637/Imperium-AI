@@ -1304,9 +1304,13 @@ turn. The desktop shows it in the session's *Context and outputs* section
   When a compaction had to leave the reloaded reference out twice in a row, the turn ends and
   says that the rules do not fit this context.
 
-  **In a Ratio turn** none of this runs: a turn's own conversations are append-only
-  (`context.safe_point` answers `compacted: false`), so a turn that fills the window ends with
-  the model's error and keeps the user's message. Between turns the same compaction applies to a
+  **In a Ratio turn** the stored conversation is never compacted, because the program's marks and
+  rollbacks count its messages (`context.safe_point` answers `compacted: false`). Instead, a
+  `model.chat` whose conversation does not fit the model's window sends a summary of the older
+  messages in their place, with the user's requests, the file paths and the app's notices word for
+  word. The summary is a model call of the same model, counts against the same budgets, and is
+  reused until the window is full again. A request that cannot be made to fit is sent as it is,
+  and the model's own error ends the call. Between turns the same compaction applies to a
   Ratio session on a model switch, on `compact` and with `auto_compact`.
 - **What compaction never touches:** the system prompt (the policy index and role instructions,
   project instruction files such as `AGENTS.md`, eager skills, memory and web rules) is always
@@ -1560,6 +1564,7 @@ outside the session's folders or one a permission rule guards is reported and no
   point, and the root's after its turn. A turn run by a Ratio profile is cancelled instead, with its
   parallel branches and its subagents that run a profile, and is not continued on resume. A turn that
   waits for a local model's slot leaves the queue.
+- **Archiving or deleting a session** ends everything that waits for it: a scheduled run and an auto-fix wake fail with the reason, a question to a knowledge agent is cancelled, and open approval cards are taken back. A foreground command is ended as well, also in a remote runtime. Stopping a session gives up a tool call that came over the MCP bridge, and ends its foreground command in the same way. A background command that starts just after a stop is ended at once.
 - **Queue:** queued messages do not start while the session is stopped, and messages sent
   meanwhile (to an idle root too) join the queue. Steering a stopped session takes effect on
   resume.
@@ -2064,12 +2069,13 @@ model's own call id.
   (`RatioHost::stop_session`), but nothing calls it yet: `session.control stop` does not reach
   a harness's calls. A cancelled or timed-out dispatch keeps the results already appended.
 - **Session facts.** `session.info` answers the session id, its folders, the model, the turn's
-  index and `agents.max_steps` (0, no cap, reaches a harness as the largest count, 4294967295, so `model.loop(max_steps: ...)` and a `steps >= max_steps` test never stop it at step 0), and `session.plan` the agent's latest plan. Ratio gives a host
+  index, the session's permission mode at that time within the frame's own limit (`meta.permissions().mode` is the frame's limit alone, `full` when the program set none) and `agents.max_steps` (0, no cap, reaches a harness as the largest count, 4294967295, so `model.loop(max_steps: ...)` and a `steps >= max_steps` test never stop it at step 0), and `session.plan` the agent's latest plan. Ratio gives a host
   no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
   names as text, `effort` is none, and `context.pending` reports nothing pending (steering that
   arrives while the model writes its last reply joins at the next turn's first safe point).
   `model.resolve` says what a model of the session is (its id, window, whether it reasons and whether
   it runs on this machine) without loading it, with `location` as text and no tier.
+- **A plain No.** After a plain No, no other call of that turn starts, even one the session's mode would run without asking. Parallel calls a Ratio profile still has queued are dropped, and a running `run_script` program ends at its next call. A No with a comment lets the turn go on.
 - **Not yet.** The typed tool built-ins (`tools.read_file`, `tools.run_command` and the rest)
   answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
   by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it

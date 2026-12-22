@@ -375,7 +375,7 @@ before it downloads:
   (checked again for each asset just before it is fetched, whatever planned the install), and
   an installed release is always a plain `b<digits>` build (it names a folder; see *Release tags* below). Every asset is checked
   against the SHA-256 `digest` GitHub publishes for it; an asset without one, or with a
-  different hash, is refused and nothing is replaced.
+  different hash, is refused and nothing is replaced. GitHub limits requests made without an account per network address. When it refuses the machine-wide llama.cpp install, try again in an hour, or from another network.
 - **Release tags.** llama.cpp has named its releases in two ways, and Imperium reads both.
   Build tags (`b12900`) carry the binaries. Stable releases are now semantic versions
   (`v1.2.0`, optionally with a pre-release such as `-rc.1`), and a semver release carries no
