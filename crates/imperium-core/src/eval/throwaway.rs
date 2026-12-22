@@ -21,7 +21,7 @@ use imperium_protocol::methods::{
 use imperium_sandbox::{
     Backend, Bubblewrap, CopyOptions, CopyReport, DISK_POLL_INTERVAL, DiskLimit, DiskWatcher,
     EnvSpec, FinishOptions, Finished, HostPaths, Manifest, PrepareOptions, Prepared, Probe, Run,
-    RunRoot, build_environment, default_path_dirs, folder_size, sweep,
+    RunRoot, Seatbelt, build_environment, default_path_dirs, folder_size, sweep,
 };
 use imperium_tools::Throwaway;
 
@@ -37,14 +37,18 @@ const MIB: u64 = 1 << 20;
 const NONE_ASKED: &str = "the run asked for no sandbox (--sandbox none)";
 
 /// The backend this machine has for throwaway runs, or why there is none. A bubblewrap found
-/// inside `untrusted` (the caller's workspace) is never run.
+/// inside `untrusted` (the caller's workspace) is never run; macOS's `sandbox-exec` has one fixed,
+/// protected path.
 pub(crate) fn backend(untrusted: Option<&Path>) -> Result<(Arc<dyn Backend>, RunRoot), String> {
     let Some(root) = RunRoot::default_path().map(RunRoot::new) else {
         return Err("no cache folder to keep run folders in".into());
     };
+    if cfg!(target_os = "macos") {
+        return Ok((Arc::new(Seatbelt::discover(root.clone())), root));
+    }
     if !cfg!(target_os = "linux") {
         return Err(format!(
-            "no throwaway sandbox backend on {} yet (bubblewrap runs on Linux only)",
+            "no throwaway sandbox backend on {} yet (bubblewrap runs on Linux, Seatbelt on macOS)",
             std::env::consts::OS
         ));
     }
@@ -503,6 +507,19 @@ mod tests {
                 .filter(|entry| entry.path().is_dir())
                 .count()
         })
+    }
+
+    /// Each system's own backend is chosen, and none where there is none.
+    #[test]
+    fn the_backend_is_the_systems_own() {
+        let name = backend(None).map(|(backend, _)| backend.name());
+        if cfg!(target_os = "macos") {
+            assert_eq!(name.as_deref(), Ok("seatbelt"));
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(name.as_deref(), Ok("bwrap"));
+        } else {
+            assert!(name.is_err());
+        }
     }
 
     /// Fail closed: no backend, or one whose probe fails, makes no tier (the session's commands

@@ -1,4 +1,4 @@
-//! What every OS backend takes and gives. This crate has no backend of its own yet.
+//! What every OS backend takes and gives.
 
 use std::{ffi::OsString, fmt, path::PathBuf, process::Command};
 

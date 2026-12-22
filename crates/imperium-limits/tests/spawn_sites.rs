@@ -103,6 +103,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-sandbox/src/backend.rs", 1, BUILDS),
     ("crates/imperium-sandbox/src/exec.rs", 2, BUILDS),
     ("crates/imperium-sandbox/src/linux.rs", 2, BUILDS),
+    ("crates/imperium-sandbox/src/macos.rs", 1, BUILDS),
     (
         "crates/imperium-script-worker/src/bin/confinement_probe.rs",
         1,
