@@ -531,6 +531,13 @@ async fn a_landlock_command_in_a_unit_is_confined_and_capped() {
         .await;
     let result = match result {
         Ok(result) => result,
+        // A host with the user's session sockets on it, whose kernel's Landlock cannot keep a
+        // command from them, refuses the command before it runs: the fail-closed outcome.
+        Err(error) if error.to_string().contains("session sockets") => {
+            assert!(!dir.path().join("inside").exists(), "{error}");
+            eprintln!("refused, as it must be on this kernel: {error}");
+            return;
+        }
         Err(error) => {
             assert!(!landlock_required(), "Landlock is required here: {error}");
             eprintln!("skipped: {error}");

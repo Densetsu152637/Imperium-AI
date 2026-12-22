@@ -2369,7 +2369,8 @@ and close and checks none holds one). Opening the pseudo terminal with close-on-
 would need replacing `portable-pty`'s spawn; it is not done.
 
 The OS sandbox tier hides the device: bubblewrap mounts a fresh `/dev` (`--dev /dev`, with a
-devpts of its own), so the host's `/dev/pts/<n>` is not there, and the
+devpts of its own) and starts the command in a new session (`--new-session`, no controlling
+terminal; the Landlock backend does not open `/dev/tty` either), so the host's `/dev/pts/<n>` is not there, and the
 Seatbelt profile refuses reading, writing and `ioctl` on every `/dev/tty...` but `/dev/tty`
 itself (the command's own controlling terminal), every `/dev/pty...` and `/dev/ptmx`, after every
 allow (`/dev/null`, `/dev/zero` and `/dev/urandom` stay). A test opens a terminal, runs a
@@ -2434,7 +2435,8 @@ commands in bubblewrap, which needs namespaces and mounts that Docker's default 
 AppArmor profiles refuse. With `os_backend = "landlock"` the command's own process restricts
 itself, just before it runs its program, with no namespace and no mount. The ruleset is an
 allow-list: read and execute in `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/opt` and `/proc`;
-read, write and `ioctl` of device files in `/dev`; from `HOME` only `.gitconfig` and
+read, write and `ioctl` of only the harmless device nodes (`/dev/null`, `zero`, `full`, `random`,
+`urandom`, `tty`), not the rest of `/dev`; from `HOME` only `.gitconfig` and
 `.ssh/known_hosts`, read only (so `~/.ssh/id_*`, `~/.config/gh/hosts.yml` and
 `~/.git-credentials` cannot be read, and nothing can be written in `HOME`); read and write in the
 session's folders and writable grants (read only in a read-only mount and for read-only grants);
@@ -2452,17 +2454,29 @@ grant, or one of the system folders above, that contains something the daemon hi
 workspace of `~` that holds the daemon's data folder, a passphrase file under `/etc`) refuses the
 command, where bubblewrap would mask the path. Unlike bubblewrap's masks, the ruleset leaves
 `~/.config/gh` unreadable whatever `github.session_gh` says, since nothing in `HOME` but the two
-files is allowed.
+files is allowed. For the same reason this backend cannot keep a session folder's own `.imperium`,
+`.claude`, `.claude-plugin` and `.mcp.json` read-only, as bubblewrap (for those that exist) and
+Seatbelt (existing or not) do; that gap is known and tracked. The Seatbelt rule covers those names
+at any depth, so a command on macOS cannot write a nested one either (an `npm install` of a package
+that ships a `.claude` folder fails there).
 
-What the backend mediates depends on the kernel, and the ruleset asks for all of it, best effort.
-File rights are enforced from Linux 5.13 (ABI 1), truncation from 6.2 (ABI 3), device `ioctl`
-from 6.10 (ABI 5). TCP `connect` and `bind` are denied with `isolation.network = false` from 6.7
+What the backend mediates depends on the kernel. The ruleset handles exactly the rights the
+kernel has, and only a ruleset the kernel enforces whole counts as confinement: a partly enforced
+one is refused, never used. Truncation (Linux 6.2, ABI 3) is required, so a kernel older than
+6.2 refuses commands; device `ioctl` is mediated from 6.10 (ABI 5). TCP `connect` and `bind` are denied with `isolation.network = false` from 6.7
 (ABI 4), a hard requirement for that setting. From 6.12 (ABI 6) signals to, and abstract Unix
 sockets of, processes outside the command's domain are scoped. Connecting to a pathname Unix
 socket is checked only from ABI 9 (a kernel newer than 6.12): there it needs a rule, and only the
 session's folders and the per-command folder have one; on older kernels a command **can** connect
 to `/run/imperium/daemon.sock` even though it cannot read the folder, and the token that every
-connection needs, which lives in files the ruleset hides, is the protection. UDP is never covered.
+connection needs, which lives in files the ruleset hides, is the protection. Where the user's
+session sockets exist on the host (the runtime folder with the session bus, the systemd user
+manager, the keyring and agents; `SSH_AUTH_SOCK`; `~/.gnupg/S.gpg-agent`; an X11 socket or a
+display), the backend needs ABI 9 and 6 so that it can deny them, and an older kernel **refuses**
+the command (the bubblewrap backend hides the socket files and folders, but with the network on it
+shares the host's network namespace, so abstract sockets such as X11's stay reachable). The variables that name the desktop
+session (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
+`XDG_RUNTIME_DIR` and the like) are removed from every OS-tier command. UDP is never covered.
 A kernel without Landlock (or without the ABI `isolation.network = false` needs) **fails
 closed**: the command is not run, and the message names the two choices, a host with Landlock or
 `isolation.tier = "policy"` set knowingly, which gives agents' commands every secret. On macOS
@@ -2538,6 +2552,14 @@ The masks are applied after every folder and grant mount, so a writable grant ar
 folder (or a workspace inside it, the default) neither reopens them nor loses its own files; only
 paths that exist when a command starts are masked, and each is also masked under its resolved
 name. The daemon registers them when it starts (`imperium_tools::hide_from_os_sandbox`).
+
+One exception keeps a session's own files usable. The attachments and saved tool results sit in
+hidden folders (`<data>/attachments`, `<data>/sessions`), and each session is granted its own
+folder there read-only. In the OS and container tiers that folder is brought back after the masks,
+read-only, while every other session's files and the transcripts stay hidden. Only a read-only
+grant on a folder directly inside one of these two is reopened
+(`imperium_tools::reopen_read_grants_under`), including one you configure yourself; no grant
+reopens credentials or TLS keys.
 
 Whether a writable grant around the data folder can reopen a hidden file differs by OS:
 
