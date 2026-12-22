@@ -689,6 +689,7 @@ async fn measure_model(
         priority: Priority::Background,
         prompt_tokens: Some(reserve),
         uncapped: false,
+        extra_reply: 0,
     };
     let acquiring = supervisor.acquire_with(id, &caller, request);
     tokio::pin!(acquiring);

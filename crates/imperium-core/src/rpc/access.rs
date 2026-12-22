@@ -46,13 +46,14 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
 ];
 
 /// The permission changes that are off until the user turns them on (the read-only command set,
-/// redirect targets, `accept_edits` commands): `user_only` settings, so `config.set` of one from
-/// anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
+/// redirect targets, `accept_edits` commands, a classifier without refusals): `user_only` settings,
+/// so `config.set` of one from anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
 /// refused with `USER_ONLY_SETTING` (`-32013`), before the older widening gate looks at it.
 pub(super) const OPT_IN_SETTINGS: &[&str] = &[
     "permissions.read_only_commands",
     "permissions.check_redirect_targets",
     "permissions.accept_edits_commands",
+    "permissions.auto.flagged_model",
 ];
 
 /// Whether `key` is one of [`OPT_IN_SETTINGS`].

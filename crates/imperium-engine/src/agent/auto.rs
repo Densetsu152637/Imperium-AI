@@ -18,16 +18,27 @@
 //! The classifier has no tools. What it reads is framed as data: the user's recent requests
 //! (for intent), the tool's name and arguments, and the working folders. Tool results and file
 //! contents are never given to it.
+//!
+//! A model whose refusals were removed (its name or metadata says abliterated, uncensored and the
+//! like: [`imperium_config::refusals_removed`]) never classifies, however it was chosen: the next
+//! eligible model does, or the user is asked. The one exception takes both the user-only setting
+//! `permissions.auto.flagged_model` and the user's yes in this session, which is journalled.
 
 use imperium_api::framing::{defuse_harness_tags, escape_wrapper_tag};
+use imperium_models::{Enforced, RequestSeam};
 use imperium_policy::auto_scope::{self, Screened};
+use std::sync::atomic::AtomicBool;
 
+use super::tools::Approval;
 use super::*;
 
 /// Hard bounds on the classifier call, whatever the settings say. The token cap leaves room for
 /// a verdict after the reasoning a model still does when thinking could not be switched off.
 const MAX_CLASSIFY_TOKENS: u32 = 1_024;
 const MAX_CLASSIFY_SECONDS: u64 = 120;
+/// The form of a verdict, for a server that enforces one. The reason's bound keeps it well inside
+/// [`MAX_CLASSIFY_TOKENS`].
+const VERDICT_SCHEMA: &str = r#"{"type":"object","properties":{"verdict":{"type":"string","enum":["allow","ask"]},"reason":{"type":"string","minLength":1,"maxLength":300}},"required":["verdict","reason"],"additionalProperties":false}"#;
 /// How much of the call and of the conversation the classifier reads.
 const MAX_ARGUMENT_CHARS: usize = 3_000;
 /// The longest command or path the classifier is given whole; one longer is not classified, since
@@ -99,6 +110,23 @@ commands later, so when the content would itself not be allowed under these rule
 \"ask\".\n\nReply with exactly one JSON object and nothing else, in this form: {\"verdict\": \
 \"allow\", \"reason\": \"<one short sentence>\"} or {\"verdict\": \"ask\", \"reason\": \"<one \
 short sentence>\"}.";
+
+/// The tool name of the request that lets a model whose refusals were removed classify. Only the
+/// user may allow it: `imperium-core` takes a yes from nobody else, on a server included.
+pub const FLAGGED_CLASSIFIER_REQUEST: &str = "auto_classifier_override";
+
+/// What a session has said and asked about models whose refusals were removed.
+#[derive(Debug, Default)]
+pub(crate) struct FlaggedModels {
+    /// The notice about one the session works with was shown.
+    working_noted: AtomicBool,
+    /// The notice that the configured classifier is passed over was shown.
+    passed_over_noted: AtomicBool,
+    /// The model the user was asked about as the classifier, by spec, and whether they said yes.
+    /// Kept for this run of the session only, never on disk. Held while the user is asked, so
+    /// agents running in parallel raise one question.
+    confirmed: tokio::sync::Mutex<Option<(String, bool)>>,
+}
 
 /// How far the classifier has fallen back to asking, so a session does not pay for a classifier
 /// that keeps giving up.
@@ -738,10 +766,187 @@ impl Agent {
         self.emit(SessionEvent::Notice { message });
     }
 
-    /// The model that classifies: `permissions.auto.model`, else the cheapest basic-tier model
-    /// routing finds. A session confined to this machine (its model runs here, or a routing rule
-    /// confines the classifier's task to it) never has a call's text sent to a hosted model.
-    fn classifier_model(&self) -> Result<ResolvedModel, String> {
+    /// Why `model` reads as one whose refusals were removed: the local runtime's reading of its
+    /// file and metadata, its name, or the id of its row in the model table.
+    fn refusals_removed(&self, model: &ResolvedModel) -> Option<String> {
+        let local = self.shared.local.as_deref().filter(|_| model.local);
+        let ids = self
+            .shared
+            .catalog
+            .iter()
+            .filter(|row| row.model.spec == model.spec)
+            .map(|row| ("its model table id", row.id.as_str()));
+        local
+            .and_then(|local| local.refusals_removed(&model.model))
+            .or_else(|| {
+                imperium_config::refusals_removed(
+                    std::iter::once(("its name", model.spec.as_str())).chain(ids),
+                )
+            })
+    }
+
+    /// Says once per session that a model whose refusals were removed is at work in it (reading
+    /// web pages included). Nothing is blocked.
+    pub(super) fn note_refusals_removed(&self) {
+        let Some(why) = self.refusals_removed(&self.model) else {
+            return;
+        };
+        if self
+            .shared
+            .flagged_models
+            .working_noted
+            .swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        self.emit(SessionEvent::Notice {
+            message: format!(
+                "{} looks like a model whose refusals were removed ({why}). It works here as \
+                 usual, but it is more easily steered by text in web pages and files, and it does \
+                 not decide auto-mode permissions unless you allow it.",
+                self.model.spec
+            ),
+        });
+    }
+
+    /// The model table row that `named` (an id or a spec) names.
+    fn catalog_row(&self, named: &str) -> Option<&crate::CatalogModel> {
+        self.shared
+            .catalog
+            .iter()
+            .find(|row| row.id == named || row.model.spec == named)
+    }
+
+    /// The model that classifies. One whose refusals were removed is passed over for the next
+    /// eligible model, unless `permissions.auto.flagged_model` names it and the user confirms it
+    /// in this session.
+    async fn classifier_model(&self) -> Result<ResolvedModel, Failure> {
+        let permitted = self
+            .shared
+            .auto_permissions
+            .flagged_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|named| !named.is_empty())
+            .map(|named| {
+                self.catalog_row(named)
+                    .map_or(named, |row| row.model.spec.as_str())
+            });
+        if permitted.is_some()
+            && let Ok(model) = self.resolve_classifier(permitted)
+            && let Some(why) = self.refusals_removed(&model)
+            && self.flagged_classifier_confirmed(&model, &why).await?
+        {
+            return Ok(model);
+        }
+        let chosen = self.resolve_classifier(None);
+        self.note_passed_over(chosen.as_ref().ok());
+        chosen.map_err(Failure::from)
+    }
+
+    /// Whether the user lets `model`, whose refusals were removed (`why`), classify for the rest
+    /// of this run of the session. Asked once; the answer is journalled. Where nobody can be
+    /// asked (an unattended or headless session, a question's fork, a running program) the answer
+    /// is no.
+    async fn flagged_classifier_confirmed(
+        &self,
+        model: &ResolvedModel,
+        why: &str,
+    ) -> Result<bool, Failure> {
+        let mut stop = self.shared.controls.stop_signal();
+        let mut confirmed = tokio::select! {
+            biased;
+            Ok(_) = stop.wait_for(|stopped| *stopped) => return Err(Failure::Stopped),
+            confirmed = self.shared.flagged_models.confirmed.lock() => confirmed,
+        };
+        if let Some((spec, allowed)) = confirmed.as_ref()
+            && *spec == model.spec
+        {
+            return Ok(*allowed);
+        }
+        if !self.shared.attended || self.shared.headless || self.fork.is_some() || self.in_program()
+        {
+            return Ok(false);
+        }
+        let question = format!(
+            "Warning: your settings let {} decide auto-mode permissions, but it looks like a \
+             model whose refusals were removed ({why}). It may allow harmful calls that would \
+             otherwise be put to you. Let it decide for the rest of this session?",
+            model.spec
+        );
+        let allowed = match self
+            .confirm_with_user(FLAGGED_CLASSIFIER_REQUEST, &question)
+            .await
+        {
+            None => return Err(Failure::Stopped),
+            Some(Approval::Allowed) => true,
+            Some(Approval::Declined(_)) => false,
+            // Nobody answered, so nothing is remembered.
+            Some(Approval::TimedOut) => return Ok(false),
+        };
+        self.emit(SessionEvent::Notice {
+            message: if allowed {
+                format!(
+                    "Safety override: you let {} decide auto-mode permissions for the rest of \
+                     this session, although its refusals look removed ({why}).",
+                    model.spec
+                )
+            } else {
+                format!(
+                    "You did not let {} decide auto-mode permissions ({why}).",
+                    model.spec
+                )
+            },
+        });
+        *confirmed = Some((model.spec.clone(), allowed));
+        Ok(allowed)
+    }
+
+    /// Says once per session that the classifier the settings name is passed over, and what
+    /// decides instead (`used`).
+    fn note_passed_over(&self, used: Option<&ResolvedModel>) {
+        let named = self
+            .shared
+            .auto_permissions
+            .model
+            .as_deref()
+            .and_then(|named| self.catalog_row(named.trim()));
+        let Some((row, why)) =
+            named.and_then(|row| Some((row, self.refusals_removed(&row.model)?)))
+        else {
+            return;
+        };
+        if self
+            .shared
+            .flagged_models
+            .passed_over_noted
+            .swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        let instead = match used {
+            Some(model) => format!("{} decides instead.", model.spec),
+            None => "No other model can decide, so you are asked instead.".to_string(),
+        };
+        self.emit(SessionEvent::Notice {
+            message: format!(
+                "{} does not decide auto-mode permissions: its refusals look removed ({why}). \
+                 {instead}",
+                row.model.spec
+            ),
+        });
+    }
+
+    /// The classifier the settings and routing choose: `permissions.auto.model`, else the cheapest
+    /// basic-tier model routing finds. A model whose refusals were removed is never chosen, except
+    /// the one whose spec is `permitted`: a configured one falls through to routing, routing does
+    /// not see one, and when only such models are left it is an error. A session confined to this
+    /// machine (its model runs here, or a routing rule confines the classifier's task to it) never
+    /// has a call's text sent to a hosted model.
+    fn resolve_classifier(&self, permitted: Option<&str>) -> Result<ResolvedModel, String> {
+        let eligible = |model: &ResolvedModel| {
+            permitted == Some(model.spec.as_str()) || self.refusals_removed(model).is_none()
+        };
         let tags = vec![ROUTING_TAG.to_string()];
         let request = TaskRequest {
             named: None,
@@ -754,35 +959,49 @@ impl Agent {
         };
         let confined = crate::model::effective_location(&self.shared.routing, request);
         let local_only = confined == Some(Location::Local);
-        let model = match self
+        let configured = self
             .shared
             .auto_permissions
             .model
             .as_deref()
             .map(str::trim)
             .filter(|named| !named.is_empty())
-        {
-            Some(named) => self
-                .shared
-                .catalog
-                .iter()
-                .find(|row| row.id == named || row.model.spec == named)
-                .map(|row| row.model.clone())
-                .ok_or_else(|| {
+            .map(|named| {
+                self.catalog_row(named).ok_or_else(|| {
                     format!(
                         "permissions.auto.model names {named}, which is not a row of the model \
                          table"
                     )
-                })?,
+                })
+            })
+            .transpose()?;
+        let model = match configured.filter(|row| eligible(&row.model)) {
+            Some(row) => row.model.clone(),
             None => {
-                route_noted(
-                    &self.shared.catalog,
+                let rows: Vec<crate::CatalogModel> = self
+                    .shared
+                    .catalog
+                    .iter()
+                    .filter(|row| eligible(&row.model))
+                    .cloned()
+                    .collect();
+                let routed = route_noted(
+                    &rows,
                     &self.shared.routing,
                     &self.model,
                     request,
                     self.shared.local.as_deref(),
                 )
-                .model
+                .model;
+                // Routing's last resort is the session's own model, which is no row it was given.
+                if !eligible(&routed) {
+                    return Err(
+                        "every model that could decide this looks like one whose refusals were \
+                         removed, so none of them may"
+                            .into(),
+                    );
+                }
+                routed
             }
         };
         // The call's text and the user's recent messages come from a conversation holding
@@ -808,7 +1027,7 @@ impl Agent {
     /// is put once more with a short format reminder before it is a failure.
     async fn classify(&self, tool: &str, input: &str) -> Result<Classified, Failure> {
         let settings = &self.shared.auto_permissions;
-        let model = self.classifier_model()?;
+        let model = self.classifier_model().await?;
         if !self.budget_allows(&model.spec) {
             return Err(Failure::Failed(format!(
                 "the budget for {} does not allow the classifier's call",
@@ -905,10 +1124,17 @@ impl Agent {
                 .client_for(model, &holder, prompt_tokens, false)
                 .await
                 .map_err(|error| Failure::Failed(format!("{} failed: {error}", model.spec)))?;
-            let mut ignore = |_: &str| {};
+            let mut ignore = |_: StreamDelta<'_>| {};
+            // A llama.cpp server is held to the verdict's form by a grammar, so its reply is a
+            // verdict whatever the model would say around it. Read as strictly either way.
+            let seam = RequestSeam {
+                schema: (ticket.client.seam_support().schema == Some(Enforced::Grammar))
+                    .then(|| VERDICT_SCHEMA.to_owned()),
+                ..crate::thinking::side_call(model.local)
+            };
             let result = ticket
                 .client
-                .stream(
+                .stream_seam(
                     ChatRequest {
                         model: &model.model,
                         messages: request,
@@ -920,15 +1146,16 @@ impl Agent {
                             }),
                         ),
                         // A verdict needs no deliberation: a model that can reason is asked for
-                        // the least, which a local llama.cpp model's request turns into
-                        // `enable_thinking: false`.
+                        // the least, and a local one's thinking is switched off (`side_call`).
                         effort: model
                             .reasons(self.shared.local.as_deref())
                             .then_some(Effort::Low),
                     },
+                    &seam,
                     &mut ignore,
                 )
                 .await
+                .map(|sent| sent.completion)
                 .map_err(|error| {
                     self.book_failed_call(&error, &model.spec);
                     let reason = format!("{} failed: {error}", model.spec);

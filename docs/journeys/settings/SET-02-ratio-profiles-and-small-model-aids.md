@@ -18,7 +18,7 @@ Effects to confirm
 
 - `ratio.enabled` off: the New session profile picker is inert (PRF-01 step 6).
 - `harness.select` is edited by the special "Default profile" row (PRF-01 step 4), not a plain field.
-- `harness.dereference`, `harness.state`, `harness.hints`, `harness.clarify`, `harness.tool_loading`, `harness.task_scope` (each auto, on or off): with "on" the session shows the aid (rewritten message, state block, clarifying question, tool-search, scoped context); with "off" it never does; "auto" depends on the model size.
+- `harness.dereference`, `harness.state`, `harness.hints`, `harness.clarify`, `harness.tool_loading`, `harness.workflow_core`, `harness.task_scope` (each auto, on or off): with "on" the session shows the aid (rewritten message, state block, clarifying question, tool-search, a manifest that requires only core rules, scoped context); with "off" it never does; "auto" depends on the model; for `harness.tool_loading` and `harness.workflow_core`, the default "auto" shows them for a model on this machine with a context of at most 65,536 tokens.
 - Numeric limits (`*_tokens`, `*_chars`, `*_timeout_s`, `*_mib`, `clear_after_turns`): change and observe in the Context drawer (SES-10) that regions grow or shrink accordingly.
 - `harness.result_spill`, `harness.clear_stale_results`, `harness.parallel_reads`, `harness.adaptive_effort`: confirm via the tool log (large results saved to a file, stale results cleared first, read-only calls run in parallel, effort lowered on easy turns).
 - `harness.code_mode` On or Auto with the `imperium-script` worker missing: the row description ends with the reason ("Not available: ..."). New sessions use a change at once, without a restart.
@@ -39,6 +39,7 @@ Settings in this journey
 | `harness.clarify_below` | Ask below confidence | number (decimal) | Confidence (0 to 1) below which the root agent asks with request_clarification instead of guessing. | user only |
 | `harness.adaptive_effort` | Adaptive reasoning effort | toggle | Think at low effort on a model call that follows a tool result that worked, and at the session's effort on the first call of a turn and after a failure. Off sends the session's effort on every call. | user only |
 | `harness.tool_loading` | Reach tools on demand | select | auto, on, off | user only |
+| `harness.workflow_core` | Short core of rules | select | auto, on, off | user only |
 | `harness.task_scope` | Scope context to the task | select | auto, on, off | user only |
 | `harness.task_scope_summary_tokens` | Scope summary size (tokens) | number | Most tokens the summary that replaces a finished task's tool results may take. | user only |
 | `harness.task_scope_min_tokens` | Smallest scope to eject (tokens) | number | A finished task whose tool results are smaller than this stays in the conversation: a summary would save little. | user only |

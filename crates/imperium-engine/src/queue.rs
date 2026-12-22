@@ -432,6 +432,10 @@ A message sent while you were working on this turn. Take it into account and car
 
 const STEERING_OPEN: &str = "<steering>";
 
+/// What a steering message is followed by when subagents stopped for it: the engine's own words,
+/// a part of their own in the message.
+pub(crate) const STOPPED_STATUS: &str = "The subagents you were running stopped for this message:";
+
 /// Whether `message` is a report about a finished background command
 /// (`<background-notice>`), added by the harness and not a turn of the user's.
 pub(crate) fn is_background_notice(message: &imperium_api::ChatMessage) -> bool {

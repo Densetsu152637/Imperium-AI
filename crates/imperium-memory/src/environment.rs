@@ -87,8 +87,9 @@ impl EnvironmentMemory {
         body: &str,
     ) -> Result<bool, MemoryError> {
         Self::check(name, description, kind, body)?;
-        let section = section_text(name, description, kind, body);
-        self.write_section(name, &section)
+        self.write_section(name, |existing| {
+            section_text(name, description, &kept_kind(existing, name, kind), body)
+        })
     }
 
     /// Whether the entry would fit: [`check`](Self::check), and the file with the entry added or
@@ -103,7 +104,8 @@ impl EnvironmentMemory {
     ) -> Result<(), MemoryError> {
         Self::check(name, description, kind, body)?;
         let existing = std::fs::read_to_string(self.file()).unwrap_or_default();
-        let section = section_text(name, description, kind, body);
+        let kind = kept_kind(&existing, name, kind);
+        let section = section_text(name, description, &kind, body);
         let (updated, _) = upsert_section(&existing, name, &section);
         within_cap(&updated)
     }
@@ -145,10 +147,14 @@ impl EnvironmentMemory {
         Ok(())
     }
 
-    fn write_section(&self, name: &str, section: &str) -> Result<bool, MemoryError> {
+    fn write_section(
+        &self,
+        name: &str,
+        section: impl FnOnce(&str) -> String,
+    ) -> Result<bool, MemoryError> {
         let mut replaced = false;
         self.update(|existing| {
-            let (updated, was_replaced) = upsert_section(existing, name, section);
+            let (updated, was_replaced) = upsert_section(existing, name, &section(existing));
             replaced = was_replaced;
             within_cap(&updated)?;
             Ok(Some(updated))
@@ -284,10 +290,12 @@ fn edited_text(text: &str, name: &str, old: &str, new: &str) -> Result<String, M
     if let Some(reason) = looks_secret(body) {
         return Err(MemoryError::LooksSecret(reason));
     }
-    let rebuilt = if section.description.is_empty() {
+    let rebuilt = if section.description.is_empty() && !section.private {
         format!("## {name}\n\n{body}\n")
     } else {
-        section_text(name, &section.description, &section.kind, body)
+        let private = if section.private { PRIVATE } else { "" };
+        let kind = format!("{}{private}", section.kind);
+        section_text(name, &section.description, &kind, body)
     };
     let (updated, _) = upsert_section(text, name, &rebuilt);
     within_cap(&updated)?;
@@ -354,6 +362,9 @@ pub struct Section {
     pub description: String,
     pub kind: String,
     pub body: String,
+    /// The user marked it `, private` after its type (`_description (project, private)_`): see
+    /// [`Entry::private`](crate::Entry::private).
+    pub private: bool,
 }
 
 /// The `## ` sections of `text` in order; text before the first one is not a section.
@@ -368,15 +379,23 @@ pub fn sections(text: &str) -> Vec<Section> {
                 Some((description, kind)) => (description, kind, &rest[1..]),
                 None => (String::new(), String::new(), &rest[..]),
             };
+            let (kind, private) = match kind.strip_suffix(PRIVATE) {
+                Some(kind) => (kind.to_string(), true),
+                None => (kind, false),
+            };
             Some(Section {
                 name,
                 description,
                 kind,
+                private,
                 body: body.join("\n").trim().to_string(),
             })
         })
         .collect()
 }
+
+/// What follows the type of a section the user keeps private.
+const PRIVATE: &str = ", private";
 
 /// `_description (type)_` as (description, type).
 fn meta_line(line: &str) -> Option<(String, String)> {
@@ -389,7 +408,24 @@ fn meta_line(line: &str) -> Option<(String, String)> {
 /// The sections of `text` best matching `query`, best first, as entries of the
 /// [`Scope::Environment`](crate::Scope::Environment) scope, for `memory_search`.
 pub fn search(text: &str, query: &str, limit: usize) -> Vec<crate::Entry> {
-    let entries: Vec<crate::Entry> = sections(text)
+    let entries = entries(text);
+    let mut scored: Vec<(f64, crate::Entry)> = crate::score(&entries, query)
+        .into_iter()
+        .zip(entries)
+        .filter(|(score, _)| *score > 0.0)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+/// The sections of `text` as entries of the [`Scope::Environment`](crate::Scope::Environment)
+/// scope, in order.
+pub fn entries(text: &str) -> Vec<crate::Entry> {
+    sections(text)
         .into_iter()
         .map(|section| crate::Entry {
             name: section.name,
@@ -403,20 +439,18 @@ pub fn search(text: &str, query: &str, limit: usize) -> Vec<crate::Entry> {
             created: String::new(),
             source: FILE_NAME.into(),
             body: section.body,
+            private: section.private,
             path: PathBuf::new(),
         })
-        .collect();
-    let mut scored: Vec<(f64, crate::Entry)> = crate::score(&entries, query)
-        .into_iter()
-        .zip(entries)
-        .filter(|(score, _)| *score > 0.0)
-        .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, entry)| entry)
         .collect()
+}
+
+/// `kind` for the section `name`, still marked private when the one it replaces was.
+fn kept_kind(existing: &str, name: &str, kind: &str) -> String {
+    let private = sections(existing)
+        .iter()
+        .any(|section| section.name == name && section.private);
+    format!("{kind}{}", if private { PRIVATE } else { "" })
 }
 
 pub(crate) fn section_text(name: &str, description: &str, kind: &str, body: &str) -> String {
@@ -552,9 +586,16 @@ fn newest(text: &str, cap: usize) -> String {
 }
 
 /// `Memory.md` as put into instructions: at most [`MAX_CONTEXT_CHARS`], keeping the newest
-/// sections, and unable to close the [`BLOCK_TAG`] block it is shown in.
+/// sections, without the private ones, and unable to close the [`BLOCK_TAG`] block it is shown in.
 pub fn for_context(text: &str) -> String {
-    neutralise(&newest(text, MAX_CONTEXT_CHARS))
+    if !sections(text).iter().any(|section| section.private) {
+        return neutralise(&newest(text, MAX_CONTEXT_CHARS));
+    }
+    let shown: String = units(text)
+        .into_iter()
+        .filter(|unit| !sections(unit).iter().any(|section| section.private))
+        .collect();
+    neutralise(&newest(&shown, MAX_CONTEXT_CHARS))
 }
 
 /// `Memory.md` as `memory_read` returns it: at most [`MAX_READ_CHARS`], newest sections kept.
@@ -682,6 +723,41 @@ mod tests {
         let text = memory.read();
         assert!(text.contains("## uses-pnpm"));
         assert!(text.contains("Use pnpm."));
+    }
+
+    #[test]
+    fn a_private_section_stays_private_and_out_of_the_instructions() {
+        let (_dir, memory) = memory();
+        memory
+            .remember("uses-pnpm", "Package manager", "project", "Use pnpm.")
+            .unwrap();
+        memory
+            .remember("door", "The door", "project", "It is 0000.")
+            .unwrap();
+        let marked = memory
+            .read()
+            .replace("_The door (project)_", "_The door (project, private)_");
+        std::fs::write(memory.file(), marked).unwrap();
+        let door = |text: &str| {
+            sections(text)
+                .into_iter()
+                .find(|section| section.name == "door")
+                .unwrap()
+        };
+        assert!(door(&memory.read()).private);
+        assert_eq!(door(&memory.read()).kind, "project");
+        // Neither an edit nor a replacement by an agent takes the mark off.
+        memory.edit("door", "0000", "1111").unwrap();
+        assert!(door(&memory.read()).private);
+        memory
+            .remember("door", "The door", "project", "It is 2222.")
+            .unwrap();
+        assert!(door(&memory.read()).private);
+        let shown = for_context(&memory.read());
+        assert!(shown.contains("Use pnpm."), "{shown}");
+        assert!(!shown.contains("2222"), "{shown}");
+        assert!(!shown.contains("door"), "{shown}");
+        assert!(search(&memory.read(), "door", 5)[0].private);
     }
 
     #[test]

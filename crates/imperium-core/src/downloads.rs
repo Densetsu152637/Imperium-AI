@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
 
 use crate::DaemonState;
+use crate::hub_tags::{self, CardTags};
 
 /// Progress notifications are sent at most this often per job, plus one as each file ends.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -49,7 +50,8 @@ const MAX_LAYOUTS: usize = 2000;
 pub struct Downloads {
     jobs: Mutex<Vec<Entry>>,
     next_id: AtomicU64,
-    /// Serialises reads and writes of the manifest.
+    /// Serialises reads and writes of the manifest, and writes of the card tags' record
+    /// ([`hub_tags`]).
     manifest: Mutex<()>,
     /// The layouts read from Hub headers ([`LAYOUTS`]), loaded on first use.
     layouts: Mutex<Option<std::collections::BTreeMap<String, Layout>>>,
@@ -496,7 +498,29 @@ pub(crate) async fn start(
     Ok(job)
 }
 
-/// Downloads a job's files, reporting progress, then rescans the model folders.
+/// Reads the card tags of `repo` from the Hub and records what they say, for the models
+/// downloaded from it. Tags that cannot be read are recorded as such; an error is a record that
+/// could not be written.
+async fn note_card_tags(state: &DaemonState, hub: &Hub, repo: &str) -> Result<(), String> {
+    let reading = match hub.tags(repo).await {
+        Ok(tags) => {
+            hub_refusals_removed(repo, &tags).map_or(CardTags::Clear, CardTags::RefusalsRemoved)
+        }
+        Err(error) => {
+            tracing::warn!(%repo, %error, "could not read the repository's card tags");
+            CardTags::Unread(error.to_string())
+        }
+    };
+    let _held = state
+        .downloads()
+        .manifest
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    hub_tags::remember(state.data_dir(), repo, reading)
+}
+
+/// Records the repository's card tags, downloads a job's files, reporting progress, then rescans
+/// the model folders. Nothing is downloaded when the tags cannot be recorded.
 async fn run(
     state: Arc<DaemonState>,
     hub: Hub,
@@ -507,28 +531,31 @@ async fn run(
     let downloads = state.downloads();
     let dir = std::path::PathBuf::from(&job.dir);
     let mut last_sent: Option<Instant> = None;
-    let outcome = hub
-        .download(&job.repo, &job.revision, &files, &dir, |progress| {
-            let send = progress.file_done == progress.file_total
-                || last_sent.is_none_or(|sent| sent.elapsed() >= PROGRESS_INTERVAL);
-            // Called for every chunk, so the job is only copied when it is sent.
-            let updated = downloads.update(&job.job_id, |entry| {
-                let job = &mut entry.job;
-                if job.file.as_deref() != Some(progress.file) {
-                    job.file = Some(progress.file.to_string());
-                }
-                job.file_done_bytes = progress.file_done;
-                job.file_total_bytes = progress.file_total;
-                job.done_bytes = progress.done;
-                job.total_bytes = progress.total;
-                send.then(|| job.clone())
-            });
-            if let Some(updated) = updated.flatten() {
-                last_sent = Some(Instant::now());
-                state.announce(MODEL_DOWNLOAD_PROGRESS, updated);
+    let noted = note_card_tags(&state, &hub, &job.repo).await;
+    let downloading = hub.download(&job.repo, &job.revision, &files, &dir, |progress| {
+        let send = progress.file_done == progress.file_total
+            || last_sent.is_none_or(|sent| sent.elapsed() >= PROGRESS_INTERVAL);
+        // Called for every chunk, so the job is only copied when it is sent.
+        let updated = downloads.update(&job.job_id, |entry| {
+            let job = &mut entry.job;
+            if job.file.as_deref() != Some(progress.file) {
+                job.file = Some(progress.file.to_string());
             }
-        })
-        .await;
+            job.file_done_bytes = progress.file_done;
+            job.file_total_bytes = progress.file_total;
+            job.done_bytes = progress.done;
+            job.total_bytes = progress.total;
+            send.then(|| job.clone())
+        });
+        if let Some(updated) = updated.flatten() {
+            last_sent = Some(Instant::now());
+            state.announce(MODEL_DOWNLOAD_PROGRESS, updated);
+        }
+    });
+    let outcome = match noted {
+        Ok(()) => downloading.await.map_err(|error| error.to_string()),
+        Err(error) => Err(error),
+    };
     let (state_name, message) = match outcome {
         Ok(_) => {
             tracing::info!(repo = %job.repo, variant = %job.variant, ?weights, "model downloaded");
@@ -553,7 +580,7 @@ async fn run(
         }
         Err(error) => {
             tracing::warn!(repo = %job.repo, %error, "model download failed");
-            ("failed", Some(error.to_string()))
+            ("failed", Some(error))
         }
     };
     let ended = downloads.update(&job.job_id, |entry| {
@@ -715,8 +742,18 @@ pub(crate) async fn search(
     })
 }
 
+/// Why a Hub repository reads as a model whose refusals were removed: its name or a card tag says
+/// so.
+fn hub_refusals_removed(repo: &str, tags: &[String]) -> Option<String> {
+    imperium_config::refusals_removed(
+        std::iter::once(("the repository name", repo))
+            .chain(tags.iter().map(|tag| ("a card tag", tag.as_str()))),
+    )
+}
+
 fn summary_row(found: imperium_local::hf::ModelSummary) -> HfModelSummary {
     HfModelSummary {
+        refusals_removed: hub_refusals_removed(&found.repo, &found.tags),
         repo: found.repo,
         author: found.author,
         downloads: found.downloads,
@@ -773,6 +810,8 @@ pub(crate) async fn recommend(
     let budget = download_budget(&state).await?;
     let hub = state.hub();
     let mut skipped = Vec::new();
+    // What the search says of each repository, for the ones that get recommended.
+    let mut flagged = std::collections::HashMap::new();
     let mut wanted: Vec<Ranked> =
         imperium_local::suggest::candidates_for(&settings.models.suggestions, need, None)
             .into_iter()
@@ -808,6 +847,11 @@ pub(crate) async fn recommend(
     };
     match hub.search(&search).await {
         Ok(found) => {
+            for model in &found {
+                if let Some(why) = hub_refusals_removed(&model.repo, &model.tags) {
+                    flagged.insert(model.repo.to_ascii_lowercase(), why);
+                }
+            }
             for model in found {
                 if wanted.len() >= RECOMMEND_LISTINGS {
                     break;
@@ -898,6 +942,15 @@ pub(crate) async fn recommend(
         recommendations: picks
             .into_iter()
             .map(|pick| ModelRecommendation {
+                refusals_removed: flagged
+                    .get(&pick.repo.to_ascii_lowercase())
+                    .cloned()
+                    .or_else(|| {
+                        imperium_config::refusals_removed([
+                            ("the repository name", pick.repo.as_str()),
+                            ("the file name", pick.model_id.as_str()),
+                        ])
+                    }),
                 runtime: pick.weights.runtime().into(),
                 repo: pick.repo,
                 variant: pick.variant,
@@ -1250,6 +1303,34 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn a_hub_model_is_flagged_by_its_repository_name_or_a_card_tag() {
+        let row = |repo: &str, tags: &[&str]| {
+            summary_row(imperium_local::hf::ModelSummary {
+                repo: repo.into(),
+                author: "acme".into(),
+                downloads: 0,
+                likes: 0,
+                gated: false,
+                updated: None,
+                task: None,
+                tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+                parameters: None,
+                chat: true,
+            })
+            .refusals_removed
+        };
+        assert_eq!(
+            row("acme/Qwen3.5-9B-Uncensored-GGUF", &["gguf"]).as_deref(),
+            Some("the repository name says \"uncensored\"")
+        );
+        assert_eq!(
+            row("acme/Qwen3.5-9B-GGUF", &["gguf", "Abliterated"]).as_deref(),
+            Some("a card tag says \"abliterated\"")
+        );
+        assert_eq!(row("acme/Qwen3.5-9B-GGUF", &["gguf"]), None);
+    }
 
     #[test]
     fn variants_carry_the_overhead_terms_a_client_recomputes() {

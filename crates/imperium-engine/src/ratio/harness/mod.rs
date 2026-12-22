@@ -144,6 +144,8 @@ pub(crate) struct AgentSide {
     pub(crate) holder: String,
     pub(crate) priority: Priority,
     pub(crate) emit: Arc<dyn Fn(SessionEvent) + Send + Sync>,
+    /// The agent's effort (its own or the session's), for a local call whose program sets none.
+    pub(crate) effort: crate::ratio::EffortNow,
     /// The models the program's alias ids resolve to (through the session's model table), by
     /// id. An id not in it stays at the run's own endpoint.
     pub(crate) alias_models: BTreeMap<String, crate::ResolvedModel>,
@@ -193,6 +195,16 @@ pub(crate) struct AgentSide {
     pub(crate) safe_points: Option<Arc<dyn super::SafePoints>>,
     /// Whether the session's subagents are answered from recordings (`--subagent-replay`).
     pub(crate) recorded_subagents: bool,
+    /// The session's memory, for `memory.*`.
+    pub(crate) memory: Option<crate::SessionMemory>,
+    /// The user's secret paths while `ratio.secrets.enabled`.
+    pub(crate) secrecy: Option<Arc<imperium_policy::permissions::Secrecy>>,
+    /// The session's checkpoints, for its root agent's harness.
+    pub(crate) checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+    /// The harness aids' state, as JSON.
+    pub(crate) aid_state: String,
+    /// The messages waiting for the agent's later turns.
+    pub(crate) queued: Option<Arc<crate::queue::Inbox>>,
 }
 
 /// A harness subagent's budget for one turn: its own carve, and the frame of its run.

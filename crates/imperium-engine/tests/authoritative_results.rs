@@ -601,7 +601,8 @@ async fn approvals_treat_marked_and_unmarked_results_alike() {
         ..Case::default()
     })
     .await;
-    assert_eq!((asked, runs), (1, 2));
+    // A provider's tool has no allowance for the session: an old client's answer covers one call.
+    assert_eq!((asked, runs), (2, 2));
 
     let (results, asked, runs) = same_with_and_without_the_mark(Case {
         ask: true,

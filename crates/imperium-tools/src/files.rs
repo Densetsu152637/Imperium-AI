@@ -1,8 +1,10 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use tokio::io::AsyncReadExt;
 
 use crate::edit_match::replace_matches;
+use crate::edit_result::{MAX_DIFF_BYTES, changed_lines, changed_regions};
 use crate::file_locks::{self, FileGuard, hooks};
 use crate::{ToolError, Workspace, remote_files};
 
@@ -368,18 +370,37 @@ pub(crate) async fn write_file(
         return Ok(format!("wrote {} bytes to {shown}", content.len()));
     }
     let (full, _lock) = lock_target(workspace, path).await?;
+    let existed = tokio::fs::try_exists(&full).await.unwrap_or(false);
     if let Some(parent) = full.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
     }
     let mut file = open_checked(workspace, path, &full, true).await?;
+    let mut changed = None;
+    // The size first: a large old file is not read only to be found too large to compare.
+    let comparable = file
+        .metadata()
+        .await
+        .is_ok_and(|meta| meta.len() <= MAX_DIFF_BYTES as u64);
+    if existed && comparable {
+        let mut old = Vec::new();
+        file.read_to_end(&mut old)
+            .await
+            .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
+        changed = changed_lines(&old, content);
+    }
     replace_contents(&mut file, content.as_bytes(), path).await?;
-    Ok(format!(
+    let mut out = format!(
         "wrote {} bytes to {}",
         content.len(),
         workspace.display(&full)
-    ))
+    );
+    if let Some(changed) = changed {
+        let lines = if changed == 1 { "line" } else { "lines" };
+        out.push_str(&format!(" ({changed} {lines} changed)"));
+    }
+    Ok(out)
 }
 
 pub(crate) async fn edit_file(
@@ -394,9 +415,9 @@ pub(crate) async fn edit_file(
     }
     if workspace.runtime().is_some() {
         let text = remote_files::read_text(workspace, path).await?;
-        let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
+        let (replaced, places) = replace_matches(&text, old, new, path, replace_all)?;
         let shown = remote_files::write(workspace, path, replaced.as_bytes()).await?;
-        return Ok(edited(&shown, count, replace_all));
+        return Ok(edited(&shown, &replaced, &places, replace_all));
     }
     let (full, _lock) = lock_target(workspace, path).await?;
     let mut file = open_checked(workspace, path, &full, false).await?;
@@ -406,18 +427,36 @@ pub(crate) async fn edit_file(
         .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| ToolError::Invalid(format!("{path} is not UTF-8 text")))?;
-    let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
+    let (replaced, places) = replace_matches(&text, old, new, path, replace_all)?;
     replace_contents(&mut file, replaced.as_bytes(), path).await?;
-    Ok(edited(&workspace.display(&full), count, replace_all))
+    let shown = workspace.display(&full);
+    Ok(edited(&shown, &replaced, &places, replace_all))
 }
 
-/// The result line of an edit: a replace-all edit says how many places it changed.
-fn edited(shown: &str, count: usize, replace_all: bool) -> String {
-    if replace_all {
-        format!("edited {shown} ({count} replacements)")
-    } else {
-        format!("edited {shown}")
+/// What a result of `edit_file` or `write_file` says without anything read from the file: the
+/// line naming it (with the replacement count), and no count of changed lines. For a caller
+/// that may write the file but not read it. Any other result comes back unchanged.
+pub fn without_content(result: &str) -> &str {
+    if !(result.starts_with("edited ") || result.starts_with("wrote ")) {
+        return result;
     }
+    let first = result.split('\n').next().unwrap_or(result);
+    match first.rsplit_once(" (") {
+        Some((head, count)) if first.starts_with("wrote ") && count.ends_with(" changed)") => head,
+        _ => first,
+    }
+}
+
+/// The result of an edit: the line naming the file (a replace-all edit says how many places it
+/// changed), then the changed regions as `read_file` shows them.
+fn edited(shown: &str, text: &str, places: &[Range<usize>], replace_all: bool) -> String {
+    let mut out = if replace_all {
+        format!("edited {shown} ({} replacements)\n", places.len())
+    } else {
+        format!("edited {shown}\n")
+    };
+    out.push_str(&changed_regions(text, places));
+    out
 }
 
 /// A sorted folder listing as one page of at most [`MAX_LIST_ENTRIES`] entries from `offset`

@@ -32,11 +32,12 @@
 //! labelled.
 
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     ptr,
     sync::{
-        Mutex, PoisonError,
+        Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -69,8 +70,63 @@ pub enum Labelled {
     Set,
 }
 
-/// The outcome of every [`apply`] so far: `None` before the first.
-static STATUS: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+/// What every labelling call so far came to.
+#[derive(Debug)]
+struct Outcomes {
+    /// `None` before the first [`apply`]; the first failure stays.
+    result: Option<Result<(), String>>,
+    /// The folders whose labelling panicked, with the reason, until an [`apply`] finishes them.
+    interrupted: BTreeMap<PathBuf, String>,
+}
+
+impl Outcomes {
+    const fn new() -> Self {
+        Self {
+            result: None,
+            interrupted: BTreeMap::new(),
+        }
+    }
+
+    fn succeeded(&mut self, folders: &[PathBuf]) {
+        for folder in folders {
+            self.interrupted.remove(folder);
+        }
+        // A failure stays recorded: the folder it names is still unlabelled.
+        if !matches!(self.result, Some(Err(_))) {
+            self.result = Some(Ok(()));
+        }
+    }
+
+    fn failed(&mut self, reason: String) {
+        if !matches!(self.result, Some(Err(_))) {
+            self.result = Some(Err(reason));
+        }
+    }
+
+    fn interrupted(&mut self, folders: &[PathBuf], reason: &str) {
+        for folder in folders {
+            self.interrupted.insert(folder.clone(), reason.to_owned());
+        }
+    }
+
+    fn status(&self) -> Result<(), String> {
+        if let Some(Err(reason)) = &self.result {
+            return Err(reason.clone());
+        }
+        if let Some((folder, reason)) = self.interrupted.first_key_value() {
+            return Err(format!(
+                "labelling {} did not finish: {reason}",
+                folder.display()
+            ));
+        }
+        self.result
+            .clone()
+            .unwrap_or_else(|| Err("the daemon has not labelled its folders yet".to_owned()))
+    }
+}
+
+/// The outcome of every labelling call in this process.
+static STATUS: Mutex<Outcomes> = Mutex::new(Outcomes::new());
 
 /// How many labelling calls are under way ([`begin`]).
 static PENDING: AtomicUsize = AtomicUsize::new(0);
@@ -99,10 +155,7 @@ pub fn status() -> Result<(), String> {
     if PENDING.load(Ordering::SeqCst) != 0 {
         return Err("the daemon is labelling its folders".to_owned());
     }
-    match &*STATUS.lock().unwrap_or_else(PoisonError::into_inner) {
-        None => Err("the daemon has not labelled its folders yet".to_owned()),
-        Some(result) => result.clone(),
-    }
+    outcomes().status()
 }
 
 /// Labels each folder (made first if it does not exist) and records the outcome for
@@ -115,7 +168,10 @@ pub fn apply(folders: &[PathBuf]) -> Result<Vec<(PathBuf, Labelled)>, String> {
             .map(|folder| label_folder(folder, &closing).map(|done| (folder.clone(), done)))
             .collect::<Result<Vec<_>, String>>()
     });
-    record(result.as_ref().map(|_| ()).map_err(Clone::clone));
+    match &result {
+        Ok(_) => outcomes().succeeded(folders),
+        Err(reason) => outcomes().failed(reason.clone()),
+    }
     result
 }
 
@@ -123,15 +179,19 @@ pub fn apply(folders: &[PathBuf]) -> Result<Vec<(PathBuf, Labelled)>, String> {
 /// ran (its thread did not start, say), so an earlier success for other folders does not stand
 /// for them. As a failure of [`apply`], it stays recorded until the daemon restarts.
 pub fn record_failure(reason: String) {
-    record(Err(reason));
+    outcomes().failed(reason);
 }
 
-fn record(outcome: Result<(), String>) {
-    let mut status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
-    // A failure stays recorded: the folder it names is still unlabelled.
-    if !matches!(&*status, Some(Err(_))) {
-        *status = Some(outcome);
-    }
+/// Records that labelling `folders` panicked, so nobody knows which of them carry their labels
+/// and an earlier success does not stand for them. Unlike a failure of [`apply`], this ends when
+/// later calls of [`apply`] succeed for every one of `folders`; a success for other folders says
+/// nothing about these.
+pub fn record_panic(folders: &[PathBuf], reason: &str) {
+    outcomes().interrupted(folders, reason);
+}
+
+fn outcomes() -> MutexGuard<'static, Outcomes> {
+    STATUS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn label_folder(folder: &Path, closing: &appcontainer::Closing) -> Result<Labelled, String> {
@@ -343,7 +403,38 @@ pub fn set_label(path: &Path, sddl: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Labelled, appcontainer, carries, label_folder, label_of};
+    use std::path::PathBuf;
+
+    use super::{Labelled, Outcomes, appcontainer, carries, label_folder, label_of};
+
+    #[test]
+    fn a_panic_counts_until_every_folder_it_left_is_labelled() {
+        let [data, before, after] = ["data", "before", "after"].map(PathBuf::from);
+        let mut outcomes = Outcomes::new();
+        outcomes.succeeded(&[data.clone(), before.clone()]);
+        assert_eq!(outcomes.status(), Ok(()));
+
+        outcomes.interrupted(&[data.clone(), after.clone()], "it panicked");
+        assert!(outcomes.status().unwrap_err().contains("it panicked"));
+
+        // A success for other folders does not stand for the one that is left.
+        outcomes.succeeded(&[data.clone(), before]);
+        let reason = outcomes.status().unwrap_err();
+        assert!(reason.contains("after"), "{reason}");
+
+        outcomes.succeeded(&[data, after]);
+        assert_eq!(outcomes.status(), Ok(()));
+    }
+
+    #[test]
+    fn a_failure_outlives_a_panic_that_was_made_good() {
+        let folders = [PathBuf::from("data")];
+        let mut outcomes = Outcomes::new();
+        outcomes.failed("cannot label data".to_owned());
+        outcomes.interrupted(&folders, "it panicked");
+        outcomes.succeeded(&folders);
+        assert_eq!(outcomes.status(), Err("cannot label data".to_owned()));
+    }
 
     #[test]
     fn the_label_is_recognised_in_its_sddl_forms() {

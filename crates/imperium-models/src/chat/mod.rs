@@ -145,7 +145,9 @@ pub enum StreamDelta<'a> {
     /// A fragment of the reply.
     Text(&'a str),
     /// A fragment of a thinking model's reasoning (`reasoning_content` or `reasoning`). It is
-    /// for display only: it is not part of [`Completion::text`] and never goes back to a model.
+    /// for display: it is not part of [`Completion::text`] and never joins a conversation. Only
+    /// the engine's one resend of a local call ended for its thinking shows the model the end
+    /// of it.
     Thinking(&'a str),
 }
 
@@ -459,14 +461,8 @@ pub(crate) fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> s
     }
     if let Some(effort) = request.effort {
         style.apply(&mut body, effort);
-        // llama.cpp has no per-request thinking budget, but its chat template switches
-        // thinking with `enable_thinking`. Only `low` on a slot (a local llama.cpp model)
-        // sends it, as false; every other effort sends nothing, so those request bodies are
-        // as they were and the template's own default applies (also when adaptive effort
-        // returns from `low`). An explicit `extra_body` is merged over it (`merge_extra`).
-        if request.slot.is_some() && effort == Effort::Low {
-            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-        }
+        // No effort switches thinking off: `RequestSeam::thinking_off` does, on every local
+        // server, and the engine bounds how long a local model thinks at each effort.
     }
     body
 }

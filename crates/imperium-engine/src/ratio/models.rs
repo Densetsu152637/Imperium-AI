@@ -289,6 +289,10 @@ pub(super) struct StreamRequest {
     /// The tools the request offers the model (a `model.chat`'s; empty for every other).
     pub(super) tools: Vec<ToolSpec>,
     pub(super) max_tokens: Option<u64>,
+    /// Whether `max_tokens` is the program's own, not the model's limit Ratio filled in.
+    pub(super) own_cap: bool,
+    /// How the call may think.
+    pub(super) thinking: super::thinking::Thinking,
     /// The request's input as Imperium counts it, for the usage of a reply whose provider
     /// reported none.
     pub(super) input_estimate: u64,
@@ -343,6 +347,8 @@ pub(super) struct Extras {
     pub(super) enforced: Option<Enforced>,
     /// The tool calls the model made, in its order.
     pub(super) tool_calls: Vec<ApiToolCall>,
+    /// The prompt's size as the provider reported it, when the request went out as it was given.
+    pub(super) prompt: Option<u64>,
 }
 
 /// The stream [`super::RatioHost`] gives Ratio: the chat client's stream, run on Imperium's

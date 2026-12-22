@@ -138,7 +138,11 @@ impl Supervisor {
             self.grow_to(id, pool);
             launch = self.launch(id);
         }
-        let Some(need) = context::demand(request.prompt_tokens, launch.max_output_tokens) else {
+        let Some(need) = context::demand(
+            request.prompt_tokens,
+            launch.max_output_tokens,
+            request.extra_reply,
+        ) else {
             return;
         };
         if cause == Reason::Call {

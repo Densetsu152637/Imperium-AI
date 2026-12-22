@@ -1546,7 +1546,21 @@ pub(super) fn needs_escalation(report: &TaskReport) -> bool {
             .report
             .lines()
             .next()
-            .is_some_and(|line| line.trim() == "CONFIDENCE: LOW")
+            .is_some_and(|line| line.trim() == LOW_CONFIDENCE)
+}
+
+/// The first line of a report whose subagent is not confident in it.
+const LOW_CONFIDENCE: &str = "CONFIDENCE: LOW";
+
+/// `report` with the engine's fact at its head, after the line [`needs_escalation`] reads there.
+fn with_no_file_changed(report: &str) -> String {
+    match report.split_once('\n') {
+        Some((first, rest)) if first.trim() == LOW_CONFIDENCE => {
+            format!("{first}\n{NO_FILE_CHANGED_IN_TASK}\n\n{rest}")
+        }
+        None if report.trim() == LOW_CONFIDENCE => format!("{report}\n{NO_FILE_CHANGED_IN_TASK}"),
+        _ => format!("{NO_FILE_CHANGED_IN_TASK}\n\n{report}"),
+    }
 }
 
 /// Why a message to subagent `id` (on `model`, `None` when unknown) is refused: one written
@@ -1966,6 +1980,9 @@ pub(super) async fn run_escalating(
     report
 }
 
+/// The engine's fact at the head of a report whose task ran nothing that could write a file.
+const NO_FILE_CHANGED_IN_TASK: &str = "[engine: nothing that could write a file ran in this task]";
+
 /// Ends a subagent's task that waits for the resume of a stopped session that is over: nobody can
 /// resume it, and the wait would keep the session's state until the daemon stops.
 struct Abandonment {
@@ -2047,6 +2064,8 @@ pub(super) async fn run_subagent(
             budget_stopped: false,
         };
     }
+    // What had been written when the task began, to tell the parent when nothing was.
+    let noted = shared.activity.noted();
     // A harness subagent can be cancelled from now until it reports: before its first turn,
     // during any, and between its queued turns. The entry goes when the run does, however.
     let cancel = agent.ratio.is_some().then(::ratio::CancelToken::new);
@@ -2197,6 +2216,11 @@ pub(super) async fn run_subagent(
             let room = REPORT_CHARS.saturating_sub(note.chars().count() + 2);
             outcome.text = format!("{note}\n\n{}", truncate(&outcome.text, room));
         }
+    }
+    // A local model can report an edit it never made. Another agent reads this report, so it
+    // gets the engine's fact beside it (a helper with no tools has nothing to say it about).
+    if agent.model.local && !agent.single_call && shared.activity.noted() == noted {
+        outcome.text = with_no_file_changed(&outcome.text);
     }
     // A finished subagent can no longer read or stop its background commands, so the ones still
     // running are stopped and all its entries leave the session's table.

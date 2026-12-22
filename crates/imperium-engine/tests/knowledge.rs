@@ -360,7 +360,7 @@ struct Options {
     /// A local runtime: the session's model runs on it.
     local: Option<Arc<dyn LocalModels>>,
     pricing: Option<Pricing>,
-    /// `harness.tool_loading` for the session; unset leaves the default.
+    /// `harness.tool_loading` for the session; unset is off, so a local session's list is whole.
     loading: Option<imperium_config::HarnessMode>,
     /// The runner of `run_script` programs; code mode is on when it is set.
     script: Option<imperium_script::FakeRunner>,
@@ -437,9 +437,7 @@ fn start(url: &str, dir: &std::path::Path, options: Options) -> Session {
             attachments: Default::default(),
             auto_permissions: Default::default(),
             harness: imperium_config::HarnessSettings {
-                tool_loading: options
-                    .loading
-                    .unwrap_or(imperium_config::HarnessSettings::default().tool_loading),
+                tool_loading: options.loading.unwrap_or(imperium_config::HarnessMode::Off),
                 code_mode: options.code_mode.unwrap_or(if script.is_some() {
                     imperium_config::HarnessMode::On
                 } else {

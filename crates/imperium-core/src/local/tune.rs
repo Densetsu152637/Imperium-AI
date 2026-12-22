@@ -690,6 +690,7 @@ impl Backend {
         let request = LocalRequest {
             priority: Priority::Background,
             prompt_tokens: Some(PROMPT_ESTIMATE),
+            extra_reply: 0,
             uncapped: false,
         };
         let caller = holder("tune", &self.run_id);

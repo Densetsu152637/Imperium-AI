@@ -57,6 +57,10 @@ export const removeFolder = (call: Call, path: string): Promise<LocalModelListRe
 export const runtimeBuildName = (status: Pick<RuntimeStatusResult, "build">): string =>
   status.build != null ? `b${status.build}` : "(build unknown)";
 
+/** What the "refusals removed" badge says when pointed at: why it is shown (`reason`) and what it means. */
+export const refusalsRemovedTitle = (reason: string): string =>
+  `This model's refusals look removed: ${reason}. It does not decide auto-mode permissions unless you allow it.`;
+
 /** Where an answer to the "make default" offer is remembered, so it is made only once. */
 export const DEFAULT_OFFER_KEY = "imperium.local.defaultOffer";
 

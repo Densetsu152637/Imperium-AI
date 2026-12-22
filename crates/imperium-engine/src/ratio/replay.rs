@@ -457,7 +457,7 @@ impl Host for Replayer {
         let Some((frame, op)) = again else {
             return answer;
         };
-        let own = self.live.answer(&frame, &op);
+        let own = ops::refuse_secret(&op).and_then(|()| self.live.answer(&frame, &op));
         if !self.lenient {
             return answer;
         }

@@ -334,6 +334,8 @@ struct Case {
     capped: bool,
     /// `harness.task_scope` on: the agent has the task scope tools.
     task_scope: bool,
+    /// `a.txt` holds a line before the turn.
+    seeded: bool,
 }
 
 /// What a turn showed: the tool's end (`ok`, output), the permission requests (`user_only`),
@@ -535,6 +537,9 @@ async fn run(case: &Case, runner: Runner) -> Seen {
         workspace = workspace.with_sandbox(sandbox.clone());
     }
     let watch = Arc::new(Watch::default());
+    if case.seeded {
+        std::fs::write(root.join("a.txt"), "KEY=old\n").unwrap();
+    }
     let options = SessionOptions {
         ratio_harness: harness.then(|| {
             Arc::new(Harness {
@@ -780,6 +785,7 @@ fn case(what: &'static str, tool: &'static str, arguments: Value, expect: &'stat
         unanswered: false,
         capped: false,
         task_scope: false,
+        seeded: false,
     }
 }
 
@@ -1620,4 +1626,34 @@ async fn a_plan_mode_frame_runs_the_task_tools_but_not_a_recall() {
     c.task_scope = true;
     c.frame = Some("permissions: { mode: plan }");
     framed_refuses(&c, &BOTH, "attenuation").await;
+}
+
+/// A rewrite's changed-line count comes from the old file, so a frame that may not read it gets
+/// the short result: an ask rule for `read_file`, and a tool set without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_may_not_read_gets_a_write_result_without_the_file() {
+    let mut c = case("a write in a frame", "write_file", write("a.txt"), "");
+    c.mode = PermissionMode::Full;
+    c.seeded = true;
+    for (frame, expect) in [
+        (
+            "permissions: { mode: full }",
+            "wrote 2 bytes to a.txt (1 line changed)",
+        ),
+        (
+            r#"permissions: { ask: ["read_file"] }"#,
+            "wrote 2 bytes to a.txt",
+        ),
+        ("tools: [write_file]", "wrote 2 bytes to a.txt"),
+    ] {
+        c.frame = Some(frame);
+        for runner in BOTH {
+            let seen = run(&c, runner).await;
+            assert_eq!(
+                seen.finished,
+                [(true, expect.to_string())],
+                "{frame} ({runner:?}): {seen:?}"
+            );
+        }
+    }
 }

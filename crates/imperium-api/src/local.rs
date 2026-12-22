@@ -127,6 +127,10 @@ pub struct LocalRequest {
     /// Reserve the whole context and send no `max_tokens`: the retry of a reply that a
     /// reservation cut short.
     pub uncapped: bool,
+    /// Tokens the reply may take beyond the model's reply cap: a call that may think for long
+    /// needs them on top of its answer. Reserved with the rest, as far as the context allows;
+    /// 0 for every other call.
+    pub extra_reply: u32,
 }
 
 impl Default for LocalRequest {
@@ -135,6 +139,7 @@ impl Default for LocalRequest {
             priority: Priority::Interactive,
             prompt_tokens: None,
             uncapped: false,
+            extra_reply: 0,
         }
     }
 }
@@ -249,6 +254,19 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn reply_reserve(&self, _model: &str) -> Option<u64> {
         None
     }
+    /// The most tokens one reply on the model may generate before it is cut
+    /// (`runtime.llamacpp.max_output_tokens` or the model's own); `None` when replies are not
+    /// capped or the runtime cannot tell.
+    fn reply_cap(&self, _model: &str) -> Option<u64> {
+        None
+    }
+    /// The most tokens the model may think in one call at medium effort
+    /// (`runtime.llamacpp.max_thinking_tokens`), which every other effort scales
+    /// ([`Effort::thinking_limit`](crate::Effort::thinking_limit)); `None` when thinking is not
+    /// limited.
+    fn thinking_allowance(&self, _model: &str) -> Option<u32> {
+        None
+    }
     /// How many calls the model serves at once (its `--parallel` slots), from its planned or
     /// loaded launch settings, without loading it; `None` when unknown.
     fn slots(&self, _model: &str) -> Option<u32> {
@@ -258,6 +276,12 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     /// effort variable, or its settings say so), so a session's effort is sent with its calls;
     /// `None` when the runtime cannot tell.
     fn reasons(&self, _model: &str) -> Option<bool> {
+        None
+    }
+    /// Why the model reads as one whose refusals were removed, from its file name, metadata and
+    /// repository; `None` when nothing says so or the runtime cannot tell. Such a model never
+    /// decides auto-mode permissions on its own.
+    fn refusals_removed(&self, _model: &str) -> Option<String> {
         None
     }
     /// Why `holder`'s call for a model waits, while it waits in [`LocalModels::acquire`];
@@ -293,6 +317,7 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
                 priority: Priority::Interactive,
                 prompt_tokens: Some(0),
                 uncapped: false,
+                extra_reply: 0,
             };
             self.acquire_with(model, holder, request).await.map(drop)
         })

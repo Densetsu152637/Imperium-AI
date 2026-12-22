@@ -274,6 +274,12 @@ pub enum SessionEvent {
         cost_usd: Option<f64>,
         /// Model calls made in this turn.
         steps: u32,
+        /// The session's model is local and nothing that could write a file ran in the turn,
+        /// so no file was changed, whatever the answer says. Set by the engine for a caller
+        /// that is another agent (protocol 0.124).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        no_file_changed: bool,
     },
     /// The turn stopped because of an error.
     TurnFailed { message: String },
@@ -740,7 +746,7 @@ pub struct ContextCategory {
     /// `skills_loaded` (skill instructions loaded on use, or eagerly), `system_memory`,
     /// `system_citations`, `system_project`, `tools_builtin`, `tools_mcp`, `tools_plugins`
     /// (tools of activated plugins), `summary` (a compacted conversation's
-    /// summary), `manifest`, `memories`, `user`, `assistant`, `tool_results`, or `overhead`.
+    /// summary), `manifest`, `memories`, `user`, `notices`, `assistant`, `tool_results`, or `overhead`.
     /// Clients show unknown keys by their label.
     pub key: String,
     pub label: String,

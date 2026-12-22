@@ -449,7 +449,10 @@ impl Supervisor {
         // A call that needs the remembered pool keeps it remembered, also one that fits the
         // pool the model runs with.
         let max_output = entry.pool.max_output_tokens.load(Ordering::SeqCst);
-        if may_load && let Some(need) = context::demand(request.prompt_tokens, max_output) {
+        if may_load
+            && let Some(need) =
+                context::demand(request.prompt_tokens, max_output, request.extra_reply)
+        {
             lock(&self.memory).needed(id, need);
         }
         // Growing or moving: nothing new starts on it, so the calls running drain, and the

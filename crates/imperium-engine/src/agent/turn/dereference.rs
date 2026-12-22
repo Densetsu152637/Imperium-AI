@@ -103,8 +103,9 @@ impl Agent {
         limit: std::time::Duration,
     ) -> Result<Completion, String> {
         let ticket = self.client_for(model, holder, prompt_tokens, false).await?;
-        let mut ignore = |_: &str| {};
-        let streamed = ticket.client.stream(
+        let mut ignore = |_: StreamDelta<'_>| {};
+        let seam = crate::thinking::side_call(model.local);
+        let streamed = ticket.client.stream_seam(
             ChatRequest {
                 model: &model.model,
                 messages: request,
@@ -115,9 +116,9 @@ impl Agent {
                         .max_tokens()
                         .map_or(budget, |reserved| reserved.min(budget)),
                 ),
-                // A rewrite needs no deliberation: no reasoning control is sent.
                 effort: None,
             },
+            &seam,
             &mut ignore,
         );
         // A local model's clock starts when its slot is held: waiting for a slot or for the
@@ -131,6 +132,6 @@ impl Agent {
             streamed.await.map_err(|error| error.to_string())
         };
         drop(ticket);
-        result
+        result.map(|sent| sent.completion)
     }
 }

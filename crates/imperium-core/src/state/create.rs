@@ -496,6 +496,15 @@ impl DaemonState {
         tool: &str,
         summary: String,
     ) {
+        // The approvals list can be answered from more places than a session can, and this yes is
+        // the user's own, given in the session (`session.respond`).
+        if tool == imperium_engine::FLAGGED_CLASSIFIER_REQUEST {
+            let _ = session.respond(
+                request_id,
+                PermissionDecision::deny_with("only the user can allow this, in the session"),
+            );
+            return;
+        }
         // Held while the card is queued: archiving and deleting take the session out of this map
         // and then take its cards back, so a card is either taken back there or not queued at all.
         let live = self
@@ -680,6 +689,25 @@ impl DaemonState {
                     workspace.isolation_label()
                 )));
             }
+        }
+        // The paths the user calls secret, while they have secrecy labels on: a command that
+        // names one asks every time, and is refused where nobody can answer.
+        if settings.ratio.secrets.enabled {
+            let roots: Vec<String> = workspace
+                .roots()
+                .iter()
+                .map(|root| imperium_tools::plain_path(root))
+                .collect();
+            let attended = eval.is_none() && session_attended(&options);
+            let permissions = workspace.permissions().clone().with_secrecy(
+                imperium_policy::permissions::Secrecy::new(
+                    &settings.ratio.secret_paths,
+                    &roots,
+                    None,
+                    attended,
+                ),
+            );
+            workspace = workspace.with_permissions(permissions);
         }
         // A session bound to an agent is limited by the agent's profile, and fails closed.
         let bound = options.agent_id.as_deref().map(|agent_id| {
@@ -1379,6 +1407,8 @@ impl DaemonState {
                         hints: flags.harness,
                         clarify: flags.harness,
                         tool_loading: flags.tool_loading,
+                        // A run is judged with the workflow it names, whole.
+                        workflow_core: imperium_config::HarnessMode::Off,
                         result_spill: flags.result_spill,
                         clear_stale_results: flags.clear_stale_results,
                         parallel_reads: flags.parallel_reads,

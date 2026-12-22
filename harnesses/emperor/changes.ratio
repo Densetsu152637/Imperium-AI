@@ -146,6 +146,24 @@ pub const MAX_DIFF_CHARS = 12000
 /// The most characters of an undecoded call's raw arguments put in the diff.
 const MAX_RAW_CHARS = 2000
 
+/// A small change: at most this many files and changed lines. Its review asks one question.
+pub const SMALL_FILES = 3
+/// The changed lines (added and removed) of a small change.
+pub const SMALL_LINES = 150
+
+/// Parts of a path (in lower case) that make a change to it never small: what guards or runs the
+/// project, or decides who may do what. Too many matches only cost a full review.
+const SENSITIVE = [
+  "auth", "login", "passw", "secret", "token", "credential", "crypt", "cert", "key", "session",
+  "permission", "polic", "access", "role", "guard", "secur", "sandbox", "safety", "hook", "workflow",
+  "pipeline", "deploy", "release", "install", "update", "migrat", "schema", "payment", "billing",
+  "config", "setting", "docker", "makefile", "script", "build", "ci/", "ci\\", "package", "lock",
+  ".toml", ".yml", ".yaml", ".json", ".ini", ".env", ".sh", ".ps1", ".psm1", ".bat", ".cmd", ".sql", "~",
+]
+
+/// What the file line of an edit in one place ends in (`change_of`).
+const ONE_EDIT = " (edited)"
+
 const CUT_NOTE = "[Earlier changes were cut to fit the review: only the newest are shown, and the cut part is not reviewed.]"
 
 /// One file-changing call's change, as a unified diff built from the call's own arguments. A
@@ -233,6 +251,40 @@ pub fn diff_window(edits: [Untrusted<Str>]) -> Untrusted<Str> {
   } else {
     all
   }
+}
+
+/// Whether what a review reads (`diff_window`) is a small change: nothing was cut from it, it holds
+/// at most `SMALL_FILES` files and `SMALL_LINES` changed lines, and all of them are edits in one
+/// place (`plain_edit`). A file edited several times counts once; its lines count each time. Edited
+/// text cannot pass for a file line: in a diff every line of a file starts with a space, `+`, `-` or
+/// `@`.
+pub fn small_change(changes: Untrusted<Str>) -> Bool {
+  if text.starts_with(changes, CUT_NOTE) {
+    return false
+  }
+  let lines = text.lines(changes)
+  var files: [Untrusted<Str>] = []
+  for l in lines {
+    if text.starts_with(l, "File: ") {
+      if not plain_edit(l) {
+        return false
+      }
+      if not list.contains(files, l) {
+        files = list.push(files, l)
+      }
+    }
+  }
+  let changed = list.count(lines, |l| text.starts_with(l, "+") or text.starts_with(l, "-"))
+  not list.is_empty(files) and list.len(files) <= SMALL_FILES and changed <= SMALL_LINES
+}
+
+/// Whether a file line names an edit whose size its diff shows, in a file with nothing sensitive in
+/// its path. Not one: arguments that did not decode, a file written in full (what it held before is
+/// not shown), every occurrence replaced (how many is not shown), a path that breaks the line, a
+/// hidden file or folder, and a path that leaves its folder.
+fn plain_edit(line: Untrusted<Str>) -> Bool {
+  let lower = text.lower(line)
+  text.ends_with(line, ONE_EDIT) and not re.is_match(r"[ /\\]\.", lower) and not list.any(SENSITIVE, |part| text.contains(lower, part))
 }
 
 /// The most commits of one report that are looked up.

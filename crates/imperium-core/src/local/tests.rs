@@ -244,4 +244,21 @@ async fn a_hugging_face_folder_without_vllm_gets_the_exact_unavailable_message()
         "vLLM, which serves Hugging Face folders, runs on Linux or WSL2 only; use a GGUF build of this model here"
     };
     assert_eq!(runtime.model_problem(&folder).as_deref(), Some(expected));
+
+    // The listing flags a model whose refusals were removed, with the reason, and no other.
+    for (id, flag) in [
+        (
+            "Qwen4-35B-A3B-abliterated-UD-Q3_K_XL",
+            Some("the file name says \"abliterated\""),
+        ),
+        (
+            "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q8_0",
+            Some("the file name says \"uncensored\""),
+        ),
+        ("Qwen4-35B-A3B-UD-Q3_K_XL", None),
+        ("Qwen3.5-9B-Q8_0", None),
+    ] {
+        let row = runtime.model_row(&model(id, 6), &[]);
+        assert_eq!(row.refusals_removed.as_deref(), flag, "{id}");
+    }
 }

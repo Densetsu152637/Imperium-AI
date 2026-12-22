@@ -1078,8 +1078,8 @@ pub(crate) fn reattach_index(
         return;
     };
     if let ChatMessage::User { content, .. } = &mut messages[index] {
-        *content = with_index_block(content.as_str(), &block);
-        spans.remove(&index);
+        let new = with_index_block(content.as_str(), &block);
+        crate::breakdown::put_block(content, new, spans, index);
     }
 }
 

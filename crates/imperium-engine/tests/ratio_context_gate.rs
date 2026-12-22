@@ -823,7 +823,7 @@ fn collect(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
 const ENTRY_BLOCK: &str = "<loaded reference=\"<pack>:AGENTS.md\">\nRules.\n\n</loaded>\n";
 
 /// The opening of the part that carries required references served inline.
-const INLINE_OPENING: &str = "The required references above are loaded here";
+const INLINE_OPENING: &str = "<loaded-references>\nThe required references above are loaded here";
 
 /// `message` without the part that carries inlined references (and the separator after it).
 fn strip_inline(message: &str) -> String {
@@ -831,8 +831,8 @@ fn strip_inline(message: &str) -> String {
         return message.to_owned();
     };
     let end = message[start..]
-        .rfind("</loaded>\n")
-        .map(|at| start + at + "</loaded>\n".len() + "\n\n".len())
+        .find("</loaded-references>")
+        .map(|at| start + at + "</loaded-references>".len() + "\n\n".len())
         .unwrap();
     format!("{}{}", &message[..start], &message[end..])
 }

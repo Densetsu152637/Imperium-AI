@@ -30,12 +30,13 @@ impl Agent {
             .collect();
         let status = self.stopped_status(&stopped);
         for (index, message) in steering.into_iter().enumerate() {
-            let mut text = steering_text(&message.text);
-            let mut listed = Vec::new();
-            if index == 0 && !stopped.is_empty() {
-                text.push_str(&status);
-                listed = paused.clone();
-            }
+            let text = steering_text(&message.text);
+            let with_status = index == 0 && !stopped.is_empty();
+            let listed = if with_status {
+                paused.clone()
+            } else {
+                Vec::new()
+            };
             self.note_message(Some(&message.id), &message.text);
             let rendered = self.render_attachments(&message.attachments).await;
             self.emit(SessionEvent::Steered {
@@ -49,6 +50,10 @@ impl Agent {
                 parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
             }
             parts.push((Category::User, self.defang_incoming(text)));
+            if with_status {
+                // The engine's words and the subagents' reports, not the user's.
+                parts.push((Category::Notice, self.defang_incoming(status.clone())));
+            }
             let (content, spans) = join_parts(parts);
             self.spans.insert(self.messages.len(), spans);
             self.messages.push(ChatMessage::User {

@@ -22,6 +22,8 @@ use std::{
 };
 
 use imperium_config::Paths;
+#[cfg(windows)]
+use imperium_script::windows::labels::{self, Labelled};
 
 /// The folders a Low-integrity worker must not read: the data folder, the config folder, and the
 /// environments' working folders when `workspaces.root` puts them outside both.
@@ -201,26 +203,33 @@ pub fn follow_move(paths: &Paths, workspaces_root: &Path, labelling: Labelling) 
 /// done; does nothing elsewhere.
 fn label_folders(paths: &Paths, workspaces_root: &Path, labelling: Labelling) {
     #[cfg(windows)]
-    label_in_background(label_targets(paths, workspaces_root), labelling, |work| {
-        std::thread::Builder::new()
-            .name("code-mode-labels".to_owned())
-            .spawn(work)
-            .map(drop)
-    });
+    label_in_background(
+        label_targets(paths, workspaces_root),
+        labelling,
+        imperium_script::windows::labels::apply,
+        |work| {
+            std::thread::Builder::new()
+                .name("code-mode-labels".to_owned())
+                .spawn(work)
+                .map(drop)
+        },
+    );
     #[cfg(not(windows))]
     let _ = (paths, workspaces_root, labelling);
 }
 
-/// Labels `targets` on the thread `start` makes, holding `labelling` until done. When `start`
-/// fails, that is recorded as a labelling failure: code mode is unavailable until the daemon
-/// restarts, even if an earlier call labelled other folders.
+/// Labels `targets` with `label` (`labels::apply`) on the thread `start` makes, holding
+/// `labelling` until done. When `start` fails, that is recorded as a labelling failure: code mode
+/// is unavailable until the daemon restarts, even if an earlier call labelled other folders. When
+/// `label` panics, code mode is unavailable until a later call labels the same folders.
 #[cfg(windows)]
 fn label_in_background(
     targets: Vec<PathBuf>,
     labelling: Labelling,
+    label: impl FnOnce(&[PathBuf]) -> Result<Vec<(PathBuf, Labelled)>, String> + Send + 'static,
     start: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 ) {
-    use imperium_script::windows::labels;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     // A failed start drops `labelling` with the work, so this one is held until the failure is
     // recorded: no worker starts in between.
@@ -228,9 +237,17 @@ fn label_in_background(
     // `labelling` was taken before the thread starts (by the caller), so no worker starts while
     // the folders are being labelled.
     let started = start(Box::new(move || {
-        match labels::apply(&targets) {
-            Ok(done) => tracing::debug!(?done, "code mode: the daemon's folders are labelled"),
-            Err(reason) => tracing::warn!(%reason, "code mode is unavailable"),
+        // Unwind safe: after a panic only `targets` is used, and `label` cannot change it.
+        match catch_unwind(AssertUnwindSafe(|| label(&targets))) {
+            Ok(Ok(done)) => tracing::debug!(?done, "code mode: the daemon's folders are labelled"),
+            Ok(Err(reason)) => tracing::warn!(%reason, "code mode is unavailable"),
+            Err(_) => {
+                // The panic hook has printed the panic itself. Recorded before `labelling` is
+                // dropped, so no worker starts in between.
+                let reason = "it panicked (the daemon's error output has the details)";
+                labels::record_panic(&targets, reason);
+                tracing::warn!(%reason, "code mode is unavailable: labelling did not finish");
+            }
         }
         drop(labelling);
     }));
@@ -279,8 +296,30 @@ mod tests {
         assert_eq!(label_targets(&paths, home), vec![home.to_path_buf()]);
     }
 
+    /// The labelling status is the process's: the tests that read or change it take turns.
+    #[cfg(windows)]
+    static STATUS_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The labelling status once no other test marks a move as under way.
+    #[cfg(windows)]
+    fn settled_status() -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = labels::status();
+            let moving = matches!(&status, Err(reason) if reason.contains("is labelling"));
+            if !moving || std::time::Instant::now() > deadline {
+                return status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn nothing_is_labelled_until_code_mode_is_enabled() {
+        #[cfg(windows)]
+        let _turn = STATUS_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path());
         // A start and a move of the working folders with code mode never enabled.
@@ -292,20 +331,37 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn labelling_that_cannot_start_after_a_move_undoes_an_earlier_success() {
-        use imperium_script::windows::labels;
-
-        // The status is the process's: held here so that no other test sees the success.
-        let others = Labelling::start();
+    fn labelling_that_panics_or_cannot_start_after_a_move_undoes_an_earlier_success() {
+        let _turn = STATUS_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = tempfile::tempdir().unwrap();
         labels::apply(&[root.path().join("before")]).unwrap();
+        assert_eq!(settled_status(), Ok(()));
 
-        label_in_background(vec![root.path().join("after")], move_starting(), |_work| {
+        // A panic counts until the same folders are labelled.
+        let after = vec![root.path().join("after")];
+        let run = |work: Box<dyn FnOnce() + Send>| {
+            std::thread::spawn(work)
+                .join()
+                .map_err(|_| std::io::Error::other("the labelling thread panicked"))
+        };
+        label_in_background(
+            after.clone(),
+            move_starting(),
+            |_| panic!("a labelling step that panics"),
+            run,
+        );
+        let reason = settled_status().unwrap_err();
+        assert!(reason.contains("it panicked"), "{reason}");
+        label_in_background(after.clone(), move_starting(), labels::apply, run);
+        assert_eq!(settled_status(), Ok(()));
+
+        // Last: a thread that cannot start counts until the process ends.
+        label_in_background(after, move_starting(), labels::apply, |_work| {
             Err(std::io::Error::other("no more threads"))
         });
-
-        drop(others);
-        let reason = labels::status().unwrap_err();
+        let reason = settled_status().unwrap_err();
         assert!(reason.contains("no more threads"), "{reason}");
     }
 

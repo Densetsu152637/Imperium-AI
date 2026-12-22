@@ -9,6 +9,7 @@ use std::ops::ControlFlow;
 use imperium_models::Completion;
 
 use super::*;
+use crate::breakdown::{INLINED_CLOSE, INLINED_OPEN};
 
 /// What the user is told when their bare No ended the turn.
 pub(super) const DECLINED_NOTICE: &str = "You declined a call, so the turn stopped. Say what to \
@@ -48,11 +49,17 @@ pub(super) enum Serving<'a> {
     Inline { history: &'a [String] },
 }
 
-/// The message part that carries required references served inline.
+/// After how many reloads in a row that a compaction undid the turn ends: the gate would hold
+/// every write for good.
+const MAX_RULES_LOST: u32 = 2;
+
+/// The message part that carries required references served inline, in a tag of its own: after a
+/// restart the tag is all that tells it from the user's words. A block cannot close it
+/// ([`loaded_block`] breaks such tags in a file's text).
 fn inline_text(blocks: &[String]) -> String {
     format!(
-        "The required references above are loaded here (or earlier in this conversation); do not \
-         call context_load for them.\n{}",
+        "{INLINED_OPEN}\nThe required references above are loaded here (or earlier in this conversation); do not \
+         call context_load for them.\n{}{INLINED_CLOSE}",
         blocks.concat()
     )
 }
@@ -87,6 +94,7 @@ impl Agent {
             .fork
             .is_none()
             .then(|| crate::skill_invocation::SkillTurn::begin(&self.shared, &self.id));
+        self.note_refusals_removed();
         // A budget stop belongs to the turn it ended.
         self.budget_stopped = false;
         // So does the user's No.
@@ -105,6 +113,7 @@ impl Agent {
     /// work are in the conversation, so the request is sent again as it stands.
     pub(crate) async fn continue_turn(&mut self) -> TurnOutcome {
         let _skill_turn = crate::skill_invocation::SkillTurn::begin(&self.shared, &self.id);
+        self.note_refusals_removed();
         self.budget_stopped = false;
         self.declined_turn.store(false, Ordering::SeqCst);
         self.turn_cost = TurnCost::default();
@@ -175,6 +184,9 @@ impl Agent {
         self.labelled |= self.shared.labels_of(&self.id);
         if self.labelled != 0 && !self.model.local {
             return ControlFlow::Break(self.refuse_labelled(text, attachments));
+        }
+        if let Some(message) = self.core_does_not_fit() {
+            return ControlFlow::Break(self.refuse_turn(text, attachments, message));
         }
         // The harness is read once, at the turn's start: a switch takes effect at the next one.
         let ratio_harness = self
@@ -324,7 +336,18 @@ impl Agent {
         let Some(index) = self.shared.context.as_ref().filter(|_| !self.single_call) else {
             return Vec::new();
         };
-        let mut manifest = index.resolve(&self.role, text);
+        let mut manifest = if self.core_rules() {
+            let mut manifest = index.resolve_core(&self.role, text);
+            // Named once until a compaction: a turn whose conversation was given the list does not
+            // repeat it. A Ratio turn's message is always built whole.
+            let given = self.catalogue_given.swap(true, Ordering::SeqCst);
+            if !given || matches!(serving, Serving::Inline { .. }) {
+                manifest.catalogue = index.catalogue(&self.role);
+            }
+            manifest
+        } else {
+            index.resolve(&self.role, text)
+        };
         self.fit_manifest(&mut manifest);
         if manifest.is_empty() {
             return Vec::new();
@@ -341,6 +364,25 @@ impl Agent {
         parts
     }
 
+    /// Why no turn can start: the model's window cannot hold the short core of rules this agent
+    /// has to follow beside any work, so it would run without some of them.
+    fn core_does_not_fit(&self) -> Option<String> {
+        if self.single_call || !self.core_rules() {
+            return None;
+        }
+        let index = self.shared.context.as_ref()?;
+        let window = self.tool_window()?;
+        let core = index.resolve_core(&self.role, "").core_tokens;
+        (u64::from(core) > window / 2).then(|| {
+            format!(
+                "the {window}-token context of {} is too small for the workflow's safety rules \
+                 (about {core} tokens) and the work, so the turn was not started; use a larger \
+                 context or another model",
+                self.model.spec
+            )
+        })
+    }
+
     /// The state a turn's steps share, set up as the turn's first model call is about to be
     /// made.
     fn begin_run(&mut self) -> TurnRun {
@@ -348,6 +390,7 @@ impl Agent {
         self.last_tools.clone_from(&tools);
         self.asked_this_turn = 0;
         self.compact_stalled = false;
+        self.rules_lost = 0;
         let guard = crate::loop_guard::LoopGuard::new(self.shared.loop_guard);
         let holder = self.holder();
         let attached = self
@@ -446,6 +489,18 @@ impl Agent {
         // Finished work leaves first: it is lossless, and cheaper than a compaction.
         self.eject_closed_scopes().await;
         self.compact_near_limit(&run.tool_texts).await;
+        if self.rules_lost >= MAX_RULES_LOST {
+            return ControlFlow::Break(self.fail_turn(
+                format!(
+                    "the workflow's required rules do not fit the context of {} beside this \
+                     conversation: they were loaded again {MAX_RULES_LOST} times and had to be \
+                     left out each time, so nothing may be written; use a model with a larger \
+                     context or start a new session",
+                    self.model.spec
+                ),
+                run.total,
+            ));
+        }
         if let Some(done) = self.fail_if_oversized(&run.tool_texts, run.total) {
             return ControlFlow::Break(done);
         }
@@ -604,7 +659,39 @@ impl Agent {
             usage: token_usage(&run.total),
             cost_usd: self.turn_cost.total(self.cost(&run.total)),
             steps: step,
+            no_file_changed: self.id == ROOT_AGENT
+                && self.model.local
+                && self.shared.activity.wrote_nothing(),
         });
         self.outcome(std::mem::take(&mut run.reply), true, run.total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inline_text;
+    use crate::breakdown::{Category, join_parts, restored_spans};
+
+    /// After a restart a conversation is text alone: every part the engine puts before the user's
+    /// words is told from them by its tag.
+    #[test]
+    fn inlined_references_are_not_the_users_words_after_a_restart() {
+        let blocks = [
+            "<loaded reference=\"p:a.md\">\nRules.\n</loaded>\n".to_string(),
+            "<loaded reference=\"p:b.md\">\nMore rules.\n</loaded>\n".to_string(),
+        ];
+        let (content, recorded) = join_parts(vec![
+            (
+                Category::Manifest,
+                "<context-manifest role=\"root\">\n- p:a.md\n</context-manifest>".into(),
+            ),
+            (Category::Manifest, inline_text(&blocks)),
+            (
+                Category::Memories,
+                "<relevant-memories>\nm\n</relevant-memories>".into(),
+            ),
+            (Category::User, "Fix the parser.".into()),
+        ]);
+        assert_eq!(restored_spans(&content), recorded);
     }
 }

@@ -158,6 +158,11 @@ impl Agent {
                     }
                 }
                 ScriptEvent::Call(requested) => {
+                    // The user's bare No to an earlier call ends the turn, so the program too,
+                    // whatever the session's mode would let it run unasked.
+                    if self.turn_declined() {
+                        break Ended::Declined;
+                    }
                     let verdict = self.admitted(&requested, &handles);
                     if inner >= budgets.calls && verdict.is_ok() {
                         break Ended::TooManyCalls(budgets.calls);
@@ -207,7 +212,7 @@ impl Agent {
         // A program that did not end by itself still has its worker; this kills it and waits.
         match &ended {
             Ended::Done(_) => drop(program),
-            Ended::Stopped | Ended::TooManyCalls(_) | Ended::OutOfTime(_) => {
+            Ended::Stopped | Ended::Declined | Ended::TooManyCalls(_) | Ended::OutOfTime(_) => {
                 program.finish().await;
             }
         }

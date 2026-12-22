@@ -5,6 +5,7 @@ import type { HfFilesResult, HfModelSummary, ModelRecommendResult } from "@imper
 
 import { Badge } from "@imperium/ui";
 import { openExternal } from "../../shared/openExternal";
+import { refusalsRemovedTitle } from "../local/overview";
 import { hubUrl, parametersText, splitRepo } from "./browserModel";
 
 /** The format chip of a repository: what its quantisations run on. */
@@ -28,6 +29,7 @@ export function RepoTitle({
 }) {
   const { name, owner } = splitRepo(repo);
   const url = hubUrl(repo);
+  const refusalsRemoved = summary?.refusals_removed ?? recommendation?.refusals_removed;
   return (
     <div className="model-browser-title">
       <h2>{name}</h2>
@@ -38,6 +40,11 @@ export function RepoTitle({
         )}
         {files && formatOf(files) && <span className="model-chip">{formatOf(files)}</span>}
         {summary?.task && <span className="model-chip">{summary.task}</span>}
+        {refusalsRemoved && (
+          <Badge tone="warn" title={refusalsRemovedTitle(refusalsRemoved)}>
+            refusals removed
+          </Badge>
+        )}
         {summary?.gated && (
           <Badge tone="warn" icon={Lock}>
             gated

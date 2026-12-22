@@ -136,6 +136,9 @@ pub(crate) async fn run_fork(shared: Arc<Shared>, request: ForkRequest) -> ForkR
         model,
         messages,
     );
+    // The fork is offered its source's frozen list, so it follows what was decided there.
+    let on_demand = tools.iter().any(|tool| tool.name == super::TOOL_SEARCH);
+    *super::lock(&agent.small_context) = Some((agent.model.spec.clone(), on_demand));
     agent.can_ask = false;
     agent.role = "knowledge".into();
     // The reasoning effort the agent's own last request carried.
@@ -262,7 +265,7 @@ impl Agent {
                 let opened = tokio::select! {
                     biased;
                     why = stopped(&mut cancel) => Err(why),
-                    opened = self.client(&holder, prompt_tokens, false) => Ok(opened),
+                    opened = self.client(&holder, prompt_tokens, false, 0) => Ok(opened),
                 };
                 let ticket = match opened {
                     Ok(Ok(ticket)) => ticket,

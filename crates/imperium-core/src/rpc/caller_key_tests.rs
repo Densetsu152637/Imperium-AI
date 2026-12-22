@@ -742,3 +742,38 @@ async fn a_permission_envelope_requires_a_trusted_creator_and_stays_with_one_ses
     model.abort();
     let _ = model.await;
 }
+
+/// Letting a model whose refusals were removed decide auto-mode permissions is the user's own yes:
+/// not a token holder's (a client over TCP, the MCP bridge), not the session creator's with its
+/// key, not the approvals list's, and on a server, where nobody can be told from a person, no
+/// one's.
+#[tokio::test]
+async fn only_the_user_lets_a_model_without_refusals_classify() {
+    const TOOL: &str = imperium_engine::FLAGGED_CLASSIFIER_REQUEST;
+    let desktop = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut user =
+        handshaken(Connection::new(Arc::clone(&desktop.state)).as_desktop_app_for_tests());
+    let created = create(&mut user, folder.path());
+    let id = created["session_id"].as_str().unwrap();
+    let key = created["caller_key"].as_str().unwrap();
+    ask(&user, id, 1, TOOL, true);
+    let mut other = handshaken(Connection::new(Arc::clone(&desktop.state)));
+    refused(&respond(&mut other, id, 1, None));
+    refused(&respond(&mut other, id, 1, Some(key)));
+    let session = desktop.state.session(id).unwrap();
+    desktop
+        .state
+        .bridge_permission(&session, 1, TOOL, "let it".into());
+    assert!(desktop.state.approvals().list().is_empty());
+    assert_eq!(outcome(&respond(&mut user, id, 1, None)), Ok(json!({})));
+
+    let server = daemon(true);
+    let mut client = handshaken(Connection::new(Arc::clone(&server.state)));
+    let created = create(&mut client, folder.path());
+    let id = created["session_id"].as_str().unwrap();
+    ask(&client, id, 1, "write_file", false);
+    ask(&client, id, 2, TOOL, true);
+    assert_eq!(outcome(&respond(&mut client, id, 1, None)), Ok(json!({})));
+    refused(&respond(&mut client, id, 2, None));
+}

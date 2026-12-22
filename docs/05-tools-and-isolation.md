@@ -5,7 +5,7 @@
 | Tool group  | Tools                                                     | Notes                                            |
 | ----------- | --------------------------------------------------------- | ------------------------------------------------ |
 | Files       | `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep` (implemented) | Exact-match edits (`old_string` must be unique, or `replace_all` changes every occurrence); reads numbered, capped at 2,000 lines and a window-sized character budget by default and paged with `offset`/`limit`; `list_dir` capped at 500 entries and paged with `offset`; [searches](#glob-and-grep-implemented) honour `.gitignore` and page with `offset` |
-| Execution   | `run_command`, `command_output`, `command_stop` (implemented) | Runs in the project root via `cmd /C` (the line passed verbatim) or `sh -c`; default timeout 120 s; returns exit code, stdout, stderr; `background: true` [returns a process id at once](#background-commands-implemented) |
+| Execution   | `run_command`, `command_output`, `command_stop` (implemented) | Runs in the project root via `cmd /C` (the line passed verbatim) or `sh -c`; the tool's description and the system prompt name the shell of the session's workspace (`sh` in a sandbox, container or remote runtime) and send searches to `grep` and `glob`; default timeout 120 s; returns exit code, stdout, stderr; `background: true` [returns a process id at once](#background-commands-implemented) |
 | Web         | `web.search`, `web.fetch`                                 | Search providers: [local search](#local-search-implemented) (the default), SearXNG (self-hosted), Brave, Tavily, Kagi, Exa; pluggable. Pages are [cached](#fetch-cache-and-robotstxt-implemented) and `robots.txt` is honoured |
 | Browser     | `browser.open`, `browser.read`, `browser.act`, `browser.screenshot` | Chromium over CDP; visible or headless |
 | Agents      | `spawn_agent`, `await_tasks`, `send_to_task`, `cancel_task` | See [agent engine](03-agent-engine.md)        |
@@ -2118,7 +2118,7 @@ block has the frame's own tags and the harness's tags defused (`<tag` becomes `<
 shared framing helpers), so an argument cannot close a block early or fake one.
 
 **The reply is read with tolerance, and still fails closed.** A model that can reason is asked
-for the least reasoning (`low` effort; on a local llama.cpp model that is
+for the least reasoning (`low` effort; a local model is also sent
 `chat_template_kwargs.enable_thinking: false`), and the 1,024-token cap leaves room for a verdict
 after whatever reasoning remains. The reply must hold a JSON object
 `{"verdict": "allow" | "ask", "reason": "<one short sentence>"}` with those two keys and nothing
@@ -2519,7 +2519,17 @@ exact, unique `old_string` rule (none or several matches is an error that names 
 true replaces every occurrence, says how many, and still refuses no match. In a file that uses
 CRLF, an `old_string` that finds nothing exactly is retried with its line ends as CRLF (a model
 usually sends LF), the same unique rule applies, and the replacement is written with CRLF so the
-file never ends up with mixed line ends; an LF file is edited as given. `tool.before` and
+file never ends up with mixed line ends; an LF file is edited as given.
+An edit answers with the changed region, so the file need not be read again: after the `edited`
+line, the new lines with two lines of context, numbered as `read_file` numbers them, with Imperium
+keys masked. It shows at most 20 lines (a longer change loses its middle, with a note) and 180
+characters of a line, so about 1,000 tokens at most; with `replace_all` the first places, and a
+count of the ones left out. `write_file` over an existing local file of at most 1 MiB says how many
+lines changed.
+Both show this only when a `read_file` of the path would run with nobody asked, both before and
+after the write; the question is the one asked of reads run ahead (rules, mode, safety floor, tool
+lists, skill limits, withheld workflow files, the harness frame, and any `tool.before` or
+`tool.after` hook for reads). Otherwise the result is the first line alone. `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every

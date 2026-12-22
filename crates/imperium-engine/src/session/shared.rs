@@ -1,6 +1,7 @@
 //! The state every agent of a session shares, and what it does for them.
 
 use super::*;
+use imperium_api::framing::defuse_harness_tags;
 
 /// State shared by every agent in a session.
 pub(crate) struct Shared {
@@ -35,6 +36,8 @@ pub(crate) struct Shared {
     pub auto_permissions: imperium_config::AutoPermissionSettings,
     /// How far the classifier has fallen back to asking, for its cooldown.
     pub auto_guard: Mutex<crate::agent::AutoGuard>,
+    /// What was said and asked about models whose refusals were removed.
+    pub flagged_models: crate::agent::FlaggedModels,
     /// The user's last typed requests, as they arrived (never what a turn's message carries
     /// besides them), for the auto-mode classifier. Empty when a session starts or resumes, and so
     /// after a conversation rewind, which continues in a new session (`fork_session`): requests
@@ -481,12 +484,14 @@ impl Shared {
         let budget = memory.settings.max_recall_tokens * CHARS_PER_TOKEN;
         let mut block = String::new();
         let mut names = Vec::new();
-        for entry in memory.store.search(text, 5) {
+        // A private entry is read only when it is asked for by name.
+        let found = memory.store.search(text, 5).into_iter();
+        for entry in found.filter(|entry| !entry.private) {
             let item = format!(
                 "## {} ({})\n{}\n\n",
-                entry.name,
+                defuse_harness_tags(&entry.name),
                 entry.scope.as_str(),
-                entry.body
+                defuse_harness_tags(&entry.body)
             );
             if block.len() + item.len() > budget {
                 break;

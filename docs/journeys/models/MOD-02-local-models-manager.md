@@ -12,7 +12,7 @@ Steps
 | 2 | Turn on | Switch "Enabled: local models" | Text "On. Each model below has its own switch too; a model runs only when both are on."; while off the house models list ("House models") shows "off" badges |
 | 3 | Add a folder | "Add folder" in "Model folders" | Native picker (browser preview: text prompt); folder listed as code with "Stop scanning <folder>" (tooltip "Stop scanning this folder (its files stay)"); models appear |
 | 4 | Rescan | "Rescan" (tooltip "Scan the model folders and the download folder again. Turns nothing on.") | "Scanning..." then rows refresh; files left out show in a details group "Left out N item(s) that are not usable chat models" with reasons |
-| 5 | Read the table | Table columns Model, Quant, Size, Context, On this machine, (Actions) | Badges: "vision", "default", "loaded", off reasons; the "On this machine" column explains fit ("needs 6.2 GiB") |
+| 5 | Read the table | Table columns Model, Quant, Size, Context, On this machine, (Actions) | Badges: "vision", "default", "refusals removed" (its tooltip says why, such as a tag of the repository it was downloaded from, or that the tags could not be read; the model still works, and does not decide auto-mode permissions unless allowed), "loaded", off reasons; the "On this machine" column explains fit ("needs 6.2 GiB") |
 | 6 | Make it the default | Row "Use" (tooltip "Use for new sessions: <description>") | "default" badge moves; Settings -> Models "Default model" shows it; new sessions start on it |
 | 7 | Per-model switch | Switch "Enabled: <name>" | Off: Use disabled with "Off: <reason>"; the model disappears from pickers (SES-05) |
 | 8 | Test | "Test" (tooltip "Load it and send one short prompt") | "Testing..." then a pass/fail line with timing or the error |
@@ -55,4 +55,5 @@ What changed
 - 2026-12-22 UIX/5: the Models panel carries a "Local models" summary (state badge, count, one primary action "Open Local models") that opens this page; it fits a 280 px side column. While local models are off, or Imperium Core is not connected, "Add folder" and "Download" on the setup cards are disabled with the reason in words under the button ("Turn on local models first"). Not yet walked.
 - 2026-12-22 UIX/5: until the local models listing is read (start-up, Imperium Core away, a failed read) the summary shows no "on" or "off" badge, only "Not read yet". Not yet walked.
 - 2026-12-22 UIX/5/walk-fix-r2: with no model table the Models panel's empty state and the Local models summary share one element, so a stacked panel too low for the summary leaves it out whole (with UIX/3's rule) and no longer draws its card's top edge. Walked in chromium at 860 px on the two nodes merged.
+- 2026-12-22 AUTO-NOABLIT: step 5: the "refusals removed" badge, also from the repository's tags. Not yet walked.
 - 2026-12-23 RT-OPT/surface: a llama.cpp row shows its tuning state, with Tune, Re-tune and Cancel (step 11). Not yet walked.

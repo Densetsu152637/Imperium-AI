@@ -160,8 +160,10 @@ impl Agent {
                 self.emit(SessionEvent::Notice {
                     message: format!("loop guard: {what}; the agent is told to change approach"),
                 });
-                let (content, spans) =
-                    join_parts(vec![(Category::User, crate::loop_guard::nudge_text(&what))]);
+                let (content, spans) = join_parts(vec![(
+                    Category::Notice,
+                    crate::loop_guard::nudge_text(&what),
+                )]);
                 self.spans.insert(self.messages.len(), spans);
                 self.messages.push(ChatMessage::User {
                     content,

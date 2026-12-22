@@ -2,15 +2,27 @@
 
 use super::*;
 
-/// The session's scope for a harness turn: the agent's tools (none without
-/// a dispatcher, but the turn's change set), the main conversation, whether anyone attends and
-/// the run's caps.
+/// The names a harness turn's frames may hold: the agent's tools (`None` without a dispatcher)
+/// and, for the root agent, the session's pseudo-tools, which only the user's rules, a frame's
+/// tool set and the agent's own check then narrow.
+pub(super) fn tool_names(side: &AgentSide) -> Option<Vec<&str>> {
+    let pseudo: &[&str] = match &side.parent {
+        None => crate::ratio::PSEUDO_TOOLS,
+        Some(_) => &[],
+    };
+    side.dispatcher.as_ref().map(|_| {
+        let tools = side.tools.iter().map(|t| t.name.as_str());
+        tools.chain(pseudo.iter().copied()).collect()
+    })
+}
+
+/// The session's scope for a harness turn: the agent's tools and the
+/// session's pseudo-tools ([`tool_names`]; none without a dispatcher, but the turn's change
+/// set), the main conversation, whether anyone attends and the run's caps.
 /// For a subagent it is then narrowed to its parent's authority ([`subagent_scope`]).
 pub(super) fn scope(harness: &Harness, side: &AgentSide) -> Result<Scope, String> {
     let own = authority(
-        side.dispatcher
-            .as_ref()
-            .map(|_| side.tools.iter().map(|t| t.name.as_str())),
+        tool_names(side).map(Vec::into_iter),
         side.changes.is_some(),
         side.attended,
         harness.cost_cap,

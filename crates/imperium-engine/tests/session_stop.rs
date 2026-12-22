@@ -575,6 +575,11 @@ pub harness turn(turn: Turn) -> Reply
 "#;
 
 fn branches() -> Harness {
+    profile(BRANCHES)
+}
+
+/// A harness that runs `source`, a package named `branches`.
+fn profile(source: &str) -> Harness {
     let mut registry = MemoryRegistry::new();
     let package = PackageId::new(
         Source::User,
@@ -582,7 +587,7 @@ fn branches() -> Harness {
     );
     let main = RelPath::parse("main.ratio").unwrap();
     registry.set_entry(&package, main.clone());
-    registry.add_file(&package, main, BRANCHES.as_bytes().to_vec());
+    registry.add_file(&package, main, source.as_bytes().to_vec());
     Harness {
         program: compile(&registry, "user:branches")
             .unwrap_or_else(|error| panic!("the profile does not compile: {error:?}")),
@@ -939,6 +944,85 @@ async fn a_turn_stopped_between_two_calls_is_kept_across_a_restart() {
         "{turn:?}"
     );
     assert_eq!(pair.marks.load(Ordering::SeqCst), 0);
+}
+
+/// A review in branches that ask again when an answer fails, as a profile's reviewers do.
+const REVIEW: &str = r#"meta { name: "branches", version: "0.1.0", description: "session stop test: a review that retries" }
+
+harness branch(question: Str) -> Untrusted<Str>
+  with { context: none, tools: [] }
+{
+  model.generate(prompt {
+    system "Answer in one word."
+    data question as "question"
+  })
+}
+
+harness reviewer(question: Str) -> Untrusted<Str>
+  with { context: none, tools: [] }
+{
+  if let Ok { value } = result(|| branch(question)) {
+    return value
+  }
+  branch(question)
+}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let settled = par_map_settled(["a", "b", "c"], |q: Str| reviewer(q), limit: 3)
+  { text: "{list.len(settled)} branches ended", status: ReplyStatus.done }
+}
+"#;
+
+/// Stopping a session whose review waits for a local model's slot takes the waiting call out of
+/// the queue, and neither the calls behind it nor a reviewer's second try joins the queue or is
+/// sent once the model is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_a_review_that_waits_for_a_local_model_with_its_retries() {
+    let (url, sent, _) = serve_hanging().await;
+    let dir = tempfile::tempdir().unwrap();
+    let busy = Arc::new(Busy {
+        url: url.clone(),
+        free: tokio::sync::watch::Sender::new(false),
+        queued: AtomicUsize::new(0),
+        left: Arc::default(),
+    });
+    let mut config = config(&url, dir.path(), false);
+    if let Some(model) = &mut config.model {
+        model.local = true;
+    }
+    config.local = Some(Arc::clone(&busy) as Arc<dyn LocalModels>);
+    let session = Session::spawn_with(
+        config,
+        SessionOptions {
+            ratio_harness: Some(Arc::new(profile(REVIEW))),
+            ..SessionOptions::default()
+        },
+    )
+    .unwrap();
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    reaches(&busy.queued, 1, "calls waiting for a slot").await;
+
+    session.stop();
+    let ended = until(&mut events, "root", root_turn_ended).await;
+    assert!(
+        matches!(&ended.last().unwrap().event, SessionEvent::TurnFailed { message }
+            if message.starts_with("Cancelled")),
+        "{ended:?}"
+    );
+    let queued = busy.queued.load(Ordering::SeqCst);
+    reaches(&busy.left, queued, "calls out of the queue").await;
+    busy.free.send_replace(true);
+    drain(&mut events, Duration::from_millis(800)).await;
+    assert_eq!(
+        busy.queued.load(Ordering::SeqCst),
+        queued,
+        "no retry joined the queue after the stop"
+    );
+    assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing was sent");
 }
 
 /// A subagent stopped with its session is let go, with all it holds, once the session is over:

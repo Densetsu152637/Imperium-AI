@@ -790,7 +790,10 @@ async fn a_recorded_harness_turn_is_replayed_with_no_model_call() {
     assert_eq!(replayed["diverged"], json!([]));
     assert_eq!(replayed["entries"], replayed["replayed"], "{replayed:#}");
     assert!(!replayed["events"].as_array().unwrap().is_empty());
-    assert_eq!(requests.lock().unwrap().len(), called, "no model is called");
+    // The session is given its title in the background meanwhile; that call is not the replay's.
+    let mut asked = requests.lock().unwrap().clone();
+    asked.retain(|body| !body.to_string().contains("You name chat sessions"));
+    assert_eq!(asked.len(), called, "no model is called: {asked:?}");
 
     let missing = rpc(&mut user, "harnesses.replay", turn(2))
         .await

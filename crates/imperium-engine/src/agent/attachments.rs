@@ -291,10 +291,11 @@ impl Agent {
                 .client_for(model, &holder, prompt_tokens, false)
                 .await
                 .map_err(CallError::Unreachable)?;
-            let mut ignore = |_: &str| {};
+            let mut ignore = |_: StreamDelta<'_>| {};
+            let seam = crate::thinking::side_call(model.local);
             let result = ticket
                 .client
-                .stream(
+                .stream_seam(
                     ChatRequest {
                         model: &model.model,
                         messages: &request,
@@ -305,12 +306,13 @@ impl Agent {
                                 .max_tokens()
                                 .map_or(budget, |reserved| reserved.min(budget)),
                         ),
-                        // A description needs no deliberation: no reasoning control is sent.
                         effort: None,
                     },
+                    &seam,
                     &mut ignore,
                 )
                 .await
+                .map(|sent| sent.completion)
                 .map_err(CallError::Model);
             drop(ticket);
             result
