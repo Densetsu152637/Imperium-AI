@@ -31,13 +31,13 @@ export const TOUR_STEPS: TourStep[] = [
     id: "environments",
     title: "Environments and Home",
     body: "An environment is a project: its folders, runtime, agents, and memory. Home holds work that belongs to no environment, such as your own notes and automations.",
-    target: '[data-panel="projects"]',
+    target: '[data-panel="project-list"]',
   },
   {
     id: "sessions",
     title: "Sessions",
-    body: "Each conversation with an agent is a session. They are listed here by environment; pin, archive, or search them, and pick one up where you left off.",
-    target: '[data-panel="sessions"]',
+    body: "Each conversation with an agent is a session. They are listed under their environment; pin, archive, or search them, and pick one up where you left off.",
+    target: '[data-panel="project-list"]',
   },
   {
     id: "composer",

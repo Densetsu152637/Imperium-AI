@@ -128,7 +128,7 @@
     "stage": "UIX/5"
   },
   "apps/desktop/src/panels/NavigationPanels.tsx": {
-    "count": 2,
+    "count": 1,
     "stage": "UIX/3"
   },
   "apps/desktop/src/panels/NewSessionPanel.tsx": {

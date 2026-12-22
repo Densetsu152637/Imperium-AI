@@ -13,7 +13,6 @@ import { watchBackdrop } from "./backdrop/prerender";
 /** What a detached window copies from the main window's layout. */
 export type SelectionFollower = {
   setEnvId: Dispatch<SetStateAction<string | null>>;
-  setEnvView: Dispatch<SetStateAction<boolean>>;
   setSelected: Dispatch<SetStateAction<string | null>>;
 };
 
@@ -25,7 +24,7 @@ export function useWindowLifecycle(
   isDetached: boolean,
   follow: SelectionFollower,
 ): void {
-  const { setEnvId, setEnvView, setSelected } = follow;
+  const { setEnvId, setSelected } = follow;
   useEffect(() => applySettings(settings), [settings]);
 
   // The panels have rendered (child effects run first), so the loading screen can fade out.
@@ -44,8 +43,7 @@ export function useWindowLifecycle(
     return subscribeDoc("layout", () => {
       const next = getLayout();
       setEnvId(next.environment);
-      setEnvView(next.projectView);
       setSelected(next.session);
     });
-  }, [isDetached, setEnvId, setEnvView, setSelected]);
+  }, [isDetached, setEnvId, setSelected]);
 }

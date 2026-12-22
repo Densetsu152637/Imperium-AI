@@ -8,8 +8,8 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Start the app | Launch the app (`pnpm --filter @imperium/desktop tauri dev`, or the installed Imperium) | A window titled "Imperium" opens on a loading screen (no white flash in dark theme), then the main window: titlebar with the buttons Model browser, Local models, Connectors, Plugins, Edit layout, Settings, Help; columns holding the Environments and Sessions panels and a session area |
-| 2 | See the daemon came up | Look at the connection light in the titlebar and the sidebar | No "Imperium Core is not connected." banner. The light shows connected. Home is listed in Environments. The Sessions panel shows "No sessions" or its empty state |
+| 1 | Start the app | Launch the app (`pnpm --filter @imperium/desktop tauri dev`, or the installed Imperium) | A window titled "Imperium" opens on a loading screen (no white flash in dark theme), then the main window: titlebar with the buttons Model browser, Local models, Connectors, Plugins, Edit layout, Settings, Help; columns holding the Projects panel and a session area |
+| 2 | See the daemon came up | Look at the connection light in the titlebar and the sidebar | No "Imperium Core is not connected." banner. The light shows connected. Home is listed in the Projects panel. Its project shows "No sessions" and the panel its empty state |
 | 3 | Confirm what is running | Settings (Ctrl+,) -> Daemon | Row "imperium-core" shows a running status; "Start imperium-core with Imperium" is on; "Keep running after Imperium closes" is visible; row "Log" has "Show log" |
 | 4 | See the first-run guidance | Look at the new-session area and any overlay | The first-run tour dialog "Welcome to Imperium" appears (see ONB-03); the New session view says "Sessions need a model" (see ONB-02) |
 | 5 | Reopen and keep state | Close the window, launch again | The window restores size/layout; with "Reopen where you left off" on, the last project and session are selected; the daemon is reused (no second daemon) |

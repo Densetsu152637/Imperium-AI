@@ -47,7 +47,7 @@ const agentsPanel = ({ state, actions }: PanelCtx): PanelSpec => {
 
 /** The panels about models and the machine. */
 const daemonPanels = ({ state, actions }: PanelCtx): PanelSpec[] => {
-  const { client, envs, overlays } = state;
+  const { client, overlays } = state;
   const { modelTable, localModels } = state.data;
   const { setModelDialog, setCloudPicker } = overlays;
   return [
@@ -55,7 +55,7 @@ const daemonPanels = ({ state, actions }: PanelCtx): PanelSpec[] => {
     { id: "telemetry", title: "Telemetry", body: <TelemetryPanel sessions={state.store.allSessions} models={modelTable?.models ?? []} /> },
     { id: "resources", title: "Resources", body: <ResourcesPanel client={client} /> },
     { id: "usage", title: "Usage", body: <UsagePanel client={client} /> },
-    { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={envs.envView ? envs.envId : null} onOpen={actions.openWorktree} /> },
+    { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={null} onOpen={actions.openWorktree} /> },
   ];
 };
 

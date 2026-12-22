@@ -1,7 +1,7 @@
 // The window's state, before anything is connected: the settings, which window this is, the
 // sessions and environments, the layout, what is open over the workspace, and the daemon's data.
 
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
 import { useSessionStore } from "@imperium/client";
 import { useConfirm } from "@imperium/ui";
@@ -37,8 +37,16 @@ export function useAppState() {
   const restore = settings.restoreSession || isDetached;
   const [status, setStatus] = useState<Status>({ kind: "connecting" });
   const store = useSessionStore(restore ? saved.session : null, cachedSessions);
-  const envs = useEnvironments(restore ? saved.environment : null, restore && saved.projectView);
-  const [sessionSort, setSessionSort] = useState<SessionSort>(saved.sessionSort);
+  const envs = useEnvironments(restore ? saved.environment : null);
+  // A sort saved as "environment" is what every list is now: grouped by project.
+  const [sessionSort, setSessionSort] = useState<SessionSort>(saved.sessionSort === "status" ? "status" : "recent");
+  const [collapsedProjects, setCollapsedProjects] = useState<string[]>(() => (Array.isArray(saved.collapsedProjects) ? saved.collapsedProjects : []));
+  const setProjectOpen = useCallback((projectId: string, open: boolean) => {
+    setCollapsedProjects((all) => {
+      if (open) return all.includes(projectId) ? all.filter((id) => id !== projectId) : all;
+      return all.includes(projectId) ? all : [...all, projectId];
+    });
+  }, []);
   const client = status.kind === "connected" ? status.client : null;
   const layout = useLayoutModel({ saved, client, envId: envs.envId, envIdRef: envs.envIdRef, selected: store.selected, allSessions: store.allSessions });
   const overlays = useOverlays(isDetached, settings.shortcuts);
@@ -64,6 +72,8 @@ export function useAppState() {
     envs,
     sessionSort,
     setSessionSort,
+    collapsedProjects,
+    setProjectOpen,
     layout,
     overlays,
     fold,
