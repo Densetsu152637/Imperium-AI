@@ -105,6 +105,14 @@ function Body({ model, preview, focusSearch, toTree }: { model: FilesModel; prev
         <div className="files-file">
           <span className="files-name">{name}</span>
           {file.folder && <span className="files-folder muted">{visibleName(file.folder)}</span>}
+          {model.changed && (
+            <>
+              <span className="muted">Changed in this session</span>
+              <button type="button" className="small" onClick={model.showDiff}>
+                Show diff
+              </button>
+            </>
+          )}
           {model.copied && (
             <span role={model.copied.ok ? "status" : "alert"} className={`files-copied${model.copied.ok ? " muted" : " files-copied-failed"}`}>
               {model.copied.text}

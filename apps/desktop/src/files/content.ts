@@ -6,8 +6,13 @@
 
 import type { FileContent, FileRoot, FilesReadParams, SessionFile } from "@imperium/protocol";
 
-/** The calls a read makes: the daemon client's. */
-export type FileCaller = { call<Result>(method: string, params?: unknown): Promise<Result> };
+import type { GatedMethod } from "../daemon/userCall.ts";
+
+/** The `files.*` calls the window makes; the app must make each of them for it (`GATED_METHODS`). */
+export type FileMethod = Extract<GatedMethod, `files.${string}`>;
+
+/** The calls a read makes (caller.ts). */
+export type FileCaller = { call<Result>(method: FileMethod, params?: unknown): Promise<Result> };
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -283,7 +288,7 @@ export function locate(roots: readonly FileRoot[], file: SessionFile): { root: n
 }
 
 /** The folder's path as people write it, with the file's path under it: what *Copy path* copies. */
-export function absolutePath(root: FileRoot, path: string): string {
+export function absolutePath(root: Pick<FileRoot, "path">, path: string): string {
   const base = root.path.replace(/[\\/]+$/, "");
   const windows = base.includes("\\") && !base.includes("/");
   return windows ? `${base}\\${path.replaceAll("/", "\\")}` : `${base}/${path}`;

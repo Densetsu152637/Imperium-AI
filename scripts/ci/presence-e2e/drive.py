@@ -134,9 +134,10 @@ def cli(*args: str, timeout: int = 180) -> str:
     return done.stdout
 
 
-def start_daemon() -> subprocess.Popen:
-    """Starts the imperium daemon and waits for it to write its endpoint file."""
-    write(HOME / "config/config.toml", "[daemon]\nsocket = true\n")
+def start_daemon(settings: str = "") -> subprocess.Popen:
+    """Starts the imperium daemon, with `settings` added to its config.toml, and waits for it to
+    write its endpoint file."""
+    write(HOME / "config/config.toml", "[daemon]\nsocket = true\n" + settings)
     out = open(LOGS / "daemon.log", "w")
     daemon_env = env()
     daemon_env["IMPERIUM_LOG"] = "info,imperium_core=debug"

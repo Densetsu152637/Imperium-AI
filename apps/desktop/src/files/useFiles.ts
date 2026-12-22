@@ -20,7 +20,10 @@ import {
   type FileView,
 } from "./content.ts";
 import { withAttachedDaemon } from "../daemon/userCall";
-import { hasOpenRequest, takeOpenRequest, onOpenRequest } from "./openAt.ts";
+import { createLinkResolver, setLinkResolver } from "../sessions/links.ts";
+import { fileCaller } from "./caller.ts";
+import { useChanged } from "./changed.ts";
+import { hasOpenRequest, openDiff, takeOpenRequest, onOpenRequest } from "./openAt.ts";
 import { nodeKey } from "./tree.ts";
 import { useTree, type TreeModel } from "./treeState.ts";
 import type { ViewerApi, ViewerTarget } from "./viewer.tsx";
@@ -46,6 +49,9 @@ export type FilesModel = {
   shown: Shown;
   /** The open file's root, name and folder, for the header line. */
   file: { root: FileRoot; path: string; name: string; folder: string } | null;
+  /** The session changed the open file: `showDiff` opens the Review panel at it. */
+  changed: boolean;
+  showDiff(): void;
   /** Reading the open file again failed; the last content stays on screen. */
   refreshError: string | null;
   refreshing: boolean;
@@ -93,6 +99,8 @@ const NOTHING: Held = { sessionId: null, roots: null, rootsError: null, shown: {
 export function useFiles({ session, client, active }: { session: SessionState | null; client: DaemonClient | null; active: boolean }): FilesModel {
   const sessionId = session?.summary.session_id ?? null;
   const connected = client !== null;
+  /** `files.*` are the user's own calls (caller.ts). */
+  const own = useMemo(() => (client ? fileCaller(client) : null), [client]);
   const [held, setHeld] = useState<Held>(NOTHING);
   const [copied, setCopied] = useState<{ ok: boolean; text: string } | null>(null);
   const [, bump] = useState(0);
@@ -129,29 +137,35 @@ export function useFiles({ session, client, active }: { session: SessionState | 
     onScreen.current = null;
   }, [sessionId]);
 
+  // The links of the open session's transcript and Review rows are placed through it.
   useEffect(() => {
-    if (!active || !client || !sessionId || roots !== null) return;
+    setLinkResolver(own && sessionId ? createLinkResolver(own, sessionId) : null);
+    return () => setLinkResolver(null);
+  }, [own, sessionId]);
+
+  useEffect(() => {
+    if (!active || !own || !sessionId || roots !== null) return;
     let live = true;
-    client
+    own
       .call<FilesRootsResult>("files.roots", { session_id: sessionId })
       .then((result) => live && update(sessionId, { roots: result.roots, rootsError: null }))
       .catch((failure: unknown) => live && update(sessionId, { rootsError: failureText(failure) }));
     return () => {
       live = false;
     };
-  }, [active, client, sessionId, roots, rootsAttempt, update]);
+  }, [active, own, sessionId, roots, rootsAttempt, update]);
 
   /** Reads the file again, showing a loading state when it is not the one already on screen. */
   const read = useCallback(
     async (wanted: Target) => {
-      if (!client || !sessionId) return;
+      if (!own || !sessionId) return;
       const ticket = (sequence.current += 1);
       const screen = onScreen.current;
       const same = screen !== null && screen.sessionId === sessionId && screen.root === wanted.root && screen.path === wanted.path && shownRef.current.kind === "file";
       if (!same) update(sessionId, { shown: { kind: "loading" } });
       update(sessionId, { refreshing: true });
       try {
-        const result = await readFile(client, sessionId, wanted.root, wanted.path, same ? screen.etag : null);
+        const result = await readFile(own, sessionId, wanted.root, wanted.path, same ? screen.etag : null);
         if (ticket !== sequence.current) return;
         if (result.status === "read") {
           onScreen.current = { sessionId, root: wanted.root, path: wanted.path, etag: result.etag };
@@ -166,7 +180,7 @@ export function useFiles({ session, client, active }: { session: SessionState | 
         }
       }
     },
-    [client, sessionId, update],
+    [own, sessionId, update],
   );
 
   // Open (or read again) when the target, the session, the panel or the connection changes.
@@ -227,11 +241,11 @@ export function useFiles({ session, client, active }: { session: SessionState | 
   const edited = useMemo(() => edits.map((edit) => edit.path), [edits]);
   const list = useMemo(
     () =>
-      client && sessionId
+      own && sessionId
         ? (root: number, path: string, showIgnored: boolean) =>
-            client.call<FilesListResult>("files.list", { session_id: sessionId, root, path, ...(showIgnored ? { show_ignored: true } : {}) })
+            own.call<FilesListResult>("files.list", { session_id: sessionId, root, path, ...(showIgnored ? { show_ignored: true } : {}) })
         : null,
-    [client, sessionId],
+    [own, sessionId],
   );
   const tree = useTree({ sessionId, roots, list, active, edited });
 
@@ -282,6 +296,9 @@ export function useFiles({ session, client, active }: { session: SessionState | 
   const root = target && roots ? roots.find((candidate) => candidate.index === target.root) : undefined;
   const file = useMemo(() => (target && root ? { root, path: target.path, ...splitPath(target.path) } : null), [target, root]);
 
+  const fullPath = file ? absolutePath(file.root, file.path) : null;
+  const changed = useChanged(client, sessionId, session?.busy ?? false, active ? fullPath : null);
+
   const copy = useCallback(
     (kind: CopyKind) => {
       if (!file) return;
@@ -329,6 +346,8 @@ export function useFiles({ session, client, active }: { session: SessionState | 
     target,
     shown,
     file,
+    changed,
+    showDiff: () => fullPath !== null && openDiff(fullPath),
     refreshError,
     refreshing,
     copied,
