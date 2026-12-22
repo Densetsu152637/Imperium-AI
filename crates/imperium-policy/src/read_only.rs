@@ -134,6 +134,37 @@ pub(crate) fn classify(line: &str, running: Dialect, checker: &Checker<'_>) -> V
     }
 }
 
+/// Whether `line`, run from `cwd`, is one plain command of the read-only set, so that stopping it
+/// at any moment leaves nothing half done (a Ratio harness's cancellation class).
+///
+/// Narrower than the set itself, which takes `ls && cat a`: a line with a second command, a pipe,
+/// a redirect, a grouping, an escape of the shell or a line break is not one, even where the
+/// character is quoted. What the line reads is not judged here: the permission rules do that.
+#[must_use]
+pub fn is_single_read(line: &str, cwd: &Path) -> bool {
+    const COMPOUND: [char; 9] = ['|', '&', ';', '<', '>', '(', ')', '`', '^'];
+    if line.contains(COMPOUND) || line.chars().any(char::is_control) {
+        return false;
+    }
+    let running = if cfg!(windows) {
+        Dialect::Cmd
+    } else {
+        Dialect::Posix
+    };
+    let analysis = analyse(line, running);
+    if !analysis.parseable || analysis.parts.len() != 1 || !analysis.redirects.is_empty() {
+        return false;
+    }
+    let no_rule = |_: &str| None;
+    let checker = Checker {
+        cwd: cwd.to_path_buf(),
+        home: crate::permissions::home_dir().map(PathBuf::from),
+        walk: false,
+        read_rule: &no_rule,
+    };
+    classify(line, running, &checker).read_only
+}
+
 struct State<'a, 'b> {
     checker: &'a Checker<'b>,
     home: Option<PathBuf>,
@@ -2181,6 +2212,42 @@ mod flag_guard {
                 !denied.contains(entry) && !entry.starts_with("-newer"),
                 "find allows the file-taking {entry}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod single_read_tests {
+    use super::*;
+
+    #[test]
+    fn a_compound_or_redirected_line_is_no_single_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let single = |line: &str| is_single_read(line, dir.path());
+        for line in ["git status", "git log --oneline"] {
+            assert!(single(line), "{line}");
+        }
+        for line in [
+            "git status && git log",
+            "git status; git log",
+            "git status | sort",
+            "git status || git log",
+            "git status & git log",
+            "git status > a.txt",
+            "git status >> a.txt",
+            "git status 2>&1",
+            "sort < a.txt",
+            "(git status)",
+            "git status\ngit log",
+            "git status `git log`",
+            "git status $(git log)",
+            "git log \"--format=a|b\"",
+            "git commit -m x",
+            "cargo test",
+            "",
+        ] {
+            assert!(!single(line), "{line:?}");
         }
     }
 }

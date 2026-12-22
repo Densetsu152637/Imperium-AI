@@ -235,6 +235,13 @@ pub trait ToolProvider: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether the user's own configuration marks `name`, an outside server's tool, read-only: a
+    /// Ratio harness may then stop a call to it at once, and call it from a frame with fewer
+    /// tools than the session. Never what the server says of itself. It skips no question.
+    fn marked_read_only(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Instructions added to the system prompt while the tools are offered.
     fn instructions(&self) -> Option<&str> {
         None

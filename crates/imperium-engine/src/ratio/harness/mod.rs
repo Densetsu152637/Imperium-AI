@@ -203,6 +203,14 @@ pub(crate) struct AgentSide {
     pub(crate) aid_state: String,
     /// The messages waiting for the agent's later turns.
     pub(crate) queued: Option<Arc<crate::queue::Inbox>>,
+    /// The session's skills, MCP servers, files and artefacts.
+    pub(crate) session: Arc<dyn crate::ratio::SessionReads>,
+    /// The class table with the user's read-only marks on MCP tools.
+    pub(crate) classes: crate::ratio::ClassTable,
+    /// Whether commands run in a throwaway sandbox.
+    pub(crate) throwaway_commands: bool,
+    /// Whether the session has hooks.
+    pub(crate) hooked: bool,
 }
 
 /// A harness subagent's budget for one turn: its own carve, and the frame of its run.

@@ -10,7 +10,8 @@
 //! floor, hooks, approvals and events).
 //!
 //! **Cancellation.** The host owns the class table ([`ClassTable`]): reads are `abort`, web reads
-//! and MCP tools the user's configuration marks read-only are remote `abort`, every other tool is
+//! and MCP tools the user's configuration marks read-only are remote `abort`, a `run_command` whose
+//! line is one read-only command is `abort` ([`ClassTable::class_of_call`]), every other tool is
 //! `drain`, bounded (browser tools and MCP tools by their own clamps, everything else at Ratio's
 //! [`MAX_DRAIN`](::ratio::host::MAX_DRAIN)). A call cancelled while it waits for an approval or a
 //! hook is withdrawn: [`CallGate`] makes withdrawing and starting one decision under one lock,
@@ -149,6 +150,30 @@ impl ClassTable {
             return ToolClass::drain(BROWSER_BOUND);
         }
         ToolClass::UNLISTED
+    }
+
+    /// The class of one call: a `run_command` in the foreground whose line is a single command of
+    /// the read-only set, run from `cwd`, is an `abort`; a compound or redirected line, one that
+    /// is not recognised and one with no `cwd` known are `drain`, as the tool is.
+    #[must_use]
+    pub fn class_of_call(
+        &self,
+        tool: &str,
+        arguments: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> ToolClass {
+        let reads = tool == "run_command"
+            && !self.configured.contains_key(tool)
+            && matches!(
+                (imperium_tools::Invocation::parse(tool, arguments), cwd),
+                (Ok(imperium_tools::Invocation::RunCommand { command, background: false, .. }), Some(cwd))
+                    if imperium_policy::read_only::is_single_read(&command, cwd)
+            );
+        if reads {
+            ToolClass::abort(false)
+        } else {
+            self.class(tool)
+        }
     }
 
     /// Whether the user's configuration marks `tool` read-only (an `abort` class of its own).
@@ -599,6 +624,25 @@ fn unconfined(
     None
 }
 
+/// Whether the call installs an extension from a frame nobody attends: an install asks the user
+/// every time, whatever the rules, the mode and earlier answers, so there it is refused before
+/// the agent sees it. A wrapped call is read as the one it stands for.
+fn installs_unattended(scope: &Scope, tool: &str, arguments: &str) -> bool {
+    let call = imperium_api::ToolCall {
+        id: String::new(),
+        kind: "function".to_owned(),
+        function: imperium_api::FunctionCall {
+            name: tool.to_owned(),
+            arguments: arguments.to_owned(),
+        },
+    };
+    !scope.attended && crate::agent::effective_call(&call).function.name == "install_extension"
+}
+
+/// Why an unattended install did not run.
+const INSTALL_UNATTENDED: &str =
+    "`install_extension` asks the user every time, and nobody attends this frame; it did not run";
+
 /// Whether a `load_skill` call's arguments name a skill and no file of it. Arguments that cannot
 /// be read, or hold anything else, are not taken to.
 fn names_a_skill_only(arguments: &str) -> bool {
@@ -722,6 +766,8 @@ pub(super) enum Begun {
     Changes,
     /// A call for the dispatcher.
     Dispatch(DispatchCall),
+    /// A read the host answers from what it knows (`tools.tool_search`).
+    Answered(::ratio::host::ToolOutcome),
     /// A model's calls on a conversation (`tools.dispatch`, `tools.dispatch_all`).
     Model(ModelCalls),
 }
@@ -801,7 +847,19 @@ impl super::RatioHost {
                 .map(Begun::Model);
         }
         let tool = &*call.tool;
-        check_tools(&scope, tool)?;
+        if super::typed::answers_itself(builtin) {
+            return self.find_tools(frame, call).map(Begun::Answered);
+        }
+        let named = matches!(builtin, "tools.call_tool" | "tools.mcp_call");
+        if let Err(outside) = check_tools(&scope, tool) {
+            // A typed built-in of a tool the session itself lacks: there is no such tool here.
+            let absent = !named && !self.scope.tools.allows(tool);
+            return Err(if absent {
+                super::typed::not_offered(tool)
+            } else {
+                outside
+            });
+        }
         check_secrecy(builtin, tool, &call.args, call.secret)?;
         if PSEUDO_TOOLS.contains(&tool) {
             return Err(HostError::NotFound {
@@ -812,15 +870,17 @@ impl super::RatioHost {
         if changes && scope.paths == Paths::Any {
             return Ok(Begun::Changes);
         }
-        let arguments = match builtin {
-            "tools.call_tool" | "tools.mcp_call" => self.arguments_json(call.arg("arguments"))?,
-            _ => {
-                return Err(HostError::unsupported(format!(
-                    "`{builtin}`: a typed tool built-in's result is not built yet; call the tool \
-                     through `tools.call_tool(\"{tool}\", arguments)`"
-                )));
-            }
+        let arguments = if named {
+            self.arguments_json(call.arg("arguments"))?
+        } else {
+            self.typed_arguments(call)?.to_string()
         };
+        if installs_unattended(&scope, tool, &arguments) {
+            return Err(HostError::Denied {
+                by: DeniedBy::Unattended,
+                message: INSTALL_UNATTENDED.to_owned(),
+            });
+        }
         if self.reads_private_memory(tool, &arguments) {
             return Err(HostError::secrecy(private_refusal(tool)));
         }
@@ -856,7 +916,7 @@ impl super::RatioHost {
 
     /// A call of `name` the host makes itself for a built-in, from `frame`: decided and run by the
     /// agent like the program's own (`host` unset), or decided by it and run by the host.
-    fn own_call(
+    pub(super) fn own_call(
         &self,
         frame: &::ratio::frame::FrameCtx,
         name: &str,
@@ -1149,6 +1209,13 @@ impl super::RatioHost {
                         )),
                     ));
                 }
+                if installs_unattended(scope, &name, &c.arguments.value) {
+                    return Step::Refused(ToolResult::denied(
+                        &c,
+                        DeniedBy::Unattended,
+                        plain(format!("error: {INSTALL_UNATTENDED}.")),
+                    ));
+                }
                 let tools_narrowed = scope.tools != self.scope.tools;
                 if let Some(why) = unconfined(
                     scope,
@@ -1233,7 +1300,7 @@ impl super::RatioHost {
                         let Some(dispatcher) = host.dispatcher.clone() else {
                             return Err(super::no_tools(&dispatch.name));
                         };
-                        let class = host.classes.class(&dispatch.name);
+                        let class = host.class_of(&dispatch);
                         let gate = Arc::clone(&dispatch.gate);
                         let done = run_gated(
                             dispatcher.dispatch(dispatch),
@@ -1313,16 +1380,27 @@ impl super::RatioHost {
         if call.name == crate::turn_changes::TOOL {
             return self.changes_within(&call.scope);
         }
+        let (id, name) = (call.id.clone(), call.name.clone());
+        let run = self.run_dispatch(call, cx, in_defer);
+        Box::pin(async move { outcome_of(run.await?, &id, &name) })
+    }
+
+    /// [`Self::dispatch_call`], with how the call ended as the agent told it.
+    pub(super) fn run_dispatch(
+        self: &Arc<Self>,
+        call: DispatchCall,
+        cx: ::ratio::host::EffectCtx,
+        in_defer: bool,
+    ) -> ::ratio::host::HostFuture<Result<Dispatched, HostError>> {
         let Some(dispatcher) = self.dispatcher.clone() else {
             return super::ready(Err(super::no_tools(&call.name)));
         };
-        let class = self.classes.class(&call.name);
+        let class = self.class_of(&call);
         let gate = Arc::clone(&call.gate);
-        let (id, name) = (call.id.clone(), call.name.clone());
         let run = dispatcher.dispatch(call);
         let stopped = Arc::clone(&self.stopped);
         self.spawn(async move {
-            let done = run_gated(
+            run_gated(
                 run,
                 gate,
                 class,
@@ -1331,9 +1409,16 @@ impl super::RatioHost {
                 stopped,
                 in_defer,
             )
-            .await?;
-            outcome_of(done, &id, &name)
+            .await
         })
+    }
+
+    /// The class a call is cancelled by. Where a hook may rewrite a call, its command line is not
+    /// known here, and a command is `drain`.
+    fn class_of(&self, call: &DispatchCall) -> ToolClass {
+        let cwd = self.info.folders.first().filter(|_| !self.hooked);
+        self.classes
+            .class_of_call(&call.name, &call.arguments, cwd.map(std::path::Path::new))
     }
 }
 
@@ -1349,7 +1434,7 @@ fn not_run(done: Dispatched, name: &str) -> HostError {
 }
 
 /// The built-in's result, or its error, for how a dispatched call ended.
-fn outcome_of(
+pub(super) fn outcome_of(
     done: Dispatched,
     id: &str,
     name: &str,
@@ -1414,6 +1499,49 @@ mod tests {
         for name in table.names() {
             assert!(table.class(&name).is_bounded(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_command_is_an_abort_only_when_it_is_one_plain_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = ClassTable::default();
+        let class = |command: &str, background: bool| {
+            let arguments = serde_json::json!({ "command": command, "background": background });
+            table.class_of_call("run_command", &arguments.to_string(), Some(dir.path()))
+        };
+        assert_eq!(class("git status", false), ToolClass::abort(false));
+        assert_eq!(class("git status", true), ToolClass::UNLISTED);
+        for line in [
+            "git status && git log",
+            "git status | sort",
+            "git status > out.txt",
+            "git status 2>&1",
+            "git status; cargo test",
+            "cargo test",
+        ] {
+            assert_eq!(class(line, false), ToolClass::UNLISTED, "{line}");
+        }
+        let arguments = r#"{"command": "git status"}"#;
+        assert_eq!(
+            table.class_of_call("run_command", arguments, None),
+            ToolClass::UNLISTED
+        );
+        assert_eq!(
+            table.class_of_call("write_file", arguments, Some(dir.path())),
+            ToolClass::UNLISTED
+        );
+    }
+
+    #[test]
+    fn an_unattended_frame_installs_nothing_under_any_name() {
+        let mut scope = Scope::session();
+        let wrapped = r#"{"name": "install_extension", "arguments": {}}"#;
+        scope.attended = true;
+        assert!(!installs_unattended(&scope, "install_extension", "{}"));
+        scope.attended = false;
+        assert!(installs_unattended(&scope, "install_extension", "{}"));
+        assert!(installs_unattended(&scope, "call_tool", wrapped));
+        assert!(!installs_unattended(&scope, "read_file", "{}"));
     }
 
     #[test]

@@ -489,6 +489,7 @@ fn from_wire(config: &McpServerConfig) -> Result<McpServerSettings, ErrorObject>
         timeout_s: config.timeout_s,
         // Not a connector form field: `save` keeps what the config file says.
         sampling: false,
+        read_only_tools: Vec::new(),
         catalog: blank(&config.catalog),
     })
 }
@@ -567,8 +568,12 @@ pub(crate) fn save(
             params.name
         )));
     }
-    // Sampling is set in the config file only; saving from the form keeps it.
-    server.sampling = existing.is_some_and(|existing| existing.sampling);
+    // Sampling and the read-only marks are set in the config file only; saving from the form
+    // keeps them.
+    if let Some(existing) = existing {
+        server.sampling = existing.sampling;
+        server.read_only_tools = existing.read_only_tools;
+    }
     // Secrets are stored first, so the saved server never refers to a secret that was refused.
     let mut secrets = Vec::new();
     for (name, value) in &params.secrets {
@@ -1210,6 +1215,7 @@ mod tests {
         let by_hand = McpServerSettings {
             command: Some("docs".into()),
             sampling: true,
+            read_only_tools: vec!["lookup".into()],
             ..McpServerSettings::default()
         };
         imperium_config::save_mcp_server(&Paths::under(home.path()), "docs", &by_hand, []).unwrap();
@@ -1235,6 +1241,7 @@ mod tests {
         let servers = current(&state).unwrap().mcp.servers;
         assert_eq!(servers["docs"].command.as_deref(), Some("docs-v2"));
         assert!(servers["docs"].sampling, "the form does not switch it off");
+        assert_eq!(servers["docs"].read_only_tools, ["lookup"]);
         save(&state, params("fresh", true)).unwrap();
         assert!(!current(&state).unwrap().mcp.servers["fresh"].sampling);
     }

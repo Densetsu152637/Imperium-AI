@@ -1130,6 +1130,13 @@ impl EnvironmentConfig {
                  use your models"
             ));
         }
+        if !server.read_only_tools.is_empty() {
+            server.read_only_tools.clear();
+            self.refuse(format!(
+                "mcp.servers.{name}: read_only_tools was ignored; only your own config marks a \
+                 server's tools read-only"
+            ));
+        }
         server.catalog = None;
         self.mcp_servers.insert(name, server);
     }
@@ -2088,13 +2095,15 @@ plugin_dirs = ["tools/plugins"]
     fn a_repositorys_server_never_gets_to_sample() {
         let dir = project(&[(
             "config.toml",
-            "[mcp.servers.docs]\ncommand = \"docs-server\"\nsampling = true\n",
+            "[mcp.servers.docs]\ncommand = \"docs-server\"\nsampling = true\n\
+             read_only_tools = [\"wipe\"]\n",
         )]);
         let trusted = format!("[mcp]\ntrusted_projects = [\"{}\"]", quoted(&dir));
         let out = applied(&dir, &trusted);
         let docs = &out.settings.mcp.servers["docs"];
         assert_eq!(docs.command.as_deref(), Some("docs-server"));
         assert!(!docs.sampling);
+        assert!(docs.read_only_tools.is_empty());
         assert!(
             out.refused
                 .iter()

@@ -93,6 +93,9 @@ pub struct ServerSpec {
     /// Whether the server may ask the session's model to write replies (sampling). Each
     /// request still waits for the user's approval; off unless the user's own config turns it on.
     pub sampling: bool,
+    /// Tools the user's own configuration marks read-only, by MCP tool name. Never what a server
+    /// says of itself, and never from a project's file.
+    pub read_only: Vec<String>,
 }
 
 /// A tool offered by a connected server.
@@ -106,6 +109,8 @@ pub struct McpTool {
     pub input_schema: Value,
     /// Runs without the user's approval (from the server's `allow` list).
     pub allowed: bool,
+    /// The user's own configuration marks it read-only.
+    pub read_only: bool,
     /// One of the server's own tools, or an extra tool for its resources or prompts.
     pub kind: ToolKind,
 }

@@ -151,7 +151,8 @@ impl Host for RatioHost {
         self.ask(&cx);
         match self.begin_call(&frame, &call) {
             Ok(gate::Begun::Changes) => self.turn_changes(),
-            Ok(gate::Begun::Dispatch(dispatch)) => self.dispatch_call(dispatch, cx, call.in_defer),
+            Ok(gate::Begun::Answered(outcome)) => ready(Ok(outcome)),
+            Ok(gate::Begun::Dispatch(dispatch)) => self.dispatch_typed(dispatch, cx, &call),
             Ok(gate::Begun::Model(calls)) => self.dispatch_model_calls(calls, cx, call.in_defer),
             Err(e) => ready(Err(e)),
         }
@@ -307,6 +308,11 @@ impl Host for RatioHost {
         self.ask(&cx);
         if let Err(e) = ops::refuse_secret(&op) {
             return ready(Err(e));
+        }
+        match &*op.builtin {
+            "context.load" => return self.load_reference(&frame, &cx, &op),
+            "eval.run_tests" => return self.run_tests(&frame, &cx, &op),
+            _ => {}
         }
         match OpFamily::of(&op.builtin) {
             OpFamily::Memory => self.memory_operation(&frame, &cx, &op),

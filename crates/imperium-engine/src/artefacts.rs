@@ -79,7 +79,7 @@ pub(crate) fn handle_message(id: &str, text: &str) -> String {
 }
 
 /// The headings and file starts of `text`, or its first lines when it has none.
-fn outline(text: &str) -> Vec<String> {
+pub(crate) fn outline(text: &str) -> Vec<String> {
     let clip = |line: &str| {
         line.trim()
             .chars()

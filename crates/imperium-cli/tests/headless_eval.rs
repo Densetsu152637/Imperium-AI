@@ -2929,6 +2929,58 @@ async fn sandboxed_commands_run_in_a_copy_that_reaches_the_host_only_with_apply(
     }
 }
 
+/// A profile's `eval.run_tests` runs in the run's throwaway sandbox, and nowhere when there is
+/// none: the user's own folder never sees what the command wrote.
+#[tokio::test]
+async fn a_profiles_tests_run_in_the_throwaway_sandbox_or_not_at_all() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let config = Paths::under(daemon.data.path()).config_dir().to_path_buf();
+    let folder = config.join("harnesses/tester");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("main.ratio"),
+        r#"meta { name: "tester", version: "0.1.0", description: "Runs a test command" }
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let how = match result(|| eval.run_tests("echo x > ran.txt && echo test result: ok. 3 passed")) {
+    Ok { value } => "ran {value.passed} {value.ok}",
+    Err { error } => "refused: {text.show(error)}",
+  }
+  { text: how, status: ReplyStatus.done }
+}
+"#,
+    )
+    .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    // No model is called: the profile makes the call itself.
+    let (url, _) = endpoint(vec![text_body("unused")]).await;
+    let outcome = daemon
+        .run(&run_args(
+            "Run the tests.",
+            workspace.path(),
+            &url,
+            &[
+                "--json",
+                "--harness",
+                "user:tester",
+                "--permission-mode",
+                "full",
+            ],
+        ))
+        .await;
+    let reply = outcome.json["final_reply"].as_str().unwrap_or_default();
+    if has_throwaway() {
+        assert_eq!(reply, "ran 3 true", "{:#}", outcome.json);
+    } else {
+        assert!(reply.starts_with("refused: "), "{:#}", outcome.json);
+        assert!(reply.contains("unattended"), "{reply}");
+    }
+    assert!(!workspace.path().join("ran.txt").exists());
+}
+
 #[tokio::test]
 async fn a_secret_file_never_reaches_the_copy() {
     if !throwaway_or_skip() {

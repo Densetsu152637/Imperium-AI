@@ -223,6 +223,7 @@ async fn run(options: Options) -> Outcome {
         clients: Default::default(),
         local: None,
         tools: vec![Arc::new(McpTools::new(vec![ServerSpec {
+            read_only: Vec::new(),
             name: "w".into(),
             launch: Launch::Http {
                 url: mcp_server(Arc::clone(&replies)).await,
