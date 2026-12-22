@@ -45,3 +45,14 @@ export function repoName(root: string): string {
 export function filesIn(files: ReviewFile[], repo: string): ReviewFile[] {
   return files.filter((file) => file.repo === repo);
 }
+
+/**
+ * Why the review's actions (Accept, Reject, Commit, Open pull request) cannot run now, in the words
+ * the pane shows beside the disabled controls; null when they can. The session's own turn comes
+ * first: it outlasts an action of the pane's.
+ */
+export function reviewBlocked(busy: boolean, working: boolean): string | null {
+  if (busy) return "The session is working: accept, reject and commit when its turn ends.";
+  if (working) return "Working…";
+  return null;
+}

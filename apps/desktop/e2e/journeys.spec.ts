@@ -30,7 +30,7 @@ for (const journey of JOURNEYS) {
       await reduceTransparency(page);
       await expectReducedTransparency(page);
       await expectAccessible(page, journey.id);
-      await captureMatrix(page, testInfo, journey.id);
+      await captureMatrix(page, testInfo, journey.id, journey.extraSizes);
     });
   });
 }

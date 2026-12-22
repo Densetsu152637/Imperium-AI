@@ -6,13 +6,15 @@ import { Children, isValidElement, useEffect, useMemo, useRef, useState } from "
 import type { ModelRow } from "@imperium/protocol";
 
 import { EmptyState, Markdown, type MarkdownComponents } from "@imperium/ui";
+import { DetailTip } from "../components/DetailTip";
 import { useModelNames } from "../models/modelNames";
 import type { SessionState } from "@imperium/client";
 import { LINGER_MS, liveTelemetry, telemetryTable, withLingering, type Lingering, type TelemetryRow } from "../models/telemetry";
 
 /**
  * The shared table. A body row's first cell (the model, which may be cut short) carries its full
- * name on hover and, under 22 rem, the `in` and `out` figures its hidden columns would show.
+ * name in a tooltip (hover, keyboard focus or a tap) and, under 22 rem, the `in` and `out` figures
+ * its hidden columns would show.
  */
 const TABLE: MarkdownComponents = {
   table: ({ children }) => <table className="table compact">{children}</table>,
@@ -24,8 +26,8 @@ const TABLE: MarkdownComponents = {
     if (name === null || !isValidElement(first) || first.type !== "td") return <tr>{children}</tr>;
     return (
       <tr>
-        <td title={name}>
-          {name}
+        <td>
+          <DetailTip details={[name]}>{name}</DetailTip>
           <span className="cell-sub cell-sub-narrow">
             {text(tokensIn)} in · {text(tokensOut)} out
           </span>
