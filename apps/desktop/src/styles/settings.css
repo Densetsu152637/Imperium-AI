@@ -529,3 +529,22 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+/* ---- Unsaved drafts (unsavedEdits.tsx) ---- */
+/* A draft pane stays mounted while another pane shows; shown, its rows sit in the body as if
+   rendered there. */
+.settings-kept-pane:not([hidden]) {
+  display: contents;
+}
+
+/* The question before closing with unsaved drafts sits where the other notices do. */
+.settings-content > .settings-unsaved {
+  margin: var(--sp-3) var(--dialog-gutter) 0;
+}
+
+.settings-unsaved-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}

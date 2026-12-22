@@ -8,10 +8,10 @@ Replaces: none.
 
 Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | # | Intent | Action | Expected visible result |
-| 1 | Find the rows | Ctrl+, then "Personality", or type a row label in "Search settings" | Each row shows its label, a description ending in the key in brackets, and its control. The row is a special select (PersonalityRow), not a text field; it is disabled until the personality list loads ("Loading...") and shows "Could not list personalities: <reason>" on failure. |
-| 2 | Change a value | Edit each row in the table below by its control type | Saved without a button: toggles and selects at once, text/number/list on Enter or blur. No error notice. A "reset" link appears and, when the setting needs a restart, the warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
+| 1 | Find the rows | Ctrl+, then "Personality", or type a row label in "Search settings" | Each row shows its label, a plain description (no key), a "Needs restart" badge when a change applies only after imperium-core restarts, and its control. The row is a special select (PersonalityRow), not a text field; it is disabled until the personality list loads ("Loading...") and shows "Could not list personalities: <reason>" on failure. |
+| 2 | Change a value | Edit each row in the table below by its control type | Saved without a button: toggles and selects at once, text/number/list on Enter, on blur, or when Esc closes Settings. No error notice. A "Reset" button appears and, for a row marked "Needs restart", the warn notice "Restart to apply" with "Restart now" (desktop app running imperium-core) or the words "Restart it from the desktop app or where it runs" |
 | 3 | Prove the effect | Do the proof for each group (see "Effects to confirm") | The behaviour changes as described |
-| 4 | Reset | Click "reset" on each changed row | The row returns to its default (shown as placeholder or "Default" in a select) and the link disappears |
+| 4 | Reset | Click "Reset" on each changed row | The row returns to its default (shown as placeholder or "Default" in a select) and the button disappears |
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
@@ -24,11 +24,12 @@ Settings in this journey
 
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
-| `policy.personality` | Personality | select (special row: personalities from the daemon, plus None) | The root agent's voice with the user, by id: a file in <config>/personalities/ (which wins) or a workflow pack's personalities/ folder. none turns it off; an id that is not found uses marcus_aurelius. Applies to new sessions; subagents never get one. | user or agent |
+| `policy.personality` | Personality | select (special row: personalities from the daemon, plus None) | The voice the main agent uses with you: a personality from your personalities folder (which wins) or from a workflow pack. None turns it off; one that is not found falls back to the default. Applies to new sessions; subagents never get one. | user or agent |
+| `policy.voice_strength` | Voice strength | select | on, off. on applies the workflow pack's voice-strength rules to the selected personality; off leaves its text alone. Nothing is added when no pack has the rules or the personality is none. Applies to new sessions; subagents never get it. | user only |
 
 Success criteria
 
-- Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
+- Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Config file") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
@@ -50,3 +51,6 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: step 1: descriptions no longer end in the key (S-20) and rows that apply after a restart carry a "Needs restart" badge (F-03); step 2 notice is "Restart to apply" and Esc saves a typed value; step 4 button reads "Reset"; the config file row is "Config file". Not walked.
+- 2026-12-20 UX-REWORK/settings-1 (copy): the quoted setting descriptions follow the plain-language rewrite in the registry (no raw keys, environment variables or method names; F-02).
+- 2026-12-22 TRAIN-SYNC: added the Voice strength row (`policy.voice_strength`) to the settings table. Not walked.

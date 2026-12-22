@@ -23,7 +23,7 @@ Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `daemon.port` | Port | number | Port of the local WebSocket listener; 0 picks a free port at each start. | user only |
-| `daemon.server` | Server mode | toggle | Run as a server: plugin approvals, turning auto-merge on, trust and prompt grants of mods, and the container tier are refused, and clients are told. The server image sets it through IMPERIUM_DAEMON__SERVER, which config.toml cannot override. | user only |
+| `daemon.server` | Server mode | toggle | Run as a shared server: plugin approvals, turning auto-merge on, trusting mods and granting their prompts, and the container tier are refused, and connected apps are told. The server image turns it on through its environment, which this setting cannot override. | user only |
 | `daemon.socket` | Local socket | toggle | Also listen on a local socket only your user can open (a Unix domain socket, or a Windows named pipe), speaking the same protocol with the same token, which the imperium command needs for evaluation runs and the desktop app for plugin approvals, and which an SSH forward can reach. On by default. | user only |
 
 Success criteria
@@ -50,4 +50,6 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1 (copy): the quoted setting descriptions follow the plain-language rewrite in the registry (no raw keys, environment variables or method names; F-02).
+- 2026-12-20 UX-REWORK/settings-1 fix-r1: Settings' "Restart to apply" notice asks "Save changes before restarting?" while Permissions, Budgets or API hold a draft (POL-01 branch).
 - 2026-12-20 UX-REWORK/shell-1: banner text now names "Imperium Core" (F-23).
