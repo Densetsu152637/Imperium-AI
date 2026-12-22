@@ -151,5 +151,5 @@ timing, the room (bounds, roaming, separation, pairing, layout), the per-nursery
 
 ## Licence
 
-MIT. Parts are ported from Pixel Pets (also MIT, same author); see `NOTICE` and
+MIT + No AI License (see `LICENSE`). Parts are ported from Pixel Pets (also MIT, same author); see `NOTICE` and
 `LICENSE-pixel-pets`.

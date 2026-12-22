@@ -2,7 +2,7 @@
   "name": "@imperium/protocol",
   "version": "0.1.0",
   "description": "TypeScript types for the Imperium daemon protocol, generated from the Rust crate imperium-protocol",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "exports": {
