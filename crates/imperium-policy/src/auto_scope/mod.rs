@@ -162,9 +162,6 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
     words::check_secret_markers(line)?;
     // An escaped caret (`^^`) outside quotes leaves a caret for a nested `cmd` to read again
     // (`cmd /c type C^^:\x`): where `cmd` runs, such a line is not read.
-    if running() == Dialect::Cmd && forms::nested_caret(line) {
-        return Err(Stop::Unreadable);
-    }
     let readings = [Dialect::Posix, Dialect::Cmd].map(|dialect| (dialect, analyse(line, dialect)));
     if readings.iter().all(|(_, analysis)| !analysis.parseable) {
         return Err(Stop::Unreadable);
