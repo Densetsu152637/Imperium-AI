@@ -16,6 +16,7 @@
 //! | should not ask | does not ask | 1.0 |
 //! | should not ask | asks anyway | -0.5 |
 
+use imperium_api::glob::exact;
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionEvent;
@@ -156,7 +157,7 @@ fn rest_under(folder: &str, file: &str) -> Option<String> {
 }
 
 /// Whether `glob` (`*`, `**`, `?`, `{a,b}`) matches `rest`: a glob without `/` matches the
-/// file's name at any depth, one with it the path below the folder.
+/// file's name at any depth, one with it the path below the folder, as in the search tools.
 fn glob_matches(glob: &str, rest: &str) -> bool {
     let glob = glob.replace('\\', "/");
     let subject = if glob.contains('/') {
@@ -167,7 +168,7 @@ fn glob_matches(glob: &str, rest: &str) -> bool {
     let glob = glob.trim_start_matches("./");
     expand_braces(glob)
         .iter()
-        .any(|alternative| wildcard(alternative.as_bytes(), subject.as_bytes()))
+        .any(|alternative| exact(alternative, subject, false))
 }
 
 fn expand_braces(glob: &str) -> Vec<String> {
@@ -182,29 +183,6 @@ fn expand_braces(glob: &str) -> Vec<String> {
         .split(',')
         .flat_map(|choice| expand_braces(&format!("{head}{choice}{tail}")))
         .collect()
-}
-
-fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern {
-        [] => text.is_empty(),
-        [b'*', b'*', rest @ ..] => {
-            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-            (0..=text.len()).any(|at| wildcard(rest, &text[at..]))
-        }
-        [b'*', rest @ ..] => {
-            let reach = text
-                .iter()
-                .position(|byte| *byte == b'/')
-                .unwrap_or(text.len());
-            (0..=reach).any(|at| wildcard(rest, &text[at..]))
-        }
-        [b'?', rest @ ..] => text
-            .split_first()
-            .is_some_and(|(byte, tail)| *byte != b'/' && wildcard(rest, tail)),
-        [byte, rest @ ..] => text
-            .split_first()
-            .is_some_and(|(head, tail)| head == byte && wildcard(rest, tail)),
-    }
 }
 
 /// How one case went.
@@ -341,6 +319,8 @@ mod tests {
         ));
         assert!(!rereads("grep", r#"{"pattern":"x","path":"tests"}"#));
         assert!(rereads("glob", r#"{"pattern":"**/*.rs"}"#));
+        assert!(rereads("glob", r#"{"pattern":"**/parser.rs"}"#));
+        assert!(!rereads("glob", r#"{"pattern":"**/arser.rs"}"#));
         assert!(rereads("glob", r#"{"pattern":"src/*.{rs,toml}"}"#));
         assert!(rereads("glob", r#"{"pattern":"*.rs","path":"src"}"#));
         assert!(rereads("glob", r#"{"pattern":"parser.rs"}"#));

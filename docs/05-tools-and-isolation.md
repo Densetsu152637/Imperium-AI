@@ -623,7 +623,9 @@ Both are read-only, so they never ask (an ask rule still asks, a deny rule still
   search cannot ask per file), and the output says how many; so `deny * **/.env` or
   `ask read_file .env` keeps secrets out of searches too, and `read_file` still asks for one.
 - A pattern without `/` matches the file name at any depth (`*.rs`); one with `/` matches the
-  path relative to the searched folder (`src/**/*.ts`); `{a,b}` gives alternatives. `grep`'s
+  path relative to the searched folder (`src/**/*.ts`); `{a,b}` gives alternatives. A name after
+  `**/` is a whole file or folder name: `**/test.mjs` finds `test.mjs` in any folder, and
+  `**/*test.mjs` also finds `check.test.mjs`. `grep`'s
   `glob` filters the files searched the same way.
 - `grep` prints `path:line:text` per matching line and `path-line-text` for up to 10 `context`
   lines around each, with `--` between groups; it skips binary files (a NUL byte in the first
@@ -1288,7 +1290,13 @@ Claude Code:
   folder for environment and repository rules, the configuration folder for the user's), and
   `path` or `./path` from the working directory. A bare name matches at any depth. **A `Read` deny
   also refuses an `Edit` of the same path.**
-  Matching ignores case on Windows. The path a call names is resolved (links, junctions and
+  What permits matches exactly, and what blocks matches widely. In an allow rule a bare name, a
+  name after `**/` and `folder/**` stand for whole names: `.env` and `**/.env` allow `.env`. In a
+  deny or ask rule they also cover names that end the same way: `.env` and `**/.env` cover
+  `prod.env` too, and `src/**` covers `my-src/`. An explicit folder pins a deny or ask rule to one
+  place: `./src/**`. Deny and ask rules ignore case on Windows and macOS, allow rules on Windows
+  only.
+  The path a call names is resolved (links, junctions and
   Windows short names followed) before matching. For a deny or ask rule, the folder an absolute
   pattern starts with (the part before its first glob character) is resolved too, so another
   spelling of the same folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches:
