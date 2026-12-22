@@ -109,3 +109,24 @@
   font-size: var(--fs-sm);
   line-height: var(--lh-ui);
 }
+
+/* ---- Words beside a control that is working or cannot run (Resources' Unload, Worktrees' Refresh) ---- */
+.unload-action,
+.worktrees-refresh {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-xs);
+}
+
+/* Why a worktree's Sync, Merge or Remove cannot run: muted lines under its name, one per action. */
+.worktree-reason {
+  display: block;
+  margin-top: var(--sp-1);
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-ui);
+  white-space: normal;
+}

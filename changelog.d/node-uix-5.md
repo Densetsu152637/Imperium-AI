@@ -12,4 +12,8 @@ section: Changed
 - In the Review panel a changed file's row folds with one button, and its Accept and Reject sit beside
   it, always shown. Review, Browser, Preview, Resources, Usage, Telemetry, Worktrees, the pull-request
   card and a knowledge agent's section say in words why an action cannot run, or what it is doing, and
-  keep their details in tooltips that the keyboard and a tap can reach, not in hover-only titles.
+  keep their details in tooltips that the keyboard and a tap can reach, not in hover-only titles. A
+  Worktrees row lists under its name why Sync, Merge or Remove cannot run.
+- A button that is working (Unload in Resources, Refresh in Worktrees) stays in place and keeps keyboard
+  focus, and the reason lines of the Review panel and the pull-request card keep their height, so rows
+  and buttons do not move when an action starts and ends.

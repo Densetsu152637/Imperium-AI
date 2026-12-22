@@ -155,3 +155,11 @@
   margin: 0;
   font-size: var(--fs-sm);
 }
+
+/* Why the switches cannot be changed now. It keeps one line's height while empty, so the buttons
+   under it do not move when a switch starts and ends its work. */
+.pr-reason {
+  min-height: calc(1em * var(--lh-ui));
+  margin: 0;
+  line-height: var(--lh-ui);
+}

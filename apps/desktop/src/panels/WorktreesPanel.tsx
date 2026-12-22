@@ -23,7 +23,7 @@ import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
 import { callAsUser } from "../daemon/userCall";
 import { MergeDialog } from "../sessions/MergeDialog";
-import { actionsFor, distance, folderName, formatBytes, groupByRepo, holdsWork, ownerLabel, shortRepo } from "../worktrees/model";
+import { actionsFor, blockedLines, distance, folderName, formatBytes, groupByRepo, holdsWork, ownerLabel, shortRepo } from "../worktrees/model";
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -127,8 +127,14 @@ export function WorktreesPanel({
           }
         />
       ) : (
-        <div>
-          <IconButton icon={RefreshCw} size="sm" label="Refresh" tooltip={loading ? "Refreshing…" : undefined} onClick={load} disabled={loading} />
+        <div className="worktrees-refresh">
+          {/* While it refreshes the button stays (aria-disabled, presses ignored) and the words beside it say so. */}
+          <IconButton icon={RefreshCw} size="sm" label="Refresh" aria-disabled={loading} onClick={() => !loading && load()} />
+          {loading && (
+            <span className="muted" role="status">
+              Refreshing…
+            </span>
+          )}
         </div>
       )}
       {groups.map((group) => (
@@ -150,10 +156,17 @@ export function WorktreesPanel({
             <tbody>
               {group.rows.map((row) => {
                 const actions = actionsFor(row);
+                const reasons = blockedLines(actions);
                 return (
                   <tr key={row.path}>
                     <td>
                       <DetailTip details={[row.path]}>{row.main ? row.branch ?? "main checkout" : (row.branch ?? folderName(row.path))}</DetailTip>
+                      {/* Why an action of this row cannot run, in words in the row (docs/22: not only in a tooltip). */}
+                      {reasons.map((line) => (
+                        <span key={line} className="worktree-reason">
+                          {line}
+                        </span>
+                      ))}
                     </td>
                     <td>{ownerLabel(row)}</td>
                     <td>{distance(row)}</td>
@@ -165,7 +178,7 @@ export function WorktreesPanel({
                       )}
                     </td>
                     <td>{row.main ? "" : formatBytes(row.bytes, row.bytes_capped)}</td>
-                    {/* An action that cannot run stays focusable (aria-disabled), so its reason, the tooltip, is reachable from the keyboard. */}
+                    {/* An action that cannot run stays focusable (aria-disabled): its reason is the row's words above and its tooltip. */}
                     <td className="worktree-actions">
                       <IconButton icon={FolderOpen} size="sm" label="Open" tooltip="Open: start a session on this worktree" onClick={() => onOpen(row)} />
                       <IconButton

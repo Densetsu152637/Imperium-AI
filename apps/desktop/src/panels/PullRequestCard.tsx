@@ -329,12 +329,11 @@ function Bound({
             onToggleAutoFix={() => void changeMonitor({ auto_fix: !view.autoFix.on })}
             onToggleAutoMerge={() => void toggleAutoMerge()}
           />
-          {/* Why the switches and the method cannot be changed now, in words. */}
-          {(busy || !client) && (
-            <p className="muted" role="status">
-              {client ? "Working…" : "Imperium Core is not connected: these cannot be changed until it is."}
-            </p>
-          )}
+          {/* Why the switches and the method cannot be changed now, in words. Always drawn, empty when
+              they can: its height is kept, so the buttons under it do not move while a switch works. */}
+          <p className="muted pr-reason" role="status">
+            {!client ? "Imperium Core is not connected: these cannot be changed until it is." : busy ? "Working…" : null}
+          </p>
           {problem && <Notice tone="danger">{problem}</Notice>}
           {client && (
             <div className="pr-actions">

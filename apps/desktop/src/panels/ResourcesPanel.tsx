@@ -215,21 +215,25 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
                     <td>{state}</td>
                     <td>{model.sessions.length}</td>
                     <td>
-                      {/* While it unloads, the words stand where the button was: no disabled control. */}
-                      {model.can_unload &&
-                        (unloading === model.model ? (
-                          <span className="muted" role="status">
-                            Unloading…
-                          </span>
-                        ) : (
+                      {/* While it unloads the button stays (aria-disabled, presses ignored), so keyboard focus
+                          keeps its place, and the words beside it say what it is doing. */}
+                      {model.can_unload && (
+                        <span className="unload-action">
                           <IconButton
                             icon={PowerOff}
                             size="sm"
                             label={`Unload ${model.model}`}
                             tooltip={`Unload ${model.model} now`}
-                            onClick={() => unload(model.model)}
+                            aria-disabled={unloading === model.model}
+                            onClick={() => unloading !== model.model && unload(model.model)}
                           />
-                        ))}
+                          {unloading === model.model && (
+                            <span className="muted" role="status">
+                              Unloading…
+                            </span>
+                          )}
+                        </span>
+                      )}
                     </td>
                   </tr>
                 );

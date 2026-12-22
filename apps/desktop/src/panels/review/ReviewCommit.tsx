@@ -82,11 +82,10 @@ export function ReviewCommit({
               <GitPullRequest aria-hidden="true" /> Open pull request
             </button>
           </div>
-          {blocked && (
-            <p className="muted review-reason" id={reasonId}>
-              {blocked}
-            </p>
-          )}
+          {/* Always drawn, empty when nothing is blocked: its height is kept, so nothing under it moves. */}
+          <p className="muted review-reason" id={reasonId}>
+            {blocked}
+          </p>
         </>
       )}
     </div>

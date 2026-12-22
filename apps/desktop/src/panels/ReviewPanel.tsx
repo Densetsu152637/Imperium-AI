@@ -141,7 +141,9 @@ export function ReviewPanel({
           }
         />
       )}
-      {files.length > 0 && blocked && (
+      {/* Always drawn while there are files, empty when nothing is blocked: its height is kept, so the rows
+          do not move under the pointer each time an Accept or Reject starts and ends. */}
+      {files.length > 0 && (
         <p className="muted review-reason" role="status">
           {blocked}
         </p>

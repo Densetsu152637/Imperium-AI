@@ -76,3 +76,31 @@ test("the review pane has no disabled control without its reason in words", () =
   assert.equal(commit.match(/disabled=\{blocked !== null\} aria-describedby=\{blocked \? reasonId : undefined\}/g)?.length, 2);
   assert.match(commit, /id=\{reasonId\}/);
 });
+
+test("the reason lines keep their place, so a press does not move the rows or buttons around them", () => {
+  // Drawn only while blocked, the line above the files moved every row down and back on each Accept
+  // or Reject (`working` is set for the length of the call). It is always drawn and holds one line.
+  const pane = source("ReviewPanel.tsx");
+  assert.doesNotMatch(pane, /blocked && \(\s*<p/);
+  assert.match(pane, /\{files\.length > 0 && \(\s*<p className="muted review-reason" role="status">\s*\{blocked\}/);
+  assert.doesNotMatch(source("review/ReviewCommit.tsx"), /\{blocked && \(/);
+  assert.doesNotMatch(source("PullRequestCard.tsx"), /\{\(busy \|\| !client\) && \(/);
+  const css = (path: string) => readFileSync(new URL(`../src/styles/${path}`, import.meta.url), "utf8");
+  assert.match(css("panels/review.css"), /\.review-reason \{\s*min-height: calc\(1em \* var\(--lh-ui\)\);/);
+  assert.match(css("pull-request.css"), /\.pr-reason \{\s*min-height: calc\(1em \* var\(--lh-ui\)\);/);
+});
+
+test("a control that is working stays in the page, so keyboard focus keeps its place", () => {
+  // Resources' Unload was swapped for the words "Unloading…": the pressed button left the page and
+  // focus fell to the document. It stays (aria-disabled, presses ignored) with the words beside it.
+  const resources = source("ResourcesPanel.tsx");
+  assert.doesNotMatch(resources, /unloading === model\.model \? \(/);
+  assert.match(resources, /aria-disabled=\{unloading === model\.model\}/);
+  assert.match(resources, /onClick=\{\(\) => unloading !== model\.model && unload\(model\.model\)\}/);
+  assert.match(resources, /unloading === model\.model && \(\s*<span className="muted" role="status">\s*Unloading…/);
+  // Worktrees' Refresh: the same, and its words are text beside it, not a tooltip on a disabled button.
+  const worktrees = source("WorktreesPanel.tsx");
+  assert.doesNotMatch(worktrees, /tooltip=\{loading \?/);
+  assert.match(worktrees, /label="Refresh" aria-disabled=\{loading\} onClick=\{\(\) => !loading && load\(\)\}/);
+  assert.match(worktrees, /loading && \(\s*<span className="muted" role="status">\s*Refreshing…/);
+});

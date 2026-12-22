@@ -33,10 +33,19 @@ export const J9: Journey = {
     await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(0);
     await fold.click();
 
-    // Accept one change of the first file: it leaves the list, the file's other change stays.
+    // Accept one change of the first file: it leaves the list, the file's other change stays. The
+    // reason line above the files holds its height while empty, so the first row stays where it was.
     await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(2);
+    const reason = review.locator("p.review-reason").first();
+    await expect(reason).toHaveText("");
+    expect((await reason.boundingBox())?.height ?? 0).toBeGreaterThan(0);
+    // Measured from the reason line, so a scroll of the pane does not count as a move.
+    const rowOffset = async () => Math.round(((await fold.boundingBox())?.y ?? NaN) - ((await reason.boundingBox())?.y ?? NaN));
+    const before = await rowOffset();
     await parser.getByRole("button", { name: "Accept this change" }).first().click();
     await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(1);
+    await expect(reason).toHaveText("");
+    expect(await rowOffset()).toBe(before);
     await expect(parser.getByText("let last = tokens.len();")).toHaveCount(0);
 
     // Reject the second file whole.

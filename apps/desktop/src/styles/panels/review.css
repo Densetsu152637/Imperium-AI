@@ -237,8 +237,10 @@
   }
 }
 
-/* Why the pane's actions cannot run now, in words beside them. */
+/* Why the pane's actions cannot run now, in words beside them. The line keeps one line's height
+   while it is empty, so the rows and buttons around it do not move when it fills and empties. */
 .review-reason {
+  min-height: calc(1em * var(--lh-ui));
   margin: 0;
   font-size: var(--fs-xs);
   line-height: var(--lh-ui);
