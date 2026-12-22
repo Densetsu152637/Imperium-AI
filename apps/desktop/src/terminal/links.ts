@@ -3,12 +3,14 @@
 // so these rules are pure and tested (test/terminalPolicy.test.ts). OSC 8 links and plain-text
 // links go through the one `classifyLink`; nothing opens without the user's confirmation.
 
+import { splitPosition } from "../sessions/links.ts";
+
 /** One of the session's folders, as `files.roots` lists it. */
 export type LinkRoot = { index: number; path: string };
 
 export type LinkVerdict =
   | { kind: "web"; address: string; host: string; punycode: boolean; text: string | null }
-  | { kind: "file"; address: string; root: number; path: string; text: string | null }
+  | { kind: "file"; address: string; root: number; path: string; line?: number; column?: number; text: string | null }
   | { kind: "refused"; reason: string };
 
 /** Control, format (direction and zero-width) and line separator characters. */
@@ -59,10 +61,11 @@ function fileLink(url: URL, address: string, text: string | null, roots: readonl
   if (decoded === null || decoded.includes("\\") || DISGUISE.test(decoded.replaceAll(" ", ""))) {
     return refused("The file address holds characters that can disguise where it goes.");
   }
-  const path = slashed(decoded.replace(/^\/(?=[A-Za-z]:)/, ""));
+  const { path: written, ...position } = splitPosition(decoded.replace(/^\/(?=[A-Za-z]:)/, ""));
+  const path = slashed(written);
   if (path.split("/").some((part) => part === "." || part === "..")) return refused("The file address leaves its folder.");
   const held = inRoots(path, roots);
-  return held ? { kind: "file", address, ...held, text } : refused("The file is outside the session's folders.");
+  return held ? { kind: "file", address, ...held, ...position, text } : refused("The file is outside the session's folders.");
 }
 
 /**

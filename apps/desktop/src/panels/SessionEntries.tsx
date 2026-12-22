@@ -5,11 +5,12 @@ import { GitBranch } from "lucide-react";
 import { useState } from "react";
 import type { PermissionDecision, PermissionRule, Plan, Question } from "@imperium/protocol";
 import { describeRule } from "../components/PermissionsEditor";
-import { ApprovalCard, Badge, Markdown, Notice, ThinkingBlock, ToolCall, type AlwaysChoice, type ApprovalDecision } from "@imperium/ui";
+import { ApprovalCard, Badge, Notice, ThinkingBlock, ToolCall, type AlwaysChoice, type ApprovalDecision } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { describeOutcome, formatCost, formatCount, type Entry } from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { COMMENT_TARGET } from "./CommentLayer";
+import { TranscriptMarkdown } from "./FileLink";
 import { steeredLabel } from "../sessions/queue";
 import { ModelName } from "../components/ModelName";
 
@@ -228,7 +229,7 @@ export function EntryView({
       return (
         <div className="message assistant prose" {...{ [COMMENT_TARGET]: "" }}>
           {branch("Branch from here: continue a copy of the conversation up to this reply")}
-          {rendered ? <Markdown>{entry.text}</Markdown> : <pre>{entry.text}</pre>}
+          {rendered ? <TranscriptMarkdown>{entry.text}</TranscriptMarkdown> : <pre>{entry.text}</pre>}
         </div>
       );
     case "thinking":

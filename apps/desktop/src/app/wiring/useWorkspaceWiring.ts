@@ -17,11 +17,11 @@ import { appCommandContext, cycleSession, type CommandCtx } from "./appCommandCo
 /** What the wiring takes: the command context without the handler it makes itself. */
 export type WiringInputs = Omit<CommandCtx, "openPanel" | "goToApprovals">;
 
-/** `openAt` (files/openAt.ts) shows the Files panel, which then takes the request; one made with no session open is dropped, not kept for the next one. */
+/** `openAt` and `openDiff` (files/openAt.ts) show the Files or the Review panel, which then takes the request; one made with no session open is dropped, not kept for the next one. */
 function useFileRequests(isDetached: boolean, hasSession: boolean, showPanel: (id: string) => void): void {
-  const openFilesPanel = useRef(showPanel);
-  openFilesPanel.current = showPanel;
-  useEffect(() => (isDetached ? undefined : onOpenRequest(() => openFilesPanel.current("files"))), [isDetached]);
+  const openRequested = useRef(showPanel);
+  openRequested.current = showPanel;
+  useEffect(() => (isDetached ? undefined : onOpenRequest((panel) => openRequested.current(panel))), [isDetached]);
   useEffect(() => {
     if (!isDetached) setOpenAtSession(hasSession);
   }, [isDetached, hasSession]);
