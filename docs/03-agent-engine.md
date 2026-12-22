@@ -1307,10 +1307,10 @@ turn. The desktop shows it in the session's *Context and outputs* section
   **In a Ratio turn** the stored conversation is never compacted, because the program's marks and
   rollbacks count its messages (`context.safe_point` answers `compacted: false`). Instead, a
   `model.chat` whose conversation does not fit the model's window sends a summary of the older
-  messages in their place, with the user's requests, the file paths and the app's notices word for
-  word. The summary is a model call of the same model, counts against the same budgets, and is
+  messages in their place, with the user's requests, the file paths and the app's notices, as far as
+  size limits allow; older requests may be dropped, long ones shortened. The summary is a model call of the same model, counts against the same budgets, and is
   reused until the window is full again. A request that cannot be made to fit is sent as it is,
-  and the model's own error ends the call. Between turns the same compaction applies to a
+  and the model's own error ends the call. Loaded rules can be left out too; they still count as loaded and hold no write or command. Between turns the same compaction applies to a
   Ratio session on a model switch, on `compact` and with `auto_compact`.
 - **What compaction never touches:** the system prompt (the policy index and role instructions,
   project instruction files such as `AGENTS.md`, eager skills, memory and web rules) is always
@@ -2075,7 +2075,7 @@ model's own call id.
   arrives while the model writes its last reply joins at the next turn's first safe point).
   `model.resolve` says what a model of the session is (its id, window, whether it reasons and whether
   it runs on this machine) without loading it, with `location` as text and no tier.
-- **A plain No.** After a plain No, no other call of that turn starts, even one the session's mode would run without asking. Parallel calls a Ratio profile still has queued are dropped, and a running `run_script` program ends at its next call. A No with a comment lets the turn go on.
+- **A plain No.** After a plain No to the main agent's own request (not a subagent's or bridged call), no other call of that turn starts, even one the session's mode would run without asking. Parallel calls a Ratio profile still has queued are dropped, and a running `run_script` program ends at its next call. A No with a comment lets the turn go on.
 - **Not yet.** The typed tool built-ins (`tools.read_file`, `tools.run_command` and the rest)
   answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
   by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it

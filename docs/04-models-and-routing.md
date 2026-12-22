@@ -160,7 +160,7 @@ imperium models cancel dl-1
 - **Card tags.** Before a download's first byte, the daemon reads the repository's card tags from
   the Hub and records what they say in `hub-card-tags.json` in the data folder; every scan puts it
   back on the repository's models. A model only its tags mark as one whose refusals were removed so
-  keeps the mark in `models.local` and never decides auto-mode permissions
+  keeps the mark in `models.local` and does not decide auto-mode permissions unless you allow it
   ([auto mode](05-tools-and-isolation.md)). Tags that cannot be read count as a mark until another
   download from the repository reads them; a mark, once read, stays. A reading that cannot be
   recorded fails the download. Models downloaded before this record existed have no reading:
