@@ -12,7 +12,7 @@ use imperium_core::{Connection, DaemonState};
 use imperium_protocol::jsonrpc::{Outcome, Response};
 use imperium_protocol::session::SessionEvent;
 use imperium_tools::runtime::RunFuture;
-use imperium_tools::{ProcessSpec, RunOutput, Runner};
+use imperium_tools::{ProcessSpec, Remote, RunOutput, Runner};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -195,9 +195,20 @@ async fn an_ssh_environment_runs_commands_over_ssh_and_its_runtime_can_be_tested
     assert!(output.unwrap().contains("Linux"));
     let last = fake.ran.lock().unwrap().last().unwrap().clone();
     assert_eq!(last.program, "ssh");
-    assert_eq!(
-        last.args.last().unwrap(),
-        "sh -c 'cd '\\''/srv/app'\\'' && uname'"
+    let line = last.args.last().unwrap();
+    let marker = line
+        .split_once("/tmp}/")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(marker, _)| marker)
+        .expect("the script names the file of its process id");
+    let host = Remote::Ssh {
+        host: "me@box:2222".into(),
+    };
+    let wanted = host.command("/srv/app", &Remote::foreground_script("uname", marker));
+    assert_eq!(line, wanted.args.last().unwrap());
+    assert!(
+        line.starts_with("sh -c 'cd '\\''/srv/app'\\'' && { "),
+        "{line}"
     );
 }
 

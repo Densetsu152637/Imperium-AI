@@ -29,10 +29,11 @@ async fn commands_on_the_default_tier_cannot_write_the_daemons_folders() {
         eprintln!("skipping: the OS sandbox cannot run here ({reason})");
         return;
     }
-    // Not under the temporary folder, which the sandbox replaces.
+    // In the build's own folder, so nothing of it is ever left beside the sources; not under
+    // the temporary folder, which the sandbox replaces.
     let root = tempfile::Builder::new()
         .prefix(".t")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let home = root.path().join("home");
     let project = root.path().join("project");

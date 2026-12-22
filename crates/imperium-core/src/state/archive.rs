@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use imperium_engine::Session;
 use imperium_protocol::methods::{SESSION_UPDATED, SessionSummary};
 use imperium_protocol::session::{
-    AgentEvent, AgentStatus, ROOT_AGENT, SessionEvent, SessionStatus,
+    AgentEvent, AgentStatus, KnowledgeStatus, ROOT_AGENT, SessionEvent, SessionStatus,
 };
 use serde_json::Value;
 
@@ -380,11 +380,16 @@ impl DaemonState {
         // Work that is still going on is stopped first: dropping the handle alone would let an
         // open turn, or a subagent that outlived its turn, make its next calls. A session the
         // user had already stopped stays recorded as stopped.
+        // A knowledge agent that answers a question is at work too: whoever asked is told that
+        // the question was cancelled.
         let working = !idle
-            || session
-                .agents()
-                .iter()
-                .any(|agent| agent.status == AgentStatus::Running);
+            || session.agents().iter().any(|agent| {
+                agent.status == AgentStatus::Running
+                    || agent
+                        .knowledge
+                        .as_ref()
+                        .is_some_and(|card| card.status == KnowledgeStatus::Answering)
+            });
         if working && !session.is_stopped() {
             session.stop();
             record_stop_over(id, &self.journal_path(id));
@@ -415,8 +420,8 @@ impl DaemonState {
             .remove(id);
         self.archived_map().insert(id.to_string(), summary.clone());
         // The approval cards that stand for its calls go too, also those of a session the user
-        // had already stopped. After it is listed as archived: `bridge_permission` queues no
-        // card for it from then on, so none is left behind.
+        // had already stopped. After it left the map: `bridge_permission` queues no card for it
+        // from then on, so none is left behind.
         self.approvals().deny_session(id, "tool");
         // An archived session keeps its journal, not its scratch folder; unarchiving makes a
         // new, empty one.
@@ -619,6 +624,8 @@ impl DaemonState {
             return Err(ArchiveError::NotFound(id.to_string()));
         };
         self.forget_release(id);
+        // The calls from here on are the user's, whatever the archived run counted for.
+        self.budgets().clear_source(id);
         let path = self.meta_path(id);
         let restore = |state: &Self| {
             state

@@ -2127,6 +2127,7 @@ impl Agent {
         };
         // A read that ran with the others of its step already has its output.
         let (result, started) = self.read_result(call, &invocation, started).await;
+        let result = self.unless_stopped(&invocation, result);
         let (ok, output) = match result {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),

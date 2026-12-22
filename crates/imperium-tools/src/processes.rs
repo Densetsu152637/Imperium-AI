@@ -33,7 +33,7 @@ const KILL_CONFIRM_WAIT: Duration = Duration::from_secs(2);
 const FOREGROUND_HALT_WAIT: Duration = Duration::from_secs(10);
 /// How long the call that stops a remote command's process group may take (it waits up to three
 /// seconds inside the runtime for the group to end after TERM).
-const STOP_CALL: Duration = Duration::from_secs(8);
+pub(crate) const STOP_CALL: Duration = Duration::from_secs(8);
 /// How long a stop asked for before a remote command printed its process id waits for the id
 /// (the stop is still made if the id comes later).
 const PID_WAIT: Duration = Duration::from_secs(2);
@@ -530,8 +530,9 @@ fn held_back(bytes: &[u8], needle: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-/// A word unlikely to be printed by anything else, for a remote command's process id line.
-fn remote_marker(id: &str) -> String {
+/// A word unlikely to be used by anything else, for a remote command's process id: the line it is
+/// printed on, or the file that holds it.
+pub(crate) fn remote_marker(id: &str) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()

@@ -1609,7 +1609,7 @@ async fn answer_in_lane(
 
 /// The user asks knowledge agent `name` a question and waits for the answer: the outcome, and
 /// the answer without its frame (the reason when it was not answered). The wait does not run
-/// while the session is stopped.
+/// while the session is stopped; when a stopped session is over, the question is cancelled.
 pub(crate) async fn ask_as_user(
     shared: &Arc<Shared>,
     name: &str,
@@ -1639,10 +1639,21 @@ pub(crate) async fn ask_as_user(
     };
     let mut pending = start_question(shared, asker, target, question.to_string());
     let mut stop = shared.controls.stop_signal();
+    let mut over = shared.controls.over_signal();
     let mut remaining = timeout.min(std::time::Duration::from_secs(MAX_TIMEOUT_S));
     let joined = loop {
         if *stop.borrow_and_update() {
-            let _ = stop.wait_for(|stopped| !*stopped).await;
+            let ended = tokio::select! {
+                joined = &mut pending.handle => break joined,
+                _ = stop.wait_for(|stopped| !*stopped) => false,
+                _ = over.wait_for(|over| *over) => true,
+            };
+            if ended {
+                pending.stop(Stop::Cancelled);
+                break (&mut pending.handle).await;
+            }
+            // Read again: a stop that came after the resume holds the wait too.
+            continue;
         }
         let began = Instant::now();
         let next = tokio::select! {

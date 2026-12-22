@@ -139,9 +139,9 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "runtime.rs",
         ".spawn()",
         1,
-        "ProcessRunner::run_blocking, the short call that stops a remote background command's \
-         process group: it acts only on a command Processes::start_remote already started \
-         (after the flag check), runs the client built by client_command, and is not made for \
+        "ProcessRunner::run_blocking, the short call that stops a remote command's process \
+         group: it acts only on a command Processes::start_remote or remote_files::foreground \
+         already started (after the flag check), runs the client built by client_command, and is not made for \
          anything else",
     ),
     (

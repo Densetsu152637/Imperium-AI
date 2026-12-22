@@ -8,10 +8,12 @@ use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::routing::post;
-use imperium_core::{DaemonState, SessionOptions};
+use imperium_core::{Connection, DaemonState, SessionOptions};
 use imperium_engine::{LaunchFuture, Session, SessionLauncher};
 use imperium_github::{FailingPr, GhFuture, GitHub, PrStatus};
+use imperium_protocol::jsonrpc::{Outcome, Response};
 use imperium_protocol::session::{SessionEvent, SessionStatus};
+use serde_json::{Value, json};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -422,9 +424,35 @@ async fn archiving_a_session_that_waits_on_a_permission_takes_the_request_back()
     assert!(!project.path().join("b.txt").exists());
 }
 
-/// Archives an unattended session (as a scheduled run starts it) while the approval card of its
+/// How a session goes while something waits for it.
+#[derive(Clone, Copy)]
+enum Goes {
+    Archived,
+    Deleted,
+}
+
+impl Goes {
+    fn take(self, state: &DaemonState, id: &str) {
+        match self {
+            Goes::Archived => assert!(state.archive(id).unwrap().archived),
+            // Whether every file could go at once is not what this is about.
+            Goes::Deleted => drop(state.delete_session(id, false)),
+        }
+        assert!(state.session(id).is_none());
+    }
+
+    /// What a wait for the session's turn ends with.
+    fn why(self) -> &'static str {
+        match self {
+            Goes::Archived => "the session was archived",
+            Goes::Deleted => "the session was deleted",
+        }
+    }
+}
+
+/// Takes away an unattended session (as a scheduled run starts it) while the approval card of its
 /// write waits: the card goes, the run ends, and nothing keeps the session.
-async fn archive_with_a_card_waiting(stopped_by_the_user: bool) {
+async fn gone_with_a_card_waiting(goes: Goes, stopped_by_the_user: bool) {
     let url = serve_a_write().await;
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -450,30 +478,184 @@ async fn archive_with_a_card_waiting(stopped_by_the_user: bool) {
     let kept = Arc::downgrade(&session);
     drop(session);
 
-    assert!(state.archive(&id).unwrap().archived);
+    goes.take(&state, &id);
     assert!(state.approvals().list().is_empty(), "a stale card was left");
     let (ok, message, _) = tokio::time::timeout(Duration::from_secs(15), run)
         .await
-        .expect("the run ends with the archive")
+        .expect("the run ends with the session")
         .unwrap();
     assert!(!ok);
-    assert_eq!(message, "the session was archived");
+    assert_eq!(message, goes.why());
     eventually("the session let go", || kept.upgrade().is_none()).await;
     assert!(!project.path().join("b.txt").exists());
 }
 
 #[tokio::test]
 async fn archiving_a_scheduled_run_takes_its_approval_card_back_and_ends_the_run() {
-    archive_with_a_card_waiting(false).await;
+    gone_with_a_card_waiting(Goes::Archived, false).await;
 }
 
 #[tokio::test]
 async fn archiving_a_run_the_user_had_stopped_takes_its_approval_card_back() {
-    archive_with_a_card_waiting(true).await;
+    gone_with_a_card_waiting(Goes::Archived, true).await;
 }
 
 #[tokio::test]
-async fn a_request_that_arrives_after_the_archive_queues_no_card() {
+async fn deleting_a_scheduled_run_takes_its_approval_card_back_and_ends_the_run() {
+    gone_with_a_card_waiting(Goes::Deleted, false).await;
+}
+
+#[tokio::test]
+async fn deleting_a_run_the_user_had_stopped_takes_its_approval_card_back() {
+    gone_with_a_card_waiting(Goes::Deleted, true).await;
+}
+
+/// A scheduled run in a model call that never comes back ends with its session as well.
+async fn gone_during_a_model_call(goes: Goes) {
+    let (url, asked, given_up) = serve_questions().await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let state = daemon(home.path(), &live(&url));
+    let (running, dir) = (Arc::clone(&state), project.path().display().to_string());
+    let run = tokio::spawn(async move {
+        let options = SessionOptions::default();
+        let limit = Duration::from_secs(600);
+        running
+            .run_prompt(&dir, Some("live:m"), QUESTION.into(), options, limit)
+            .await
+    });
+    eventually("the model call", || asked.load(Ordering::SeqCst) == 1).await;
+    let session = state.sessions().pop().unwrap();
+    let (id, kept) = (session.id().to_string(), Arc::downgrade(&session));
+    drop(session);
+
+    goes.take(&state, &id);
+    let (ok, message, _) = tokio::time::timeout(Duration::from_secs(15), run)
+        .await
+        .expect("the run ends with the session")
+        .unwrap();
+    assert!(!ok);
+    assert_eq!(message, goes.why());
+    eventually("the call given up", || given_up.load(Ordering::SeqCst) == 1).await;
+    eventually("the session let go", || kept.upgrade().is_none()).await;
+}
+
+#[tokio::test]
+async fn archiving_a_scheduled_run_during_a_model_call_ends_the_run() {
+    gone_during_a_model_call(Goes::Archived).await;
+}
+
+#[tokio::test]
+async fn deleting_a_scheduled_run_during_a_model_call_ends_the_run() {
+    gone_during_a_model_call(Goes::Deleted).await;
+}
+
+/// How a question to a knowledge agent begins when its fork reads it.
+const QUESTION: &str = "This question comes from";
+
+/// A model that never answers a message with [`QUESTION`] in it: how many it was sent, and
+/// how many of them were given up. A root told to `hand over` starts a subagent; anything else is
+/// answered at once.
+async fn serve_questions() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (asked, given_up) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let (calls, ends) = (Arc::clone(&asked), Arc::clone(&given_up));
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let (calls, ends) = (Arc::clone(&calls), Arc::clone(&ends));
+            async move {
+                let last = body["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last().cloned())
+                    .unwrap_or_default();
+                let said = last["content"].as_str().unwrap_or_default();
+                let answer = if said.contains(QUESTION) {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _held = CountDrop(ends);
+                    std::future::pending::<String>().await
+                } else if last["role"] == "user" && said.contains("hand over") {
+                    tool_calls(&[("spawn_agent", json!({"brief": "learn it"}))])
+                } else {
+                    event_stream(json!({"content": "learned"}))
+                };
+                ([("content-type", "text/event-stream")], answer)
+            }
+        }),
+    ))
+    .await;
+    (url, asked, given_up)
+}
+
+/// The answer to one request on `connection`, whenever it comes.
+fn rpc(
+    connection: &mut Connection,
+    method: &str,
+    params: Value,
+) -> impl Future<Output = Response> + Send + 'static {
+    let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let handled = connection.handle_text(&frame.to_string());
+    async move {
+        match (handled.response, handled.deferred) {
+            (Some(response), _) => response,
+            (None, Some(deferred)) => deferred.await,
+            (None, None) => panic!("no reply"),
+        }
+    }
+}
+
+/// Takes away an otherwise idle session while a question to its knowledge agent is answered: the
+/// question ends, its model call is given up, and nothing keeps the session.
+async fn gone_during_a_question(goes: Goes) {
+    let (url, asked, given_up) = serve_questions().await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let state = daemon(home.path(), &live(&url));
+    let session = handed_over_to_the_end(&state, project.path()).await;
+    session
+        .agent_knowledge("t1", Some("the notes"), false)
+        .unwrap()
+        .expect("t1 is kept");
+    let (id, kept) = (session.id().to_string(), Arc::downgrade(&session));
+    drop(session);
+
+    // The question is the user's own call.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let mut connection = Connection::new(Arc::clone(&state));
+    let shake = json!({"client": {"name": "test", "version": "0"},
+                       "protocol": {"major": 0, "minor": 121}});
+    rpc(&mut connection, "system.handshake", shake).await;
+    let params = json!({"session_id": id, "agent_id": "t1", "question": "what?", "timeout_s": 600});
+    let answer = tokio::spawn(rpc(&mut connection, "session.agent_ask", params));
+    eventually("the question", || asked.load(Ordering::SeqCst) == 1).await;
+
+    goes.take(&state, &id);
+    let answer = tokio::time::timeout(Duration::from_secs(15), answer)
+        .await
+        .expect("the question ends with the session")
+        .unwrap();
+    match answer.outcome {
+        Outcome::Result(result) => assert_eq!(result["outcome"], "cancelled", "{result}"),
+        Outcome::Error(error) => panic!("{error:?}"),
+    }
+    eventually("the call given up", || given_up.load(Ordering::SeqCst) == 1).await;
+    eventually("the session let go", || kept.upgrade().is_none()).await;
+    if matches!(goes, Goes::Archived) {
+        // Stopped by the archive alone, it comes back ready for work.
+        state.unarchive(&id).unwrap();
+        assert!(!state.session(&id).unwrap().is_stopped());
+    }
+}
+
+#[tokio::test]
+async fn archiving_a_session_ends_a_question_to_its_knowledge_agent() {
+    gone_during_a_question(Goes::Archived).await;
+}
+
+#[tokio::test]
+async fn deleting_a_session_ends_a_question_to_its_knowledge_agent() {
+    gone_during_a_question(Goes::Deleted).await;
+}
+
+#[tokio::test]
+async fn a_request_that_arrives_after_the_archive_or_delete_queues_no_card() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), "");
@@ -483,6 +665,12 @@ async fn a_request_that_arrives_after_the_archive_queues_no_card() {
     state.bridge_permission(&other, 1, "write_file", "b.txt".into());
     state.archive(session.id()).unwrap();
     state.bridge_permission(&session, 1, "write_file", "b.txt".into());
+    let (deleted, _) = state.create_session(&dir, None).unwrap();
+    let _ = state.delete_session(deleted.id(), false);
+    state.bridge_permission(&deleted, 1, "write_file", "b.txt".into());
+    // Nor one of an earlier run of a session that is back.
+    state.unarchive(session.id()).unwrap();
+    state.bridge_permission(&session, 2, "write_file", "b.txt".into());
     // Only the card of the session that still runs.
     let cards = state.approvals().list();
     assert_eq!(cards.len(), 1);
@@ -601,6 +789,26 @@ async fn handed_over(state: &Arc<DaemonState>, project: &std::path::Path) -> Arc
         event,
         SessionEvent::TaskFinished { .. }
     )));
+    session
+}
+
+/// A session that is idle again after its subagent `t1` has finished.
+async fn handed_over_to_the_end(
+    state: &Arc<DaemonState>,
+    project: &std::path::Path,
+) -> Arc<Session> {
+    let (session, _) = state
+        .create_session(&project.display().to_string(), Some("live:m"))
+        .unwrap();
+    session.send("hand over".into()).unwrap();
+    eventually("the root's turn and the subagent's ended", || {
+        seen(&session, "root", |event| {
+            matches!(event, SessionEvent::TurnCompleted { .. })
+        }) && seen(&session, "t1", |event| {
+            matches!(event, SessionEvent::TaskFinished { ok: true, .. })
+        })
+    })
+    .await;
     session
 }
 

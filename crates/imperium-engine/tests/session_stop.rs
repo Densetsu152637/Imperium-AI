@@ -19,7 +19,8 @@ use imperium_models::Endpoint;
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, PermissionDecision, SendMode, SessionEvent, SessionStatus,
 };
-use imperium_tools::Workspace;
+use imperium_tools::runtime::{BoxFuture, RunFuture, SpawnEnd, Spawned, SpawnedChild};
+use imperium_tools::{ProcessSpec, Remote, RunOutput, Runner, ToolError, Workspace};
 use ratio::frame::Card;
 use ratio::{MemoryRegistry, PackageId, RelPath, Source};
 use serde_json::{Value, json};
@@ -88,6 +89,11 @@ async fn answer(body: &Value) -> String {
         ("user", "delegate") => call("spawn", "spawn_agent", json!({"brief": "sub work"})),
         ("tool", said) if said.starts_with("started t1") => call("await", "await_tasks", json!({})),
         ("tool", said) if said.contains("## t1") => text("all done"),
+        ("user", "serve") => call(
+            "s",
+            "run_command",
+            json!({"command": "serve", "background": true}),
+        ),
         ("user", "write") => call("w", "write_file", json!({"path": "b.txt", "content": "x"})),
         ("user", "slow") => {
             pause().await;
@@ -930,4 +936,133 @@ async fn a_turn_stopped_between_two_calls_is_kept_across_a_restart() {
         "{turn:?}"
     );
     assert_eq!(pair.marks.load(Ordering::SeqCst), 0);
+}
+
+/// A subagent stopped with its session is let go, with all it holds, once the session is over:
+/// nobody can resume it any more.
+#[tokio::test]
+async fn a_stopped_subagent_is_let_go_when_its_session_is_over() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pair = Arc::new(Pair::default());
+    let session = start_on(&url, &pair, dir.path(), false);
+    let mut events = session.subscribe();
+    session.send("delegate".into()).unwrap();
+    until(&mut events, "t1", |event| {
+        matches!(event, SessionEvent::TurnStarted { .. })
+    })
+    .await;
+    session.stop();
+    // Every agent reaches its safe point.
+    drain(&mut events, Duration::from_millis(500)).await;
+    drop(events);
+    drop(session);
+    for _ in 0..400 {
+        if Arc::strong_count(&pair) == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("something still holds the session's tools");
+}
+
+/// A runtime that is asked what it has before a command starts, and answers when it is released.
+#[derive(Debug, Default)]
+struct SlowRuntime {
+    asked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    started: AtomicUsize,
+    ended: Arc<AtomicUsize>,
+}
+
+/// A command that ends only when it is killed.
+struct Endless(Arc<AtomicUsize>);
+
+impl SpawnedChild for Endless {
+    fn wait(&mut self) -> BoxFuture<'_, SpawnEnd> {
+        Box::pin(std::future::pending())
+    }
+
+    fn kill(&mut self) -> BoxFuture<'_, ()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+impl Runner for SlowRuntime {
+    fn run<'a>(
+        &'a self,
+        spec: &'a ProcessSpec,
+        _stdin: Option<&'a [u8]>,
+        _timeout: Duration,
+    ) -> RunFuture<'a> {
+        let probe = spec
+            .args
+            .last()
+            .is_some_and(|script| script.starts_with("for t in rg"));
+        Box::pin(async move {
+            if probe {
+                self.asked.notify_one();
+                self.release.notified().await;
+            }
+            Ok(RunOutput {
+                code: Some(0),
+                ..RunOutput::default()
+            })
+        })
+    }
+
+    fn spawn(&self, _spec: &ProcessSpec) -> Result<Spawned, ToolError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Ok(Spawned {
+            stdout: None,
+            stderr: None,
+            child: Box::new(Endless(Arc::clone(&self.ended))),
+        })
+    }
+}
+
+/// A background command that had passed every check when the stop came, and starts after it, is
+/// ended at once; the model reads that.
+#[tokio::test]
+async fn a_background_command_that_starts_after_the_stop_is_ended_at_once() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(SlowRuntime::default());
+    let mut config = config(&url, dir.path(), false);
+    config.workspace = Workspace::remote(
+        Remote::Docker {
+            container: "web".into(),
+        },
+        &["/app".into()],
+        Arc::clone(&runtime) as Arc<dyn Runner>,
+    )
+    .unwrap();
+    config.pre_approved = vec!["run_command".into()];
+    let session = Session::spawn(config).unwrap();
+    let mut events = session.subscribe();
+    session.send("serve".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), runtime.asked.notified())
+        .await
+        .expect("the command is about to start");
+
+    session.stop();
+    runtime.release.notify_one();
+    let seen = until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::ToolFinished { .. })
+    })
+    .await;
+    let SessionEvent::ToolFinished { ok, output, .. } = &seen.last().unwrap().event else {
+        unreachable!()
+    };
+    assert!(
+        !ok && output.contains("the session was stopped"),
+        "{output}"
+    );
+    assert_eq!(runtime.started.load(Ordering::SeqCst), 1);
+    assert_eq!(session.workspace().processes().running(), 0);
+    reaches(&runtime.ended, 1, "commands ended").await;
+    assert!(session.is_stopped());
 }
