@@ -188,14 +188,11 @@ async fn read_release(
         api.trim_end_matches('/')
     );
     let fail = |error: String| InstallError::Release(label.to_string(), error);
-    let response = http
+    let request = http
         .get(&url)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", USER_AGENT)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| fail(error.to_string()))?;
+        .header("User-Agent", USER_AGENT);
+    let response = github::send(request).await.map_err(fail)?;
     let bytes = response
         .bytes()
         .await
@@ -264,14 +261,13 @@ async fn read_marker(
             marker.size
         )));
     }
-    let bytes = http
+    let request = http
         .get(&marker.url)
         .header("Accept", "application/octet-stream")
-        .header("User-Agent", USER_AGENT)
-        .send()
+        .header("User-Agent", USER_AGENT);
+    let bytes = github::send(request)
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| fail(error.to_string()))?
+        .map_err(fail)?
         .bytes()
         .await
         .map_err(|error| fail(error.to_string()))?;
