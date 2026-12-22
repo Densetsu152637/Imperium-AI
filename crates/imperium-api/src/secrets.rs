@@ -134,7 +134,9 @@ fn imperium_keys(text: &str, found: &mut Vec<Finding>) {
 }
 
 /// PEM private keys: each block from its `-----BEGIN` to the end of its `-----END` line, or to
-/// the end of the text when that line is missing. Only in text that names a private key.
+/// the end of the text when that line is missing. An `-----END` line cut short ends the block
+/// where the line does, or where another `-----BEGIN` starts on it. Only in text that names a
+/// private key.
 fn private_keys(text: &str, found: &mut Vec<Finding>) {
     const BEGIN: &str = "-----BEGIN";
     const END: &str = "-----END";
@@ -145,11 +147,14 @@ fn private_keys(text: &str, found: &mut Vec<Finding>) {
     while let Some(begin) = text[at..].find(BEGIN) {
         let start = at + begin;
         let body = start + BEGIN.len();
-        let end = text[body..]
-            .find(END)
-            .map(|close| body + close + END.len())
-            .and_then(|label| text[label..].find("-----").map(|dashes| label + dashes + 5))
-            .unwrap_or(text.len());
+        let end = text[body..].find(END).map_or(text.len(), |close| {
+            let label = body + close + END.len();
+            // The closing dashes are looked for on the END line only, and before another block:
+            // a cut line must not take the next block's opening dashes and hide that block.
+            let line = text[label..].split('\n').next().unwrap_or_default();
+            let line = &line[..line.find(BEGIN).unwrap_or(line.len())];
+            label + line.find("-----").map_or(line.len(), |dashes| dashes + 5)
+        });
         found.push(certain_at(start..end, "a private key"));
         at = end;
     }

@@ -158,6 +158,36 @@ fn every_shape_the_old_matchers_knew_is_found_and_redacted() {
 }
 
 #[test]
+fn a_cut_end_line_does_not_hide_the_next_private_key() {
+    let begin = join(&["-----BEGIN RSA ", "PRIVATE KEY-----"]);
+    let end = join(&["-----END RSA ", "PRIVATE KEY-----"]);
+    // A '/' keeps the bodies from looking like tokens, so only the block can cover them.
+    let first_body = join(&["MIIE/", "first/", "body"]);
+    let second_body = join(&["MIIE/", "second/", "body"]);
+    let second = join(&[&begin, "\n", &second_body, "\n", &end]);
+    for (label, cut) in [
+        ("cut label", "-----END RSA PRIV…\n"),
+        ("cut label, CRLF", "-----END RSA PRIV…\r\n"),
+        ("bare end", "-----END\n"),
+        ("no line break", "-----END RSA PRIV"),
+        ("cut dashes", "-----END RSA PRIVATE KEY---"),
+    ] {
+        let text = join(&[&begin, "\n", &first_body, "\n", cut, &second, "\ndone"]);
+        let span = text.len() - second.len() - "\ndone".len()..text.len() - "\ndone".len();
+        assert!(
+            find(&text)
+                .iter()
+                .any(|f| f.span == span && f.certainty == Certainty::Certain),
+            "{label}: no finding with the second block's span"
+        );
+        let redacted = redact(&text);
+        assert!(!redacted.contains(&first_body), "{label}: first body");
+        assert!(!redacted.contains(&second_body), "{label}: second body");
+        assert!(redacted.ends_with("\ndone"), "{label}: text after");
+    }
+}
+
+#[test]
 fn ordinary_text_has_no_certain_finding() {
     let texts = [
         "see docs/backlog.md and https://example.com/a/b",
@@ -243,10 +273,9 @@ fn spans_cover_exactly_the_matched_text() {
         let span = before.len()..before.len() + secret.len();
         assert!(!found.is_empty(), "round {round}: nothing found");
         assert!(found.iter().all(|f| f.span == span), "round {round}: span");
-        assert!(
-            redact(&text) == text.replace(&secret, MASK),
-            "round {round}: redaction"
-        );
+        // Only the span is masked: a short secret may also appear in the text around it.
+        let masked = join(&[&before, MASK, &text[span.end..]]);
+        assert!(redact(&text) == masked, "round {round}: redaction");
     }
 }
 
