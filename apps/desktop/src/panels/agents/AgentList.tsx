@@ -7,11 +7,13 @@ import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../../components/IconButton";
 import { Row } from "../../components/SettingsRow";
 import { describePermissions, draftOfPermissions, suggestionsLabel } from "../../sessions/agents";
+import { type AgentModels, AgentModelBadge } from "./AgentModel";
 import type { Draft } from "./agentHooks";
 
 /** What a row shows and does. */
 interface AgentRowProps {
   agent: EnvironmentAgent;
+  models: AgentModels;
   suggestions: number;
   deleting: boolean;
   busy: boolean;
@@ -22,13 +24,14 @@ interface AgentRowProps {
 }
 
 /** One agent's row: name, role, badges, and its edit and delete tools (or the delete question). */
-function AgentRow({ agent, suggestions, deleting, busy, disabled, onDeleting, onRemove, onEdit }: AgentRowProps) {
+function AgentRow({ agent, models, suggestions, deleting, busy, disabled, onDeleting, onRemove, onEdit }: AgentRowProps) {
   return (
     <li className="environment-list-row">
       <span className="agent-name">{agent.name}</span>
       <span className="muted agent-role" title={agent.role}>
         {agent.role || "No role set"}
       </span>
+      <AgentModelBadge agent={agent} choices={models} />
       {describePermissions(agent.permissions) && (
         <Badge title="This agent can only use what its permissions allow, on top of the environment's own.">
           {describePermissions(agent.permissions)}
@@ -79,6 +82,7 @@ function AgentRow({ agent, suggestions, deleting, busy, disabled, onDeleting, on
                 id: agent.id,
                 name: agent.name,
                 role: agent.role,
+                model: agent.model ?? "",
                 access: draftOfPermissions(agent.permissions),
                 initial: draftOfPermissions(agent.permissions),
               })
@@ -101,6 +105,7 @@ function AgentRow({ agent, suggestions, deleting, busy, disabled, onDeleting, on
 /** What the list shows and does. */
 interface AgentListProps {
   agents: EnvironmentAgent[];
+  models: AgentModels;
   suggestions: Record<string, number>;
   deleting: string | null;
   busy: boolean;
@@ -113,7 +118,7 @@ interface AgentListProps {
 }
 
 /** The agents of the environment, with Add agent above. */
-export function AgentList({ agents, suggestions, deleting, busy, disabled, error, notice, onDeleting, onRemove, onOpen }: AgentListProps) {
+export function AgentList({ agents, models, suggestions, deleting, busy, disabled, error, notice, onDeleting, onRemove, onOpen }: AgentListProps) {
   return (
     <>
       <Row
@@ -127,6 +132,7 @@ export function AgentList({ agents, suggestions, deleting, busy, disabled, error
               id: null,
               name: "",
               role: "",
+              model: "",
               access: draftOfPermissions(undefined),
               initial: draftOfPermissions(undefined),
             })
@@ -143,6 +149,7 @@ export function AgentList({ agents, suggestions, deleting, busy, disabled, error
             <AgentRow
               key={agent.id}
               agent={agent}
+              models={models}
               suggestions={suggestions[agent.id] ?? 0}
               deleting={deleting === agent.id}
               busy={busy}

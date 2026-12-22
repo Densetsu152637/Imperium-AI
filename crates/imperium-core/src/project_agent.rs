@@ -19,8 +19,12 @@
 //! at once but gets its brief only when the machine is quiet, or after `max_defer`. The waiting
 //! brief is kept with the session, so a restart resumes the wait instead of losing it.
 
+mod model;
+
+pub(crate) use model::apply_agent_model;
+
 use imperium_api::time::unix_ms;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -120,6 +124,9 @@ pub struct ProjectAgents {
     /// Each environment agent's launcher, by agent id. It outlives the agent's restarts, so the
     /// limits on the sessions it starts and the reports of sessions already running carry over.
     launchers: Mutex<HashMap<String, Arc<Launcher>>>,
+    /// Agents whose chosen model was cleared and whose session has not been put back on the
+    /// default yet: their next start takes the default, not the model their journal recorded.
+    cleared_models: Mutex<HashSet<String>>,
 }
 
 impl ProjectAgents {
@@ -638,10 +645,7 @@ fn start_environment_agent(
             && daemon.session(id).is_none()
     });
     let resumed = resume_id.is_some();
-    if let Some(id) = &resume_id {
-        daemon.reclaim_archived(id);
-    }
-    let model = resume_id.as_ref().and_then(|id| {
+    let recorded = resume_id.as_ref().and_then(|id| {
         imperium_engine::journalled_model(
             &daemon
                 .data_dir()
@@ -649,6 +653,21 @@ fn start_environment_agent(
                 .join(format!("{id}.jsonl")),
         )
     });
+    // The agent's own model, or the default after it was cleared, checked before anything is
+    // touched: an unusable one leaves the agent not started, naming it.
+    let cleared = daemon.project_agents().model_cleared(&agent.id);
+    let chosen = if agent.model.is_some() || cleared {
+        Some(model::usable(daemon, agent.model.as_deref())?)
+    } else {
+        None
+    };
+    if let Some(id) = &resume_id {
+        daemon.reclaim_archived(id);
+    }
+    let model = chosen
+        .as_ref()
+        .map(|chosen| chosen.spec.clone())
+        .or_else(|| recorded.clone());
     let (session, events) = daemon
         .create_in_environment(
             &env.id,
@@ -698,6 +717,15 @@ fn start_environment_agent(
             return Err(error.to_string());
         }
         daemon.announce_environments();
+    }
+    if cleared {
+        daemon.project_agents().note_model_cleared(&agent.id, false);
+        // Journalled, so a later restart does not bring the old model back.
+        if let Some(chosen) = chosen
+            && recorded.is_some_and(|recorded| recorded != chosen.spec)
+        {
+            model::switch_from_next_turn(daemon, &env.id, agent, Arc::clone(&session), chosen);
+        }
     }
     daemon.project_agents().lock_environments().insert(
         agent.id.clone(),

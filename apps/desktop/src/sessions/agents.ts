@@ -182,15 +182,16 @@ export const permissionsChanged = (initial: PermissionDraft, current: Permission
 
 /**
  * Whether the agent form holds changes not yet saved: for a new agent (`saved` null) anything
- * typed or any permission changed; for an existing one, a name, role or permission that differs.
+ * typed or any permission changed; for an existing one, a name, role, model or permission that differs.
  */
 export function agentDraftDirty(
-  draft: { name: string; role: string; access: PermissionDraft; initial: PermissionDraft },
-  saved: { name: string; role: string } | null,
+  draft: { name: string; role: string; model?: string; access: PermissionDraft; initial: PermissionDraft },
+  saved: { name: string; role: string; model?: string } | null,
 ): boolean {
   const permissions = permissionsChanged(draft.initial, draft.access);
-  if (saved === null) return permissions || draft.name.trim() !== "" || draft.role.trim() !== "";
-  return permissions || draft.name !== saved.name || draft.role !== saved.role;
+  const model = draft.model ?? "";
+  if (saved === null) return permissions || model !== "" || draft.name.trim() !== "" || draft.role.trim() !== "";
+  return permissions || model !== (saved.model ?? "") || draft.name !== saved.name || draft.role !== saved.role;
 }
 
 /** The badge on an agent's row for suggestions waiting for the user; null when none. */
