@@ -166,10 +166,12 @@ fn link_folder(target: &std::path::Path, link: &std::path::Path) {
 /// A junction, which needs no privilege.
 #[cfg(windows)]
 fn link_folder(target: &std::path::Path, link: &std::path::Path) {
+    // cmd reads a `/` inside a path as the start of a switch.
+    let native = |path: &std::path::Path| path.components().collect::<std::path::PathBuf>();
     let output = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
+        .arg(native(link))
+        .arg(native(target))
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
