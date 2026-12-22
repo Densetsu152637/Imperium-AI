@@ -230,7 +230,8 @@ impl DaemonState {
         matches!(choice, Choice::Ratio(_)).then(|| {
             format!(
                 "This session starts in chat, not in the profile harness.select names ({spec}). \
-                 /mode code starts that profile."
+                 The mode control under the conversation (/mode code in imperium chat) starts that \
+                 profile."
             )
         })
     }
