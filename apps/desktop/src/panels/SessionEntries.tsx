@@ -64,7 +64,7 @@ function QuestionsView({
         </div>
       ))}
       {entry.answered ? (
-        <span className="muted">Answered</span>
+        <span className="muted">{entry.closedReason ? `Closed: ${entry.closedReason}` : "Answered"}</span>
       ) : (
         <button type="submit" className="primary">
           Send answers

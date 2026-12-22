@@ -9,6 +9,8 @@ pub(super) struct Started {
     pub(super) inboxes: Arc<Inboxes>,
     pub(super) agents: Arc<AgentStore>,
     pub(super) slot: SharedSlot,
+    /// See [`Session::asked_before_start`].
+    pub(super) requests_before: u64,
     pub(super) effort: SessionEffort,
     pub(super) replay: Option<Arc<dyn crate::SubagentReplay>>,
     pub(super) report_inbox: Option<Arc<dyn crate::ReportInbox>>,
@@ -127,7 +129,7 @@ fn build_shared(
         session_id: config.id.clone(),
         controls: Arc::clone(&emitter.controls),
         emitter,
-        broker: PermissionBroker::default(),
+        broker: PermissionBroker::starting_after(started.requests_before),
         runtime: Arc::new(crate::runtime::ModelRuntime::new(
             config.clients,
             reqwest::Client::new(),
@@ -179,7 +181,7 @@ fn build_shared(
         background: config.background,
         tokens: TokenCounter::default(),
         artefacts: Artefacts::default(),
-        questions: QuestionBroker::default(),
+        questions: QuestionBroker::starting_after(started.requests_before),
         chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
         chunk_agents: AtomicUsize::new(0),
         snapshot_ready: tokio::sync::watch::channel(true).0,

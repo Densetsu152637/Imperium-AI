@@ -75,6 +75,12 @@ impl Session {
         let envelope_expiry = permission_envelope
             .as_ref()
             .map(|envelope| envelope.expires_at_ms());
+        let requests_before = if config.resume {
+            super::emitter::requests_before(&previous)
+        } else {
+            0
+        };
+        let replayed = previous.len();
         let history = History::default();
         history.lock().extend(previous);
         let controls = Arc::new(Controls::new(config.resume_policy.clone()));
@@ -108,6 +114,7 @@ impl Session {
                 inboxes: Arc::clone(&inboxes),
                 agents: Arc::clone(&agents),
                 slot: shared.clone(),
+                requests_before,
                 effort: effort.clone(),
                 bridge: Arc::clone(&bridge),
                 replay: options.replay,
@@ -139,6 +146,8 @@ impl Session {
             commands,
             events,
             history,
+            requests_before,
+            replayed,
             background,
             inboxes,
             agents,
@@ -706,6 +715,21 @@ impl Session {
             .0
             .get()
             .is_some_and(|shared| shared.broker.expired(request_id))
+    }
+
+    /// Whether the permission request or question `request_id` was asked before the session was
+    /// last rebuilt from its record (a daemon restart), and not since. What waits for an answer is
+    /// held in memory alone, a bridged call's and a stopped turn's request included, so nothing
+    /// waits for one to it. A request this run raised is never one of these, whatever its id.
+    pub fn asked_before_start(&self, request_id: u64) -> bool {
+        request_id <= self.requests_before
+            && !self.history.lock()[self.replayed..].iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SessionEvent::PermissionRequested { request_id: id, .. }
+                    | SessionEvent::QuestionsAsked { request_id: id, .. } if *id == request_id
+                )
+            })
     }
 
     /// Starts a tool call for an outside caller (the MCP bridge) and returns its id at once;

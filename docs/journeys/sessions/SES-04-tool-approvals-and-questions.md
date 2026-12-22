@@ -26,7 +26,7 @@ Success criteria
 Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 1 | Two requests at once (subagents) | Each is listed separately, with the agent's name badge for non-root agents; answering one leaves the other pending |
-| 2 | Daemon drops before the answer | Failure toast; request re-offered after reconnect or marked expired |
+| 2 | Daemon drops before the answer | After it is back the card is closed ("Withdrawn: the daemon stopped during this turn"; questions read "Closed: ..."); an answer sent from another window that still shows it is refused with the reason; a new request gets a card of its own |
 | 2 | Answer from another client (phone, CLI) first | This client's card becomes answered without a second prompt |
 | 4 | Session is read-only or capped | Session-wide choices absent |
 | 6 | Free text empty and no recommended answer | "Send answers" still sends the empty answer (check) or is blocked with a hint |
@@ -50,3 +50,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: an answered request names its decision: "Allowed", "Allowed for this session", "Denied", or "Withdrawn: <reason>" when the agent took it back; "Answered" only when the decision is not known (S-17). Steps 2 and 3 changed. In a browser preview the answer goes on the page's own connection (S-01).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: success criterion after reload: decisions come back from the history (deny from the denied tool result, allow from the tool start); once-or-session is not recorded, so it reads "Allowed" (S-17).
+- 2026-12-22 #709: the branch "Daemon drops before the answer" says what the cards show. Not walked.

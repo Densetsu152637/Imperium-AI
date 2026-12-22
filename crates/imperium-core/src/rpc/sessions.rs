@@ -521,7 +521,9 @@ impl Connection {
                     // them (an agent's own command polling for them) could tell an agent "yes" to
                     // anything it asked, a floor question included.
                     self.user_only_widening(false, "answer an agent's questions")?;
-                    self.session(&params.session_id)?
+                    let session = self.session(&params.session_id)?;
+                    refuse_earlier_run(&session, params.request_id)?;
+                    session
                         .answer(params.request_id, params.answers)
                         .map_err(stopped)?;
                     Ok(Accepted {})
@@ -619,6 +621,7 @@ impl Connection {
                     if allows && let Some(key) = &params.caller_key {
                         self.caller_key_gate(&session, &params.session_id, params.request_id, key)?;
                     }
+                    refuse_earlier_run(&session, params.request_id)?;
                     // A request a program waited too long for was taken back (it was denied
                     // and a `permission_withdrawn` event said so): the answer comes too late.
                     if session.request_expired(params.request_id) {
@@ -639,6 +642,21 @@ impl Connection {
             _ => return None,
         })
     }
+}
+
+/// An error for an answer to a request or question from before the session was last rebuilt from its
+/// record: what asked it ended with that run.
+fn refuse_earlier_run(session: &Session, request_id: u64) -> Result<(), ErrorObject> {
+    if session.asked_before_start(request_id) {
+        return Err(ErrorObject::new(
+            codes::INVALID_PARAMS,
+            format!(
+                "request {request_id} no longer waits for an answer: it was asked before the \
+                 session was last started"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Why `session.delete` refused a caller.

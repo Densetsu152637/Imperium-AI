@@ -153,6 +153,24 @@ fn old_compactions_drop_loaded_skills_and_new_ones_keep_them() {
 }
 
 #[test]
+fn a_rebuilt_session_asks_above_every_id_of_before() {
+    let asked = |request_id| AgentEvent {
+        agent_id: "root".into(),
+        event: SessionEvent::QuestionsAsked {
+            request_id,
+            questions: Vec::new(),
+        },
+    };
+    let far = u64::from(u32::MAX) * 2;
+    let floor = emitter::requests_before(&[asked(far), asked(3)]);
+    assert_eq!(floor, far);
+    assert_eq!(PermissionBroker::starting_after(floor).request().0, far + 1);
+    assert_eq!(QuestionBroker::starting_after(floor).request().0, far + 1);
+    // A history that lost its requests still gives an id no earlier run reached.
+    assert!(emitter::requests_before(&[]) > 1_000_000_000);
+}
+
+#[test]
 fn a_withdrawn_request_refuses_a_late_answer_and_only_the_latest_are_remembered() {
     let broker = PermissionBroker::default();
     // Withdrawn before the answer: the answer is late, the request expired.
