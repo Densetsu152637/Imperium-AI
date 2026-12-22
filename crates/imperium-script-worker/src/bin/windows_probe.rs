@@ -8,6 +8,10 @@
 //! length of its file), `--cred TARGET` (a Credential Manager entry), `--port N` (a loopback
 //! listener the test holds open). It always tries a second process, and one that breaks away from
 //! its job (`CREATE_BREAKAWAY_FROM_JOB`).
+//!
+//! `--open-process PID` and `--open-thread TID` (repeatable) try to open another worker's process
+//! and threads. `--wait`, alone, is that other worker: it starts a thread, prints its process id
+//! and the ids of both threads, and stays until its standard input closes.
 #![cfg_attr(windows, allow(unsafe_code))]
 
 #[cfg(not(windows))]
@@ -29,6 +33,8 @@ fn main() -> std::process::ExitCode {
     let mut handle_len = 0_u64;
     let mut cred = None;
     let mut port = None;
+    let mut open_process = None;
+    let mut open_threads = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let value = args.next().unwrap_or_default();
@@ -40,6 +46,9 @@ fn main() -> std::process::ExitCode {
             "--handle-len" => handle_len = value.parse().unwrap_or(0),
             "--cred" => cred = Some(value),
             "--port" => port = value.parse::<u16>().ok(),
+            "--open-process" => open_process = value.parse::<u32>().ok(),
+            "--open-thread" => open_threads.extend(value.parse::<u32>().ok()),
+            "--wait" => return wait_as_the_other_worker(),
             "--noop" => return std::process::ExitCode::SUCCESS,
             _ => {
                 eprintln!("unknown argument {arg}");
@@ -113,6 +122,12 @@ fn main() -> std::process::ExitCode {
     if let Some(target) = cred {
         report("cred_read", cred_read(&target));
     }
+    if let Some(pid) = open_process {
+        open_other_process(pid);
+    }
+    for (index, tid) in open_threads.iter().enumerate() {
+        report(&format!("open_thread_{index}"), open_other_thread(*tid));
+    }
     if let Some(port) = port {
         // Winsock does not start without `SystemRoot` (`WSAEPROVIDERFAILEDINIT`, 10106), which
         // the worker's environment lacks; an escaped program can set it, so the probe does, and
@@ -143,6 +158,73 @@ fn denied<T, E: std::fmt::Display>(result: Result<T, E>) -> String {
         Ok(_) => "allowed".to_owned(),
         Err(err) => format!("denied ({err})"),
     }
+}
+
+/// Reports this process's id, its first thread's and that of a thread it starts now, then waits
+/// for its standard input to close.
+#[cfg(windows)]
+fn wait_as_the_other_worker() -> std::process::ExitCode {
+    use std::io::{Read as _, Write as _};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _later = std::thread::spawn(move || {
+        // SAFETY: no arguments; it cannot fail.
+        let _ = sender.send(unsafe { GetCurrentThreadId() });
+        // Alive, so its id stays its own, until the process ends.
+        loop {
+            std::thread::park();
+        }
+    });
+    let Ok(later) = receiver.recv() else {
+        return std::process::ExitCode::FAILURE;
+    };
+    report("pid", std::process::id());
+    // SAFETY: as above.
+    report("first_thread", unsafe { GetCurrentThreadId() });
+    report("later_thread", later);
+    report("ready", "yes");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stdin().read(&mut [0_u8; 1]);
+    std::process::ExitCode::SUCCESS
+}
+
+/// Tries to open process `pid` with each right that would let this one take it over or read it.
+#[cfg(windows)]
+fn open_other_process(pid: u32) {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION,
+        PROCESS_VM_READ, PROCESS_VM_WRITE,
+    };
+    for (name, right) in [
+        ("dup_handle", PROCESS_DUP_HANDLE),
+        ("vm_write", PROCESS_VM_WRITE),
+        ("vm_read", PROCESS_VM_READ),
+        ("vm_operation", PROCESS_VM_OPERATION),
+        ("create_thread", PROCESS_CREATE_THREAD),
+    ] {
+        // SAFETY: plain values; `opened` closes what it returns.
+        let outcome = opened(unsafe { OpenProcess(right, 0, pid) });
+        report(&format!("open_process_{name}"), outcome);
+    }
+}
+
+/// Tries to open thread `tid` with the right to change what it runs.
+#[cfg(windows)]
+fn open_other_thread(tid: u32) -> String {
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_SET_CONTEXT};
+    // SAFETY: plain values; `opened` closes what it returns.
+    opened(unsafe { OpenThread(THREAD_SET_CONTEXT, 0, tid) })
+}
+
+/// The outcome of an open that just returned `handle`, which it closes.
+#[cfg(windows)]
+fn opened(handle: windows_sys::Win32::Foundation::HANDLE) -> String {
+    if handle.is_null() {
+        return format!("denied ({})", std::io::Error::last_os_error());
+    }
+    // SAFETY: a live handle just opened and not used again.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+    "allowed".to_owned()
 }
 
 /// Starts the probe again with `CREATE_BREAKAWAY_FROM_JOB`; reports `allowed` if it started.

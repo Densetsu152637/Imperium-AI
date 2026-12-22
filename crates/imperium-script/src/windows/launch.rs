@@ -22,16 +22,20 @@
 //!    working folder, and no handle inheritance at all. It is detached from any console: a
 //!    console would need a `conhost` process, which the job's one-process limit refuses (the
 //!    worker then dies with `STATUS_DLL_INIT_FAILED`).
-//! 7. `handles`: the three pipe ends are duplicated into the suspended child (`DuplicateHandle`)
+//! 7. `access`: every worker runs in the one AppContainer, so the process and its first thread are
+//!    created with an access list of only the daemon's user and the system (`owner_only`), and
+//!    the same list becomes the default of the suspended child's token, for the threads it starts
+//!    later (`restrict_default_dacl`). No worker can then open another one.
+//! 8. `handles`: the three pipe ends are duplicated into the suspended child (`DuplicateHandle`)
 //!    and written as its standard handles into its process parameters, where `GetStdHandle`
 //!    reads them. No handle the daemon holds is ever inheritable, so a process the daemon starts
 //!    meanwhile (a `run_command`) cannot inherit a pipe end (found in review).
-//! 8. `assign`: the process joins the job while it is still suspended.
-//! 9. `resume`: only then does its thread start.
+//! 9. `assign`: the process joins the job while it is still suspended.
+//! 10. `resume`: only then does its thread start.
 //!
 //! The worker itself refuses to run unless its token is Low, holds no privilege but
 //! `SeChangeNotifyPrivilege`, is an AppContainer token and it is in a job (the worker crate's
-//! `confine/windows.rs`), so a launch that skipped a step still runs no program.
+//! `confine/windows.rs`), so a launch that skipped one of those steps still runs no program.
 
 use std::{
     ffi::{OsStr, OsString, c_void},
@@ -231,6 +235,8 @@ pub fn spawn(
     fail_if("pipes")?;
     let pipes = Pipes::create().map_err(|err| format!("pipes: {err}"))?;
 
+    let access = owner_only().map_err(|err| format!("access: {err}"))?;
+
     fail_if("process")?;
     let mut command = quote(program.as_os_str());
     for arg in args {
@@ -239,7 +245,7 @@ pub fn spawn(
     }
     #[cfg(test)]
     tests::before_create(&pipes.child.iter().map(|end| end.0).collect::<Vec<_>>());
-    let child = create_suspended(&token, program, &command, folder.path(), package)
+    let child = create_suspended(&token, program, &command, folder.path(), package, &access)
         .map_err(|err| format!("process: {err}"))?;
     let process = Handle(child.hProcess);
     let thread = Handle(child.hThread);
@@ -255,6 +261,9 @@ pub fn spawn(
     } = pipes;
 
     let assign = (|| {
+        fail_if("access")?;
+        restrict_default_dacl(confined.process.0, &access)
+            .map_err(|err| format!("access: {err}"))?;
         fail_if("handles")?;
         give_standard_handles(confined.process.0, &child_ends)
             .map_err(|err| format!("handles: {err}"))?;
@@ -374,7 +383,7 @@ impl Pipes {
     }
 
     /// One pipe: the daemon writes when `to_child`, reads otherwise. The child's end is opened
-    /// here, not inheritable, and is the pipe's only client; step 7 duplicates it into the child.
+    /// here, not inheritable, and is the pipe's only client; step 8 duplicates it into the child.
     fn pair(name: &str, sddl: &str, to_child: bool) -> io::Result<(NamedPipeServer, Handle)> {
         let descriptor = Descriptor::from_sddl(sddl)?;
         let mut attributes = SECURITY_ATTRIBUTES {
@@ -445,14 +454,21 @@ fn container_environment() -> Vec<u16> {
     block
 }
 
-/// Step 6: `CreateProcessAsUserW` in the AppContainer, suspended, inheriting nothing.
+/// Step 6: `CreateProcessAsUserW` in the AppContainer, suspended, inheriting nothing. `access` is
+/// the access list of the process and its first thread (step 7).
 fn create_suspended(
     token: &Handle,
     program: &Path,
     command: &str,
     folder: &Path,
     package: &Sid,
+    access: &Descriptor,
 ) -> io::Result<PROCESS_INFORMATION> {
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: access.as_ptr(),
+        bInheritHandle: 0,
+    };
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: package.as_psid(),
         Capabilities: ptr::null_mut(),
@@ -496,15 +512,16 @@ fn create_suspended(
         let folder = wide(folder);
         let environment = container_environment();
         let mut info = PROCESS_INFORMATION::default();
-        // SAFETY: every pointer is valid and outlives the call; `command` is writable as the
-        // call requires; no handle is inherited.
+        // SAFETY: every pointer is valid and outlives the call (`attributes` and the descriptor
+        // it points to included); `command` is writable as the call requires; no handle is
+        // inherited.
         let created = unsafe {
             CreateProcessAsUserW(
                 token.0,
                 application.as_ptr(),
                 command.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
+                &raw const attributes,
+                &raw const attributes,
                 0,
                 CREATE_SUSPENDED
                     | CREATE_UNICODE_ENVIRONMENT
@@ -526,7 +543,7 @@ fn create_suspended(
     result
 }
 
-/// Step 7: duplicates `ends` (stdin, stdout, stderr) into the suspended `process` and writes their
+/// Step 8: duplicates `ends` (stdin, stdout, stderr) into the suspended `process` and writes their
 /// values into its process parameters' `StandardInput`, `StandardOutput` and `StandardError`,
 /// which `GetStdHandle` (and so Rust's standard streams) reads.
 ///
@@ -671,4 +688,4 @@ fn quote(arg: &OsStr) -> String {
 mod tests;
 mod token;
 
-use token::low_token;
+use token::{low_token, owner_only, restrict_default_dacl};

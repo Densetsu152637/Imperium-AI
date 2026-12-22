@@ -242,6 +242,7 @@ async fn no_program_runs_when_any_windows_stage_is_forced_to_fail() {
         "folder",
         "pipes",
         "process",
+        "access",
         "handles",
         "assign",
         "resume",
