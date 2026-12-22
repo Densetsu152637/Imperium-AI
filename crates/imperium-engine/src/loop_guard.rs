@@ -123,35 +123,50 @@ impl LoopGuard {
 
     /// Notes a finished tool call: its name, its arguments as sent, and what it returned.
     pub(crate) fn record_call(&mut self, name: &str, arguments: &str, result: &str) {
-        // A call that could not be read, or whose command or path was refused as it stood, ran
-        // nothing: it neither waits nor changes anything, whatever its tool.
-        let ran = !crate::agent::call_repair::unreadable(arguments)
-            && !result
-                .strip_prefix("error: ")
-                .is_some_and(|why| why.starts_with(imperium_tools::NOTHING_RAN));
-        if !self.config.enabled || (ran && WAITING.contains(&name)) {
-            return;
-        }
-        let call = if ran {
+        // A call that could not be read, whose command or path was refused as it stood, or whose
+        // tool does not exist ran nothing. It counts as one entry, whatever its text: a model
+        // that writes the broken call a little differently each time makes no progress either.
+        let refused_text = result
+            .strip_prefix("error: ")
+            .is_some_and(|why| why.starts_with(imperium_tools::NOTHING_RAN));
+        if crate::agent::call_repair::unreadable(arguments) || refused_text {
+            self.record_idle(format!("{name}(arguments that could not be used)"));
+        } else if crate::agent::call_repair::is_unknown_tool(result) {
+            self.record_idle("a call to a tool that does not exist".to_owned());
+        } else if !WAITING.contains(&name) {
             let canonical = canonical_arguments(arguments);
-            Call {
+            let call = Call {
                 key: hash(&(name, &canonical)),
                 result: hash(&result),
                 label: label(name, &canonical),
-            }
-        } else {
-            // One entry per tool, whatever the text: a model that writes the broken call a
-            // little differently each time makes no progress either.
-            let label = format!("{name}(arguments that could not be used)");
-            Call {
-                key: hash(&label),
-                result: 0,
-                label,
-            }
+            };
+            self.record(call, !observing(name));
+        }
+    }
+
+    /// Notes a call to `name` that was refused before anything could run it.
+    pub(crate) fn record_refused(&mut self, name: &str) {
+        self.record_idle(format!("{name}(not among the tools here)"));
+    }
+
+    /// Notes a call that ran nothing: it neither waits nor changes anything, whatever its tool.
+    fn record_idle(&mut self, label: String) {
+        let call = Call {
+            key: hash(&label),
+            result: 0,
+            label,
         };
+        self.record(call, false);
+    }
+
+    /// Notes `call`, which may have changed something when `changes`.
+    fn record(&mut self, call: Call, changes: bool) {
+        if !self.config.enabled {
+            return;
+        }
         let repeats_last = self.calls.back() == Some(&call);
         let novel = !self.calls.contains(&call);
-        if ran && !observing(name) && !repeats_last && novel {
+        if changes && !repeats_last && novel {
             // A call that changes things, and did not just happen with the same result, is
             // progress: what came before it no longer counts. One that did (a failing edit
             // or test tried again) keeps the history, so a cycle through it is seen.
@@ -387,6 +402,35 @@ mod tests {
             let error = imperium_tools::ToolError::ControlText(format!("text {turn}"));
             let answer = format!("error: {error}");
             found.extend(round(&mut guard, "run_command", &arguments, &answer));
+        }
+        assert!(
+            matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn calls_to_tools_that_do_not_exist_are_counted_whatever_their_name() {
+        let mut guard = guard();
+        let mut found = Vec::new();
+        for turn in 0..6 {
+            let name = format!("read_fil{turn}");
+            let answer = format!("error: unknown tool {name:?}\nClosest valid names: read_file.");
+            found.extend(round(&mut guard, &name, "{}", &answer));
+        }
+        assert!(
+            matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn refused_calls_are_counted_per_tool() {
+        let mut guard = guard();
+        let mut found = Vec::new();
+        for turn in 0..12 {
+            guard.record_refused(["write_file", "run_command"][turn % 2]);
+            found.extend(guard.end_round(""));
         }
         assert!(
             matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),

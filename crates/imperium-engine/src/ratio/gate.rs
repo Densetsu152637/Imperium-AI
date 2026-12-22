@@ -290,6 +290,9 @@ pub struct DispatchCall {
     /// The turn's message is in the main conversation (`context.append_turn` or
     /// `context.append_task` ran): what the engine put in it is in view (RATIO-CTX-GATE).
     pub turn_appended: bool,
+    /// The tools the frame offers its model, which the answer to an unknown name points at; empty
+    /// for a program's own call.
+    pub offered: Vec<String>,
 }
 
 /// The future a dispatcher returns.
@@ -581,6 +584,7 @@ impl super::RatioHost {
             desk: Arc::clone(&self.desk),
             tools_narrowed,
             turn_appended: *super::lock(&self.turn_appended),
+            offered: Vec::new(),
         }))
     }
 
@@ -643,6 +647,11 @@ impl super::RatioHost {
         if self.dispatcher.is_none() {
             return Err(super::no_tools(&calls[0].name));
         }
+        let offered: Vec<String> = self
+            .offered_specs(frame, None)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
         let steps = calls
             .into_iter()
             .map(|c| {
@@ -651,9 +660,13 @@ impl super::RatioHost {
                 // agent: a narrower frame never lets one through, whatever the agent would do.
                 let narrowed = self.scope.tools.allows(&name) || scope.tools != self.scope.tools;
                 if !scope.tools.allows(&name) && narrowed {
-                    let text = format!(
+                    let mut text = format!(
                         "error: {name} is not among this harness frame's tools; it was not run."
                     );
+                    if self.unknown_to_session(&name) && !offered.is_empty() {
+                        text.push('\n');
+                        text.push_str(&crate::agent::call_repair::name_hint(&name, &offered));
+                    }
                     return Step::Refused(ToolResult::denied(
                         &c,
                         DeniedBy::Attenuation,
@@ -693,6 +706,7 @@ impl super::RatioHost {
                     desk: Arc::clone(&self.desk),
                     tools_narrowed: scope.tools != self.scope.tools,
                     turn_appended: *super::lock(&self.turn_appended),
+                    offered: offered.clone(),
                 };
                 Step::Run(c, dispatch)
             })
@@ -703,6 +717,15 @@ impl super::RatioHost {
             all: builtin == "tools.dispatch_all",
             steps,
         })
+    }
+
+    /// Whether the session has no tool `name` at all, as far as its model was told: with tool
+    /// loading on, the tools behind `call_tool` are not listed, so none is called unknown.
+    fn unknown_to_session(&self, name: &str) -> bool {
+        !self
+            .tool_specs
+            .iter()
+            .any(|t| t.name == name || t.name == "call_tool")
     }
 
     /// Runs a model's checked calls in order, each through the dispatcher under its own class,
@@ -727,7 +750,14 @@ impl super::RatioHost {
             let mut results = Vec::with_capacity(steps.len());
             for step in steps {
                 let result = match step {
-                    Step::Refused(result) => result,
+                    Step::Refused(result) => {
+                        if let Some(points) = &host.safe_points {
+                            // Another made-up name each time is the same mistake.
+                            let unknown = host.unknown_to_session(&result.name);
+                            points.refused(if unknown { "unknown tool" } else { &result.name });
+                        }
+                        result
+                    }
                     Step::Changes(call) => match host.turn_changes().await {
                         Ok(outcome) => ToolResult::ok(
                             &call,

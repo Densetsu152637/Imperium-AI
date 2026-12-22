@@ -391,13 +391,16 @@ the client (`crates/imperium-engine/src/agent/call_repair.rs`), without a model 
   fence or right after a quote mark or a blockquote marker; and only whitespace follows the
   last block (text before the first one is kept as the reply). An answer that quotes the
   format, or a tool output echoed back, is therefore left alone. Calls read from text get ids
-  that are unique across the process.
+  that are unique across the process. Both loops read them this way, from the text of the
+  model's own reply only: a block in a tool's result, a file or a user's message is never a
+  call. A call read from text then passes the same checks as any other.
 - **Unknown tool.** When a call fails because no such tool exists (a result that starts with
   `error: unknown tool`, built-in or MCP/plugin form), its error result gains
   up to three close tool names from the offered list (a small edit distance, or one name
   containing the other), or some offered tool names when none is close. Refusals by a profile,
   hook or permission keep their own messages. With `harness.tool_loading` on nothing is added,
-  since other tools are reached through `call_tool`.
+  since other tools are reached through `call_tool`. The loop guard counts calls to tools that do
+  not exist as one entry, whatever the name.
 - **Invalid arguments.** Arguments that do not parse as JSON get one repair attempt (a code
   fence removed, trailing commas before `}` or `]` removed outside strings, then backslashes that
   start no JSON escape read as themselves, as in an unescaped Windows path; not when a string
@@ -1108,7 +1111,9 @@ count:
 The same call with a different result is progress, not a loop (polling a build, re-reading a
 file that changed). A call that changes things (anything but a tool whose metadata says it is read-only; a tool nothing is known about counts as changing things)
 and differs from the one before starts the count again, so edit, test, edit, test is never a
-loop; `await_tasks` and `command_output` are never counted. A result that carries a changing
+loop; `await_tasks` and `command_output` are never counted. A call that ran nothing
+(its arguments could not be used, its tool does not exist, or the harness's frame does not have
+it) is no progress and is counted whatever its text. A result that carries a changing
 value (a timestamp, an elapsed time) is a new result each time, so such a loop is not seen. The first detection in a turn puts a `<loop-notice>` in the agent's context,
 naming what repeated and telling it to change approach or finish, and shows the user a `notice`
 event. The counting starts again, and a second detection in the same turn ends it, unless
@@ -1918,8 +1923,8 @@ model's own call id.
   tool set (from Imperium's record of the frame) allows, met with the call's `tools` argument
   when it gives one; `model.chat_as` offers none. The reply's tool calls are handed to the
   program in the model's order, labelled as the reply is, and join the conversation with it,
-  pending until each is answered. Arguments that are not JSON are repaired first, as the native
-  loop repairs them ([tool-call repair](#tool-call-repair-implemented)). Ones that stay
+  pending until each is answered. A call a local model wrote as text is read first, and arguments
+  that are not JSON are repaired, as in the native loop ([tool-call repair](#tool-call-repair-implemented)). Ones that stay
   unparseable reach the program as the object `{"unreadable_arguments": "<their text>"}`:
   dispatching such a call runs nothing and gives the model an error, and the loop guard counts
   it. A reply with an empty or repeated call id or more than 1,024 calls fails the call

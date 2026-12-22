@@ -481,13 +481,9 @@ impl Agent {
     /// arguments are repaired before it is stored, so the history keeps the repaired form (for
     /// hosted models as well).
     fn repair_calls(&self, completion: &mut Completion, offered: &[String]) {
-        if self.model.local
-            && !self.single_call
-            && completion.tool_calls.is_empty()
-            && let Some((calls, text)) = call_repair::from_content(&completion.text, offered)
-        {
-            completion.tool_calls = calls;
-            completion.text = text;
+        if !self.single_call {
+            let (text, calls) = (&mut completion.text, &mut completion.tool_calls);
+            call_repair::read_text_calls(self.model.local, text, calls, offered);
         }
         completion.tool_calls = std::mem::take(&mut completion.tool_calls)
             .into_iter()

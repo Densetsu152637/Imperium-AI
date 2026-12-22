@@ -1316,8 +1316,16 @@ impl Agent {
         *lock(&self.dispatch_gate) = None;
         self.dispatch_scope = None;
         self.dispatch_ledger = None;
-        if let Some(done) = done {
+        if let Some(mut done) = done {
             let effective = effective_call(&tool_call);
+            // As in the native loop: with loading on, other tools are reached through
+            // `call_tool`, so there are no names to point at.
+            let close: &[String] = if self.reactive() { &[] } else { &call.offered };
+            if let Some(hinted) =
+                call_repair::with_close_names(&done.text, &effective.function.name, close)
+            {
+                done.text = hinted;
+            }
             watch.record(
                 &effective.function.name,
                 &effective.function.arguments,

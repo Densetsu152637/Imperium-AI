@@ -66,6 +66,27 @@ pub(crate) fn from_content(text: &str, names: &[String]) -> Option<(Vec<ToolCall
     Some((calls, rest.trim().to_string()))
 }
 
+/// Reads a reply that made no `calls` through [`from_content`], when its model is `local`: the
+/// calls found become its calls and leave its `text`. Says whether any were. Both loops pass the
+/// text of the model's own reply here and nothing else, so a block in a tool's result, a file or
+/// a user's message never becomes a call.
+pub(crate) fn read_text_calls(
+    local: bool,
+    text: &mut String,
+    calls: &mut Vec<ToolCall>,
+    names: &[String],
+) -> bool {
+    if !local || !calls.is_empty() {
+        return false;
+    }
+    let Some((read, rest)) = from_content(text, names) else {
+        return false;
+    };
+    *calls = read;
+    *text = rest;
+    true
+}
+
 fn is_offered(call: &ToolCall, names: &[String]) -> bool {
     names.contains(&call.function.name)
 }
@@ -237,11 +258,21 @@ pub(crate) fn vet(mut call: ToolCall) -> ToolCall {
 /// or a permission keeps its own message) or when no names were offered to point at.
 pub(crate) fn with_close_names(output: &str, name: &str, names: &[String]) -> Option<String> {
     // Built-in tools say `unknown tool "name"`, MCP and plugin tools `unknown tool name`.
-    if names.is_empty() || !output.starts_with("error: unknown tool") || !output.contains(name) {
+    if names.is_empty() || !is_unknown_tool(output) || !output.contains(name) {
         return None;
     }
+    Some(format!("{output}\n{}", name_hint(name, names)))
+}
+
+/// Whether `output` answers a call to a tool that does not exist, which ran nothing.
+pub(crate) fn is_unknown_tool(output: &str) -> bool {
+    output.starts_with("error: unknown tool")
+}
+
+/// The offered `names` closest to the unknown `name`, or some of them when none is close.
+pub(crate) fn name_hint(name: &str, names: &[String]) -> String {
     let close = closest_names(name, names);
-    let hint = if close.is_empty() {
+    if close.is_empty() {
         let listed: Vec<&str> = names
             .iter()
             .take(LISTED_NAMES)
@@ -250,8 +281,7 @@ pub(crate) fn with_close_names(output: &str, name: &str, names: &[String]) -> Op
         format!("Tools you can call include: {}.", listed.join(", "))
     } else {
         format!("Closest valid names: {}.", close.join(", "))
-    };
-    Some(format!("{output}\n{hint}"))
+    }
 }
 
 /// Up to three of `names` close to `name`: a small edit distance or one containing the other.
@@ -344,6 +374,28 @@ mod tests {
         offered.push("call_tool".into());
         let text = "<tool_call>{\"name\":\"call_tool\",\"arguments\":{\"name\":\"x\"}}</tool_call>";
         assert!(from_content(text, &offered).is_some());
+    }
+
+    #[test]
+    fn only_a_local_models_reply_without_calls_is_read_for_text_calls() {
+        let block = "<tool_call>{\"name\":\"search\",\"arguments\":{}}</tool_call>";
+        let whole = format!("Look. {block}");
+        let structured = call("read_file", "{}");
+        for (local, made, found, left) in [
+            (true, None, true, "Look."),
+            (false, None, false, whole.as_str()),
+            (true, Some(structured), false, whole.as_str()),
+        ] {
+            let mut text = whole.clone();
+            let mut calls: Vec<ToolCall> = made.into_iter().collect();
+            let before = calls.len();
+            assert_eq!(
+                read_text_calls(local, &mut text, &mut calls, &names()),
+                found
+            );
+            assert_eq!(text, left);
+            assert_eq!(calls.len(), before + usize::from(found));
+        }
     }
 
     #[test]
