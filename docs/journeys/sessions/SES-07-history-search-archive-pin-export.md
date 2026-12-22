@@ -1,7 +1,7 @@
-# SES-07: Session history: list, sort, rename, pin, archive, search, export, delete
+# SES-07: Session history: list, sort, rename, pin, move, archive, search, export, delete
 
 Persona: user with dozens of sessions across environments who needs to find, tidy and keep them.
-Goal: find an old session by what was said, organise the list, archive and restore, export a transcript, and delete one for good.
+Goal: find an old session by what was said, organise the list, move a session to another project, archive and restore, export a transcript, and delete one for good.
 Entry state: at least 6 sessions across 2 environments, one archived, one waiting for approval, one merged; text such as "retry budget" appears in one transcript.
 Preconditions: fixture F-DEV with seeded sessions (e2e fake daemon has `fakeSessions`; or run a few real turns).
 Replaces: none.
@@ -9,7 +9,7 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Read the list | Projects panel | One project per environment (Home first, then pinned), its sessions nested under it; sessions with no environment under "Unsorted"; select "Sort sessions" offers "Recent" and "By status" and orders the sessions inside each project; the chevron "Sessions in <name>" folds a project and the choice survives a restart |
-| 2 | Open the row menu | Row button "More for <title>" | Menu: Rename, Pin/Unpin, Archive/Unarchive, Export as Markdown, Export as JSON, Delete session |
+| 2 | Open the row menu | Row button "More for <title>" | Menu: Rename, Pin/Unpin, "Move to project…", Archive, Export as Markdown, Export as JSON, "Delete…"; an archived session has Unarchive in place of Pin, Move and Archive |
 | 3 | Rename in place | Menu -> Rename (or double-click the title), type, Enter | Field "Session title" edits; Enter keeps; Esc/Escape keeps the old title; a persistent agent's session cannot be renamed by double-click |
 | 4 | Pin | Menu -> Pin | Row gets a "Pinned" marker and moves to the pinned area; Unpin reverses |
 | 5 | Archive | Menu -> Archive | Row moves to the collapsed "Archived" group at the bottom (list "Archived sessions"); opening it shows "This session is archived: it is not running and keeps its history. Unarchive it to continue." with an Unarchive button; composer hidden |
@@ -18,10 +18,12 @@ Steps
 | 8 | Export | Menu -> Export as Markdown / JSON | A file/save dialog or download; file contains the transcript; a notice says where it went |
 | 9 | Delete | Menu -> Delete session | Dialog "Delete session" explaining what is erased, buttons Cancel and "Delete session"; after confirming the session is gone from the list and search |
 | 10 | Palette actions | Ctrl+K: "Archive session", "Pin session", "Compact conversation", "Next session"/"Previous session" (Ctrl+PageDown/PageUp) | Same effects as the menu; next/previous skip archived sessions |
+| 11 | Move to another project | Menu -> "Move to project…" (or a project row's menu "More for <project>" -> "Move the open session here…") | Dialog "Move “<title>”" with the select "Project" (every other project, "Unsorted" last) and buttons Cancel and "Move session". When the project allows no more than now, the row moves under it at once, its project unfolds and the row has the focus |
+| 12 | Agree to what changes | The project allows more than now | Nothing has moved; a warning "In <project> this session can do more than now" lists each change (folders, rules that no longer ask, network, plugins); Cancel has the focus; "Allow and move" moves it |
 
 Success criteria
 
-- After reload: order, pins, titles and archive state persist; deleted sessions do not return; search finds only live (and flagged archived) sessions.
+- After reload: order, pins, titles, archive state and the project each session was moved to persist; deleted sessions do not return; search finds only live (and flagged archived) sessions.
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
@@ -32,6 +34,11 @@ Edge and error branches
 | 5 | Session is running | Archiving stops it or is refused with a message (record which) |
 | 9 | Session has worktrees/PR | Dialog warns what else is removed (worktree files); Cancel keeps all |
 | 9 | Delete fails | Danger toast; row stays |
+| 11 | A turn, a subagent, a queued message, a background command or a terminal is active, or the session waits for an answer or watches a pull request | Danger notice "This session cannot be moved: <reason>"; the dialog stays open, nothing is stopped, the row stays |
+| 11 | The session works on a git worktree | A project with a folder in that repository takes it, on the same branch; any other project and "Unsorted" refuse with the reason |
+| 11 | No session is open, it is already in that project, or it is a project's agent | The project row's item is off and says why |
+| 11 | Moved to "Unsorted" | It keeps its folders under your own rules alone, and is still under "Unsorted" after a restart |
+| 12 | Another project is picked | The list of changes goes; "Move session" asks again |
 | 1 | No sessions | Each project says "No sessions"; below the list, empty state "No sessions yet" with the button "Start a session" (while disconnected: "Imperium Core is not connected. Reconnect from the bar at the top of the window.", no button) |
 | 1 | Daemon auto-archive (`sessions.auto_archive_after_days`, SET-15) | Idle sessions appear under Archived without user action |
 
@@ -41,6 +48,8 @@ Accessibility per step
 | 3 | Enter/Esc commit/cancel | "Session title" edit | n/a | field then back to row |
 | 6 | Typing then Tab to results | Results list "Search results"; excerpt text read with marks | highlight not colour-only | stays in input until Down/Tab |
 | 9 | Dialog traps focus; Esc cancels | Dialog title "Delete session" | danger button 4.5:1 | initial focus on Cancel (verify) |
+| 11 | Menu with arrows and Enter; the dialog traps focus; Select with arrows and Enter; Esc cancels | Dialog title "Move session"; select "Project" with its hint; the refusal is an alert | primary button 4.5:1 | first control on opening, then the moved row (or the menu button it came from) |
+| 12 | Enter on Cancel changes nothing; Tab reaches "Allow and move" | The warning is a status with the list of changes | warn notice 4.5:1 | Cancel |
 
 Variants
 
@@ -51,3 +60,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: the empty Sessions list offers "Start a session" instead of describing the "+" (F-22, F-12).
 - UX-PROJECTS: sessions are listed under their project in one Projects panel; search covers every session.
+- UX-PROJECTS-MOVE: steps 11 and 12 are new: a session moves to another project from its own menu or the project's, and what the project allows more is agreed to first. Step 2 names the menu as it is.

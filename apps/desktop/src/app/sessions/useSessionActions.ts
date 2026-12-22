@@ -10,7 +10,7 @@ import { alwaysAllow, answer, respond } from "./answers";
 import { branchFrom, compareModels, keepBranch, openMerge, runMerge } from "./branching";
 import type { Merging, SearchFocus, SessionCtx } from "./context";
 import { control, renameSession, resumeNow, setEffort, setModel, setPermissionMode, setResumePolicy, setSessionArchived, setSessionMode, setSessionPinned, stopSession } from "./controls";
-import { createSession, eraseAsked, exportSessionTranscript, openSearchHit, openWorktree, selectSession } from "./lifecycle";
+import { createSession, eraseAsked, exportSessionTranscript, moveToProject, openSearchHit, openWorktree, selectSession } from "./lifecycle";
 import { answerBudget, changeQueued, runBuiltin, send } from "./messaging";
 
 /** The session actions and the two pieces of view state they own (the merge dialog, the search hit). */
@@ -57,6 +57,7 @@ const lifecycleActions = (ctx: SessionCtx) => ({
   createSession: createSession(ctx),
   openWorktree: openWorktree(ctx),
   eraseAsked: eraseAsked(ctx),
+  moveToProject: moveToProject(ctx),
   exportSessionTranscript: exportSessionTranscript(ctx),
   selectSession: selectSession(ctx),
   openSearchHit: openSearchHit(ctx),

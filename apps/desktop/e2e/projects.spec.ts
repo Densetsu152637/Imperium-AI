@@ -4,7 +4,7 @@
 import type { SessionSearchResult } from "@imperium/protocol";
 
 import { expectAccessible } from "./a11y.ts";
-import { fakeSession } from "./fake-daemon.ts";
+import { fakeEnvironment, fakeSession } from "./fake-daemon.ts";
 import { expect, test } from "./fixtures.ts";
 import { openApp, panel } from "./journeys/journey.ts";
 import { reduceTransparency } from "./transparency.ts";
@@ -131,6 +131,99 @@ test("the keyboard alone folds, chooses and opens, and axe finds nothing serious
   await expect(panel(page, "Session").getByRole("heading", { name: "Fix the parser" })).toBeVisible();
   await reduceTransparency(page);
   await expectAccessible(page, "projects");
+});
+
+test.describe("moving a session to another project", () => {
+  const WIDER = "It can read and change files in /work/tools.";
+
+  test.beforeEach(({ daemon }) => {
+    daemon.environments = [fakeEnvironment("env-demo", "demo", "/work/demo"), fakeEnvironment("env-tools", "tools", "/work/tools")];
+    daemon.moveWidens = { "env-tools": [WIDER] };
+  });
+
+  test("the keyboard alone moves it from its row, after the changes are agreed to", async ({ page, daemon }) => {
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    await projects.getByRole("button", { name: "More for Fix the parser" }).focus();
+    await page.keyboard.press("Enter");
+    const item = page.getByRole("menuitem", { name: "Move to project…" });
+    await expect(item).toBeVisible();
+    // Rename, Pin, Move.
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    await expect(item).toHaveClass(/active/);
+    await page.keyboard.press("Enter");
+
+    const dialog = page.getByRole("dialog", { name: "Move session" });
+    await expect(dialog.getByRole("combobox", { name: "Project" })).toContainText("tools");
+    await dialog.getByRole("button", { name: "Move session" }).focus();
+    await page.keyboard.press("Enter");
+    // Nothing moved yet: what changes is listed, and Enter again would cancel, not agree.
+    await expect(dialog.getByText(WIDER)).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await expect(projects.getByRole("list", { name: "Sessions in demo" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();
+    await reduceTransparency(page);
+    await expectAccessible(page, "move-session");
+    await dialog.getByRole("button", { name: "Cancel" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(dialog.getByRole("button", { name: "Allow and move" })).toBeFocused();
+    await page.keyboard.press("Enter");
+
+    await expect(dialog).toHaveCount(0);
+    const row = projects.getByRole("list", { name: "Sessions in tools" }).getByRole("button", { name: /Fix the parser/ }).first();
+    await expect(row).toBeVisible();
+    await expect(row).toBeFocused();
+    await expect(projects.getByRole("list", { name: "Sessions in demo" })).toHaveCount(0);
+    expect(daemon.called("session.move")).toEqual([
+      { session_id: "s1", environment_id: "env-tools", accepted: [] },
+      { session_id: "s1", environment_id: "env-tools", accepted: [WIDER] },
+    ]);
+  });
+
+  test("a project's menu takes the open session, and says why when it cannot", async ({ page, daemon }) => {
+    daemon.moveWidens = {};
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    await projects.getByRole("list", { name: "Sessions in demo" }).getByRole("button", { name: /Fix the parser/ }).first().click();
+    await projects.getByRole("button", { name: "More for demo" }).click();
+    const here = page.getByRole("menuitem", { name: "Move the open session here…" });
+    await expect(here).toHaveAttribute("aria-disabled", "true");
+    await expect(here).toContainText("It is already here");
+    await page.keyboard.press("Escape");
+    await projects.getByRole("button", { name: "More for tools" }).click();
+    await here.click();
+    const dialog = page.getByRole("dialog", { name: "Move session" });
+    await expect(dialog.getByRole("combobox", { name: "Project" })).toContainText("tools");
+    await dialog.getByRole("button", { name: "Move session" }).click();
+    await expect(projects.getByRole("list", { name: "Sessions in tools" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();
+    expect(daemon.called("session.move")).toHaveLength(1);
+  });
+
+  test("a session leaves every project for Unsorted", async ({ page }) => {
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    await projects.getByRole("button", { name: "More for Fix the parser" }).click();
+    await page.getByRole("menuitem", { name: "Move to project…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Move session" });
+    await dialog.getByRole("combobox", { name: "Project" }).click();
+    await page.getByRole("option", { name: /Unsorted/ }).click();
+    await dialog.getByRole("button", { name: "Move session" }).click();
+    // Its folder is still demo's first one: being moved out decides, not the folder.
+    await expect(projects.getByRole("list", { name: "Sessions in Unsorted" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();
+  });
+
+  test("a busy session stays, with the reason", async ({ page, daemon }) => {
+    daemon.sessions = [{ ...fakeSession("s1", "Fix the parser"), status: "working" }];
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    await projects.getByRole("button", { name: "More for Fix the parser" }).click();
+    await page.getByRole("menuitem", { name: "Move to project…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Move session" });
+    await dialog.getByRole("button", { name: "Move session" }).click();
+    await expect(dialog.getByRole("alert")).toHaveText(/^This session cannot be moved: a turn is running/);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(projects.getByRole("list", { name: "Sessions in demo" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();
+  });
 });
 
 test.describe("a layout saved with the two old panels", () => {

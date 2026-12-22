@@ -1362,6 +1362,39 @@ Schedules emit `schedule.fire`, `schedule.complete`, and `schedule.failed` hook 
 hooks can create, pause, or trigger schedules through the CLI or protocol. A plugin can ship
 schedules and hooks together (for example, a "nightly dependency audit" plugin).
 
+## Moving a session to another project (implemented)
+
+`session.move { session_id, environment_id, accepted }` takes a session to another environment;
+`environment_id: null` takes it out of all of them. The session keeps its conversation, title,
+model, effort and pin, and continues from its journal as after a restart of the daemon. The move is
+a notice in its journal, is announced as `session.updated`, and is kept in the session's meta file.
+
+- **Whose call:** the user's own process on the local socket only. A paired device, a client over
+  loopback TCP and a process an agent ran are refused with `-32005`, and so is everyone on a
+  server.
+- **What it takes from the new project:** its folders, path grants, permission rules, isolation
+  tier, plugins, MCP servers, limits and memory. The permission mode is the stricter of the
+  session's own and the new project's default.
+- **What does not come along:** calls allowed for the rest of the session, the caller key, a
+  subfolder the session was narrowed to, and a harness's release mark. Checkpoints are kept, but
+  files are rewound only in folders the session still works in.
+- **Asked first:** when the new project allows more, nothing moves and the answer is
+  `{ moved: false, widens }`, one sentence for each change. The call moves the session once
+  `accepted` holds every one of them, so a change made between the two calls is asked about too.
+  Losing one of the old project's ask or deny rules or limits counts as allowing more.
+- **Refused, with the reason (`-32602`):** a running turn or subagent, a request waiting for an
+  answer, paused work, a queued message, a background command, an open terminal or a watched pull
+  request. Nothing is stopped for a move. An environment's persistent agent, an archived session,
+  an evaluation session and one under a permission envelope cannot be moved.
+- **Worktrees:** a session on a git worktree keeps it, and its branch, when the new project has a
+  folder in the same repository; otherwise the move is refused.
+- **Out of every project:** the session is listed with `environment_id: "unsorted"`, which no
+  environment has. It keeps its folders, under the user's own rules alone, and has no project
+  memory. A session of Home takes the files of its scratch folder along, wherever it goes.
+
+In the desktop app a session's menu has "Move to project…" and a project's "Move the open session
+here…".
+
 ## Archiving sessions
 
 **Implemented:** a session can be archived, the way Claude's desktop app keeps its list tidy.

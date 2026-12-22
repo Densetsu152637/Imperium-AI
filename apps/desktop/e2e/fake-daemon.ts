@@ -42,6 +42,8 @@ import type {
   PermissionRule,
   QueuedMessage,
   SessionEvent,
+  SessionMoveParams,
+  SessionMoveResult,
   SessionQueueParams,
   SessionRespondParams,
   SessionSendParams,
@@ -157,6 +159,8 @@ export class FakeDaemon {
   models: ModelRow[] = [];
   /** The daemon settings `config.describe` lists; none until a test adds some. */
   config: ConfigEntry[] = [];
+  /** What `session.move` says each project (by id, or `unsorted`) allows that a session could not do before. */
+  moveWidens: Record<string, string[]> = {};
   /** Every method the app called, in order. */
   readonly calls: { method: string; params: unknown }[] = [];
   private readonly handlers = new Map<string, Handler>();
@@ -401,6 +405,24 @@ export class FakeDaemon {
         status: [],
       }),
     );
+    // A move to another project: `moveWidens` says what each project allows more, which the caller
+    // has to accept first; then the session is listed there and announced.
+    this.on("session.move", (params): SessionMoveResult => {
+      const { session_id, environment_id, accepted } = params as SessionMoveParams;
+      const target = this.environments.find((env) => env.id === environment_id);
+      if (this.sessions.find((session) => session.session_id === session_id)?.status === "working") {
+        throw new RpcFailure(INVALID_PARAMS, "This session cannot be moved: a turn is running: wait for it to end, then move it.");
+      }
+      const widens = this.moveWidens[environment_id ?? "unsorted"] ?? [];
+      if (widens.some((line) => !accepted.includes(line))) return { moved: false, widens };
+      this.sessions = this.sessions.map((session) =>
+        session.session_id === session_id
+          ? { ...session, environment_id: environment_id ?? "unsorted", folders: target?.folders ?? session.folders, project_dir: target?.folders[0] ?? session.project_dir }
+          : session,
+      );
+      this.notify("session.updated", this.sessions.find((session) => session.session_id === session_id));
+      return { moved: true, widens };
+    });
     this.on("environments.list", (): EnvironmentListResult => ({ environments: this.environments, git: [] }));
     // A new environment: listed and announced (`environments.changed`). The window that makes one
     // also asks for the pets and the global permissions.

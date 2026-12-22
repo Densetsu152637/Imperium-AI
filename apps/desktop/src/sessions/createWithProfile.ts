@@ -50,7 +50,7 @@ export const notLocalRefusal = (error: unknown): boolean => {
 };
 
 /** The refusal's own words, without the app's `imperium-core returned error <code>: ` prefix. */
-const refusalWords = (error: unknown): string => rejectionText(error).replace(/^imperium-core returned error -?\d+: /, "");
+export const refusalWords = (error: unknown): string => rejectionText(error).replace(/^imperium-core returned error -?\d+: /, "");
 
 /** Settles `promise` as a Result, so the steps below compose without try/catch. */
 const settle = <T,>(promise: Promise<T>): Promise<Result<T, unknown>> =>
