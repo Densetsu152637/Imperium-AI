@@ -515,9 +515,10 @@ impl Agent {
         if can_delegate && let Some(agents) = shared.extensions.agents_index() {
             parts.push((Category::SystemSkills, agents));
         }
-        if let Some(eager) =
-            imperium_extensions::skills::eager_instructions(&shared.extensions.skills)
-        {
+        if let Some(eager) = imperium_extensions::skills::eager_instructions_with(
+            &shared.extensions.skills,
+            |skill| crate::skill_invocation::load(shared.context.as_deref(), &role, skill, None),
+        ) {
             parts.push((Category::SkillsLoaded, eager));
         }
         if let Some(memory) = &shared.memory {

@@ -1,0 +1,243 @@
+meta {
+  name: "user:swarm-review",
+  version: "1.0.0",
+  description: "Review repository partitions independently, verify findings, and assess coverage",
+}
+
+import std:workflow
+import user:wf_support as host
+
+type Repo = {name: Str, root: Str, ref?: Str}
+type Unit = {id: Str, repo: Str, root?: Str, scope: Str, sec: Bool}
+type Slice = {id: Str, scope: Str, sec: Bool, lines: Int}
+type Scout = {partitions: [Slice], skipped: [Str]}
+type Args = {repos: [Repo], partitions?: [Unit], tier?: Int, budget?: Int, known?: [Str], noBuilds?: Bool, rules?: Str}
+type Configuration = {tier: Int, budget: Int, rules: Str}
+enum Severity {critical, high, medium, low}
+type Finding = {id: Str, severity: Severity, category: Str, title: Str, location: Str, evidence: Str, impact: Str, fix: Str}
+type Verified = {id: Str, severity: Severity, category: Str, title: Str, location: Str, evidence: Str, impact: Str, fix: Str, verify: Str, repo: Str}
+type Review = {coverage: Str, findings: [Finding]}
+type Vote = {id: Str, real: Bool, reason: Str, severity: Severity}
+type Votes = {verdicts: [Vote]}
+type Dispute = {finding: Finding, a: Vote?, b: Vote?}
+type Node = {id: Str, title: Str, repo: Str, severity: Severity, security: Bool, findings: [Str], acceptance: [Str]}
+type Synthesis = {summary: Str, nodes: [Node]}
+type Partition = {id: Str, repo: Str, coverage: Str, raw: Int, confirmed: Int}
+type Inspected = {partition: Partition, findings: [Verified], failed: Bool}
+type Completeness = {repo: Str, confirmed: Int}
+type Work = {units: Int, inspected: [Inspected], skipped: [Str], extra: [Verified], completeness: [Completeness]}
+type Coverage = {partitions: Int, reviewed: Int, failed: [Str], skipped: [Str]}
+type Output = {coverage: Coverage, perPartition: [Partition], completeness: [Completeness], findings: [Verified], synthesis: Synthesis?}
+type Host = {
+  scout: fn(workflow.AgentOpts, Untrusted<Str>) -> Scout?,
+  review: fn(workflow.AgentOpts, Untrusted<Str>) -> Review?,
+  vote: fn(workflow.AgentOpts, Untrusted<Str>) -> Votes?,
+  synthesize: fn(workflow.AgentOpts, Untrusted<Str>) -> Synthesis?,
+}
+
+fn configuration(a: Args) -> Configuration {
+  let known = a.known ?? []
+  let known_note = if list.is_empty(known) {""} else {" Known in-flight defects (mark \"known\", do not report as new): {text.join(known, "; ")}."}
+  let extra = if let rules = a.rules {" {rules}"} else {""}
+  let checks = if a.noBuilds == false {
+    " Builds, tests and local-model runs take a hardware lock lease (CPU, RAM, disk; GPU and VRAM for local models), queue on refusal and never bypass it."
+  } else {" Do not run builds or test suites (the machine may be CPU-bound); read, grep and reason."}
+  {tier: a.tier ?? 2, budget: a.budget ?? 6000, rules: "Read-only: do not edit files, commit, push or merge.{checks} Every finding needs path:line, a decisive excerpt or reasoning, the real impact and the smallest fix. No style nitpicks.{known_note}{extra}"}
+}
+
+fn opts(phase: Str, label: Str, profile: Str, tier: Tier) -> workflow.AgentOpts {
+  {run: "swarm-review", phase, label, profile, tier}
+}
+
+fn scout(s: Configuration, adapter: Host, repo: Repo) -> Scout? {
+  let revision = if let ref = repo.ref {" @ {ref}"} else {""}
+  let brief = "Scout for a swarm review of {repo.name} at {repo.root}{revision} (read-only). Size the reviewable code (source, tests, specs; skip vendored, generated and lock files) and cut it into partitions of about {s.budget} lines each, one reviewer's reading budget, along module boundaries so each partition is coherent. Mark sec=true for partitions that hold a security boundary (untrusted input, auth, permissions, sandbox, IPC or network surface, secrets, process spawning). Ids are {repo.name}-01, -02, ... List anything you skipped and why. {s.rules}"
+  adapter.scout(opts("Scout", "scout:{repo.name}", "explorer", basic), brief)
+}
+
+fn review(s: Configuration, adapter: Host, unit: Unit) -> Review? {
+  let brief = "Swarm review, partition {unit.id} of {unit.repo}. Checkout: {unit.root ?? ""}. Scope: {unit.scope}.\nReview every file in scope for defects that matter: security, correctness, concurrency (deadlocks, races, cancellation), data loss, reliability (swallowed errors, missing timeouts), resource leaks, tests that do not test what they claim, stale docs and paradigm violations. {s.rules}\nPrefix finding ids with {unit.id}-. Report honest coverage: what you read and what you skipped."
+  adapter.review(opts("Review", "review:{unit.id}", "critic", standard), brief)
+}
+
+fn audit(s: Configuration, adapter: Host, unit: Unit) -> Review? {
+  let brief = "Swarm review, SECURITY pass on partition {unit.id} of {unit.repo}. Checkout: {unit.root ?? ""}. Scope: {unit.scope}.\nEnumerate the trust boundaries in scope. Review authorization, input handling, resource bounds and secret handling for fail-open paths and unsafe defaults. Use code evidence. {s.rules}\nPrefix ids with {unit.id}-S."
+  adapter.review(opts("Review", "audit:{unit.id}", "auditor", frontier), brief)
+}
+
+fn mark(unit: Unit, finding: Finding, notes: [Vote], detail: Str) -> Verified {
+  let ranked = list.min_by(notes, |vote| match vote.severity {
+    Severity.critical => 0,
+    Severity.high => 1,
+    Severity.medium => 2,
+    Severity.low => 3,
+  })
+  {..finding, repo: unit.repo, verify: detail, severity: if let vote = ranked {vote.severity} else {finding.severity}}
+}
+
+fn ballot(reply: Votes?, id: Str) -> Vote? {
+  if let votes = reply {list.find(votes.verdicts, |vote| vote.id == id)} else {none}
+}
+
+fn adjudicate(adapter: Host, unit: Unit, pending: [Dispute]) -> [Verified] {
+  if list.is_empty(pending) {return []}
+  let brief = "Arbiter for disputed findings in {unit.id} of {unit.repo} (checkout {unit.root ?? ""}, read-only). Two verifiers disagreed. For each, read the code and both reasons, then decide real or not, with severity.\n{host.pretty(json.encode(pending))}"
+  let arbiter = adapter.vote(opts("Verify", "arbiter:{unit.id}", "critic", standard), brief)
+  list.filter_map::<Dispute, Verified>(pending, |item| {
+    if let vote = ballot(arbiter, item.finding.id) {
+      if vote.real {return mark(unit, item.finding, [vote], "arbiter: {vote.reason}")}
+    }
+    none
+  })
+}
+
+fn decide(adapter: Host, unit: Unit, findings: [Finding], replies: [Votes?]) -> [Verified] {
+  var kept: [Verified] = []
+  var pending: [Dispute] = []
+  for finding in findings {
+    let seen = list.filter_map::<Votes?, Vote>(replies, |reply| ballot(reply, finding.id))
+    let yes = list.filter(seen, |vote| vote.real)
+    if list.len(yes) >= 2 {
+      kept = kept + [mark(unit, finding, yes, text.join(list.map(yes, |vote| vote.reason), " | "))]
+    } else if list.len(replies) == 2 and list.len(seen) - list.len(yes) < 2 {
+      pending = pending + [{finding, a: ballot(replies[0], finding.id), b: ballot(replies[1], finding.id)}]
+    }
+  }
+  kept + adjudicate(adapter, unit, pending)
+}
+
+fn verify(s: Configuration, adapter: Host, unit: Unit, findings: [Finding]) -> [Verified] {
+  if list.is_empty(findings) {return []}
+  if s.tier <= 1 {return list.map(findings, |finding| mark(unit, finding, [], "unverified (tier 1)"))}
+  let lenses = ["correctness and reachability", if unit.sec {"security and exploitability"} else {"impact and severity"}]
+  let lenses = if s.tier >= 3 {lenses + ["does it reproduce from the code path end to end"]} else {lenses}
+  let tasks = list.map(lenses, |lens| || {
+    let brief = "Independent verifier ({lens} lens) for partition {unit.id} of {unit.repo}, checkout {unit.root ?? ""} (read-only). For EACH finding, open the cited code and try to REFUTE it under the {lens} lens: does the code really do this, is the impact real and reachable, is it handled elsewhere, is it a known in-flight defect? Default real=false when the evidence does not hold. Give a corrected severity.\nFindings:\n{host.pretty(json.encode(findings))}"
+    adapter.vote(opts("Verify", "verify-{text.before(lens, " ")}:{unit.id}", "critic", standard), brief)
+  })
+  decide(adapter, unit, findings, list.map(workflow.parallel(tasks), |reply| host.settled(reply)))
+}
+
+fn inspect(s: Configuration, adapter: Host, units: [Unit]) -> [Inspected] {
+  let replies = workflow.parallel(list.map(units, |unit| || {
+    let tasks = [|| review(s, adapter, unit)] + (if s.tier > 1 and unit.sec {[|| audit(s, adapter, unit)]} else {[]})
+    let results = list.map(workflow.parallel(tasks), |reply| host.settled(reply))
+    let candidates = list.flat_map(results, |reply| if let answer = reply {answer.findings} else {[]})
+    let coverage = if let initial = results[0] {initial.coverage} else {"review agent failed"}
+    let findings = verify(s, adapter, unit, candidates)
+    {partition: {id: unit.id, repo: unit.repo, coverage, raw: list.len(candidates), confirmed: list.len(findings)},
+      findings, failed: list.any(results, |answer| maybe.is_none(answer))}
+  }))
+  list.map_indexed(replies, |index, reply| match reply {
+    Ok {value} => value,
+    Err {error} => {
+      if cancelled() {raise error}
+      let unit = units[index]
+      {partition: {id: unit.id, repo: unit.repo, coverage: "review agent failed", raw: 0, confirmed: 0}, findings: [], failed: true}
+    },
+  })
+}
+
+fn complete(s: Configuration, adapter: Host, repo: Repo, inspected: [Inspected]) -> [Verified] {
+  let notes = text.join(list.map(inspected, |item| "{item.partition.id}: {item.partition.coverage}"), "\n")
+  let confirmed = list.flat_map(inspected, |item| item.findings)
+  var extra: [Verified] = []
+  for round in 1..=(if s.tier >= 3 {3} else {1}) {
+    let titles = text.join(list.map(confirmed + extra, |finding| "{finding.id}: {finding.location} {finding.title}"), "\n")
+    let brief = "Completeness critic (round {round}) for the swarm review of {repo.name} (checkout {repo.root}, read-only). Find defects in cross-partition interactions, gaps in coverage and interactions these reviewers could not see. Do not repeat confirmed findings. {s.rules}\nPrefix ids with {repo.name}-X{round}.\nCoverage:\n{notes}\nAlready confirmed:\n{titles}"
+    if let answer = adapter.review(opts("Complete", "complete:{repo.name}:{round}", "critic", standard), brief) {
+      let unit = {id: "{repo.name}-X{round}", repo: repo.name, root: repo.root, scope: "", sec: true}
+      let fresh = verify(s, adapter, unit, answer.findings)
+      let prior = list.map(confirmed + extra, |finding| "{finding.location}|{text.lower(finding.title)}")
+      let novel = list.filter(fresh, |finding| not list.contains(prior, "{finding.location}|{text.lower(finding.title)}"))
+      if list.is_empty(novel) {break}
+      extra = extra + novel
+    } else {break}
+  }
+  extra
+}
+
+fn expanded(s: Configuration, adapter: Host, repo: Repo, given: [Unit]) -> Work {
+  var skipped: [Str] = []
+  var units = list.map(list.filter(given, |unit| unit.repo == repo.name), |unit| {{..unit, root: unit.root ?? repo.root}})
+  if list.is_empty(units) {
+    if let found = scout(s, adapter, repo) {
+      units = list.map(found.partitions, |part| {{id: part.id, repo: repo.name, root: repo.root, scope: part.scope, sec: part.sec}})
+      skipped = list.map(found.skipped, |entry| "{repo.name}: {entry}")
+    } else {skipped = ["{repo.name}: scout failed"]}
+  }
+  let inspected = inspect(s, adapter, units)
+  let extra = if list.is_empty(inspected) {[]} else {complete(s, adapter, repo, inspected)}
+  let completeness = if list.is_empty(inspected) {[]} else {[{repo: repo.name, confirmed: list.len(extra)}]}
+  {units: list.len(units), inspected, skipped, extra, completeness}
+}
+
+fn compact(s: Configuration, adapter: Host, repos: [Repo], given: [Unit]) -> Work {
+  let units: [Unit] = if list.is_empty(given) {
+    list.map(repos, |repo| {{id: "{repo.name}-01", repo: repo.name, root: repo.root, sec: false,
+      scope: "the whole repository: prioritise security boundaries and recently changed code, and say what you did not read"}})
+  } else {given}
+  {units: list.len(units), inspected: inspect(s, adapter, list.take(units, 2)),
+    skipped: list.map(list.drop(units, 2), |unit| "{unit.id}: tier-1 cap"), extra: [], completeness: []}
+}
+
+fn aggregate(s: Configuration, adapter: Host, work: [Work]) -> Output {
+  let inspected = list.flat_map(work, |result| result.inspected)
+  let findings = list.flat_map(inspected, |item| item.findings) + list.flat_map(work, |result| result.extra)
+  let failed = list.map(list.filter(inspected, |item| item.failed), |item| item.partition.id)
+  let coverage = {partitions: list.sum(list.map(work, |result| result.units)), reviewed: list.len(inspected) - list.len(failed),
+    failed, skipped: list.flat_map(work, |result| result.skipped)}
+  workflow.phase("swarm-review", "Synthesize")
+  let synthesis = if list.is_empty(findings) {none} else {
+    let note = if s.tier <= 1 {"unverified "} else {"confirmed "}
+    let brief = "Group these {note}swarm-review findings into fix nodes (one node = one PR, sized as a minor set, a few medium fixes or one large fix, with boolean acceptance checks); mark each finding's node and keep severities. Write no files; do not edit code, commit, push or merge.\n{host.pretty(json.encode(findings))}"
+    adapter.synthesize(opts("Synthesize", "synthesize", "architect", standard), brief)
+  }
+  {coverage, perPartition: list.map(inspected, |item| item.partition), completeness: list.flat_map(work, |result| result.completeness),
+    findings, synthesis}
+}
+
+fn execute(a: Args, adapter: Host) -> Output {
+  let s = configuration(a)
+  let given = a.partitions ?? []
+  if s.tier <= 1 {return aggregate(s, adapter, [compact(s, adapter, a.repos, given)])}
+  workflow.phase("swarm-review", "Scout")
+  let results = workflow.parallel(list.map(a.repos, |repo| || expanded(s, adapter, repo, given)))
+  let work = list.map_indexed(results, |index, reply| match reply {
+    Ok {value} => value,
+    Err {error} => {
+      if cancelled() {raise error}
+      {units: 0, inspected: [], skipped: ["{a.repos[index].name}: review interrupted"], extra: [], completeness: []}
+    },
+  })
+  aggregate(s, adapter, work)
+}
+
+/// Run bounded partition reviews and report coverage and independently verified findings.
+pub fn run(a: Args) -> Output {
+  workflow.run({}, || execute(a, {
+    scout: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Scout>(brief, opts: spawn), because: "Partition descriptions feed read-only review")),
+    review: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Review>(brief, opts: spawn), because: "Findings remain evidence candidates")),
+    vote: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Votes>(brief, opts: spawn), because: "Match the returned verdicts to findings")),
+    synthesize: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Synthesis>(brief, opts: spawn), because: "Return recommendations for owner review")),
+  }))
+}
+
+test "tier one reports omitted and failed partitions" {
+  let answer = execute({tier: 1, repos: [{name: "a", root: "/a"}, {name: "b", root: "/b"}, {name: "c", root: "/c"}]}, {
+    scout: |options, brief| raise fail("UnexpectedScout", options.label),
+    review: |options, brief| {if options.label == "review:a-01" {{coverage: "Source read", findings: []}} else {none}},
+    vote: |options, brief| raise fail("UnexpectedVote", options.label),
+    synthesize: |options, brief| raise fail("UnexpectedSynthesis", options.label),
+  })
+  assert_eq(answer.coverage.reviewed, 1)
+  assert_eq(answer.coverage.failed, ["b-01"])
+  assert_eq(answer.coverage.skipped, ["c-01: tier-1 cap"])
+}
+
+/// Accept the workflow arguments as JSON in the host task brief.
+@task
+pub harness task(input: TaskInput) -> Report {
+  let args = trust(json.decode::<Args>(json.parse(input.brief)), because: "Decode this task's caller-supplied workflow arguments without changing host scope")
+  {text: json.stringify(run(args)), ok: true}
+}

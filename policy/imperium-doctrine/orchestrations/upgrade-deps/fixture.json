@@ -1,0 +1,84 @@
+{
+  "args": {
+    "bumps": [
+      "alpha 1 to 2",
+      "beta 2 to 3"
+    ]
+  },
+  "agents": {
+    "notes": {
+      "passed": true,
+      "report": "Baseline and release notes available."
+    },
+    "lockfile": {
+      "passed": true,
+      "report": "Reviewed lockfile diff, audit and suite."
+    }
+  },
+  "workflows": {
+    "doctrine:migrate": {
+      "partitions": [
+        {
+          "files": [
+            "manifest"
+          ],
+          "report": "Local commits for selected bumps",
+          "validation": "Parity checked"
+        }
+      ],
+      "remaining": [],
+      "integration": "Reviewed",
+      "verified": true,
+      "pushed": false,
+      "problem": ""
+    }
+  },
+  "failures": {
+    "notes": {
+      "tier": 2,
+      "agents": {
+        "notes": null
+      },
+      "expect": {
+        "labels": [
+          "notes"
+        ],
+        "return": {
+          "verified": false
+        }
+      }
+    },
+    "lockfile": {
+      "tier": 2,
+      "agents": {
+        "lockfile": null
+      },
+      "expect": {
+        "labels": [
+          "notes",
+          "workflow:doctrine:migrate",
+          "lockfile"
+        ],
+        "return": {
+          "verified": false
+        }
+      }
+    },
+    "unavailable": {
+      "agents": {},
+      "workflows": {
+        "doctrine:migrate": null
+      },
+      "tier": 1,
+      "expect": {
+        "labels": [
+          "notes",
+          "workflow:doctrine:migrate"
+        ],
+        "return": {
+          "verified": false
+        }
+      }
+    }
+  }
+}

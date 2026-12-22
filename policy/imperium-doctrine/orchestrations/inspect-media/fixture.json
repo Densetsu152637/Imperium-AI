@@ -1,0 +1,84 @@
+{
+  "args": {
+    "artifacts": [
+      { "path": "shots/a.png", "kind": "image" },
+      { "path": "shots/b.png", "kind": "image" },
+      { "path": "talk.wav", "kind": "audio" }
+    ],
+    "acceptance": "The dialog is readable and the audio is clear.",
+    "revision": "r1",
+    "capabilities": { "vision": true, "audio": true }
+  },
+  "agents": {
+    "select": {
+      "revision": "r1",
+      "units": [
+        { "path": "shots/a.png", "kind": "image", "range": "whole" },
+        { "path": "shots/b.png", "kind": "image", "range": "whole" },
+        { "path": "talk.wav", "kind": "audio", "range": "0-300" },
+        { "path": "talk.wav", "kind": "audio", "range": "290-600" }
+      ],
+      "notes": ["audio split into two segments with a 10 second overlap"]
+    },
+    "inspect:1": {
+      "items": [
+        { "verdict": "pass", "locator": "shots/a.png", "severity": "none", "evidence": "the dialog text is legible", "correction": "" },
+        { "verdict": "fail", "locator": "shots/b.png", "severity": "medium", "evidence": "the OK button is clipped at the right edge", "correction": "widen the dialog by 24 px" }
+      ],
+      "inspected": ["shots/a.png", "shots/b.png"],
+      "notInspected": []
+    },
+    "inspect:2": {
+      "items": [
+        { "verdict": "pass", "locator": "talk.wav 0-300", "severity": "none", "evidence": "speech is clear from 0 to 300 seconds", "correction": "" }
+      ],
+      "inspected": ["talk.wav 0-300"],
+      "notInspected": []
+    },
+    "inspect:3": {
+      "items": [
+        { "verdict": "pass", "locator": "talk.wav 290-600", "severity": "none", "evidence": "speech is clear from 290 to 600 seconds", "correction": "" }
+      ],
+      "inspected": ["talk.wav 290-600"],
+      "notInspected": []
+    },
+    "verify:1": {
+      "verdicts": [
+        { "id": "i1", "verdict": "pass", "evidence": "the dialog text is legible" },
+        { "id": "i2", "verdict": "fail", "evidence": "the OK button is clipped at the right edge" },
+        { "id": "i3", "verdict": "pass", "evidence": "speech is clear" },
+        { "id": "i4", "verdict": "pass", "evidence": "speech is clear" }
+      ]
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "inspector-failed": {
+      "tier": 2,
+      "agents": { "inspect:1": null },
+      "expect": { "labels": ["select", "inspect:1", "inspect:2", "inspect:3"], "return": { "verified": false } }
+    },
+    "verifier-failed": {
+      "tier": 2,
+      "agents": { "verify:1": null },
+      "expect": { "labels": ["select", "inspect:1", "inspect:2", "inspect:3", "verify:1"], "return": { "verified": false } }
+    },
+    "select-failed": {
+      "tier": 2,
+      "agents": { "select": null },
+      "expect": { "labels": ["select", "inspect:1", "inspect:2", "verify:1"], "return": { "verified": false, "revision": "r1" } }
+    },
+    "text-only": {
+      "tier": 2,
+      "args": { "capabilities": { "vision": true, "audio": false } },
+      "agents": { "verify:1": { "verdicts": [{ "id": "i4", "verdict": "fail", "evidence": "the OK button is clipped" }] } },
+      "expect": { "labels": ["select", "inspect:1", "verify:1"], "return": { "transcriptOnly": true, "verified": false } }
+    },
+    "no-artifacts": {
+      "tier": 1,
+      "args": { "artifacts": [] },
+      "agents": {},
+      "expect": { "labels": [], "return": { "verified": false, "items": [] } }
+    }
+  }
+}

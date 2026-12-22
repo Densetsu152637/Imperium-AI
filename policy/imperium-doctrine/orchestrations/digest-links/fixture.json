@@ -1,0 +1,52 @@
+{
+  "args": {
+    "links": ["https://video.example.org/watch?v=alpha", "https://blog.example.org/beta"],
+    "records": [
+      { "link": "https://blog.example.org/beta", "decision": "rejected", "reason": "superseded by the 0.15 design" }
+    ],
+    "roadmap": "Move lock handling forward without a new runtime dependency."
+  },
+  "failures": {
+    "fetch-failed": {
+      "tier": 1,
+      "args": { "links": ["https://video.example.org/watch?v=alpha"] },
+      "agents": { "fetch:1": null },
+      "expect": { "labels": ["fetch:1"], "return": { "digests": [], "unverified": [{ "link": "https://video.example.org/watch?v=alpha", "reason": "the fetch stage failed" }], "pushed": false } }
+    }
+  },
+  "agents": {
+    "fetch:1": {
+      "title": "Stale lock handling",
+      "source": "video.example.org",
+      "description": "A walkthrough of lock handling after a crash.",
+      "transcript": true,
+      "technique": true,
+      "summary": "Shows a lock file carrying an owner and a liveness check that clears the lock after a crash."
+    },
+    "fit:1": {
+      "verdict": "adopt",
+      "confidence": "medium",
+      "fit": "Moves the lock-handling roadmap item forward.",
+      "reason": "Names a concrete stale-lock check that needs no new dependency."
+    },
+    "fetch:2": {
+      "title": "Beta notes",
+      "source": "blog.example.org",
+      "description": "A short post about tooling.",
+      "transcript": false,
+      "technique": false,
+      "summary": "Only the page description is available."
+    }
+  },
+  "workflows": {
+    "doctrine:research": null,
+    "research": {
+      "question": "Does this technique hold up, and what would adopting it take?",
+      "answer": "The liveness check holds up on both hosts when the owner records a heartbeat.",
+      "claims": [{ "claim": "A heartbeat distinguishes a crashed owner from a slow one.", "sources": ["https://docs.example.org/locks"], "strength": "moderate" }],
+      "gaps": ["No benchmark of the check under load."],
+      "confidence": "medium",
+      "coverage": { "modalities": ["primary sources"], "failedModalities": [], "sources": 2, "read": 2, "dropped": 0 }
+    }
+  }
+}

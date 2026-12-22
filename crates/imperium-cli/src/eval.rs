@@ -22,11 +22,11 @@ use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
     EVAL_HARNESS_PROTOCOL, EVAL_PLUGIN_DIRS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL,
-    EvalModel, EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxEnv,
-    EvalSandboxMode, EvalSandboxOptions, EvalTapeMode, EvalVariant, SANDBOX_UNAVAILABLE,
-    SessionDelete, SessionDeleteParams, SessionEvalCreate, SessionEvalCreateParams,
-    SessionEvalResult, SessionEvalResultParams, SessionPromptPreview, SessionSend,
-    SessionSendParams,
+    EVAL_WORKFLOW_PACK_PROTOCOL, EvalModel, EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply,
+    EvalResult, EvalSandboxEnv, EvalSandboxMode, EvalSandboxOptions, EvalTapeMode, EvalVariant,
+    SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
+    SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams, SessionPromptPreview,
+    SessionSend, SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -336,6 +336,9 @@ pub struct RunArgs {
     /// invoke one by name, `/<plugin>:<skill> [arguments]`, as a user would.
     #[arg(long = "plugin-dir", value_name = "DIR")]
     pub plugin_dirs: Vec<PathBuf>,
+    /// Use one trusted local workflow pack for this evaluation.
+    #[arg(long, value_name = "PATH")]
+    pub workflow_pack_dir: Option<PathBuf>,
 }
 
 /// What a run came to: the JSON to print and the process exit code.
@@ -358,6 +361,15 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         );
     }
     let setup = Setup::new(&args)?;
+    let protocol = client.daemon().protocol;
+    if setup.options.workflow_pack_dir.is_some()
+        && !imperium_protocol::methods::reads_eval_workflow_pack_dir(protocol)
+    {
+        bail!(
+            "the daemon speaks protocol {protocol}, but --workflow-pack-dir needs \
+             {EVAL_WORKFLOW_PACK_PROTOCOL} or later: restart or upgrade the daemon"
+        );
+    }
     let project_dir = match &args.workspace {
         Some(dir) => {
             let dir = std::path::absolute(dir)
@@ -376,7 +388,6 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     };
     if printing {
         let wants_harness = setup.options.harness.is_some();
-        let protocol = client.daemon().protocol;
         // An older daemon drops `harness` from a preview unread and prints the native prompt.
         if wants_harness && !imperium_protocol::methods::selects_harnesses(protocol) {
             bail!(
@@ -414,7 +425,6 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     let started = std::time::Instant::now();
     // A daemon older than the sandbox drops `sandbox` unread and would run the commands on the
     // host: refused before anything is asked of it.
-    let protocol = client.daemon().protocol;
     if !imperium_protocol::methods::keeps_eval_commands_off_the_host(protocol) {
         let reason = format!(
             "the daemon speaks protocol {}.{}, older than {}.{}, and would run the agent's \
@@ -975,6 +985,32 @@ impl Task {
     }
 }
 
+fn workflow_pack_dir(dir: &Path) -> anyhow::Result<String> {
+    let invalid_utf8 = || {
+        format!(
+            "the workflow pack path {} is not valid UTF-8",
+            dir.display()
+        )
+    };
+    let path = dir.to_str().with_context(invalid_utf8)?;
+    if path.is_empty() {
+        bail!("the workflow pack path is empty");
+    }
+
+    // An absolute path is in the daemon's filesystem, regardless of the CLI's host OS.
+    let has_drive_root = matches!(
+        path.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'/' | b'\\', ..]
+    );
+    if dir.is_absolute() || path.starts_with('/') || path.starts_with(r"\\") || has_drive_root {
+        return Ok(path.to_owned());
+    }
+
+    let absolute = std::path::absolute(dir)
+        .with_context(|| format!("the workflow pack folder {}", dir.display()))?;
+    Ok(absolute.to_str().with_context(invalid_utf8)?.to_owned())
+}
+
 /// `--plugin-dir` folders as absolute paths; each must be a folder.
 fn plugin_dirs(dirs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
     dirs.iter()
@@ -1118,6 +1154,11 @@ impl Setup {
                     }),
                 },
                 plugin_dirs: plugin_dirs(&args.plugin_dirs)?,
+                workflow_pack_dir: args
+                    .workflow_pack_dir
+                    .as_deref()
+                    .map(workflow_pack_dir)
+                    .transpose()?,
             },
         })
     }
@@ -1281,6 +1322,53 @@ fn engine_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_absolute_workflow_pack_paths_are_forwarded_verbatim() {
+        for path in [
+            "/daemon-only/./workflow-pack",
+            r"C:\daemon-only\..\workflow-pack",
+            "d:/daemon-only/workflow-pack",
+            r"\\?\D:\daemon-only\workflow-pack",
+            r"\\host\share\workflow-pack",
+        ] {
+            assert_eq!(workflow_pack_dir(Path::new(path)).unwrap(), path);
+        }
+    }
+
+    #[test]
+    fn relative_workflow_pack_paths_use_the_cli_working_directory() {
+        let path = Path::new("workflow-packs").join("local");
+        let expected = std::env::current_dir().unwrap().join(&path);
+        assert_eq!(
+            workflow_pack_dir(&path).unwrap(),
+            expected.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn empty_workflow_pack_paths_are_rejected() {
+        let error = workflow_pack_dir(Path::new("")).unwrap_err();
+        assert!(error.to_string().contains("empty"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn non_utf8_workflow_pack_paths_are_rejected() {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(b"/daemon-only/\xff").to_owned()
+        };
+        #[cfg(windows)]
+        let path = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+
+        let error = workflow_pack_dir(Path::new(&path)).unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"));
+    }
 
     #[test]
     fn the_model_comes_from_the_url_fragment_or_the_flag() {

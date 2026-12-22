@@ -1,0 +1,45 @@
+{
+  "args": {
+    "branches": [
+      { "repo": "/app", "ref": "main", "commands": ["npm test"], "label": "main" },
+      { "repo": "/app", "ref": "topic", "commands": ["npm test"], "label": "topic" }
+    ]
+  },
+  "agents": {
+    "holder": {
+      "leaseGranted": true,
+      "holder": "validator",
+      "branches": [
+        {
+          "label": "main",
+          "commands": [{ "cmd": "npm test", "exit": 0 }],
+          "worktree": "/checks/main",
+          "removed": true
+        },
+        {
+          "label": "topic",
+          "commands": [{ "cmd": "npm test", "exit": 1, "tail": "Empty input failed" }],
+          "worktree": "/checks/topic",
+          "removed": true
+        }
+      ]
+    },
+    "read:topic": { "digest": "Empty input failed" }
+  },
+  "workflows": {},
+  "failures": {
+    "holder-failed": {
+      "tier": 2,
+      "agents": { "holder": null },
+      "expect": {
+        "labels": ["holder"],
+        "return": { "relyOnCi": true, "verified": false, "worktreesLeft": ["<unknown:main>", "<unknown:topic>"] }
+      }
+    },
+    "lease-refused": {
+      "tier": 3,
+      "agents": { "holder": { "leaseGranted": false, "branches": [] } },
+      "expect": { "labels": ["holder"], "return": { "relyOnCi": true, "verified": false, "worktreesLeft": [] } }
+    }
+  }
+}

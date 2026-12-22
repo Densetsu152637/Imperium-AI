@@ -24,6 +24,9 @@ use imperium_protocol::methods::{
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+#[path = "headless_eval/doctrine_lanes.rs"]
+mod doctrine_lanes;
+
 #[derive(Parser)]
 struct Wrap {
     #[command(flatten)]
@@ -904,6 +907,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             model_aliases: Vec::new(),
             ratio_tape: None,
             plugin_dirs: Vec::new(),
+            workflow_pack_dir: None,
         },
     }
 }

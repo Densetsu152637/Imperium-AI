@@ -1,9 +1,12 @@
 # Failure catalog entry
 
+Role: root. Lane: core. Load when: writing or updating a failure-catalog entry.
+
 This file owns failure-entry fields. Use them under [catalog maintenance](../learning/README.md#maintaining-lessons).
 
 ```text
 ID; short title; status: candidate | verified | superseded
+Source: lesson candidate (task_id, agent_id, ts) or review finding, if any:
 Applies to: task type, relevant tools/environment/versions, matching symptoms:
 Does not apply to / invalidation conditions:
 Observed symptom and impact:

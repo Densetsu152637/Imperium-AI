@@ -1,8 +1,9 @@
 use super::*;
 
 /// Applies a setting `config.set` just saved, for the settings this module applies live
-/// (`models.default`, `models.folders`, `runtime.llamacpp.custom_path`, `policy.personality`); others are left for
-/// a restart. New folders are scanned in the background.
+/// (`models.default`, `models.folders`, `runtime.llamacpp.custom_path`, `policy.personality`,
+/// `policy.voice_strength`); others are left for a restart. New folders are scanned in the
+/// background.
 pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
     let applied = match key {
         "models.default" => apply_saved(state, |next, fresh| {
@@ -18,7 +19,7 @@ pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
             next.models.local.enabled = fresh.models.local.enabled;
         }),
         // Read when a session starts, so new sessions use it at once.
-        "policy.personality" => apply_saved(state, |next, fresh| {
+        "policy.personality" | "policy.voice_strength" => apply_saved(state, |next, fresh| {
             next.policy.clone_from(&fresh.policy);
         }),
         // Read when a session is created and by `harnesses.list`, so new sessions and the
