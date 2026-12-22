@@ -101,6 +101,15 @@ pub(super) fn with_pack_agents(
     if folders.is_empty() {
         return;
     }
+    // A pack may also be discovered as a plugin. Use its filtered definition in either case.
+    let pack_agent_dirs: Vec<_> = folders
+        .iter()
+        .filter_map(|folder| std::fs::canonicalize(&folder.dir).ok())
+        .collect();
+    extensions.agents.retain(|agent| {
+        !std::fs::canonicalize(&agent.path)
+            .is_ok_and(|path| pack_agent_dirs.iter().any(|dir| path.starts_with(dir)))
+    });
     let load = |name: &str| -> Result<String, String> {
         let mut last = format!("no skill named {name:?}");
         let given = format!("skill:{name}");

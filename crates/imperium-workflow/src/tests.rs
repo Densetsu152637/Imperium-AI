@@ -854,3 +854,361 @@ fn links_use_the_source_file_for_entries_imports_skills_roles_and_agents() {
         .unwrap();
     assert_eq!(agent, "[Guide](sample:roles/import.md)");
 }
+
+#[test]
+fn an_explicit_host_entry_replaces_the_legacy_companion_and_precedes_role_files() {
+    let project = project();
+    let dir = pack_dir();
+    let root = dir.path();
+    write(root, "CLAUDE.md", "legacy instructions");
+    write(root, "IMPERIUM.md", "@AGENTS.md\n@adapter.md\nhost");
+    write(root, "adapter.md", "host adapter");
+    for (hosts, expected) in [
+        ("[hosts]\nimperium = 'IMPERIUM.md'\n", Some("IMPERIUM.md")),
+        ("[hosts]\nclaude = 'CLAUDE.md'\n", None),
+        ("[hosts]\n", None),
+        ("", Some("CLAUDE.md")),
+    ] {
+        write(
+            root,
+            "imperium-workflow.toml",
+            &format!("iwc = '1.2'\nname = 'hosted'\n{hosts}"),
+        );
+        let index = ContextIndex::new(vec![Pack::load(root).unwrap()], project.path());
+        let mut manifest = index.resolve("leaf", "");
+        let expected = expected.map(|file| format!("hosted:{file}"));
+        let refs: Vec<_> = manifest.required().collect();
+        let mut pack_refs = refs
+            .into_iter()
+            .filter(|reference| reference.starts_with("hosted:"));
+        assert_eq!(pack_refs.next(), Some("hosted:AGENTS.md"));
+        if let Some(host) = expected.as_deref() {
+            assert_eq!(pack_refs.next(), Some(host));
+        }
+        assert_eq!(pack_refs.next(), Some("hosted:workflows/AGENTS.leaf.md"));
+        assert_eq!(pack_refs.next(), None);
+        if expected.as_deref() == Some("hosted:IMPERIUM.md") {
+            let text = index.load_as("leaf", "hosted:IMPERIUM.md").unwrap();
+            assert!(text.contains("host adapter"), "{text}");
+            assert!(!text.contains("# Agent instructions"), "{text}");
+            let floor = manifest
+                .items
+                .iter()
+                .take_while(|item| item.reference != "hosted:workflows/AGENTS.leaf.md")
+                .map(|item| item.tokens)
+                .sum();
+            manifest.fit(floor);
+            assert!(
+                manifest
+                    .required()
+                    .any(|reference| reference == "hosted:IMPERIUM.md")
+            );
+            assert_eq!(manifest.demoted, ["hosted:workflows/AGENTS.leaf.md"]);
+        }
+    }
+}
+
+#[test]
+fn claude_lane_is_withheld_from_every_role_and_import_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let project = project();
+    let mixed = "# Mixed\n\n## Shared\nvisible rules\n\n## Hidden (Claude lane)\nhidden rules\n\n### Descendant\nhidden nested rules\n\n## Last\nstill visible\n";
+    for (file, contents) in [
+        (
+            "imperium-workflow.toml",
+            "iwc = '1.2'\nname = 'sample'\nskills_prefix = 'test'\n[hosts]\nimperium = 'IMPERIUM.md'\nclaude-code = 'CLAUDE.md'\n",
+        ),
+        (
+            "AGENTS.md",
+            "# Core\n\n- [Claude-only trigger](CLAUDE.md)\n- [Secret nested trigger](mixed.md#descendant)\n- [Shared trigger](mixed.md#shared)\n- [Skill trigger](skills/demo/SKILL.md)\n- [Hidden skill](skills/private/SKILL.md)\n",
+        ),
+        (
+            "IMPERIUM.md",
+            "# Host\n@CLAUDE.md\n@mixed.md\n\
+             [Shared guide](${CLAUDE_PLUGIN_ROOT}/skills/demo/SKILL.md#shared)\n\
+             [Hidden guide](${CLAUDE_PLUGIN_ROOT}/skills/demo/SKILL.md#descendant)\n",
+        ),
+        ("CLAUDE.md", "# Claude\n\nhidden host rules\n"),
+        ("mixed.md", mixed),
+        ("agents/demo.md", mixed),
+        (
+            "agents/private.md",
+            "# Private\n\nLane: claude\n\nhidden agent rules",
+        ),
+        ("skills/demo/SKILL.md", mixed),
+        (
+            "skills/private/SKILL.md",
+            "---\nname: private\ndescription: Private\nlane: claude\n---\nhidden skill rules",
+        ),
+    ] {
+        write(root, file, contents);
+    }
+    let original = std::fs::canonicalize(root.join("CLAUDE.md")).unwrap();
+    write(
+        project.path(),
+        "CLAUDE.md",
+        &format!(
+            "# Project\n\nproject rules\n@{}\n",
+            slashed_absolute(&original)
+        ),
+    );
+    let loader_root = root.to_path_buf();
+    let index = ContextIndex::new(vec![Pack::load(root).unwrap()], project.path()).with_skills(
+        Arc::new(move |name, file| {
+            let name = name.strip_prefix("test:").unwrap();
+            std::fs::read_to_string(
+                loader_root
+                    .join("skills")
+                    .join(name)
+                    .join(file.unwrap_or("SKILL.md")),
+            )
+            .map_err(|err| err.to_string())
+        }),
+    );
+    for role in ["root", "leaf", "critic"] {
+        let manifest = index.resolve(role, "Claude-only secret nested shared skill trigger");
+        let refs = references(&manifest);
+        assert!(refs.contains(&"sample:IMPERIUM.md"), "{role}: {refs:?}");
+        assert!(refs.contains(&"project:CLAUDE.md"), "{role}: {refs:?}");
+        assert!(refs.contains(&"sample:mixed.md#shared"), "{role}: {refs:?}");
+        assert!(refs.contains(&"skill:test:demo"), "{role}: {refs:?}");
+        let host = index.load_as(role, "sample:IMPERIUM.md").unwrap();
+        assert!(
+            host.contains("[Shared guide](skill:test:demo#shared)"),
+            "{host}"
+        );
+        assert!(
+            host.contains("[Hidden guide](skill:test:demo#descendant)"),
+            "{host}"
+        );
+        let shared = index.load_as(role, "skill:test:demo#shared").unwrap();
+        assert!(shared.contains("visible rules"), "{role}: {shared}");
+        for reference in [
+            "sample:CLAUDE.md",
+            "sample:mixed.md#descendant",
+            "skill:test:private",
+        ] {
+            assert!(!refs.contains(&reference), "{role}: {refs:?}");
+            assert!(!manifest.skipped.iter().any(|item| item == reference));
+            assert!(
+                matches!(
+                    index.load_as(role, reference),
+                    Err(LoadError::ClaudeOnly(_))
+                ),
+                "{role}: {reference}"
+            );
+        }
+        assert!(matches!(
+            index.load_as(role, "skill:test:demo#descendant"),
+            Err(LoadError::ClaudeOnly(_))
+        ));
+        for file in [
+            "CLAUDE.md",
+            "mixed.md",
+            "skills/demo/SKILL.md",
+            "agents/demo.md",
+        ] {
+            let why = index.withheld_file(role, &root.join(file)).unwrap();
+            assert!(why.contains("Claude lane"), "{role}: {why}");
+        }
+        for reference in [
+            "sample:IMPERIUM.md",
+            "sample:mixed.md",
+            "skill:test:demo",
+            "project:CLAUDE.md",
+        ] {
+            let served = index.load_as(role, reference).unwrap();
+            assert!(
+                !served.contains("hidden host rules") && !served.contains("hidden nested rules"),
+                "{role}: {served}"
+            );
+            assert!(served.contains("Claude lane"), "{role}: {served}");
+        }
+    }
+    let body = index
+        .serve_pack_agent(&root.join("agents/demo.md"), mixed)
+        .unwrap();
+    assert!(body.contains("visible rules"));
+    assert!(!body.contains("hidden nested rules"));
+    let file = root.join("agents/private.md");
+    assert!(
+        index
+            .serve_pack_agent(&file, &std::fs::read_to_string(&file).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn lane_classification_follows_registered_files_through_project_references() {
+    let project = project();
+    let root = project.path().join("registered");
+    let mixed = "# Mixed\n\n## Shared\nvisible rules\n\n## Hidden (Claude lane)\nhidden rules\n\n### Descendant\nhidden nested rules\n";
+    let claude = "# Private\n\nLane: claude\n\n## Details\nhidden file rules\n";
+    for (file, contents) in [
+        (
+            "imperium-workflow.toml",
+            "iwc = '1.2'\nname = 'sample'\n[hosts]\nimperium = 'IMPERIUM.md'\nclaude-code = 'CLAUDE.md'\n",
+        ),
+        ("AGENTS.md", "# Core\n"),
+        ("IMPERIUM.md", "# Host\n@mixed.md\n"),
+        ("CLAUDE.md", "# Claude\n\n## Details\nhidden host rules\n"),
+        ("mixed.md", mixed),
+        ("private.md", claude),
+        ("agents/profile.md", claude),
+    ] {
+        write(&root, file, contents);
+    }
+    write(project.path(), "ordinary.md", mixed);
+    write(project.path(), "private.md", claude);
+
+    let index = ContextIndex::new(vec![Pack::load(&root).unwrap()], project.path());
+    for role in ["root", "leaf", "critic"] {
+        for prefix in ["sample:", "project:registered/"] {
+            for path in [
+                "CLAUDE.md",
+                "CLAUDE.md#details",
+                "private.md",
+                "private.md#details",
+                "agents/profile.md",
+                "agents/profile.md#details",
+                "mixed.md#descendant",
+            ] {
+                let reference = format!("{prefix}{path}");
+                assert!(
+                    matches!(
+                        index.load_as(role, &reference),
+                        Err(LoadError::ClaudeOnly(_))
+                    ),
+                    "{role}: {reference}"
+                );
+            }
+            for path in ["mixed.md", "mixed.md#shared", "IMPERIUM.md"] {
+                let served = index.load_as(role, &format!("{prefix}{path}")).unwrap();
+                assert!(served.contains("visible rules"), "{role}: {served}");
+                assert!(!served.contains("hidden rules"), "{role}: {served}");
+                assert!(!served.contains("hidden nested rules"), "{role}: {served}");
+            }
+        }
+        assert_eq!(index.load_as(role, "project:ordinary.md").unwrap(), mixed);
+        assert_eq!(index.load_as(role, "project:private.md").unwrap(), claude);
+        assert!(
+            index
+                .load_as(role, "project:ordinary.md#descendant")
+                .unwrap()
+                .contains("hidden nested rules")
+        );
+    }
+}
+
+#[test]
+fn nested_pack_owns_its_files_through_every_reference() {
+    let project = project();
+    let outer = project.path().join("outer");
+    let inner = outer.join("nested");
+    write(&outer, "imperium-workflow.toml", "name = 'outer'\n");
+    write(&outer, "AGENTS.md", "# Outer\n@nested/CLAUDE.md\n");
+    write(&outer, "guide.md", "# Outer guide\n");
+    write(
+        &inner,
+        "imperium-workflow.toml",
+        "name = 'inner'\n[hosts]\nimperium = 'IMPERIUM.md'\nclaude-code = 'CLAUDE.md'\n",
+    );
+    write(&inner, "AGENTS.md", "# Inner\n");
+    write(&inner, "IMPERIUM.md", "# Inner host\n@guide.md\n");
+    write(
+        &inner,
+        "CLAUDE.md",
+        "# Hidden host\n\n## Details\nsecret rules\n",
+    );
+    write(&inner, "guide.md", "# Inner guide\n");
+    write(&inner, "private.md", "# Private\n\nRole: root\n");
+    let definition = "[Guide](../guide.md)";
+    let agent = inner.join("agents/profile.md");
+    write(&inner, "agents/profile.md", definition);
+
+    let outer = Pack::load(&outer).unwrap();
+    let inner = Pack::load(&inner).unwrap();
+    for packs in [
+        vec![outer.clone(), inner.clone()],
+        vec![inner.clone(), outer.clone()],
+    ] {
+        let index = ContextIndex::new(packs, project.path());
+        assert_eq!(
+            index.serve_pack_agent(&agent, definition).unwrap(),
+            "[Guide](inner:guide.md)"
+        );
+        let withheld = index
+            .serve_pack_agent(&inner.root.join("CLAUDE.md"), "# Hidden host")
+            .unwrap_err();
+        assert!(withheld.contains(lane::CLAUDE_ONLY), "{withheld}");
+        let unowned = index.serve_pack_agent(&project.path().join("AGENTS.md"), definition);
+        assert!(unowned.is_err());
+
+        for role in ["root", "leaf", "critic"] {
+            for prefix in ["inner:", "outer:nested/", "project:outer/nested/"] {
+                for host in ["CLAUDE.md", "CLAUDE.md#details"] {
+                    assert!(matches!(
+                        index.load_as(role, &format!("{prefix}{host}")),
+                        Err(LoadError::ClaudeOnly(_))
+                    ));
+                }
+                let served = index
+                    .load_as(role, &format!("{prefix}IMPERIUM.md"))
+                    .unwrap();
+                assert!(served.contains("Inner guide"), "{served}");
+                let private = index.load_as(role, &format!("{prefix}private.md"));
+                if role == "root" {
+                    assert!(private.unwrap().contains("# Private"));
+                } else {
+                    assert!(matches!(private, Err(LoadError::RootOnly(..))));
+                }
+            }
+            assert!(
+                index
+                    .load_as(role, "outer:guide.md")
+                    .unwrap()
+                    .contains("Outer guide")
+            );
+            let served = index.load_as(role, "outer:AGENTS.md").unwrap();
+            assert!(!served.contains("secret rules"), "{served}");
+            assert!(served.contains("Claude lane"), "{served}");
+        }
+    }
+
+    let mut conflicting = inner.clone().trusted();
+    conflicting.name = "conflicting".into();
+    for packs in [
+        vec![outer.clone(), inner.clone(), conflicting.clone()],
+        vec![conflicting, inner, outer],
+    ] {
+        let index = ContextIndex::new(packs, project.path());
+        let ambiguous = index.serve_pack_agent(&agent, definition).unwrap_err();
+        assert!(
+            ambiguous.contains("has ambiguous workflow pack ownership"),
+            "{ambiguous}"
+        );
+        for reference in [
+            "inner:IMPERIUM.md",
+            "conflicting:IMPERIUM.md",
+            "outer:nested/IMPERIUM.md",
+            "project:outer/nested/IMPERIUM.md",
+        ] {
+            assert!(matches!(
+                index.load(reference),
+                Err(LoadError::AmbiguousPack(_))
+            ));
+        }
+        assert!(
+            index
+                .load("outer:guide.md")
+                .unwrap()
+                .contains("Outer guide")
+        );
+    }
+}
+
+fn slashed_absolute(path: &Path) -> String {
+    let shown = imports::display_path(path).replace('\\', "/");
+    shown.replace(' ', "\\ ")
+}

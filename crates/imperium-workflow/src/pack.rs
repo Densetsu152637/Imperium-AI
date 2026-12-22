@@ -77,6 +77,9 @@ pub struct Pack {
     pub root: PathBuf,
     /// The entry index, always loaded.
     pub entry: String,
+    /// The Imperium host entry, when the pack specifies one or ships the legacy companion.
+    pub host_entry: Option<String>,
+    claude_entry: Option<String>,
     /// Files every agent in a role must load.
     pub roles: BTreeMap<String, Vec<String>>,
     /// The files and sections the index offers beyond what each role must load.
@@ -109,6 +112,15 @@ struct Manifest {
     roles: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     skills_prefix: Option<String>,
+    hosts: Option<Hosts>,
+}
+
+#[derive(Deserialize)]
+struct Hosts {
+    imperium: Option<String>,
+    claude: Option<String>,
+    #[serde(rename = "claude-code")]
+    claude_code: Option<String>,
 }
 
 /// Why a folder is not a loadable pack.
@@ -186,10 +198,19 @@ impl Pack {
         let index = tree
             .read(&entry)
             .ok_or_else(|| PackError::NoEntry(root.display().to_string(), entry.clone()))?;
+        let (host_entry, claude_entry) = match manifest.hosts {
+            Some(hosts) => (hosts.imperium, hosts.claude_code.or(hosts.claude)),
+            None => (tree.is_file("CLAUDE.md").then(|| "CLAUDE.md".into()), None),
+        };
+        let host_entry = host_entry.filter(|host| host != &entry);
+        let claude_entry =
+            claude_entry.filter(|claude| claude != &entry && host_entry.as_ref() != Some(claude));
         let mut pack = Pack {
             name: manifest.name.unwrap_or(default_name),
             root: root.to_path_buf(),
             entry: entry.clone(),
+            host_entry,
+            claude_entry,
             roles: manifest.roles,
             candidates: Vec::new(),
             trusted: false,
@@ -526,6 +547,12 @@ impl Pack {
         }
     }
 
+    pub(crate) fn claude_entry(&self, path: &str) -> bool {
+        self.claude_entry
+            .as_deref()
+            .is_some_and(|entry| path.eq_ignore_ascii_case(entry))
+    }
+
     /// Converts a skill reference into the path of its actual file in the pack.
     pub(crate) fn reference_path(&self, reference: &str) -> Option<String> {
         let Some(rest) = reference.strip_prefix("skill:") else {
@@ -538,10 +565,26 @@ impl Pack {
 
     pub(crate) fn serve_links(&self, reference: &str, content: &str) -> String {
         let local = format!("{}:", self.name);
-        let content = content
-            .replace("${CLAUDE_PLUGIN_ROOT}/", &local)
-            .replace(&format!("{}/", self.root.display()), &local);
-        let Some(file) = self.reference_path(reference) else {
+        let file = self.reference_path(reference);
+        // A script or other non-Markdown file is served as written: it has to run.
+        let is_script = file.as_deref().is_some_and(|file| {
+            Path::new(file).extension().is_some_and(|extension| {
+                !["md", "markdown", "mdc", "txt"]
+                    .iter()
+                    .any(|markdown| extension.eq_ignore_ascii_case(markdown))
+            })
+        });
+        if is_script {
+            return content.to_string();
+        }
+        // Code keeps real paths, so a command in it can still run.
+        let root = format!("{}/", self.root.display());
+        let content = text::map_prose(content, |prose| {
+            prose
+                .replace("${CLAUDE_PLUGIN_ROOT}/", &local)
+                .replace(&root, &local)
+        });
+        let Some(file) = file else {
             return content;
         };
         // Only Markdown has Markdown links: in a script, `rows[g](p)` is a call.
