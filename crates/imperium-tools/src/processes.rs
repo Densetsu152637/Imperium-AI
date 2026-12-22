@@ -694,7 +694,11 @@ impl Processes {
         let mut capped =
             caps::Capped::spawn(process, spec, false, container_run.map(|run| run.guard))?;
         let killer = match capped.handle() {
-            Some(handle) => Killer::unit(handle, capped.id(), container),
+            Some(handle) => {
+                // The watchdog stops a background command before one the agent waits on.
+                handle.mark_background();
+                Killer::unit(handle, capped.id(), container)
+            }
             None => match capped.plain() {
                 Some(child) => Killer::new(child, container),
                 None => unreachable!("a command is a unit or a plain child"),
