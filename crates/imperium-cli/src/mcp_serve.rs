@@ -1155,7 +1155,7 @@ async fn create_ordinary_session(hub: &Hub, args: &Value) -> Result<profile::Cre
         params.insert("read_only".into(), json!(true));
     }
     if flag(args, "worktree") {
-        params.insert("worktree".into(), json!(true));
+        worktree::request(&mut params);
     }
     // The right to allow this session's permission requests ourselves: the daemon gives it only
     // to a process of the user's own on its local socket, never to one an agent ran.

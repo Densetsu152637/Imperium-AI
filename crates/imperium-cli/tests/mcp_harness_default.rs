@@ -153,7 +153,7 @@ async fn start_session_with_a_worktree_outside_git_fails_loudly_and_starts_nothi
 }
 
 #[tokio::test]
-async fn start_session_with_a_worktree_while_worktrees_are_off_fails_and_archives_the_session() {
+async fn start_session_with_a_worktree_while_worktrees_are_off_fails_and_starts_nothing() {
     imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let data = tempfile::tempdir().unwrap();
     let config = format!("{}[worktrees]\nmode = \"off\"\n", config(true));

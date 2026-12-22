@@ -1,14 +1,21 @@
 //! `start_session` with `worktree: true` either starts the session on worktrees or fails with the
 //! reason; it never leaves the agent in the main checkout without saying so.
 //!
-//! The daemon refuses a requested worktree when no folder is in a git repository. When
-//! `worktrees.mode` is `off` it still starts the session on the shared folders (other clients
-//! rely on that, with a warning), so this module turns that outcome into a refusal: the session
-//! is stopped and removed, and the error carries the daemon's reason.
+//! The request carries `worktree_strict`, so the daemon refuses before it creates anything when
+//! no worktree can be made. A daemon that predates the flag ignores it and, with
+//! `worktrees.mode` `off`, still starts the session on the shared folders, so this module also
+//! turns that outcome into a refusal: the session is stopped and removed, and the error carries
+//! the daemon's reason.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::Hub;
+
+/// Asks `session.create` for a worktree, or nothing at all.
+pub(super) fn request(params: &mut Map<String, Value>) {
+    params.insert("worktree".into(), json!(true));
+    params.insert("worktree_strict".into(), json!(true));
+}
 
 /// Why a session that was asked to start on worktrees did not: `None` when it has one.
 pub(super) fn unmet(requested: bool, created: &Value) -> Option<String> {
@@ -48,6 +55,14 @@ pub(super) async fn discard(hub: &Hub, session_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worktree_request_is_strict() {
+        let mut params = Map::new();
+        request(&mut params);
+        assert_eq!(params.get("worktree"), Some(&json!(true)));
+        assert_eq!(params.get("worktree_strict"), Some(&json!(true)));
+    }
 
     #[test]
     fn a_requested_worktree_that_is_missing_is_refused_with_the_reason() {
