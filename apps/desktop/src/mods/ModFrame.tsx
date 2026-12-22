@@ -19,6 +19,7 @@ import { getDoc, setDoc } from "../shared/store";
 import behaviourSource from "./behaviour.js?raw";
 import { Gate } from "./clientGate";
 import { recordFault } from "./faults";
+import { createFrameHandshake } from "./frameHandshake";
 import { modCommands } from "./modCommands";
 import { GESTURE_PORT, requestBridge } from "./requestBridge";
 import { recordGesture, selectSession, userIsActing, type ModHost } from "./selectRequest";
@@ -270,18 +271,21 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
   useEffect(() => gate.set(host.client), [gate, host.client]);
   const page = useMemo(framePage, []);
 
-  // Hands the frame page its document when it says it is ready (desktop app only).
+  const [handshake] = useState(createFrameHandshake);
+
+  // Hands the frame page its document when it says it is ready (desktop app only), once: the
+  // document holds the token, and a later "ready" could only be mod code asking for it.
   useEffect(() => {
     if (!page) return;
     const onMessage = (message: MessageEvent) => {
       const target = frame.current?.contentWindow;
       if (!target || message.source !== target || message.origin !== "null") return;
       if ((message.data as { kind?: unknown } | null)?.kind !== "imperium.frame-ready") return;
-      target.postMessage({ kind: "imperium.frame", html: document }, "*");
+      if (handshake.takeDocument(target, token)) target.postMessage({ kind: "imperium.frame", html: document }, "*");
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, document]);
+  }, [page, document, token, handshake]);
 
   // Requests from the frame. Only its own window is believed, and only for what it was granted.
   useEffect(() => {
@@ -339,7 +343,7 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
       const data = message.data as { kind?: unknown; token?: unknown } | null;
       const offered = data?.kind === GESTURE_PORT ? message.ports[0] : undefined;
       if (offered) {
-        if (data?.token !== token) return offered.close();
+        if (!handshake.takePort(target, token, data?.token, offered)) return;
         port.current?.close();
         port.current = offered;
         offered.onmessage = (event) => handle.current(event.data, true);
@@ -349,7 +353,7 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [mod, token]);
+  }, [mod, token, handshake]);
 
   // Pushes the sessions and selection when they change, at most every PUSH_INTERVAL_MS and only
   // when the snapshot differs from the last one sent (streaming text changes nothing in it).

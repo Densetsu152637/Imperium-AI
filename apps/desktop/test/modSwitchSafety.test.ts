@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { createFrameHandshake } from "../src/mods/frameHandshake.ts";
 import { GESTURE_PORT, requestBridge } from "../src/mods/requestBridge.ts";
 import { isUserGesture } from "../src/mods/selectRequest.ts";
 import { SWITCH_GUARD_MS, markModSwitch, modJustSwitched } from "../src/mods/switchGuard.ts";
@@ -62,4 +63,22 @@ test("an unsent message and its attachments stay with their session", () => {
   assert.deepEqual(store.read("b:chips", none), []);
   assert.equal(store.read("a", ""), "half-written");
   assert.deepEqual(store.read("a:chips", none), ["notes.txt"]);
+});
+
+test("a frame gets its document and has its port accepted only once", () => {
+  const handshake = createFrameHandshake();
+  const frame = {};
+  let closed = 0;
+  const port = { close: () => void closed++ };
+  assert.equal(handshake.takeDocument(frame, "t1"), true);
+  assert.equal(handshake.takeDocument(frame, "t1"), false);
+  assert.equal(handshake.takePort(frame, "t1", "wrong", port), false);
+  assert.equal(handshake.takePort(frame, "t1", "t1", port), true);
+  assert.equal(handshake.takePort(frame, "t1", "t1", port), false);
+  assert.equal(closed, 2);
+  // A new document, or the iframe's new window after the app moved it, starts over.
+  for (const [target, token] of [[frame, "t2"], [{}, "t2"]] as const) {
+    assert.equal(handshake.takeDocument(target, token), true);
+    assert.equal(handshake.takePort(target, token, token, port), true);
+  }
 });
