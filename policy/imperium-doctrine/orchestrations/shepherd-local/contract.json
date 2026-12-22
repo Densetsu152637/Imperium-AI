@@ -1,0 +1,95 @@
+{
+  "name": "shepherd-local",
+  "source": "workflows/shepherd-local.js",
+  "description": "Drive a local session until it stops or needs root. Escalate every request and close the lease.",
+  "tiers": [1, 2, 3],
+  "phases": ["Setup", "Drive", "Close"],
+  "roles": {
+    "validator": { "profile": "doctrine:validator", "phases": ["Setup", "Close"] },
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Drive"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "session": { "type": "string" },
+      "start": {
+        "type": "object",
+        "properties": {
+          "env": { "type": "string" },
+          "profile": { "type": "string" },
+          "model": { "type": "string" },
+          "prompt": { "type": "string" }
+        },
+        "required": ["env"]
+      },
+      "worktree": { "type": "string" },
+      "folders": { "type": "array", "items": { "type": "string" } },
+      "maxTurns": { "type": "integer" },
+      "ceiling": { "type": "string", "enum": ["haiku", "sonnet", "opus"] },
+      "tier": { "type": "integer" }
+    },
+    "required": []
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "session": { "type": ["string", "null"] },
+      "outcome": { "type": "string", "enum": ["done", "maxTurns", "needs-root", "refused", "error"] },
+      "commit": { "type": ["string", "null"] },
+      "claimsVerified": { "type": "boolean", "description": "Requires a matching Git head and a clean status in the supplied worktree." },
+      "answered": { "type": "array", "items": { "type": "object", "properties": {}, "required": [] } },
+      "escalated": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "request": {
+              "type": "object",
+              "properties": {
+                "request_id": { "type": "integer" },
+                "tool": { "type": "string" },
+                "summary": { "type": "string" },
+                "user_only": { "type": "boolean" }
+              },
+              "required": ["request_id", "tool", "summary"]
+            },
+            "reason": { "type": "string" }
+          },
+          "required": ["request", "reason"]
+        }
+      },
+      "metrics": {
+        "type": "object",
+        "properties": {
+          "turns": { "type": "integer" },
+          "requests": { "type": "integer" },
+          "leaseReleased": {
+            "type": "boolean",
+            "description": "If false, root must check the leases. The outcome is error unless a request or question already needs root."
+          }
+        },
+        "required": ["turns", "requests", "leaseReleased"]
+      },
+      "loopSuspected": { "type": "boolean" },
+      "pushed": { "type": "boolean", "enum": [false] }
+    },
+    "required": [
+      "session",
+      "outcome",
+      "commit",
+      "claimsVerified",
+      "answered",
+      "escalated",
+      "metrics",
+      "loopSuspected",
+      "pushed"
+    ]
+  },
+  "tierRules": {
+    "1": "One setup, one driver and one close agent.",
+    "2": "Wait one turn at a time. After closing, check the transcript for loops if any turn ran.",
+    "3": "Use the same per-turn waits and transcript check as tier 2."
+  },
+  "maxAgents": { "1": 3 },
+  "effects": { "writes": "worktree", "pushes": false, "merges": false, "opensPrs": false }
+}

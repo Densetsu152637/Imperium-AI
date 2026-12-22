@@ -10,34 +10,46 @@ pub(crate) struct Link {
     pub lead: String,
     pub text: String,
     pub target: String,
+    target_range: std::ops::Range<usize>,
 }
 
 /// Inline `[text](target)` links in `line`. Images and links without a target are skipped.
 pub(crate) fn links(line: &str) -> Vec<Link> {
     let mut found = Vec::new();
-    let mut rest = line;
     let mut lead_start = 0;
-    let mut consumed = 0;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find("](") else { break };
-        let target_part = &after[close + 2..];
-        let Some(end) = target_part.find(')') else {
+    let code = code_spans(line);
+    let mut cursor = 0;
+    while let Some(open) = line[cursor..].find('[') {
+        let open = cursor + open;
+        if let Some(span) = code.iter().find(|span| span.contains(&open)) {
+            cursor = span.end;
+            continue;
+        }
+        let label_start = open + 1;
+        let mut closes = line[label_start..].match_indices("](");
+        let Some((close, _)) = closes.find(|&(offset, _)| {
+            let at = label_start + offset;
+            !code.iter().any(|span| span.contains(&at))
+        }) else {
             break;
         };
-        let is_image = open > 0 && rest.as_bytes()[open - 1] == b'!';
-        let absolute_open = consumed + open;
+        let label_end = label_start + close;
+        let target_start = label_end + 2;
+        let Some(end) = line[target_start..].find(')') else {
+            break;
+        };
+        let target_end = target_start + end;
+        let is_image = open > 0 && line.as_bytes()[open - 1] == b'!';
         if !is_image {
             found.push(Link {
-                lead: line[lead_start..absolute_open].to_string(),
-                text: after[..close].to_string(),
-                target: target_part[..end].trim().to_string(),
+                lead: line[lead_start..open].to_string(),
+                text: line[label_start..label_end].to_string(),
+                target: line[target_start..target_end].trim().to_string(),
+                target_range: target_start..target_end,
             });
         }
-        let advance = open + 1 + close + 2 + end + 1;
-        consumed += advance;
-        lead_start = consumed;
-        rest = &rest[advance..];
+        cursor = target_end + 1;
+        lead_start = cursor;
     }
     found
 }
@@ -65,17 +77,67 @@ pub(crate) struct Section {
     pub text: String,
 }
 
+/// The fenced code block the lines read so far are in, as CommonMark reads fences: it opens
+/// on three or more backticks or tildes, and only a bare run of the same character, at least as
+/// long, closes it.
+#[derive(Default)]
+struct Fences(Option<(char, usize)>);
+
+impl Fences {
+    /// Takes the next line: whether it opens, closes or is inside a fenced block.
+    fn code(&mut self, line: &str) -> bool {
+        let line = line.trim_start();
+        let run = line
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '`' | '~'))
+            .map(|marker| (marker, line.chars().take_while(|&c| c == marker).count()))
+            .filter(|&(_, length)| length >= 3);
+        match (self.0, run) {
+            // A backtick in a backtick fence's info string makes it a code span, not a fence.
+            (None, Some((marker, length))) if marker == '~' || !line[length..].contains('`') => {
+                self.0 = Some((marker, length));
+                true
+            }
+            (None, _) => false,
+            (Some((opening, least)), Some((marker, length)))
+                if marker == opening && length >= least && line[length..].trim().is_empty() =>
+            {
+                self.0 = None;
+                true
+            }
+            (Some(_), _) => true,
+        }
+    }
+}
+
+/// Applies `edit` to the text outside fenced code and code spans, which stay as written.
+pub(crate) fn map_prose(document: &str, edit: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(document.len());
+    let mut fences = Fences::default();
+    for line in document.split_inclusive('\n') {
+        if fences.code(line) {
+            out.push_str(line);
+            continue;
+        }
+        let mut start = 0;
+        for span in code_spans(line) {
+            out.push_str(&edit(&line[start..span.start]));
+            out.push_str(&line[span.clone()]);
+            start = span.end;
+        }
+        out.push_str(&edit(&line[start..]));
+    }
+    out
+}
+
 /// Where each heading section of a document's lines starts and ends: `(start, end, level,
 /// heading)`, `end` exclusive (fenced code is not mistaken for headings).
 fn spans(lines: &[&str]) -> Vec<(usize, usize, usize, String)> {
     let mut headings = Vec::new();
-    let mut in_fence = false;
+    let mut fences = Fences::default();
     for (index, line) in lines.iter().enumerate() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
+        if fences.code(line) {
             continue;
         }
         let level = line.bytes().take_while(|&b| b == b'#').count();
@@ -110,13 +172,44 @@ pub(crate) fn sections(document: &str) -> Vec<Section> {
         .collect()
 }
 
+/// Whether the heading is in a selected section, including a descendant of it.
+pub(crate) fn section_within(
+    document: &str,
+    requested: &str,
+    select: impl Fn(&str) -> bool,
+) -> bool {
+    let lines: Vec<&str> = document.lines().collect();
+    let sections = spans(&lines);
+    let Some((start, ..)) = sections
+        .iter()
+        .find(|(.., heading)| anchor(heading) == requested)
+    else {
+        return false;
+    };
+    sections
+        .iter()
+        .any(|(lower, upper, _, heading)| lower <= start && start < upper && select(heading))
+}
+
 /// `document` without the sections `drop` picks (below the title), each replaced by a line
 /// saying it was left out. A dropped section takes its subsections with it.
 pub(crate) fn redact(document: &str, drop: impl Fn(&Section) -> bool) -> String {
+    redact_sections(document, 2, drop, |heading| {
+        format!("(The section \"{heading}\" is for the root agent only and is left out.)")
+    })
+}
+
+/// Removes the selected sections, along with all descendants, and records why.
+pub(crate) fn redact_sections(
+    document: &str,
+    minimum_level: usize,
+    drop: impl Fn(&Section) -> bool,
+    note: impl Fn(&str) -> String,
+) -> String {
     let lines: Vec<&str> = document.lines().collect();
     let mut cut: Vec<(usize, usize, String)> = Vec::new();
     for (start, end, level, heading) in spans(&lines) {
-        if level < 2 || cut.iter().any(|(s, e, _)| *s <= start && start < *e) {
+        if level < minimum_level || cut.iter().any(|(s, e, _)| *s <= start && start < *e) {
             continue;
         }
         let section = Section {
@@ -136,9 +229,7 @@ pub(crate) fn redact(document: &str, drop: impl Fn(&Section) -> bool) -> String 
     let mut index = 0;
     while index < lines.len() {
         if let Some((_, end, heading)) = cut.iter().find(|(start, _, _)| *start == index) {
-            out.push(format!(
-                "(The section \"{heading}\" is for the root agent only and is left out.)"
-            ));
+            out.push(note(heading));
             out.push(String::new());
             index = *end;
         } else {
@@ -198,13 +289,9 @@ pub(crate) fn root_file(text: &str) -> bool {
     {
         return true;
     }
-    let mut in_fence = false;
+    let mut fences = Fences::default();
     for line in body.lines().map(str::trim) {
-        if line.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
+        if fences.code(line) {
             continue;
         }
         let level = line.bytes().take_while(|&b| b == b'#').count();
@@ -407,6 +494,29 @@ pub(crate) fn resolve_link(base: &str, file: &str, target: &str) -> Option<Strin
     })
 }
 
+/// Rewrites inline destinations and keeps code fences and external URLs verbatim.
+pub(crate) fn rewrite_links(document: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(document.len());
+    let mut fences = Fences::default();
+    for line in document.split_inclusive('\n') {
+        if fences.code(line) {
+            out.push_str(line);
+            continue;
+        }
+        let mut start = 0;
+        for link in links(line) {
+            let Some(replacement) = resolve(&link.target) else {
+                continue;
+            };
+            out.push_str(&line[start..link.target_range.start]);
+            out.push_str(&replacement);
+            start = link.target_range.end;
+        }
+        out.push_str(&line[start..]);
+    }
+    out
+}
+
 const STOPWORDS: [&str; 30] = [
     "the", "and", "for", "with", "that", "this", "are", "was", "but", "not", "you", "your", "use",
     "how", "what", "which", "when", "where", "who", "why", "can", "should", "from", "into", "its",
@@ -446,6 +556,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn links_keep_code_in_the_lead_and_the_label() {
+        let line = "Use `[label]` then [Guide `](x)`]( ../guide.md ) and ![logo](logo.png).";
+        let found = links(line);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].lead, "Use `[label]` then ");
+        assert_eq!(found[0].text, "Guide `](x)`");
+        assert_eq!(found[0].target, "../guide.md");
+        assert_eq!(&line[found[0].target_range.clone()], " ../guide.md ");
+    }
+
+    #[test]
     fn links_keep_the_words_before_them() {
         let found = links(
             "- Local edits/Git mutations: [Git usage](guides/git-usage.md); parallel writes: [Worktrees](guides/git-worktrees.md#parallel-work).",
@@ -455,6 +576,53 @@ mod tests {
         assert_eq!(found[1].lead, "; parallel writes: ");
         assert_eq!(found[1].target, "guides/git-worktrees.md#parallel-work");
         assert!(links("![logo](a.png) plain").is_empty());
+    }
+
+    #[test]
+    fn rewrite_links_preserves_fenced_examples_and_resumes_after_closing() {
+        let examples = [
+            "````markdown\n```\n[Example](example.md)\n````\n",
+            "~~~~text\r\n````\r\n~~~\r\n[Example](example.md)\r\n~~~~~ \t\r\n",
+            "```text\n```` still inside\n[Example](example.md)\n```\n",
+        ];
+        for example in examples {
+            let input = format!("[Before](example.md)\n{example}[After](example.md)");
+            let expected = format!("[Before](pack:example.md)\n{example}[After](pack:example.md)");
+            let rewritten = rewrite_links(&input, |target| {
+                (target == "example.md").then(|| "pack:example.md".to_string())
+            });
+            assert_eq!(rewritten, expected);
+        }
+    }
+
+    #[test]
+    fn sections_follow_the_fence_that_is_open() {
+        for example in [
+            "~~~\n## Example (Claude lane)\n~~~\n",
+            "````\n```\n## Example (Claude lane)\n````\n",
+            "~~~~\n~~~\n## Example (Claude lane)\n~~~~\n",
+            "```\n``` not a close\n## Example (Claude lane)\n```\n",
+        ] {
+            let kept = format!("## Shared\n{example}");
+            let document = format!("{kept}## Hidden (Claude lane)\nsecret\n");
+            let cut = |section: &Section| section.heading.ends_with("(Claude lane)");
+            let served = redact_sections(&document, 1, cut, |_| "left out".into());
+            assert_eq!(served, format!("{kept}left out\n"), "{example}");
+        }
+        // A code span at the start of a line opens no fence.
+        let document = "```x``` text\n## Hidden (Claude lane)\nsecret\n";
+        let served = redact_sections(document, 1, |_| true, |_| "left out".into());
+        assert_eq!(served, "```x``` text\nleft out\n");
+        assert!(root_file("````\n```\n````\nRole: root.\n"));
+    }
+
+    #[test]
+    fn prose_edits_leave_code_as_written() {
+        let document = "a `a` a\n~~~\na\n~~~\n```sh\na\n```\na\n";
+        assert_eq!(
+            map_prose(document, |prose| prose.replace('a', "b")),
+            "b `a` b\n~~~\na\n~~~\n```sh\na\n```\nb\n"
+        );
     }
 
     #[test]

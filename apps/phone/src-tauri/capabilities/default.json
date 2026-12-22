@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "default",
+  "description": "The main window may call the app's own commands and nothing else: no fs, shell, http or dialog plugin",
+  "windows": ["main"],
+  "permissions": ["allow-app-ready"]
+}

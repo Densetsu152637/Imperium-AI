@@ -15,6 +15,7 @@ use imperium_extensions::Sources;
 use imperium_models::Endpoint;
 use imperium_protocol::session::{ExtensionKind, SessionEvent};
 use imperium_tools::Workspace;
+use imperium_workflow::{ContextIndex, Pack};
 use serde_json::{Value, json};
 
 const LOOKUP: &str = "mcp__words_dict__lookup";
@@ -138,6 +139,19 @@ fn start(
     lazy: bool,
     eager: &[&str],
 ) -> Session {
+    start_with_pack(config, project, model_url, resume, lazy, eager, None)
+}
+
+/// As [`start`], with the plugin folder `pack` also registered as a workflow pack.
+fn start_with_pack(
+    config: &Path,
+    project: &Path,
+    model_url: String,
+    resume: bool,
+    lazy: bool,
+    eager: &[&str],
+    pack: Option<&Path>,
+) -> Session {
     let extensions = imperium_extensions::load(&Sources {
         config_dir: config.to_path_buf(),
         project_dir: project.to_path_buf(),
@@ -153,6 +167,15 @@ fn start(
         skill_gate: imperium_extensions::SkillGate::default(),
     });
     assert!(extensions.notices.is_empty(), "{:?}", extensions.notices);
+    let context = pack.map(|pack| {
+        let skills = extensions.skills.clone();
+        let loader = move |name: &str, file: Option<&str>| -> Result<String, String> {
+            let skill = imperium_extensions::skills::find(&skills, name)?;
+            imperium_extensions::skills::load(skill, file)
+        };
+        let pack = Pack::load(pack).unwrap();
+        Arc::new(ContextIndex::new(vec![pack], project).with_skills(Arc::new(loader)))
+    });
     Session::spawn(SessionConfig {
         id: "lazy".into(),
         workspace: Workspace::new(project).unwrap(),
@@ -177,7 +200,7 @@ fn start(
         notices: Vec::new(),
         extensions,
         memory: None,
-        context: None,
+        context,
         enforce: imperium_config::Enforce::Warn,
         pre_approved: vec![LOOKUP.into()],
         launcher: None,
@@ -377,5 +400,72 @@ async fn eager_extensions_load_up_front() {
         assert!(!first.tools.iter().any(|tool| tool == "activate_plugin"));
         assert!(category_tokens(&events, "skills_loaded")[0] > 0);
         assert!(category_tokens(&events, "tools_plugins")[0] > 0);
+    }
+}
+
+/// A plugin `flow`, also a workflow pack, whose skill `run` has a command in a fence.
+fn write_pack_plugin(config: &Path) -> std::path::PathBuf {
+    let plugin = config.join("plugins/flow");
+    std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin.join("skills/run")).unwrap();
+    std::fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name": "flow", "description": "Workflow"}"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("AGENTS.md"), "# Flow\n").unwrap();
+    std::fs::write(
+        plugin.join("skills/run/SKILL.md"),
+        "---\nname: run\ndescription: Run the check\n---\nRun it.\n\n\
+         ```sh\nbash ${CLAUDE_PLUGIN_ROOT}/scripts/check.sh\n```\n",
+    )
+    .unwrap();
+    plugin
+}
+
+#[tokio::test]
+async fn the_root_loads_a_pack_skill_once_with_runnable_commands() {
+    let config = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let pack = write_pack_plugin(config.path());
+    let load = || Some(("load_skill", json!({"name": "flow:run"})));
+    for eager in [false, true] {
+        let url = model(
+            vec![load(), load(), None],
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::clone(&starts),
+        )
+        .await;
+        let names: &[&str] = if eager { &["flow:run"] } else { &[] };
+        let project = tempfile::tempdir_in(project.path()).unwrap();
+        let session = start_with_pack(
+            config.path(),
+            project.path(),
+            url,
+            false,
+            true,
+            names,
+            Some(&pack),
+        );
+        let events = turn(&session, "run the check").await;
+        let said = outputs(&events);
+        assert!(said[1].contains("already loaded"), "{said:?}");
+        if eager {
+            assert!(said[0].contains("already loaded"), "{said:?}");
+            assert_eq!(loaded(&events), Vec::new());
+        } else {
+            let command = said[0]
+                .lines()
+                .find(|line| line.starts_with("bash "))
+                .unwrap_or_else(|| panic!("{said:?}"));
+            assert!(command.ends_with("/scripts/check.sh"), "{command}");
+            assert!(!command.contains("flow:"), "{command}");
+            assert!(!command.contains("CLAUDE_PLUGIN_ROOT"), "{command}");
+            assert_eq!(
+                loaded(&events),
+                [(ExtensionKind::Skill, "flow:run".to_string())]
+            );
+        }
     }
 }

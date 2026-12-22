@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Classify release train PRs. A missing diff requires the security checks.
+# Classify release train PRs, from BASE_REF, HEAD_REF and DIFF_BASE, as GitHub Actions step outputs.
+# `detect-train.sh coverage` prints `light` (a pull request into a release train runs the light
+# checks, whatever it touches or is labelled) and `full` (the train's own pull request into
+# experimental or main runs the full suites, whatever changed). Without an argument it prints
+# `security`: whether the change touches a sensitive path, which only makes the gate say that it
+# needs a security review and a merge by hand. A missing diff counts as sensitive.
 set -euo pipefail
 
 train=false
@@ -8,10 +13,18 @@ if [[ "${BASE_REF:-}" == release/* ]]; then
   train=true
 fi
 
+if [[ "${1:-}" == coverage ]]; then
+  full=false
+  if [[ ( "${BASE_REF:-}" == experimental || "${BASE_REF:-}" == main ) && "${HEAD_REF:-}" == release/* ]]; then
+    full=true
+  fi
+  printf 'light=%s\nfull=%s\n' "$train" "$full"
+  exit 0
+fi
+
 if [[ "$train" == true || ( "${BASE_REF:-}" == experimental && "${HEAD_REF:-}" == release/* ) ]]; then
   # Match the checked-out merge result against the base, including deletions and both sides of
-  # renames. Only code that decides or enforces authority is sensitive; the train's own pull request
-  # into experimental runs the full suites whatever changed (gate-any-os.sh).
+  # renames. Only code that decides or enforces authority is sensitive.
   # Build, CI, pins and deny configuration.
   sensitive='^(\.github/(workflows|actions)/|\.cargo/|policy/|scripts/ci/|scripts/(check-rust|limited)\.sh$'
   sensitive+='|deny\.toml$|rust-toolchain\.toml$|harnesses/RATIO_REV$|packs/lookup\.lock$'
@@ -59,8 +72,4 @@ if [[ "$train" == true || ( "${BASE_REF:-}" == experimental && "${HEAD_REF:-}" =
   fi
 fi
 
-case "$train:$security:${SECURITY_LABEL:-false}" in
-  true:false:false) printf 'light=true\n' ;;
-  *) printf 'light=false\n' ;;
-esac
 printf 'security=%s\n' "$security"

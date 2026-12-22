@@ -1,0 +1,20 @@
+{
+  "args": { "reportPaths": ["/reports/review.md"], "repos": { "app": "/app" }, "ownedElsewhere": ["docs"] },
+  "agents": {
+    "read-reports": {
+      "findings": [
+        { "id": "F1", "repo": "app", "location": "src/read.js:3", "title": "Handle empty input" },
+        { "id": "F2", "repo": "app", "location": "tests/read.js:7", "title": "Check truncated input" },
+        { "id": "F3", "repo": "app", "location": "docs/read.md:9", "title": "Update usage" }
+      ]
+    }
+  },
+  "workflows": { "doctrine:implement-node": { "status": "converged", "commit": "abc1234" } },
+  "failures": {
+    "read-failed": {
+      "tier": 2,
+      "agents": { "read-reports": null },
+      "expect": { "labels": ["read-reports"], "return": { "error": "report read failed", "nodes": [], "verified": false } }
+    }
+  }
+}

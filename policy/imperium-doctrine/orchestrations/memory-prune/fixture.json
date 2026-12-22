@@ -1,0 +1,39 @@
+{
+  "args": {
+    "memoryDir": "F:/example/memory"
+  },
+  "agents": {
+    "list": {
+      "entries": [
+        { "file": "release-train.md", "hook": "The 0.16 train runs release/0.16.0 with node PRs targeting it." },
+        { "file": "old-lock-note.md", "hook": "Lock file check was pending on branch node/lock-check." }
+      ]
+    },
+    "check:1": {
+      "dispositions": [
+        { "id": "m1", "disposition": "keep", "evidence": "release/0.16.0 exists on origin and the train rule is unchanged.", "correction": "" },
+        { "id": "m2", "disposition": "delete", "evidence": "node/lock-check was merged; the branch no longer exists.", "correction": "" }
+      ],
+      "contradictions": []
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "no-memory-dir": {
+      "tier": 2,
+      "args": { "memoryDir": "" },
+      "agents": {},
+      "expect": { "labels": [], "return": { "verified": false, "problem": "memoryDir is required" } }
+    },
+    "list-failed": {
+      "tier": 2,
+      "agents": { "list": null },
+      "expect": { "labels": ["list"], "return": { "verified": false, "problem": "the list stage failed" } }
+    },
+    "check-failed": {
+      "tier": 1,
+      "agents": { "check:1": null },
+      "expect": { "labels": ["list", "check:1"], "return": { "verified": false } }
+    }
+  }
+}

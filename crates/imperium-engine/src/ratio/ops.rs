@@ -125,8 +125,8 @@ impl RatioHost {
             )),
             "context.append_turn" => {
                 let id = self.main_arg(op)?;
-                self.once_per_turn(op)?;
                 let turn = arg(op, "turn").ok_or_else(|| invalid("`turn` is missing"))?;
+                self.once_per_turn(op)?;
                 let (text, _) = self.preamble.message(turn_text(turn));
                 self.append_main("user", text, turn.scan());
                 debug_assert_eq!(id, MAIN_CONVERSATION);
@@ -134,8 +134,8 @@ impl RatioHost {
             }
             "context.append_task" => {
                 self.main_arg(op)?;
-                self.once_per_turn(op)?;
                 let task = arg(op, "task").ok_or_else(|| invalid("`task` is missing"))?;
+                self.once_per_turn(op)?;
                 let brief = task
                     .field("brief")
                     .and_then(|b| b.as_text().map(str::to_owned))

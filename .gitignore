@@ -17,3 +17,8 @@ apps/desktop/src-tauri/binaries/
 
 # A test run from the crate folder can leave its data folder here.
 /crates/imperium-core/unused/
+
+# The phone app (its Android project under src-tauri/gen/android is committed)
+apps/phone/dist/
+apps/phone/src-tauri/gen/schemas/
+apps/phone/src-tauri/gen/apple/
