@@ -77,7 +77,7 @@ pub use model::{
     route_noted,
 };
 pub use permission_envelope::validate_permission_envelope;
-pub use queue::QueueError;
+pub use queue::{QueueError, turn_capped_id};
 pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 #[cfg(feature = "testing")]
 pub use read_gate::ReadGate;
@@ -88,7 +88,7 @@ pub use runtime::ModelRuntime;
 pub use scope_store::{inherit_scopes, scopes_dir};
 pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
-    new_session_id,
+    cut_off_by_restart, new_session_id,
 };
 pub use skill_invocation::BUILTIN_SLASH_COMMANDS;
 pub use spill::{RESULT_LIKE_DIRS, SAVED_TO, SPILL_MARKER, is_result_like, results_dir};

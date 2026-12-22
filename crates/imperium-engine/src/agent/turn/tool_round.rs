@@ -36,9 +36,12 @@ impl Agent {
         // whether a program is running).
         self.end_program();
         for (index, call) in calls.iter().enumerate() {
-            if index >= ahead_until {
+            if index >= ahead_until && !self.turn_declined() {
                 ahead_until = index + self.prefetch_reads(&calls[index..]).await;
             }
+            // Stopped between two calls of the answer: the rest wait for the resume, and are
+            // judged only then.
+            self.wait_while_stopped().await;
             self.run_one_call(&mut run.guard, call, close, window, &mut touched)
                 .await;
         }
@@ -53,6 +56,10 @@ impl Agent {
         }
         // A safe point: every tool call has its result.
         self.checkpoint();
+        // The user's bare No ends the turn, whatever the loop guard would say of the round.
+        if self.turn_declined() {
+            return ControlFlow::Continue(());
+        }
         self.end_round(run, round_text)
     }
 
@@ -68,7 +75,18 @@ impl Agent {
     ) {
         self.last_tool_ok.store(false, Ordering::SeqCst);
         *lock(&self.refused_by) = None;
-        let output = self.run_tool(call).await;
+        let output = if self.turn_declined() {
+            let refused = DECLINED_BEFORE_RUNNING.to_owned();
+            self.tool_finished(
+                call,
+                &effective_call(call).function.name,
+                false,
+                refused,
+                None,
+            )
+        } else {
+            self.run_tool(call).await
+        };
         // A call that worked is not refused, even if a call nested in it was.
         let refused = matches!(
             lock(&self.refused_by).take(),

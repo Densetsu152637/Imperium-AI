@@ -173,6 +173,15 @@ impl imperium_engine::BudgetGate for Room {
     }
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 /// Runs one turn that calls `work`, answering any approval as the options say.
 async fn run(options: Options) -> Outcome {
     let Options {
@@ -280,7 +289,7 @@ async fn run(options: Options) -> Outcome {
                     armed.store(true, Ordering::SeqCst);
                 }
                 approvals.push((tool, summary));
-                session.respond(request_id, decision).unwrap();
+                session.respond(request_id, going_on(&decision)).unwrap();
             }
             SessionEvent::ToolFinished { output, .. } => tool_output = output,
             SessionEvent::TurnCompleted { .. } => break,

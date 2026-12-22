@@ -109,7 +109,7 @@ impl Method for PermissionsSet {
 
 /// `permissions.add_rule`: adds one rule (replacing a rule for the same tool and pattern), as
 /// "always allow" on an approval does. The scope is `environment_id` when given, else the
-/// environment of `session_id`, else global.
+/// environment of `session_id`, else global. A session moved out of every environment is refused.
 #[derive(Debug)]
 pub struct PermissionsAddRule;
 

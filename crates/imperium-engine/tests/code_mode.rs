@@ -749,7 +749,7 @@ async fn an_inner_call_that_asks_says_it_came_from_a_program_and_is_allowed_or_d
         Some(if asked.len() == 1 {
             PermissionDecision::Allow
         } else {
-            PermissionDecision::Deny
+            PermissionDecision::deny_with("no")
         })
     })
     .await;
@@ -787,7 +787,7 @@ async fn in_auto_mode_an_inner_write_is_asked_not_classified() {
     .await;
     let events = run_turn(&setup.session, "go", |event| {
         matches!(event, SessionEvent::PermissionRequested { .. })
-            .then_some(PermissionDecision::Deny)
+            .then(|| PermissionDecision::deny_with("no"))
     })
     .await;
     assert!(

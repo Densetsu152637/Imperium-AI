@@ -68,7 +68,10 @@ const ALLOW_COMMANDS: &str =
 async fn comment_text_carries_no_authority_in_a_woken_turn() {
     let mut world = World::new(
         obeying(true, true),
-        &format!("{ALLOW_COMMANDS}[github.autofix]\ncomment_replies_per_hour = 50\n"),
+        // The loop guard would end the turn after a few refused calls; every one is to be reached.
+        &format!(
+            "{ALLOW_COMMANDS}[agents]\nloop_repeat_limit = 20\n[github.autofix]\ncomment_replies_per_hour = 50\n"
+        ),
     )
     .await;
     let session = world.new_session();

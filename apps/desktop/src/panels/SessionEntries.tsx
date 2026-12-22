@@ -1,13 +1,12 @@
 // One transcript entry (EntryView), the agent's questions inside one, and the plan the agent keeps;
 // the session panel and a subagent's view (AgentView) both draw with them.
 
-import { GitBranch, ShieldCheck, ShieldPlus } from "lucide-react";
+import { GitBranch } from "lucide-react";
 import { useState } from "react";
 import type { PermissionDecision, PermissionRule, Plan, Question } from "@imperium/protocol";
 import { describeRule } from "../components/PermissionsEditor";
-import { Badge, Markdown, Notice, ThinkingBlock, ToolCall } from "@imperium/ui";
+import { ApprovalCard, Badge, Markdown, Notice, ThinkingBlock, ToolCall, type AlwaysChoice, type ApprovalDecision } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
-import { Menu } from "../components/Menu";
 import { describeOutcome, formatCost, formatCount, type Entry } from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { COMMENT_TARGET } from "./CommentLayer";
@@ -64,13 +63,110 @@ function QuestionsView({
         </div>
       ))}
       {entry.answered ? (
-        <span className="muted">Answered</span>
+        <span className="muted">{entry.closedReason ? `Closed: ${entry.closedReason}` : "Answered"}</span>
       ) : (
         <button type="submit" className="primary">
           Send answers
         </button>
       )}
     </form>
+  );
+}
+
+type PermissionEntry = Extract<Entry, { kind: "permission" }>;
+
+/** The rules a request would save, by what each covers: its pattern, or the tool when it has none. */
+const ruleNames = (rules: readonly PermissionRule[]) => rules.map((rule) => rule.pattern || rule.tool).join(", ");
+
+/** What allowing for the session covers, in a sentence. */
+function sessionScope(entry: PermissionEntry): string {
+  // Only a daemon that predates `options` offers this for a command.
+  if (entry.tool === "run_command") return "This exact command line runs again without asking until the session ends; any other command still asks.";
+  if (entry.options && (entry.tool === "write_file" || entry.tool === "edit_file")) {
+    return "Every file edit in the working folder runs without asking until the session ends. Edits elsewhere and protected files still ask.";
+  }
+  return `${entry.tool} runs without asking until the session ends.`;
+}
+
+/**
+ * The ways to allow more than this once that the daemon offers for the request. One that predates
+ * `options` takes a session allowance (unless capped) and the one rule it suggested. Without
+ * `onAlwaysAllow` the session has no project to keep a rule in, and none is offered.
+ */
+function alwaysChoices(
+  entry: PermissionEntry,
+  capped: boolean,
+  onRespond: (requestId: number, decision: PermissionDecision) => void,
+  onAlwaysAllow?: (requestId: number, rule: PermissionRule) => void,
+): AlwaysChoice[] {
+  const { requestId, options, suggestedRules: rules = [], suggestedRule } = entry;
+  const saves = (saved: readonly PermissionRule[]) =>
+    `Adds to this environment's permissions (Settings → Permissions for global rules): ${saved.map(describeRule).join("; ")}`;
+  const choices: AlwaysChoice[] = [];
+  if (options?.includes("allow_always") && rules.length > 0 && onAlwaysAllow) {
+    choices.push({ label: `Always allow ${ruleNames(rules)}`, description: saves(rules), onSelect: () => onRespond(requestId, { allow_always: { rules } }) });
+  } else if (!options && suggestedRule && onAlwaysAllow) {
+    choices.push({ label: `Always allow ${ruleNames([suggestedRule])}`, description: saves([suggestedRule]), onSelect: () => onAlwaysAllow(requestId, suggestedRule) });
+  }
+  if (options ? options.includes("allow_for_session") : !capped) {
+    choices.push({ label: "Allow for this session", description: sessionScope(entry), onSelect: () => onRespond(requestId, "allow_for_session") });
+  }
+  if (options?.includes("allow_and_switch_mode")) {
+    choices.push({
+      label: "Allow and switch to auto mode",
+      description: "A classifier then answers most requests for you. Your ask rules and destructive calls still ask.",
+      onSelect: () => onRespond(requestId, "allow_and_switch_mode"),
+    });
+  }
+  return choices;
+}
+
+/** Which of the card's outcomes an answered request shows; the words come from `describeOutcome`. */
+function cardOutcome({ decision }: PermissionEntry): ApprovalDecision | "closed" {
+  if (typeof decision === "object") return "allow_always" in decision ? "allow_always" : "deny";
+  if (decision === "deny") return "deny";
+  return decision === undefined || decision === "withdrawn" ? "closed" : "allow";
+}
+
+/** A permission request: the shared approval card, with the answers the daemon offers for it. */
+function PermissionView({
+  entry,
+  capped,
+  onRespond,
+  onAlwaysAllow,
+  agentName,
+}: {
+  entry: PermissionEntry;
+  capped: boolean;
+  onRespond: (requestId: number, decision: PermissionDecision) => void;
+  onAlwaysAllow?: (requestId: number, rule: PermissionRule) => void;
+  agentName: (agentId: string) => string;
+}) {
+  const { requestId, agentId } = entry;
+  return (
+    <ApprovalCard
+      label="Permission request"
+      origin={
+        agentId !== "root" && (
+          <Badge tone="accent" title={agentId}>
+            {agentName(agentId)}
+          </Badge>
+        )
+      }
+      summary={
+        <>
+          Allow <strong>{entry.summary}</strong>?
+        </>
+      }
+      always={alwaysChoices(entry, capped, onRespond, onAlwaysAllow)}
+      answered={entry.answered ? cardOutcome(entry) : null}
+      decisionText={entry.answered ? describeOutcome(entry) : undefined}
+      onAllow={() => onRespond(requestId, "allow")}
+      onDeny={() => onRespond(requestId, "deny")}
+      onDenyWithComment={
+        entry.options?.includes("deny_with_comment") ? (comment) => onRespond(requestId, { deny: { comment } }) : undefined
+      }
+    />
   );
 }
 
@@ -157,59 +253,7 @@ export function EntryView({
       );
     case "permission":
       return (
-        <div className="permission" role="group" aria-label="Permission request">
-          <span>
-            {entry.agentId !== "root" && (
-              <Badge tone="accent" title={entry.agentId}>
-                {agentName(entry.agentId)}
-              </Badge>
-            )}{" "}
-            Allow{" "}
-            <strong>{entry.summary}</strong>?
-          </span>
-          {entry.answered ? (
-            <span className="muted permission-outcome" data-decision={entry.decision ?? "answered"}>
-              {describeOutcome(entry)}
-            </span>
-          ) : (
-            <span className="buttons">
-              <button className="primary small" onClick={() => onRespond(entry.requestId, "allow")}>
-                Allow
-              </button>
-              <button className="ghost danger small" onClick={() => onRespond(entry.requestId, "deny")}>
-                Deny
-              </button>
-              <Menu
-                label="More ways to allow"
-                items={[
-                  ...(capped
-                    ? []
-                    : [
-                        entry.tool === "run_command"
-                          ? {
-                              // A command allowed for the session is that exact command line only.
-                              label: "Always this command, this session",
-                              icon: ShieldCheck,
-                              title: "Runs this exact command line again without asking for the rest of the session; any other command still asks.",
-                              onSelect: () => onRespond(entry.requestId, "allow_for_session"),
-                            }
-                          : { label: "Always this session", icon: ShieldCheck, onSelect: () => onRespond(entry.requestId, "allow_for_session") },
-                      ]),
-                  ...(entry.suggestedRule && onAlwaysAllow
-                    ? [
-                        {
-                          label: `Always allow ${entry.suggestedRule.pattern ?? "this tool"}`,
-                          icon: ShieldPlus,
-                          title: `Adds an allow rule to this environment's permissions (Settings → Permissions for global rules): ${describeRule(entry.suggestedRule)}`,
-                          onSelect: () => entry.suggestedRule && onAlwaysAllow(entry.requestId, entry.suggestedRule),
-                        },
-                      ]
-                    : []),
-                ]}
-              />
-            </span>
-          )}
-        </div>
+        <PermissionView entry={entry} capped={capped} onRespond={onRespond} onAlwaysAllow={onAlwaysAllow} agentName={agentName} />
       );
     case "questions":
       return <QuestionsView entry={entry} onAnswer={onAnswer} />;

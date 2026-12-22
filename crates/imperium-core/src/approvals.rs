@@ -1,12 +1,15 @@
 //! Approval requests from unattended work (an auto-fix push, for example). They wait here
-//! until a client answers with `approvals.respond`; every client is told when one arrives.
+//! until a client answers with `approvals.respond`; every client is told when one arrives, and
+//! when one is taken back unanswered.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use chrono::Local;
-use imperium_protocol::methods::{APPROVAL_REQUESTED, ApprovalInfo};
+use imperium_protocol::methods::{
+    APPROVAL_REQUESTED, APPROVAL_WITHDRAWN, ApprovalInfo, ApprovalWithdrawnParams,
+};
 use tokio::sync::oneshot;
 
 use crate::DaemonState;
@@ -103,22 +106,39 @@ impl Approvals {
 
     /// Like [`Self::request`], for a request a session's call waits on: the card is tied to
     /// the session by its id, so [`Self::deny_session`] finds it whatever the summary says.
+    /// Also returns the card's id, for [`Self::withdraw`].
     pub fn request_for_session(
         &self,
         daemon: &DaemonState,
         kind: &str,
         session_id: &str,
         summary: String,
-    ) -> oneshot::Receiver<bool> {
+    ) -> (u64, oneshot::Receiver<bool>) {
         let (answer, receiver) = oneshot::channel();
-        self.queue(
+        let id = self.queue(
             daemon,
             kind,
             summary,
             (None, Some(session_id.to_string())),
             Reply::Plain(answer),
         );
-        receiver
+        (id, receiver)
+    }
+
+    /// Takes the request `id` back unanswered and tells every client why. Returns `false`, and
+    /// says nothing, when it was already answered. Nothing is ever approved this way.
+    pub fn withdraw(&self, daemon: &DaemonState, id: u64, reason: &str) -> bool {
+        if self.lock().remove(&id).is_none() {
+            return false;
+        }
+        daemon.announce(
+            APPROVAL_WITHDRAWN,
+            ApprovalWithdrawnParams {
+                id,
+                reason: reason.to_string(),
+            },
+        );
+        true
     }
 
     /// Queues a request for `text`, which the user may replace before approving it.
@@ -222,8 +242,8 @@ mod tests {
     fn a_session_card_is_matched_by_its_id_not_by_its_summary() {
         let (_home, state) = daemon();
         let approvals = Approvals::default();
-        let mut a = approvals.request_for_session(&state, "tool", "A", "run_command".into());
-        let mut b = approvals.request_for_session(
+        let (_, mut a) = approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let (_, mut b) = approvals.request_for_session(
             &state,
             "tool",
             "B",
@@ -233,6 +253,28 @@ mod tests {
         assert_eq!(a.try_recv(), Ok(false));
         assert!(b.try_recv().is_err(), "B's card was answered");
         assert_eq!(approvals.list().len(), 1);
+    }
+
+    #[test]
+    fn a_withdrawn_request_is_gone_and_every_client_is_told_why() {
+        let (_home, state) = daemon();
+        let approvals = Approvals::default();
+        let (id, mut answer) =
+            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let mut notices = state.announcements();
+        assert!(approvals.withdraw(&state, id, "waited too long"));
+        assert!(approvals.list().is_empty());
+        assert!(answer.try_recv() != Ok(true), "nothing is approved");
+        let notice = notices.try_recv().unwrap();
+        assert_eq!(notice.method, APPROVAL_WITHDRAWN);
+        assert_eq!(
+            notice.params,
+            serde_json::json!({"id": id, "reason": "waited too long"})
+        );
+        // Gone already: nothing more is said, and an answer finds nothing.
+        assert!(!approvals.withdraw(&state, id, "again"));
+        assert!(notices.try_recv().is_err());
+        assert_eq!(approvals.respond_with(id, true, None), Ok(false));
     }
 
     #[test]

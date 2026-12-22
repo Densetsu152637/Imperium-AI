@@ -1,5 +1,5 @@
 use super::*;
-use imperium_protocol::methods::SessionMode;
+use imperium_protocol::methods::{SessionMode, UNSORTED_ENVIRONMENT};
 
 /// A session's harness request as [`DaemonState::early_harness`] answers it.
 pub(super) struct EarlyHarness {
@@ -443,11 +443,11 @@ impl DaemonState {
                 () = self.until_archived(session.id()) => Err("the session was archived".to_string()),
             }
         };
-        let outcome = tokio::time::timeout(timeout, ended).await;
+        let outcome = crate::autofix::review::in_time(session.id(), timeout, ended).await;
         match outcome {
-            Ok(Ok(())) => Ok(reply.trim().to_string()),
-            Ok(Err(message)) => Err(message),
-            Err(_) => Err(format!(
+            Some(Ok(())) => Ok(reply.trim().to_string()),
+            Some(Err(message)) => Err(message),
+            None => Err(format!(
                 "timed out after {} s (an approval may be waiting)",
                 timeout.as_secs()
             )),
@@ -461,8 +461,10 @@ impl DaemonState {
         }
     }
 
-    /// Answers a session's permission request through the approval queue. A request of a session
-    /// archived meanwhile is denied without asking.
+    /// Answers a session's permission request through the approval queue. A request declined there
+    /// is denied with a comment: nobody is watching the session to say what to do instead, so its
+    /// turn goes on rather than stopping as it does on a bare No. A request of a session archived
+    /// meanwhile is denied without asking, with a bare No: its turn is over.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -477,21 +479,36 @@ impl DaemonState {
             let _ = session.respond(request_id, PermissionDecision::Deny);
             return;
         }
-        let answer = self.approvals.request_for_session(
+        let (card, answer) = self.approvals.request_for_session(
             self,
             "tool",
             session.id(),
             format!("{tool} in session {}: {summary}", session.id()),
         );
         drop(archived);
+        // Subscribed before the task starts, so a withdrawal from here on is not missed; the task
+        // looks for an earlier one itself.
+        let mut events = session.subscribe();
         let session = Arc::clone(session);
+        let daemon = Arc::clone(self);
         tokio::spawn(async move {
-            let decision = if answer.await.unwrap_or(false) {
-                PermissionDecision::Allow
-            } else {
-                PermissionDecision::Deny
-            };
-            let _ = session.respond(request_id, decision);
+            tokio::select! {
+                reason = request_withdrawn(&session, &mut events, request_id) => {
+                    // The session no longer waits (a program's time for approvals ran out,
+                    // say): the card goes, and nothing is answered.
+                    daemon.approvals.withdraw(&daemon, card, &reason);
+                }
+                answer = answer => {
+                    let decision = if answer.unwrap_or(false) {
+                        PermissionDecision::Allow
+                    } else {
+                        PermissionDecision::deny_with(
+                            "declined in the approvals list, or not answered",
+                        )
+                    };
+                    let _ = session.respond(request_id, decision);
+                }
+            }
         });
     }
 
@@ -867,7 +884,8 @@ impl DaemonState {
             Some(id) => id,
             None => new_session_id().map_err(|error| CreateError::Start(error.to_string()))?,
         };
-        let remember = options.launcher.is_none() && eval.is_none();
+        // A persistent agent has a launcher too, but keeps its session across restarts.
+        let remember = eval.is_none() && (options.launcher.is_none() || options.persistent);
         // The session's commands count against its aggregate cap, and its environment's own
         // command cap applies to them.
         let workspace = workspace.with_cap_scope(Some(id.clone()), options.environment_id.clone());
@@ -1264,6 +1282,8 @@ impl DaemonState {
                             .environment_id
                             .clone()
                             .filter(|environment| crate::workspaces::safe_id(environment))
+                            // Sessions outside every project share no memory.
+                            .filter(|environment| environment != UNSORTED_ENVIRONMENT)
                             .map(|environment| {
                                 let me = self.me.clone();
                                 let fallback = self.workspaces_root();
@@ -1398,8 +1418,8 @@ impl DaemonState {
         } else {
             Vec::new()
         };
-        // Ordinary sessions are remembered so they continue after a restart; project agents
-        // start afresh with the daemon.
+        // Ordinary and persistent agent sessions are remembered so they continue after a
+        // restart; project agents start afresh with the daemon.
         if remember {
             let meta = serde_json::json!({
                 "project_dir": project_dir,
@@ -1420,7 +1440,10 @@ impl DaemonState {
                 "comparison_id": placement.comparison_id,
                 "subfolder": options.subfolder,
                 "read_only": placement.read_only,
+                "own_folder": options.own_folder,
                 "started_by": placement.started_by,
+                // Only its agent resumes such a session, never `resume_sessions`.
+                "persistent": placement.persistent,
                 "effort": effort.as_str(),
                 "permission_mode": permission_mode.as_str(),
                 "agent_id": options.agent_id,
@@ -1675,6 +1698,39 @@ impl DaemonState {
             self.remove_session_scratch(&env.id, &id);
         }
         created
+    }
+}
+
+/// Resolves with the reason once `session` takes the permission request `request_id` back
+/// unanswered; never otherwise.
+async fn request_withdrawn(
+    session: &Session,
+    events: &mut broadcast::Receiver<AgentEvent>,
+    request_id: u64,
+) -> String {
+    // For a withdrawal whose event was sent before the subscription, or lost to lag.
+    const TAKEN_BACK: &str = "the request was taken back before it was answered";
+    if session.request_expired(request_id) {
+        return TAKEN_BACK.to_string();
+    }
+    loop {
+        match events.recv().await {
+            Ok(AgentEvent {
+                event:
+                    SessionEvent::PermissionWithdrawn {
+                        request_id: withdrawn,
+                        reason,
+                    },
+                ..
+            }) if withdrawn == request_id => return reason,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if session.request_expired(request_id) {
+                    return TAKEN_BACK.to_string();
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+        }
     }
 }
 

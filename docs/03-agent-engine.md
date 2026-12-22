@@ -391,20 +391,28 @@ the client (`crates/imperium-engine/src/agent/call_repair.rs`), without a model 
   fence or right after a quote mark or a blockquote marker; and only whitespace follows the
   last block (text before the first one is kept as the reply). An answer that quotes the
   format, or a tool output echoed back, is therefore left alone. Calls read from text get ids
-  that are unique across the process.
+  that are unique across the process. Both loops read them this way, from the text of the
+  model's own reply only: a block in a tool's result, a file or a user's message is never a
+  call. A call read from text then passes the same checks as any other.
 - **Unknown tool.** When a call fails because no such tool exists (a result that starts with
   `error: unknown tool`, built-in or MCP/plugin form), its error result gains
   up to three close tool names from the offered list (a small edit distance, or one name
   containing the other), or some offered tool names when none is close. Refusals by a profile,
   hook or permission keep their own messages. With `harness.tool_loading` on nothing is added,
-  since other tools are reached through `call_tool`.
+  since other tools are reached through `call_tool`. The loop guard counts calls to tools that do
+  not exist as one entry, whatever the name.
 - **Invalid arguments.** Arguments that do not parse as JSON get one repair attempt (a code
-  fence removed, trailing commas before `}` or `]` removed outside strings). Arguments that
-  stay unparseable are left as they are, for the tool's own lenient reader to accept or answer
-  with its own error (a Windows path with unescaped backslashes is read that way). Empty
+  fence removed, trailing commas before `}` or `]` removed outside strings, then backslashes that
+  start no JSON escape read as themselves, as in an unescaped Windows path; not when a string
+  would then hold a control character, since the text is unclear). Arguments that
+  stay unparseable are left as they are, for the tool to answer with its own error; the loop
+  guard counts such a call whatever its tool and its text, since it ran nothing. Commands and
+  paths with control characters are refused in the same way
+  ([control characters](05-tools-and-isolation.md#control-characters-in-commands-and-paths)). Empty
   arguments stay an empty object, and valid arguments are untouched. The repair runs on every
-  model's calls, hosted ones included, before the assistant message is stored, so the history
-  keeps the repaired arguments.
+  model's calls, hosted ones included, before the assistant message is stored, so the history,
+  the permission checks, the hooks and the tool all read the repaired arguments. A Ratio
+  profile's turn uses the same repair.
 
 ## Parallel reads (implemented)
 
@@ -581,8 +589,8 @@ loader did; see [harness variants](#harness-variants) and the output keys under
 
 ## Programs (code mode)
 
-**Implemented behind `harness.code_mode` (off by default; the tool, driver and dispatch; not yet
-in the settings list, the forks, reviews or the desktop's program card).** A small local model
+**Implemented behind `harness.code_mode` (off by default; the tool, driver, dispatch,
+the setting and the desktop's program card; not yet the forks or reviews).** A small local model
 computes in its head and aggregates by reading rows. With code mode on, the agent is offered one
 more tool, `run_script(code)`, whose argument is a short Python program. Inside the program every
 tool the agent may use is a Python function: call it with keyword arguments named as in its
@@ -1103,14 +1111,16 @@ count:
 The same call with a different result is progress, not a loop (polling a build, re-reading a
 file that changed). A call that changes things (anything but a tool whose metadata says it is read-only; a tool nothing is known about counts as changing things)
 and differs from the one before starts the count again, so edit, test, edit, test is never a
-loop; `await_tasks` and `command_output` are never counted. A result that carries a changing
+loop; `await_tasks` and `command_output` are never counted. A call that ran nothing
+(its arguments could not be used, its tool does not exist, or the harness's frame does not have
+it) is no progress and is counted whatever its text. A result that carries a changing
 value (a timestamp, an elapsed time) is a new result each time, so such a loop is not seen. The first detection in a turn puts a `<loop-notice>` in the agent's context,
 naming what repeated and telling it to change approach or finish, and shows the user a `notice`
 event. The counting starts again, and a second detection in the same turn ends it, unless
 `agents.loop_window` calls that did not repeat came in between (then the next is a first
 detection again; only calls not seen lately count toward that, so a cycle that goes on after the warning is stopped): `turn_failed`
 with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
-attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Evaluation runs do not use the guard. The protocol has
+attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Calls the permission system refuses (denied or unanswered among them) are not progress, however they differ. `agents.loop_repeat_limit` of them in a row, with no allowed call between, are nudged; a second run ends the turn as blocked on approval. Evaluation runs do not use the guard. The protocol has
 no new field or value.
 
 ## Context management
@@ -1431,7 +1441,10 @@ wait, or join the running turn when the user asks.
   show as tool calls in the transcript.
 - **Persistence:** queue events are journalled. A resumed session restores the root agent's
   queue from the latest `queue_changed` and delivers it (after reporting a turn the restart cut
-  off as failed); ids continue from the highest journalled one. A subagent's queue is not
+  off as failed); ids continue from the highest journalled one. A review wake's message that
+  still waited is the exception (its id starts with `capped-`): its
+  [permission limit](05-tools-and-isolation.md) ended with the daemon, so it is removed from the
+  queue, with a notice. A subagent's queue is not
   kept: a subagent the restart cut off is marked interrupted and resumed with a new follow-up
   ([agent state](#agent-state)).
 
@@ -1463,14 +1476,16 @@ outside the session's folders or one a permission rule guards is reported and no
   (`permission_withdrawn`, not denied: the model is not told the user refused) and the call
   waits for the resume, where it is asked again; the session shows as stopped, not asking. A
   tool call in flight finishes first (reads running together in a
-  [parallel run](#parallel-reads-implemented) are dropped and read again in order, with the
-  same results). A model request in
+  [parallel run](#parallel-reads-implemented) are dropped and read again in order on resume, with
+  the same results), and the other calls of the same answer wait for the resume. A model request in
   flight is cancelled (a notice says so) and sent again on resume. While halted, an agent
   holds no local-model slot: it is asleep to the runtime (`waiting`), which may swap the model
   out and save the slot. `hold_while_stopped` in the engine is the single place where an
   explicit slot release from the local runtime will be wired in, and `ensure_resident` is
   where the restore goes. State is kept: a subagent's conversation is saved at each safe
-  point, and the root's after its turn.
+  point, and the root's after its turn. A turn run by a Ratio profile is cancelled instead, with its
+  parallel branches and its subagents that run a profile, and is not continued on resume. A turn that
+  waits for a local model's slot leaves the queue.
 - **Queue:** queued messages do not start while the session is stopped, and messages sent
   meanwhile (to an idle root too) join the queue. Steering a stopped session takes effect on
   resume.
@@ -1482,11 +1497,20 @@ outside the session's folders or one a permission rule guards is reported and no
   ends a usage-limit wait. Stopping a stopped session, or resuming a running one, changes
   nothing.
 - **Restarts:** the stop is journalled, so a resumed session starts stopped and does not
-  resume on its own; its queue waits for `resume`. As with any restart, a turn the restart
-  cut off is reported failed, and subagents that were working are marked interrupted
+  resume on its own; its queue waits for `resume`. Resuming continues the turn that was running
+  when the session was stopped, also after the daemon restarts. A turn stopped while a call waited
+  for approval goes on too: the request does not outlive the restart, the model is told that the
+  call did not finish, and a call it makes again is asked again. If the turn could not be kept (for
+  example a tool was still running when the daemon stopped, or the turn ran under a limit that holds
+  for that turn only), the session says so and you send the
+  message again. A turn a restart cut off without a stop is reported failed, and subagents that were
+  working are marked interrupted
   ([agent state](#agent-state)). If every handle to a stopped session is dropped mid-turn,
   that turn is abandoned rather than left waiting forever.
-- **Archiving:** a stopped session is not idle-done. It is never archived when its pull
+- **Archiving:** archiving or ending a session with work in progress stops it first and takes back a
+  pending permission request, with its card in the approval queue; an unattended run that waited for
+  the session ends as failed. Unarchived, the session is ready for work; the cut-off turn is reported
+  as failed. A stopped session is not idle-done. It is never archived when its pull
   request closes, and the inactivity check archives it only after
   `sessions.auto_archive_after_days`, like an idle one (still not with queued messages).
 
@@ -1534,6 +1558,12 @@ already explored it.
   subagent not yet collected must be collected before it is resumed). No per-task budgets
   exist yet ([budgets](#budgets-and-limits)); when they do, a resume counts like a spawn.
   A running subagent, the root, an unknown id, or an empty follow-up is refused.
+- **Limited subagents.** The record notes (`turn_capped`) whether the subagent ever ran while
+  the session was capped by a [review wake](05-tools-and-isolation.md). One that did is
+  continued only while the session is capped; otherwise the call is refused and says to start a
+  new subagent. That holds for the user and the root agent, after a cancel and after a restart.
+  A record written before the note was kept does not tell, so it is treated the same way: it
+  still loads and is listed, and is not continued outside a cap.
 - **From clients.** `session.agents` (`session_id`) returns every agent's summary
   (`AgentSummary`: the fields above, `resumable`, and `updated_at_ms`), the root first, and
   `session.agent_resume` (`session_id`, `agent_id`, `text`) resumes a subagent for the user,
@@ -1913,8 +1943,12 @@ model's own call id.
   tool set (from Imperium's record of the frame) allows, met with the call's `tools` argument
   when it gives one; `model.chat_as` offers none. The reply's tool calls are handed to the
   program in the model's order, labelled as the reply is, and join the conversation with it,
-  pending until each is answered. A reply with an empty or repeated call id, arguments that are
-  not JSON or more than 1,024 calls fails the call (`ModelFailed`) and joins nothing.
+  pending until each is answered. A call a local model wrote as text is read first, and arguments
+  that are not JSON are repaired, as in the native loop ([tool-call repair](#tool-call-repair-implemented)). Ones that stay
+  unparseable reach the program as the object `{"unreadable_arguments": "<their text>"}`:
+  dispatching such a call runs nothing and gives the model an error, and the loop guard counts
+  it. A reply with an empty or repeated call id or more than 1,024 calls fails the call
+  (`ModelFailed`) and joins nothing.
 - **A model's calls.** `tools.dispatch` and `tools.dispatch_all` take only calls pending on the
   conversation (any other is `Invalid`). Each is run in order, under its own class, and its
   result is appended to the conversation as a `tool` message paired with the call by id, then
@@ -2093,6 +2127,14 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--local` | The root model runs on this machine, so the harness aids set to `auto` count as on. |
 | `--timeout-s`, `--journal <file>` | A wall-clock limit (default 1800), enforced by the daemon too (the session stops at the deadline and is deleted 30 seconds later, even if the command is gone), and a file the session's events are written to, one JSON object per line. The session itself is not kept: it is deleted when the run ends, or when the connection that made it closes. |
 | `--print-prompt` | Print the resolved system prompt (with `{workspace}` where the working folder goes) and tool schemas as JSON and stop. No model is called: the daemon builds the session as for a run (`session.prompt_preview`) and answers it with a stand-in model, so the output is what a run would first send. With `tool_loading` on it also prints `deferred_tools` (the tools outside the list, with the full schemas `tool_search` returns, after the variant's edits) and `tool_loading` (`mode`, `core`, `deferred`). |
+
+`--permission-mode full` and `accept_edits`, `--harness`, `--agent` and `--plugin-dir` need your own
+terminal on this machine, or an SSH session from another machine (Windows, and Linux with
+systemd-logind; not macOS). They are refused to a process an agent started, in the app's Terminal
+pane, and in an SSH session from the machine to itself. On Windows an administrator's SSH session
+runs elevated; a daemon that does not run elevated cannot read its environment, so it refuses these
+options there. A run without them starts from any of these places. See
+[who may start one over SSH](05-tools-and-isolation.md#headless-runs-over-ssh).
 
 The root agent has the engine's own tools, plus `web_search` and `web_fetch`: the schemas and
 citation rules are the real ones, search returns an error ("turned off in headless evals"), and

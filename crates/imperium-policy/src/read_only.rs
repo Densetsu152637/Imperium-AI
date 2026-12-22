@@ -30,7 +30,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::permissions::{FLOOR_PATHS, glob, refused_access, resolved_form, user_only_dir};
+use imperium_api::glob::exact;
+
+use crate::permissions::{FLOOR_PATHS, refused_access, resolved_form, user_only_dir};
 use crate::rules::reader::{MAX_LINE, program_name, unquote};
 use crate::rules::{Dialect, analyse, normalise_path};
 
@@ -349,7 +351,7 @@ impl State<'_, '_> {
                 return None;
             }
             let name = entry.ok()?.file_name().to_string_lossy().into_owned();
-            if glob(pattern, &name, fold) {
+            if exact(pattern, &name, fold) {
                 found.push(resolved_form(&folder.join(&name))?);
             }
         }
@@ -490,7 +492,7 @@ fn secret_name(path: &str) -> bool {
     let normal = normalise_path(path);
     let name = normal.rsplit('/').next().unwrap_or(&normal);
     let fold = cfg!(any(windows, target_os = "macos"));
-    FLOOR_PATHS.iter().any(|pattern| glob(pattern, name, fold))
+    FLOOR_PATHS.iter().any(|pattern| exact(pattern, name, fold))
 }
 
 fn fold(path: &str) -> String {

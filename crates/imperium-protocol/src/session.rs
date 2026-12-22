@@ -95,6 +95,17 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         suggested_rule: Option<crate::permissions::PermissionRule>,
+        /// The answers the daemon offers, in the order to show them; absent from daemons that
+        /// predate it. An answer that is not offered saves, remembers and switches nothing. A
+        /// request asked one time only offers `allow` and `deny` alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<PermissionOption>>", optional)]
+        options: Vec<PermissionOption>,
+        /// The rules `allow_always` may save, at most five: for a command line one for each command
+        /// in it that needed approval. `suggested_rule` is the first when it is the only one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<crate::permissions::PermissionRule>>", optional)]
+        suggested_rules: Vec<crate::permissions::PermissionRule>,
         /// The daemon says only the user may answer this request (an extension install or
         /// removal, or a write to a project's extension files, judged on the path the call
         /// resolves to): a harness or other agent-driven client must not. Absent for any other.
@@ -985,15 +996,137 @@ pub enum StepStatus {
     Skipped,
 }
 
-/// The user's answer to a permission request.
+/// An answer the daemon offers for a permission request (`PermissionRequested.options`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
+pub enum PermissionOption {
+    /// This call.
+    Allow,
+    /// This call, saving `suggested_rules` so that calls like it do not ask again.
+    AllowAlways,
+    /// This call and the ones like it for the rest of the session.
+    AllowForSession,
+    /// This call, and the session goes on in `auto` mode.
+    AllowAndSwitchMode,
+    /// No. On the root agent's request it also ends the turn.
+    Deny,
+    /// No, with a comment the agent reads; the turn goes on.
+    DenyWithComment,
+}
+
+/// The user's answer to a permission request. `allow_always` saves the rules it lists (each one
+/// of the request's `suggested_rules`) to the session's environment; `allow_and_switch_mode` puts
+/// the session in `auto` mode; a bare `deny` of the root agent's request also ends its turn, while
+/// `deny` with a comment gives the comment to the agent, which goes on.
+#[derive(Debug, Clone, PartialEq, Eq, TS)]
+#[ts(export, rename_all = "snake_case")]
 pub enum PermissionDecision {
     Allow,
-    /// Allow this tool for the rest of the session.
+    /// Allow calls like this one for the rest of the session, where that is offered.
     AllowForSession,
+    AllowAlways {
+        rules: Vec<crate::permissions::PermissionRule>,
+    },
+    AllowAndSwitchMode,
     Deny,
+    /// `{"deny": {"comment": "..."}}` on the wire, beside the bare `"deny"` older clients send.
+    #[ts(rename = "deny")]
+    DenyWithComment {
+        comment: String,
+    },
+}
+
+impl PermissionDecision {
+    /// A denial that tells the agent why; a bare one when `comment` is blank.
+    pub fn deny_with(comment: impl Into<String>) -> Self {
+        let comment = comment.into();
+        if comment.trim().is_empty() {
+            PermissionDecision::Deny
+        } else {
+            PermissionDecision::DenyWithComment { comment }
+        }
+    }
+
+    /// Whether the call runs.
+    pub fn allows(&self) -> bool {
+        !matches!(
+            self,
+            PermissionDecision::Deny | PermissionDecision::DenyWithComment { .. }
+        )
+    }
+}
+
+/// [`PermissionDecision`] as JSON: `deny` is both a bare word and an object, which one derived
+/// enum cannot say.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireDecision {
+    Bare(BareDecision),
+    Detailed(DetailedDecision),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BareDecision {
+    Allow,
+    AllowForSession,
+    AllowAndSwitchMode,
+    Deny,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DetailedDecision {
+    AllowAlways {
+        rules: Vec<crate::permissions::PermissionRule>,
+    },
+    Deny {
+        comment: String,
+    },
+}
+
+impl Serialize for PermissionDecision {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.clone() {
+            PermissionDecision::Allow => WireDecision::Bare(BareDecision::Allow),
+            PermissionDecision::AllowForSession => {
+                WireDecision::Bare(BareDecision::AllowForSession)
+            }
+            PermissionDecision::AllowAndSwitchMode => {
+                WireDecision::Bare(BareDecision::AllowAndSwitchMode)
+            }
+            PermissionDecision::Deny => WireDecision::Bare(BareDecision::Deny),
+            PermissionDecision::AllowAlways { rules } => {
+                WireDecision::Detailed(DetailedDecision::AllowAlways { rules })
+            }
+            PermissionDecision::DenyWithComment { comment } => {
+                WireDecision::Detailed(DetailedDecision::Deny { comment })
+            }
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PermissionDecision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match WireDecision::deserialize(deserializer)? {
+            WireDecision::Bare(BareDecision::Allow) => PermissionDecision::Allow,
+            WireDecision::Bare(BareDecision::AllowForSession) => {
+                PermissionDecision::AllowForSession
+            }
+            WireDecision::Bare(BareDecision::AllowAndSwitchMode) => {
+                PermissionDecision::AllowAndSwitchMode
+            }
+            WireDecision::Bare(BareDecision::Deny) => PermissionDecision::Deny,
+            WireDecision::Detailed(DetailedDecision::AllowAlways { rules }) => {
+                PermissionDecision::AllowAlways { rules }
+            }
+            WireDecision::Detailed(DetailedDecision::Deny { comment }) => {
+                PermissionDecision::deny_with(comment)
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1114,6 +1247,8 @@ mod tests {
             tool: "write_file".into(),
             summary: "write a.txt".into(),
             suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
             user_only: None,
         };
         assert_eq!(
@@ -1129,8 +1264,22 @@ mod tests {
                 pattern: "cargo test".into(),
                 action: crate::permissions::RuleAction::Allow,
             }),
+            options: vec![PermissionOption::Allow, PermissionOption::AllowAlways],
+            suggested_rules: vec![crate::permissions::PermissionRule {
+                tool: "run_command".into(),
+                pattern: "cargo test".into(),
+                action: crate::permissions::RuleAction::Allow,
+            }],
             user_only: Some(true),
         };
+        assert_eq!(
+            serde_json::to_value(&suggested).unwrap()["options"],
+            json!(["allow", "allow_always"])
+        );
+        assert_eq!(
+            serde_json::to_value(&suggested).unwrap()["suggested_rules"],
+            json!([{"tool":"run_command","pattern":"cargo test","action":"allow"}])
+        );
         assert_eq!(
             serde_json::to_value(&suggested).unwrap()["user_only"],
             json!(true)
@@ -1143,6 +1292,72 @@ mod tests {
             serde_json::to_value(PermissionDecision::AllowForSession).unwrap(),
             json!("allow_for_session")
         );
+    }
+
+    /// The three answers older clients send read as they always did, and a request recorded
+    /// before `options` existed still parses.
+    #[test]
+    fn permission_answers_round_trip_and_the_older_ones_still_parse() {
+        let rule = crate::permissions::PermissionRule {
+            tool: "run_command".into(),
+            pattern: "cargo test".into(),
+            action: crate::permissions::RuleAction::Allow,
+        };
+        for (decision, wire) in [
+            (PermissionDecision::Allow, json!("allow")),
+            (
+                PermissionDecision::AllowForSession,
+                json!("allow_for_session"),
+            ),
+            (PermissionDecision::Deny, json!("deny")),
+            (
+                PermissionDecision::AllowAndSwitchMode,
+                json!("allow_and_switch_mode"),
+            ),
+            (
+                PermissionDecision::AllowAlways {
+                    rules: vec![rule.clone()],
+                },
+                json!({"allow_always": {"rules": [
+                    {"tool": "run_command", "pattern": "cargo test", "action": "allow"}
+                ]}}),
+            ),
+            (
+                PermissionDecision::deny_with("use pnpm"),
+                json!({"deny": {"comment": "use pnpm"}}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&decision).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<PermissionDecision>(wire).unwrap(),
+                decision
+            );
+        }
+        // A blank comment is a bare No, and nothing else is read as an answer.
+        assert_eq!(
+            serde_json::from_value::<PermissionDecision>(json!({"deny": {"comment": " "}}))
+                .unwrap(),
+            PermissionDecision::Deny
+        );
+        for bad in [
+            json!("yes"),
+            json!({"allow": 1}),
+            json!({"allow_always": {}}),
+        ] {
+            assert!(
+                serde_json::from_value::<PermissionDecision>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        let old: SessionEvent = serde_json::from_value(json!({
+            "type": "permission_requested", "request_id": 1, "tool": "write_file", "summary": "x"
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            SessionEvent::PermissionRequested { options, suggested_rules, .. }
+                if options.is_empty() && suggested_rules.is_empty()
+        ));
     }
 
     #[test]

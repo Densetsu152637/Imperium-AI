@@ -75,6 +75,12 @@ impl Session {
         let envelope_expiry = permission_envelope
             .as_ref()
             .map(|envelope| envelope.expires_at_ms());
+        let requests_before = if config.resume {
+            super::emitter::requests_before(&previous)
+        } else {
+            0
+        };
+        let replayed = previous.len();
         let history = History::default();
         history.lock().extend(previous);
         let controls = Arc::new(Controls::new(config.resume_policy.clone()));
@@ -113,6 +119,7 @@ impl Session {
                 inboxes: Arc::clone(&inboxes),
                 agents: Arc::clone(&agents),
                 slot: shared.clone(),
+                requests_before,
                 effort: effort.clone(),
                 bridge: Arc::clone(&bridge),
                 replay: options.replay,
@@ -145,6 +152,8 @@ impl Session {
             commands,
             events,
             history,
+            requests_before,
+            replayed,
             background,
             inboxes,
             agents,
@@ -339,10 +348,11 @@ impl Session {
     /// cancelled, with every call it has open, and reports so. The stop is journalled, so it
     /// survives a restart. Stopping a stopped session changes nothing.
     pub fn stop(&self) {
-        self.stop_processes();
+        // Set before the commands end: an agent whose command was ended starts nothing more.
         if !self.controls.is_stopped() {
             self.emitter.emit(ROOT_AGENT, SessionEvent::WorkStopped {});
         }
+        self.stop_processes();
         // After the stop is set: a harness turn that registers from here on sees it and cancels
         // itself (`Agent::run_ratio_turn`), so none slips between the two.
         if let Some(shared) = self.shared.0.get() {
@@ -369,7 +379,8 @@ impl Session {
     }
 
     /// Like [`Session::stop_processes`], with the kills finished when it returns (before the
-    /// session's scratch folder is deleted).
+    /// session's scratch folder is deleted), and for good: this run of the session starts no
+    /// command after it.
     pub fn stop_processes_now(&self) {
         self.workspace.processes().stop_all_now();
     }
@@ -712,6 +723,16 @@ impl Session {
             .map_err(|_| SessionClosed)
     }
 
+    /// Whether the permission request still waits for an answer. Its events stay in the history
+    /// after it was answered or taken back, and through a move or a restart, so the history alone
+    /// does not say.
+    pub fn request_pending(&self, request_id: u64) -> bool {
+        self.shared
+            .0
+            .get()
+            .is_some_and(|shared| shared.broker.is_pending(request_id))
+    }
+
     /// Whether the daemon took the permission request back unanswered (`permission_withdrawn`):
     /// an answer to it is refused as expired.
     pub fn request_expired(&self, request_id: u64) -> bool {
@@ -719,6 +740,21 @@ impl Session {
             .0
             .get()
             .is_some_and(|shared| shared.broker.expired(request_id))
+    }
+
+    /// Whether the permission request or question `request_id` was asked before the session was
+    /// last rebuilt from its record (a daemon restart), and not since. What waits for an answer is
+    /// held in memory alone, a bridged call's and a stopped turn's request included, so nothing
+    /// waits for one to it. A request this run raised is never one of these, whatever its id.
+    pub fn asked_before_start(&self, request_id: u64) -> bool {
+        request_id <= self.requests_before
+            && !self.history.lock()[self.replayed..].iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SessionEvent::PermissionRequested { request_id: id, .. }
+                    | SessionEvent::QuestionsAsked { request_id: id, .. } if *id == request_id
+                )
+            })
     }
 
     /// Starts a tool call for an outside caller (the MCP bridge) and returns its id at once;

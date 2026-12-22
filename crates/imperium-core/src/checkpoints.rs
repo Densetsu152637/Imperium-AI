@@ -972,6 +972,21 @@ impl SessionCheckpoints {
             .iter()
             .map(|repo| PathBuf::from(&repo.root))
             .collect();
+        // A session moved to another project keeps its older checkpoints, but it does not write
+        // in the project it left.
+        let here = self.repositories();
+        if let Some(repo) = record
+            .checkpoint
+            .repos
+            .iter()
+            .find(|repo| !here.iter().any(|top| same_folder(&repo.root, top)))
+        {
+            return Err(format!(
+                "this session no longer works in {}, so its files are not rewound; rewind the \
+                 conversation only",
+                repo.root
+            ));
+        }
         let undo = self.keep_now(&mut inner, &repos)?;
         let mut restored = Vec::new();
         let mut removed = Vec::new();
@@ -1480,6 +1495,29 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused, "nothing was merged: moved");
         assert!(checkpoints.list().is_empty(), "no checkpoint was kept");
+    }
+
+    /// After a move to another project (`session.move`) a checkpoint of the old one is kept, and
+    /// rewinding its files is refused: nothing is written there.
+    #[test]
+    fn a_checkpoint_of_a_folder_the_session_left_does_not_rewind_files() {
+        let (_left, left) = changes_repo();
+        let (_other, other) = changes_repo();
+        let data = tempfile::tempdir().unwrap();
+        let before = checkpoints_for(&left, data.path());
+        let kept = before
+            .keep_now(&mut before.lock(), &before.repositories())
+            .unwrap();
+        std::fs::write(left.join("edit.txt"), "changed since\n").unwrap();
+
+        let moved = checkpoints_for(&other, data.path());
+        let record = moved.record(kept.number).expect("the checkpoint is kept");
+        let refused = moved.rewind_files(&record).unwrap_err();
+        assert!(refused.contains("no longer works in"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(left.join("edit.txt")).unwrap(),
+            "changed since\n"
+        );
     }
 
     #[test]

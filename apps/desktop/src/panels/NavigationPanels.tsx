@@ -9,7 +9,7 @@
 // Archived group at the bottom. A search box above the list searches what was said and done in them
 // (SessionSearch.tsx).
 
-import { Archive, ChevronDown, ChevronRight, FolderOpen, Pencil, Pin, PinOff, Trash } from "lucide-react";
+import { Archive, ChevronDown, ChevronRight, FolderInput, FolderOpen, Pencil, Pin, PinOff, Trash } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import type { EnvironmentInfo, SessionStatus } from "@imperium/protocol";
@@ -20,6 +20,7 @@ import { Tooltip } from "../components/Tooltip";
 import { environmentById } from "../environments/byId";
 import { Select } from "../components/Select";
 import { ProjectIcon, environmentIcon, sameFolder } from "../environments/projectIcons";
+import { UNSORTED, whyNotHere } from "../sessions/moveSession";
 import type { SearchClient } from "../sessions/sessionSearch";
 import { useJoined } from "../shared/joined.ts";
 import { nestBranches } from "../sessions/branches";
@@ -90,9 +91,6 @@ export function sortSessions(sessions: SessionState[]): SessionState[] {
   );
 }
 
-/** The id of the project for sessions that belong to no environment; no environment has it. */
-export const UNSORTED = "unsorted";
-
 /** The project a session is listed under. */
 export const projectOf = (session: SessionState, environments: EnvironmentInfo[]): string =>
   environmentOf(session, environments)?.id ?? UNSORTED;
@@ -151,6 +149,7 @@ function ProjectRow({
   onOpenChange,
   onSelect,
   actions,
+  moveHere,
   children,
 }: {
   project: Project;
@@ -162,6 +161,8 @@ function ProjectRow({
   onOpenChange: (open: boolean) => void;
   onSelect: (environmentId: string) => void;
   actions: EnvironmentActions;
+  /** Moves the open session here, or why it cannot be; no such item without it. */
+  moveHere?: { why: string | null; onSelect: () => void };
   children: ReactNode;
 }) {
   const { env, sessions } = project;
@@ -205,6 +206,17 @@ function ProjectRow({
               env.pinned
                 ? { label: "Unpin", icon: PinOff, onSelect: () => actions.onSetPinned(env, false), disabled: !connected }
                 : { label: "Pin", icon: Pin, onSelect: () => actions.onSetPinned(env, true), disabled: !connected },
+              ...(moveHere
+                ? [
+                    {
+                      label: "Move the open session here…",
+                      icon: FolderInput,
+                      onSelect: moveHere.onSelect,
+                      disabled: !connected || moveHere.why !== null,
+                      reason: moveHere.why ?? undefined,
+                    },
+                  ]
+                : []),
               ...(env.builtin
                 ? []
                 : [{ label: "Delete…", icon: Trash, danger: true, onSelect: () => actions.onDelete(env.id), disabled: !connected }]),
@@ -246,6 +258,8 @@ type ProjectsPanelProps = {
   onSetPinned: (sessionId: string, pinned: boolean) => void;
   /** Archives a session (`true`) or resumes an archived one. */
   onSetArchived: (sessionId: string, archived: boolean) => void;
+  /** Asks to move a session: to the project given, or to one the user then chooses; no move items without it. */
+  onMove?: (sessionId: string, project: string | null) => void;
   /** Asks to delete a session for good (the app confirms first); no Delete item without it. */
   onDelete?: (sessionId: string) => void;
   /** Renames a session; an empty title lets it be titled automatically again. */
@@ -277,6 +291,7 @@ export function ProjectsPanel({
   onSelect,
   onSetPinned,
   onSetArchived,
+  onMove,
   onDelete,
   onRename,
   onExport,
@@ -308,7 +323,22 @@ export function ProjectsPanel({
     (a, b) => (b.summary.archived_at ?? 0) - (a.summary.archived_at ?? 0),
   );
 
-  const actions: SessionRowActions = { onSelect, onSetPinned, onSetArchived, onDelete, onRename, onExport };
+  const actions: SessionRowActions = {
+    onSelect,
+    onSetPinned,
+    onSetArchived,
+    onMove: onMove && connected ? (id) => onMove(id, null) : undefined,
+    onDelete,
+    onRename,
+    onExport,
+  };
+  const open = sessions.find((session) => session.summary.session_id === selected);
+  /** The project row's move item: the open session, when it can come here. */
+  const moveHere = (project: string) =>
+    onMove && {
+      why: whyNotHere(open ? { summary: open.summary, project: projectOf(open, environments) } : null, project),
+      onSelect: () => open && onMove(open.summary.session_id, project),
+    };
   /** The title of the session a branch came from, for a row's hover text. */
   const titleOf = (sessionId: string): string | null => {
     const source = sessions.find((s) => s.summary.session_id === sessionId);
@@ -349,6 +379,7 @@ export function ProjectsPanel({
               onOpenChange={(open) => onProjectOpen(project.key, open)}
               onSelect={onSelectEnvironment}
               actions={environmentActions}
+              moveHere={moveHere(project.key)}
             >
               {nestBranches(project.sessions).map(row)}
             </ProjectRow>

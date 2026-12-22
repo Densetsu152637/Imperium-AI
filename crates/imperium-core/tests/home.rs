@@ -276,6 +276,15 @@ async fn home_sessions_have_no_project_paths_and_start_no_persistent_agent() {
     );
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 async fn run_turn(
     session: &Arc<imperium_engine::Session>,
     answer: PermissionDecision,
@@ -295,7 +304,7 @@ async fn run_turn(
         } = &event
         {
             asked.push(tool.clone());
-            session.respond(*request_id, answer).unwrap();
+            session.respond(*request_id, going_on(&answer)).unwrap();
         }
         let done = matches!(
             event,

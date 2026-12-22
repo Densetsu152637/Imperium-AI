@@ -630,6 +630,7 @@ mod tests {
                 session_id: None,
                 initiative: Default::default(),
                 permissions: AgentPermissions::default(),
+                start_error: None,
             });
         let shown = describe(&remote);
         assert!(shown.contains("runtime: wsl Ubuntu") && shown.contains("agent Planner"));

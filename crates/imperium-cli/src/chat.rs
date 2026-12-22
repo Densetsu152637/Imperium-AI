@@ -1,6 +1,6 @@
 //! `imperium chat`: an interactive session in the terminal.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
@@ -21,11 +21,12 @@ use imperium_protocol::methods::{
     SessionRewindResult, SessionSend, SessionSendParams, SessionSubscribe, SessionSubscribeParams,
     SessionSuggestionRespond, SuggestionRespondParams,
 };
+use imperium_protocol::permissions::PermissionRule;
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, AgentSummary, Attachment, ContextCategory, ExtensionKind,
-    KnowledgeCard, KnowledgeStatus, LocalWaitReason, PauseCause, PermissionDecision, Question,
-    QuestionOutcome, QueuedMessage, ROOT_AGENT, SESSION_EVENT, SendMode, SessionEvent,
-    SessionEventParams, StepStatus, TokenCountMethod,
+    KnowledgeCard, KnowledgeStatus, LocalWaitReason, PauseCause, PermissionDecision,
+    PermissionOption, Question, QuestionOutcome, QueuedMessage, ROOT_AGENT, SESSION_EVENT,
+    SendMode, SessionEvent, SessionEventParams, StepStatus, TokenCountMethod,
 };
 use tokio::sync::mpsc;
 
@@ -110,6 +111,7 @@ pub fn run(
                 permission_envelope_ref: None,
                 temporary_environment: None,
                 release_on_idle: None,
+                worktree_strict: None,
             })
             .await?;
         let mut session_id = session.session_id.clone();
@@ -240,9 +242,10 @@ enum Asking {
     Permission {
         request_id: u64,
         summary: String,
-        /// Whether the request is for `run_command`, whose "always" covers that exact command
-        /// line only.
-        command: bool,
+        /// The answers the daemon offers; empty from one that predates them.
+        options: Vec<PermissionOption>,
+        /// The rules "always" saves.
+        rules: Vec<PermissionRule>,
     },
     /// An `ask_user` batch, answered one question per line.
     Questions {
@@ -263,6 +266,21 @@ enum Flow {
     Switch(String),
 }
 
+/// The line for a started tool call; a call a program made indents under the program's own.
+fn started_line(tag: &str, summary: &str, nested: bool) -> String {
+    let indent = " ".repeat(if nested { 4 } else { 0 });
+    format!("{indent}{tag}· {summary}")
+}
+
+/// The line for a failed tool call: the first line of its reason, indented as its start was.
+fn failed_line(tag: &str, output: &str, nested: bool) -> String {
+    let indent = " ".repeat(if nested { 6 } else { 2 });
+    format!(
+        "{indent}{tag}✗ {}",
+        output.lines().next().unwrap_or_default()
+    )
+}
+
 /// The terminal side of a chat: whether a turn runs, the permission questions waiting for an
 /// answer, and the root agent's latest context breakdown.
 #[derive(Default)]
@@ -272,6 +290,8 @@ struct Chat {
     show_thinking: bool,
     /// A `thinking…` line is open: its text (`--show-thinking`) or its summary is still to come.
     thinking_open: bool,
+    /// Ids of the calls a `run_script` program made, so their results indent under it.
+    program_calls: HashSet<String>,
     /// Standard output is a terminal, so a line can be finished in place.
     tty: bool,
     busy: bool,
@@ -291,14 +311,15 @@ impl Chat {
     fn prompt(&self) {
         match self.asking.front() {
             Some(Asking::Permission {
-                summary, command, ..
+                summary,
+                options,
+                rules,
+                ..
             }) => {
-                let always = if *command {
-                    "[a]lways this exact command this session"
-                } else {
-                    "[a]lways this session"
-                };
-                print!("\nAllow: {summary}? [y]es / {always} / [n]o: ");
+                print!(
+                    "\nAllow: {summary}? {}: ",
+                    permission_choices(options, rules)
+                );
             }
             Some(Asking::Questions {
                 tag,
@@ -335,14 +356,20 @@ impl Chat {
         line: String,
     ) -> anyhow::Result<Flow> {
         match self.asking.front_mut() {
-            Some(Asking::Permission { request_id, .. }) => {
+            Some(Asking::Permission {
+                request_id,
+                options,
+                rules,
+                ..
+            }) => {
                 let request_id = *request_id;
+                let decision = permission_answer(&line, options, rules);
                 self.asking.pop_front();
                 client
                     .call::<SessionRespond>(SessionRespondParams {
                         session_id: session_id.to_string(),
                         request_id,
-                        decision: permission_answer(&line),
+                        decision,
                         caller_key: None,
                     })
                     .await?;
@@ -904,6 +931,21 @@ impl Chat {
         Ok(())
     }
 
+    /// The line for a started call; a call a program made is remembered, so its failure indents too.
+    fn started(&mut self, tag: &str, call_id: String, summary: &str, nested: bool) -> String {
+        if nested {
+            self.program_calls.insert(call_id);
+        }
+        started_line(tag, summary, nested)
+    }
+
+    /// The line for a finished call: only a failure prints. A finish with no start is not known to
+    /// be a program's (the event carries no parent), so it prints at the top level.
+    fn finished(&mut self, tag: &str, call_id: &str, ok: bool, output: &str) -> Option<String> {
+        let nested = self.program_calls.remove(call_id);
+        (!ok).then(|| failed_line(tag, output, nested))
+    }
+
     /// Prints one event. Subagent lines are prefixed with their task id.
     fn on_event(&mut self, AgentEvent { agent_id, event }: AgentEvent) {
         let root = agent_id == ROOT_AGENT;
@@ -967,17 +1009,27 @@ impl Chat {
                 }
             }
             SessionEvent::ThinkingDelta { .. } | SessionEvent::ThinkingFinished { .. } => {}
-            SessionEvent::ToolStarted { summary, .. } => println!("\n{tag}· {summary}"),
+            SessionEvent::ToolStarted {
+                call_id,
+                summary,
+                parent_call_id,
+                ..
+            } => println!(
+                "\n{}",
+                self.started(&tag, call_id, &summary, parent_call_id.is_some())
+            ),
             SessionEvent::PermissionRequested {
                 request_id,
                 summary,
-                tool,
+                options,
+                suggested_rules,
                 ..
             } => {
                 self.asking.push_back(Asking::Permission {
                     request_id,
                     summary: format!("{tag}{summary}"),
-                    command: tool == "run_command",
+                    options,
+                    rules: suggested_rules,
                 });
                 if self.asking.len() == 1 {
                     self.prompt();
@@ -1027,9 +1079,14 @@ impl Chat {
                     self.prompt();
                 }
             }
-            SessionEvent::ToolFinished { ok, output, .. } => {
-                if !ok {
-                    println!("  {tag}✗ {}", output.lines().next().unwrap_or_default());
+            SessionEvent::ToolFinished {
+                call_id,
+                ok,
+                output,
+                ..
+            } => {
+                if let Some(line) = self.finished(&tag, &call_id, ok, &output) {
+                    println!("{line}");
                 }
             }
             SessionEvent::PlanUpdated { plan } => {
@@ -2115,11 +2172,70 @@ fn dim(text: &str) -> String {
     }
 }
 
-/// The decision a typed answer to a permission question gives.
-fn permission_answer(answer: &str) -> PermissionDecision {
-    match answer.trim().to_ascii_lowercase().as_str() {
+/// The answers a permission question takes, as its prompt lists them. A daemon that predates
+/// `options` offers what it always took.
+fn permission_choices(options: &[PermissionOption], rules: &[PermissionRule]) -> String {
+    if options.is_empty() {
+        return "[y]es / [a]lways this session / [n]o".into();
+    }
+    let mut choices = vec!["[y]es".to_string()];
+    for option in options {
+        match option {
+            PermissionOption::AllowAlways => choices.push(format!(
+                "[a]lways allow {}",
+                rules.iter().map(rule_name).collect::<Vec<_>>().join(", ")
+            )),
+            PermissionOption::AllowForSession => choices.push("for this [s]ession".into()),
+            PermissionOption::AllowAndSwitchMode => {
+                choices.push("yes, and switch to auto [m]ode".into());
+            }
+            PermissionOption::DenyWithComment => {
+                choices.push("or say what to do instead".into());
+            }
+            PermissionOption::Deny => choices.push("[n]o".into()),
+            PermissionOption::Allow => {}
+        }
+    }
+    choices.join(" / ")
+}
+
+/// What a rule covers, in a prompt: its pattern, or the tool when it has none.
+fn rule_name(rule: &PermissionRule) -> &str {
+    if rule.pattern.is_empty() {
+        &rule.tool
+    } else {
+        &rule.pattern
+    }
+}
+
+/// The decision a typed answer to a permission question gives, among the `options` offered (none
+/// from a daemon that predates them). Anything that is not one of the answers denies: with the
+/// text as the comment where a comment is offered, else as a bare No.
+fn permission_answer(
+    answer: &str,
+    options: &[PermissionOption],
+    rules: &[PermissionRule],
+) -> PermissionDecision {
+    let offered = |option| options.contains(&option);
+    let answer = answer.trim();
+    match answer.to_ascii_lowercase().as_str() {
         "y" | "yes" => PermissionDecision::Allow,
-        "a" | "always" => PermissionDecision::AllowForSession,
+        "a" | "always" if offered(PermissionOption::AllowAlways) => {
+            PermissionDecision::AllowAlways {
+                rules: rules.to_vec(),
+            }
+        }
+        "a" | "always" if options.is_empty() => PermissionDecision::AllowForSession,
+        "s" | "session" if offered(PermissionOption::AllowForSession) => {
+            PermissionDecision::AllowForSession
+        }
+        "m" | "mode" if offered(PermissionOption::AllowAndSwitchMode) => {
+            PermissionDecision::AllowAndSwitchMode
+        }
+        "" | "n" | "no" | "a" | "always" | "s" | "session" | "m" | "mode" => {
+            PermissionDecision::Deny
+        }
+        _ if offered(PermissionOption::DenyWithComment) => PermissionDecision::deny_with(answer),
         _ => PermissionDecision::Deny,
     }
 }
@@ -2170,6 +2286,50 @@ mod tests {
         assert_eq!(isolation_warning(&created(None)), None);
     }
     use imperium_protocol::methods::{ReviewFile, ReviewHunk};
+
+    #[test]
+    fn a_programs_calls_indent_under_its_own() {
+        assert_eq!(started_line("", "run_script", false), "· run_script");
+        assert_eq!(
+            started_line("[t1] ", "read a.txt", true),
+            "    [t1] · read a.txt"
+        );
+        assert_eq!(
+            failed_line("", "no such file\nmore", false),
+            "  ✗ no such file"
+        );
+        assert_eq!(
+            failed_line("", "no such file\nmore", true),
+            format!("{}✗ no such file", " ".repeat(6))
+        );
+    }
+
+    #[test]
+    fn a_failed_call_of_a_program_indents_through_the_event_path() {
+        let mut chat = Chat::default();
+        assert_eq!(
+            chat.started("", "c1".into(), "run a program", false),
+            "· run a program"
+        );
+        assert_eq!(
+            chat.started("", "c1:1".into(), "read a.txt", true),
+            "    · read a.txt"
+        );
+        assert_eq!(chat.finished("", "c1:1", true, "ok"), None);
+        assert_eq!(
+            chat.started("", "c1:2".into(), "grep x", true),
+            "    · grep x"
+        );
+        assert_eq!(
+            chat.finished("", "c1:2", false, "no match"),
+            Some(format!("{}✗ no match", " ".repeat(6)))
+        );
+        assert_eq!(
+            chat.finished("", "c1", false, "boom"),
+            Some("  ✗ boom".to_string())
+        );
+        assert!(chat.program_calls.is_empty());
+    }
 
     #[test]
     fn residency_moves_print_what_moved_and_why() {
@@ -2625,11 +2785,63 @@ mod tests {
             describe_queue(&queue),
             "  q1: then add tests\n  q2 (steering): use tabs\n"
         );
+    }
+
+    #[test]
+    fn a_typed_answer_gives_only_a_decision_the_request_offers() {
+        use PermissionOption::{
+            Allow, AllowAlways, AllowAndSwitchMode, AllowForSession, Deny, DenyWithComment,
+        };
+        let rules = [PermissionRule {
+            tool: "run_command".into(),
+            pattern: "cargo test".into(),
+            action: imperium_protocol::permissions::RuleAction::Allow,
+        }];
+        let all = [
+            Allow,
+            AllowAlways,
+            AllowForSession,
+            AllowAndSwitchMode,
+            Deny,
+            DenyWithComment,
+        ];
+        let answer = |text: &str| permission_answer(text, &all, &rules);
+        assert_eq!(answer("y"), PermissionDecision::Allow);
         assert_eq!(
-            permission_answer(" A "),
+            answer(" A "),
+            PermissionDecision::AllowAlways {
+                rules: rules.to_vec()
+            }
+        );
+        assert_eq!(answer("s"), PermissionDecision::AllowForSession);
+        assert_eq!(answer("m"), PermissionDecision::AllowAndSwitchMode);
+        assert_eq!(answer(""), PermissionDecision::Deny);
+        assert_eq!(answer("No"), PermissionDecision::Deny);
+        assert_eq!(
+            answer("Use pnpm"),
+            PermissionDecision::DenyWithComment {
+                comment: "Use pnpm".into()
+            }
+        );
+        assert!(permission_choices(&all, &rules).contains("[a]lways allow cargo test"));
+
+        // Asked one time only: this call or no.
+        let once = [Allow, Deny];
+        for text in ["a", "s", "m", "n", "why?"] {
+            assert_eq!(
+                permission_answer(text, &once, &[]),
+                PermissionDecision::Deny,
+                "{text}"
+            );
+        }
+        assert_eq!(permission_choices(&once, &[]), "[y]es / [n]o");
+
+        // An older daemon offers no list and takes what it always did.
+        assert_eq!(
+            permission_answer("a", &[], &[]),
             PermissionDecision::AllowForSession
         );
-        assert_eq!(permission_answer(""), PermissionDecision::Deny);
+        assert_eq!(permission_answer("", &[], &[]), PermissionDecision::Deny);
     }
 
     #[test]

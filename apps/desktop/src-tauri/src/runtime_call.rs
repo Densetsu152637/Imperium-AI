@@ -33,6 +33,7 @@
 //!   `session.compare`, `session.merge`, `session.queue`), confirming a commit or a pull request the rules do not
 //!   already allow (`session.review_commit`, `session.review_pull_request` with `confirmed`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
+//! - moving a session to another project (`session.move`), whose folders and rules it then has;
 //! - the file pane's reads of session roots (`files.roots`, `files.read`; first use: the project
 //!   layout file), which the daemon answers only to the user's own process;
 //! - the model dialog's other saved model settings (its Local models page included)
@@ -63,7 +64,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 76] = [
+const METHODS: [&str; 77] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -102,6 +103,7 @@ const METHODS: [&str; 76] = [
     "session.agent_ask",
     "session.compare",
     "session.merge",
+    "session.move",
     "session.queue",
     "session.review_commit",
     "session.review_pull_request",
@@ -505,6 +507,7 @@ mod tests {
             "environments.agent_update",
             "session.compare",
             "session.merge",
+            "session.move",
             "session.queue",
             "session.review_commit",
             "session.review_pull_request",

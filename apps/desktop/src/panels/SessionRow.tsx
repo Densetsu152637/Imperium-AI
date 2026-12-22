@@ -4,7 +4,7 @@
 // offers is worked out by the pure helpers below; the panel (NavigationPanels.tsx) owns which row
 // is selected or being renamed.
 
-import { Archive, ArchiveRestore, Download, Pencil, Pin, PinOff, Trash } from "lucide-react";
+import { Archive, ArchiveRestore, Download, FolderInput, Pencil, Pin, PinOff, Trash } from "lucide-react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 
 import type { EnvironmentInfo } from "@imperium/protocol";
@@ -25,6 +25,8 @@ export type SessionRowActions = {
   onSelect: (sessionId: string) => void;
   onSetPinned: (sessionId: string, pinned: boolean) => void;
   onSetArchived: (sessionId: string, archived: boolean) => void;
+  /** Asks which project to move the session to. */
+  onMove?: (sessionId: string) => void;
   onDelete?: (sessionId: string) => void;
   onRename: (sessionId: string, title: string) => void;
   onExport?: (sessionId: string, format: "markdown" | "json") => void;
@@ -73,7 +75,7 @@ const hoverText = (lines: string[]): ReactNode =>
     </span>
   ));
 
-/** The pin and archive items: an archived session can only come back; an environment's agent cannot be archived. */
+/** The pin, move and archive items: an archived session can only come back; an environment's agent stays where it is. */
 const filingItems = (session: SessionState, persistent: boolean, actions: SessionRowActions): MenuItem[] => {
   const id = session.summary.session_id;
   if (session.summary.archived) return [{ label: "Unarchive", icon: ArchiveRestore, onSelect: () => actions.onSetArchived(id, false) }];
@@ -81,6 +83,9 @@ const filingItems = (session: SessionState, persistent: boolean, actions: Sessio
     session.summary.pinned
       ? { label: "Unpin", icon: PinOff, onSelect: () => actions.onSetPinned(id, false) }
       : { label: "Pin", icon: Pin, onSelect: () => actions.onSetPinned(id, true) },
+    ...(actions.onMove
+      ? [{ label: "Move to project…", icon: FolderInput, onSelect: () => actions.onMove?.(id), disabled: persistent, reason: persistent ? "A project's agent stays" : undefined }]
+      : []),
     // An environment's agent runs while the daemon does.
     { label: "Archive", icon: Archive, onSelect: () => actions.onSetArchived(id, true), disabled: persistent },
   ];
@@ -170,6 +175,7 @@ export function SessionRow({
             <button
               className={`row-main nav-row-main session-row-main${selected ? " selected" : ""}`}
               aria-current={selected ? "true" : undefined}
+              data-session-row={id}
               onClick={() => actions.onSelect(id)}
               onDoubleClick={() => !persistent && onRenaming(true)}
             >

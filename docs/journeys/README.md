@@ -87,7 +87,7 @@ Keyboard only: every control reachable by Tab in reading order with a visible fo
 | [SES-04](sessions/SES-04-tool-approvals-and-questions.md) | Tool approvals, permission prompts and questions from the agent | developer supervising an agent that edits files and runs commands | answer every permission request deliberately (allow once, deny, always) and answer the agent's questions | Sessions and chat | partly walked | b0ff5314 (changed steps only: method C fake daemon, plain-browser mode for WT-02, Chromium 1440x900 and 560x800, light and dark; UX-REWORK/shell-1) |
 | [SES-05](sessions/SES-05-permission-mode-plan-mode-effort-model-switch.md) | Plan mode, permission modes, reasoning effort and switching model mid-session | developer who wants to plan first | use the footer controls to move between plan-only, ask, accept-edits, auto and full access, change reasoning effort, and hot-swap the model | Sessions and chat | written, not walked | - |
 | [SES-06](sessions/SES-06-stop-resume-and-usage-limits.md) | Stop, resume and when usage runs out | user who needs to interrupt a long turn | stop a running session, resume it (button and shortcut), survive an app/daemon restart, and set what happens when usage runs out | Sessions and chat | written, not walked | - |
-| [SES-07](sessions/SES-07-history-search-archive-pin-export.md) | Session history: list, sort, rename, pin, archive, search, export, delete | user with dozens of sessions across environments who needs to find | find an old session by what was said, organise the list, archive and restore, export a transcript, and delete one for good | Sessions and chat | written, not walked | - |
+| [SES-07](sessions/SES-07-history-search-archive-pin-export.md) | Session history: list, sort, rename, pin, move, archive, search, export, delete | user with dozens of sessions across environments who needs to find | find an old session by what was said, organise the list, move a session to another project, archive and restore, export a transcript, and delete one for good | Sessions and chat | written, not walked | - |
 | [SES-08](sessions/SES-08-branch-compare-merge.md) | Branch from a message, compare models side by side, and merge a branch back | developer trying two models or two approaches on the same prompt | branch a session from a past message, run the same message on several models, pick the winner, and merge its files back | Sessions and chat | written, not walked | - |
 | [SES-09](sessions/SES-09-review-checkpoints-commit-and-pull-request.md) | Review changes, rewind to a checkpoint, commit, and manage the pull request | developer reviewing what an agent changed before keeping it | read each diff, accept or reject hunks and files, rewind if needed, commit, open or bind a pull request, and enable auto-fix or auto-merge | Sessions and chat | written, not walked | - |
 | [SES-10](sessions/SES-10-subagents-context-and-outputs.md) | Subagents, the context drawer and knowledge agents | power user watching delegation and context use | follow subagents, open one, read the context window breakdown and totals, and keep a finished subagent as a knowledge agent | Sessions and chat | written, not walked | - |
@@ -127,9 +127,9 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ## Coverage
 
-### Daemon settings (registry): 243 keys, each mapped to one journey
+### Daemon settings (registry): 246 keys, each mapped to one journey
 
-Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
+Per journey: EXT-01: 5, POL-02: 9, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 18, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
 | Daemon setting key | Settings pane | Journey |
 | --- | --- | --- |
@@ -323,6 +323,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `voice.local.extra_args` | Media and voice | SET-11 |
 | `phone.bind` | Phone | REM-02 |
 | `phone.allow_lan` | Phone | REM-02 |
+| `phone.public_url` | Phone | REM-02 |
 | `api.openai_compatible.enabled` | API | REM-03 |
 | `api.openai_compatible.port` | API | REM-03 |
 | `api.openai_compatible.bind` | API | REM-03 |
@@ -362,6 +363,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `harness.parallel_reads` | Agents | SET-02 |
 | `harness.clear_after_turns` | Agents | SET-02 |
 | `ratio.enabled` | Agents | SET-02 |
+| `harness.code_mode` | Agents | SET-02 |
 | `harness.select` | Agents | SET-02 |
 | `sessions.auto_archive_after_days` | Sessions | SET-15 |
 | `sessions.auto_archive_on_pr_close` | Sessions | SET-15 |
@@ -375,6 +377,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `attachments.describe_max_chars` | Sessions | SET-15 |
 | `terminal.enabled` | Sessions | SET-15 |
 | `terminal.shell` | Sessions | SET-15 |
+| `files.write_enabled` | Sessions | SET-15 |
 | `sessions.attachment_max_mib` | Sessions | SET-15 |
 
 ### App settings: 40 keys

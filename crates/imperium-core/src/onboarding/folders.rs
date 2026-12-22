@@ -90,6 +90,9 @@ pub(crate) fn apply_saved(
     let mut next = (*state.settings()).clone();
     apply(&mut next, &fresh);
     state.replace_settings(next);
+    drop(_saving);
+    // The change may be what a persistent agent that did not start was waiting for.
+    state.retry_failed_environment_agents();
     Ok(())
 }
 

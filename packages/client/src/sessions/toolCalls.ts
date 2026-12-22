@@ -43,15 +43,39 @@ export function clipText(text: string, chars: number = CLIP_CHARS, lines: number
   return end < text.length ? text.slice(0, end) : null;
 }
 
-/** One transcript item: an entry shown as itself, or a run of two or more consecutive tool calls
- * shown as one summary line. `index` is where the item's (first) entry sits in the source list. */
+/** The tool whose calls carry a program: its own call opens the program card, and the calls the
+ * program made (`parentCallId` set) nest under it. */
+export const PROGRAM_TOOL = "run_script";
+
+/** One transcript item: an entry shown as itself, a run of two or more consecutive tool calls
+ * shown as one summary line, or a `run_script` call with the calls its program made. `index` is
+ * where the item's (first) entry sits in the source list; a program's `inner` lists where its
+ * calls sit. */
 export type ToolRunItem<E> =
   | { kind: "entry"; entry: E; index: number }
-  | { kind: "tools"; calls: ToolEntry[]; index: number };
+  | { kind: "tools"; calls: ToolEntry[]; index: number }
+  | { kind: "program"; program: ToolEntry; calls: ToolEntry[]; index: number; inner: number[] };
 
 /** Folds each run of two or more consecutive tool calls (no other entry between them) into one
- * item; a lone call and every other entry stay as they are. */
+ * item; a lone call and every other entry stay as they are. A `run_script` call is its own item
+ * and takes the calls its program made, wherever they sit after it; a call whose program is not
+ * in the list (history cut short) stays an ordinary call. */
 export function groupToolRuns<E extends { kind: string }>(entries: readonly E[]): ToolRunItem<E>[] {
+  const asTool = (entry: E): ToolEntry | null => (entry.kind === "tool" ? (entry as unknown as ToolEntry) : null);
+  const programs = new Set<string>();
+  for (const entry of entries) {
+    const tool = asTool(entry);
+    if (tool && tool.tool === PROGRAM_TOOL) programs.add(tool.callId);
+  }
+  const inner = new Map<string, { calls: ToolEntry[]; at: number[] }>();
+  entries.forEach((entry, index) => {
+    const tool = asTool(entry);
+    if (!tool?.parentCallId || !programs.has(tool.parentCallId)) return;
+    const own = inner.get(tool.parentCallId) ?? { calls: [], at: [] };
+    own.calls.push(tool);
+    own.at.push(index);
+    inner.set(tool.parentCallId, own);
+  });
   const items: ToolRunItem<E>[] = [];
   let start = 0;
   let calls: E[] = [];
@@ -61,7 +85,13 @@ export function groupToolRuns<E extends { kind: string }>(entries: readonly E[])
     calls = [];
   };
   entries.forEach((entry, index) => {
-    if (entry.kind === "tool") {
+    const tool = asTool(entry);
+    if (tool?.parentCallId && programs.has(tool.parentCallId)) return;
+    if (tool && tool.tool === PROGRAM_TOOL) {
+      flush();
+      const own = inner.get(tool.callId);
+      items.push({ kind: "program", program: tool, calls: own?.calls ?? [], index, inner: own?.at ?? [] });
+    } else if (tool) {
       if (calls.length === 0) start = index;
       calls.push(entry);
     } else {
@@ -75,6 +105,9 @@ export function groupToolRuns<E extends { kind: string }>(entries: readonly E[])
 
 /** The position of the item that shows source entry `entryIndex`, or `null` when none does. */
 export function itemForEntry(items: readonly ToolRunItem<unknown>[], entryIndex: number): number | null {
+  // A program's calls can sit after other entries (an approval it waits on), so look them up first.
+  const program = items.findIndex((item) => item.kind === "program" && item.inner.includes(entryIndex));
+  if (program >= 0) return program;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.index > entryIndex) continue;
@@ -82,6 +115,33 @@ export function itemForEntry(items: readonly ToolRunItem<unknown>[], entryIndex:
     return entryIndex <= last ? i : null;
   }
   return null;
+}
+
+/** The program a `run_script` call carries, from its JSON arguments (shown truncated, so text that
+ * does not parse is returned as is). */
+export function programCode(raw: string): string {
+  const text = raw.trim();
+  if (!text) return "";
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value && typeof value === "object" && "code" in value && typeof value.code === "string") return value.code;
+  } catch {
+    // Cut short for display: the text up to the cut is the best there is.
+  }
+  return text;
+}
+
+const SUMMARY_LINE = /^\((?:no tool calls|\d+ tool calls?: .*)\)$/;
+
+/** A program's result split into what it printed (and how it failed) and the closing summary line of
+ * its tool calls, `(12 tool calls: read_file ×10, grep ×2)`; the summary is empty when the result
+ * has none (older history, or cut for display). */
+export function splitProgramOutput(output: string): { printed: string; summary: string } {
+  const text = output.trimEnd();
+  const cut = text.lastIndexOf("\n");
+  const last = text.slice(cut + 1);
+  if (!SUMMARY_LINE.test(last)) return { printed: text, summary: "" };
+  return { printed: cut < 0 ? "" : text.slice(0, cut), summary: last };
 }
 
 type ToolKind = { verb: string; one: string; many: string };

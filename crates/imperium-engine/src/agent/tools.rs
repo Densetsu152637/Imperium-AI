@@ -2,17 +2,53 @@ use super::*;
 use crate::session::Reply;
 
 /// How a request for approval ended without the call being allowed, or that it was allowed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Approval {
     Allowed,
-    /// A person declined.
-    Declined,
+    /// A person declined, with the comment they left for the agent, if any.
+    Declined(Option<String>),
     /// No person answered: a program's time for approvals ran out, or the session stopped or lost
     /// its clients.
     TimedOut,
 }
 use ::ratio::host::DeniedBy;
+use imperium_policy::permissions::session_allowance;
 use imperium_policy::scope::{ScopeRefusal, ScopeVerdict, decide_scope};
+use imperium_protocol::session::PermissionOption;
+
+/// Longest comment on a denial the agent is given.
+const DENIAL_COMMENT_CHARS: usize = 4_000;
+
+/// The answers a request offers. One asked one time only (`one_time`) offers this call or no,
+/// nothing else; any other also takes a comment on the no, and what applies of: the rules it could
+/// save (`rules`), an allowance for the session (`session`) and the switch to auto mode (`switch`).
+fn approval_options(
+    one_time: bool,
+    rules: bool,
+    session: bool,
+    switch: bool,
+) -> Vec<PermissionOption> {
+    let offered = |on: bool, option| (on && !one_time).then_some(option);
+    [
+        Some(PermissionOption::Allow),
+        offered(rules, PermissionOption::AllowAlways),
+        offered(session, PermissionOption::AllowForSession),
+        offered(switch, PermissionOption::AllowAndSwitchMode),
+        Some(PermissionOption::Deny),
+        offered(true, PermissionOption::DenyWithComment),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// What a permission request offers beside the question itself.
+#[derive(Clone)]
+struct Offer {
+    options: Vec<PermissionOption>,
+    rules: Vec<imperium_protocol::permissions::PermissionRule>,
+    user_only: bool,
+}
 
 impl Agent {
     /// Who this agent is for the permission floor: the root agent, or a subagent, whose `git
@@ -683,10 +719,32 @@ impl Agent {
     }
 
     /// Asks the user to approve a call to `tool`, unless they allowed it for the session (and
-    /// the session is not in ask-every-time mode).
-    pub(super) async fn approve(&self, tool: &str, summary: &str) -> bool {
+    /// the session is not in ask-every-time mode). `declined` is what the agent is told when it
+    /// was not approved, followed by the user's comment, if they left one.
+    pub(super) async fn approve(
+        &self,
+        tool: &str,
+        summary: &str,
+        declined: &str,
+    ) -> Result<(), String> {
         let sticky = self.workspace.permissions().mode() != PermissionMode::Ask;
-        self.approve_with(tool, summary, None, sticky, false).await
+        let approval = self
+            .approve_decided(
+                tool,
+                &Target::Other,
+                summary,
+                Vec::new(),
+                sticky,
+                false,
+                false,
+            )
+            .await;
+        let text = match approval {
+            Approval::Allowed => return Ok(()),
+            Approval::Declined(comment) => with_comment(declined, comment.as_deref()),
+            Approval::TimedOut => declined.to_owned(),
+        };
+        Err(self.denied(DeniedBy::User, text))
     }
 
     /// Like [`Agent::approve`], offering `suggested` as the rule "always allow" would add. With
@@ -702,16 +760,37 @@ impl Agent {
         sticky: bool,
         floored: bool,
     ) -> bool {
-        self.approve_full(
+        self.approve_decided(
             tool,
             &Target::Other,
             summary,
-            suggested,
+            suggested.into_iter().collect(),
             sticky,
             floored,
             false,
         )
         .await
+            == Approval::Allowed
+    }
+
+    /// Whether the user answered one of this root agent's requests in the running turn with a bare
+    /// No: the turn ends once the calls of its step have their results. A bridged call runs between
+    /// turns, so an earlier turn's No never answers it.
+    pub(super) fn turn_declined(&self) -> bool {
+        self.declined_turn.load(Ordering::SeqCst) && !self.bridged.load(Ordering::SeqCst)
+    }
+
+    /// A bare No on the root agent's own request stops its turn. Not one on a subagent's request,
+    /// on a call an outside caller sent through the bridge (there is no turn), or in a headless
+    /// run, whose host denies everything on purpose.
+    fn note_bare_no(&self) {
+        if self.id == ROOT_AGENT
+            && self.fork.is_none()
+            && !self.shared.headless
+            && !self.bridged.load(Ordering::SeqCst)
+        {
+            self.declined_turn.store(true, Ordering::SeqCst);
+        }
     }
 
     /// A program's time for approvals ran out while request `request_id` waited: the request is
@@ -738,9 +817,7 @@ impl Agent {
         // Lost the race: the request was answered as the time ran out.
         let late = matches!(
             answer.try_recv(),
-            Ok(crate::session::Reply::Decided(
-                PermissionDecision::Allow | PermissionDecision::AllowForSession
-            ))
+            Ok(crate::session::Reply::Decided(decision)) if decision.allows()
         );
         if late {
             self.emit(SessionEvent::Notice {
@@ -753,40 +830,32 @@ impl Agent {
         }
     }
 
-    /// [`Self::approve_with`], marking the request `user_only` when the daemon's own judgement
-    /// says only the user may answer it: the floor covers the call and it installs or removes an
-    /// extension, or writes a project's extension files at the path it resolves to. `target` is
-    /// what the call is about: "Always this session" on `run_command` covers that exact command
-    /// line only, never the whole tool.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn approve_full(
-        &self,
-        tool: &str,
-        target: &Target,
-        summary: &str,
-        suggested: Option<PermissionRule>,
-        sticky: bool,
-        floored: bool,
-        user_only: bool,
-    ) -> bool {
-        self.approve_decided(tool, target, summary, suggested, sticky, floored, user_only)
-            .await
-            == Approval::Allowed
-    }
-
-    /// [`Self::approve_full`] saying why a call was not approved: a person declined it, or no
-    /// person answered (a program's time for approvals ran out).
+    /// [`Self::approve_with`], saying why a call was not approved: a person declined it, or no
+    /// person answered (a program's time for approvals ran out). `target` is what the call is
+    /// about, which decides whether the session allowance is offered and what it covers
+    /// ([`session_allowance`]); `suggested` are the rules "don't ask again" would save. The request
+    /// is marked `user_only` when the daemon's own judgement says only the user may answer it: the
+    /// floor covers the call and it installs or removes an extension, or writes a project's
+    /// extension files at the path it resolves to.
+    ///
+    /// A call that must be asked about every time (an ask rule or ask mode, the floor, a tool that
+    /// always asks, a capped turn, a bridged call, a `user_only` one) offers this call or no, and
+    /// nothing that would outlive it.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn approve_decided(
         &self,
         tool: &str,
         target: &Target,
         summary: &str,
-        suggested: Option<PermissionRule>,
+        suggested: Vec<PermissionRule>,
         sticky: bool,
         floored: bool,
         user_only: bool,
     ) -> Approval {
+        // The user said no and the turn is ending: a program still running asks nothing more.
+        if self.turn_declined() {
+            return Approval::Declined(None);
+        }
         if (!floored && self.shared.pre_approved.contains(tool))
             || (sticky && self.shared.allowed_for_session(tool, target))
         {
@@ -799,8 +868,28 @@ impl Agent {
         {
             return Approval::TimedOut;
         }
-        // An "always allow" rule would not lift the cap, so none is offered.
-        let suggested = suggested.filter(|_| !self.workspace.permissions().is_capped());
+        let bridged = self.bridged.load(Ordering::SeqCst);
+        let permissions = self.workspace.permissions();
+        let one_time = !sticky || floored || user_only || bridged || permissions.is_capped();
+        let rules: Vec<_> = suggested
+            .into_iter()
+            .filter(|_| !one_time)
+            .map(wire_rule)
+            .collect();
+        let offer = Offer {
+            options: approval_options(
+                one_time,
+                !rules.is_empty(),
+                session_allowance(tool, target).is_some(),
+                self.shared.attended
+                    && matches!(
+                        permissions.mode(),
+                        PermissionMode::Default | PermissionMode::AcceptEdits
+                    ),
+            ),
+            rules,
+            user_only,
+        };
         // A call a program made says so, after the bridge's marker when there is one.
         let summary = if self.in_program() {
             format!("{}{summary}", script::SUMMARY_PREFIX)
@@ -808,49 +897,51 @@ impl Agent {
             summary.to_string()
         };
         // A bridged call's request is marked: it is the user's to answer, not the harness's.
-        let summary = if self.bridged.load(Ordering::SeqCst) {
+        let summary = if bridged {
             format!("{}{summary}", crate::bridge::SUMMARY_PREFIX)
         } else {
             summary
         };
         let summary = summary.as_str();
-        let suggested = suggested.map(wire_rule);
         // Asked again when a stop took the request back while it waited.
         let (decision, capped_when_asked) = loop {
             let (request_id, answer) = self.shared.broker.request();
             if let Some(outcome) = self
-                .ask_once(
-                    request_id,
-                    answer,
-                    tool,
-                    summary,
-                    suggested.clone(),
-                    user_only,
-                )
+                .ask_once(request_id, answer, tool, summary, offer.clone())
                 .await
             {
                 break outcome;
             }
-            // Stopped while it waited: the call waits for the resume, asleep to the local
-            // runtime (which may swap the model out and save the slot), as a stopped agent does.
-            let _asleep = self
-                .local_models()
-                .map(|local| local.waiting(&self.model.model, &self.holder()));
-            let mut stop = self.shared.controls.stop_signal();
-            let _ = stop.wait_for(|stopped| !*stopped).await;
+            // Stopped while it waited: the call waits for the resume, as a stopped agent does.
+            self.hold_call_while_stopped().await;
         };
         match decision {
-            Reply::Decided(PermissionDecision::Allow) => Approval::Allowed,
+            // The rules of `allow_always` and the mode of `allow_and_switch_mode` are the daemon's to
+            // save, from the client's answer (`session.respond`); here both allow this call.
+            Reply::Decided(
+                PermissionDecision::Allow
+                | PermissionDecision::AllowAlways { .. }
+                | PermissionDecision::AllowAndSwitchMode,
+            ) => Approval::Allowed,
             Reply::Decided(PermissionDecision::AllowForSession) => {
+                // Remembered only where it was offered: an older client may send it for any call.
                 // An approval made in a capped turn covers this call only: remembered, it
                 // would outlive the cap and let the tool run unasked in later turns.
-                if !(capped_when_asked || self.workspace.permissions().is_capped()) {
+                if offer.options.contains(&PermissionOption::AllowForSession)
+                    && !(capped_when_asked || self.workspace.permissions().is_capped())
+                {
                     self.shared.allow_for_session(tool, target);
                 }
                 Approval::Allowed
             }
             Reply::Unanswered => Approval::TimedOut,
-            Reply::Decided(PermissionDecision::Deny) => Approval::Declined,
+            Reply::Decided(PermissionDecision::Deny) => {
+                self.note_bare_no();
+                Approval::Declined(None)
+            }
+            Reply::Decided(PermissionDecision::DenyWithComment { comment }) => {
+                Approval::Declined(Some(truncate(comment.trim(), DENIAL_COMMENT_CHARS)))
+            }
         }
     }
 
@@ -864,14 +955,24 @@ impl Agent {
         answer: tokio::sync::oneshot::Receiver<Reply>,
         tool: &str,
         summary: &str,
-        suggested: Option<imperium_protocol::permissions::PermissionRule>,
-        user_only: bool,
+        offer: Offer,
     ) -> Option<(Reply, bool)> {
+        let Offer {
+            options,
+            rules,
+            user_only,
+        } = offer;
         self.emit(SessionEvent::PermissionRequested {
             request_id,
             tool: tool.to_string(),
             summary: summary.to_string(),
-            suggested_rule: suggested,
+            // For clients that know one rule only: never a part of what several would cover.
+            suggested_rule: match rules.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            },
+            options,
+            suggested_rules: rules,
             user_only: user_only.then_some(true),
         });
         // A harness call withdrawn while it waits (cancelled, or past its deadline or bound)
@@ -1036,8 +1137,9 @@ impl Agent {
                         rule_tool,
                         &target,
                         &gate.question(&summary),
-                        suggest(rule_tool, &target)
-                            .filter(|_| !(floored && check.command.is_none())),
+                        self.workspace
+                            .permissions()
+                            .suggest_rules(rule_tool, &target),
                         sticky,
                         floored,
                         // Installing or removing an extension is the user's call alone, and
@@ -1050,7 +1152,7 @@ impl Agent {
                     .await
                 && approval != Approval::Allowed
             {
-                return self.denied_approval(call, name, approval);
+                return self.denied_approval(call, name, &approval);
             }
         }
         let Some(started) = self.tool_started(call, name, summary) else {
@@ -1118,13 +1220,17 @@ impl Agent {
     }
 
     /// Announces a tool call that is about to run; returns when it started. `None` when the
-    /// harness call it runs for was withdrawn (cancelled while it waited): it must not run.
+    /// harness call it runs for was withdrawn (cancelled while it waited), or the session was
+    /// stopped since the call was judged or approved: it must not run.
     pub(super) fn tool_started(
         &self,
         call: &ToolCall,
         tool: &str,
         summary: String,
     ) -> Option<Instant> {
+        if self.shared.controls.is_stopped() {
+            return None;
+        }
         if let Some(gate) = lock(&self.dispatch_gate).as_ref()
             && !gate.start()
         {
@@ -1227,6 +1333,28 @@ impl Agent {
         if call.turn_appended {
             self.note_turn_appended();
         }
+        // Arguments no repair could read, or a command or path with a control character: nothing
+        // runs, and the model is told before the frame's scope may ask anybody. The loop watch
+        // still counts the call, so a model that keeps sending it is stopped.
+        let refusal = if call_repair::unreadable(&call.arguments) {
+            Some(call_repair::unreadable_error(&name))
+        } else {
+            self.control_text_refusal(&tool_call)
+        };
+        if let Some(text) = refusal {
+            let text = self.tool_finished(&tool_call, &name, false, text, None);
+            let effective = effective_call(&tool_call);
+            watch.record(
+                &effective.function.name,
+                &effective.function.arguments,
+                &text,
+            );
+            let _ = reply.send(crate::ratio::Dispatched {
+                text,
+                outcome: crate::ratio::CallOutcome::Failed,
+            });
+            return;
+        }
         let verdict = self.scope_verdict(&call);
         *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
         // A subagent this call starts is never wider than the frame it was made in.
@@ -1253,13 +1381,21 @@ impl Agent {
                 // The frame is stricter than the session (its own mode or an ask rule): asked
                 // here, every time, before the session's own checks.
                 let question = format!("{name} (the harness's frame asks before it runs)");
-                let asked = tokio::select! {
+                let approval = tokio::select! {
                     biased;
-                    () = reply.closed() => false,
-                    approved = self.approve_with(&name, &question, None, false, false) => approved,
+                    () = reply.closed() => Approval::Declined(None),
+                    approval = self.approve_decided(
+                        &name,
+                        &Target::Other,
+                        &question,
+                        Vec::new(),
+                        false,
+                        false,
+                        false,
+                    ) => approval,
                 };
-                (!asked).then(|| {
-                    let text = self.denial_text(Approval::Declined).to_owned();
+                (approval != Approval::Allowed).then(|| {
+                    let text = self.denial_text(&approval);
                     denied(
                         DeniedBy::User,
                         self.tool_finished(&tool_call, &name, false, text, None),
@@ -1294,8 +1430,16 @@ impl Agent {
         *lock(&self.dispatch_gate) = None;
         self.dispatch_scope = None;
         self.dispatch_ledger = None;
-        if let Some(done) = done {
+        if let Some(mut done) = done {
             let effective = effective_call(&tool_call);
+            // As in the native loop: with loading on, other tools are reached through
+            // `call_tool`, so there are no names to point at.
+            let close: &[String] = if self.reactive() { &[] } else { &call.offered };
+            if let Some(hinted) =
+                call_repair::with_close_names(&done.text, &effective.function.name, close)
+            {
+                done.text = hinted;
+            }
             let (name, arguments) = (&effective.function.name, &effective.function.arguments);
             if matches!(done.outcome, crate::ratio::CallOutcome::Denied(_)) {
                 watch.record_refused(name, arguments);
@@ -1343,25 +1487,26 @@ impl Agent {
     }
 
     /// What the model is told when `approval` was not given, naming who refused: a person, the
-    /// headless host, or no one.
-    fn denial_text(&self, approval: Approval) -> &'static str {
+    /// headless host, or no one, with the comment they left.
+    fn denial_text(&self, approval: &Approval) -> String {
         match approval {
-            Approval::TimedOut => rejections::UNANSWERED,
-            _ if self.shared.headless => rejections::DENIED_HEADLESS,
-            _ => rejections::DENIED,
+            Approval::TimedOut => rejections::UNANSWERED.into(),
+            _ if self.shared.headless => rejections::DENIED_HEADLESS.into(),
+            Approval::Declined(comment) => with_comment(rejections::DENIED, comment.as_deref()),
+            Approval::Allowed => rejections::DENIED.into(),
         }
     }
 
     /// A call whose approval was not given never ran. The model is told who refused (see
     /// [`Agent::denial_text`]); only a person's own decline is a rejection for escalation (`approval_declined`), never a
     /// program's approval time running out.
-    fn denied_approval(&self, call: &ToolCall, tool: &str, approval: Approval) -> String {
-        let text = self.denied(DeniedBy::User, self.denial_text(approval).into());
+    fn denied_approval(&self, call: &ToolCall, tool: &str, approval: &Approval) -> String {
+        let text = self.denied(DeniedBy::User, self.denial_text(approval));
         self.tool_finished_as(
             call,
             tool,
             false,
-            approval == Approval::Declined,
+            matches!(approval, Approval::Declined(_)),
             text,
             None,
         )
@@ -1559,6 +1704,27 @@ impl Agent {
         None
     }
 
+    /// Why a call whose command or path holds a control character is not run, if it does: a file
+    /// tool's path, `run_command`'s command, and the command another tool would run (the
+    /// preview's server).
+    fn control_text_refusal(&self, call: &ToolCall) -> Option<String> {
+        let effective = effective_call(call);
+        let mapped = self.engine_name(&effective.function.name);
+        let name = mapped.as_deref().unwrap_or(&effective.function.name);
+        let arguments = &effective.function.arguments;
+        let command = match Invocation::parse(name, arguments) {
+            Err(error @ ToolError::ControlText(_)) => return Some(format!("error: {error}")),
+            Ok(Invocation::RunCommand { command, .. }) => command,
+            Err(ToolError::UnknownTool(_)) => {
+                let provider = self.provider_for(name)?;
+                provider.check(name, arguments).ok()?.command?
+            }
+            _ => return None,
+        };
+        let error = self.workspace.check_command_text(&command).err()?;
+        Some(format!("error: {error}"))
+    }
+
     pub(super) async fn run_tool_once(&mut self, call: &ToolCall) -> String {
         // A variant's renamed tool is the engine's again before any check looks at the name
         // (the shell lock, a fork's and a launcher's lists, the named agent's tools).
@@ -1599,6 +1765,10 @@ impl Agent {
         }
         if let Some(refusal) = self.early_refusal(name, true) {
             let refusal = self.denied(DeniedBy::Profile, refusal);
+            return self.tool_finished(call, name, false, refusal, None);
+        }
+        // Before the rules, the hooks and an approval; a hook's rewrite comes through here again.
+        if let Some(refusal) = self.control_text_refusal(call) {
             return self.tool_finished(call, name, false, refusal, None);
         }
         if name == script::RUN_SCRIPT {
@@ -1757,10 +1927,18 @@ impl Agent {
             }
             let question = format!("{summary} (in a turn woken by review comments)");
             let approval = self
-                .approve_decided(name, &Target::Other, &question, None, false, true, false)
+                .approve_decided(
+                    name,
+                    &Target::Other,
+                    &question,
+                    Vec::new(),
+                    false,
+                    true,
+                    false,
+                )
                 .await;
             if approval != Approval::Allowed {
-                return self.denied_approval(call, name, approval);
+                return self.denied_approval(call, name, &approval);
             }
         }
         let Some(started) = self.tool_started(call, name, summary.to_string()) else {
@@ -1923,7 +2101,7 @@ impl Agent {
                         tool,
                         &target,
                         &gate.question(&summary),
-                        suggest(tool, &target),
+                        self.workspace.permissions().suggest_rules(tool, &target),
                         sticky,
                         floored,
                         // The floor's own judgement, on the path as it resolves (`target`), not
@@ -1938,7 +2116,7 @@ impl Agent {
                     .await
                 && approval != Approval::Allowed
             {
-                return self.denied_approval(call, &call.function.name, approval);
+                return self.denied_approval(call, &call.function.name, &approval);
             }
         }
         if invocation.access() == Access::Execute {
@@ -1996,6 +2174,19 @@ impl Agent {
         Ok(summary)
     }
 }
+
+/// What the agent is told of a denial: `text`, and the comment that came with it. Who wrote it is
+/// not said: it may be the user, the session's creator or the daemon.
+fn with_comment(text: &str, comment: Option<&str>) -> String {
+    match comment {
+        Some(comment) => format!("{text}\nReason given: {comment}"),
+        None => text.to_owned(),
+    }
+}
+
+/// What a call reads when the user answered an earlier one of the same step with a bare No.
+pub(super) const DECLINED_BEFORE_RUNNING: &str =
+    "The user declined an earlier call and stopped the turn; this one was not run.";
 
 /// Tools the agent loop handles itself rather than `imperium-tools`.
 pub(super) enum AgentTool {

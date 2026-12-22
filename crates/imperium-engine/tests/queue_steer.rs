@@ -599,6 +599,71 @@ async fn a_resumed_session_restores_and_runs_its_queue() {
 }
 
 #[tokio::test]
+async fn a_queued_message_that_needs_a_cap_is_not_restored_after_a_restart() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&url, dir.path(), false);
+    let mut events = session.subscribe();
+    // The user stops the session just before a review wake's message arrives, so it waits.
+    session.stop();
+    let capped = imperium_engine::turn_capped_id(&session.reserve_message_id());
+    session
+        .send_as(capped.clone(), "from a wake".into())
+        .unwrap();
+    let ordinary = session
+        .send_message("from the user".into(), SendMode::Queue, None)
+        .unwrap();
+    until(
+        &mut events,
+        "root",
+        |event| matches!(event, SessionEvent::MessageQueued { id, .. } if *id == ordinary),
+    )
+    .await;
+    // While the daemon runs (and holds the cap) both wait.
+    let waiting: Vec<String> = session
+        .queue(None)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.id)
+        .collect();
+    assert_eq!(waiting, [capped, ordinary]);
+    drop((session, events));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The cap ended with the daemon: only the ordinary message is restored, and runs.
+    let resumed = start(&url, dir.path(), true);
+    let queue = resumed.queue(None).unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].text, "from the user");
+    let mut events = resumed.subscribe();
+    resumed.resume_work();
+    let seen = until(&mut events, "root", root_turn_ended).await;
+    assert_eq!(started_texts(&seen), ["from the user"]);
+    assert_eq!(root_prompts(&fake), ["from the user"]);
+    // The user is told once, and the journal's queue no longer holds the message.
+    let told = |session: &Session| {
+        session
+            .subscribe_with_history()
+            .0
+            .iter()
+            .filter(|event| {
+                matches!(&event.event,
+                    SessionEvent::Notice { message } if message.contains("review wake"))
+            })
+            .count()
+    };
+    assert_eq!(told(&resumed), 1);
+    drop((resumed, events));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let again = start(&url, dir.path(), true);
+    let mut events = again.subscribe();
+    again.send("still there".into()).unwrap();
+    until(&mut events, "root", root_turn_ended).await;
+    assert_eq!(told(&again), 1);
+}
+
+#[tokio::test]
 async fn a_queued_message_steers_in_place_and_the_rest_keep_their_order() {
     let fake = Arc::new(Fake::default());
     let url = serve(Arc::clone(&fake)).await;

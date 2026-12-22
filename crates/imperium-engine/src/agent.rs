@@ -14,7 +14,7 @@ use imperium_api::{
 use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_config::{Location, Tier};
 use imperium_models::{ChatClient, ChatRequest, StreamDelta};
-use imperium_policy::permissions::{CallKind, Decision, Judgement, Refusal, Target, suggest};
+use imperium_policy::permissions::{CallKind, Decision, Judgement, Refusal, Target};
 use imperium_policy::{SHELL_TOOLS, ToolSource};
 use imperium_protocol::patterns;
 use imperium_protocol::session::{
@@ -40,7 +40,7 @@ mod attachments;
 pub(crate) use attachments::describing_model_for;
 mod auto;
 mod background;
-mod call_repair;
+pub(crate) mod call_repair;
 mod catalog;
 mod compaction;
 mod delegation;
@@ -271,6 +271,9 @@ pub(crate) struct Agent {
     refused_by: Mutex<Option<crate::ratio::CallOutcome>>,
     /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
     budget_stopped: bool,
+    /// The user answered one of this (root) agent's requests in the running turn with a bare No,
+    /// which ends the turn (see [`Agent::turn_declined`]).
+    declined_turn: std::sync::atomic::AtomicBool,
     /// What the turn running now has cost.
     turn_cost: turn::TurnCost,
     /// Set while a call from the MCP bridge runs: this agent's permission requests then say so
@@ -559,7 +562,8 @@ impl Agent {
         }
         let (system, spans) = join_parts(parts);
         let inbox = shared.inboxes.open(&id);
-        shared.agents.register(&id, &role, &model);
+        let capped = shared.workspace.permissions().is_capped();
+        shared.agents.register(&id, &role, &model, capped);
         let mut agent = Agent {
             spans: HashMap::from([(0, spans)]),
             can_delegate,
@@ -631,6 +635,7 @@ impl Agent {
             dispatch_gate: Mutex::new(None),
             refused_by: Mutex::new(None),
             budget_stopped: false,
+            declined_turn: std::sync::atomic::AtomicBool::new(false),
             turn_cost: turn::TurnCost::default(),
             bridged: std::sync::atomic::AtomicBool::new(false),
             pending_rewrite: Mutex::new(None),

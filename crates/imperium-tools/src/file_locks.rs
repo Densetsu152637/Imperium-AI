@@ -190,6 +190,30 @@ pub fn key_of_open(file: &std::fs::File) -> io::Result<LockKey> {
     Ok(LockKey::of_path(&final_path(file)?))
 }
 
+/// The lock key of a file that does not exist, from its folder's final path and its name.
+#[must_use]
+pub fn key_of_place(place: &Path) -> LockKey {
+    LockKey::of_path(place)
+}
+
+/// Opens the very file `file` is open on again, for writing: by handle, so whatever its name now
+/// leads to is not touched. Nothing is truncated.
+///
+/// # Errors
+/// When the file is read-only, denies the user writing, or is held by a program that does not
+/// share it.
+#[cfg(windows)]
+pub fn reopen_for_write(file: &std::fs::File) -> io::Result<std::fs::File> {
+    use std::os::windows::io::AsHandle;
+    use winx::file::{AccessMode, Flags, ShareMode, reopen_file};
+    reopen_file(
+        file.as_handle(),
+        AccessMode::FILE_GENERIC_WRITE | AccessMode::FILE_READ_ATTRIBUTES,
+        ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE | ShareMode::FILE_SHARE_DELETE,
+        Flags::empty(),
+    )
+}
+
 /// A file with several names has one lock whichever name reached it (macOS' path of a handle may
 /// be any of them): its device and inode.
 fn identity_key(file: &std::fs::File) -> Option<LockKey> {
@@ -359,6 +383,15 @@ pub mod hooks {
     #[inline(always)]
     pub fn park_blocking(_point: &'static str, _path: &Path) {}
 
+    /// Whether a test made the step named `point` fail for a path containing its needle, by
+    /// installing a hook there. Such a point never parks.
+    #[cfg(not(feature = "test-hooks"))]
+    #[inline(always)]
+    #[must_use]
+    pub fn fails(_point: &'static str, _path: &Path) -> bool {
+        false
+    }
+
     #[cfg(feature = "test-hooks")]
     pub use enabled::*;
 
@@ -479,6 +512,12 @@ pub mod hooks {
             }
         }
 
+        /// Whether a hook is installed at `point` for `path`: the step it names then fails.
+        #[must_use]
+        pub fn fails(point: &'static str, path: &Path) -> bool {
+            find(point, path).is_some()
+        }
+
         /// Like [`park`] for code that is not async.
         pub fn park_blocking(point: &'static str, path: &Path) {
             let Some(state) = find(point, path) else {
@@ -519,6 +558,18 @@ mod tests {
                 key_for(&base.join("new/dir/y.txt")).unwrap()
             });
         }
+    }
+
+    /// The key of a place that does not exist is the one its file gets once it does.
+    #[test]
+    fn a_place_and_the_file_made_there_have_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let place = key_of_place(&base.join("New.txt"));
+        assert_eq!(key_for(&base.join("New.txt")).unwrap(), place);
+        std::fs::write(base.join("New.txt"), "x").unwrap();
+        let file = std::fs::File::open(base.join("New.txt")).unwrap();
+        assert_eq!(key_of_open(&file).unwrap(), place);
     }
 
     #[test]

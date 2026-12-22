@@ -115,6 +115,15 @@ fn start(
     .unwrap()
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 /// Runs one turn, answering permission requests with `decision`.
 async fn turn(session: &Session, decision: PermissionDecision) -> Vec<SessionEvent> {
     let mut events = session.subscribe();
@@ -127,7 +136,7 @@ async fn turn(session: &Session, decision: PermissionDecision) -> Vec<SessionEve
             .unwrap()
             .event;
         if let SessionEvent::PermissionRequested { request_id, .. } = &event {
-            session.respond(*request_id, decision).unwrap();
+            session.respond(*request_id, going_on(&decision)).unwrap();
         }
         let done = matches!(event, SessionEvent::TurnCompleted { .. });
         if let SessionEvent::TurnFailed { message } = &event {

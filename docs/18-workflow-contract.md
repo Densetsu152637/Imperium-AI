@@ -346,7 +346,7 @@ workflow, so it does not depend on the agent's own model.
 - **Stale entries:** a reference that does not load (a pack index or role file naming a file the
   pack no longer has) is left out of the manifest and named under "Skipped" in it, with a notice,
   so no required item points at a missing file. The bundled pack is a pinned snapshot
-  (`policy/imperium-doctrine/PINNED`), re-synced by hand with a Doctrine commit; its index can
+  (`policy/imperium-doctrine/PINNED`), [re-pinned](08-agent-policy.md#re-pinning-the-bundled-doctrine) to a Doctrine commit; its index can
   trail the current Doctrine, which is why a stale entry is skipped, not an error. A pack listed
   in `workflow.packs` (a clone of Doctrine) replaces it and is current as of that clone.
 - **Compaction:** instruction files are workflow context and are never summarised. The

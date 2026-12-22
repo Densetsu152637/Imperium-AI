@@ -287,7 +287,7 @@ Inspect configuration
 Usage: imperium config [OPTIONS] <COMMAND>
 
 Commands:
-  explain  Show a setting's effective value and which layer set it
+  explain  Show a setting's effective value and which layer set it [alias: get]
   set      Set a setting in your config file, such as `imperium config set policy.personality luxion`. Keys are those in the desktop Settings window (docs/10-configuration.md). With a daemon running the change goes through it, so settings it applies at once take effect
   unset    Remove a setting from your config file, so its default applies
   changes  List the changes agents made to the app config (model cards, installed and removed mods, plugins, and skills), newest first
@@ -1776,6 +1776,18 @@ Usage: imperium phone pair [OPTIONS]
 Options:
       --new-certificate
           Make a new key and certificate for the phone listener first (phone.allow_lan): every paired phone must pair again
+
+      --qr
+          Show a QR code for the phone app, with the address, the key and the code
+
+      --url <URL>
+          The wss:// or https:// address the phone reaches this computer at (default: phone.public_url, then the phone listener's own address)
+
+      --trust <TRUST>
+          Let the phone trust a publicly trusted certificate instead of pinning this computer's key: only for the *.ts.net address of `tailscale serve`
+
+          Possible values:
+          - system: By a publicly trusted certificate, for *.ts.net addresses only
 
       --remote <REMOTE>
           Talk to a remote daemon connected with `imperium remote connect`
@@ -4677,11 +4689,17 @@ Manage sessions (also `sessions`)
 Usage: imperium help session [COMMAND]
 
 Commands:
-  list       List running sessions (with --archived, the archived ones)
-  archive    Archive a session: it stops, keeps its history, and does not resume after a restart
-  unarchive  Resume an archived session
-  export     Export a session's transcript (messages, tool calls, subagents, files), also an archived session's: Markdown or JSON, to a file or standard output
-  delete     Stop and forget a session so it does not continue after a restart
+  prepare-envelope  Review and approve a one-use permission envelope on the local daemon
+  list              List running sessions (with --archived, the archived ones)
+  archive           Archive a session: it stops, keeps its history, and does not resume after a restart
+  unarchive         Resume an archived session
+  export            Export a session's transcript (messages, tool calls, subagents, files), also an archived session's: Markdown or JSON, to a file or standard output
+  delete            Stop and forget a session so it does not continue after a restart
+
+===== imperium help session prepare-envelope =====
+Review and approve a one-use permission envelope on the local daemon
+
+Usage: imperium help session prepare-envelope
 
 ===== imperium help session list =====
 List running sessions (with --archived, the archived ones)

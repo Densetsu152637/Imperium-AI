@@ -513,6 +513,7 @@ impl Environments {
                 session_id: None,
                 initiative: Initiative::Off,
                 permissions: AgentPermissions::default(),
+                start_error: None,
             });
             Ok(())
         })?;
@@ -1113,6 +1114,7 @@ fn default_agent(session_id: Option<String>) -> Result<EnvironmentAgent, getrand
         session_id,
         initiative: Initiative::Off,
         permissions: AgentPermissions::default(),
+        start_error: None,
     })
 }
 

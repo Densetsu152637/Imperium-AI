@@ -12,6 +12,7 @@ mod effort;
 pub mod encoding;
 pub mod framing;
 pub mod fs;
+pub mod glob;
 mod load;
 mod local;
 pub mod markdown;
@@ -30,8 +31,8 @@ pub use effort::{Effort, UnknownEffort, reasoning_by_name, reasoning_from_tags, 
 pub use load::{Load, LoadView};
 pub use local::{
     AcquireError, AcquireFuture, Availability, LoadedFuture, LocalLease, LocalModels,
-    LocalPresence, LocalRequest, LocalWait, Priority, ResumeFuture, SuspendFuture, holder,
-    holder_session,
+    LocalPresence, LocalRequest, LocalWait, Priority, ResumeFuture, SuspendFuture,
+    UNUSABLE_MODEL_MARKER, holder, holder_session,
 };
 pub use permissions::{
     PathGrant, PathMode, PermissionMode, PermissionRule, RuleAction, SubagentPush, UnknownMode,

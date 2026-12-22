@@ -15,6 +15,7 @@ import { JumpToLatest } from "../components/JumpToLatest";
 import { ModelName } from "../components/ModelName";
 import { Menu } from "../components/Menu";
 import { Notice, ToolGroup } from "@imperium/ui";
+import { ProgramCard } from "./ProgramCard";
 import { WaitLine } from "../components/WaitLine";
 import {
   type DaemonClient,
@@ -213,6 +214,8 @@ export function AgentView({
         {items.map((item) =>
           item.kind === "tools" ? (
             <ToolGroup key={item.index} calls={item.calls} />
+          ) : item.kind === "program" ? (
+            <ProgramCard key={item.index} program={item.program} calls={item.calls} />
           ) : (
             <EntryView
               key={item.index}
