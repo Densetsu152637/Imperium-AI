@@ -510,7 +510,7 @@ mod tests {
                 .iter()
                 .all(|method| !method.starts_with("terminal."))
         );
-        // Nor reads a session's files.
+        // Nor reads a session's files, nor saves one.
         assert!(allowed.iter().all(|method| !method.starts_with("files.")));
         assert!(devices.allowed("not-a-token").is_none());
         // The token itself is never stored.

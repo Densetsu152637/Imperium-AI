@@ -39,21 +39,59 @@ pub(super) struct FileMeta {
 /// A target opened in the judged order, or the place a new file would be made.
 pub(super) struct Opened {
     /// The folder the name is in, held for the rest of the operation.
-    #[allow(dead_code)]
     pub parent: Dir,
     /// The target's name in `parent`.
-    #[allow(dead_code)]
     pub name: String,
     /// The target, when it exists.
     pub file: Option<File>,
     pub meta: Option<FileMeta>,
     /// The final path of `parent`, as its handle names it.
-    #[allow(dead_code)]
     pub parent_path: PathBuf,
     /// `parent_path` and the name (the file handle's own final path when it exists).
     pub final_path: PathBuf,
     /// The identities of the folders from `parent` up to the file system's root.
     pub chain: Vec<String>,
+}
+
+impl Opened {
+    /// The same target through handles of its own (they share the file's read position).
+    pub(super) fn duplicate(&self) -> Result<Self, FilesError> {
+        let file = self.file.as_ref().map(File::try_clone).transpose();
+        Ok(Self {
+            parent: self.parent.try_clone().map_err(FilesError::Io)?,
+            name: self.name.clone(),
+            file: file.map_err(FilesError::Io)?,
+            meta: self.meta.clone(),
+            parent_path: self.parent_path.clone(),
+            final_path: self.final_path.clone(),
+            chain: self.chain.clone(),
+        })
+    }
+
+    /// Judges the target again where its held folder is now (a folder can be renamed while it is
+    /// open), with the file's link count now. Refused when the folder is no longer below `root`.
+    pub(super) fn judge_again(
+        &self,
+        root: &Dir,
+        context: &Context<'_>,
+    ) -> Result<Verdict, FilesError> {
+        let mut now = self.duplicate()?;
+        let std_parent = now.parent.try_clone().map_err(FilesError::Io)?;
+        let std_parent = std_parent.into_std_file();
+        now.parent_path = final_path_of(&std_parent)?;
+        now.chain = identity_chain(&std_parent, &now.parent_path)?;
+        now.final_path = now.parent_path.join(&now.name);
+        if !now
+            .chain
+            .contains(&open::identity(root).map_err(FilesError::Io)?)
+        {
+            return Err(FilesError::Outside);
+        }
+        if let (Some(file), Some(meta)) = (now.file.as_ref(), now.meta.as_mut()) {
+            meta.links = links(&file.metadata().map_err(FilesError::Io)?);
+        }
+        Ok(judge(&now, context))
+    }
 }
 
 /// Opens `names` below `root` in the judged order. `canonical` is the root's recorded path
@@ -345,13 +383,13 @@ fn device(metadata: &Metadata) -> u64 {
 }
 
 #[cfg(unix)]
-fn links(metadata: &Metadata) -> u64 {
+pub(super) fn links(metadata: &Metadata) -> u64 {
     use cap_std::fs::MetadataExt;
     metadata.nlink()
 }
 
 #[cfg(windows)]
-fn links(metadata: &Metadata) -> u64 {
+pub(super) fn links(metadata: &Metadata) -> u64 {
     use cap_primitives::fs::_WindowsByHandle;
     metadata.number_of_links().map_or(1, u64::from)
 }
@@ -537,7 +575,12 @@ pub(super) fn judge(opened: &Opened, context: &Context<'_>) -> Verdict {
             part == wanted
         }
     };
-    if absolute.split('/').any(|part| named(part, ".git")) {
+    // In any case, on every OS: where names are case-sensitive `.GIT` is another folder, and it
+    // is refused all the same, so a repository copied from Windows or macOS stays guarded.
+    if absolute
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case(".git"))
+    {
         return refused("a file in a git folder is not edited here");
     }
     // The daemon's own folders, by identity whatever they are called.
