@@ -1089,7 +1089,7 @@ impl Capped {
             // The Landlock tier's hook is still on the command here.
             #[cfg(not(windows))]
             let started = command.spawn();
-            // With no unit it still starts in the daemon's agent job, which it cannot leave.
+            // With no unit it still starts in the daemon's agent job.
             #[cfg(windows)]
             let started = imperium_limits::windows::spawn_in_agent_job(&mut command);
             let mut child = started.map_err(|error| crate::sandbox::spawn_error(&error))?;

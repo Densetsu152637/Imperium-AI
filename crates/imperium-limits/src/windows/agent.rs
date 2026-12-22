@@ -2,14 +2,20 @@
 //! agent, outside the total, session and unit jobs (which nest in it).
 //!
 //! It has no caps. It answers one question for another process of the same user: is this process
-//! one of the agents'? A child cannot leave it (breakaway is not allowed), whatever it does to
-//! its environment or its parents, so membership holds where a walk up the process tree has
-//! gaps. The job is named after the daemon's process id for that reader, and its access list
+//! one of the agents'? A child is in it from its start, whatever it does to its environment and
+//! whichever of its parents exit, and cannot break away (that is not allowed), so membership holds
+//! where a walk up the process tree has gaps. Being in the job proves an agent's process; being
+//! outside it does not prove the user's (see below). The job is named after the daemon's process id for that reader, and its access list
 //! gives everyone who can open it the query right alone: nobody can lift its limits, end it or
 //! add to it through the name.
 //!
-//! What it does not hold: a process an agent has another program start for it (the Task Scheduler,
-//! WMI, Explorer), and the user's own terminals.
+//! What it does not hold:
+//! - A process an agent has another program start for it (the Task Scheduler, WMI, Explorer).
+//! - A process an agent starts itself while naming a process outside the job as the parent
+//!   (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`). Windows takes the new process's jobs from the named
+//!   parent, and refusing breakaway does not prevent it. It needs only the right to create
+//!   processes from that parent, which programs of one user normally have on each other.
+//! - The user's own terminals.
 
 use std::{io, ptr, sync::OnceLock};
 
@@ -188,7 +194,14 @@ pub fn in_agent_job(daemon: u32, process: u32) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::os::windows::process::ExitStatusExt as _;
-    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
+    use std::process::Stdio;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateEventW, CreateProcessW, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
+        OpenProcess, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS,
+        PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+        UpdateProcThreadAttribute,
+    };
 
     fn test_name(test: &str) -> String {
         format!(r"Local\ImperiumAgentJobTest-{test}-{}", std::process::id())
@@ -273,5 +286,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, std::process::ExitStatus::from_raw(3));
+    }
+
+    /// Starts a suspended `cmd.exe` whose parent is `parent` instead of this process, and gives
+    /// its handle and process id.
+    fn start_under(parent: u32) -> io::Result<(Handle, u32)> {
+        // SAFETY: opens a handle, owned below.
+        let parent = unsafe { OpenProcess(PROCESS_CREATE_PROCESS, 0, parent) };
+        if parent.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let parent = Handle(parent);
+        let mut size = 0;
+        // SAFETY: with no list the call only writes the size one attribute needs (and reports an
+        // error, as documented).
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut size) };
+        // Pointer-sized elements, so the list is aligned.
+        let mut list = vec![0_usize; size.div_ceil(size_of::<usize>())];
+        let attributes = list.as_mut_ptr().cast();
+        // SAFETY: the buffer has the size asked for and outlives the list.
+        check(unsafe { InitializeProcThreadAttributeList(attributes, 1, 0, &raw mut size) })?;
+        let mut started = PROCESS_INFORMATION::default();
+        // SAFETY: the list is initialised, and the handle it points at outlives it.
+        let created = check(unsafe {
+            UpdateProcThreadAttribute(
+                attributes,
+                0,
+                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+                (&raw const parent.0).cast(),
+                size_of::<HANDLE>(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        })
+        .and_then(|()| {
+            let startup = STARTUPINFOEXW {
+                StartupInfo: STARTUPINFOW {
+                    cb: size_of::<STARTUPINFOEXW>() as u32,
+                    ..Default::default()
+                },
+                lpAttributeList: attributes,
+            };
+            let mut line = wide("cmd.exe /c exit");
+            // SAFETY: the command line is NUL-terminated and writable, the flag says that the
+            // startup information is the extended one, and all of it outlives the call.
+            check(unsafe {
+                CreateProcessW(
+                    ptr::null(),
+                    line.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                    ptr::null(),
+                    ptr::null(),
+                    (&raw const startup).cast(),
+                    &raw mut started,
+                )
+            })
+        });
+        // SAFETY: initialised above, deleted once, and not used again.
+        unsafe { DeleteProcThreadAttributeList(attributes) };
+        created?;
+        drop(Handle(started.hThread));
+        Ok((Handle(started.hProcess), started.dwProcessId))
+    }
+
+    /// A known gap, pinned so that the module's text stays true: a process in the agent job can
+    /// start one outside it by naming an outside process as the parent. If this fails because the
+    /// child is inside, the gap is closed: correct the text here and in `imperium_local::caller`.
+    #[tokio::test]
+    async fn a_child_given_a_parent_outside_the_agent_job_is_outside_it() {
+        const DAEMON: &str = "IMPERIUM_TEST_AGENT_JOB_DAEMON";
+        const NAME: &str = "a_child_given_a_parent_outside_the_agent_job_is_outside_it";
+
+        // The second run of this test, started below in the first run's agent job.
+        if let Ok(daemon) = std::env::var(DAEMON) {
+            let daemon = daemon.parse().unwrap();
+            assert!(in_agent_job(daemon, std::process::id()).unwrap());
+            let (child, pid) = start_under(daemon).unwrap();
+            let inside = in_agent_job(daemon, pid);
+            // SAFETY: the handle is open. The child is still suspended, so it never ran.
+            check(unsafe { TerminateProcess(child.0, 0) }).unwrap();
+            assert!(!inside.unwrap(), "the child is in the agent job");
+            return;
+        }
+
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .arg(format!("{module}::{NAME}"))
+            .arg("--exact")
+            .env(DAEMON, std::process::id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = spawn_in_agent_job(&mut command)
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        // The count shows that the second run found the test.
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

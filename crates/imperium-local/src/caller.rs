@@ -5,8 +5,8 @@
 //! refuses then, as the daemon refuses such a caller of `runtime.install` (see
 //! `imperium_core::peer`). The ancestors are read too, so a command that clears its own
 //! environment is still seen; a process the agent starts detached from its tree is not, so this
-//! is a guard under the policy tier, not a boundary. The walk never reads a gap in the chain as
-//! the user's.
+//! is a guard under the policy tier, not a boundary. The walk alone never reads a gap in the chain
+//! as the user's.
 //!
 //! On Windows the user's chain usually ends at Explorer, whose own parent exited at sign-in, so the
 //! walk alone cannot name the user there. The daemon's agent job
@@ -15,8 +15,13 @@
 //! reached the top, or the gap directly above Explorer, without finding an agent. Anything else
 //! is [`Verdict::Unknown`]: a process an agent has a service start for it (WMI, the Task
 //! Scheduler) is in no job of ours, and shows as an ancestor that cannot be read, as the service
-//! host, or as a gap above some other program. One started through the user's own Explorer is not
-//! told apart.
+//! host, or as a gap above some other program.
+//!
+//! Known gap on Windows: [`Verdict::User`] is not proof. An agent can get a process that is outside
+//! the job and has the user's own Explorer (or another of the user's programs) as its parent, by
+//! asking Explorer to start it, or by starting it itself with that program named as the parent
+//! (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`). Windows keeps no record here of who really started it,
+//! so with the mark removed it reads as the user's.
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -36,7 +41,8 @@ pub enum Verdict {
     /// The mark is set here or on an ancestor, or an ancestor is the daemon itself.
     Agent,
     /// The walk reached the top of the tree without either. On Windows: it reached the top or the
-    /// gap above Explorer, and this process is outside the agent job of every running daemon.
+    /// gap above Explorer, and this process is outside the agent job of every running daemon. An
+    /// agent can still arrange that (the known gap in the module's text).
     User,
     /// The walk could not finish: an ancestor is gone or its id was reused, a process could
     /// not be read, or the tree is too deep. On Windows also: a service started this, or the agent
@@ -155,7 +161,7 @@ fn walk() -> Verdict {
 enum Membership {
     /// In the job of one of them.
     Inside,
-    /// In none, and every daemon's agents would be in one.
+    /// In none, and every command a daemon starts for an agent would be in one.
     Outside,
     /// In none that can be read, and an agent's process could be in none either: no daemon
     /// runs, or one of them has no job.
@@ -488,6 +494,18 @@ mod tests {
             (4, None, 150, "notepad.exe"),
         ]);
         assert_eq!(reused, Verdict::User);
+    }
+
+    /// The known gap in the module's text, pinned: a process that an agent started with Explorer
+    /// named as its parent is outside the job (`imperium_limits` tests that half), and its chain is
+    /// the same as that of a program the user started.
+    #[test]
+    fn a_process_an_agent_gave_to_explorer_reads_as_the_users() {
+        let verdict = outside_the_jobs(&[
+            (30, Some(10), 300, "imperium.exe"),
+            (10, Some(4), 100, "explorer.exe"),
+        ]);
+        assert_eq!(verdict, Verdict::User);
     }
 
     #[test]
