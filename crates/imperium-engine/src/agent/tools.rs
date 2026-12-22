@@ -1449,7 +1449,7 @@ impl Agent {
 
     /// What a built-in call is about, for the permission rules: its command, or its path as it
     /// resolves.
-    fn target_of(&self, invocation: &Invocation) -> Target {
+    pub(super) fn target_of(&self, invocation: &Invocation) -> Target {
         match (invocation, invocation.path()) {
             (Invocation::RunCommand { command, .. }, _) => Target::Command(command.clone()),
             (_, Some(path)) => self.workspace.rule_target(path),
@@ -2303,6 +2303,67 @@ impl Agent {
         self.tool_finished(call, name, ok, output, Some(started))
     }
 
+    /// The checks a built-in call passes before anything of it runs, and the only place they are
+    /// made: a call at its turn ([`Self::run_builtin`]), a read run ahead and the read question
+    /// an edit's result asks (both through `concurrent_read`) all come here, so a rule added
+    /// here holds for all of them. `name` is the call's tool name (a variant's rename undone).
+    /// `Ok` holds what the permission judge says of a call nothing refuses (run or ask) and
+    /// whether the safety floor made it say so.
+    ///
+    /// Two things are not here. `tool.before` and `tool.after` hooks run a command, so a call at
+    /// its turn runs them and a read ahead is not made where one applies. A harness frame's
+    /// verdict is given when the call is dispatched, where the frame may ask; a read ahead takes
+    /// only a call the frame allows outright.
+    pub(super) fn builtin_check(
+        &self,
+        name: &str,
+        invocation: &Invocation,
+        target: &Target,
+    ) -> Result<(Decision, bool), Unrun> {
+        if let Some(why) = self.program_refusal(name) {
+            return Err(Unrun::Said(format!("error: {why}")));
+        }
+        if let Some(why) = self.early_refusal(name, false) {
+            return Err(Unrun::Said(why));
+        }
+        let tool = invocation.tool_name();
+        // An active skill's `allowed-tools` entry with a command or path pattern.
+        if let Some(why) = self
+            .shared
+            .skill_limits
+            .call_refusal(&self.id, tool, target)
+        {
+            return Err(Unrun::Said(why));
+        }
+        // A write into a read-only mount fails whatever the user would answer, so it is not
+        // asked about.
+        if invocation.access() == Access::Write
+            && let Some(path) = invocation.path()
+            && let Err(error @ ToolError::ReadOnly(_)) = self.workspace.resolve_writable(path)
+        {
+            return Err(Unrun::Said(format!("error: {error}")));
+        }
+        // A file tool skips any workflow pack file withheld in whole or in part by context_load.
+        if invocation.access() == Access::Read
+            && let Some(why) = self.withheld(invocation)
+        {
+            return Err(Unrun::Said(format!("error: {why}")));
+        }
+        let Judgement {
+            decision, floored, ..
+        } = self.workspace.permissions().judge(
+            self.caller(),
+            tool,
+            target,
+            call_kind(invocation),
+            None,
+        );
+        if let Decision::Refuse(why) = decision {
+            return Err(Unrun::Judged(why));
+        }
+        Ok((decision, floored))
+    }
+
     pub(super) async fn run_builtin(&self, call: &ToolCall) -> String {
         let finish = |ok: bool, output: String| {
             self.tool_finished(call, &call.function.name, ok, output, None)
@@ -2321,42 +2382,15 @@ impl Agent {
             .hook_arguments()
             .unwrap_or_else(|| call.function.arguments.clone());
         let target = self.target_of(&invocation);
-        // An active skill's `allowed-tools` entry with a command or path pattern.
-        if let Some(why) = self
-            .shared
-            .skill_limits
-            .call_refusal(&self.id, tool, &target)
-        {
-            return finish(false, why);
-        }
-        let kind = match invocation.access() {
-            Access::Read => CallKind::Read,
-            Access::Write => CallKind::Edit,
-            Access::Execute => CallKind::Execute,
-        };
-        // A write into a read-only mount fails whatever the user would answer, so it is not
-        // asked about.
-        if invocation.access() == Access::Write
-            && let Some(path) = invocation.path()
-            && let Err(error @ ToolError::ReadOnly(_)) = self.workspace.resolve_writable(path)
-        {
-            return finish(false, format!("error: {error}"));
-        }
-        // A file tool skips any workflow pack file withheld in whole or in part by context_load.
-        if invocation.access() == Access::Read
-            && let Some(why) = self.withheld(&invocation)
-        {
-            return finish(false, format!("error: {why}"));
-        }
-        let Judgement {
-            decision, floored, ..
-        } = self
-            .workspace
-            .permissions()
-            .judge(self.caller(), tool, &target, kind, None);
-        if let Decision::Refuse(why) = decision {
-            return finish(false, self.refusal(why, refused(why, &summary)));
-        }
+        let kind = call_kind(&invocation);
+        let (decision, floored) =
+            match self.builtin_check(&call.function.name, &invocation, &target) {
+                Ok(verdict) => verdict,
+                Err(Unrun::Said(why)) => return finish(false, why),
+                Err(Unrun::Judged(why)) => {
+                    return finish(false, self.refusal(why, refused(why, &summary)));
+                }
+            };
         if matches!(decision, Decision::Ask { .. }) && self.fork.is_some() {
             return finish(false, fork::ask_refusal(&summary));
         }
@@ -2511,6 +2545,23 @@ impl Agent {
         *lock(&self.plan) = Some(plan.clone());
         self.emit(SessionEvent::PlanUpdated { plan });
         Ok(summary)
+    }
+}
+
+/// Why [`Agent::builtin_check`] stops a built-in call.
+pub(super) enum Unrun {
+    /// A rule outside the permission judge refuses it, with what the model is told.
+    Said(String),
+    /// The permission judge refuses it.
+    Judged(Refusal),
+}
+
+/// What the permission judge is told a built-in call does.
+fn call_kind(invocation: &Invocation) -> CallKind {
+    match invocation.access() {
+        Access::Read => CallKind::Read,
+        Access::Write => CallKind::Edit,
+        Access::Execute => CallKind::Execute,
     }
 }
 
