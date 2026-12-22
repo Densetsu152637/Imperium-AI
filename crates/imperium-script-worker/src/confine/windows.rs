@@ -4,7 +4,8 @@
 //! so the worker's own part is a check that this happened: it refuses to read a program unless its
 //! token is at Low integrity or below, holds no privilege but `SeChangeNotifyPrivilege` (bypass
 //! traverse checking, which the launch keeps), is an AppContainer token with no capability, and it
-//! runs inside a job.
+//! runs inside a job with the launch's limits. Being in some job proves nothing: a process
+//! inherits its parent's, and a terminal, a service or a CI runner often puts the daemon in one.
 //! Started any other way (by hand, or by a launch that skipped a step) it fails closed.
 //!
 //! Reading the token and the job status needs Win32 calls, so this module, and only this one in
@@ -21,7 +22,13 @@ use windows_sys::Win32::{
         TokenIntegrityLevel, TokenIsAppContainer, TokenPrivileges,
     },
     System::{
-        JobObjects::IsProcessInJob,
+        JobObjects::{
+            IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject,
+        },
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
@@ -113,8 +120,68 @@ pub(super) fn apply(settings: &Settings) -> Result<Report, ConfineError> {
             "the worker is not in a job object; only the daemon's confined launch may start it",
         ));
     }
+    let limits = job_limits().map_err(|err| ConfineError::new("job", err))?;
+    check_job(&limits, settings.memory_limit_bytes)
+        .map_err(|reason| ConfineError::new("job", reason))?;
     report.applied.push("job=yes".to_owned());
     Ok(report)
+}
+
+/// The limits of the job this process was put in last (with nested jobs, the innermost).
+fn job_limits() -> std::io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: no job handle (the job of this process), the structure the class names with its
+    // size, and no length out-pointer.
+    let queried = unsafe {
+        QueryInformationJobObject(
+            ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ptr::null_mut(),
+        )
+    };
+    if queried == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(limits)
+}
+
+/// Whether `limits` are those the daemon's launch gives the worker's job: one process, a memory
+/// limit of at most `memory_limit_bytes`, killed with the job and on an unhandled exception, and
+/// no way out of it. The error names what is missing.
+fn check_job(
+    limits: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    memory_limit_bytes: u64,
+) -> Result<(), String> {
+    let flags = limits.BasicLimitInformation.LimitFlags;
+    let one_process = flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0
+        && limits.BasicLimitInformation.ActiveProcessLimit == 1;
+    let memory = flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0
+        && limits.ProcessMemoryLimit as u64 <= memory_limit_bytes;
+    let missing = [
+        (one_process, "a limit of one process"),
+        (memory, "the program's memory limit"),
+        (
+            flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0,
+            "kill on close",
+        ),
+        (
+            flags & JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION != 0,
+            "death on an unhandled exception",
+        ),
+        (
+            flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) == 0,
+            "a ban on breaking away",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(held, what)| (!held).then_some(what));
+    missing.map_or(Ok(()), |what| {
+        Err(format!(
+            "the worker's job lacks {what}; only the daemon's confined launch may start it"
+        ))
+    })
 }
 
 /// The process's own token, closed on drop.
@@ -204,5 +271,66 @@ impl Drop for Token {
     fn drop(&mut self) {
         // SAFETY: a handle this struct opened and owns.
         unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MEMORY: u64 = 128 * 1024 * 1024;
+
+    /// The limits the daemon's launch sets for a program whose backstop is [`MEMORY`].
+    fn launched() -> JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        limits.ProcessMemoryLimit = MEMORY as usize;
+        limits
+    }
+
+    #[test]
+    fn the_launchs_own_job_is_accepted() {
+        assert_eq!(check_job(&launched(), MEMORY), Ok(()));
+    }
+
+    /// The job a worker inherits when the launch did not assign its own: a terminal's or a
+    /// service's, which kills its processes on close at most.
+    #[test]
+    fn an_inherited_job_is_refused() {
+        let mut inherited = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        assert!(check_job(&inherited, MEMORY).is_err());
+        inherited.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let reason = check_job(&inherited, MEMORY).unwrap_err();
+        assert!(reason.contains("one process"), "{reason}");
+    }
+
+    #[test]
+    fn a_job_without_any_one_of_the_launchs_limits_is_refused() {
+        for flag in [
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        ] {
+            let mut limits = launched();
+            limits.BasicLimitInformation.LimitFlags &= !flag;
+            assert!(check_job(&limits, MEMORY).is_err(), "without {flag:#x}");
+        }
+        for flag in [
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        ] {
+            let mut limits = launched();
+            limits.BasicLimitInformation.LimitFlags |= flag;
+            assert!(check_job(&limits, MEMORY).is_err(), "with {flag:#x}");
+        }
+        let mut two = launched();
+        two.BasicLimitInformation.ActiveProcessLimit = 2;
+        assert!(check_job(&two, MEMORY).is_err());
+        assert!(check_job(&launched(), MEMORY - 1).is_err());
     }
 }
