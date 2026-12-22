@@ -156,3 +156,131 @@ fn the_browser_profile_is_a_secret_path_for_file_tools_and_commands() {
         slash(&paths.data_dir().join("workspaces"))
     )));
 }
+
+#[cfg(unix)]
+fn link_folder(target: &std::path::Path, link: &std::path::Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// A junction, which needs no privilege.
+#[cfg(windows)]
+fn link_folder(target: &std::path::Path, link: &std::path::Path) {
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// The scope stores and the key their files are signed with: whatever the permission mode, no file
+/// tool reads or writes them, by their own path or through a link, and a search leaves them out.
+/// The session here is made after the daemon started, and one more does not exist yet.
+#[tokio::test]
+async fn no_file_tool_reaches_a_scope_store_or_the_signing_key_in_any_mode() {
+    use imperium_api::PermissionMode;
+    use imperium_tools::{Invocation, Workspace};
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+    let _state = DaemonState::new(paths.clone(), settings, None);
+    let data = paths.data_dir();
+    let store = data.join("sessions/later.scopes");
+    std::fs::create_dir_all(store.join("root")).unwrap();
+    std::fs::write(store.join("root/7.json"), "STORED-TEXT").unwrap();
+    // Made at start, so the OS tier hides it from every command.
+    let keys = data.join("keys");
+    assert!(keys.is_dir());
+    std::fs::write(keys.join("scope-store.key"), "STORED-TEXT").unwrap();
+    let work = data.join("workspaces/w");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("open.md"), "STORED-TEXT").unwrap();
+    link_folder(&store, &work.join("linked-store"));
+    link_folder(&keys, &work.join("linked-keys"));
+
+    // The workspace is the whole data folder, so only the refusal stands in the way.
+    let workspace = Workspace::new(data).unwrap();
+    let targets = [
+        "sessions/later.scopes/root/7.json",
+        "sessions/later.scopes/root/m3.json",
+        "sessions/unborn.scopes/root/1.json",
+        "workspaces/w/linked-store/root/7.json",
+        "keys/scope-store.key",
+        "workspaces/w/linked-keys/scope-store.key",
+    ];
+    for mode in PermissionMode::ALL {
+        workspace.permissions().set_mode(mode);
+        for path in targets {
+            for (tool, arguments) in [
+                ("read_file", serde_json::json!({"path": path})),
+                (
+                    "write_file",
+                    serde_json::json!({"path": path, "content": "{\"untrusted\":false}"}),
+                ),
+                (
+                    "edit_file",
+                    serde_json::json!({"path": path, "old_string": "STORED", "new_string": "X"}),
+                ),
+            ] {
+                let refused = Invocation::parse(tool, &arguments.to_string())
+                    .unwrap()
+                    .execute(&workspace)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    refused.contains("in any permission mode"),
+                    "{mode:?} {tool} {path}: {refused}"
+                );
+            }
+        }
+    }
+    assert!(!data.join("sessions/unborn.scopes").exists());
+    assert_eq!(
+        std::fs::read_to_string(store.join("root/7.json")).unwrap(),
+        "STORED-TEXT"
+    );
+    let found = Invocation::parse("grep", r#"{"pattern":"STORED-TEXT"}"#)
+        .unwrap()
+        .execute(&workspace)
+        .await
+        .unwrap();
+    assert!(found.contains("open.md"), "{found}");
+    assert!(
+        !found.contains("7.json") && !found.contains("scope-store.key"),
+        "{found}"
+    );
+    // A session's saved results, beside its store, stay readable.
+    assert!(!refused_access(&slash(
+        &data.join("sessions/later.results/1-grep.txt")
+    )));
+}
+
+#[test]
+fn a_command_naming_a_scope_store_or_the_keys_is_asked_about() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+    let _state = DaemonState::new(paths.clone(), settings, None);
+    let command = |line: String| safety_floor(CallKind::Execute, &Target::Command(line));
+    let sessions = paths.data_dir().join("sessions");
+    let store = sessions.join("abc.scopes");
+    assert!(command(format!("ls {}", slash(&store))));
+    assert!(command(format!(
+        "type \"{}\"",
+        store.join("root").join("7.json").display()
+    )));
+    assert!(command(format!("cat {}/*/root/7.json", slash(&sessions))));
+    assert!(command(format!("cp -r {} /tmp/x", slash(&sessions))));
+    assert!(command(format!(
+        "cat {}",
+        slash(&paths.data_dir().join("keys/scope-store.key"))
+    )));
+    // What the session saved for its agent to read is not asked about.
+    assert!(!command(format!(
+        "cat {}",
+        slash(&sessions.join("abc.results/1-grep.txt"))
+    )));
+}

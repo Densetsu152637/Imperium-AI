@@ -234,7 +234,8 @@ pub fn is_reopenable_registered(path: &Path) -> bool {
 
 /// The grants that stay readable inside a hidden folder: read-only, and a folder directly
 /// inside one registered with [`reopen_read_grants_under`], both resolved, so a link cannot
-/// stand in for either.
+/// stand in for either. A folder no file tool may read (a session's scope store) is never
+/// reopened, whatever was granted.
 fn reopened_grants(grants: &[GrantedPath]) -> Vec<PathBuf> {
     let folders: Vec<PathBuf> = HIDDEN
         .lock()
@@ -249,6 +250,7 @@ fn reopened_grants(grants: &[GrantedPath]) -> Vec<PathBuf> {
         .filter(|grant| {
             std::fs::canonicalize(&grant.path).is_ok_and(|resolved| {
                 resolved == grant.path
+                    && !imperium_policy::permissions::refused_access(&resolved.to_string_lossy())
                     && resolved
                         .parent()
                         .is_some_and(|parent| folders.iter().any(|folder| folder == parent))
@@ -2598,6 +2600,61 @@ mod tests {
             "{args}"
         );
         assert!(args.contains("--tmpfs /data/attachments/2"), "{args}");
+    }
+
+    /// A session's scope store and the daemon's keys: neither is among a container's mounts, not
+    /// even for a session granted one, and such a grant reopens nothing in the OS tier.
+    #[test]
+    fn a_scope_store_and_the_keys_are_never_mounted_or_reopened() {
+        let data = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(data.path()).unwrap();
+        let sessions = data.join("sessions");
+        let (store, results) = (sessions.join("a.scopes"), sessions.join("a.results"));
+        let keys = data.join("keys");
+        for folder in [&store, &results, &keys] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        imperium_policy::permissions::refuse_access_with(
+            &sessions.join("*.scopes"),
+            imperium_policy::permissions::SCOPE_STORE_ADVICE,
+        );
+        reopen_read_grants_under([sessions.clone()]);
+        let grants = [&store, &results, &keys].map(|path| GrantedPath {
+            path: path.clone(),
+            writable: false,
+        });
+        let reopened = reopened_grants(&grants);
+        forget_daemon_paths([sessions]);
+        assert_eq!(reopened, std::slice::from_ref(&results));
+    }
+
+    #[test]
+    fn a_container_mounts_a_sessions_results_and_not_its_scope_store_or_the_keys() {
+        let hidden = [Mask::dir("/data/sessions"), Mask::dir("/data/keys")];
+        let (store, results) = ("/data/sessions/a.scopes", "/data/sessions/a.results");
+        let grants = [store, results, "/data/keys"].map(|path| GrantedPath {
+            path: path.into(),
+            writable: false,
+        });
+        let args = container_args_guarding(
+            &[Path::new("/p")],
+            &grants,
+            "img",
+            true,
+            "x",
+            false,
+            &Guards::default(),
+            &hidden,
+            &[results.into()],
+        )
+        .join(" ");
+        assert!(
+            args.contains(&format!("-v {results}:{results}:ro")),
+            "{args}"
+        );
+        for never in [store, "/data/keys"] {
+            assert!(!args.contains(&format!("-v {never}")), "{never}: {args}");
+        }
     }
 
     #[test]

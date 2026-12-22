@@ -397,6 +397,24 @@ fn call_of(messages: &[ChatMessage], index: usize, id: &str) -> Option<(String, 
         .flatten()
 }
 
+/// Whether the result at `index`, which answers call `id`, is one that can leave with its scope:
+/// its call is there and is not of [`KEPT_TOOLS`].
+pub(crate) fn may_leave(messages: &[ChatMessage], index: usize, id: &str) -> bool {
+    call_of(messages, index, id).is_some_and(|(name, _)| !KEPT_TOOLS.contains(&name.as_str()))
+}
+
+/// Roughly how many tokens the call answered by the result at `index` takes.
+pub(crate) fn call_tokens(messages: &[ChatMessage], index: usize) -> u64 {
+    let Some(ChatMessage::Tool { tool_call_id, .. }) = messages.get(index) else {
+        return 0;
+    };
+    call_of(messages, index, tool_call_id).map_or(0, |(name, arguments)| {
+        crate::breakdown::estimate_tokens(&name)
+            + crate::breakdown::estimate_tokens(&arguments)
+            + crate::compact::MESSAGE_FORMATTING
+    })
+}
+
 /// The file or folder a call of `name` with `arguments` touched, if it is a file tool.
 pub(crate) fn touched_path(name: &str, arguments: &str) -> Option<String> {
     if !FILE_TOOLS.contains(&name) {
@@ -473,7 +491,8 @@ pub(crate) fn material(
 
 /// Whether scope `scope`, whose messages are `tagged`, may be ejected now: it is closed (not
 /// open, ejected or pinned), and a subagent's report has been read once by the parent (an
-/// assistant message follows it). Later stages narrow this (pins, plan dependencies).
+/// assistant message follows it). The caller leaves out a scope the plan still needs
+/// ([`crate::scope::ScopeBook::is_needed`]) and, from `tagged`, a pinned result.
 pub(crate) fn eligible(scope: &Scope, messages: &[ChatMessage], tagged: &[usize]) -> bool {
     if scope.state != ScopeState::Closed {
         return false;

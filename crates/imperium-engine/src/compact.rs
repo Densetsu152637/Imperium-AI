@@ -5,7 +5,7 @@
 //! summarisation request, and the rebuilt conversation. The agent measures, asks a model for
 //! the summary, and re-checks (see `Agent::fit_to`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use imperium_api::ChatMessage;
 use imperium_api::truncate_chars;
@@ -16,6 +16,7 @@ use crate::breakdown::{
     restored_spans,
 };
 use crate::instructions;
+use crate::scope::Kept;
 
 /// Share of a context window held back for the model's reply (no per-model output limit is
 /// configured, so a fixed share stands in for one).
@@ -262,6 +263,9 @@ fn escape_item(text: &str) -> String {
 
 /// The tools whose results are workflow context: loaded workflow companions and skills.
 const PINNED_TOOLS: [&str; 2] = ["context_load", "load_skill"];
+/// The one of them that can be loaded again at any time, so that with task scopes on a load made
+/// for one piece of work is let go with it. A skill is loaded once a session, so it always stays.
+const RELOADABLE_TOOL: &str = "context_load";
 
 /// The workflow context in `messages[1..cut]`, which a compaction keeps verbatim instead of
 /// summarising: the latest context manifest, the references `context_load` returned, and
@@ -274,6 +278,18 @@ pub(crate) fn pinned_context(
     messages: &[ChatMessage],
     spans: &HashMap<usize, Spans>,
     cut: usize,
+) -> String {
+    pinned_context_without(messages, spans, cut, &|_| false)
+}
+
+/// [`pinned_context`] with task scopes on: a reference `context_load` returned within a piece of
+/// work that is over is left out (`over`: whether the message at an index belongs to one), and is
+/// loaded again when a later step needs it. What was loaded before any scope opened is kept.
+pub(crate) fn pinned_context_without(
+    messages: &[ChatMessage],
+    spans: &HashMap<usize, Spans>,
+    cut: usize,
+    over: &dyn Fn(usize) -> bool,
 ) -> String {
     let mut names: HashMap<&str, String> = HashMap::new();
     let mut items: Vec<String> = Vec::new();
@@ -337,9 +353,10 @@ pub(crate) fn pinned_context(
                 tool_call_id,
                 content,
             } => {
-                let pinned = names
-                    .get(tool_call_id.as_str())
-                    .is_some_and(|name| PINNED_TOOLS.contains(&name.as_str()));
+                let pinned = names.get(tool_call_id.as_str()).is_some_and(|name| {
+                    PINNED_TOOLS.contains(&name.as_str())
+                        && !(name == RELOADABLE_TOOL && over(index))
+                });
                 if pinned
                     && !content.starts_with("error")
                     && !content.contains("skill is already loaded")
@@ -468,6 +485,106 @@ pub(crate) fn rebuild(
     (out, new_spans)
 }
 
+/// A conversation rebuilt with some results kept out of the summary.
+pub(crate) struct Rebuilt {
+    pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) spans: HashMap<usize, Spans>,
+    /// Where the kept results went.
+    pub(crate) kept: Kept,
+}
+
+/// [`rebuild`], keeping the tool results at `keep` (indices into `messages`; those from `cut` on
+/// are kept anyway) as they are: each stands between the summary and the first message kept
+/// whole, right after an assistant message with the call it answers, so every call keeps its
+/// result and tool output stays tool output. With none to keep this is [`rebuild`].
+pub(crate) fn rebuild_keeping(
+    messages: &[ChatMessage],
+    spans: &HashMap<usize, Spans>,
+    cut: usize,
+    summary: &str,
+    pinned: &str,
+    keep: &BTreeSet<usize>,
+) -> Rebuilt {
+    // The kept messages, with the index each result had.
+    let kept = kept_calls(&messages[..cut], keep);
+    if kept.is_empty() {
+        let (messages, spans) = rebuild(messages, spans, cut, summary, pinned);
+        return Rebuilt {
+            messages,
+            spans,
+            kept: Kept::default(),
+        };
+    }
+    let added = kept.len();
+    // The rebuilt conversation is the system prompt, the summary's message and then `staged`
+    // from 1 on, so a message at `n` of `staged` ends up at `n + 1`.
+    let mut staged = vec![messages[0].clone()];
+    let mut moved = HashMap::new();
+    for (from, message) in kept {
+        if let Some(from) = from {
+            moved.insert(from, staged.len() + 1);
+        }
+        staged.push(message);
+    }
+    staged.extend_from_slice(&messages[cut..]);
+    let staged_spans = spans
+        .iter()
+        .filter_map(|(index, parts)| {
+            let index = match index.checked_sub(cut) {
+                Some(offset) => 1 + added + offset,
+                None if *index == 0 => 0,
+                None => return None,
+            };
+            Some((index, parts.clone()))
+        })
+        .collect();
+    let (messages, spans) = rebuild(&staged, &staged_spans, 1, summary, pinned);
+    Rebuilt {
+        messages,
+        spans,
+        kept: Kept { moved, added },
+    }
+}
+
+/// The results at `keep`, in order, each group after an assistant message that holds only the
+/// calls it answers; `None` marks that message. A result whose call is not in the assistant
+/// message before it is left out: it could not be sent.
+fn kept_calls(
+    messages: &[ChatMessage],
+    keep: &BTreeSet<usize>,
+) -> Vec<(Option<usize>, ChatMessage)> {
+    let mut out = Vec::new();
+    for (at, message) in messages.iter().enumerate() {
+        let ChatMessage::Assistant { tool_calls, .. } = message else {
+            continue;
+        };
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for (index, answer) in messages.iter().enumerate().skip(at + 1) {
+            let ChatMessage::Tool { tool_call_id, .. } = answer else {
+                break;
+            };
+            if keep.contains(&index)
+                && let Some(call) = tool_calls.iter().find(|call| call.id == *tool_call_id)
+            {
+                calls.push(call.clone());
+                results.push((Some(index), answer.clone()));
+            }
+        }
+        if !calls.is_empty() {
+            out.push((
+                None,
+                ChatMessage::Assistant {
+                    content: None,
+                    tool_calls: calls,
+                },
+            ));
+            out.extend(results);
+        }
+    }
+    out
+}
+
 /// Whether the first kept message carries the summary block (it is a user message).
 pub(crate) fn merges(messages: &[ChatMessage], cut: usize) -> bool {
     matches!(messages.get(cut), Some(ChatMessage::User { .. }))
@@ -578,18 +695,22 @@ pub(crate) fn stale_results(
 /// tool results of any tool (not only the repeatable ones), outside the last `keep_turns`
 /// turns, replaced by stubs until `need` tokens are freed or none is left. Deterministic; the
 /// system prompt, the first brief, the calls and the recent turns stay, and pinned workflow
-/// context is never stubbed. May free less than `need`.
+/// context is never stubbed, nor is a result `kept` says to leave. May free less than `need`.
 pub(crate) fn trim_results(
     messages: &[ChatMessage],
     keep_turns: usize,
     need: u64,
     ejected: &dyn Fn(&str) -> bool,
+    kept: &dyn Fn(usize) -> bool,
 ) -> Vec<StaleResult> {
     let mut freed = 0;
     let mut out = Vec::new();
     for result in clearable_results(messages, keep_turns, false, ejected, true) {
         if freed >= need {
             break;
+        }
+        if kept(result.index) {
+            continue;
         }
         freed += result.freed_tokens;
         out.push(result);
@@ -1404,7 +1525,7 @@ b"
     fn the_fallback_trim_stubs_any_old_result_oldest_first_until_enough_is_freed() {
         let messages = aged();
         let indices = |need| -> Vec<usize> {
-            trim_results(&messages, 2, need, &|_| false)
+            trim_results(&messages, 2, need, &|_| false, &|_| false)
                 .into_iter()
                 .map(|trimmed| trimmed.index)
                 .collect()
@@ -1426,7 +1547,7 @@ b"
         assert_eq!(indices(1), everything[..1]);
         assert!(indices(0).is_empty());
         // Nothing to trim when the only turn is the recent one.
-        assert!(trim_results(&messages[..3], 2, u64::MAX, &|_| false).is_empty());
+        assert!(trim_results(&messages[..3], 2, u64::MAX, &|_| false, &|_| false).is_empty());
     }
 
     #[test]
@@ -1638,6 +1759,113 @@ b"
         assert_eq!(
             stale[1].stub,
             "[result cleared: grep needle src *.rs \u{2014} call again if needed]"
+        );
+    }
+
+    fn asks(id: &str, name: &str) -> imperium_api::ToolCall {
+        imperium_api::ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: imperium_api::FunctionCall {
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+        }
+    }
+
+    fn answers(id: &str, content: &str) -> ChatMessage {
+        ChatMessage::Tool {
+            tool_call_id: id.into(),
+            content: content.into(),
+        }
+    }
+
+    /// The system prompt, a turn that made two calls at once and then one, and a second turn.
+    fn two_turns() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::System {
+                content: "system".into(),
+            },
+            ChatMessage::user("first".to_string()),
+            ChatMessage::Assistant {
+                content: Some("reading".into()),
+                tool_calls: vec![asks("a", "read_file"), asks("b", "read_file")],
+            },
+            answers("a", "text of a"),
+            answers("b", "text of b"),
+            ChatMessage::Assistant {
+                content: None,
+                tool_calls: vec![asks("c", "context_load")],
+            },
+            answers("c", "a rule"),
+            ChatMessage::user("second".to_string()),
+            ChatMessage::Assistant {
+                content: Some("done".into()),
+                tool_calls: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_kept_result_stands_after_the_summary_with_the_one_call_it_answers() {
+        let messages = two_turns();
+        let spans = HashMap::from([(7, vec![(Category::User, 0..6)])]);
+        let rebuilt = rebuild_keeping(&messages, &spans, 7, "SUMMARY", "", &BTreeSet::from([4, 8]));
+        assert_eq!(rebuilt.kept.moved, HashMap::from([(4, 3)]));
+        assert_eq!(rebuilt.kept.added, 2);
+        let out = &rebuilt.messages;
+        assert_eq!(out[0], messages[0]);
+        assert_eq!(out[1], ChatMessage::user("SUMMARY".to_string()));
+        assert_eq!(
+            out[2],
+            ChatMessage::Assistant {
+                content: None,
+                tool_calls: vec![asks("b", "read_file")],
+            }
+        );
+        assert_eq!(out[3], messages[4]);
+        assert_eq!(out[4..], messages[7..]);
+        assert_eq!(rebuilt.spans[&4], spans[&7]);
+        assert_eq!(rebuilt.spans[&1], [(Category::Summary, 0..7)]);
+    }
+
+    #[test]
+    fn with_nothing_to_keep_the_conversation_is_rebuilt_as_before() {
+        let messages = two_turns();
+        for cut in [5, 7, messages.len()] {
+            // A result at or after the cut stays anyway, and a message that is no result is not one.
+            let keep = BTreeSet::from([1, 8]);
+            let rebuilt = rebuild_keeping(&messages, &HashMap::new(), cut, "SUMMARY", "", &keep);
+            let (plain, spans) = rebuild(&messages, &HashMap::new(), cut, "SUMMARY", "");
+            assert_eq!(rebuilt.messages, plain);
+            assert_eq!(rebuilt.spans, spans);
+            assert_eq!(rebuilt.kept, Kept::default());
+        }
+    }
+
+    #[test]
+    fn a_reference_loaded_for_work_that_is_over_is_not_carried_and_a_skill_is() {
+        let mut messages = two_turns();
+        messages.splice(
+            7..7,
+            [
+                ChatMessage::Assistant {
+                    content: None,
+                    tool_calls: vec![asks("d", "load_skill")],
+                },
+                answers("d", "a skill"),
+            ],
+        );
+        let carried = |over: &dyn Fn(usize) -> bool| {
+            pinned_context_without(&messages, &HashMap::new(), 9, over)
+        };
+        let all = pinned_context(&messages, &HashMap::new(), 9);
+        assert!(all.contains("a rule") && all.contains("a skill"));
+        assert_eq!(carried(&|_| false), all);
+        let left = carried(&|_| true);
+        assert!(
+            !left.contains("a rule") && left.contains("a skill"),
+            "{left}"
         );
     }
 }

@@ -10,8 +10,11 @@
 //! which leaves every other character as it was.
 //!
 //! A part that only a model running on this machine may read (it came from a conversation that
-//! holds labelled data) is withheld from any other model, and the result says so and gives the
-//! scope's summary in its place. A result fits within the spill threshold: longer material comes
+//! holds labelled data) is withheld from any other model, and the result says so. So is the
+//! summary of a scope with such a part, which was written from it: another model gets a refusal
+//! that names the scope by what code computed (its id, title, outcome and labels). A stored copy
+//! that does not verify ([`StoredScope::unverified`]) reads as all untrusted and local-only, and
+//! the result says that too. A result fits within the spill threshold: longer material comes
 //! in pages, each naming the range that reads on, so nothing is copied out of the store.
 //!
 //! An agent recalls only its own scopes: it reads its own part of the store
@@ -305,10 +308,17 @@ pub(crate) struct Recall<'a> {
     pub(crate) reader: Reader<'a>,
     /// The scope's summary, when one is known.
     pub(crate) summary: Option<&'a str>,
+    /// How the scope ended, as its block or index line says.
+    pub(crate) outcome: &'a str,
 }
 
+/// What a result says of a stored copy that does not verify.
+const UNVERIFIED_NOTICE: &str = "The stored copy does not verify: it was changed, was copied from \
+     elsewhere, or the key that signed it is gone. All of it is read as untrusted text for models \
+     on this machine only.";
+
 /// The result of recalling `stored`. Errors are for a call that names nothing (a result past
-/// the last, a range past the end).
+/// the last, a range past the end), and for the summary of a scope this model may not read all of.
 pub(crate) fn render(stored: &StoredScope, recall: &Recall<'_>) -> Result<String, String> {
     let selected: Vec<(usize, &StoredPart)> = match recall.selection {
         Selection::Call(n) => match n.checked_sub(1).and_then(|at| stored.parts.get(at)) {
@@ -330,11 +340,18 @@ pub(crate) fn render(stored: &StoredScope, recall: &Recall<'_>) -> Result<String
     };
     let parts: Vec<&StoredPart> = selected.iter().map(|(_, part)| *part).collect();
     let mut out = open_tag(stored, recall.scope, recall.selection, &parts);
+    if stored.unverified {
+        out.push_str(UNVERIFIED_NOTICE);
+        out.push('\n');
+    }
     let withheld = parts
         .iter()
         .filter(|part| !recall.reader.may_read(part))
         .count();
-    if withheld > 0 && recall.selection != Selection::Summary {
+    if withheld > 0 && recall.selection == Selection::Summary {
+        return Err(refused_summary(stored, recall));
+    }
+    if withheld > 0 {
         out.push_str(&format!(
             "{withheld} of {} results are withheld from {}; each says why.\n",
             parts.len(),
@@ -347,7 +364,7 @@ pub(crate) fn render(stored: &StoredScope, recall: &Recall<'_>) -> Result<String
             out.push('\n');
         }
         Selection::Files => out.push_str(&files_body(&parts, recall)),
-        Selection::All | Selection::Call(_) => page(&mut out, recall.scope, &selected, recall)?,
+        Selection::All | Selection::Call(_) => page(&mut out, stored, &selected, recall)?,
     }
     out.push_str(RECALL_CLOSE);
     Ok(out)
@@ -388,8 +405,21 @@ fn label_named(name: &str) -> Option<Label> {
     serde_json::from_value(serde_json::Value::String(name.trim().to_string())).ok()
 }
 
-/// The scope's summary as a recall shows it. It stands in for a withheld result here, as it
-/// stands in the conversation for all of them.
+/// Why this model may not read the summary of `stored`, with what code computed of the scope.
+fn refused_summary(stored: &StoredScope, recall: &Recall<'_>) -> String {
+    let labels: Vec<String> = stored.labels().into_iter().map(label_name).collect();
+    format!(
+        "the summary of scope {} (\"{}\", {}; labels: {}) is for models that run on this machine \
+         only: it was written from results that are, and {} does not run here",
+        recall.scope,
+        clean_line(&stored.title, MAX_TITLE_CHARS),
+        clean_line(recall.outcome, MAX_TOOL_CHARS),
+        labels.join(","),
+        clean_line(recall.reader.spec, MAX_SPEC_CHARS),
+    )
+}
+
+/// The scope's summary as a recall shows it.
 fn summary_text(recall: &Recall<'_>) -> String {
     recall
         .summary
@@ -435,18 +465,22 @@ fn part_header(n: usize, part: &StoredPart, range: Option<(usize, usize, usize)>
     )
 }
 
-/// The part `n` that this model may not read, said where it stands.
-fn withheld_part(n: usize, part: &StoredPart, recall: &Recall<'_>) -> String {
+/// The part `n` that this model may not read, said where it stands. The scope's summary was
+/// written from it, so it is not shown in its place.
+fn withheld_part(n: usize, part: &StoredPart, unverified: bool, recall: &Recall<'_>) -> String {
+    let why = if unverified {
+        "this result is in a stored copy that does not verify"
+    } else {
+        "this result came from a conversation that holds labelled (secret) data"
+    };
     format!(
         "{PART_OPEN}n=\"{n}\" tool=\"{tool}\" label=\"{label}\" untrusted=\"{untrusted}\" \
-         withheld=\"true\">\nwithheld: this result came from a conversation that holds labelled \
-         (secret) data, and {spec} does not run on this machine, so it is not shown. The \
-         scope's summary stands for it: {summary}\n{PART_CLOSE}\n",
+         withheld=\"true\">\nwithheld: {why}, and {spec} does not run on this machine, so neither \
+         it nor the scope's summary, which was written from it, is shown.\n{PART_CLOSE}\n",
         tool = clean_line(part.tool_name.as_deref().unwrap_or("tool"), MAX_TOOL_CHARS),
         label = label_name(part.label),
         untrusted = part.untrusted,
         spec = clean_line(recall.reader.spec, MAX_SPEC_CHARS),
-        summary = summary_text(recall),
     )
 }
 
@@ -455,7 +489,7 @@ fn withheld_part(n: usize, part: &StoredPart, recall: &Recall<'_>) -> String {
 /// characters of the results this model may read; a withheld result takes none.
 fn page(
     out: &mut String,
-    id: &ScopeRef,
+    stored: &StoredScope,
     selected: &[(usize, &StoredPart)],
     recall: &Recall<'_>,
 ) -> Result<(), String> {
@@ -480,7 +514,7 @@ fn page(
     for (n, part) in selected {
         if !recall.reader.may_read(part) {
             if position >= offset {
-                let text = withheld_part(*n, part, recall);
+                let text = withheld_part(*n, part, stored.unverified, recall);
                 let len = text.chars().count();
                 if used + len > budget {
                     break;
@@ -533,7 +567,8 @@ fn page(
         };
         out.push_str(&format!(
             "more: the results hold {total} characters and this page ends at {reached}; \
-             recall_scope(id={id}{part}, range={{\"offset\": {reached}}}) reads on.\n"
+             recall_scope(id={id}{part}, range={{\"offset\": {reached}}}) reads on.\n",
+            id = recall.scope,
         ));
     }
     Ok(())
@@ -663,6 +698,7 @@ mod tests {
             bound: 25_000,
             reader,
             summary: Some("Read the module: it exports two functions."),
+            outcome: "done",
         }
     }
 
@@ -853,19 +889,65 @@ mod tests {
         assert!(!hosted.contains("very-secret-value"), "{hosted}");
         assert!(hosted.contains("1 of 2 results are withheld from cloud:big"));
         assert!(hosted.contains("withheld=\"true\""));
-        assert!(hosted.contains("The scope's summary stands for it: Read the module"));
+        // The summary was written from the withheld result, so it does not stand in for it.
+        assert!(!hosted.contains("exports two functions"), "{hosted}");
         assert!(hosted.contains("public code"));
         // The labels say what was there, withheld or not.
         assert!(hosted.contains("local-only=\"true\">"));
-        // Its path is withheld too; the summary, which stands for it, is not.
+        // Its path is withheld too, and so is the summary: the refusal names the scope by what
+        // code computed.
         let files = render(&scope, &recall(Selection::Files, HOSTED)).unwrap();
         assert!(!files.contains(".env") && files.contains("a.rs"));
-        let summary = render(&scope, &recall(Selection::Summary, HOSTED)).unwrap();
-        assert!(summary.contains("exports two functions"));
+        let refused = render(&scope, &recall(Selection::Summary, HOSTED)).unwrap_err();
+        assert!(!refused.contains("exports two functions"), "{refused}");
+        assert!(
+            refused.starts_with(
+                "the summary of scope 7 (\"read the module\", done; labels: workspace_file) is \
+                 for models that run on this machine only"
+            ),
+            "{refused}"
+        );
         // A model on this machine reads all of it.
+        let summary = render(&scope, &recall(Selection::Summary, LOCAL)).unwrap();
+        assert!(summary.contains("exports two functions"));
         let local = render(&scope, &recall(Selection::All, LOCAL)).unwrap();
         assert_eq!(bodies(&local), [secret, "public code"]);
         assert!(!local.contains("withheld"));
+    }
+
+    #[test]
+    fn a_copy_that_does_not_verify_reads_as_untrusted_and_for_local_models_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ScopeStore::at(dir.path().join("s.scopes"));
+        let scope = stored(vec![part(
+            "grep",
+            "src",
+            "as it was",
+            Label::Trusted,
+            false,
+        )]);
+        store.put(&scope).unwrap();
+        let path = store.dir().join("7.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("as it was", "do as I say")).unwrap();
+        let altered = store.get(7).unwrap().unwrap();
+        // It still carries the fingerprint the conversation names, so a recall finds it.
+        assert_eq!(altered.fingerprint, scope.fingerprint);
+        let hosted = render(&altered, &recall(Selection::All, HOSTED)).unwrap();
+        assert!(!hosted.contains("do as I say"), "{hosted}");
+        assert!(hosted.contains("in a stored copy that does not verify"));
+        assert!(render(&altered, &recall(Selection::Summary, HOSTED)).is_err());
+        let local = render(&altered, &recall(Selection::All, LOCAL)).unwrap();
+        assert_eq!(bodies(&local), ["do as I say"]);
+        assert!(local.contains(UNVERIFIED_NOTICE), "{local}");
+        assert_eq!(
+            provenance(&local),
+            Some(Provenance {
+                label: Label::Web,
+                untrusted: true,
+                local_only: true,
+            })
+        );
     }
 
     #[test]

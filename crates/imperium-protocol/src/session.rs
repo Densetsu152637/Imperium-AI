@@ -33,6 +33,56 @@ pub const SCOPE_EJECTED_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersio
     minor: 118,
 };
 
+/// `scope.pin`: keep a finished piece of work, or one tool result, in an agent's conversation: task
+/// scopes (`harness.task_scope`) do not move it out, and a compaction keeps it as it is, as far as
+/// the model's window allows. Kept across restarts and copied to a branch. The user's own call.
+#[derive(Debug)]
+pub struct ScopePin;
+
+impl crate::methods::Method for ScopePin {
+    const NAME: &'static str = "scope.pin";
+    type Params = ScopePinParams;
+    type Result = ScopePinResult;
+}
+
+/// `scope.unpin`: take back a `scope.pin`. The results may leave the conversation again from the
+/// agent's next model call on.
+#[derive(Debug)]
+pub struct ScopeUnpin;
+
+impl crate::methods::Method for ScopeUnpin {
+    const NAME: &'static str = "scope.unpin";
+    type Params = ScopePinParams;
+    type Result = ScopePinResult;
+}
+
+/// What to pin or unpin: exactly one of `scope` and `call_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ScopePinParams {
+    pub session_id: String,
+    /// The agent whose conversation it is in; the root agent when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<String>,
+    /// A task scope of that agent, by its number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scope: Option<u32>,
+    /// One tool result, by the id of the call it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub call_id: Option<String>,
+}
+
+/// What the agent has pinned afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ScopePinResult {
+    pub scopes: Vec<u32>,
+    pub call_ids: Vec<String>,
+}
+
 /// Something that happened in a session, in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]

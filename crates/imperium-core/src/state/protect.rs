@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use imperium_config::{Paths, Settings};
+use imperium_engine::KEYS_DIR;
 
 /// Asks the safety floor to guard the folders whose files the daemon runs or vouches for: the
 /// installed mods (an approval vouches for their files), the plugin folders (the user's own
@@ -59,6 +60,18 @@ pub(super) fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // The signed-in browser profile (its cookies): no file tool reads or writes it, and a command
     // that names it asks every time.
     imperium_policy::permissions::refuse_access_under(&paths.browser_profile_dir());
+    // The scope stores (tool results moved out of a conversation) and the key their files are
+    // signed with: an agent that read one would pass by the labels recall checks, and one that
+    // wrote one could make text of its own look trusted. A pattern, so the store of a session
+    // created later is covered.
+    imperium_policy::permissions::refuse_access_with(
+        &paths.data_dir().join("sessions").join("*.scopes"),
+        imperium_policy::permissions::SCOPE_STORE_ADVICE,
+    );
+    imperium_policy::permissions::refuse_access_with(
+        &paths.data_dir().join(KEYS_DIR),
+        imperium_policy::permissions::DAEMON_KEYS_ADVICE,
+    );
     protect_dir(&paths.config_dir().join("mods"));
     protect_dir(&paths.config_dir().join("plugins"));
     protect_dir(&paths.config_dir().join("harnesses"));
@@ -115,12 +128,14 @@ pub(super) fn guard_plugin_dir(dir: &Path) {
 }
 
 /// What the daemon keeps for itself that no command may read: the sessions' transcripts with the
-/// index built from them, the users' attachments and the daemon's logs, then the TLS listeners'
-/// folders (their private keys) and the daemon's own log file.
+/// index built from them, the users' attachments and the daemon's logs, then the keys it signs
+/// its own files with, the TLS listeners' folders (their private keys) and the daemon's own log
+/// file.
 pub(super) fn daemon_private_paths(paths: &Paths) -> Vec<PathBuf> {
     let mut private = transcript_paths(paths);
-    private
-        .extend(["tls", "phone-tls", "imperium-core.log"].map(|name| paths.data_dir().join(name)));
+    private.extend(
+        [KEYS_DIR, "tls", "phone-tls", "imperium-core.log"].map(|name| paths.data_dir().join(name)),
+    );
     private
 }
 
@@ -155,9 +170,13 @@ pub(super) fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) 
         hidden.push(folder.clone());
     }
     // Only a path that exists when a command starts is hidden from it. The transcripts' folders
-    // are made now, so one written while a command runs is not readable; the TLS folders appear
-    // when their listener starts with the daemon (their absence says that no listener has a key).
-    for folder in transcript_paths(paths) {
+    // and the keys' are made now, so one written while a command runs is not readable; the TLS
+    // folders appear when their listener starts with the daemon (their absence says that no
+    // listener has a key).
+    for folder in transcript_paths(paths)
+        .into_iter()
+        .chain([paths.data_dir().join(KEYS_DIR)])
+    {
         if let Err(error) = std::fs::create_dir_all(&folder) {
             tracing::warn!(folder = %folder.display(), %error, "could not create the folder");
         }

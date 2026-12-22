@@ -67,11 +67,7 @@ impl Agent {
                 .iter()
                 .map(|(_, text)| estimate_tokens(text))
                 .sum::<u64>()
-            + estimate_tokens(&compact::pinned_context(
-                &self.messages,
-                &self.spans,
-                self.messages.len(),
-            ));
+            + estimate_tokens(&self.carried_context(self.messages.len()));
         if !compact::worth_compacting(fixed, trigger) {
             // Summarising would not get the conversation under its trigger; ask again later.
             self.compact_mark = Some(self.messages.len() + 4);
@@ -121,14 +117,17 @@ impl Agent {
             return 0;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let mut trimmed = compact::trim_results(&self.messages, keep, need, &|content| {
-            self.already_ejected(content)
+        let ejected = |content: &str| self.already_ejected(content);
+        let held = self.held_results();
+        let mut trimmed = compact::trim_results(&self.messages, keep, need, &ejected, &|index| {
+            held.pinned.contains(&index) || held.needed.contains(&index)
         });
         let mut freed: u64 = trimmed.iter().map(|result| result.freed_tokens).sum();
-        if freed < need && keep > 1 {
-            // Not enough outside the usual recent turns: only the newest turn is kept whole.
-            trimmed = compact::trim_results(&self.messages, 1, need, &|content| {
-                self.already_ejected(content)
+        if freed < need && (keep > 1 || !held.needed.is_empty()) {
+            // Not enough outside the usual recent turns: only the newest turn is kept whole, and
+            // what a later plan step needs gives way too. What the user pinned never does.
+            trimmed = compact::trim_results(&self.messages, 1, need, &ejected, &|index| {
+                held.pinned.contains(&index)
             });
             freed = trimmed.iter().map(|result| result.freed_tokens).sum();
         }
@@ -213,10 +212,14 @@ impl Agent {
             return false;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let stale =
+        let held = self.held_results();
+        let mut stale =
             compact::stale_results(&self.messages, keep, self.scopes.enabled(), &|content| {
                 self.already_ejected(content)
             });
+        stale.retain(|result| {
+            !held.pinned.contains(&result.index) && !held.needed.contains(&result.index)
+        });
         let freed: u64 = stale.iter().map(|result| result.freed_tokens).sum();
         let after = tokens.saturating_sub(freed);
         if stale.is_empty() || after >= trigger * compact::BELOW_TRIGGER_PERCENT / 100 {
@@ -419,7 +422,7 @@ impl Agent {
         }
         // The system prompt and the tools stay whatever happens, with at least a short summary.
         // Workflow context loaded so far is carried over verbatim, so it is part of the base.
-        let pinned_all = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
+        let pinned_all = self.carried_context(self.messages.len());
         // The plan is put back after the summary too, so it is part of the base as well.
         let plan_tokens = lock(&self.plan)
             .as_ref()
@@ -451,6 +454,11 @@ impl Agent {
             aim = aim.min(trigger * compact::BELOW_TRIGGER_PERCENT / 100);
         }
         let free = aim.saturating_sub(base);
+        // Results the user pinned or a later plan step needs stay as they are, in up to half of
+        // that room, so that a pin can never keep a conversation from being compacted.
+        self.sync_pins();
+        let (keep, keep_tokens) = self.keep_through(&before.messages, free / 2);
+        let free = free.saturating_sub(keep_tokens);
         let allowance = (free / 3).clamp(compact::MIN_SUMMARY_TOKENS, compact::MAX_SUMMARY_TOKENS);
         // The tools looked up so far, as names, for the model to search again.
         let loaded = self.loaded_tools_block();
@@ -468,9 +476,14 @@ impl Agent {
             // The summary is written from the conversation's material: it may not pose as a
             // scope's summary, stub or index either.
             let block = compact::summary_block(&self.defang_incoming(summary.clone()), &loaded);
-            let pinned = compact::pinned_context(&self.messages, &self.spans, cut);
-            let (mut messages, mut spans) =
-                compact::rebuild(&self.messages, &self.spans, cut, &block, &pinned);
+            let pinned = self.carried_context(cut);
+            let compact::Rebuilt {
+                mut messages,
+                mut spans,
+                kept,
+            } = compact::rebuild_keeping(&self.messages, &self.spans, cut, &block, &pinned, &keep);
+            // With results kept after it, the summary is a message of its own.
+            let merged = kept.added == 0 && compact::merges(&self.messages, cut);
             if self.can_delegate {
                 reattach_state(&mut messages, &mut spans, &self.state);
             }
@@ -484,11 +497,10 @@ impl Agent {
             let after_tokens = after.total();
             if after_tokens <= budget {
                 let summarised_messages = u32::try_from(cut - 1).unwrap_or(u32::MAX);
-                let merged = compact::merges(&self.messages, cut);
                 self.messages = messages;
                 self.spans = spans;
                 // The tags were by message index, which the rebuild moved.
-                self.scopes.rebuilt(cut, merged);
+                self.scopes.rebuilt(cut, merged, &kept);
                 self.last_reported = None;
                 self.last_call = None;
                 // The earlier `tool_search` results are gone: parameters are advised again.
@@ -518,7 +530,7 @@ impl Agent {
                 });
             }
             // What the summary took: its message, less the kept message it went into.
-            let host = if compact::merges(&self.messages, cut) {
+            let host = if merged {
                 before.messages[cut]
             } else {
                 compact::MESSAGE_FORMATTING

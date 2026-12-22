@@ -1409,16 +1409,22 @@ fn line_names_any(list: &std::sync::Mutex<Vec<String>>, line: &str) -> bool {
 
 /// Adds `path` as given and as it resolves (see [`protect_dir`]) to `list`.
 fn register(list: &std::sync::Mutex<Vec<String>>, path: &std::path::Path) {
+    let mut entries = list.lock().unwrap_or_else(PoisonError::into_inner);
+    for form in forms_of(path) {
+        if !entries.contains(&form) {
+            entries.push(form);
+        }
+    }
+}
+
+/// `path` as given and as it resolves, normalised; an empty one is left out.
+fn forms_of(path: &std::path::Path) -> Vec<String> {
     let mut forms = vec![normalise_dir(&path.to_string_lossy())];
     if let Some(resolved) = resolved_form(path) {
         forms.push(normalise_dir(&resolved.to_string_lossy()));
     }
-    let mut entries = list.lock().unwrap_or_else(PoisonError::into_inner);
-    for form in forms {
-        if !form.is_empty() && !entries.contains(&form) {
-            entries.push(form);
-        }
-    }
+    forms.retain(|form| !form.is_empty());
+    forms
 }
 
 /// Folders and files the file tools refuse to write, whatever the mode, rules or answers. The
@@ -1442,9 +1448,24 @@ pub fn refused_write(absolute: &str) -> bool {
     under_any(&REFUSED_WRITES, absolute)
 }
 
+/// A folder, or a pattern of folders, that file tools never touch ([`refuse_access_with`]).
+struct RefusedAccess {
+    /// The normalised path; a last part that starts with `*` stands for every name with that
+    /// ending.
+    entry: String,
+    /// What a file tool tells the agent instead.
+    advice: &'static str,
+}
+
 /// Folders the file tools neither read nor write, and that a command naming them asks about
 /// every time ([`refuse_access_under`]). Process-wide, like [`REFUSED_WRITES`].
-static REFUSED_ACCESS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static REFUSED_ACCESS: std::sync::Mutex<Vec<RefusedAccess>> = std::sync::Mutex::new(Vec::new());
+
+/// What a file tool tells the agent when it is refused a session's scope store.
+pub const SCOPE_STORE_ADVICE: &str = "this path holds tool results that were moved out of a conversation, which only the daemon writes, so file tools never read or write it, in any permission mode; use recall_scope to read finished work back";
+
+/// What a file tool tells the agent when it is refused the folder of the daemon's signing keys.
+pub const DAEMON_KEYS_ADVICE: &str = "this path holds the keys the daemon signs its own files with, so file tools never read or write it, in any permission mode";
 
 /// What a file tool tells the agent when it is refused a path under [`refuse_access_under`].
 pub const REFUSED_ACCESS_ADVICE: &str = "this path is the profile of the browser agents drive, which holds the user's sign-ins and cookies, so file tools never read or write it, in any permission mode; use the browser tools to work with pages";
@@ -1458,12 +1479,94 @@ pub const REFUSED_ACCESS_ADVICE: &str = "this path is the profile of the browser
 /// The command check reads the command line, like the rest of the floor: it is a guard against
 /// mistakes, not a boundary. The OS isolation tier hides the folder from commands outright.
 pub fn refuse_access_under(path: &std::path::Path) {
-    register(&REFUSED_ACCESS, path);
+    refuse_access_with(path, REFUSED_ACCESS_ADVICE);
+}
+
+/// [`refuse_access_under`] with `advice`, what a refused file tool tells the agent. The last part
+/// of `path` may be a pattern, `*` and an ending (`<data>/sessions/*.scopes`): it covers every
+/// name in that folder with the ending, whenever the folder of that name is made, so a session
+/// created later needs no registration of its own.
+pub fn refuse_access_with(path: &std::path::Path, advice: &'static str) {
+    let mut entries = REFUSED_ACCESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for entry in forms_of(path) {
+        if !entries.iter().any(|known| known.entry == entry) {
+            entries.push(RefusedAccess { entry, advice });
+        }
+    }
 }
 
 /// Whether `absolute` is under a folder of [`refuse_access_under`].
 pub fn refused_access(absolute: &str) -> bool {
-    under_any(&REFUSED_ACCESS, absolute)
+    refused_access_advice(absolute).is_some()
+}
+
+/// What to tell an agent refused `absolute`; `None` when it is under no folder of
+/// [`refuse_access_under`]. Compared folded both ways, as [`refused_write`] is.
+pub fn refused_access_advice(absolute: &str) -> Option<&'static str> {
+    let path = normalise_dir(absolute);
+    let upper = path.to_uppercase();
+    REFUSED_ACCESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|known| {
+            covers(&known.entry, &path)
+                || (cfg!(any(windows, target_os = "macos"))
+                    && covers(&known.entry.to_uppercase(), &upper))
+        })
+        .map(|known| known.advice)
+}
+
+/// The folder and the ending of a pattern entry (`<folder>/*<ending>`); `None` for a plain path.
+fn pattern_of(entry: &str) -> Option<(&str, &str)> {
+    entry
+        .rsplit_once("/*")
+        .filter(|(_, ending)| !ending.contains('/'))
+}
+
+/// Whether `entry` (a path, or a pattern) is `path` or holds it.
+fn covers(entry: &str, path: &str) -> bool {
+    match pattern_of(entry) {
+        None => under(path, entry),
+        Some((folder, ending)) => path
+            .strip_prefix(folder)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|name| has_ending(name, ending)),
+    }
+}
+
+/// Whether the file or folder `name` ends with `ending`, also as Windows stores the name: it
+/// drops trailing dots and spaces, and takes `name:stream` for a stream of `name`.
+fn has_ending(name: &str, ending: &str) -> bool {
+    let stored = name
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['.', ' ']);
+    name.ends_with(ending) || stored.ends_with(ending)
+}
+
+/// Whether `line` (separators already `/`) names a folder that the pattern `folder/*ending`
+/// covers: by its name, through a wildcard or a variable in that place, or as part of `folder`
+/// itself (a copy of the whole folder, or a `cd` into it).
+fn line_names_pattern(line: &str, folder: &str, ending: &str) -> bool {
+    let ends_word = |c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')');
+    line.match_indices(folder).any(|(at, _)| {
+        let rest = &line[at + folder.len()..];
+        let Some(rest) = rest.strip_prefix('/') else {
+            // `sessions` itself, not another name that starts the same (`sessions-old`).
+            return !rest
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        };
+        let word = rest.split(ends_word).next().unwrap_or_default();
+        let first = word.split('/').next().unwrap_or_default();
+        matches!(first, "" | "." | "..")
+            || first.contains(['*', '?', '[', '{', '$', '`', '%'])
+            || word.split('/').any(|part| has_ending(part, ending))
+    })
 }
 
 /// Whether a command line names a folder of [`refuse_access_under`] (or something in it), in
@@ -1477,7 +1580,7 @@ fn names_refused_access(line: &str) -> bool {
         }
         text
     };
-    let line = single(line);
+    let line = single(&line.replace(['"', '\''], ""));
     let line = if cfg!(any(windows, target_os = "macos")) {
         line.to_lowercase()
     } else {
@@ -1487,14 +1590,24 @@ fn names_refused_access(line: &str) -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .any(|entry| line.contains(single(entry).as_str()))
+        .any(|known| {
+            let entry = single(&known.entry);
+            match pattern_of(&entry) {
+                None => line.contains(entry.as_str()),
+                Some((folder, ending)) => line_names_pattern(&line, folder, ending),
+            }
+        })
+}
+
+/// Whether the normalised `path` is `entry` or under it.
+fn under(path: &str, entry: &str) -> bool {
+    path == entry || path.starts_with(&format!("{entry}/"))
 }
 
 /// Whether `absolute` is `list`'s entry or under one, compared folded both ways.
 fn under_any(list: &std::sync::Mutex<Vec<String>>, absolute: &str) -> bool {
     let path = normalise_dir(absolute);
     let upper = path.to_uppercase();
-    let under = |path: &str, entry: &str| path == entry || path.starts_with(&format!("{entry}/"));
     list.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
@@ -2500,6 +2613,61 @@ pub fn validate_grant(grant: &PathGrant) -> Result<(), String> {
 mod tests {
     use super::*;
     use imperium_api::PathMode;
+
+    #[test]
+    fn a_pattern_covers_every_folder_with_its_ending_and_no_other() {
+        let folder = if cfg!(windows) {
+            "C:/pattern-test/sessions"
+        } else {
+            "/pattern-test/sessions"
+        };
+        refuse_access_with(
+            &std::path::Path::new(folder).join("*.scopes"),
+            SCOPE_STORE_ADVICE,
+        );
+        for inside in [
+            "a.scopes",
+            "b.scopes/root/7.json",
+            "c.scopes./x",
+            "d.scopes:s/x",
+        ] {
+            assert_eq!(
+                refused_access_advice(&format!("{folder}/{inside}")),
+                Some(SCOPE_STORE_ADVICE),
+                "{inside}"
+            );
+        }
+        for outside in [
+            "",
+            "/a.jsonl",
+            "/a.results/x.scopes",
+            "/a.scopes.bak",
+            "-old/a.scopes",
+        ] {
+            assert!(!refused_access(&format!("{folder}{outside}")), "{outside}");
+        }
+        let asks = |line: &str| names_refused_access(&line.replace("DIR", folder));
+        for line in [
+            "ls DIR",
+            "ls DIR/",
+            "cd DIR && cat a.scopes/root/7.json",
+            "cat 'DIR/a.scopes'/root/7.json",
+            "cat DIR/./a.scopes/x",
+            "cat DIR/a.results/../b.scopes/x",
+            "cat DIR/$ID/root/7.json",
+            "tar c DIR|cat",
+        ] {
+            assert!(asks(line), "{line}");
+        }
+        for line in [
+            "cat DIR/a.results/1-grep.txt",
+            "ls DIR-old",
+            "ls DIR.bak/x",
+            "ls src",
+        ] {
+            assert!(!asks(line), "{line}");
+        }
+    }
 
     const ASK: Decision = Decision::Ask { sticky: true };
     const ASK_EVERY_TIME: Decision = Decision::Ask { sticky: false };
