@@ -193,6 +193,7 @@ Per journey: EXT-01: 5, POL-02: 10, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25,
 | `runtime.llamacpp.cache_type` | Models | SET-06 |
 | `runtime.llamacpp.idle_unload_s` | Models | SET-06 |
 | `runtime.llamacpp.gpu_rebalance` | Models | SET-06 |
+| `runtime.llamacpp.max_thinking_tokens` | Models | SET-06 |
 | `runtime.llamacpp.ram_headroom_mb` | Models | SET-06 |
 | `runtime.llamacpp.extra_args` | Models | SET-06 |
 | `runtime.vllm.command` | Models | SET-06 |

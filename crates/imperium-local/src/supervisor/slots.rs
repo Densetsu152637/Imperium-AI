@@ -173,7 +173,11 @@ impl SlotPool {
     /// What a call of `request` reserves from the pool, and the `max_tokens` it must send.
     pub(super) fn reservation(&self, request: &LocalRequest) -> Reservation {
         let whole = self.context.min(self.pool_tokens).max(1);
-        let max_output_tokens = self.max_output_tokens.load(Ordering::SeqCst);
+        let max_output_tokens = match self.max_output_tokens.load(Ordering::SeqCst) {
+            // No cap: there is nothing to add to.
+            0 => 0,
+            cap => cap.saturating_add(request.extra_reply),
+        };
         let reservation = self.pool_reservation(request, whole, max_output_tokens);
         if !self.always_caps || reservation.max_tokens.is_some() {
             return reservation;

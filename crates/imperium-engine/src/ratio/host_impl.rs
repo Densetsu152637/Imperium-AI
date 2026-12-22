@@ -134,9 +134,9 @@ impl Host for RatioHost {
             name: Arc::from(entry.name.as_str()),
             location: entry.location,
             card: ::ratio::frame::Card {
-                // No Imperium backend enforces this cap through the Ratio request path.
-                // Ratio logs its once-per-site advisory based on this capability.
-                thinking_cap: false,
+                // Imperium ends a local model's thinking at the cap itself. For a hosted model
+                // the cap is advisory, which Ratio logs once per site.
+                thinking_cap: entry.model.local,
                 ..entry.card
             },
         })

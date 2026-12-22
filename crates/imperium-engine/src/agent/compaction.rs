@@ -594,9 +594,9 @@ impl Agent {
         Err(SwitchError::Summary(failures.join("; ")))
     }
 
-    /// One summary call: `request` to `model`, with no tools and no reasoning control. The
-    /// summary, or why there is none (a budget stop, an unreachable model, a failed call, an
-    /// empty reply). The call counts toward budgets like any other. Fails only when the user
+    /// One summary call: `request` to `model`, with no tools; a local model writes it without
+    /// thinking first and under [`MAX_LOCAL_SUMMARY_REPLY`]. The summary, or why there is none (a
+    /// budget stop, an unreachable model, a failed call, an empty reply). The call counts toward budgets like any other. Fails only when the user
     /// stops the session.
     pub(super) async fn complete_summary(
         &self,
@@ -614,24 +614,38 @@ impl Agent {
             Ok(ticket) => ticket,
             Err(error) => return Ok(Err(error.to_string())),
         };
-        let mut ignore = |_: &str| {};
+        let mut ignore = |_: StreamDelta<'_>| {};
+        let seam = crate::thinking::side_call(model.local);
+        // The summary's length is asked for in its prompt; an endpoint's reply is not capped.
+        let max_tokens = if model.local {
+            Some(ticket.max_tokens().map_or(MAX_LOCAL_SUMMARY_REPLY, |room| {
+                room.min(MAX_LOCAL_SUMMARY_REPLY)
+            }))
+        } else {
+            ticket.max_tokens()
+        };
         let started = Instant::now();
         let completion = self
-            .until_stopped(ticket.client.stream(
-                ChatRequest {
-                    model: &model.model,
-                    messages: request,
-                    tools: &[],
-                    slot: ticket.slot(),
-                    max_tokens: ticket.max_tokens(),
-                    // A summary needs no deliberation: no reasoning control is sent.
-                    effort: None,
-                },
-                &mut ignore,
-            ))
+            .until_stopped(
+                ticket.client.stream_seam(
+                    ChatRequest {
+                        model: &model.model,
+                        messages: request,
+                        tools: &[],
+                        slot: ticket.slot(),
+                        max_tokens,
+                        // A summary needs no deliberation: a local model that can reason is asked
+                        // for the least, which also reaches one with no switch for its thinking.
+                        effort: (model.local && model.reasons(self.shared.local.as_deref()))
+                            .then_some(Effort::Low),
+                    },
+                    &seam,
+                    &mut ignore,
+                ),
+            )
             .await;
         drop(ticket);
-        let completion = completion?;
+        let completion = completion?.map(|sent| sent.completion);
         if let Err(error) = &completion {
             self.book_failed_call(error, &model.spec);
         }
@@ -719,6 +733,11 @@ impl Agent {
 fn reported_after_trim(reported: Option<(usize, u64)>, freed: u64) -> Option<(usize, u64)> {
     reported.map(|(covered, prompt)| (covered, prompt.saturating_sub(freed)))
 }
+
+/// The most tokens a local model may write for one summary: the longest summary asked for
+/// ([`compact::MAX_SUMMARY_TOKENS`]) and as much again, for a model that thinks although it was
+/// asked not to.
+const MAX_LOCAL_SUMMARY_REPLY: u32 = 4_096;
 
 /// Share of the model's window, in percent, that required workflow context may take; the rest
 /// of what the workflow names is suggested.

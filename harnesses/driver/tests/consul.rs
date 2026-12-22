@@ -39,28 +39,37 @@ fn findings(c: &Value) -> &Vec<Value> {
     c["findings"].as_array().expect("findings")
 }
 
-/// Counter-model comes last: each model-pass method makes its `model.examples` call (Consul-C4)
-/// before it calls the model, and the first four start together, so the two methods with no shots
-/// (grounding and rivals) make their calls first.
-const PLAN_ORDER: [&str; 7] = [
-    "granularity",
-    "critical_questions",
-    "warrant",
-    "defeaters",
-    "grounding",
-    "rivals",
-    "counter_model",
-];
-
-fn clean_plan_replies() -> Vec<&'static str> {
-    vec![EMPTY, EMPTY, EMPTY, EMPTY, NO_CLAIMS, "none", EMPTY]
+/// The methods that called the model, sorted: they run side by side, so their order is no contract.
+fn called(ran: &Ran) -> Vec<&'static str> {
+    let mut methods = order(ran);
+    methods.sort_unstable();
+    methods
 }
 
+/// The methods that call the model for the clean plan. It cites no URL, so grounding asks nothing.
+const PLAN_METHODS: [&str; 6] =
+    ["counter_model", "critical_questions", "defeaters", "granularity", "rivals", "warrant"];
+
+/// Phrases of the delta review's and the improvement pass's frozen system prompts.
+const DELTA: &str = "given your earlier critique";
+const IMPROVE: &str = "has passed review";
 /// A phrase of the verify pass's frozen system prompt (`think.verify`).
 const VERIFY: &str = "careful assistant called by a program";
 const SUPPORTED: &str = r#"{"status": "supported", "citations": [1], "reasons": "The quote says so."}"#;
 const REFUTED: &str = r#"{"status": "refuted", "citations": [1], "reasons": "The quote says the opposite."}"#;
 const UNKNOWN: &str = r#"{"status": "unknown", "citations": [], "reasons": "The quote does not say."}"#;
+
+/// The replies of a report review: `first`, then one for each method that calls the model whatever
+/// the report says.
+fn report_replies<'a>(first: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut all = first.to_vec();
+    all.extend([
+        ("does a rule actually license", EMPTY),
+        ("rest only on other", EMPTY),
+        ("what defeats", EMPTY),
+    ]);
+    all
+}
 
 /// The replies of a clean plan review, each named by the phrase of its method's prompt, after
 /// `first`. A reply that names its call does not depend on the order the methods run in, which
@@ -73,7 +82,6 @@ fn plan_replies<'a>(first: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
         ("does a rule actually license", EMPTY),
         ("what defeats", EMPTY),
         ("in what concrete situation", EMPTY),
-        ("Copy out each claim", NO_CLAIMS),
         ("Name the strongest alternative", "none"),
     ]);
     all
@@ -93,8 +101,9 @@ fn verify_calls(ran: &Ran) -> usize {
 
 #[test]
 fn a_clean_plan_is_accepted_by_seven_separate_methods() {
-    let ran = run("clean_plan", &clean_plan_replies());
-    assert_eq!(order(&ran), PLAN_ORDER);
+    // Six of the seven ask the model: grounding finds no cited URL and asks nothing.
+    let ran = run_when("clean_plan", &plan_replies(&[]));
+    assert_eq!(called(&ran), PLAN_METHODS);
     let c = ran.json();
     assert_eq!(c["verdict"], "accept");
     assert!(findings(&c).is_empty());
@@ -104,7 +113,7 @@ fn a_clean_plan_is_accepted_by_seven_separate_methods() {
 
 #[test]
 fn each_method_prompt_holds_only_its_own_question() {
-    let ran = run("clean_plan", &clean_plan_replies());
+    let ran = run_when("clean_plan", &plan_replies(&[]));
     for s in &ran.systems {
         let others = ["small enough to check", "what defeats", "does a rule actually license"];
         let n = others.iter().filter(|p| s.contains(*p)).count();
@@ -114,8 +123,8 @@ fn each_method_prompt_holds_only_its_own_question() {
 
 #[test]
 fn the_persona_slot_reaches_the_model_pass_methods_only_when_on() {
-    let on = run("clean_plan", &clean_plan_replies());
-    let off = run("clean_plan_no_persona", &clean_plan_replies());
+    let on = run_when("clean_plan", &plan_replies(&[]));
+    let off = run_when("clean_plan_no_persona", &plan_replies(&[]));
     let with = |r: &Ran| r.systems.iter().filter(|s| s.contains("after Machiavelli")).count();
     assert_eq!(with(&on), 5, "granularity, critical questions, warrant, defeaters, counter-model");
     assert_eq!(with(&off), 0);
@@ -166,8 +175,8 @@ fn a_blank_finding_is_dropped() {
 fn a_source_outside_the_given_ones_is_found_at_its_claim_without_the_models_word() {
     let claims = r#"{"claims": [{"claim": "Set the pool size to 20", "url": "https://docs.example/a", "location": "Claim 1"}]}"#;
     let verified = r#"{"status": "supported", "citations": [1], "reasons": "10 to 50 allows 20."}"#;
-    let ran = run("report", &[EMPTY, EMPTY, EMPTY, claims, verified]);
-    assert_eq!(order(&ran), ["warrant", "coherence", "defeaters", "grounding", "think"]);
+    let ran = run_when("report", &report_replies(&[(CLAIMS, claims), (VERIFY, verified)]));
+    assert_eq!(called(&ran), ["coherence", "defeaters", "grounding", "think", "warrant"]);
     let c = ran.json();
     assert_eq!(c["verdict"], "revise");
     let f = &findings(&c)[0];
@@ -180,7 +189,7 @@ fn a_source_outside_the_given_ones_is_found_at_its_claim_without_the_models_word
 fn a_claim_its_own_source_refutes_is_a_source_finding() {
     let claims = r#"{"claims": [{"claim": "Set the pool size to 20", "url": "https://docs.example/a", "location": "Claim 1"}]}"#;
     let refuted = r#"{"status": "refuted", "citations": [1], "reasons": "The source says 10 to 50; 20 is fine, but the claim says 5."}"#;
-    let c = run("report", &[EMPTY, EMPTY, EMPTY, claims, refuted]).json();
+    let c = run_when("report", &report_replies(&[(CLAIMS, claims), (VERIFY, refuted)])).json();
     let f = findings(&c)
         .iter()
         .find(|f| f["basis"] == "source")
@@ -189,7 +198,8 @@ fn a_claim_its_own_source_refutes_is_a_source_finding() {
     assert_eq!(f["sources"], serde_json::json!(["https://docs.example/a"]));
 }
 
-const REPORT_ORDER: [&str; 5] = ["grounding", "reproduce", "warrant", "coherence", "defeaters"];
+/// A phrase of the grounding method's prompt.
+const CLAIMS: &str = "Copy out each claim";
 
 /// What the model copies: one whole claim as a quote, and the operation it names; never numbers.
 fn copy(quote: &str, op: &str) -> String {
@@ -197,8 +207,8 @@ fn copy(quote: &str, op: &str) -> String {
 }
 
 fn reproduced(scenario: &str, reply: &str) -> Value {
-    let ran = run(scenario, &[NO_CLAIMS, reply, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), REPORT_ORDER);
+    let ran = run_when(scenario, &report_replies(&[("Copy out what can be re-checked", reply)]));
+    assert_eq!(called(&ran), ["coherence", "defeaters", "reproduce", "warrant"]);
     ran.json()
 }
 
@@ -267,8 +277,8 @@ fn a_quote_that_is_only_part_of_a_number_is_dropped() {
 
 #[test]
 fn an_artifact_with_no_arithmetic_claim_makes_no_reproduce_call() {
-    let ran = run("numbers_prose", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), ["grounding", "warrant", "coherence", "defeaters"]);
+    let ran = run_when("numbers_prose", &report_replies(&[]));
+    assert_eq!(called(&ran), ["coherence", "defeaters", "warrant"], "nor a grounding call: it cites no URL");
     let c = ran.json();
     assert_eq!(c["failed"], serde_json::json!([]), "the method ran, it did not fail");
     assert!(findings(&c).is_empty());
@@ -292,12 +302,9 @@ fn a_failing_method_is_listed_and_never_passes_as_an_accept() {
 
 #[test]
 fn a_delta_review_keeps_standing_findings_and_reports_what_the_revision_resolved() {
-    let mut replies = clean_plan_replies();
-    replies.push(r#"{"findings": [], "resolved": ["f1"]}"#);
-    let ran = run("delta", &replies);
-    let mut want = PLAN_ORDER.to_vec();
-    want.push("delta");
-    assert_eq!(order(&ran), want);
+    let ran = run_when("delta", &plan_replies(&[(DELTA, r#"{"findings": [], "resolved": ["f1"]}"#)]));
+    assert_eq!(order(&ran).last(), Some(&"delta"), "after the methods: {:?}", order(&ran));
+    assert_eq!(ran.systems.len(), PLAN_METHODS.len() + 1);
     let c = ran.json();
     assert_eq!(c["round"], 2);
     assert_eq!(c["resolved"], serde_json::json!(["f1"]));
@@ -308,9 +315,7 @@ fn a_delta_review_keeps_standing_findings_and_reports_what_the_revision_resolved
 
 #[test]
 fn a_delta_review_ignores_a_resolved_id_the_prior_never_had() {
-    let mut replies = clean_plan_replies();
-    replies.push(r#"{"findings": [], "resolved": ["f1", "f99"]}"#);
-    let c = run("delta", &replies).json();
+    let c = run_when("delta", &plan_replies(&[(DELTA, r#"{"findings": [], "resolved": ["f1", "f99"]}"#)])).json();
     assert_eq!(c["resolved"], serde_json::json!(["f1"]));
 }
 
@@ -319,9 +324,8 @@ fn a_delta_review_ignores_a_resolved_id_the_prior_never_had() {
 /// names that folder and `uv` is on the path.
 #[test]
 fn the_h2_reply_validates_against_the_scorers_schema() {
-    let claims = r#"{"claims": []}"#;
-    let ran = run("h2_message", &[claims, EMPTY, EMPTY, EMPTY]);
-    assert_eq!(order(&ran), ["grounding", "warrant", "coherence", "defeaters"]);
+    let ran = run_when("h2_message", &report_replies(&[(CLAIMS, NO_CLAIMS)]));
+    assert_eq!(called(&ran), ["coherence", "defeaters", "grounding", "warrant"]);
     let c = ran.json();
     assert_eq!(c["verdict"], "accept");
     // The H2 scorer lives in Imperium-Models (`models/consul`). Point CONSUL_EVAL_DIR at that
@@ -351,8 +355,8 @@ fn the_h2_reply_validates_against_the_scorers_schema() {
 
 #[test]
 fn the_critic_adapter_passes_a_clean_plan() {
-    let ran = run("critic_plan", &clean_plan_replies());
-    assert_eq!(order(&ran), PLAN_ORDER);
+    let ran = run_when("critic_plan", &plan_replies(&[]));
+    assert_eq!(called(&ran), PLAN_METHODS);
     let c = ran.json();
     assert_eq!(c["pass"], true);
     assert_eq!(c["issues"], serde_json::json!([]));
@@ -393,12 +397,9 @@ const IDEAS: &str = r#"{"in_scope": [
 
 #[test]
 fn the_improvement_pass_ranks_at_most_three_ideas_and_keeps_out_of_scope_ones_apart() {
-    let mut replies = clean_plan_replies();
-    replies.push(IDEAS);
-    let ran = run("improve_clean_plan", &replies);
-    let mut want = PLAN_ORDER.to_vec();
-    want.push("improve");
-    assert_eq!(order(&ran), want, "the defect methods run once, then one improvement pass");
+    let ran = run_when("improve_clean_plan", &plan_replies(&[(IMPROVE, IDEAS)]));
+    assert_eq!(order(&ran).last(), Some(&"improve"), "{:?}", order(&ran));
+    assert_eq!(ran.systems.len(), PLAN_METHODS.len() + 1, "the defect methods run once, then one improvement pass");
     let c = ran.json();
     let ideas = c["improvements"].as_array().expect("improvements");
     let ranks: Vec<i64> = ideas.iter().map(|i| i["rank"].as_i64().unwrap()).collect();
@@ -434,7 +435,7 @@ fn the_improvement_pass_runs_nothing_on_a_review_that_has_not_converged() {
 
 #[test]
 fn a_review_carries_no_improvements() {
-    let c = run("clean_plan", &clean_plan_replies()).json();
+    let c = run_when("clean_plan", &plan_replies(&[])).json();
     assert_eq!(c["improvements"], serde_json::json!([]));
     assert_eq!(c["out_of_scope"], serde_json::json!([]));
 }
@@ -718,7 +719,7 @@ fn a_method_that_recovers_on_its_second_try_is_counted() {
     let recovered: Vec<f64> = ran.metrics.iter().filter(|(n, _)| n == "consul_retry_recovered").map(|(_, v)| *v).collect();
     assert_eq!(recovered, [1.0], "{:?}", ran.metrics);
     // Control: a clean run recovers nothing.
-    let clean = run("clean_plan", &clean_plan_replies());
+    let clean = run_when("clean_plan", &plan_replies(&[]));
     let recovered: Vec<f64> = clean.metrics.iter().filter(|(n, _)| n == "consul_retry_recovered").map(|(_, v)| *v).collect();
     assert_eq!(recovered, [0.0], "{:?}", clean.metrics);
 }
@@ -763,7 +764,7 @@ fn requests_of<'a>(ran: &'a Ran, methods: &[&str]) -> Vec<&'a String> {
 
 #[test]
 fn every_model_pass_method_is_shown_the_clean_plans_and_no_other_kind() {
-    let ran = run("clean_plan", &clean_plan_replies());
+    let ran = run_when("clean_plan", &plan_replies(&[]));
     let shown = requests_of(&ran, &SHOT_METHODS);
     assert_eq!(shown.len(), 5, "coherence reviews reports only");
     for r in shown {
@@ -777,7 +778,7 @@ fn every_model_pass_method_is_shown_the_clean_plans_and_no_other_kind() {
 
 #[test]
 fn a_report_is_shown_the_clean_reports() {
-    let ran = run("report", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY]);
+    let ran = run_when("report", &report_replies(&[(CLAIMS, NO_CLAIMS)]));
     let shown = requests_of(&ran, &SHOT_METHODS);
     assert!(!shown.is_empty());
     for r in shown {
@@ -788,22 +789,20 @@ fn a_report_is_shown_the_clean_reports() {
 
 #[test]
 fn the_methods_that_make_no_plain_model_pass_are_shown_no_shots() {
-    let ran = run("clean_plan", &clean_plan_replies());
-    let others = requests_of(&ran, &["grounding", "rivals"]);
-    assert!(!others.is_empty());
+    let ran = run_when("clean_plan", &plan_replies(&[]));
+    let mut others = requests_of(&ran, &["rivals"]);
+    let report = run_when("report", &report_replies(&[(CLAIMS, NO_CLAIMS)]));
+    others.extend(requests_of(&report, &["grounding"]));
+    assert_eq!(others.len(), 2);
     assert!(others.iter().all(|r| !r.contains("Example input:")), "grounding and rivals show no shots");
 }
 
 #[test]
 fn the_improvement_and_delta_passes_show_no_shots() {
-    let mut replies = clean_plan_replies();
-    replies.push(IDEAS);
-    let improved = run("improve_clean_plan", &replies);
+    let improved = run_when("improve_clean_plan", &plan_replies(&[(IMPROVE, IDEAS)]));
     assert_eq!(order(&improved).last(), Some(&"improve"));
     assert!(requests_of(&improved, &["improve"]).iter().all(|r| !r.contains("Example input:")));
-    let mut replies = clean_plan_replies();
-    replies.push(r#"{"findings": [], "resolved": []}"#);
-    let delta = run("delta", &replies);
+    let delta = run_when("delta", &plan_replies(&[(DELTA, r#"{"findings": [], "resolved": []}"#)]));
     assert!(requests_of(&delta, &["delta"]).iter().all(|r| !r.contains("Example input:")));
 }
 
@@ -833,7 +832,7 @@ fn no_clean_shot_is_a_task_of_the_h2_eval_set() {
 
 #[test]
 fn the_shots_come_from_the_kind_not_the_text_and_the_artifact_stays_data() {
-    let ran = run("report_like_a_plan", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY, EMPTY]);
+    let ran = run_when("report_like_a_plan", &report_replies(&[]));
     let shown = requests_of(&ran, &SHOT_METHODS);
     assert!(!shown.is_empty(), "{:?}", order(&ran));
     for r in shown {

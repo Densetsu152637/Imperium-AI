@@ -217,6 +217,7 @@ impl Agent {
     ) -> crate::ratio::AgentSide {
         let bridge = Arc::new(RatioEvents::new(Arc::clone(&self.shared), self.id.clone()));
         let shared = Arc::clone(&self.shared);
+        let (own_effort, session) = (self.effort, Arc::clone(&self.shared));
         let agent_id = self.id.clone();
         let (tools, tool_categories) = self.tool_universe();
         let context_accounting = crate::ratio::ContextAccounting::new(&tools, tool_categories);
@@ -281,6 +282,7 @@ impl Agent {
             holder: self.holder(),
             priority: self.call_priority(),
             emit: Arc::new(move |event| shared.emitter.emit(&agent_id, event)),
+            effort: Arc::new(move || own_effort.unwrap_or_else(|| session.effort.get())),
             alias_models: self.alias_models(harness, model),
             local: model.local,
             mode: self.shared.workspace.permissions().mode(),

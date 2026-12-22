@@ -129,6 +129,7 @@ impl Loaded {
         let need = context::demand(
             request.prompt_tokens,
             self.pool.max_output_tokens.load(Ordering::SeqCst),
+            request.extra_reply,
         )?;
         let pool = self.pool.pool_tokens;
         if need > pool {

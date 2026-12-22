@@ -16,14 +16,14 @@ fn card_support(support: imperium_models::SeamSupport, ncm: bool) -> (Structured
 }
 
 /// The card of an alias that resolved to a model of its own: the run's card with that model's
-/// prices (micro-units of money per million tokens), window (a local model's is the one its
-/// launch settings plan) and what its own backend enforces.
+/// prices (micro-units of money per million tokens), reply limit (a local model's), window (a
+/// local model's is the one its launch settings plan) and what its own backend enforces.
 fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRuntime) -> Card {
     let micros = |usd: f64| (usd * 1_000_000.0).round().max(0.0) as u64;
     let (structured, logprobs) =
         card_support(runtime.seam_support(model), model.spec.starts_with("ncm:"));
     Card {
-        max_output: None,
+        max_output: runtime.reply_cap(model),
         window: if model.local {
             Some(runtime.window(model, None))
         } else {
@@ -31,7 +31,7 @@ fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRunti
         },
         structured,
         logprobs,
-        thinking_cap: false,
+        thinking_cap: model.local,
         prices: model.pricing.as_ref().map(|p| ::ratio::frame::Prices {
             input: micros(p.input_usd_per_mtok),
             output: micros(p.output_usd_per_mtok),
@@ -87,6 +87,13 @@ fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMa
         } else {
             harness.card.window
         },
+        // A local reply's limit is its reservation: Ratio then asks for that much, not for the
+        // whole window, and calls made side by side fit the pool together.
+        max_output: side
+            .model_runtime
+            .reply_cap(&side.model)
+            .or(harness.card.max_output),
+        thinking_cap: side.local,
         structured,
         logprobs,
         ..harness.card
@@ -136,7 +143,7 @@ fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMa
                                 id,
                                 &pinned,
                                 Card {
-                                    max_output: None,
+                                    max_output: side.model_runtime.reply_cap(&pinned),
                                     window: None,
                                     prices: None,
                                     ..card
@@ -385,6 +392,7 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.checkpoints = side.checkpoints.clone();
     config.aid_state.clone_from(&side.aid_state);
     config.queued = side.queued.clone();
+    config.effort = Some(Arc::clone(&side.effort));
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),

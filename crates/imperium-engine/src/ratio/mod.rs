@@ -32,7 +32,9 @@
 //! user keeps private is a labelled value while `ratio.secrets` is on; and a headless session
 //! checkpoints, rewinds and branches only a throwaway copy of its files.
 //!
-//! Host API 8 keeps backend thinking caps advisory and declines Ratio-defined tools.
+//! A program's `effort` and `thinking` reach the model (`thinking.rs`); a local model's thinking
+//! is counted and ended at its cap (`resend.rs` says what follows), so the cap is enforced there
+//! and advisory on a hosted model. Host API 8 declines Ratio-defined tools.
 //! Imperium's harnesses grant no commitment keys until the host has a commitment store.
 //!
 //! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
@@ -57,7 +59,9 @@ mod ops;
 mod program;
 mod replay;
 mod requests;
+mod resend;
 mod store;
+mod thinking;
 mod turn;
 
 use std::collections::{BTreeMap, HashMap};
@@ -104,6 +108,7 @@ pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
 pub use program::{MainSystemText, Program, ProgramError, compile};
 pub use replay::{ReplayedTurn, SetupModel, TapeReport, TurnSetup, replay_turn};
 pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
+pub(crate) use thinking::EffortNow;
 pub use turn::{
     EntryInput, Reply, TapeMode, TaskStart, TurnExtras, TurnInput, TurnOutcome, run_entry,
     run_turn, run_turn_with,
@@ -163,6 +168,8 @@ pub struct HostConfig {
     pub observer: Option<Arc<dyn Observer>>,
     /// What waits for the next safe point (steering, background notices).
     pub safe_points: Option<Arc<dyn SafePoints>>,
+    /// The effort a local model's calls have when the program sets none.
+    pub(crate) effort: Option<thinking::EffortNow>,
     /// Runs the program's tool calls through the engine's dispatch (the agent whose turn the
     /// harness runs). Without one, a tool call is checked and then answered `Unsupported`.
     pub dispatcher: Option<Arc<dyn Dispatcher>>,
@@ -240,6 +247,7 @@ impl HostConfig {
             text: None,
             observer: None,
             safe_points: None,
+            effort: None,
             dispatcher: None,
             classes: ClassTable::default(),
             redact_key: None,
@@ -283,9 +291,13 @@ pub struct RatioHost {
     entry_may_replace: bool,
     /// Whether this turn's message was appended to the main conversation.
     turn_appended: Mutex<bool>,
+    /// The main conversation's latest reply was an answer, with no tool call: a harness agent's
+    /// call from here on checks it, which the session is told once.
+    answered: AtomicBool,
     text: Option<Arc<dyn TextSink>>,
     observer: Option<Arc<dyn Observer>>,
     safe_points: Option<Arc<dyn SafePoints>>,
+    effort: Option<thinking::EffortNow>,
     /// Conversations whose labelling the observer was told of.
     announced: Mutex<std::collections::BTreeSet<i64>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
@@ -447,9 +459,11 @@ impl RatioHost {
             entry_package: config.entry_package,
             entry_may_replace: config.entry_may_replace,
             turn_appended: Mutex::new(false),
+            answered: AtomicBool::new(false),
             text: config.text,
             observer: config.observer,
             safe_points: config.safe_points,
+            effort: config.effort,
             announced: Mutex::new(std::collections::BTreeSet::new()),
             prepared: Mutex::new(None),
             changes: config.changes,
@@ -534,6 +548,7 @@ impl RatioHost {
         lock(&self.memories_used).clear();
         *lock(&self.turn_input) = None;
         self.approvals.new_turn();
+        self.answered.store(false, Ordering::SeqCst);
         self.convs.new_turn();
     }
 

@@ -17,6 +17,16 @@ impl Supervisor {
         (context > 0).then_some(u64::from(context))
     }
 
+    /// The model's reply cap, 0 for none: a loaded server's (settings apply without a restart),
+    /// else its launch's.
+    fn max_output_of(&self, id: &str) -> u32 {
+        let loaded = lock(&self.state)
+            .loaded
+            .get(id)
+            .map(|loaded| loaded.pool.max_output_tokens.load(Ordering::SeqCst));
+        loaded.unwrap_or_else(|| self.launch(id).max_output_tokens)
+    }
+
     /// Where `id` stands for a requester of `session` (`None`: every claim is another session's).
     fn availability_of(&self, id: &str, session: Option<&str>) -> Availability {
         let Some(model) = self.model(id) else {
@@ -113,13 +123,20 @@ impl LocalModels for Supervisor {
         if !self.has_model(id) {
             return None;
         }
-        // A loaded server's reply cap (settings apply without a restart), else its launch's.
-        let loaded = lock(&self.state)
-            .loaded
-            .get(id)
-            .map(|loaded| loaded.pool.max_output_tokens.load(Ordering::SeqCst));
-        let cap = loaded.unwrap_or_else(|| self.launch(id).max_output_tokens);
-        Some(u64::from(context::reply_tokens(cap)))
+        Some(u64::from(context::reply_tokens(self.max_output_of(id))))
+    }
+
+    fn reply_cap(&self, id: &str) -> Option<u64> {
+        if !self.has_model(id) {
+            return None;
+        }
+        let cap = self.max_output_of(id);
+        (cap > 0).then_some(u64::from(cap))
+    }
+
+    fn thinking_allowance(&self, _id: &str) -> Option<u32> {
+        let limit = self.settings.max_thinking_tokens;
+        (limit > 0).then_some(limit)
     }
 
     fn slots(&self, id: &str) -> Option<u32> {

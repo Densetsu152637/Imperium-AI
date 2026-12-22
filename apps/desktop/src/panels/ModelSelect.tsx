@@ -314,11 +314,29 @@ export function PermissionModeSelect({
 /** A reasoning effort level, as `session.control` `set_effort` takes it. */
 export type Effort = "low" | "medium" | "high" | "max";
 
+// How long a local model may think in one call follows the level: the shares are the engine's
+// (`Effort::thinking_limit`), of the setting `runtime.llamacpp.max_thinking_tokens`.
 const EFFORT_OPTIONS: SelectOption[] = [
-  { value: "low", label: "Low effort", description: "Thinks briefly: fastest and cheapest" },
-  { value: "medium", label: "Medium effort", description: "The usual balance" },
-  { value: "high", label: "High effort", description: "Thinks longer on hard problems" },
-  { value: "max", label: "Max effort", description: "The most the model's backend allows" },
+  {
+    value: "low",
+    label: "Low effort",
+    description: "Thinks briefly: fastest and cheapest. Local models: a quarter of the thinking limit",
+  },
+  {
+    value: "medium",
+    label: "Medium effort",
+    description: "The usual balance. Local models: the thinking limit set in Settings",
+  },
+  {
+    value: "high",
+    label: "High effort",
+    description: "Thinks longer on hard problems. Local models: twice the thinking limit",
+  },
+  {
+    value: "max",
+    label: "Max effort",
+    description: "The most the model's backend allows. Local models: four times the thinking limit",
+  },
 ];
 
 /**

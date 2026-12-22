@@ -78,6 +78,7 @@ fn settings() -> LlamaCppSettings {
         initial_pool: imperium_config::ContextLimit::Tokens(imperium_config::INITIAL_POOL_TOKENS),
         flash_attn: "auto".into(),
         max_output_tokens: 8192,
+        max_thinking_tokens: 4096,
         models: Default::default(),
         ram_headroom_mb: 0,
         cache_ram_mb: 0,

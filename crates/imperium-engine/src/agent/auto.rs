@@ -25,6 +25,7 @@
 //! `permissions.auto.flagged_model` and the user's yes in this session, which is journalled.
 
 use imperium_api::framing::{defuse_harness_tags, escape_wrapper_tag};
+use imperium_models::{Enforced, RequestSeam};
 use imperium_policy::auto_scope::{self, Screened};
 use std::sync::atomic::AtomicBool;
 
@@ -35,6 +36,9 @@ use super::*;
 /// a verdict after the reasoning a model still does when thinking could not be switched off.
 const MAX_CLASSIFY_TOKENS: u32 = 1_024;
 const MAX_CLASSIFY_SECONDS: u64 = 120;
+/// The form of a verdict, for a server that enforces one. The reason's bound keeps it well inside
+/// [`MAX_CLASSIFY_TOKENS`].
+const VERDICT_SCHEMA: &str = r#"{"type":"object","properties":{"verdict":{"type":"string","enum":["allow","ask"]},"reason":{"type":"string","minLength":1,"maxLength":300}},"required":["verdict","reason"],"additionalProperties":false}"#;
 /// How much of the call and of the conversation the classifier reads.
 const MAX_ARGUMENT_CHARS: usize = 3_000;
 /// The longest command or path the classifier is given whole; one longer is not classified, since
@@ -1108,10 +1112,17 @@ impl Agent {
                 .client_for(model, &holder, prompt_tokens, false)
                 .await
                 .map_err(|error| Failure::Failed(format!("{} failed: {error}", model.spec)))?;
-            let mut ignore = |_: &str| {};
+            let mut ignore = |_: StreamDelta<'_>| {};
+            // A llama.cpp server is held to the verdict's form by a grammar, so its reply is a
+            // verdict whatever the model would say around it. Read as strictly either way.
+            let seam = RequestSeam {
+                schema: (ticket.client.seam_support().schema == Some(Enforced::Grammar))
+                    .then(|| VERDICT_SCHEMA.to_owned()),
+                ..crate::thinking::side_call(model.local)
+            };
             let result = ticket
                 .client
-                .stream(
+                .stream_seam(
                     ChatRequest {
                         model: &model.model,
                         messages: request,
@@ -1123,15 +1134,16 @@ impl Agent {
                             }),
                         ),
                         // A verdict needs no deliberation: a model that can reason is asked for
-                        // the least, which a local llama.cpp model's request turns into
-                        // `enable_thinking: false`.
+                        // the least, and a local one's thinking is switched off (`side_call`).
                         effort: model
                             .reasons(self.shared.local.as_deref())
                             .then_some(Effort::Low),
                     },
+                    &seam,
                     &mut ignore,
                 )
                 .await
+                .map(|sent| sent.completion)
                 .map_err(|error| {
                     self.book_failed_call(&error, &model.spec);
                     let reason = format!("{} failed: {error}", model.spec);
