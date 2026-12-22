@@ -18,6 +18,11 @@
 //! chose as `sh`. The variables are set by the last step, inside the sandbox, so none of them can
 //! change how the first two run.
 //!
+//! The three run folders are plain folders here, not the mount points bubblewrap makes, and every
+//! command of a run uses the same ones. So no command may remove, rename or replace them, and one
+//! that is not its own plain folder in the run folder any more is refused before it is opened: a
+//! link left in its place would otherwise open what it leads to for the next command.
+//!
 //! Limits: macOS has no process or IPC namespace, so a command shares the host's (it cannot
 //! signal or inspect a process outside its sandbox), and it has no private `/tmp`: writing there
 //! fails and `TMPDIR` names the run's own folder.
@@ -192,6 +197,8 @@ fn ancestors(paths: &[PathBuf]) -> Vec<&Path> {
 }
 
 /// The profile. Seatbelt takes the last rule that matches, so what is never opened comes last.
+/// `subpath` matches the folder itself too, so the rule before that one keeps the writable folders
+/// where they are: what is in them may be removed and renamed, they may not.
 fn profile(opened: &Opened) -> Result<String, SandboxError> {
     let readable = filters("subpath", &opened.readable)?;
     let writable = filters("subpath", &opened.writable)?;
@@ -243,6 +250,10 @@ fn profile(opened: &Opened) -> Result<String, SandboxError> {
         rules.push("(deny network*)".to_owned());
     }
     rules.push(format!(
+        "(deny file-write-unlink file-write-create{})",
+        filters("literal", &opened.writable)?
+    ));
+    rules.push(format!(
         "(deny file-read* file-write* file-link file-map-executable process-exec*{})",
         names("subpath", &NEVER_OPENED)
     ));
@@ -258,6 +269,23 @@ fn resolved(path: &Path) -> Result<PathBuf, SandboxError> {
         )));
     }
     canonical(path).map_err(|error| SandboxError::io(format!("reading {}", path.display()), error))
+}
+
+/// The canonical form of one of the run's folders, refused unless it is a real folder directly in
+/// `folder` (the run folder's canonical form) under its own name. An earlier command of the run
+/// could write there, so a link in its place, or a path that leads elsewhere, is never opened.
+fn run_folder(path: &Path, folder: &Path) -> Result<PathBuf, SandboxError> {
+    let found = resolved(path)?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| SandboxError::io(format!("reading {}", path.display()), error))?;
+    let expected = path.file_name().map(|name| folder.join(name));
+    if !meta.is_dir() || expected.as_ref() != Some(&found) {
+        return Err(SandboxError::Invalid(format!(
+            "{} is not the run's own folder (it was replaced, or lies outside the run folder)",
+            path.display()
+        )));
+    }
+    Ok(found)
 }
 
 /// The canonical form of a read grant, refused when it touches the run folder or a place that is
@@ -293,7 +321,7 @@ fn checked_grant(grant: &Path, folder: &Path) -> Result<PathBuf, SandboxError> {
 fn opened(spec: &SandboxSpec) -> Result<Opened, SandboxError> {
     let run = &spec.run;
     let folder = resolved(&run.folder)?;
-    let workspace = resolved(&run.workspace)?;
+    let workspace = run_folder(&run.workspace, &folder)?;
     let cwd = resolved(&spec.cwd)?;
     if !within(&key(&cwd), &key(&workspace)) {
         return Err(SandboxError::Invalid(format!(
@@ -301,7 +329,11 @@ fn opened(spec: &SandboxSpec) -> Result<Opened, SandboxError> {
             spec.cwd.display()
         )));
     }
-    let writable = vec![workspace, resolved(&run.home)?, resolved(&run.tmp)?];
+    let writable = vec![
+        workspace,
+        run_folder(&run.home, &folder)?,
+        run_folder(&run.tmp, &folder)?,
+    ];
     let grants = spec
         .read_grants
         .iter()
@@ -544,6 +576,68 @@ mod tests {
             assert!(!rules(writes[0], folder).is_empty(), "{folder:?}");
         }
         assert!(writes[1].contains("/dev/null"));
+    }
+
+    #[test]
+    fn the_runs_folders_cannot_be_removed_or_replaced() {
+        let fixture = fixture();
+        let text = text(&fixture.spec());
+        let paths = fixture.run.paths();
+        let lines: Vec<&str> = text.lines().collect();
+        let at = |start: &str| {
+            lines
+                .iter()
+                .rposition(|rule| rule.starts_with(start))
+                .unwrap_or_else(|| panic!("no {start}: {text}"))
+        };
+        let kept = at("(deny file-write-unlink file-write-create ");
+        // The last rule that matches wins, so it stands after every rule that allows a write.
+        assert!(kept > at("(allow file-write*"), "{text}");
+        for folder in [&paths.workspace, &paths.home, &paths.tmp] {
+            let literal = format!("(literal \"{}\")", folder.display());
+            assert!(lines[kept].contains(&literal), "{}", lines[kept]);
+        }
+    }
+
+    /// Whatever put it there, a link in a run folder's place is never opened.
+    #[test]
+    fn a_run_folder_replaced_by_a_link_or_lying_elsewhere_is_refused() {
+        type Pick = fn(&mut crate::RunPaths) -> &mut PathBuf;
+        let picks: [Pick; 3] = [
+            |paths| &mut paths.workspace,
+            |paths| &mut paths.home,
+            |paths| &mut paths.tmp,
+        ];
+        for pick in picks {
+            let fixture = fixture();
+            let host = fixture.base.join("host");
+            fs::create_dir(&host).unwrap();
+
+            // Named as somewhere else.
+            let mut elsewhere = fixture.spec();
+            pick(&mut elsewhere.run).clone_from(&host);
+            elsewhere.cwd.clone_from(&elsewhere.run.workspace);
+            assert!(matches!(opened(&elsewhere), Err(SandboxError::Invalid(_))));
+
+            let mut spec = fixture.spec();
+            assert!(opened(&spec).is_ok());
+            let place = pick(&mut spec.run).clone();
+            fs::remove_dir(&place).unwrap();
+            // To a host folder, to the whole disk, and to another folder of the same run.
+            for target in [
+                host.as_path(),
+                Path::new("/"),
+                fixture.run.paths().folder.as_path(),
+            ] {
+                std::os::unix::fs::symlink(target, &place).unwrap();
+                assert!(
+                    matches!(opened(&spec), Err(SandboxError::Invalid(_))),
+                    "{place:?} -> {target:?}"
+                );
+                assert!(fixture.backend().command(&spec).is_err());
+                fs::remove_file(&place).unwrap();
+            }
+        }
     }
 
     #[test]

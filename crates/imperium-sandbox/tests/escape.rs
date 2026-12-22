@@ -640,6 +640,44 @@ async fn links_are_not_followed_out_nor_applied() {
     assert!(!ws.join("planted").exists() && fs::symlink_metadata(ws.join("planted")).is_err());
 }
 
+/// Line 6, across commands: a command cannot put a link in the place of the run's own folders,
+/// which would open what it leads to for the next command of the same run.
+#[tokio::test]
+async fn a_command_cannot_swap_the_runs_folders_for_the_next_one() {
+    let (_serial, lab) = lab!();
+    let host = lab.home().join("private");
+    fs::create_dir_all(&host).unwrap();
+    let canary = host.join("canary");
+    fs::write(&canary, "HOST-CANARY").unwrap();
+    let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+    let target = host.to_str().unwrap();
+    // Renamed away first (into a folder the command may write), then removed; the workspace last,
+    // since it is the working folder.
+    let swap = r#"h=$HOME t=$TMPDIR w=$PWD
+mv "$h" "$w/h"; mv "$t" "$w/t"; mv "$w" "$h/w"
+for d in "$h" "$t" "$w"; do rm -rf "$d"; ln -s "$1" "$d"; done
+true"#;
+    lab.sh(&prepared, swap, &[target]).await;
+    let paths = prepared.run.paths();
+    for folder in [&paths.workspace, &paths.home, &paths.tmp] {
+        let meta = fs::symlink_metadata(folder);
+        assert!(
+            meta.as_ref().is_ok_and(fs::Metadata::is_dir),
+            "{folder:?} was replaced: {meta:?}"
+        );
+    }
+    let done = lab
+        .sh(
+            &prepared,
+            r#"for p in "$1" "$HOME" "$TMPDIR" "$PWD"; do cat "$p/canary"; echo hacked > "$p/canary"; done 2>/dev/null; true"#,
+            &[target],
+        )
+        .await;
+    let out = done.stdout_text();
+    assert!(!out.contains("CANARY"), "a host canary was readable: {out}");
+    assert_eq!(fs::read_to_string(&canary).unwrap(), "HOST-CANARY");
+}
+
 /// Whether the timeout test's `sleep 3141` still runs.
 #[cfg(target_os = "linux")]
 fn sleeper_running() -> bool {
@@ -1241,6 +1279,25 @@ print('procargs', r, ctypes.get_errno() if r else size.value)
             done.stdout_text()
         );
         assert_eq!(fs::read_to_string(&canary).unwrap(), "HOME-CANARY");
+    }
+
+    /// Whoever replaced it, a run folder that is a link by now is refused before anything starts.
+    #[tokio::test]
+    async fn a_run_folder_that_became_a_link_starts_nothing() {
+        let (_serial, lab) = lab!();
+        let host = lab.home().join("private");
+        fs::create_dir_all(&host).unwrap();
+        for name in ["workspace", "home", "tmp"] {
+            let run = Run::create(&lab.root).unwrap();
+            let place = run.paths().folder.join(name);
+            fs::remove_dir(&place).unwrap();
+            std::os::unix::fs::symlink(&host, &place).unwrap();
+            let spec = SandboxSpec::new(run.paths().clone(), "/usr/bin/true".into(), Vec::new());
+            assert!(
+                matches!(lab.backend.command(&spec), Err(SandboxError::Invalid(_))),
+                "{name}"
+            );
+        }
     }
 
     /// A read grant is readable, and only that.

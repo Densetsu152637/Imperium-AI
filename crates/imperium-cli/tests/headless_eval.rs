@@ -1802,17 +1802,21 @@ async fn tools_core_sets_the_core() {
 /// What a refused command tells the model.
 const REFUSAL: &str = "Commands run only in a throwaway sandbox, and none is available here";
 
-/// Whether this machine has a working throwaway sandbox backend (bubblewrap, on Linux).
+/// Whether this machine has a working throwaway sandbox backend (bubblewrap on Linux, Seatbelt on
+/// macOS).
 fn has_throwaway() -> bool {
-    if !cfg!(target_os = "linux") {
+    use imperium_sandbox::{Backend as _, Bubblewrap, RunRoot, Seatbelt};
+    let Some(root) = RunRoot::default_path().map(RunRoot::new) else {
         return false;
-    }
-    use imperium_sandbox::Backend as _;
-    imperium_sandbox::RunRoot::default_path().is_some_and(|root| {
-        imperium_sandbox::Bubblewrap::discover(imperium_sandbox::RunRoot::new(root))
-            .probe()
-            .is_available()
-    })
+    };
+    let probe = if cfg!(target_os = "macos") {
+        Seatbelt::discover(root).probe()
+    } else if cfg!(target_os = "linux") {
+        Bubblewrap::discover(root).probe()
+    } else {
+        return false;
+    };
+    probe.is_available()
 }
 
 /// `extra`, with `--sandbox none` first where the machine has a throwaway sandbox, so a test of
@@ -2827,9 +2831,10 @@ async fn a_headless_task_invokes_a_plugin_skill_by_name() {
     assert!(error.to_string().contains("is not a folder"), "{error:#}");
 }
 
-// A headless run with a throwaway sandbox (Linux with bubblewrap): its commands run against a
-// copy of the workspace that is deleted when the run ends, and reach the host only through
-// `--sandbox-apply`. Skipped where there is no backend, unless `IMPERIUM_REQUIRE_THROWAWAY=1`.
+// A headless run with a throwaway sandbox (bubblewrap on Linux, Seatbelt on macOS): its commands
+// run against a copy of the workspace that is deleted when the run ends, and reach the host only
+// through `--sandbox-apply`. Skipped where there is no backend, unless
+// `IMPERIUM_REQUIRE_THROWAWAY=1`.
 
 fn throwaway_or_skip() -> bool {
     if has_throwaway() {
@@ -2910,7 +2915,12 @@ async fn sandboxed_commands_run_in_a_copy_that_reaches_the_host_only_with_apply(
         // The JSON says where they ran and what changed, with the copy's hash.
         let sandbox = &out["sandbox"];
         assert_eq!(sandbox["available"], true, "{out:#}");
-        assert_eq!(sandbox["backend"], "bwrap");
+        let backend = if cfg!(target_os = "macos") {
+            "seatbelt"
+        } else {
+            "bwrap"
+        };
+        assert_eq!(sandbox["backend"], backend);
         assert_eq!(sandbox["applied"], apply);
         let changes = sandbox["changes"].as_array().unwrap();
         assert_eq!(changes.len(), 1, "{out:#}");
