@@ -83,7 +83,7 @@ mod tests {
                 minor: 118
             }
         );
-        assert!(PROTOCOL_VERSION.minor >= crate::session::SCOPE_EJECTED_PROTOCOL.minor);
+        const { assert!(PROTOCOL_VERSION.minor >= crate::session::SCOPE_EJECTED_PROTOCOL.minor) };
     }
 
     /// Session modes own 0.120: a daemon of the version below it would drop `mode` unread.
