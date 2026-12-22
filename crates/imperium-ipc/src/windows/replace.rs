@@ -453,7 +453,13 @@ fn security(
     if converted == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((descriptor, comparable(&take_wide(text))))
+    // A part the file does not have, such as a label, may have no text at all.
+    let text = if text.is_null() {
+        String::new()
+    } else {
+        take_wide(text)
+    };
+    Ok((descriptor, comparable(&text)))
 }
 
 /// The text of one part of a security descriptor without the flags that only record how its
