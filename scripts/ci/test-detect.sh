@@ -414,22 +414,37 @@ expect "an edit of detect.sh runs python-cas" true "$(pr_output python_cas "$bef
 expect "an edit of detect.sh runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
 
 train_output() {
-  DIFF_BASE="$2" BASE_REF="$3" HEAD_REF="$4" SECURITY_LABEL="$5" bash "$here/detect-train.sh" |
+  DIFF_BASE="$2" BASE_REF="$3" HEAD_REF="$4" bash "$here/detect-train.sh" |
     sed -n "s/^$1=//p"
 }
-expect "CI edits require security checks in a train node" true "$(train_output security "$before" release/0.2.545 node false)"
-expect "CI edits require security checks on departure" true "$(train_output security "$before" experimental release/0.2.545 false)"
-expect "a direct experimental node keeps its existing coverage" false "$(train_output security "$before" experimental node false)"
-expect "missing diff requires security checks" true "$(train_output security "" release/0.2.545 node false)"
+coverage() { # coverage <output> <base ref> <head ref> [security label]
+  BASE_REF="$2" HEAD_REF="$3" SECURITY_LABEL="${4:-false}" bash "$here/detect-train.sh" coverage |
+    sed -n "s/^$1=//p"
+}
+expect "a CI edit is sensitive in a train node" true "$(train_output security "$before" release/0.2.545 node)"
+expect "a CI edit is sensitive on departure" true "$(train_output security "$before" experimental release/0.2.545)"
+expect "a direct experimental node is not classified" false "$(train_output security "$before" experimental node)"
+expect "a missing diff counts as sensitive" true "$(train_output security "" release/0.2.545 node)"
 change apps/desktop/src/App.tsx y
-expect "a normal web edit uses the light gate" true "$(train_output light "$before" release/0.2.545 node false)"
-expect "the security label upgrades a normal edit" false "$(train_output light "$before" release/0.2.545 node true)"
+expect "a normal web edit is not sensitive" false "$(train_output security "$before" release/0.2.545 node)"
+for label in false true; do
+  expect "a train node gets the light checks (security label: $label)" true \
+    "$(coverage light release/0.2.545 node "$label")"
+  expect "a train node is not a full train (security label: $label)" false \
+    "$(coverage full release/0.2.545 node "$label")"
+done
+for base in experimental main; do
+  expect "a release train into $base runs the full suites" true "$(coverage full "$base" release/0.2.545)"
+  expect "a release train into $base gets no light checks" false "$(coverage light "$base" release/0.2.545)"
+  expect "a direct pull request into $base is not a train" false "$(coverage full "$base" node true)"
+  expect "a direct pull request into $base gets no light checks" false "$(coverage light "$base" node true)"
+done
 before="$(git rev-parse HEAD)"
 git mv crates/imperium-limits/src/lib.rs docs/old-limits.md
 git commit -qm "move a security path"
-expect "moving a security path still requires full CI" true "$(train_output security "$before" release/0.2.545 node false)"
+expect "moving a security path is still sensitive" true "$(train_output security "$before" release/0.2.545 node)"
 
-# One case per sensitive area, then ordinary files of the mixed crates, which stay light.
+# One case per sensitive area, then ordinary files of the mixed crates, which are not sensitive.
 for path in \
   crates/imperium-policy/src/floor.rs crates/imperium-engine/src/agent/auto.rs \
   crates/imperium-engine/src/ratio/gate.rs crates/imperium-engine/src/ratio/approvals.rs \
@@ -464,7 +479,7 @@ for path in \
   crates/imperium-core/src/autofix/review/feedback.rs crates/imperium-core/src/autofix/targets.rs \
   .github/actions/setup/action.yml scripts/ci/gate.sh deny.toml runtimes/monty.env; do
   change "$path" sensitive
-  expect "$path requires security checks" true "$(train_output security "$before" release/0.2.545 node false)"
+  expect "$path is sensitive" true "$(train_output security "$before" release/0.2.545 node)"
 done
 for path in \
   crates/imperium-engine/src/agent/prompts.rs crates/imperium-engine/src/agent/compaction.rs \
@@ -474,7 +489,7 @@ for path in \
   crates/imperium-cloud-fake/src/world.rs crates/imperium-core/tests/permission_mode.rs \
   packages/ui/src/styles/tokens/base.css docs/journeys/policy/rules.md; do
   change "$path" ordinary
-  expect "$path stays light" true "$(train_output light "$before" release/0.2.545 node false)"
+  expect "$path is not sensitive" false "$(train_output security "$before" release/0.2.545 node)"
 done
 
 # The train's own pull request runs the full suites: ci.yml must keep that wired, without regard to
@@ -483,9 +498,22 @@ ci="$here/../../.github/workflows/ci.yml"
 wired() {
   if grep -qF -- "$1" "$ci"; then echo true; else echo false; fi
 }
+# A base change (`edited`) must start a new run, or the checks of the old base keep standing: a pull
+# request moved out of a release train would keep its light gate and a skipped experimental one.
+expect "ci.yml re-runs on a base change" true \
+  "$(wired '    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]')"
+expect "ci.yml skips nothing by event action (a skipped gate passes a required check)" false \
+  "$(wired 'github.event.action')"
+expect "the bundle check re-runs on a base change" true "$(
+  grep -qF -- '    types: [opened, synchronize, reopened, ready_for_review, edited]' \
+    "$here/../../.github/workflows/bundle-check.yml" && echo true || echo false
+)"
 full="steps.train.outputs.full == 'true' || "
-expect "a release branch into experimental or main is marked full" true \
-  "$(wired '[[ ( "$BASE_REF" == experimental || "$BASE_REF" == main ) && "$HEAD_REF" == release/* ]]')"
+expect "ci.yml takes light and full from the branches alone" true \
+  "$(wired 'bash scripts/ci/detect-train.sh coverage >> "$GITHUB_OUTPUT"')"
+expect "ci.yml takes only the sensitive-path answer from the base's detector" true \
+  "$(wired "grep '^security=' <<< \"\$classified\" >> \"\$GITHUB_OUTPUT\"")"
+expect "a sensitive path does not start the full suites" false "$(wired "steps.train.outputs.security == 'true'")"
 expect "a full train runs the code jobs" true "$(wired "code: \${{ $full")"
 expect "a full train runs the Windows legs" true "$(wired "windows: \${{ $full")"
 expect "a full train that is not a draft runs the heavy jobs" true "$(wired "&& ($full")"
