@@ -825,7 +825,7 @@ async fn nothing_but_an_evaluation_is_opened_to_a_person_over_ssh() {
         ),
         (
             ConfigSet::NAME,
-            json!({"key": "limits.mode", "value": "off"}),
+            json!({"key": "permissions.mode", "value": "full"}),
         ),
         (
             "permissions.add_rule",

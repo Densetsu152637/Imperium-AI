@@ -97,11 +97,11 @@ pub(super) fn is_another_machine(client: IpAddr) -> bool {
     let networks = Networks::new_with_refreshed_list();
     !networks.is_empty()
         && !networks.iter().any(|(name, data)| {
-            is_virtual(name)
-                && data
-                    .ip_networks()
-                    .iter()
-                    .any(|network| in_network(client, network.addr, network.prefix))
+            data.ip_networks().iter().any(|network| {
+                // An address of an interface that is down is listed, though it cannot be bound.
+                network.addr == client
+                    || (is_virtual(name) && in_network(client, network.addr, network.prefix))
+            })
         })
 }
 
