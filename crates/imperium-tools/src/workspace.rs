@@ -790,6 +790,17 @@ impl Workspace {
         &self.sandbox
     }
 
+    /// Refuses a command whose control characters the shell that would run it here does not read
+    /// as meant (a Windows path with single backslashes in JSON). Every way to start a command
+    /// checks this too; a caller asks first so that nobody is asked to approve one.
+    ///
+    /// # Errors
+    ///
+    /// [`ToolError::ControlText`], with what was received.
+    pub fn check_command_text(&self, command: &str) -> Result<(), ToolError> {
+        crate::control_text::check_command(self, command)
+    }
+
     /// Resolves a path to read (relative to the root, or absolute inside any folder or grant) to
     /// an absolute path inside the workspace. The path itself need not exist yet; its nearest
     /// existing ancestor must lie inside one of the folders or grants after resolving symbolic

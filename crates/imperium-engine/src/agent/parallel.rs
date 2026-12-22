@@ -11,8 +11,8 @@
 //!
 //! The results the model sees are those of a sequential run. A read whose output the run did not
 //! keep (its task panicked, or the session was stopped while the run was reading) is simply read
-//! again when its call's turn comes, exactly as without the setting. A stop therefore changes
-//! nothing but time: reads still running are dropped, but a `glob` or `grep` already walking the
+//! again when its call's turn comes, exactly as without the setting (after a stop, that is once the
+//! session is resumed). A stop therefore changes nothing but time: reads still running are dropped, but a `glob` or `grep` already walking the
 //! tree on the blocking pool cannot be aborted and finishes in the background, its result
 //! discarded.
 //!
@@ -201,7 +201,7 @@ impl Agent {
             return covered;
         }
         let mut stop = self.shared.controls.stop_signal();
-        // A stopped session runs its calls as it always did.
+        // A stopped session reads nothing ahead: its calls wait for the resume.
         let stopped = *stop.borrow_and_update();
         if stopped || !self.shared.snapshot_ready().await {
             return covered;

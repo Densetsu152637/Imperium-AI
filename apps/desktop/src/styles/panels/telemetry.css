@@ -1,8 +1,10 @@
 /* Empty states inside a panel are quieter and tighter than a full view's, so a short stacked
-   panel shows the title and its line instead of clipping the line. */
+   panel shows the title and its line instead of clipping the line. The panel's body pads its
+   sides already; the state adds none, so its line has the body's whole width and stays one line
+   in a side column that gave its gutter away (shell/columns.css). */
 .empty-state.compact {
   gap: var(--sp-1);
-  padding: var(--sp-1) var(--sp-3);
+  padding: var(--sp-1) 0;
 }
 
 /* A compact empty state's action sits close under its line. */

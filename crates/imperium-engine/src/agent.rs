@@ -42,7 +42,7 @@ pub(crate) use attachments::describing_model_for;
 mod authority;
 mod auto;
 mod background;
-mod call_repair;
+pub(crate) mod call_repair;
 mod catalog;
 mod compaction;
 mod delegation;
@@ -564,7 +564,8 @@ impl Agent {
         }
         let (system, spans) = join_parts(parts);
         let inbox = shared.inboxes.open(&id);
-        shared.agents.register(&id, &role, &model);
+        let capped = shared.workspace.permissions().is_capped();
+        shared.agents.register(&id, &role, &model, capped);
         let mut agent = Agent {
             spans: HashMap::from([(0, spans)]),
             can_delegate,
