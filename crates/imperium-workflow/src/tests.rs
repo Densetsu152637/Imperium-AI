@@ -88,11 +88,14 @@ fn checked_pack_rejects_an_escaping_entry_and_an_unreadable_manifest() {
     write(&root, "AGENTS.md", "# Local entry\n");
     write(project.path(), "outside.md", "# Outside entry\n");
     write(&root, "imperium-workflow.toml", "entry = '../outside.md'\n");
-    assert!(matches!(
-        Pack::load_local_checked(&root),
-        Err(PackError::NoEntry(..))
-    ));
-    assert_eq!(Pack::load(&root).unwrap().entry, "../outside.md");
+    // A manifest path must exist in the pack it names, so a file outside it is refused by
+    // both loaders, not only the checked one.
+    for loaded in [Pack::load_local_checked(&root), Pack::load(&root)] {
+        assert!(matches!(
+            loaded,
+            Err(PackError::MissingPaths { paths, .. }) if paths == ["../outside.md"]
+        ));
+    }
 
     std::fs::write(root.join("imperium-workflow.toml"), [0xff]).unwrap();
     assert!(matches!(
