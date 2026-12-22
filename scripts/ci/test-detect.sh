@@ -404,6 +404,14 @@ change mods/example/notes.json x
 expect "a file the lint does not read skips the web job" false "$(pr_output web "$before" pull_request experimental '[]')"
 change crates/imperium-limits/src/lib.rs x
 expect "a limits crate edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+change crates/imperium-policy/src/auto_scope/forms.rs x
+expect "an edit of only the command screen runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+change crates/imperium-policy/src/rules/reader/cmdline.rs x
+expect "an edit of the shell reader the screen uses runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+change crates/imperium-policy/tests/screen_windows_oracle.rs x
+expect "an edit of the screen's tests runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
+change crates/imperium-policy/src/settings.rs x
+expect "another policy crate edit skips Windows" false "$(pr_output windows "$before" pull_request experimental '[]')"
 change apps/desktop/src-tauri/tauri.conf.json x
 expect "a desktop shell edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
 change scripts/ci/gate.sh x

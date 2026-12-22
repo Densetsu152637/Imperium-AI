@@ -5,7 +5,8 @@ name: Nightly
 # write MEASURE lines to the run summary (the one assertion among them, a 2 second floor on the
 # script worker's release cold start, catches a broken worker), and the relay protocol's fuzz run, so
 # a change to the lockfile or toolchain alone (which no longer runs it on the pull request) is still
-# fuzzed within a day. It runs on the default branch, `experimental`, and by hand.
+# fuzzed within a day; and the auto-mode command screen's fuzz run, on the nights after its crate
+# changed. It runs on the default branch, `experimental`, and by hand.
 on:
   schedule:
     - cron: "23 3 * * *"
@@ -101,5 +102,87 @@ jobs:
         with:
           name: remote-proto-fuzz-artifacts
           path: crates/imperium-remote-proto/fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Whether the policy crate changed on this branch in the last three days: a change is then fuzzed
+  # on up to three nights, and one failed or late nightly run does not leave it out. A run by hand
+  # always fuzzes.
+  screen-changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      fuzz: ${{ steps.changes.outputs.fuzz }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # Along the first parents a merge counts when it was merged, not when it was written.
+          commits="$(git log --first-parent --since='3 days ago' --format=%h -- \
+            crates/imperium-policy .github/workflows/nightly.yml)"
+          if [ "$EVENT_NAME" != schedule ] || [ -n "$commits" ]; then
+            echo 'fuzz=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'fuzz=false' >> "$GITHUB_OUTPUT"
+          fi
+          echo "Policy crate changes: ${commits:-none}" >> "$GITHUB_STEP_SUMMARY"
+
+  # The auto-mode command screen (crates/imperium-policy/src/auto_scope) under cargo fuzz for 10
+  # minutes, started from every line of the auto-mode corpus.
+  screen-fuzz:
+    needs: screen-changes
+    if: needs.screen-changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # libFuzzer's sanitizer flags need nightly; the workspace's own toolchain stays stable.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/imperium-policy/fuzz -> target
+          save-if: ${{ github.ref == 'refs/heads/experimental' }}
+      - name: Install cargo-fuzz
+        timeout-minutes: 10
+        run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
+      - name: Seed the corpus and the lockfile
+        working-directory: crates/imperium-policy
+        run: |
+          set -euo pipefail
+          # The workspace's lockfile pins every dependency the two share.
+          cp ../../Cargo.lock fuzz/Cargo.lock
+          mkdir -p fuzz/corpus/screen
+          count=0
+          # A case is `<allow|block> <read|edit|command> <path or line>`: the seed is the last part.
+          while read -r _ _ text; do
+            count=$((count + 1))
+            printf '%s' "$text" > "fuzz/corpus/screen/auto-corpus-$count"
+          done < <(grep -hE '^(allow|block) ' tests/auto_corpus/*.txt)
+          echo "$count seeds"
+          [ "$count" -gt 0 ]
+      - name: Fuzz the screen for 10 minutes
+        timeout-minutes: 25
+        working-directory: crates/imperium-policy
+        run: |
+          set -euo pipefail
+          cargo +nightly fuzz build screen
+          cargo +nightly fuzz run screen -- -max_total_time=600 -timeout=25 -rss_limit_mb=2048
+      # The input that crashed, for reproducing with `cargo +nightly fuzz run screen <file>`.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screen-fuzz-artifacts
+          path: crates/imperium-policy/fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 7

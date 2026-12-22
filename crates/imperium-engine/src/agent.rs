@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use imperium_api::framing::ToolOutput;
 use imperium_api::{ChatMessage, ToolCall, ToolSpec, Usage};
 use imperium_api::{
     Effort, Load, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest, ToolContext,
@@ -38,6 +39,7 @@ use imperium_protocol::methods::{Compaction, ContextFit};
 
 mod attachments;
 pub(crate) use attachments::describing_model_for;
+mod authority;
 mod auto;
 mod background;
 pub(crate) mod call_repair;
@@ -282,6 +284,9 @@ pub(crate) struct Agent {
     /// Set by a `tool.before` hook that rewrote the call in flight: the new arguments, for
     /// `run_tool` to check as a new call.
     pending_rewrite: Mutex<Option<String>>,
+    /// Whether the user approved the call in flight, of one of the agent's own tools, because an
+    /// ask rule asked: the tool's own policy (memory's) does not ask about it again.
+    rule_approved: std::sync::atomic::AtomicBool,
     /// While a rewritten call runs: the arguments the model gave, as the user is shown them.
     rewritten_from: Mutex<Option<String>>,
     /// The arguments the latest call ran with when a hook rewrote them.
@@ -639,6 +644,7 @@ impl Agent {
             turn_cost: turn::TurnCost::default(),
             bridged: std::sync::atomic::AtomicBool::new(false),
             pending_rewrite: Mutex::new(None),
+            rule_approved: std::sync::atomic::AtomicBool::new(false),
             rewritten_from: Mutex::new(None),
             ran_rewritten: Mutex::new(None),
             prefetched: Mutex::new(HashMap::new()),

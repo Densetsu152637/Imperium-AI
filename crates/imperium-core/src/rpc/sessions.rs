@@ -414,8 +414,14 @@ impl Connection {
                     let admitted = self.steering_gate(&params.session_id, "ask an agent");
                     let session = admitted.and_then(|()| self.session(&params.session_id));
                     async move {
-                        let answer = session?
-                            .ask_knowledge(&params.agent_id, &params.question, params.timeout_s)
+                        // In a statement of its own: the session's handle is let go before the
+                        // wait, which must not keep an archived or deleted session.
+                        let asked = session?.ask_knowledge(
+                            &params.agent_id,
+                            &params.question,
+                            params.timeout_s,
+                        );
+                        let answer = asked
                             .await
                             .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
                         Ok(SessionAgentAskResult {

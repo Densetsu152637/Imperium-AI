@@ -313,6 +313,28 @@ impl Approvals {
         }
     }
 
+    /// Takes every request of `kind` that stands for `session_id` back unanswered and tells
+    /// every client why. Nothing is ever approved this way.
+    pub fn withdraw_session(&self, daemon: &DaemonState, session_id: &str, kind: &str) {
+        let ids: Vec<u64> = self
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.info.kind == kind && p.session_id.as_deref() == Some(session_id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if self.respond(id, false) {
+                daemon.announce(
+                    APPROVAL_WITHDRAWN,
+                    ApprovalWithdrawnParams {
+                        id,
+                        reason: "the session was archived".to_string(),
+                    },
+                );
+            }
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Pending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -414,5 +436,43 @@ mod tests {
         assert!(first >= now, "{first}");
         assert!(ask(&approvals) > first);
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "10007");
+    }
+
+    #[test]
+    fn archiving_takes_back_and_announces_each_request() {
+        let (home, state) = daemon();
+        let approvals = Approvals::load(home.path());
+        // Queue two requests for session A and one for session B.
+        let (id_a1, mut a1) =
+            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let (id_a2, mut a2) =
+            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let (id_b, mut b) =
+            approvals.request_for_session(&state, "tool", "B", "run_command".into());
+        let mut notices = state.announcements();
+        // Withdraw session A.
+        approvals.withdraw_session(&state, "A", "tool");
+        // Both of session A's requests are gone.
+        assert_eq!(a1.try_recv(), Ok(false), "nothing is approved");
+        assert_eq!(a2.try_recv(), Ok(false), "nothing is approved");
+        // And exactly two notices were sent.
+        let notice1 = notices.try_recv().unwrap();
+        assert_eq!(notice1.method, APPROVAL_WITHDRAWN);
+        assert_eq!(
+            notice1.params,
+            serde_json::json!({"id": id_a1, "reason": "the session was archived"})
+        );
+        let notice2 = notices.try_recv().unwrap();
+        assert_eq!(notice2.method, APPROVAL_WITHDRAWN);
+        assert_eq!(
+            notice2.params,
+            serde_json::json!({"id": id_a2, "reason": "the session was archived"})
+        );
+        // Check that there is no third notice:
+        assert!(notices.try_recv().is_err(), "only two notices");
+        // Session B's request is still there.
+        assert!(b.try_recv().is_err(), "b was answered");
+        assert_eq!(approvals.list().len(), 1, "B's card is still present");
+        assert_eq!(approvals.list()[0].id, id_b);
     }
 }

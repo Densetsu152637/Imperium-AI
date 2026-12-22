@@ -111,8 +111,7 @@ fn within(absolute: &str, folder: &str) -> bool {
 
 /// Whether the frame narrows the session at all. `scope.mode` is the frame's mode as the
 /// caller normalized it: [`PermissionMode::Full`] when it adds nothing to the session's own.
-/// Any other mode counts as narrower, even one the session's mode is already stricter than,
-/// so the doubt falls on the side of refusing.
+/// Any other mode counts as narrower, so the doubt falls on the side of refusing.
 fn narrows(scope: &CallScope) -> bool {
     scope.mode != PermissionMode::Full || !scope.rules.is_empty() || scope.folders.is_some()
 }
@@ -120,8 +119,9 @@ fn narrows(scope: &CallScope) -> bool {
 /// The frame's verdict on a call to `tool` of `kind` on `target`. Checked before every other
 /// check; a verdict of [`ScopeVerdict::Within`] leaves the call to the session's own decision.
 ///
-/// The caller passes `scope.mode` as [`PermissionMode::Full`] when the frame's mode is the
-/// session's own (it adds nothing). In a frame that narrows the session, a call on
+/// The caller passes `scope.mode` as [`PermissionMode::Full`] when the frame's mode allows all
+/// that the session's mode allows at the time of the call (it adds nothing), but never for a tool
+/// that runs other tools, whose calls come later. In a frame that narrows the session, a call on
 /// [`Target::Other`] is refused ([`ScopeRefusal::Unchecked`]) unless a frame's deny rule
 /// refuses it first, or the caller calls it read-only (`CallKind::Other { asks: false }`,
 /// for a tool that reads or plans and runs no other tool).

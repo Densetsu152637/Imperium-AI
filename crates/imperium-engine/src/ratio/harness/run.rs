@@ -324,6 +324,7 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.redact_key = Some(harness.keys.redact());
     config.tool_specs = side.tools.clone();
     config.info = side.info.clone();
+    config.mode = Some(Arc::clone(&side.mode));
     config.plan = side.plan.clone();
     config.preamble = side.preamble.clone();
     config.safe_points = side.safe_points.clone();
