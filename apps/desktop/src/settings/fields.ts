@@ -32,7 +32,7 @@ export const FIELDS: Field[] = [
     key: "autoStartDaemon",
     section: "daemon",
     label: "Start imperium-core with Imperium",
-    description: "Start the bundled daemon when the app opens and none is running.",
+    description: "Start the imperium-core that came with the app when the app opens and none is running.",
     control: { type: "toggle" },
   },
   // Appearance
@@ -61,7 +61,7 @@ export const FIELDS: Field[] = [
     key: "accent",
     section: "appearance",
     label: "Accent colour",
-    description: "Buttons, highlights, and the connection light. White is the default; an accent left on the old default, cyan, moved to it once, and cyan is still here.",
+    description: "Buttons, highlights, and the connection light. White is the default; on the light themes it draws as dark ink.",
     control: { type: "swatches", options: Object.entries(ACCENTS).map(([value, { label, base }]) => ({ value, label, color: base })) },
   },
   {
@@ -177,7 +177,7 @@ export const FIELDS: Field[] = [
     section: "chat",
     label: "Push-to-talk key",
     description:
-      "Hold it in a session to record, release to put the words in the message box (not sent); Esc cancels. The mic button does the same. Needs speech-to-text set up ([media.transcription]).",
+      "Hold it in a session to record, release to put the words in the message box (not sent); Esc cancels. The mic button does the same. Needs speech-to-text: Settings → Media and voice → Push-to-talk transcription.",
     control: {
       type: "select",
       options: choices([

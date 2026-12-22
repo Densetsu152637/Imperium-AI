@@ -2,7 +2,7 @@
   "name": "@imperium/desktop",
   "version": "0.2.0",
   "description": "The Imperium desktop app (Tauri shell around a React interface)",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "scripts": {

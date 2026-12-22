@@ -2,13 +2,13 @@
 
 Persona: advanced user maintaining `config.toml` by hand.
 Goal: change the settings that `imperium config set` and the Settings rows do not offer, and confirm the daemon reports and honours them.
-Entry state: scratch `IMPERIUM_HOME`; the user config path from Settings -> Data and storage "Daemon settings" (or `imperium config explain daemon.port`).
+Entry state: scratch `IMPERIUM_HOME`; the user config path from Settings -> Data and storage "Config file" (or `imperium config explain daemon.port`).
 Preconditions: a text editor; the daemon can be restarted (Settings -> Daemon, SHL-07).
 Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Find the file | Settings -> Data and storage | Row "Daemon settings" shows the path of the user config file |
+| 1 | Find the file | Settings -> Data and storage | Row "Config file" shows the path of the user config file |
 | 2 | Edit a key | Add `[initiative]` `review_every_min = 120` to the file, restart the daemon | `imperium config explain initiative.review_every_min` shows the user file as the source and 120 |
 | 3 | Invalid file | Put `[daemon]` `port = "x"`, restart | The daemon refuses the file with a message naming it and the key; the app shows the not-connected banner or an error notice; fix the file and Start again |
 | 4 | Not in the registry | `imperium config set initiative.poll_s 30` | Refused: only the keys listed in the Settings window are settable this way |
@@ -63,3 +63,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Light coverage by design.
+- 2026-12-20 UX-REWORK/settings-1: the Data and storage row is now "Config file".

@@ -36,6 +36,8 @@ function SettingsOverlay({ app, environmentName, installedMods }: OverlayWindows
       detached={Object.keys(layout.detached)}
       onTogglePanel={layout.togglePanel}
       onDock={layout.dock}
+      // These close Settings directly: SettingsWindow calls them only once its unsaved-edits guard
+      // allows (useSettingsGuard: closeThen, discard, save and close), never before.
       onOpenConnectors={() => {
         setShowSettings(false);
         setShowConnectors(true);
