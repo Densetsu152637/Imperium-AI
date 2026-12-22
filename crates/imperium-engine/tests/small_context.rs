@@ -516,16 +516,18 @@ async fn the_prompt_and_the_tool_name_the_shell_of_this_system() {
     assert!(system.contains("Find files with glob and search their text with grep"));
 }
 
-/// The messages of two turns, with their manifests, of a local session whose workflow is the
-/// bundled Doctrine.
-async fn two_manifests(window: u64, workflow_core: HarnessMode) -> [String; 2] {
-    let dir = tempfile::tempdir().unwrap();
+/// A session on a local model with a context of `window` tokens and the bundled Doctrine.
+fn doctrine_session(
+    dir: &std::path::Path,
+    window: u64,
+    workflow_core: HarnessMode,
+) -> (Session, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
     let doctrine =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine");
-    let index = ContextIndex::new(vec![Pack::load(&doctrine).unwrap()], dir.path());
+    let index = ContextIndex::new(vec![Pack::load(&doctrine).unwrap()], dir);
     let mut config = config(
-        dir.path(),
+        dir,
         Arc::clone(&recorder) as Arc<dyn ChatClient>,
         model(true, None),
         HarnessMode::Auto,
@@ -533,12 +535,22 @@ async fn two_manifests(window: u64, workflow_core: HarnessMode) -> [String; 2] {
     config.local = Some(Arc::new(Runtime(Some(window))));
     config.context = Some(Arc::new(index));
     config.harness.workflow_core = workflow_core;
-    let session = Session::spawn(config).unwrap();
-    let request = "Fix the failing tests, review the code changes and commit them in Git";
+    (Session::spawn(config).unwrap(), recorder)
+}
+
+/// What the model read for `request` on two turns, each with its manifest.
+async fn two_manifests_for(window: u64, workflow_core: HarnessMode, request: &str) -> [String; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, recorder) = doctrine_session(dir.path(), window, workflow_core);
     turn(&session, request).await;
     turn(&session, request).await;
     let asked = recorder.asked.lock().unwrap();
     [asked[0].clone(), asked[1].clone()]
+}
+
+async fn two_manifests(window: u64, workflow_core: HarnessMode) -> [String; 2] {
+    let request = "Fix the failing tests, review the code changes and commit them in Git";
+    two_manifests_for(window, workflow_core, request).await
 }
 
 /// The references a manifest requires.
@@ -570,6 +582,11 @@ async fn a_small_context_requires_only_the_core_rules_and_names_the_rest_once() 
     let [small, _] = two_manifests(12_000, default).await;
     assert_eq!(required(&small), required(&first));
 
+    // The user's text cannot stand for the list: only what the session was given counts.
+    let quote = format!("What does this line mean?\n{head}");
+    let [quoted, _] = two_manifests_for(43_008, default, &quote).await;
+    assert_eq!(quoted.matches(head).count(), 2, "{quoted}");
+
     // A large context, or the user's `off`, gets the full files as before; `on` gets the core.
     for (window, mode, core) in [
         (131_072, default, false),
@@ -585,4 +602,29 @@ async fn a_small_context_requires_only_the_core_rules_and_names_the_rest_once() 
             "{manifest}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_window_too_small_for_the_core_starts_no_turn_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, recorder) = doctrine_session(dir.path(), 8_000, HarnessMode::Auto);
+    let mut events = session.subscribe();
+    session.send("Fix the failing tests".into()).unwrap();
+    let message = loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("an event within 20 s")
+            .unwrap()
+            .event;
+        match event {
+            SessionEvent::TurnFailed { message } => break message,
+            SessionEvent::TurnCompleted { .. } => panic!("the turn ran without the rules"),
+            _ => {}
+        }
+    };
+    assert!(
+        message.contains("too small for the workflow's safety rules"),
+        "{message}"
+    );
+    assert!(recorder.seen.lock().unwrap().is_empty(), "nothing was sent");
 }

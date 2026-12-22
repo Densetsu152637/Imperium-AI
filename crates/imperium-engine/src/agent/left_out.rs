@@ -9,6 +9,8 @@ impl Agent {
     /// and a notice says so. A reference that is no longer in the conversation does not count as
     /// loaded, so the workflow gate asks again for a required one.
     pub(super) fn give_up(&mut self, references: &kept::References) {
+        // The list of the other rules went with the messages, or may have.
+        self.catalogue_given.store(false, Ordering::SeqCst);
         if references.dropped_skill {
             let loaded = lock(&self.shared.loaded_skills);
             lock(&self.skills_left_out).extend(

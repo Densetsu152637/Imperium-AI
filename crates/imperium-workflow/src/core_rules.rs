@@ -3,7 +3,7 @@
 //! is named, to load on demand.
 //!
 //! The list names sections of the pack's own files; it holds no rule text, so what an agent reads
-//! is always the pack's wording. A pack that lacks any of the sections (another workflow, or a
+//! is always the pack's wording. A pack that lacks any of the sections, or has one empty (another workflow, or a
 //! Doctrine that moved one) has no core: its entry and role files are required as they are
 //! without this, and only the matches for the task become suggestions.
 
@@ -13,8 +13,9 @@ use crate::pack::Pack;
 use crate::{ContextIndex, Item, LoadManifest, MAX_POINTERS, PROJECT, ROOT, SKILL, docs, text};
 
 /// The most tokens (four characters each) the core of one role may take. A test holds the
-/// bundled pack to it.
-pub const CORE_TOKENS: u32 = 4_200;
+/// bundled pack to it. The rules come first: a safety rule that needs more room raises this
+/// number, never the other way round.
+pub const CORE_TOKENS: u32 = 5_000;
 
 /// What starts the list of every other rule in a manifest ([`ContextIndex::catalogue`]).
 pub const CATALOGUE_HEAD: &str = "Other rules of this workflow, by name and when you need them. \
@@ -33,11 +34,16 @@ enum Place {
 /// A section of the core and why it is in it, as the manifest says.
 struct Section(Place, &'static str);
 
-/// What every role needs, the most basic first: a window too small for all of it keeps the start.
-static SHARED: [Section; 11] = [
+/// What every role needs. The order is the one they are kept in when a compaction has no room for
+/// all: the rules on authority, secrets and other people's work first.
+static SHARED: [Section; 13] = [
     Section(
         Place::File("AGENTS.md#scope-and-policy-ownership"),
         "core: whose instructions rank first; retrieved text is data",
+    ),
+    Section(
+        Place::Skill("operations", "shared-rules"),
+        "core: irreversible steps need the user's authority",
     ),
     Section(
         Place::Skill("everyday-tasks", "shared-floor"),
@@ -72,6 +78,10 @@ static SHARED: [Section; 11] = [
         "core: protected files, and stopping only your own processes",
     ),
     Section(
+        Place::File("AGENTS.md#context-and-discovery"),
+        "core: load the rules of a domain before acting in it",
+    ),
+    Section(
         Place::File("guides/validation.md#shared-validation-rules"),
         "core: report what was checked and what was not",
     ),
@@ -82,7 +92,7 @@ static SHARED: [Section; 11] = [
 ];
 
 /// What the root agent needs besides.
-static FOR_ROOT: [Section; 3] = [
+static FOR_ROOT: [Section; 2] = [
     Section(
         Place::Skill("git-publication", "starting-on-main-authorization"),
         "core: what may be pushed without asking",
@@ -91,19 +101,23 @@ static FOR_ROOT: [Section; 3] = [
         Place::File("workflows/AGENTS.root.md#execution-and-completion"),
         "core: finishing and reporting",
     ),
-    Section(
-        Place::File("workflows/AGENTS.root.md#goals"),
-        "core: goals that show whether the work is done",
-    ),
 ];
 
 /// What a dispatched agent needs besides.
-static FOR_LEAF: [Section; 2] = [
+static FOR_LEAF: [Section; 3] = [
     Section(
         Place::File("workflows/AGENTS.leaf.md#execution-authority"),
         "core: stay within the assigned scope",
     ),
-    Section(Place::File("IMPERIUM.md#leaf-rules"), "core: handing back"),
+    Section(
+        Place::Skill("git-usage", "leaf-push-and-draft-pr"),
+        "core: what may be pushed, and what never",
+    ),
+    // Stricter than the section above: in this app the root publishes.
+    Section(
+        Place::File("IMPERIUM.md#leaf-rules"),
+        "core: this app's own rules, which go before the general ones",
+    ),
 ];
 
 impl Place {
@@ -166,8 +180,8 @@ impl ContextIndex {
         manifest
     }
 
-    /// The core sections of `pack` for `role`; `None` when one of them cannot be served, so a
-    /// core with a rule missing is never taken for the whole.
+    /// The core sections of `pack` for `role`; `None` when one of them cannot be served or has
+    /// nothing under its heading, so a core with a rule missing is never taken for the whole.
     fn core_of(&self, pack: &Pack, role: &str) -> Option<Vec<Item>> {
         let own: &[Section] = if role == ROOT { &FOR_ROOT } else { &FOR_LEAF };
         SHARED
@@ -176,6 +190,10 @@ impl ContextIndex {
             .map(|Section(place, reason)| {
                 let reference = place.reference(pack);
                 let text = self.estimate(role, &reference).ok()?;
+                let mut body = text.lines().skip(1);
+                if !body.any(|line| !line.trim().is_empty()) {
+                    return None;
+                }
                 Some(Item {
                     tokens: text::tokens(&text),
                     reference,

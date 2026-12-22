@@ -46,7 +46,7 @@ pub struct HarnessSettings {
     /// schema on every call. `auto`, the default, is on for an agent whose own model runs on
     /// this machine with a context of at most 65,536 tokens (or an unknown one).
     pub tool_loading: HarnessMode,
-    /// Require only a short core of the workflow's rules (its safety rules, about 4,000 tokens)
+    /// Require only a short core of the workflow's rules (its safety rules, at most 5,000 tokens)
     /// and name every other rule, for the agent to load when its task needs one. `auto`, the
     /// default, is on under the same condition as `tool_loading`: a model on this machine with a
     /// context of at most 65,536 tokens (or an unknown one).

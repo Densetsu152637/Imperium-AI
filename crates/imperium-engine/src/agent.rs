@@ -224,6 +224,9 @@ pub(crate) struct Agent {
     loaded: Mutex<HashSet<String>>,
     /// The references the latest manifest requires, in its order.
     required: Mutex<Vec<String>>,
+    /// Whether the conversation was given the list of the workflow's other rules since it was last
+    /// compacted ([`imperium_workflow::ContextIndex::catalogue`]).
+    catalogue_given: std::sync::atomic::AtomicBool,
     /// Skills (as `Shared::loaded_skills` holds them) loaded before a compaction left skill
     /// instructions out: `load_skill` gives their text again.
     skills_left_out: Mutex<HashSet<(String, String)>>,
@@ -631,6 +634,7 @@ impl Agent {
             unloaded: Mutex::new(Vec::new()),
             loaded: Mutex::new(HashSet::new()),
             required: Mutex::new(Vec::new()),
+            catalogue_given: std::sync::atomic::AtomicBool::new(false),
             skills_left_out: Mutex::new(HashSet::new()),
             small_context: Mutex::new(None),
             inline_pending: Mutex::new(Vec::new()),

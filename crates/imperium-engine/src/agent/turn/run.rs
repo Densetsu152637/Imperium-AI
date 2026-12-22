@@ -174,6 +174,9 @@ impl Agent {
         if self.labelled != 0 && !self.model.local {
             return ControlFlow::Break(self.refuse_labelled(text, attachments));
         }
+        if let Some(message) = self.core_does_not_fit() {
+            return ControlFlow::Break(self.refuse_turn(text, attachments, message));
+        }
         // The harness is read once, at the turn's start: a switch takes effect at the next one.
         let ratio_harness = self
             .shared
@@ -324,8 +327,10 @@ impl Agent {
         };
         let mut manifest = if self.core_rules() {
             let mut manifest = index.resolve_core(&self.role, text);
-            // Named once: a turn whose conversation still holds the list does not repeat it.
-            if !(matches!(serving, Serving::OnRequest) && self.holds_catalogue()) {
+            // Named once until a compaction: a turn whose conversation was given the list does not
+            // repeat it. A Ratio turn's message is always built whole.
+            let given = self.catalogue_given.swap(true, Ordering::SeqCst);
+            if !given || matches!(serving, Serving::Inline { .. }) {
                 manifest.catalogue = index.catalogue(&self.role);
             }
             manifest
@@ -348,11 +353,22 @@ impl Agent {
         parts
     }
 
-    /// Whether a manifest in the conversation lists the workflow's other rules by name.
-    fn holds_catalogue(&self) -> bool {
-        self.messages.iter().any(|message| {
-            matches!(message, ChatMessage::User { content, .. }
-                if content.contains(imperium_workflow::CATALOGUE_HEAD))
+    /// Why no turn can start: the model's window cannot hold the short core of rules this agent
+    /// has to follow beside any work, so it would run without some of them.
+    fn core_does_not_fit(&self) -> Option<String> {
+        if self.single_call || !self.core_rules() {
+            return None;
+        }
+        let index = self.shared.context.as_ref()?;
+        let window = self.tool_window()?;
+        let core = index.resolve_core(&self.role, "").core_tokens;
+        (u64::from(core) > window / 2).then(|| {
+            format!(
+                "the {window}-token context of {} is too small for the workflow's safety rules \
+                 (about {core} tokens) and the work, so the turn was not started; use a larger \
+                 context or another model",
+                self.model.spec
+            )
         })
     }
 

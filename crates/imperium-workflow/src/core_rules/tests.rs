@@ -10,7 +10,7 @@ fn bundled(project: &Path) -> ContextIndex {
 
 /// The safety rules the core must hold for every role, by what they protect. When Doctrine
 /// rewords or moves one, find the rule's new place and put it in the core; never drop the line.
-const SAFETY_RULES: [(&str, &str); 19] = [
+const SAFETY_RULES: [(&str, &str); 22] = [
     ("permissions", "Do not bypass hooks or permissions"),
     (
         "permissions",
@@ -43,6 +43,18 @@ const SAFETY_RULES: [(&str, &str); 19] = [
         "Publish nothing, and create no account, acceptance or submission, without the user's yes in chat",
     ),
     (
+        "irreversible steps",
+        "Irreversible steps (publish, tag push, infrastructure apply or destroy, data migration, deletion) need user authority through root",
+    ),
+    (
+        "irreversible steps",
+        "Set a rollback point before each step that changes shared state",
+    ),
+    (
+        "other domains",
+        "For a task this workflow covers (builds, Git, research, debugging and the like), load the matching owner section from your role's index before acting.",
+    ),
+    (
         "destructive actions",
         "Stop only processes attributable to your work",
     ),
@@ -63,6 +75,30 @@ const SAFETY_RULES: [(&str, &str); 19] = [
     ("git", "Never include someone else's staged changes"),
     ("honest reports", "are unverified, not passed"),
     ("honest reports", "Do not weaken a check to obtain success"),
+];
+
+/// The rules only one role has, held the same way.
+const ROLE_RULES: [(&str, &str); 8] = [
+    (
+        "root",
+        "Leaves never push to `main`, the default branch or the integration branch",
+    ),
+    ("root", "Normal fast-forward pushes only"),
+    (
+        "root",
+        "Report resulting behavior, goal status, relevant evidence and material blockers",
+    ),
+    (
+        "leaf",
+        "Work only in the assigned checkout, write paths and external resources",
+    ),
+    ("leaf", "get revised ownership before out-of-scope writes"),
+    ("leaf", "Never spawn subagents"),
+    ("leaf", "Root handles publication in this lane."),
+    (
+        "leaf",
+        "Never: the default branch, `main`, `master`, `experimental` or the integration branch",
+    ),
 ];
 
 /// What `role` reads of the core, and its size.
@@ -87,6 +123,11 @@ fn the_core_holds_every_safety_rule_for_every_role() {
         let (text, _) = core(&index, role);
         for (what, rule) in SAFETY_RULES {
             assert!(text.contains(rule), "{role} lost a rule on {what}: {rule}");
+        }
+        // Every role but the root is a leaf.
+        let own = if role == "root" { "root" } else { "leaf" };
+        for (_, rule) in ROLE_RULES.iter().filter(|(role, _)| *role == own) {
+            assert!(text.contains(rule), "{role} lost its rule: {rule}");
         }
     }
 }
@@ -161,6 +202,48 @@ fn a_workflow_without_the_core_sections_keeps_its_entry_and_role_files() {
             .iter()
             .any(|item| { item.reference.ends_with("debugging.md") && !item.required })
     );
+}
+
+#[test]
+fn a_core_with_an_empty_section_is_no_core() {
+    let project = tempfile::tempdir().unwrap();
+    let pack = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = pack.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "imperium-workflow.toml",
+        "iwc = \"1.1\"\nskills_prefix = \"doctrine\"\n",
+    );
+    let mut files = std::collections::BTreeMap::new();
+    for Section(place, _) in SHARED.iter().chain(&FOR_LEAF) {
+        let (path, head, anchor) = match place {
+            Place::File(path) => {
+                let (path, anchor) = path.split_once('#').unwrap();
+                (path.to_string(), "# File\n".to_string(), anchor)
+            }
+            Place::Skill(name, anchor) => (
+                format!("skills/{name}/SKILL.md"),
+                format!("---\nname: {name}\ndescription: A skill.\n---\n\n# Skill\n"),
+                *anchor,
+            ),
+        };
+        let text: &mut String = files.entry(path).or_insert(head);
+        text.push_str(&format!("\n## {anchor}\n\nA rule.\n"));
+    }
+    let load = |files: &std::collections::BTreeMap<String, String>| {
+        for (path, text) in files {
+            write(path, text);
+        }
+        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+        index.resolve_core("leaf", "").core_tokens
+    };
+    assert!(load(&files) > 0, "every section has a rule");
+    let operations = files.get_mut("skills/operations/SKILL.md").unwrap();
+    *operations = operations.replace("A rule.\n", "");
+    assert_eq!(load(&files), 0);
 }
 
 #[test]

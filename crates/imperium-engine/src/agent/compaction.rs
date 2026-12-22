@@ -744,15 +744,10 @@ fn context_budget(window: u64) -> u32 {
 }
 
 /// [`context_budget`], raised to the short core of rules (`core` tokens, 0 without one) where
-/// that share is smaller, so the safety rules are not what a small window gives up. A window the
-/// core would take more than half of keeps the share.
+/// that share is smaller, so the safety rules are never what a small window gives up. (A window
+/// the core would take more than half of starts no turn.)
 fn required_budget(window: u64, core: u32) -> u32 {
-    let share = context_budget(window);
-    if u64::from(core) <= window / 2 {
-        share.max(core)
-    } else {
-        share
-    }
+    context_budget(window).max(core)
 }
 
 /// The notice for a manifest that was cut to fit, or had stale entries left out.
@@ -791,7 +786,6 @@ mod trim_tests {
     fn a_small_window_still_requires_the_whole_core() {
         assert_eq!(super::required_budget(43_008, 4_000), 10_752);
         assert_eq!(super::required_budget(12_000, 4_000), 4_000);
-        assert_eq!(super::required_budget(4_096, 4_000), 1_024);
         // Without a core nothing changes.
         assert_eq!(super::required_budget(12_000, 0), 3_000);
     }
