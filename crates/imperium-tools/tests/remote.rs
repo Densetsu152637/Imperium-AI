@@ -51,6 +51,18 @@ impl Runner for Fake {
     }
 }
 
+/// The script that runs `command` in the foreground as `spec` did, under the name `spec` gave the
+/// file of its process id.
+fn foreground(spec: &ProcessSpec, command: &str) -> String {
+    let script = spec.args.last().unwrap();
+    let marker = script
+        .split_once("/tmp}/")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(marker, _)| marker)
+        .expect("the script names the file of its process id");
+    Remote::foreground_script(command, marker)
+}
+
 async fn call(workspace: &Workspace, name: &str, arguments: &str) -> Result<String, ToolError> {
     Invocation::parse(name, arguments)
         .unwrap()
@@ -79,9 +91,13 @@ async fn wsl_tools_run_through_wsl_exe_with_translated_paths() {
         .await
         .unwrap();
     assert!(output.starts_with("exit code 0"), "{output}");
+    let spec = fake.last().0;
     assert_eq!(
-        fake.last().0.to_string(),
-        "wsl.exe -d Ubuntu --cd /mnt/c/work/app --exec sh -c cargo test"
+        spec.to_string(),
+        format!(
+            "wsl.exe -d Ubuntu --cd /mnt/c/work/app --exec sh -c {}",
+            foreground(&spec, "cargo test")
+        )
     );
 
     fake.answer("fn main() {}\n");
@@ -171,9 +187,13 @@ async fn docker_exec_runs_in_the_container_and_nothing_escapes_the_folders() {
     call(&workspace, "run_command", r#"{"command":"ls"}"#)
         .await
         .unwrap();
+    let spec = fake.last().0;
     assert_eq!(
-        fake.last().0.to_string(),
-        "docker exec -i -w /app -- web sh -c ls"
+        spec.to_string(),
+        format!(
+            "docker exec -i -w /app -- web sh -c {}",
+            foreground(&spec, "ls")
+        )
     );
     let before = fake.calls().len();
     for outside in [r#"{"path":"../etc/passwd"}"#, r#"{"path":"/etc/passwd"}"#] {

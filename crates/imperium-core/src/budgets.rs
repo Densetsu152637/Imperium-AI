@@ -287,6 +287,12 @@ impl BudgetBook {
         }
     }
 
+    /// Drops every tag of [`BudgetBook::tag_session`]: the run that made them is over, and
+    /// another run of the session starts.
+    pub fn clear_source(&self, session_id: &str) {
+        lock(&self.sources).remove(session_id);
+    }
+
     /// The source `session_id`'s calls count under now, if any.
     pub fn source_of(&self, session_id: &str) -> Option<String> {
         lock(&self.sources)
@@ -1737,6 +1743,13 @@ mod tests {
         // Two holders tagged it: it counts under the source until both let go.
         book.untag_session("s1");
         assert!(book.source_of("s1").is_some());
+        book.untag_session("s1");
+        assert_eq!(book.source_of("s1"), None);
+        // Another run of the session starts with no tag, however many the one before it left.
+        book.tag_session("s1", SOURCE_AUTOFIX);
+        book.tag_session("s1", SOURCE_AUTOFIX);
+        book.clear_source("s1");
+        assert_eq!(book.source_of("s1"), None);
         book.untag_session("s1");
         assert_eq!(book.source_of("s1"), None);
     }

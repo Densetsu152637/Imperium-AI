@@ -10,7 +10,9 @@ use imperium_github::{GitHub, git};
 use super::entry::Entry;
 use super::ledger::Running;
 use super::replies::{Replies, reply_to_threads};
-use super::turn::{Owned, WAKE_TIMEOUT, deny_waiting, owner_turn, settle_agents, untag_later};
+use super::turn::{
+    Owned, Settled, WAKE_TIMEOUT, deny_waiting, owner_turn, settle_agents, untag_later,
+};
 use super::work::{Place, Voice, Wake, Work, not_woken};
 use crate::DaemonState;
 use crate::autofix::{
@@ -372,17 +374,23 @@ async fn run_replacement(
         return None;
     }
     // Its subagents share its permissions and edit the same worktree: the commit waits for them.
-    if let Some(worker) = worker
-        && !settle_agents(&worker, Some(timeout)).await
-    {
-        worker.stop();
-        deny_waiting(state, &worker);
-        voice.say(
-            "failed",
-            session_id,
-            "subagents were still working when the wake ended; the session was stopped".to_string(),
-        );
-        return None;
+    if let Some(worker) = worker {
+        let failure = match settle_agents(state, &worker, Some(timeout)).await {
+            Settled::Done => None,
+            Settled::TimedOut => {
+                worker.stop();
+                deny_waiting(state, &worker);
+                Some(
+                    "subagents were still working when the wake ended; the session was stopped"
+                        .to_string(),
+                )
+            }
+            Settled::Gone(why) => Some(why),
+        };
+        if let Some(failure) = failure {
+            voice.say("failed", session_id, failure);
+            return None;
+        }
     }
     Some(Ran {
         dir: worktree,

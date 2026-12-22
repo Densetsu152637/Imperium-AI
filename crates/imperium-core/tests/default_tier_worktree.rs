@@ -39,10 +39,11 @@ async fn a_worktree_session_commits_on_the_default_tier() {
         eprintln!("skipping: the OS sandbox cannot run here ({reason})");
         return;
     }
-    // Not under the temporary folder, which the sandbox replaces (and Seatbelt leaves writable).
+    // In the build's own folder, so nothing of it is ever left beside the sources; not under
+    // the temporary folder, which the sandbox replaces (and Seatbelt leaves writable).
     let root = tempfile::Builder::new()
         .prefix(".t")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let paths = imperium_config::Paths::under(&root.path().join("home"));
     std::fs::create_dir_all(paths.config_dir()).unwrap();
