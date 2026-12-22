@@ -166,9 +166,10 @@ fn rank(unit: &Candidate) -> Option<u8> {
         Class::Internal | Class::Browser => 0,
         Class::Command if unit.lingering && !unit.background => 1,
         Class::Command if unit.background => 2,
-        Class::Mcp | Class::Hook | Class::Terminal => 2,
+        Class::Mcp | Class::Hook => 2,
         Class::Cas | Class::Script => 3,
-        Class::Command => 4,
+        // Only a terminal reached from outside the gate is listed, capped as a command (L13).
+        Class::Command | Class::Terminal => 4,
     })
 }
 
@@ -543,11 +544,20 @@ fn gib(bytes: u64) -> String {
 }
 
 /// The program a description starts with, without its folders, arguments or leading
-/// `NAME=value` assignments, any of which may hold something private.
+/// `NAME=value` assignments, any of which may hold something private. A value that may run on
+/// into the following words (quoted, escaped, substituted or empty) hides the whole name.
 fn program(label: &str) -> String {
     let word = label
         .split_whitespace()
-        .find(|word| !word.contains('='))
+        .find_map(|word| {
+            if !word.contains('=') {
+                Some(word)
+            } else if word.contains(['"', '\'', '`', '(', '{']) || word.ends_with(['\\', '=']) {
+                Some("a process")
+            } else {
+                None
+            }
+        })
         .unwrap_or("a process");
     let word = word.trim_matches(['"', '\'']);
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
@@ -986,6 +996,20 @@ mod tests {
     }
 
     #[test]
+    fn a_capped_terminal_stops_with_the_commands_after_scripts() {
+        let mut run = Run::new(vec![
+            unit(1, Class::Terminal, 2),
+            unit(2, Class::Script, 1),
+            unit(3, Class::Mcp, 1),
+        ]);
+        for _ in 0..40 {
+            let freed = run.machine.stopped.len() as u64 * GIB / 2;
+            run.tick(GIB + freed);
+        }
+        assert_eq!(run.machine.stopped, [3, 2, 1]);
+    }
+
+    #[test]
     fn the_fastest_growing_unit_of_a_group_goes_first_then_the_largest() {
         let mut run = Run::new(vec![
             unit(1, Class::Mcp, 6),
@@ -1112,6 +1136,18 @@ mod tests {
         assert_eq!(program("A=b C=d \"/opt/x/cargo\" build"), "cargo");
         assert_eq!(program(r"C:\tools\node.exe server.js"), "node.exe");
         assert_eq!(program(""), "a process");
+        for label in [
+            "TOKEN=\"abc def\" ./run",
+            "TOKEN='abc def' ./run",
+            "TOKEN=abc\\ def ./run",
+            "TOKEN=$(cat secret file) ./run",
+            "TOKEN=`cat secret` ./run",
+            "TOKEN=${OTHER:-abc def} ./run",
+            "KEYS=(abc def) ./run",
+            "$env:TOKEN= 'abc def'; ./run",
+        ] {
+            assert_eq!(program(label), "a process", "{label}");
+        }
         assert_eq!(shmem("MemFree: 1 kB\nShmem:  2048 kB\n"), Some(2048 * 1024));
     }
 }
