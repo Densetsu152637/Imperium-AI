@@ -33,6 +33,7 @@ pub use caps::{
 };
 pub use exec::{SPAWNED_MARK, program, shell};
 pub use files::HOSTED_UNKNOWN_WINDOW_TOKENS;
+pub use files::without_content;
 pub use invocation::{Access, Invocation, ToolError, specs};
 pub use mentions::{
     FileMatch, FileSearch, MAX_MATCHES, find_files, fuzzy_score, mention_withheld, read_remote_file,

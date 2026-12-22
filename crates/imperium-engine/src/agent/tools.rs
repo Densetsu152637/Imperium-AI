@@ -2072,6 +2072,14 @@ impl Agent {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),
         };
+        // A write answers with what the file holds, and leave to write it is not leave to
+        // read it.
+        let output = if ok && invocation.access() == Access::Write && !self.may_show(tool, &target)
+        {
+            imperium_tools::without_content(&output).to_owned()
+        } else {
+            output
+        };
         // A file is the turn's own edit once the write has succeeded.
         if ok
             && invocation.access() == Access::Write
@@ -2084,6 +2092,34 @@ impl Agent {
         }
         let output = self.after_tool(tool, &hook_arguments, ok, output).await;
         self.tool_finished(call, tool, ok, output, Some(started))
+    }
+
+    /// Whether the result of a write by `tool` may show what is in the file at `target`: only
+    /// when this agent could read it now without anyone being asked. That is what the rules,
+    /// the safety floor and the mode say of `read_file` on it, for the agent and for the
+    /// harness frame that made the call. A hook written for reads is not run for a write, so
+    /// its presence alone withholds the content.
+    fn may_show(&self, tool: &str, target: &Target) -> bool {
+        const READ: &str = "read_file";
+        let hooks = &self.shared.extensions.hooks;
+        let read_hook = [HookEvent::ToolBefore, HookEvent::ToolAfter]
+            .into_iter()
+            .any(|event| hooks.applies(event, Some(READ)) && !hooks.applies(event, Some(tool)));
+        let judged =
+            self.workspace
+                .permissions()
+                .judge(self.caller(), READ, target, CallKind::Read, None);
+        let frame_allows = self.dispatch_scope.as_ref().is_none_or(|scope| {
+            let scope = crate::ratio::call_scope(scope);
+            matches!(
+                decide_scope(&scope, READ, CallKind::Read, target),
+                ScopeVerdict::Within
+            )
+        });
+        !read_hook
+            && matches!(judged.decision, Decision::Run)
+            && frame_allows
+            && self.tool_universe().0.iter().any(|spec| spec.name == READ)
     }
 
     pub(super) fn update_plan(&self, arguments: &str) -> Result<String, String> {

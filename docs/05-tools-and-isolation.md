@@ -2477,7 +2477,11 @@ line, the new lines with two lines of context, numbered as `read_file` numbers t
 keys masked. It shows at most 20 lines (a longer change loses its middle, with a note) and 180
 characters of a line, so about 1,000 tokens at most; with `replace_all` the first places, and a
 count of the ones left out. `write_file` over an existing local file of at most 1 MiB says how many
-lines changed. `tool.before` and
+lines changed.
+Both show this only when the agent could read the file without anyone being asked: when
+`read_file` on it would ask or be refused (a rule, the safety floor, the harness frame, a tool
+list without `read_file`, or a `tool.before` or `tool.after` hook for reads that does not also
+cover the write), the result is the first line alone. `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every

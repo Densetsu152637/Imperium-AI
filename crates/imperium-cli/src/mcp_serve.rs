@@ -1947,7 +1947,7 @@ fn open_turn_start(history: &[Value]) -> Option<usize> {
 
 /// The engine's fact about a turn whose local model ran nothing that could write a file,
 /// given beside the reply so a claimed change is not taken as made.
-const NO_FILE_CHANGED: &str = "No file was changed in this turn.";
+const NO_FILE_CHANGED: &str = "Nothing that could write a file ran in this turn.";
 
 /// Reads `history` from the cursor `since` (default: the latest root turn start) on.
 ///

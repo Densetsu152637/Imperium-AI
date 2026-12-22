@@ -428,6 +428,20 @@ pub(crate) async fn edit_file(
     Ok(edited(&shown, &replaced, &places, replace_all))
 }
 
+/// What a result of `edit_file` or `write_file` says without anything read from the file: the
+/// line naming it (with the replacement count), and no count of changed lines. For a caller
+/// that may write the file but not read it. Any other result comes back unchanged.
+pub fn without_content(result: &str) -> &str {
+    if !(result.starts_with("edited ") || result.starts_with("wrote ")) {
+        return result;
+    }
+    let first = result.split('\n').next().unwrap_or(result);
+    match first.rsplit_once(" (") {
+        Some((head, count)) if first.starts_with("wrote ") && count.ends_with(" changed)") => head,
+        _ => first,
+    }
+}
+
 /// The result of an edit: the line naming the file (a replace-all edit says how many places it
 /// changed), then the changed regions as `read_file` shows them.
 fn edited(shown: &str, text: &str, places: &[Range<usize>], replace_all: bool) -> String {

@@ -1930,7 +1930,7 @@ pub(super) async fn run_escalating(
 }
 
 /// The engine's fact at the head of a report whose task ran nothing that could write a file.
-const NO_FILE_CHANGED_IN_TASK: &str = "[engine: no file was changed in this task]";
+const NO_FILE_CHANGED_IN_TASK: &str = "[engine: nothing that could write a file ran in this task]";
 
 pub(super) async fn run_subagent(
     mut agent: Agent,

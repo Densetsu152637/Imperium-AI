@@ -567,3 +567,48 @@ async fn a_local_rewrite_that_stalls_once_it_holds_a_slot_times_out() {
     let events = rewrite_turn(Duration::ZERO, Duration::from_secs(3)).await;
     assert!(timed_out(&events), "{events:?}");
 }
+
+#[tokio::test]
+async fn a_local_subagents_report_says_when_nothing_could_have_written() {
+    let pool = Arc::new(Pool::default());
+    let script = Arc::new(Script::default());
+    let call = |id: &str, name: &str, arguments: &str| ToolCall {
+        id: id.into(),
+        kind: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: arguments.into(),
+        },
+    };
+    script.replies.lock().unwrap().extend([
+        // Spawned and awaited in one step, so the subagent's call is the next one made.
+        Ok(Completion {
+            tool_calls: vec![
+                call("c1", "spawn_agent", r#"{"brief":"replace the names"}"#),
+                call("c2", "await_tasks", "{}"),
+            ],
+            finish_reason: Some("tool_calls".into()),
+            usage: usage(900, 50),
+            ..Completion::default()
+        }),
+        reply("4 replacements made", "stop"),
+        reply("done", "stop"),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&pool, &script, dir.path());
+    let mut events = session.subscribe();
+    let seen = turn(&session, &mut events, "hand it on").await;
+    let awaited = seen
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::ToolFinished {
+                call_id, output, ..
+            } if call_id == "c2" => Some(output),
+            _ => None,
+        })
+        .expect("the awaited report");
+    assert!(
+        awaited.contains("[engine: nothing that could write a file ran in this task]"),
+        "{awaited}"
+    );
+}
