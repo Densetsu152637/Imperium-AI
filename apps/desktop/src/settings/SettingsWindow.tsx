@@ -30,6 +30,7 @@ import { groupEntries } from "./configGroups";
 import { FIELDS, type Field } from "./fields";
 import { CONFIG_SECTIONS, APP_SECTIONS, PERMISSIONS_SECTION, BUDGETS_SECTION, API_SECTION, AGENT_CHANGES_SECTION, TAIL_SECTIONS, SECTION_ICONS, OWN_CONTROL_PANES, paneEntries, paneLabel, paneOf, searchEntries, type Section } from "./sections";
 import { WorktreeLocationNotice } from "./WorktreeLocationNotice";
+import { LocalSearchCard } from "./LocalSearchCard";
 import { FieldRow } from "./FieldRow";
 import { WorkspacesRootRow } from "./WorkspacesRootRow";
 import { DefaultProfileRow } from "./DefaultProfileRow";
@@ -258,6 +259,16 @@ export function SettingsWindow(props: Props) {
             {rows}
           </>
         );
+      if (id === "web") {
+        // The card is read again when a setting it shows changes.
+        const search = config.entries.filter((entry) => /^web\.(search|search_fallback|local\..+)$/.test(entry.key));
+        return (
+          <>
+            <LocalSearchCard client={client} settings={JSON.stringify(search.map((entry) => entry.value))} />
+            {rows}
+          </>
+        );
+      }
       if (id !== "models") return rows;
       return (
         <>
