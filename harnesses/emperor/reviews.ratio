@@ -2,7 +2,11 @@
 // subagent's report. Each leaves the gate open and says so when a review fails or is incomplete.
 
 import user:consul {
-  Kind, Review, consul, improve, review_budget
+  CriticMethod, Kind, PRINCEPS, RESULT_LABEL, Review, consul, improve, on_local, result_block, review_budget
+}
+
+import "./changes.ratio" {
+  CommitCheck, MAX_COMMITS, check_commit, read_changes, report_problems, small_change, writer_note
 }
 
 import "./gate.ratio" {
@@ -42,7 +46,8 @@ pub const OPEN_RISKS = "Before you finish: the risks below are still open (findi
 pub fn review_plan(conv: Conversation, p: Untrusted<Plan>, gate: Gate, scope: UserText, window: Int) -> Gate {
   eval.metric("emperor_plan_rounds", 1.0)
   let artifact = text.show(p)
-  match result(|| consul(artifact, Kind.plan, p.goal, prior: gate.prior) with { budget: review_budget(window) }) {
+  let light = on_local(PRINCEPS)
+  match result(|| consul(artifact, Kind.plan, p.goal, prior: gate.prior, light: light) with { budget: review_budget(window), thinking: { off: light } }) {
     Ok { value } => {
       let c = value
       if not list.is_empty(c.failed) {
@@ -76,7 +81,8 @@ pub fn review_plan(conv: Conversation, p: Untrusted<Plan>, gate: Gate, scope: Us
 @allow(model_guard)
 fn improve_plan(conv: Conversation, artifact: Untrusted<Str>, goals: Untrusted<Str>, c: Review, g: Gate, scope: UserText, window: Int) -> Gate {
   eval.metric("emperor_improvement_rounds", 1.0)
-  match result(|| improve(artifact, Kind.plan, goals, c, scope: scope) with { budget: review_budget(window) }) {
+  let light = on_local(PRINCEPS)
+  match result(|| improve(artifact, Kind.plan, goals, c, scope: scope, light: light) with { budget: review_budget(window), thinking: { off: light } }) {
     Ok { value } => {
       eval.metric("emperor_improvements", math.to_float(list.len(value.improvements)))
       if not (list.is_empty(value.improvements) and list.is_empty(value.out_of_scope)) {
@@ -90,12 +96,20 @@ fn improve_plan(conv: Conversation, artifact: Untrusted<Str>, goals: Untrusted<S
   progress(after_improvement(g), "plan")
 }
 
+/// The methods that review `changes`, or none for all of them. On a local model, where each further
+/// method costs the user a wait after the answer, a small change (`small_change`) gets one question:
+/// in what situation it fails.
+pub fn questions(changes: Untrusted<Str>, light: Bool) -> [CriticMethod]? {
+  if light and small_change(changes) { [CriticMethod.counter_model] } else { none }
+}
+
 /// The final-diff gate's review of the turn's changes, as a delta review from its second round.
 /// A failed or incomplete review leaves the gate open, and the open-risk notice says so.
 @allow(model_guard)
 pub fn review_diff(conv: Conversation, changes: Untrusted<Str>, goals: Untrusted<Str>, gate: Gate, window: Int) -> Gate {
   eval.metric("emperor_diff_rounds", 1.0)
-  match result(|| consul(changes, Kind.diff, goals, prior: gate.prior) with { budget: review_budget(window) }) {
+  let light = on_local(PRINCEPS)
+  match result(|| consul(changes, Kind.diff, goals, prior: gate.prior, only: questions(changes, light), light: light) with { budget: review_budget(window), thinking: { off: light } }) {
     Ok { value } => {
       let c = value
       if not list.is_empty(c.failed) {
@@ -117,19 +131,135 @@ pub fn review_diff(conv: Conversation, changes: Untrusted<Str>, goals: Untrusted
   }
 }
 
-/// Reports are reviewed when a subagent reports, which the tool result decides. The goals are the
+const REPORT_BLOCKED = "A subagent reports that it is blocked. Do not treat its step as done: revise the plan with update_plan, with what unblocks the step."
+const CLAIMS_UNCONFIRMED = "A subagent's result claims commits or paths that do not check out or could not be checked. Verify them before you build on its report."
+
+/// The heading `await_tasks` gives each report.
+const REPORT_HEAD = r"^## \S+ \(.*, (paused|finished|unfinished|failed)\)$"
+
+/// The reports of one `await_tasks` answer, each from its heading to the next.
+pub fn report_sections(answer: Untrusted<Str>) -> [Untrusted<Str>] {
+  var sections: [Untrusted<Str>] = []
+  var current: [Untrusted<Str>] = []
+  for line in text.lines(answer) {
+    if re.is_match(REPORT_HEAD, line) and not list.is_empty(current) {
+      sections = list.push(sections, text.join(current, "\n"))
+      current = []
+    }
+    current = list.push(current, line)
+  }
+  if not list.is_empty(current) {
+    sections = list.push(sections, text.join(current, "\n"))
+  }
+  sections
+}
+
+/// Where the reports of an answer go: `blocked` holds the result blocks that say blocked, which go
+/// back to the plan; `to_review` holds every other report, for Consul; `claims` holds those of
+/// them with a result block, whose commits and paths are checked first.
+pub type Claim = { block: Json, section: Untrusted<Str> }
+
+pub type Sorted = { blocked: [Json], to_review: [Untrusted<Str>], claims: [Claim] }
+
+fn says_blocked(block: Json) -> Bool {
+  if let status = json.get(block, "/status") {
+    if let Ok { value } = result(|| json.decode::<Str>(status)) {
+      return value == "blocked"
+    }
+  }
+  false
+}
+
+/// Sorts the reports of one `await_tasks` answer. A report with no readable result is reviewed.
+pub fn sort_reports(answer: Untrusted<Str>) -> Sorted {
+  var blocked: [Json] = []
+  var to_review: [Untrusted<Str>] = []
+  var claims: [Claim] = []
+  for section in report_sections(answer) {
+    if let block = result_block(section) {
+      if says_blocked(block) {
+        blocked = list.push(blocked, block)
+      } else {
+        let claim: Claim = { block: block, section: section }
+        claims = list.push(claims, claim)
+        to_review = list.push(to_review, section)
+      }
+    } else {
+      to_review = list.push(to_review, section)
+    }
+  }
+  let sorted: Sorted = { blocked: blocked, to_review: to_review, claims: claims }
+  sorted
+}
+
+fn strings(block: Json, pointer: Str) -> [Untrusted<Str>] {
+  var out: [Untrusted<Str>] = []
+  if let found = json.get(block, pointer) {
+    if let Ok { value } = result(|| json.decode::<[Str]>(found)) {
+      out = [s for s in value]
+    }
+  }
+  out
+}
+
+/// Checks a result's claims: its commits exist and its paths were touched, also by the commits
+/// the engine made of a writer's work.
+@allow(model_guard)
+fn check_claims(claim: Claim) -> [Untrusted<Str>] {
+  let commits = strings(claim.block, "/commits")
+  let paths = strings(claim.block, "/paths")
+  if list.is_empty(commits) and list.is_empty(paths) {
+    return []
+  }
+  var checked: [CommitCheck] = []
+  for sha in list.take(commits, MAX_COMMITS) {
+    checked = list.push(checked, check_commit(sha))
+  }
+  let unchecked = list.len(commits) - list.len(checked)
+  let note = writer_note(claim.section)
+  var engine: [CommitCheck] = []
+  for sha in list.take(note.commits, MAX_COMMITS) {
+    engine = list.push(engine, check_commit(sha))
+  }
+  report_problems(paths, checked, engine, unchecked, note.writer, read_changes())
+}
+
+/// Reports are reviewed when a subagent reports, which the tool result decides. A report whose
+/// result says blocked goes back to the plan instead. Before Consul is asked, each result's commits
+/// and paths are checked, and what fails is told to the model and to Consul. The goals are the
 /// briefs Emperor gave this turn, else the plan's goal, else the user's message.
 @allow(model_guard)
 pub fn review_report(conv: Conversation, report: Untrusted<Str>, briefs: [Untrusted<Str>], plan: Untrusted<Plan>?, message: UserText, window: Int) {
-  let goals: Untrusted<Str> = if not list.is_empty(briefs) {
+  let sorted = sort_reports(report)
+  for block in sorted.blocked {
+    eval.metric("emperor_report_blocked", 1.0)
+    context.notice(conv, REPORT_BLOCKED, data: json.stringify(block))
+  }
+  if list.is_empty(sorted.to_review) {
+    return
+  }
+  var problems: [Untrusted<Str>] = []
+  for claim in sorted.claims {
+    problems = list.concat(problems, check_claims(claim))
+  }
+  let brief_goals: Untrusted<Str> = if not list.is_empty(briefs) {
     text.join(briefs, "\n")
   } else if let p = plan {
     p.goal
   } else {
     message
   }
+  var goals: Untrusted<Str> = brief_goals
+  if not list.is_empty(problems) {
+    eval.metric("emperor_report_claims_unconfirmed", 1.0)
+    let listed = text.join(problems, "\n")
+    context.notice(conv, CLAIMS_UNCONFIRMED, data: listed)
+    goals = "{brief_goals}\nThe harness checked the report's claims; these failed or could not be confirmed:\n{listed}"
+  }
+  let reviewed = text.join(sorted.to_review, "\n\n")
   eval.metric("emperor_report_reviews", 1.0)
-  match result(|| consul(report, Kind.report, goals) with { budget: review_budget(window) }) {
+  let light = on_local(PRINCEPS)
+  match result(|| consul(reviewed, Kind.report, goals, light: light) with { budget: review_budget(window), thinking: { off: light } }) {
     Ok { value } => {
       if not list.is_empty(value.failed) {
         context.notice(conv, "Consul's review of the subagent's report is incomplete. Check the report yourself before building on it.", data: json.stringify(value))
@@ -142,4 +272,25 @@ pub fn review_report(conv: Conversation, report: Untrusted<Str>, briefs: [Untrus
       eval.metric("emperor_review_failed", 1.0)
     },
   }
+}
+
+const BLOCKED_BLOCK = r"""{"status":"blocked","commits":[],"paths":[]}"""
+const READY_BLOCK = r"""{"status":"ready for review","commits":["abc1234"],"paths":["src/a.rs"]}"""
+
+test "a blocked report goes to the plan, not to review" {
+  let sorted = sort_reports("## agent-1 (princeps, failed)\nStatus: blocked\n\n{RESULT_LABEL} {BLOCKED_BLOCK}")
+  assert_eq(list.len(sorted.blocked), 1)
+  assert(list.is_empty(sorted.to_review), "Consul is not asked")
+  assert(list.is_empty(sorted.claims), "nothing to check")
+}
+
+test "of several reports only the blocked one is held back from review" {
+  let blocked = "## agent-1 (princeps, finished)\nStuck.\n\n{RESULT_LABEL} {BLOCKED_BLOCK}"
+  let ready = "## agent-2 (princeps, finished)\nDone.\n## Notes\n\n{RESULT_LABEL} {READY_BLOCK}"
+  let plain = "## agent-3 (princeps, finished)\nDone, with no block."
+  let sorted = sort_reports("{blocked}\n\n{ready}\n\n{plain}")
+  assert_eq(list.len(sorted.blocked), 1)
+  assert_eq(list.len(sorted.to_review), 2)
+  assert_eq(list.len(sorted.claims), 1)
+  assert(not list.any(sorted.to_review, text.contains(_, "Stuck.")), "the blocked report is left out")
 }

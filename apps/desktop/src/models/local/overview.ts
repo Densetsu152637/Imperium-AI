@@ -2,7 +2,7 @@
 // are scanned and which one downloads go to, which models can be removed from disk, and the daemon
 // calls of Remove and Unload, as pure functions over an injected `call` (test/localModelsDialog.test.ts).
 
-import type { LocalModelListResult, LocalModelRow, ModelRemoveResult } from "@imperium/protocol";
+import type { LocalModelListResult, LocalModelRow, ModelRemoveResult, ModelTuneStatusResult, RuntimeStatusResult, TunedModel, TuneRun } from "@imperium/protocol";
 
 /** Calls a daemon method; the app's `DaemonClient.call` (or `callAsUser`) fits. */
 export type Call = <T>(method: string, params?: unknown) => Promise<T>;
@@ -49,3 +49,62 @@ export const unloadModel = (call: Call, row: Pick<LocalModelRow, "id">): Promise
 /** Takes a folder out of `models.folders` (the user's own call); the files stay. */
 export const removeFolder = (call: Call, path: string): Promise<LocalModelListResult> =>
   call<LocalModelListResult>("models.remove_folder", { path });
+
+/**
+ * The build of Imperium's llama.cpp by the number the server reports (`--version`), never the
+ * pinned release's label.
+ */
+export const runtimeBuildName = (status: Pick<RuntimeStatusResult, "build">): string =>
+  status.build != null ? `b${status.build}` : "(build unknown)";
+
+/** What the "refusals removed" badge says when pointed at: why it is shown (`reason`) and what it means. */
+export const refusalsRemovedTitle = (reason: string): string =>
+  `This model's refusals look removed: ${reason}. It does not decide auto-mode permissions unless you allow it.`;
+
+/** Where an answer to the "make default" offer is remembered, so it is made only once. */
+export const DEFAULT_OFFER_KEY = "imperium.local.defaultOffer";
+
+export const defaultOfferAnswered = (store: Pick<Storage, "getItem">): boolean => store.getItem(DEFAULT_OFFER_KEY) !== null;
+
+export const answerDefaultOffer = (store: Pick<Storage, "setItem">): void => store.setItem(DEFAULT_OFFER_KEY, "answered");
+
+/**
+ * The model to offer as the default: the first one that can run, once a download or a scan found
+ * one, while no default is set, local models are on and the offer was not answered.
+ */
+export function defaultOffer(
+  listing: Pick<LocalModelListResult, "default_model" | "local_enabled" | "models">,
+  answered: boolean,
+): LocalModelRow | null {
+  if (answered || listing.default_model || !listing.local_enabled) return null;
+  return listing.models.find((row) => row.enabled && !row.problem && (row.loaded || row.placement !== "none")) ?? null;
+}
+
+/**
+ * A model's tuned profile and its newest tuning run. Both are keyed by the model id, as the daemon
+ * keeps them.
+ */
+export function tuningOf(
+  status: Pick<ModelTuneStatusResult, "models" | "runs"> | null,
+  id: string,
+): { tuned: TunedModel | undefined; run: TuneRun | undefined } {
+  return { tuned: status?.models.find((one) => one.model === id), run: status?.runs.filter((one) => one.model === id).at(-1) };
+}
+
+/** What a model's row says about its tuned profile. `inUse` is `models.local.tuned_profiles`. */
+export function tunedText(tuned: TunedModel | undefined, inUse: boolean): string {
+  if (!tuned) return "Not tuned";
+  const at = new Date(tuned.tuned_at);
+  const date = Number.isNaN(at.getTime()) ? tuned.tuned_at : at.toLocaleDateString();
+  const gain = tuned.gain_percent;
+  const faster = gain == null ? "" : gain >= 1 ? ` · ${Math.round(gain)}% faster` : " · no faster";
+  return `Tuned ${date}${faster}${inUse ? "" : " · tuned settings are off"}`;
+}
+
+/** What a model's row says while it is being tuned. */
+export const tuningText = (run: TuneRun): string => (run.step ? `Tuning: ${run.step}` : "Tuning…");
+
+/** `runs` (oldest first) with `run` added, or put in the place of its earlier state. */
+export function mergeTuneRun(runs: TuneRun[], run: TuneRun): TuneRun[] {
+  return runs.some((one) => one.run_id === run.run_id) ? runs.map((one) => (one.run_id === run.run_id ? run : one)) : [...runs, run];
+}

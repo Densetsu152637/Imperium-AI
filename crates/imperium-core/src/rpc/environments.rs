@@ -152,7 +152,9 @@ impl Connection {
                     let env = envs.get(&p.environment_id).ok_or_else(|| {
                         failed(EnvironmentError::NotFound(p.environment_id.clone()))
                     })?;
-                    Ok(EnvironmentAgentListResult { agents: env.agents })
+                    let mut agents = env.agents;
+                    self.state.project_agents().fill_start_errors(&mut agents);
+                    Ok(EnvironmentAgentListResult { agents })
                 });
             }
             EnvironmentAgentCreate::NAME => {

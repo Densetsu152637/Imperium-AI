@@ -3075,10 +3075,12 @@ dependencies = [
  "imperium-limits",
  "imperium-local",
  "imperium-memory",
+ "imperium-phone-link",
  "imperium-policy",
  "imperium-protocol",
  "imperium-sandbox",
  "imperium-workflow",
+ "qrcodegen",
  "reqwest",
  "rpassword",
  "serde",
@@ -3554,6 +3556,7 @@ version = "0.2.0"
 dependencies = [
  "imperium-api",
  "imperium-workflow",
+ "proptest",
  "tempfile",
 ]
 
@@ -3675,6 +3678,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5726,6 +5730,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"

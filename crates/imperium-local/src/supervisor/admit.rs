@@ -18,6 +18,7 @@ impl Supervisor {
         may_load: bool,
     ) -> Result<LocalLease, AcquireError> {
         let model = self.loadable_model(id)?;
+        self.note_agent_model(holder, id);
         let priority = request.priority;
         let ticket = self.ticket(id, priority);
         let max_wait = Duration::from_secs(self.launch(id).max_wait_s);
@@ -228,9 +229,10 @@ impl Supervisor {
         waited: Duration,
     ) -> Result<LoadFlow, AcquireError> {
         let priority = adm.request.priority;
-        self.note_demand(adm.id, adm.request);
+        self.note_demand(adm.id, adm.request, adm.cause);
         // Behind a load or unload in flight, perhaps of another model.
-        adm.waiting.set(LocalWait::OtherModel);
+        let restart = self.restart_wait(adm.id);
+        adm.waiting.set(restart.unwrap_or(LocalWait::OtherModel));
         let swapping = Arc::clone(&self.swapping).lock_owned();
         let swapping = tokio::time::timeout_at(*deadline, swapping)
             .await
@@ -239,7 +241,7 @@ impl Supervisor {
             Plan::Retry => Ok(LoadFlow::Retry),
             Plan::Load(load) => {
                 adm.waiting.set(if load.victims.is_empty() {
-                    LocalWait::Loading
+                    restart.unwrap_or(LocalWait::Loading)
                 } else {
                     LocalWait::SavingContext
                 });
@@ -285,6 +287,7 @@ impl Supervisor {
         if entry.in_use() > 0
             || entry.growing
             || entry.promoting
+            || lock(&self.memory).just_loaded(id)
             || (entry.placement.all_layers_on_gpu && !entry.cpu_pinned)
             || state.loaded.values().any(|other| other.in_use() > 0)
         {
@@ -443,6 +446,15 @@ impl Supervisor {
         let Some(entry) = state.loaded.get_mut(id) else {
             return Some((Step::Wait, false));
         };
+        // A call that needs the remembered pool keeps it remembered, also one that fits the
+        // pool the model runs with.
+        let max_output = entry.pool.max_output_tokens.load(Ordering::SeqCst);
+        if may_load
+            && let Some(need) =
+                context::demand(request.prompt_tokens, max_output, request.extra_reply)
+        {
+            lock(&self.memory).needed(id, need);
+        }
         // Growing or moving: nothing new starts on it, so the calls running drain, and the
         // first call waiting for it restarts it.
         if entry.growing || entry.promoting {
@@ -460,7 +472,14 @@ impl Supervisor {
             entry.stale = true;
             entry.promoting = true;
         } else if may_load && let Some(target) = entry.growth(request) {
-            self.grow_to(id, target);
+            // A pool shrunk while the model stayed loaded grows straight back to the size it
+            // recently needed, not by one restart per doubling.
+            let remembered = {
+                let mut memory = lock(&self.memory);
+                memory.needed(id, target);
+                memory.remembered(id)
+            };
+            self.grow_to(id, target.max(remembered.unwrap_or(0)));
             // The pool it would restart with: a restart to the size it runs with frees nothing,
             // so it is not flagged, and no call flags another growth for a while.
             let next = self.launch(id).pool_tokens;

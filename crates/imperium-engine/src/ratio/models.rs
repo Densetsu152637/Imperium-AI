@@ -30,6 +30,11 @@ use crate::runtime::{ModelRuntime, Route, TurnHolders};
 /// a finished call's telemetry, the booking of a charged failure), as the agent's.
 type Emit = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
+/// Whether the turn is over for its model calls: the user stopped the session or answered with a
+/// plain No, or the turn was cancelled. Read where that is recorded. The cancellation of a call
+/// follows it through the tasks between them, which a busy machine may run after the next request.
+pub(crate) type TurnOver = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// How a model's calls are made: through the session's model runtime, as one agent.
 #[derive(Clone)]
 pub(super) struct ModelCalls {
@@ -42,6 +47,15 @@ pub(super) struct ModelCalls {
     pub(super) emit: Emit,
     /// The holders a local model's calls are made under; none for an endpoint.
     pub(super) holders: Option<Arc<TurnHolders>>,
+    /// Read right before each request is sent; none where no turn runs.
+    pub(super) turn_over: Option<TurnOver>,
+}
+
+impl ModelCalls {
+    /// Whether nothing more may be sent.
+    pub(super) fn over(&self) -> bool {
+        self.turn_over.as_ref().is_some_and(|over| over())
+    }
 }
 
 /// A model a Ratio program may name.
@@ -89,6 +103,7 @@ impl ModelEntry {
                 priority: Priority::Interactive,
                 emit: Arc::new(|_| {}),
                 holders: None,
+                turn_over: None,
             },
             model,
         }
@@ -129,6 +144,13 @@ impl ModelEntry {
     #[must_use]
     pub(crate) fn with_holders(mut self, holders: Option<Arc<TurnHolders>>) -> Self {
         self.calls.holders = holders;
+        self
+    }
+
+    /// Sends nothing for the entry's calls once `over` says the turn is.
+    #[must_use]
+    pub(crate) fn until(mut self, over: TurnOver) -> Self {
+        self.calls.turn_over = Some(over);
         self
     }
 
@@ -289,6 +311,10 @@ pub(super) struct StreamRequest {
     /// The tools the request offers the model (a `model.chat`'s; empty for every other).
     pub(super) tools: Vec<ToolSpec>,
     pub(super) max_tokens: Option<u64>,
+    /// Whether `max_tokens` is the program's own, not the model's limit Ratio filled in.
+    pub(super) own_cap: bool,
+    /// How the call may think.
+    pub(super) thinking: super::thinking::Thinking,
     /// The request's input as Imperium counts it, for the usage of a reply whose provider
     /// reported none.
     pub(super) input_estimate: u64,
@@ -308,6 +334,8 @@ pub(super) struct StreamRequest {
     pub(super) route: Route,
     /// Accounting for the exact conversation request, when it belongs to a session agent.
     pub(super) context: Option<super::accounting::RequestContext>,
+    /// A `model.chat`'s: what a second request after an empty answer is checked against.
+    pub(super) ask_again: Option<super::call::AskAgain>,
 }
 
 /// Who is told of one model call, and as whom.
@@ -343,6 +371,8 @@ pub(super) struct Extras {
     pub(super) enforced: Option<Enforced>,
     /// The tool calls the model made, in its order.
     pub(super) tool_calls: Vec<ApiToolCall>,
+    /// The prompt's size as the provider reported it, when the request went out as it was given.
+    pub(super) prompt: Option<u64>,
 }
 
 /// The stream [`super::RatioHost`] gives Ratio: the chat client's stream, run on Imperium's

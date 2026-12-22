@@ -10,7 +10,10 @@ use std::time::Duration;
 use imperium_api::Usage;
 use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest};
 use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
-use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, ModelError};
+use imperium_models::{
+    ChatFuture, ChatRequest, Completion, Endpoint, ModelError, RequestSeam, SeamCompletion,
+    SeamFuture, StreamDelta,
+};
 use imperium_protocol::session::{AgentEvent, SessionEvent};
 use imperium_tools::Workspace;
 use tokio::sync::broadcast::Receiver;
@@ -72,6 +75,8 @@ impl LocalModels for Runtime {
 struct Script {
     refusals: AtomicUsize,
     summaries: AtomicUsize,
+    /// Of each summary call: its `max_tokens`, and whether it asked for no thinking.
+    summary_limits: Mutex<Vec<(Option<u32>, bool)>>,
     answered: AtomicUsize,
     seen: Mutex<Vec<usize>>,
     /// When set, a request holding this text is refused once, whatever its length: the server
@@ -80,6 +85,27 @@ struct Script {
 }
 
 impl ChatClient for Script {
+    fn stream_seam<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        seam: &'a RequestSeam,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> SeamFuture<'a> {
+        let text = serde_json::to_string(request.messages).unwrap_or_default();
+        if text.contains("You summarise") {
+            self.summary_limits
+                .lock()
+                .unwrap()
+                .push((request.max_tokens, seam.thinking_off));
+        }
+        Box::pin(async move {
+            Ok(SeamCompletion {
+                completion: self.stream_deltas(request, on_delta).await?,
+                ..SeamCompletion::default()
+            })
+        })
+    }
+
     fn stream<'a>(
         &'a self,
         request: ChatRequest<'a>,
@@ -254,6 +280,12 @@ async fn a_context_overflow_refusal_compacts_to_the_servers_window_and_sends_aga
     assert_eq!(script.refusals.load(Ordering::SeqCst), 1, "refused once");
     assert_eq!(script.summaries.load(Ordering::SeqCst), 1, "then compacted");
     assert_eq!(script.answered.load(Ordering::SeqCst), 3, "then sent again");
+    // The lease carried no cap, so the summary's own is what keeps it from the whole context.
+    assert_eq!(
+        *script.summary_limits.lock().unwrap(),
+        [(Some(4_096), true)],
+        "a local summary is capped and written without thinking"
+    );
     // The window the compaction planned with is the server's, not the planned 65536.
     let budget = seen.iter().find_map(|event| match event {
         SessionEvent::ContextCompacted { budget, .. } => Some(*budget),

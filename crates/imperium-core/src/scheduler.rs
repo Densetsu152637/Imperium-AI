@@ -6,6 +6,9 @@
 //! view), for at most `max_defer`, then runs anyway; `conditions.when_quiet` waits as long as it
 //! takes. A person can run a waiting schedule at once. Prompt runs are background sessions: they
 //! rank below the user's sessions and pause while the machine is busy.
+//!
+//! The tasks clients store ([`store`]) are listed beside the `[[schedules]]` and none is started
+//! yet: the loop below only ever sees the configuration's entries.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,11 +21,17 @@ use imperium_automation::{History, Missed, RunRecord, Trigger, next_run, parse_d
 use imperium_config::ScheduleSettings;
 use imperium_engine::{RunNow, Waited, wait_for_quiet};
 use imperium_protocol::methods::{
-    SCHEDULE_EVENT, ScheduleEventParams, ScheduleListResult, ScheduleRow,
+    SCHEDULE_EVENT, ScheduleEventParams, ScheduleListResult, ScheduleOrigin, ScheduleRow,
+    ScheduleTask, ScheduleTaskFields,
 };
 use tokio::sync::Notify;
 
 use crate::{DaemonState, SessionOptions};
+
+mod store;
+
+pub(crate) use store::TaskError;
+use store::TaskStore;
 
 /// Longest a run may take unless the schedule says otherwise.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -58,7 +67,10 @@ struct Wait {
 }
 
 pub struct Scheduler {
+    /// The `[[schedules]]` of the user's configuration.
     entries: Vec<Entry>,
+    /// The tasks clients stored; not started.
+    tasks: TaskStore,
     history: Mutex<History>,
     next: Mutex<HashMap<String, Option<DateTime<Local>>>>,
     running: Mutex<HashSet<String>>,
@@ -81,10 +93,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Scheduler {
     /// Builds the scheduler for `daemon`'s schedules and starts its loop. Run history is kept
-    /// in `<data>/schedules/history.json`.
+    /// in `<data>/schedules/history.json`, stored tasks in `<data>/schedules/tasks.json`.
     pub fn start(daemon: &Arc<DaemonState>) -> Arc<Self> {
         let now = Local::now();
-        let history = History::load(&daemon.data_dir().join("schedules").join("history.json"));
+        let folder = daemon.data_dir().join("schedules");
+        let history = History::load(&folder.join("history.json"));
+        let tasks = TaskStore::load(folder.join("tasks.json"));
         let entries: Vec<Entry> = daemon
             .settings()
             .schedules
@@ -137,6 +151,7 @@ impl Scheduler {
             .collect();
         let scheduler = Arc::new(Scheduler {
             entries,
+            tasks,
             history: Mutex::new(history),
             next: Mutex::new(next),
             running: Mutex::new(HashSet::new()),
@@ -147,7 +162,9 @@ impl Scheduler {
         scheduler
     }
 
+    /// The configuration's schedules, then the stored tasks.
     pub fn list(&self) -> ScheduleListResult {
+        let stored = self.tasks.list();
         let next = lock(&self.next);
         let running = lock(&self.running);
         let deferred = lock(&self.deferred);
@@ -182,20 +199,74 @@ impl Scheduler {
                     running: running.contains(id),
                     deferred: deferred.get(id).map(|run| run.reason.clone()),
                     problem: entry.trigger.as_ref().err().cloned(),
+                    name: None,
+                    origin: Some(ScheduleOrigin::Config),
+                    task: None,
                 }
             })
+            .chain(stored.into_iter().map(store::row))
             .collect();
         ScheduleListResult { schedules }
     }
 
+    pub(crate) fn create_task(
+        &self,
+        daemon: &DaemonState,
+        fields: ScheduleTaskFields,
+        origin: ScheduleOrigin,
+    ) -> Result<ScheduleTask, TaskError> {
+        self.tasks.create(daemon.environments(), fields, origin)
+    }
+
+    pub(crate) fn update_task(
+        &self,
+        daemon: &DaemonState,
+        id: &str,
+        fields: ScheduleTaskFields,
+        by: ScheduleOrigin,
+    ) -> Result<ScheduleTask, TaskError> {
+        self.refuse_config(daemon, id)?;
+        self.tasks.update(daemon.environments(), id, fields, by)
+    }
+
+    pub(crate) fn enable_task(
+        &self,
+        daemon: &DaemonState,
+        id: &str,
+        enabled: bool,
+    ) -> Result<ScheduleTask, TaskError> {
+        self.refuse_config(daemon, id)?;
+        self.tasks.enable(daemon.environments(), id, enabled)
+    }
+
+    pub(crate) fn delete_task(&self, daemon: &DaemonState, id: &str) -> Result<(), TaskError> {
+        self.refuse_config(daemon, id)?;
+        self.tasks.delete(id)
+    }
+
+    /// Refuses `id` when it is a `[[schedules]]` entry, which only its file changes.
+    fn refuse_config(&self, daemon: &DaemonState, id: &str) -> Result<(), TaskError> {
+        if self.entries.iter().any(|entry| entry.settings.id == id) {
+            return Err(TaskError::Config {
+                id: id.to_string(),
+                file: daemon.paths().user_config_file().display().to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Starts a schedule now, whatever the load; a run waiting for a quiet machine is released
-    /// instead. False when it is already running and does not allow overlap.
+    /// instead. False when it is already running and does not allow overlap. A stored task is
+    /// refused with the reason it is held.
     pub fn run_now(self: &Arc<Self>, daemon: &Arc<DaemonState>, id: &str) -> Result<bool, String> {
         let entry = self
             .entries
             .iter()
             .position(|entry| entry.settings.id == id)
-            .ok_or_else(|| format!("no schedule named {id:?}"))?;
+            .ok_or_else(|| match self.tasks.get(id) {
+                Some(task) => format!("{id} is {}", store::held(&task)),
+                None => format!("no schedule named {id:?}"),
+            })?;
         if let Some(waiting) = lock(&self.deferred).get(id) {
             waiting.run_now.release();
             return Ok(true);

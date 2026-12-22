@@ -27,6 +27,9 @@ test("the user's decision in this window is what an answered request shows", () 
   assert.equal(outcome(markAnswered(asked(1), 1, "allow")), "Allowed");
   assert.equal(outcome(markAnswered(asked(1), 1, "allow_for_session")), "Allowed for this session");
   assert.equal(outcome(markAnswered(asked(1), 1, "deny")), "Denied");
+  assert.equal(outcome(markAnswered(asked(1), 1, "allow_and_switch_mode")), "Allowed, and switched to auto mode");
+  assert.equal(outcome(markAnswered(asked(1), 1, { allow_always: { rules: [] } })), "Always allowed");
+  assert.equal(outcome(markAnswered(asked(1), 1, { deny: { comment: "use pnpm" } })), "Denied with a comment");
   // Answered with no decision known (an older caller) still reads as answered.
   assert.equal(outcome(markAnswered(asked(1), 1)), "Answered");
 });

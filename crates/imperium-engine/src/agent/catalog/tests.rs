@@ -570,7 +570,7 @@ fn no_other_raw_call_name_comparison_remains() {
             raw_call_reads(&text, &[&raw_parse[..], &as_sent[..]].concat())
         } else if matches!(
             file.as_str(),
-            "ratio/mod.rs" | "ratio/chat.rs" | "ratio/host_impl.rs"
+            "ratio/mod.rs" | "ratio/chat.rs" | "ratio/host_impl.rs" | "ratio/resend.rs"
         ) {
             raw_call_reads(&text, &[&ratio_reply[..], &as_sent[..]].concat())
         } else {

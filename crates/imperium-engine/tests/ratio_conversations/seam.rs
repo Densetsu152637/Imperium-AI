@@ -51,6 +51,7 @@ fn a_schema_goes_to_a_backend_that_enforces_it_and_never_to_an_ncm_row() {
         raw: false,
         temperature: true,
         sampling: SamplingFields::default(),
+        thinking_switch: false,
     };
     let client = endpoint(support);
     let host = new_host(
@@ -114,6 +115,7 @@ fn log_probabilities_come_back_only_from_a_backend_that_gives_them() {
         raw: false,
         temperature: true,
         sampling: SamplingFields::default(),
+        thinking_switch: false,
     };
     let with = Arc::new(Endpoint {
         calls: Mutex::new(Vec::new()),

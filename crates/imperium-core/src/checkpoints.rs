@@ -21,10 +21,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use imperium_engine::CheckpointError;
 use imperium_protocol::methods::{
     CheckpointRepo, RewindMode, SESSION_CHECKPOINT, SessionCheckpoint, SessionCheckpointParams,
     SessionCheckpointsResult, SessionRewindParams, SessionRewindResult,
 };
+use imperium_protocol::session::{ROOT_AGENT, SessionEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::safe_git::{self, command, run, run_with_input, text};
@@ -823,15 +825,20 @@ impl SessionCheckpoints {
         Ok(checkpoint)
     }
 
-    /// Records the files as they are now as a `rewind` checkpoint.
-    fn keep_now(&self, inner: &mut Inner, repos: &[PathBuf]) -> Result<SessionCheckpoint, String> {
+    /// Records the files as they are now as a `rewind` checkpoint, with `prompt` saying what for.
+    fn keep_now(
+        &self,
+        inner: &mut Inner,
+        repos: &[PathBuf],
+        prompt: &str,
+    ) -> Result<SessionCheckpoint, String> {
         let snapshots = repos
             .iter()
             .map(|top| self.snapshot(inner, top))
             .collect::<Result<Vec<_>, _>>()?;
         let offset = std::fs::metadata(&self.journal).map_or(0, |meta| meta.len());
         let taken = Pending {
-            prompt: String::new(),
+            prompt: prompt.to_string(),
             at_unix_ms: unix_ms(),
             journal_offset: offset,
             messages: None,
@@ -966,13 +973,38 @@ impl SessionCheckpoints {
         if inner.pending.is_some() {
             return Err("a turn is running; wait for it to finish or stop it first".into());
         }
+        self.rewind_locked(&mut inner, record)
+    }
+
+    /// [`rewind_files`](Self::rewind_files) for a caller that holds the lock and knows that no
+    /// tool of a running turn writes meanwhile.
+    fn rewind_locked(
+        &self,
+        inner: &mut Inner,
+        record: &Record,
+    ) -> Result<(u32, Vec<String>, Vec<String>), String> {
         let repos: Vec<PathBuf> = record
             .checkpoint
             .repos
             .iter()
             .map(|repo| PathBuf::from(&repo.root))
             .collect();
-        let undo = self.keep_now(&mut inner, &repos)?;
+        // A session moved to another project keeps its older checkpoints, but it does not write
+        // in the project it left.
+        let here = self.repositories();
+        if let Some(repo) = record
+            .checkpoint
+            .repos
+            .iter()
+            .find(|repo| !here.iter().any(|top| same_folder(&repo.root, top)))
+        {
+            return Err(format!(
+                "this session no longer works in {}, so its files are not rewound; rewind the \
+                 conversation only",
+                repo.root
+            ));
+        }
+        let undo = self.keep_now(inner, &repos, "")?;
         let mut restored = Vec::new();
         let mut removed = Vec::new();
         // Every repository is tried; a failure in one does not leave the rest unrewound.
@@ -1147,6 +1179,74 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
         if let Err(error) = self.keep("turn", pending, touched) {
             tracing::warn!(session = %self.session_id, %error, "could not record a checkpoint");
         }
+    }
+
+    fn checkpoint_now(&self, label: Option<&str>) -> Result<u32, CheckpointError> {
+        let repos = self.repositories();
+        if repos.is_empty() {
+            return Err(CheckpointError::Unsupported(
+                "none of the session's folders is in a git repository".into(),
+            ));
+        }
+        let mut inner = self.lock();
+        self.keep_now(&mut inner, &repos, label.unwrap_or("Harness checkpoint"))
+            .map(|checkpoint| checkpoint.number)
+            .map_err(CheckpointError::Failed)
+    }
+
+    fn rewind_now(&self, number: u32) -> Result<(), CheckpointError> {
+        let record = self
+            .record(number)
+            .ok_or_else(|| CheckpointError::NotFound(format!("no checkpoint {number}")))?;
+        // The turn waits for this call, so none of its own tools writes a file meanwhile; the
+        // turn's record of what it started with stays, and is compared when it ends.
+        let mut inner = self.lock();
+        self.rewind_locked(&mut inner, &record)
+            .map(|_| ())
+            .map_err(CheckpointError::Failed)
+    }
+
+    fn branch(
+        &self,
+        at_turn: Option<usize>,
+        title: Option<&str>,
+    ) -> Result<imperium_engine::BranchedSession, CheckpointError> {
+        let daemon = self
+            .daemon
+            .upgrade()
+            .ok_or_else(|| CheckpointError::Unsupported("the daemon is stopping".into()))?;
+        // The root turns that ended, by the event each ended with.
+        let ends: Vec<usize> = imperium_engine::journal_events(&self.journal)
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| {
+                event.agent_id == ROOT_AGENT
+                    && matches!(
+                        event.event,
+                        SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+                    )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let end = match at_turn {
+            Some(turn) => ends.get(turn),
+            None => ends.last(),
+        };
+        let at = end
+            .and_then(|end| u32::try_from(*end).ok())
+            .ok_or_else(|| CheckpointError::NotFound("no such turn has ended".into()))?;
+        let branched = daemon
+            .branch(&imperium_protocol::methods::SessionBranchParams {
+                session_id: self.session_id.clone(),
+                at: Some(at),
+                title: title.map(str::to_string),
+                worktree: false,
+            })
+            .map_err(CheckpointError::Failed)?;
+        Ok(imperium_engine::BranchedSession {
+            id: branched.session_id,
+            title: title.map(str::to_string),
+        })
     }
 }
 
@@ -1397,6 +1497,57 @@ mod tests {
         assert!(!checkpoints.turn_running(), "the turn is over");
     }
 
+    /// What a harness asks for while its turn runs: a checkpoint of the files as they are, and a
+    /// rewind to it that can itself be undone.
+    #[test]
+    fn a_harness_checkpoints_and_rewinds_during_its_turn() {
+        let (_repo, repo) = changes_repo();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(&repo, data.path());
+        checkpoints.begin_turn();
+        checkpoints.before_turn("go");
+        std::fs::write(repo.join("edit.txt"), "kept\n").unwrap();
+        let number = checkpoints.checkpoint_now(Some("before the step")).unwrap();
+        std::fs::write(repo.join("edit.txt"), "risky\n").unwrap();
+        std::fs::write(repo.join("made.txt"), "new\n").unwrap();
+
+        assert_eq!(
+            checkpoints.rewind_now(number + 40),
+            Err(CheckpointError::NotFound(format!(
+                "no checkpoint {}",
+                number + 40
+            )))
+        );
+        checkpoints.rewind_now(number).unwrap();
+        let read = |name: &str| std::fs::read_to_string(repo.join(name)).unwrap();
+        assert_eq!(read("edit.txt"), "kept\n");
+        assert!(!repo.join("made.txt").exists());
+
+        // The files as they were just before the rewind are the checkpoint after it.
+        checkpoints.rewind_now(number + 1).unwrap();
+        assert_eq!(read("edit.txt"), "risky\n");
+        assert_eq!(read("made.txt"), "new\n");
+        checkpoints.after_turn();
+        let kept = checkpoints.list();
+        assert_eq!(kept[0].prompt, "before the step");
+        assert_eq!(
+            kept.last().unwrap().kind,
+            "turn",
+            "the turn is still recorded"
+        );
+    }
+
+    #[test]
+    fn a_session_outside_git_has_no_checkpoint_to_give() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(dir.path(), dir.path());
+        assert!(matches!(
+            checkpoints.checkpoint_now(None),
+            Err(CheckpointError::Unsupported(_))
+        ));
+        assert!(!checkpoints.throwaway(), "a session's own folders");
+    }
+
     #[test]
     fn a_turn_that_begins_during_a_merge_waits_for_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1480,6 +1631,29 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused, "nothing was merged: moved");
         assert!(checkpoints.list().is_empty(), "no checkpoint was kept");
+    }
+
+    /// After a move to another project (`session.move`) a checkpoint of the old one is kept, and
+    /// rewinding its files is refused: nothing is written there.
+    #[test]
+    fn a_checkpoint_of_a_folder_the_session_left_does_not_rewind_files() {
+        let (_left, left) = changes_repo();
+        let (_other, other) = changes_repo();
+        let data = tempfile::tempdir().unwrap();
+        let before = checkpoints_for(&left, data.path());
+        let kept = before
+            .keep_now(&mut before.lock(), &before.repositories(), "")
+            .unwrap();
+        std::fs::write(left.join("edit.txt"), "changed since\n").unwrap();
+
+        let moved = checkpoints_for(&other, data.path());
+        let record = moved.record(kept.number).expect("the checkpoint is kept");
+        let refused = moved.rewind_files(&record).unwrap_err();
+        assert!(refused.contains("no longer works in"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(left.join("edit.txt")).unwrap(),
+            "changed since\n"
+        );
     }
 
     #[test]

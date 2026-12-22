@@ -1,14 +1,15 @@
 use super::pull_requests::forbidden;
 use super::*;
 
-/// The settings that are ways into this machine (the phone listener, the OpenAI-compatible API):
-/// only the user changes them through `config.set` ([`Connection::user_only`]), and nobody on a
+/// The settings that are ways into this machine (the phone listener and the address a pairing QR
+/// code sends a phone to, the OpenAI-compatible API): only the user changes them through `config.set` ([`Connection::user_only`]), and nobody on a
 /// server.
 pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
 
 /// The settings that widen what agents may do without asking: permission modes and the auto
 /// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
-/// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
+/// and the plugins switched off, every web setting (the search provider and its engines, domains
+/// fetched without asking), and the GitHub auto-fix and
 /// auto-merge switches and the Ratio harness keys. A token holder that is not the user (an
 /// agent's command, a mod's page) changing one would widen its own work, so `config.set` of one
 /// passes [`Connection::user_only_widening`]. The worktree keys are the user's through
@@ -22,7 +23,8 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "mcp.trusted_projects",
     "extensions.plugin_dirs",
     "extensions.disabled_plugins",
-    "web.allow_domains",
+    // Where searches and fetches go and what they may reach without asking.
+    "web",
     "github.autofix.push",
     "github.autofix.comment",
     "github.automerge.allowed",
@@ -44,13 +46,14 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
 ];
 
 /// The permission changes that are off until the user turns them on (the read-only command set,
-/// redirect targets, `accept_edits` commands): `user_only` settings, so `config.set` of one from
-/// anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
+/// redirect targets, `accept_edits` commands, a classifier without refusals): `user_only` settings,
+/// so `config.set` of one from anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
 /// refused with `USER_ONLY_SETTING` (`-32013`), before the older widening gate looks at it.
 pub(super) const OPT_IN_SETTINGS: &[&str] = &[
     "permissions.read_only_commands",
     "permissions.check_redirect_targets",
     "permissions.accept_edits_commands",
+    "permissions.auto.flagged_model",
 ];
 
 /// Whether `key` is one of [`OPT_IN_SETTINGS`].
@@ -221,6 +224,38 @@ impl Connection {
         self.user_or_phone(phone_may, what)
     }
 
+    /// [`Self::user_only_widening`] for the options of an evaluation session, which a person logged
+    /// in over SSH from another machine may give too ([`crate::peer::is_remote_ssh`]). No other
+    /// call has this exception.
+    pub(super) fn evaluation_options_gate(&self) -> Result<(), ErrorObject> {
+        let refused = match self.user_only_widening(
+            false,
+            "start an evaluation session with its own mode, harness, agent or plugins",
+        ) {
+            Ok(()) => return Ok(()),
+            Err(refused) => refused,
+        };
+        let Some((pid, accepted_at)) = self.peer.filter(|_| self.may_eval()) else {
+            return Err(refused);
+        };
+        if crate::peer::is_remote_ssh(&self.state, pid, accepted_at) {
+            return Ok(());
+        }
+        Err(forbidden(
+            "only you may start an evaluation session with its own mode, harness, agent or \
+             plugins: run the `imperium` command from your own terminal on this machine, or in an \
+             SSH session from another machine. Refused: a process an agent ran (a command, a \
+             hook, an MCP server), the app's Terminal pane, a client forwarded over SSH, a process \
+             with more privileges than the daemon, such as an administrator's SSH session on \
+             Windows (use an account that is not an administrator, or this machine's own \
+             unelevated terminal), and an SSH session that comes from this machine (a container \
+             or virtual machine on it included; on Windows every SSH session is refused while one \
+             from this machine is open), from an IPv6 link-local address (connect to another \
+             address), or whose client the system does not show, as on macOS or on Linux without \
+             systemd-logind. Without these options the run starts from here too",
+        ))
+    }
+
     /// Whether this connection may be given the caller key of a session it creates
     /// (`session.create` `caller_key`, see `crate::state::caller_keys`): never on a server, and
     /// otherwise only when it passes the person check of [`Self::user_only`] (a process of the
@@ -347,6 +382,52 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use imperium_config::{Config, Layer, Paths};
+    use imperium_protocol::jsonrpc::Outcome;
+
+    /// `phone.public_url` is where a pairing QR code sends a phone, so only the user sets or
+    /// unsets it: a loopback token holder and a paired phone get `-32005`, and nothing is saved.
+    #[test]
+    fn the_phone_pairing_address_is_set_only_by_the_user() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let state = DaemonState::new(paths.clone(), settings, None);
+        let outcome = |connection: &mut Connection, id: i64, method: &str, params: Value| {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            connection
+                .handle_text(&request.to_string())
+                .response
+                .expect("an immediate reply")
+                .outcome
+        };
+        for (who, mut connection) in [
+            ("a token holder", Connection::new(Arc::clone(&state))),
+            (
+                "a paired phone",
+                Connection::restricted(Arc::clone(&state), vec![Handshake::NAME, ConfigSet::NAME]),
+            ),
+        ] {
+            let hello = json!({
+                "client": {"name": "test", "version": "0"},
+                "protocol": {"major": PROTOCOL_VERSION.major, "minor": PROTOCOL_VERSION.minor}
+            });
+            let greeted = outcome(&mut connection, 1, Handshake::NAME, hello);
+            assert!(matches!(greeted, Outcome::Result(_)), "{who}: {greeted:?}");
+            for value in [json!("wss://other.example.ts.net"), Value::Null] {
+                let params = json!({"key": "phone.public_url", "value": value});
+                match outcome(&mut connection, 2, ConfigSet::NAME, params) {
+                    Outcome::Error(refused) => {
+                        assert_eq!(refused.code, codes::FORBIDDEN, "{who}: {}", refused.message);
+                        assert_eq!(refused.code, -32005);
+                    }
+                    Outcome::Result(set) => panic!("{who} set it: {set}"),
+                }
+            }
+        }
+        let saved = std::fs::read_to_string(paths.user_config_file()).unwrap_or_default();
+        assert!(!saved.contains("public_url"), "{saved}");
+    }
 
     /// The quoted words between `marker` (which ends with the list's opening `[`) and the next
     /// `];` of `source`, skipping `//` comment lines.

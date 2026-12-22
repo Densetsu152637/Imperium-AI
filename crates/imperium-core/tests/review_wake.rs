@@ -89,6 +89,13 @@ async fn fake_model(wake: Vec<(&'static str, Value)>, later: Vec<(&'static str, 
                 {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
+                // One whose brief says so never answers.
+                if !is_wake
+                    && last_user
+                        .is_some_and(|at| messages[at]["content"].to_string().contains("HANG-SUB"))
+                {
+                    std::future::pending::<()>().await;
+                }
                 seen.lock().unwrap().push(body);
                 if is_wake {
                     let _ = held.wait_for(|held| !*held).await;
@@ -1213,7 +1220,9 @@ async fn a_turn_the_user_started_first_does_not_let_the_wake_run_uncapped() {
         assert_ne!(notice.method, "autofix.event", "{:?}", notice.params);
     }
     let mut events = session.subscribe();
-    session.respond(request, PermissionDecision::Deny).unwrap();
+    session
+        .respond(request, PermissionDecision::deny_with("no"))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if matches!(
@@ -1333,7 +1342,9 @@ async fn resumes_capped(session: &Session) {
     .expect("the resumed turn asked");
     assert_eq!(asked.1, "run_command");
     assert!(session.workspace().permissions().is_capped());
-    session.respond(asked.0, PermissionDecision::Deny).unwrap();
+    session
+        .respond(asked.0, PermissionDecision::deny_with("no"))
+        .unwrap();
     for _ in 0..300 {
         if !session.workspace().permissions().is_capped() {
             break;
@@ -1729,6 +1740,120 @@ async fn archiving_a_woken_session_takes_its_card_back_and_ends_the_wake() {
     panic!("the wake still holds the archived session");
 }
 
+/// A wake whose subagent is still at work, in a session that then goes: the wake ends, the session
+/// is let go, and nothing of it counts as auto-fix spending any more. Returns the session's id.
+async fn a_session_goes_while_the_wakes_subagent_works(
+    world: &mut World,
+    go: impl Fn(&DaemonState, &str),
+    why: &str,
+) -> String {
+    let session = world.new_session();
+    world.arm(&session).await;
+    let id = session.id().to_string();
+    comment(world, "Please look.");
+    while world.notices.try_recv().is_ok() {}
+    let working = |session: &Session| {
+        session.agents().iter().any(|agent| {
+            agent.agent_id != "root"
+                && agent.status == imperium_protocol::session::AgentStatus::Running
+        })
+    };
+    let mut asked = false;
+    for _ in 0..60 {
+        if working(&session) {
+            break;
+        }
+        if !asked {
+            world.poll().await;
+        }
+        // The capped turn asks before it starts the subagent.
+        if let Some(notice) = world.next(Duration::from_millis(500)).await
+            && notice.method == "approval.requested"
+        {
+            asked = true;
+            let request = notice.params["id"].as_u64().unwrap();
+            assert!(world.daemon.approvals().respond(request, true));
+        }
+    }
+    assert!(working(&session), "the wake's subagent works");
+    assert_eq!(
+        world.daemon.budgets().source_of(&id).as_deref(),
+        Some("autofix")
+    );
+    let kept = Arc::downgrade(&session);
+    drop(session);
+
+    go(&world.daemon, &id);
+    let ended = loop {
+        let notice = world
+            .next(Duration::from_secs(15))
+            .await
+            .expect("the wake ends with the session");
+        if notice.method == "autofix.event" && notice.params["status"] != "started" {
+            break notice.params;
+        }
+    };
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert_eq!(ended["summary"], why, "{ended}");
+    for _ in 0..600 {
+        if kept.upgrade().is_none() {
+            return id;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the wake still holds the session");
+}
+
+#[tokio::test]
+async fn archiving_a_woken_session_whose_subagent_works_ends_the_wake_and_its_spending() {
+    let spawn = vec![("spawn_agent", json!({"brief": "HANG-SUB"}))];
+    let mut world = World::new(spawn, vec![], "").await;
+    let id = a_session_goes_while_the_wakes_subagent_works(
+        &mut world,
+        |daemon, id| drop(daemon.archive(id).unwrap()),
+        "the session was archived",
+    )
+    .await;
+
+    // Unarchived, its calls are the user's own from the first one on.
+    world.daemon.unarchive(&id).unwrap();
+    assert_eq!(world.daemon.budgets().source_of(&id), None);
+    let session = world.daemon.session(&id).unwrap();
+    assert!(!session.is_stopped());
+    let mut events = session.subscribe();
+    session.send("hello".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !matches!(
+            events.recv().await.unwrap().event,
+            SessionEvent::TurnCompleted { .. }
+        ) {}
+    })
+    .await
+    .expect("the unarchived session answers");
+    assert_eq!(world.daemon.budgets().source_of(&id), None);
+}
+
+#[tokio::test]
+async fn deleting_a_woken_session_whose_subagent_works_ends_the_wake_and_its_spending() {
+    let spawn = vec![("spawn_agent", json!({"brief": "HANG-SUB"}))];
+    let mut world = World::new(spawn, vec![], "").await;
+    let id = a_session_goes_while_the_wakes_subagent_works(
+        &mut world,
+        // Whether every file could go at once is not what this is about.
+        |daemon, id| drop(daemon.delete_session(id, false)),
+        "the session was deleted",
+    )
+    .await;
+    // The tag stays a few seconds, for the last calls to be recorded.
+    for _ in 0..600 {
+        if world.daemon.budgets().source_of(&id).is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the deleted session still counts as auto-fix's");
+}
+
 /// Adds a subagent record to the session, working or (with `paused`) paused.
 fn fake_subagent(session: &Session, paused: bool) {
     session.notify(SessionEvent::TaskSpawned {
@@ -1870,7 +1995,9 @@ async fn the_review_hook_is_raised_once_across_a_hand_back() {
         assert_ne!(notice.method, "autofix.event", "{:?}", notice.params);
     }
     let mut events = session.subscribe();
-    session.respond(request, PermissionDecision::Deny).unwrap();
+    session
+        .respond(request, PermissionDecision::deny_with("no"))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if matches!(

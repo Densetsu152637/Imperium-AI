@@ -231,8 +231,9 @@ impl Inbox {
         Ok(())
     }
 
+    /// Emits the event and lets the session's status see it: a resume asks whether messages wait.
     fn emit(&self, event: SessionEvent) {
-        self.emitter.emit_raw(&self.agent_id, event);
+        self.emitter.emit(&self.agent_id, event);
     }
 
     fn changed(&self, state: &InboxState) {
@@ -272,7 +273,7 @@ impl Inboxes {
         }
         let mut root_queue: VecDeque<QueuedMessage> = root_queue.unwrap_or_default().into();
         let restored = root_queue.len();
-        root_queue.retain(|message| !message.id.starts_with(TURN_CAPPED));
+        root_queue.retain(|message| !is_turn_capped(&message.id));
         let inboxes = Inboxes {
             emitter,
             next_id: AtomicU64::new(last_id),
@@ -405,6 +406,11 @@ pub fn turn_capped_id(reserved: &str) -> String {
     format!("{TURN_CAPPED}{reserved}")
 }
 
+/// Whether `id` was made by [`turn_capped_id`].
+pub(crate) fn is_turn_capped(id: &str) -> bool {
+    id.starts_with(TURN_CAPPED)
+}
+
 /// The number in a message id such as `q12`; 0 for anything else.
 fn id_number(id: &str) -> u64 {
     id.strip_prefix('q')
@@ -425,6 +431,10 @@ A message sent while you were working on this turn. Take it into account and car
 }
 
 const STEERING_OPEN: &str = "<steering>";
+
+/// What a steering message is followed by when subagents stopped for it: the engine's own words,
+/// a part of their own in the message.
+pub(crate) const STOPPED_STATUS: &str = "The subagents you were running stopped for this message:";
 
 /// Whether `message` is a report about a finished background command
 /// (`<background-notice>`), added by the harness and not a turn of the user's.

@@ -29,6 +29,17 @@ pub struct CallScope {
     pub folders: Option<Vec<String>>,
 }
 
+impl CallScope {
+    /// Whether `absolute` (a path without `..`, `/` separators) lies in the frame's folders:
+    /// always, in a frame that sets none.
+    #[must_use]
+    pub fn holds(&self, absolute: &str) -> bool {
+        self.folders
+            .as_ref()
+            .is_none_or(|folders| folders.iter().any(|folder| within(absolute, folder)))
+    }
+}
+
 /// What the frame says of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeVerdict {
@@ -100,8 +111,7 @@ fn within(absolute: &str, folder: &str) -> bool {
 
 /// Whether the frame narrows the session at all. `scope.mode` is the frame's mode as the
 /// caller normalized it: [`PermissionMode::Full`] when it adds nothing to the session's own.
-/// Any other mode counts as narrower, even one the session's mode is already stricter than,
-/// so the doubt falls on the side of refusing.
+/// Any other mode counts as narrower, so the doubt falls on the side of refusing.
 fn narrows(scope: &CallScope) -> bool {
     scope.mode != PermissionMode::Full || !scope.rules.is_empty() || scope.folders.is_some()
 }
@@ -109,8 +119,9 @@ fn narrows(scope: &CallScope) -> bool {
 /// The frame's verdict on a call to `tool` of `kind` on `target`. Checked before every other
 /// check; a verdict of [`ScopeVerdict::Within`] leaves the call to the session's own decision.
 ///
-/// The caller passes `scope.mode` as [`PermissionMode::Full`] when the frame's mode is the
-/// session's own (it adds nothing). In a frame that narrows the session, a call on
+/// The caller passes `scope.mode` as [`PermissionMode::Full`] when the frame's mode allows all
+/// that the session's mode allows at the time of the call (it adds nothing), but never for a tool
+/// that runs other tools, whose calls come later. In a frame that narrows the session, a call on
 /// [`Target::Other`] is refused ([`ScopeRefusal::Unchecked`]) unless a frame's deny rule
 /// refuses it first, or the caller calls it read-only (`CallKind::Other { asks: false }`,
 /// for a tool that reads or plans and runs no other tool).
@@ -121,10 +132,10 @@ pub fn decide_scope(
     kind: CallKind,
     target: &Target,
 ) -> ScopeVerdict {
-    if let Some(folders) = &scope.folders {
+    if scope.folders.is_some() {
         match target {
             Target::Path { absolute, .. } => {
-                if !folders.iter().any(|folder| within(absolute, folder)) {
+                if !scope.holds(absolute) {
                     return ScopeVerdict::Refused(ScopeRefusal::Paths);
                 }
             }
@@ -288,6 +299,19 @@ mod tests {
             ),
             ScopeVerdict::Within
         );
+    }
+
+    #[test]
+    fn a_frame_holds_the_paths_in_its_folders_and_every_path_without_any() {
+        let mut s = scope(PermissionMode::Full);
+        assert!(s.holds("/anywhere/a.txt"));
+        s.folders = Some(vec!["/work".into(), "C:/Repo".into()]);
+        assert!(s.holds("/work/a.txt"));
+        assert!(s.holds("c:/repo/src/a.rs"));
+        assert!(!s.holds("/workshop/a.txt"));
+        assert!(!s.holds("a.txt"));
+        s.folders = Some(Vec::new());
+        assert!(!s.holds("/work/a.txt"), "no folder holds nothing");
     }
 
     #[test]

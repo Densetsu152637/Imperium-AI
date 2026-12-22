@@ -31,7 +31,7 @@ Settings that are not Settings-window rows (every key not in the registry table)
 | `runtime.llamacpp.slots`, `.pool_tokens`, `.flash_attn`, `.max_output_tokens`, `.cache_ram_mb`, `.swap_cache_mb`, `.min_residency_s`, `.max_swaps_per_min`, `.swap_gain`, `.max_wait_s` (global defaults) | file only | this journey |
 | `routing.rules[]`, `routing.builtin_rules` | file only | this journey |
 | `knowledge.slot_cache_share` | file only | this journey |
-| `harness.code_mode`, `harness.script_calls`, `harness.script_suspensions`, `harness.script_approval_wait_secs`, `harness.script_exec_secs`, `harness.script_wall_secs`, `harness.script_memory_mb`, `harness.script_workers`, `harness.script_output_chars`, `harness.script_code_chars`, `harness.offered`, `harness.settings."<package>".<key>` | file only | this journey |
+| `harness.script_calls`, `harness.script_suspensions`, `harness.script_approval_wait_secs`, `harness.script_exec_secs`, `harness.script_wall_secs`, `harness.script_memory_mb`, `harness.script_workers`, `harness.script_output_chars`, `harness.script_code_chars`, `harness.offered`, `harness.settings."<package>".<key>` | file only | this journey |
 | `ratio.trust`, `ratio.limits`, `ratio.secret_paths`, `ratio.secret_commands`, `ratio.secrets`, `ratio.log_level`, `ratio.authored`, `ratio.live_view_rate`, `ratio.trusted_projects` | file only (your own config; `config.set` answers only the user's process) | this journey |
 | `initiative.review_every_min`, `.idle_min`, `.digest_every_hours`, `.max_suggestions`, `.max_sessions_per_day`, `.max_concurrent`, `.poll_s`, `.review_timeout_s`, `.read_forge`, `.forge_max_items` | file only; each agent's own mode is in the agent form | this journey, ENV-04 |
 | `load.sample_s`, `.settle_s`, `.busy_cpu_pct`, `.saturated_cpu_pct`, `.busy_free_ram_mb`, `.saturated_free_ram_mb`, `.saturated_swaps_per_min`, `.interactive_hold_min` | file only | this journey |
@@ -64,3 +64,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Light coverage by design.
 - 2026-12-20 UX-REWORK/settings-1: the Data and storage row is now "Config file".
+- 2026-12-22 CLOSE-1: `harness.code_mode` left the file-only list (it has a row in SET-02). Not walked.

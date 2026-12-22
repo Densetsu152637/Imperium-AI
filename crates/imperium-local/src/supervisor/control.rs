@@ -67,7 +67,7 @@ impl Supervisor {
 
     /// [`Action::ResizePool`]: restarts `model` with a pool of `tokens` once no call runs on it.
     async fn resize_pool(&self, model: String, tokens: u32, reason: Reason) -> Result<(), String> {
-        let (busy, held, idle_since) = {
+        let (busy, held, idle_since, previous) = {
             let mut state = lock(&self.state);
             let users = lock(&self.presence.users);
             let Some(entry) = state.loaded.get_mut(&model) else {
@@ -105,11 +105,12 @@ impl Supervisor {
                 *lock(&entry.pool.last_used),
                 *lock(&entry.pool.last_interactive),
             );
-            (entry.busy(), held, idle_since)
+            (entry.busy(), held, idle_since, entry.pool.pool_tokens)
         };
         if held.is_some() {
             // The pool it starts with next is the one asked for, not the most it grew to.
             lock(&self.grown).insert(model.clone(), tokens);
+            lock(&self.memory).remember(&model, previous);
         } else {
             self.grow_to(&model, tokens);
         }
@@ -145,6 +146,7 @@ impl Supervisor {
             priority: Priority::Interactive,
             prompt_tokens: Some(0),
             uncapped: false,
+            extra_reply: 0,
         };
         self.acquire_slot(model, holder, request, reason, true)
             .await
@@ -229,6 +231,10 @@ impl Supervisor {
     /// stale; the residency controller restarts them once nothing is using them (see
     /// `unload_stale_now`). This never waits.
     pub fn set_model_settings(&self, settings: BTreeMap<String, LocalModelSettings>) {
+        {
+            let previous = lock(&self.model_settings);
+            lock(&self.load_failures).retain(|id, _| previous.get(id) == settings.get(id));
+        }
         *lock(&self.model_settings) = settings;
         lock(&self.draft_failed).clear();
         self.mark_stale();
@@ -236,7 +242,7 @@ impl Supervisor {
 
     /// Marks the loaded models whose launch shape differs from the settings now. The residency
     /// controller restarts them once nothing is using them ([`Reason::Config`]).
-    fn mark_stale(&self) {
+    pub(super) fn mark_stale(&self) {
         {
             let mut state = lock(&self.state);
             let ids: Vec<String> = state.loaded.keys().cloned().collect();

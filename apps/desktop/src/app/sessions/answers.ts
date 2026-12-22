@@ -14,11 +14,23 @@ export const respond = (ctx: SessionCtx) => (requestId: number, decision: Permis
   if (!client || !selected) return;
   // Denying grants nothing, so it is never held back.
   if (decision !== "deny" && modJustSwitched()) return;
-  ctx.setSessions((all) => ({ ...all, [selected]: markAnswered(all[selected], requestId, decision) }));
-  userCaller.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(ctx.fail("Could not send your answer"));
+  const answered = () => ctx.setSessions((all) => ({ ...all, [selected]: markAnswered(all[selected], requestId, decision) }));
+  // An answer that also saves rules or switches the mode can be refused, and the request then still
+  // waits: it is marked only once the daemon took it.
+  const lasting = typeof decision === "object" ? "allow_always" in decision : decision === "allow_and_switch_mode";
+  if (!lasting) answered();
+  userCaller
+    .call("session.respond", { session_id: selected, request_id: requestId, decision })
+    .then(() => {
+      if (lasting) answered();
+    })
+    .catch(ctx.fail("Could not send your answer"));
 };
 
-/** "Always allow": saves the suggested rule (in the session's environment), then allows the request. */
+/**
+ * "Always allow" on a daemon that predates `allow_always`: saves the suggested rule (in the session's
+ * environment), then allows the request.
+ */
 export const alwaysAllow = (ctx: SessionCtx) => (requestId: number, rule: PermissionRule) => {
   const { client, selected } = ctx;
   if (!client || !selected || modJustSwitched()) return;

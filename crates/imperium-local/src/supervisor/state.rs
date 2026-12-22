@@ -129,6 +129,7 @@ impl Loaded {
         let need = context::demand(
             request.prompt_tokens,
             self.pool.max_output_tokens.load(Ordering::SeqCst),
+            request.extra_reply,
         )?;
         let pool = self.pool.pool_tokens;
         if need > pool {
@@ -254,6 +255,11 @@ pub(super) struct State {
     pub(super) saving: HashSet<(String, String)>,
     /// Models whose server crashed, and how often in a row, for the reload backoff.
     pub(super) crashes: HashMap<String, Crash>,
+    /// The model each session agent last asked for a slot on, until its session ends. It outlives
+    /// a restart of the model.
+    pub(super) agent_models: HashMap<String, String>,
+    /// The sessions that have ended and not been resumed, whose calls are not remembered.
+    pub(super) ended_sessions: HashSet<String>,
 }
 
 /// A model's recent crashes.

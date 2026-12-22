@@ -4,8 +4,9 @@
 //!
 //! - **Plan, then act.** On every change the runtime signals, and at least every
 //!   [`TICK`], the controller reads the loaded models and plans ([`plan`]): models whose
-//!   settings changed restart once nobody uses them ([`Reason::Config`]), and models nobody has
-//!   used for `idle_unload_s` unload ([`Reason::Idle`]). The runtime executes each action and
+//!   settings changed restart once nobody uses them ([`Reason::Config`]), and models left idle
+//!   unload ([`Reason::Idle`]): after `idle_unload_s` when no live session uses them, later while
+//!   one does. The runtime executes each action and
 //!   refuses anything that would move a model or slot in use. A model whose server exited on
 //!   its own is taken out of the loaded set at once ([`Reason::Crashed`]); the next call for it
 //!   loads it again, after a backoff when it keeps crashing.
@@ -74,10 +75,11 @@ pub struct Planned {
 
 /// What to do now about the loaded models: take those whose server crashed out of the loaded
 /// set at once (whoever holds them: there is nothing left to wait for), restart those whose
-/// settings changed once nobody uses them, and unload those unused for `idle_unload`. Otherwise
+/// settings changed once nobody uses them, and unload those whose idle time is up
+/// ([`LoadedStatus::unload_in`]). Otherwise
 /// a model with a slot in use, a call queued, or an agent of any session mid-turn on it is left
 /// alone.
-pub fn plan(loaded: &[LoadedStatus], idle_unload: Duration) -> Vec<Planned> {
+pub fn plan(loaded: &[LoadedStatus]) -> Vec<Planned> {
     loaded
         .iter()
         .filter(|model| {
@@ -97,7 +99,7 @@ pub fn plan(loaded: &[LoadedStatus], idle_unload: Duration) -> Vec<Planned> {
                     action: unload,
                     reason: Reason::Config,
                 })
-            } else if model.idle_for.is_some_and(|idle| idle >= idle_unload) {
+            } else if model.unload_in.is_some_and(|left| left.is_zero()) {
                 Some(Planned {
                     action: unload,
                     reason: Reason::Idle,
@@ -260,9 +262,8 @@ impl ResidencyController {
         let Some(supervisor) = self.supervisor.upgrade() else {
             return Vec::new();
         };
-        let idle_unload = Duration::from_secs(supervisor.settings().idle_unload_s);
         let mut done = Vec::new();
-        for planned in plan(&supervisor.loaded(), idle_unload) {
+        for planned in plan(&supervisor.loaded()) {
             match supervisor
                 .execute(planned.action.clone(), planned.reason)
                 .await

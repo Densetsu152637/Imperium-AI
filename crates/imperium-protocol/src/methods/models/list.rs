@@ -130,6 +130,12 @@ pub struct LocalModelRow {
     /// Why it cannot be used on this machine, when it cannot (such as vLLM models off Linux).
     #[serde(default)]
     pub problem: Option<String>,
+    /// Why the model reads as one whose refusals were removed (abliterated, uncensored), such as
+    /// `the file name says "abliterated"`: it never decides auto-mode permissions unless the user
+    /// allows it. Absent when nothing says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refusals_removed: Option<String>,
     pub architecture: Option<String>,
     pub quantization: Option<String>,
     pub parts: u32,
@@ -175,9 +181,10 @@ pub struct LocalModelRow {
     #[serde(default)]
     pub tokens_per_s: Option<f64>,
     /// Most tokens one agent may use: what the model was trained for, its configured limit,
-    /// and what fits in memory, whichever is least. Compaction is planned against it.
+    /// and what fits in memory, whichever is least. Compaction is planned against it. `null`
+    /// when it is unknown: an `auto` context that was never sized.
     #[serde(default)]
-    pub context: u32,
+    pub context: Option<u32>,
     /// `context` is sized automatically (the `auto` setting) rather than configured.
     #[serde(default)]
     pub context_auto: bool,

@@ -12,6 +12,7 @@ import { ComparePanel } from "../../panels/ComparePanel";
 import { NewSessionPanel } from "../../panels/NewSessionPanel";
 import { SessionPanel } from "../../panels/SessionPanel";
 import { branchRun, comparisonMembers, comparisonOpen } from "../../sessions/branches";
+import { inNoProject } from "../../sessions/moveSession";
 import type { PanelCtx } from "./context";
 
 /** A subagent task as the session store lists it. */
@@ -57,7 +58,7 @@ const agentBody = ({ state, actions }: PanelCtx, session: SessionState, viewedTa
       onSend={(text, mode, attachments) => sendToAgent(viewedTask.taskId, text, mode, attachments)}
       onChangeQueued={(id, change) => changeAgentQueued(viewedTask.taskId, id, change)}
       onRespond={respond}
-      onAlwaysAllow={alwaysAllow}
+      onAlwaysAllow={inNoProject(session.summary) ? undefined : alwaysAllow}
       onAnswer={answer}
       onResume={client ? resumeAgent : undefined}
       onCancel={client ? cancelAgent : undefined}
@@ -88,7 +89,7 @@ const openSessionBody = ({ state, actions }: PanelCtx, session: SessionState): R
       onCommand={runBuiltin}
       onChangeQueued={changeQueued}
       onRespond={respond}
-      onAlwaysAllow={alwaysAllow}
+      onAlwaysAllow={inNoProject(session.summary) ? undefined : alwaysAllow}
       onAnswer={answer}
       onSetResumePolicy={setResumePolicy}
       onResumeNow={resumeNow}
@@ -158,4 +159,4 @@ const sessionBody = (ctx: PanelCtx): ReactNode => {
 };
 
 /** The Session panel: the canvas of the workspace. */
-export const sessionPanel = (ctx: PanelCtx): PanelSpec => ({ id: "session", title: "Session", body: sessionBody(ctx) });
+export const sessionPanel = (ctx: PanelCtx): PanelSpec => ({ id: "session", title: "Session", focusHome: true, body: sessionBody(ctx) });

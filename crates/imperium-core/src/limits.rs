@@ -30,6 +30,14 @@ use tokio::sync::broadcast;
 
 /// Most journal entries kept.
 const KEEP: usize = 500;
+/// The caps of the local search server (the `search` class). They are fixed: no setting changes
+/// them, and `limits.mode` alone lifts them.
+const SEARCH_CAPS: imperium_config::ClassCaps = imperium_config::ClassCaps {
+    memory_bytes: 1 << 30,
+    processes: 32,
+    tasks: 512,
+    cpu_percent: None,
+};
 /// How often the settings files are checked for a change made behind the daemon's back.
 const WATCH: Duration = Duration::from_secs(5);
 
@@ -417,6 +425,25 @@ impl LimitsState {
         Some(state)
     }
 
+    /// The units that still run, with their use (none when the daemon has no units).
+    #[must_use]
+    pub(crate) fn live_units(&self) -> Vec<imperium_limits::LiveUnit> {
+        self.limits
+            .as_ref()
+            .map_or_else(Vec::new, |limits| limits.live_units())
+    }
+
+    /// Stops the unit [`LimitsState::live_units`] listed as `id`.
+    pub(crate) fn stop_unit(&self, id: u64) {
+        if let Some(limits) = &self.limits {
+            limits.stop_unit(id);
+        }
+    }
+
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.paths.data_dir().to_path_buf()
+    }
+
     /// The caps in force now.
     #[must_use]
     pub fn effective(&self) -> Effective {
@@ -508,6 +535,8 @@ pub fn install(state: Arc<LimitsState>) {
     if state.limits.is_some() {
         imperium_tools::install_cap_source(Arc::clone(&state) as Arc<dyn imperium_tools::CapSource>);
     }
+    // The low-memory watchdog, which `limits.watchdog` alone switches off.
+    crate::watchdog::start(Arc::clone(&state));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(WATCH);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -561,6 +590,16 @@ impl LimitsState {
     }
 }
 
+/// A notice names the setting of its class (`limits.<class>.…`). The `search` class has none, so
+/// its notices name `limits.mode`, the one setting that changes what its caps do.
+fn name_a_real_setting(mut notice: LimitNotice) -> LimitNotice {
+    if notice.class == Class::Search.as_str() && notice.setting.starts_with("limits.search.") {
+        notice.message = notice.message.replace(&notice.setting, "limits.mode");
+        notice.setting = "limits.mode".to_owned();
+    }
+    notice
+}
+
 impl imperium_tools::CapSource for LimitsState {
     fn plan(&self, class: Class, scope: &CapScope) -> Option<Plan> {
         let limits = self.limits.as_ref()?;
@@ -582,6 +621,7 @@ impl imperium_tools::CapSource for LimitsState {
                 .unwrap_or(&effective.mcp),
             Class::Hook => &effective.hooks,
             Class::Browser => &effective.browser,
+            Class::Search => &SEARCH_CAPS,
             Class::Internal => &effective.internal,
             // The other classes get their units in later stages.
             _ => return None,
@@ -605,6 +645,7 @@ impl imperium_tools::CapSource for LimitsState {
     }
 
     fn notice(&self, notice: LimitNotice) {
+        let notice = name_a_real_setting(notice);
         tracing::warn!(
             class = notice.class,
             limit = notice.limit,
@@ -740,6 +781,53 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
         LimitsState::start(&paths, outcome).expect("the daemon's caps")
+    }
+
+    #[test]
+    fn the_search_server_has_a_capped_unit_of_its_own_class() {
+        let state = start(Outcome {
+            mechanism: Mechanism::RlimitPoll,
+            root: None,
+            via: None,
+            reasons: Vec::new(),
+        });
+        let plan = imperium_tools::CapSource::plan(&*state, Class::Search, &CapScope::default())
+            .expect("a unit for the search server");
+        assert_eq!(
+            plan.caps,
+            Caps {
+                memory_bytes: Some(1 << 30),
+                processes: Some(32),
+                tasks: Some(512),
+                cpu_percent: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_search_notice_names_a_setting_that_exists() {
+        let notice = |class: &'static str, setting: &str| LimitNotice {
+            session_id: None,
+            agent_id: None,
+            class,
+            unit: "u".into(),
+            limit: "memory",
+            value: 1,
+            peak: 1,
+            action: "stopped",
+            setting: setting.into(),
+            message: format!("the user's setting {setting}"),
+        };
+        let search = name_a_real_setting(notice("search", "limits.search.memory_mb"));
+        assert_eq!(search.setting, "limits.mode");
+        assert_eq!(search.message, "the user's setting limits.mode");
+        // A cap of the total, and another class's own, are left as they are.
+        for (class, setting) in [
+            ("search", "limits.total.memory_mb"),
+            ("mcp", "limits.mcp.memory_mb"),
+        ] {
+            assert_eq!(name_a_real_setting(notice(class, setting)).setting, setting);
+        }
     }
 
     #[test]

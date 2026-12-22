@@ -26,14 +26,22 @@ impl Agent {
     }
 
     /// The client for one model call, with the slot held on a local model until the call ends.
+    /// `extra_reply` is what the call may generate beyond the model's reply cap.
     pub(in crate::agent) async fn client(
         &self,
         holder: &str,
         prompt_tokens: u32,
         uncapped: bool,
+        extra_reply: u32,
     ) -> Result<CallTicket, String> {
-        self.client_for(&self.model, holder, Some(prompt_tokens), uncapped)
-            .await
+        self.open_call(
+            &self.model,
+            holder,
+            Some(prompt_tokens),
+            uncapped,
+            extra_reply,
+        )
+        .await
     }
 
     /// A client for one call to `model`, with the slot held on a local model until the lease
@@ -47,6 +55,18 @@ impl Agent {
         prompt_tokens: Option<u32>,
         uncapped: bool,
     ) -> Result<CallTicket, String> {
+        self.open_call(model, holder, prompt_tokens, uncapped, 0)
+            .await
+    }
+
+    async fn open_call(
+        &self,
+        model: &ResolvedModel,
+        holder: &str,
+        prompt_tokens: Option<u32>,
+        uncapped: bool,
+        extra_reply: u32,
+    ) -> Result<CallTicket, String> {
         let priority = self.call_priority();
         self.shared
             .runtime
@@ -56,6 +76,7 @@ impl Agent {
                     holder,
                     prompt_tokens,
                     uncapped,
+                    extra_reply,
                     priority,
                     agent: &self.id,
                 },

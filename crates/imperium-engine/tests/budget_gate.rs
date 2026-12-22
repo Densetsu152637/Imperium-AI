@@ -329,7 +329,7 @@ async fn run_answering(
                 },
             ) => {
                 requests.push(summary);
-                session.respond(request_id, decision).unwrap();
+                session.respond(request_id, decision.clone()).unwrap();
             }
             (_, SessionEvent::TurnCompleted { .. }) => break Ok(()),
             (_, SessionEvent::TurnFailed { message }) => break Err(message),

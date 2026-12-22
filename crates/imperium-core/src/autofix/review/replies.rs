@@ -216,28 +216,12 @@ pub(super) fn defang(text: &str) -> String {
     out
 }
 
-/// Whether `text` looks like it holds a credential: the shapes [`crate::export`] looks for (a
-/// word that starts with a known prefix and is long enough to be a key, a JSON web token, a PEM
-/// private key; one detector for both) or a connection string with a password in it
-/// (`scheme://user:password@host`). A best-effort check, not a scanner: a secret that has none
-/// of these shapes is not caught.
+/// Whether `text` holds what is certainly a credential's shape (see [`imperium_api::secrets`]):
+/// a word with a known prefix and long enough to be a key, a JSON web token, a PEM private key
+/// or a connection string with a password in it. A secret with none of these shapes is not
+/// caught.
 pub(super) fn looks_secret(text: &str) -> bool {
-    crate::export::credential_in(text).is_some() || has_password_in_url(text)
-}
-
-/// Whether some `scheme://user:password@host` appears with a non-empty user and password. The
-/// host ends where [`crate::pr_monitor::authority_end`] says, as everywhere a URL's host is read.
-pub(super) fn has_password_in_url(text: &str) -> bool {
-    text.match_indices("://").any(|(at, _)| {
-        let rest = &text[at + 3..];
-        let authority = &rest[..crate::pr_monitor::authority_end(rest)];
-        authority.rsplit_once('@').is_some_and(|(userinfo, host)| {
-            !host.is_empty()
-                && userinfo
-                    .split_once(':')
-                    .is_some_and(|(user, password)| !user.is_empty() && !password.is_empty())
-        })
-    })
+    imperium_api::secrets::certain(text).is_some()
 }
 
 #[cfg(test)]
@@ -289,9 +273,13 @@ mod tests {
 
     #[test]
     fn credentials_are_recognised() {
-        assert!(looks_secret("here: ghp_0123456789abcdefABCDEF0123"));
-        assert!(looks_secret("-----BEGIN OPENSSH PRIVATE KEY-----"));
-        assert!(looks_secret("AKIAABCDEFGHIJKLMNOP"));
+        assert!(looks_secret(
+            &["here: ghp_", "0123456789abcdefABCDEF0123"].concat()
+        ));
+        assert!(looks_secret(
+            &["-----BEGIN OPENSSH ", "PRIVATE KEY-----"].concat()
+        ));
+        assert!(looks_secret(&["AKIA", "ABCDEFGHIJKLMNOP"].concat()));
         assert!(!looks_secret("Renamed the greeting; see sk-learn docs."));
     }
 
@@ -299,24 +287,32 @@ mod tests {
     fn more_credential_shapes_are_recognised() {
         let stripe = format!("sk_live_{}", "a1B2c3D4e5F6g7H8");
         assert!(looks_secret(&format!("key {stripe}")));
-        assert!(looks_secret("rk_live_51Habcdefghijklmnop"));
-        assert!(looks_secret("AIzaSyA-0123456789abcdefghijklmnopqrstu"));
+        assert!(looks_secret(&["rk_live_", "51Habcdefghijklmnop"].concat()));
+        assert!(looks_secret(
+            &["AIza", "SyA-0123456789abcdefghijklmnopqrstu"].concat()
+        ));
         assert!(looks_secret(&format!(
             "token hf_{}",
             "abcdefghijklmnopqrstuvwxyzABCDEFGH"
         )));
-        assert!(looks_secret("npm_abcdefghijklmnopqrstuvwxyz0123456789"));
-        assert!(looks_secret("xoxa-2-1234567890-abcdef"));
-        assert!(looks_secret("xoxs-1234567890-abcdefghij"));
-        assert!(looks_secret("xoxp-1234567890-abcdefghij"));
         assert!(looks_secret(
-            "Authorization: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl."
+            &["npm_", "abcdefghijklmnopqrstuvwxyz0123456789"].concat()
+        ));
+        assert!(looks_secret(&["xoxa-", "2-1234567890-abcdef"].concat()));
+        assert!(looks_secret(&["xoxs-", "1234567890-abcdefghij"].concat()));
+        assert!(looks_secret(&["xoxp-", "1234567890-abcdefghij"].concat()));
+        assert!(looks_secret(
+            &[
+                "Authorization: eyJ",
+                "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl."
+            ]
+            .concat()
         ));
         assert!(looks_secret(
-            "postgres://admin:hunter2@db.internal:5432/app"
+            &["postgres://admin:", "hunter2@db.internal:5432/app"].concat()
         ));
         assert!(looks_secret(
-            "see 'mongodb+srv://u:p%40ss@cluster0.example.net'"
+            &["see 'mongodb+srv://u:", "p%40ss@cluster0.example.net'"].concat()
         ));
     }
 

@@ -1,11 +1,12 @@
-// The shell's journeys: J1 (first run), J13 (layout), J14 (keyboard only) and J15 (daemon away).
+// The shell's journeys: J1 (first run), J13 (layout), J14 (keyboard only), J15 (daemon away) and J21 (projects).
 
 import type { Locator, Page } from "@playwright/test";
 
 import { fakeSession } from "../fake-daemon.ts";
 import { expect, SETTINGS, type NativeCommands } from "../fixtures.ts";
+import { COLUMN_MIN } from "../../src/layout/fold.ts";
 import { TOUR_STEPS } from "../../src/tour/tourSteps.ts";
-import { KNOWN_GAPS, knownGap, messageBox, openApp, panel, type Journey } from "./journey.ts";
+import { messageBox, openApp, panel, type Journey } from "./journey.ts";
 
 /** J1. First run: loading screen, house-models card, the tour to its last step. End: tour ended, no white flash, focus on the app. */
 export const J1: Journey = {
@@ -100,6 +101,8 @@ async function dragPanel(page: Page, name: string, above: string): Promise<void>
 export const J13: Journey = {
   id: "J13",
   title: "fold, move, detach, dock, narrow, reload",
+  // The window that exactly fits the column minimums: every column still shows, at its narrowest.
+  extraSizes: [{ width: COLUMN_MIN.sidebar + COLUMN_MIN.session + COLUMN_MIN.side, height: 900 }],
   async run({ page, native }) {
     const windows = fakeWindows(native);
     await openApp(page);
@@ -109,13 +112,13 @@ export const J13: Journey = {
     const unfold = panel(page, "Agents").getByRole("button", { name: "Expand Agents" });
     await expect(unfold).toHaveAttribute("aria-expanded", "false");
 
-    // Move, in the editor: Review goes from the side column to the sidebar, above Sessions.
+    // Move, in the editor: Review goes from the side column to the sidebar, above Projects.
     const editLayout = page.getByRole("banner").getByRole("button", { name: "Edit layout" });
     await editLayout.click();
     const editor = page.getByRole("region", { name: "Layout editor" });
     await expect(editor).toBeVisible();
     expect(await left(panel(page, "Review"))).toBeGreaterThan(await left(panel(page, "Session")));
-    await dragPanel(page, "Review", "Sessions");
+    await dragPanel(page, "Review", "Projects");
     await expect.poll(async () => (await left(panel(page, "Review"))) < (await left(panel(page, "Session")))).toBe(true);
     await editor.getByRole("button", { name: "Done", exact: true }).click();
     await expect(editor).toHaveCount(0);
@@ -134,16 +137,16 @@ export const J13: Journey = {
 
     // Narrow: below 600 px only the session shows, and the sidebar opens as a sheet over it.
     await page.setViewportSize({ width: 560, height: 800 });
-    await expect(panel(page, "Sessions")).toBeHidden();
+    await expect(panel(page, "Projects")).toBeHidden();
     const sidebar = page.getByRole("banner").getByRole("button", { name: "Sidebar" });
     await sidebar.click();
-    await expect(panel(page, "Sessions")).toBeVisible();
+    await expect(panel(page, "Projects")).toBeVisible();
     await expect(panel(page, "Review")).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(panel(page, "Sessions")).toBeHidden();
+    await expect(panel(page, "Projects")).toBeHidden();
     await expect(sidebar).toBeFocused();
     await page.setViewportSize({ width: 1440, height: 900 });
-    await expect(panel(page, "Sessions")).toBeVisible();
+    await expect(panel(page, "Projects")).toBeVisible();
 
     // Reload: the window opens as it was left.
     await page.reload();
@@ -169,6 +172,10 @@ async function focusIsVisible(page: Page): Promise<boolean> {
   });
 }
 
+/** Whether focus is on nothing: the document's body or its root element. */
+const focusIsOnPage = (page: Page): Promise<boolean> =>
+  page.evaluate(() => !document.activeElement || document.activeElement === document.body || document.activeElement === document.documentElement);
+
 /** J14. Keyboard only: open the palette, switch session, open Settings to a section, close with Esc. End: no pointer used; focus always visible. */
 export const J14: Journey = {
   id: "J14",
@@ -192,9 +199,10 @@ export const J14: Journey = {
     await page.keyboard.press("Enter");
     await expect(palette).toHaveCount(0);
     await expect(session.getByRole("heading", { name: "Write the changelog" })).toBeVisible();
-    // Today the palette leaves focus on the page itself after it switches session; a deliberate
-    // target (the session's heading or region) comes with the shell's restyle (UIX/3).
-    await knownGap(KNOWN_GAPS.paletteFocus, () => expect.poll(() => focusIsVisible(page), { timeout: 1_500 }).toBe(true));
+    // The command replaced the session's column, and whatever had focus in it: focus is never left
+    // on the page itself, it goes to the session pane (the window's focus home) and shows there.
+    await expect.poll(() => focusIsVisible(page)).toBe(true);
+    await expect.poll(() => focusIsOnPage(page)).toBe(false);
 
     await page.keyboard.press("ControlOrMeta+k");
     await expect(search).toBeFocused();
@@ -208,8 +216,10 @@ export const J14: Journey = {
 
     await page.keyboard.press("Escape");
     await expect(settings).toHaveCount(0);
-    // Focus goes back to the page itself when Settings closes: the remaining gap.
-    await knownGap(KNOWN_GAPS.paletteFocus, () => expect.poll(() => focusIsVisible(page), { timeout: 1_500 }).toBe(true));
+    // The palette's search box opened Settings and is gone with the palette: focus goes to the
+    // session pane, not to the page.
+    await expect.poll(() => focusIsVisible(page)).toBe(true);
+    await expect.poll(() => focusIsOnPage(page)).toBe(false);
     await expect(session.getByRole("heading", { name: "Write the changelog" })).toBeVisible();
   },
 };
@@ -229,7 +239,9 @@ export const J15: Journey = {
     daemon.live("s1");
     await openApp(page);
     const header = page.getByRole("banner");
-    await expect(header.getByText("imperium-core 0.0.0-fake")).toBeVisible();
+    // The title bar names the core as every view does (the copy table), never by its binary's name.
+    await expect(header.getByText("Imperium Core 0.0.0-fake")).toBeVisible();
+    await expect(header.getByText("imperium-core")).toHaveCount(0);
 
     daemon.drop();
     const banner = page.getByRole("status").filter({ hasText: "Imperium Core is not connected." });
@@ -249,7 +261,7 @@ export const J15: Journey = {
     daemon.resume();
     await banner.getByRole("button", { name: "Retry" }).click();
     await expect(banner).toHaveCount(0);
-    await expect(header.getByText("imperium-core 0.0.0-fake")).toBeVisible();
+    await expect(header.getByText("Imperium Core 0.0.0-fake")).toBeVisible();
     // Reconnected, but the core refuses the send: the failure is a toast in the app (never a
     // native dialog) that says what failed and stays until dismissed.
     await expect(messageBox(page)).toHaveValue("Are you there?");
@@ -267,5 +279,21 @@ export const J15: Journey = {
     await send.click();
     await expect.poll(() => daemon.called("session.send").length).toBe(tried + 1);
     await expect(panel(page, "Session").getByRole("button", { name: "Stop" })).toBeVisible();
+  },
+};
+
+/** J21. The merged list: fold a project, search from the list, open a hit. End: the hit's project is open and its session shows. */
+export const J21: Journey = {
+  id: "J21",
+  title: "projects: fold, search, open a session",
+  async run({ page }) {
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    const fold = projects.getByRole("button", { name: "Sessions in demo", exact: true });
+    await fold.click();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    await expect(projects.getByRole("list", { name: "Sessions in demo" })).toHaveCount(0);
+    await fold.click();
+    await expect(projects.getByRole("list", { name: "Sessions in demo" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();
   },
 };

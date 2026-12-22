@@ -31,10 +31,11 @@ Commands:
   workflow     Workflow packs and context retrieval
   pack         Policy pack updates: fetch a pack from a source you added, read what changed in plain words, and accept or reject it. Nothing is applied until you accept
   runtime      Inference runtimes
+  search       Web search on this computer: SearXNG, run by Imperium
   mcp-serve    Serve the Claude harness: an MCP server on standard input and output that lets an external agent such as Claude Code start sessions, follow them and answer their permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it serves Imperium's own tools instead (files, search, web, memory), each run in an Imperium session under the user's permission rules
   mcp          Remote MCP servers that use OAuth: sign in and out
   agents       Named agents: subagents defined by Markdown files that the root agent can delegate to
-  harness      Ratio harnesses: list the packages and profiles a session can run, check one, or run its tests. Read-only: packages are files under your configuration's harnesses folder
+  harness      Ratio harnesses: list the packages and profiles a session can run, check one, run its tests, or replay a session's recorded turn. Read-only: packages are files under your configuration's harnesses folder
   run          Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
   resources    CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
   help         Print this message or the help of the given subcommand(s)
@@ -287,7 +288,7 @@ Inspect configuration
 Usage: imperium config [OPTIONS] <COMMAND>
 
 Commands:
-  explain  Show a setting's effective value and which layer set it
+  explain  Show a setting's effective value and which layer set it [alias: get]
   set      Set a setting in your config file, such as `imperium config set policy.personality luxion`. Keys are those in the desktop Settings window (docs/10-configuration.md). With a daemon running the change goes through it, so settings it applies at once take effect
   unset    Remove a setting from your config file, so its default applies
   changes  List the changes agents made to the app config (model cards, installed and removed mods, plugins, and skills), newest first
@@ -1120,6 +1121,7 @@ Commands:
   use      Make a model the default for new sessions (models.default)
   test     Load a model and send it one short prompt, showing the reply and its speed
   bench    Benchmark local models: load time, time to first token, prompt and generation speed, peak memory. Loads each model like any call does, waiting while the machine is saturated; saves the numbers per model and machine. Ctrl+C cancels
+  tune     Find the fastest server settings for a llama.cpp model that fit in memory, and load it with them from then on. Loads the model many times; what you set yourself is not changed. Ctrl+C cancels
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1391,6 +1393,25 @@ Options:
   -h, --help
           Print help
 
+===== imperium models tune =====
+Find the fastest server settings for a llama.cpp model that fit in memory, and load it with them from then on. Loads the model many times; what you set yourself is not changed. Ctrl+C cancels
+
+Usage: imperium models tune [OPTIONS] <MODEL>
+
+Arguments:
+  <MODEL>
+          A local model id (from `imperium models local`)
+
+Options:
+      --minutes <MINUTES>
+          Longest the search may take, in minutes (default 30)
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
 ===== imperium models help =====
 Print this message or the help of the given subcommand(s)
 
@@ -1406,6 +1427,7 @@ Commands:
   use      Make a model the default for new sessions (models.default)
   test     Load a model and send it one short prompt, showing the reply and its speed
   bench    Benchmark local models: load time, time to first token, prompt and generation speed, peak memory. Loads each model like any call does, waiting while the machine is saturated; saves the numbers per model and machine. Ctrl+C cancels
+  tune     Find the fastest server settings for a llama.cpp model that fit in memory, and load it with them from then on. Loads the model many times; what you set yourself is not changed. Ctrl+C cancels
   help     Print this message or the help of the given subcommand(s)
 
 ===== imperium models help local =====
@@ -1478,6 +1500,11 @@ Usage: imperium models help test
 Benchmark local models: load time, time to first token, prompt and generation speed, peak memory. Loads each model like any call does, waiting while the machine is saturated; saves the numbers per model and machine. Ctrl+C cancels
 
 Usage: imperium models help bench
+
+===== imperium models help tune =====
+Find the fastest server settings for a llama.cpp model that fit in memory, and load it with them from then on. Loads the model many times; what you set yourself is not changed. Ctrl+C cancels
+
+Usage: imperium models help tune
 
 ===== imperium models help help =====
 Print this message or the help of the given subcommand(s)
@@ -1780,8 +1807,20 @@ Options:
       --remote <REMOTE>
           Talk to a remote daemon connected with `imperium remote connect`
 
+      --qr
+          Show a QR code for the phone app, with the address, the key and the code
+
+      --url <URL>
+          The wss:// or https:// address the phone reaches this computer at (default: phone.public_url, then the phone listener's own address)
+
+      --trust <TRUST>
+          Let the phone trust a publicly trusted certificate instead of pinning this computer's key: only for the *.ts.net address of `tailscale serve`
+
+          Possible values:
+          - system: By a publicly trusted certificate, for *.ts.net addresses only
+
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 ===== imperium phone devices =====
 List paired phones
@@ -4197,6 +4236,209 @@ Print this message or the help of the given subcommand(s)
 
 Usage: imperium runtime help help
 
+===== imperium search =====
+Web search on this computer: SearXNG, run by Imperium
+
+Usage: imperium search [OPTIONS] <COMMAND>
+
+Commands:
+  local  Local web search: SearXNG, run by Imperium on this computer
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium search local =====
+Local web search: SearXNG, run by Imperium on this computer
+
+Usage: imperium search local [OPTIONS] <COMMAND>
+
+Commands:
+  status   Whether local search is installed and running, which engines are paused, and what installing it would download
+  install  Download and install the SearXNG this Imperium pins. Shows every download, its source and the licence, and asks first
+  update   Update to the SearXNG this Imperium pins; the one in use is kept to go back to. Shows every download and asks first
+  use      Switch to an install that is on this computer, or let the one in use start again after it kept failing. Downloads nothing
+  remove   Stop local search and delete it. The settings stay as they are
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium search local status =====
+Whether local search is installed and running, which engines are paused, and what installing it would download
+
+Usage: imperium search local status [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium search local install =====
+Download and install the SearXNG this Imperium pins. Shows every download, its source and the licence, and asks first
+
+Usage: imperium search local install [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --yes
+          Do not ask: the list that is shown is approved
+
+  -h, --help
+          Print help
+
+===== imperium search local update =====
+Update to the SearXNG this Imperium pins; the one in use is kept to go back to. Shows every download and asks first
+
+Usage: imperium search local update [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --yes
+          Do not ask: the list that is shown is approved
+
+  -h, --help
+          Print help
+
+===== imperium search local use =====
+Switch to an install that is on this computer, or let the one in use start again after it kept failing. Downloads nothing
+
+Usage: imperium search local use [OPTIONS] <COMMIT>
+
+Arguments:
+  <COMMIT>
+          The commit, or at least its first twelve characters, as `status` shows it
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium search local remove =====
+Stop local search and delete it. The settings stay as they are
+
+Usage: imperium search local remove [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --yes
+          Do not ask
+
+  -h, --help
+          Print help
+
+===== imperium search local help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium search local help [COMMAND]
+
+Commands:
+  status   Whether local search is installed and running, which engines are paused, and what installing it would download
+  install  Download and install the SearXNG this Imperium pins. Shows every download, its source and the licence, and asks first
+  update   Update to the SearXNG this Imperium pins; the one in use is kept to go back to. Shows every download and asks first
+  use      Switch to an install that is on this computer, or let the one in use start again after it kept failing. Downloads nothing
+  remove   Stop local search and delete it. The settings stay as they are
+  help     Print this message or the help of the given subcommand(s)
+
+===== imperium search local help status =====
+Whether local search is installed and running, which engines are paused, and what installing it would download
+
+Usage: imperium search local help status
+
+===== imperium search local help install =====
+Download and install the SearXNG this Imperium pins. Shows every download, its source and the licence, and asks first
+
+Usage: imperium search local help install
+
+===== imperium search local help update =====
+Update to the SearXNG this Imperium pins; the one in use is kept to go back to. Shows every download and asks first
+
+Usage: imperium search local help update
+
+===== imperium search local help use =====
+Switch to an install that is on this computer, or let the one in use start again after it kept failing. Downloads nothing
+
+Usage: imperium search local help use
+
+===== imperium search local help remove =====
+Stop local search and delete it. The settings stay as they are
+
+Usage: imperium search local help remove
+
+===== imperium search local help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium search local help help
+
+===== imperium search help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium search help [COMMAND]
+
+Commands:
+  local  Local web search: SearXNG, run by Imperium on this computer
+  help   Print this message or the help of the given subcommand(s)
+
+===== imperium search help local =====
+Local web search: SearXNG, run by Imperium on this computer
+
+Usage: imperium search help local [COMMAND]
+
+Commands:
+  status   Whether local search is installed and running, which engines are paused, and what installing it would download
+  install  Download and install the SearXNG this Imperium pins. Shows every download, its source and the licence, and asks first
+  update   Update to the SearXNG this Imperium pins; the one in use is kept to go back to. Shows every download and asks first
+  use      Switch to an install that is on this computer, or let the one in use start again after it kept failing. Downloads nothing
+  remove   Stop local search and delete it. The settings stay as they are
+
+===== imperium search help local status =====
+Whether local search is installed and running, which engines are paused, and what installing it would download
+
+Usage: imperium search help local status
+
+===== imperium search help local install =====
+Download and install the SearXNG this Imperium pins. Shows every download, its source and the licence, and asks first
+
+Usage: imperium search help local install
+
+===== imperium search help local update =====
+Update to the SearXNG this Imperium pins; the one in use is kept to go back to. Shows every download and asks first
+
+Usage: imperium search help local update
+
+===== imperium search help local use =====
+Switch to an install that is on this computer, or let the one in use start again after it kept failing. Downloads nothing
+
+Usage: imperium search help local use
+
+===== imperium search help local remove =====
+Stop local search and delete it. The settings stay as they are
+
+Usage: imperium search help local remove
+
+===== imperium search help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium search help help
+
 ===== imperium mcp-serve =====
 Serve the Claude harness: an MCP server on standard input and output that lets an external agent such as Claude Code start sessions, follow them and answer their permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it serves Imperium's own tools instead (files, search, web, memory), each run in an Imperium session under the user's permission rules
 
@@ -4357,15 +4599,16 @@ Print this message or the help of the given subcommand(s)
 Usage: imperium agents help help
 
 ===== imperium harness =====
-Ratio harnesses: list the packages and profiles a session can run, check one, or run its tests. Read-only: packages are files under your configuration's harnesses folder
+Ratio harnesses: list the packages and profiles a session can run, check one, run its tests, or replay a session's recorded turn. Read-only: packages are files under your configuration's harnesses folder
 
 Usage: imperium harness [OPTIONS] <COMMAND>
 
 Commands:
-  list   The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
-  check  Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
-  test   Run a package's test blocks against Ratio's scripted testing host (no model is called)
-  help   Print this message or the help of the given subcommand(s)
+  list    The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+  check   Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+  test    Run a package's test blocks against Ratio's scripted testing host (no model is called)
+  replay  Run a recorded harness turn of a session again from its tape and say whether it goes as it did (no model is called, no tool runs, and the session does not change)
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
       --remote <REMOTE>
@@ -4421,16 +4664,39 @@ Options:
   -h, --help
           Print help
 
+===== imperium harness replay =====
+Run a recorded harness turn of a session again from its tape and say whether it goes as it did (no model is called, no tool runs, and the session does not change)
+
+Usage: imperium harness replay [OPTIONS] <SESSION> <TURN>
+
+Arguments:
+  <SESSION>
+          The session's id
+
+  <TURN>
+          Which of the session's harness turns, from 1. The newest ones are kept
+
+Options:
+      --json
+          Print the daemon's answer as JSON, with the turn's scheduling events
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
 ===== imperium harness help =====
 Print this message or the help of the given subcommand(s)
 
 Usage: imperium harness help [COMMAND]
 
 Commands:
-  list   The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
-  check  Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
-  test   Run a package's test blocks against Ratio's scripted testing host (no model is called)
-  help   Print this message or the help of the given subcommand(s)
+  list    The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+  check   Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+  test    Run a package's test blocks against Ratio's scripted testing host (no model is called)
+  replay  Run a recorded harness turn of a session again from its tape and say whether it goes as it did (no model is called, no tool runs, and the session does not change)
+  help    Print this message or the help of the given subcommand(s)
 
 ===== imperium harness help list =====
 The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
@@ -4446,6 +4712,11 @@ Usage: imperium harness help check
 Run a package's test blocks against Ratio's scripted testing host (no model is called)
 
 Usage: imperium harness help test
+
+===== imperium harness help replay =====
+Run a recorded harness turn of a session again from its tape and say whether it goes as it did (no model is called, no tool runs, and the session does not change)
+
+Usage: imperium harness help replay
 
 ===== imperium harness help help =====
 Print this message or the help of the given subcommand(s)
@@ -4515,7 +4786,7 @@ Options:
           A text file appended to the root agent's system prompt, after any variant's edits
 
       --flag <KEY=VALUE>
-          A loop flag, `key=value`; repeatable. The flags are listed in docs/03-agent-engine.md: max_steps, effort, auto_compact, auto_compact_at, knowledge, attended, harness, tool_loading, clear_stale_results, result_spill, parallel_reads
+          A loop flag, `key=value`; repeatable. The flags are listed in docs/03-agent-engine.md: max_steps, effort, auto_compact, auto_compact_at, knowledge, attended, harness, tool_loading, clear_stale_results, result_spill, parallel_reads. For a Ratio harness, `ratio.steps`, `ratio.heap_mb` and `ratio.call_depth` lower a limit of your `ratio.limits` (never raise it), and `ratio.trust` sets what its trust sites do
 
       --subagent-replay <FILE>
           Answer subagents from this recordings file instead of running them (no model calls for subagents). A task file with a `subagent_replay` object is used when this is not given
@@ -4532,11 +4803,17 @@ Options:
       --ratio-tape <FILE>
           Record the harness's turn to this tape file, or replay it from the file (`--ratio-tape-mode`). A replay calls no model and answers every effect from the tape; a tape whose contents changed since it was written is refused
 
+      --subagent-harness <PROFILE|PACKAGE|FILE>
+          The harness every subagent of the run starts with, given as for `--harness` (`native` for the native loop). A harness that `spawn_agent` or an agent file names still wins
+
+      --force-subagent-harness
+          Use `--subagent-harness` for every subagent, whatever harness is named for it
+
       --ratio-tape-mode <RATIO_TAPE_MODE>
-          What `--ratio-tape` does: record the turn, or replay it
+          What `--ratio-tape` does: `record` the turn, or `replay` it. `full` records a digest of every output too, which a replay checks. `lenient` replays, but makes an effect live when its request differs from the tape's, and lists its key in the result's `ratio.tape.diverged`. With `--subagent-replay`, a replay takes the subagents' reports from those recordings before the tape
           
           [default: record]
-          [possible values: record, replay]
+          [possible values: record, replay, lenient, full]
 
       --cost-ceiling <USD>
           Stop before the next model call once this much has been spent, in US dollars. Needs prices (`--price-in` and `--price-out`)
@@ -4653,10 +4930,11 @@ Commands:
   workflow     Workflow packs and context retrieval
   pack         Policy pack updates: fetch a pack from a source you added, read what changed in plain words, and accept or reject it. Nothing is applied until you accept
   runtime      Inference runtimes
+  search       Web search on this computer: SearXNG, run by Imperium
   mcp-serve    Serve the Claude harness: an MCP server on standard input and output that lets an external agent such as Claude Code start sessions, follow them and answer their permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it serves Imperium's own tools instead (files, search, web, memory), each run in an Imperium session under the user's permission rules
   mcp          Remote MCP servers that use OAuth: sign in and out
   agents       Named agents: subagents defined by Markdown files that the root agent can delegate to
-  harness      Ratio harnesses: list the packages and profiles a session can run, check one, or run its tests. Read-only: packages are files under your configuration's harnesses folder
+  harness      Ratio harnesses: list the packages and profiles a session can run, check one, run its tests, or replay a session's recorded turn. Read-only: packages are files under your configuration's harnesses folder
   run          Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
   resources    CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
   help         Print this message or the help of the given subcommand(s)
@@ -4917,6 +5195,7 @@ Commands:
   use      Make a model the default for new sessions (models.default)
   test     Load a model and send it one short prompt, showing the reply and its speed
   bench    Benchmark local models: load time, time to first token, prompt and generation speed, peak memory. Loads each model like any call does, waiting while the machine is saturated; saves the numbers per model and machine. Ctrl+C cancels
+  tune     Find the fastest server settings for a llama.cpp model that fit in memory, and load it with them from then on. Loads the model many times; what you set yourself is not changed. Ctrl+C cancels
 
 ===== imperium help models local =====
 List GGUF models in models.folders, whether each fits in memory, and what is loaded
@@ -4988,6 +5267,11 @@ Usage: imperium help models test
 Benchmark local models: load time, time to first token, prompt and generation speed, peak memory. Loads each model like any call does, waiting while the machine is saturated; saves the numbers per model and machine. Ctrl+C cancels
 
 Usage: imperium help models bench
+
+===== imperium help models tune =====
+Find the fastest server settings for a llama.cpp model that fit in memory, and load it with them from then on. Loads the model many times; what you set yourself is not changed. Ctrl+C cancels
+
+Usage: imperium help models tune
 
 ===== imperium help memory =====
 Your global memories. (An environment's notes are its Memory.md.)
@@ -5624,6 +5908,51 @@ Show the approved ncm-server and whether its copy is intact
 
 Usage: imperium help runtime ncm status
 
+===== imperium help search =====
+Web search on this computer: SearXNG, run by Imperium
+
+Usage: imperium help search [COMMAND]
+
+Commands:
+  local  Local web search: SearXNG, run by Imperium on this computer
+
+===== imperium help search local =====
+Local web search: SearXNG, run by Imperium on this computer
+
+Usage: imperium help search local [COMMAND]
+
+Commands:
+  status   Whether local search is installed and running, which engines are paused, and what installing it would download
+  install  Download and install the SearXNG this Imperium pins. Shows every download, its source and the licence, and asks first
+  update   Update to the SearXNG this Imperium pins; the one in use is kept to go back to. Shows every download and asks first
+  use      Switch to an install that is on this computer, or let the one in use start again after it kept failing. Downloads nothing
+  remove   Stop local search and delete it. The settings stay as they are
+
+===== imperium help search local status =====
+Whether local search is installed and running, which engines are paused, and what installing it would download
+
+Usage: imperium help search local status
+
+===== imperium help search local install =====
+Download and install the SearXNG this Imperium pins. Shows every download, its source and the licence, and asks first
+
+Usage: imperium help search local install
+
+===== imperium help search local update =====
+Update to the SearXNG this Imperium pins; the one in use is kept to go back to. Shows every download and asks first
+
+Usage: imperium help search local update
+
+===== imperium help search local use =====
+Switch to an install that is on this computer, or let the one in use start again after it kept failing. Downloads nothing
+
+Usage: imperium help search local use
+
+===== imperium help search local remove =====
+Stop local search and delete it. The settings stay as they are
+
+Usage: imperium help search local remove
+
 ===== imperium help mcp-serve =====
 Serve the Claude harness: an MCP server on standard input and output that lets an external agent such as Claude Code start sessions, follow them and answer their permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it serves Imperium's own tools instead (files, search, web, memory), each run in an Imperium session under the user's permission rules
 
@@ -5662,14 +5991,15 @@ List the named agents from your agents folder and from plugins: name, source and
 Usage: imperium help agents list
 
 ===== imperium help harness =====
-Ratio harnesses: list the packages and profiles a session can run, check one, or run its tests. Read-only: packages are files under your configuration's harnesses folder
+Ratio harnesses: list the packages and profiles a session can run, check one, run its tests, or replay a session's recorded turn. Read-only: packages are files under your configuration's harnesses folder
 
 Usage: imperium help harness [COMMAND]
 
 Commands:
-  list   The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
-  check  Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
-  test   Run a package's test blocks against Ratio's scripted testing host (no model is called)
+  list    The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
+  check   Compile a profile, a package or a .ratio file and print what it is, or why it does not compile
+  test    Run a package's test blocks against Ratio's scripted testing host (no model is called)
+  replay  Run a recorded harness turn of a session again from its tape and say whether it goes as it did (no model is called, no tool runs, and the session does not change)
 
 ===== imperium help harness list =====
 The packages (built-in, your folders, the ones Imperium ships) and harness profiles, with which one each name runs
@@ -5685,6 +6015,11 @@ Usage: imperium help harness check
 Run a package's test blocks against Ratio's scripted testing host (no model is called)
 
 Usage: imperium help harness test
+
+===== imperium help harness replay =====
+Run a recorded harness turn of a session again from its tape and say whether it goes as it did (no model is called, no tool runs, and the session does not change)
+
+Usage: imperium help harness replay
 
 ===== imperium help run =====
 Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine

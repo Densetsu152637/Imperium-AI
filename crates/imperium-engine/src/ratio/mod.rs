@@ -27,7 +27,14 @@
 //! (`model.chat` offers the agent's tools and returns the model's calls; `tools.dispatch`,
 //! `tools.dispatch_all` and `tools.refuse` answer them, each result paired with its call).
 //!
-//! Host API 8 keeps backend thinking caps advisory and declines Ratio-defined tools.
+//! Stage 7 answers `memory.*` and `session.*` (`ops.rs`). What has authority there is decided by
+//! the agent under a tool's or pseudo-tool's name and run by the host ([`HostTool`]); a memory the
+//! user keeps private is a labelled value while `ratio.secrets` is on; and a headless session
+//! checkpoints, rewinds and branches only a throwaway copy of its files.
+//!
+//! A program's `effort` and `thinking` reach the model (`thinking.rs`); a local model's thinking
+//! is counted and ended at its cap (`resend.rs` says what follows), so the cap is enforced there
+//! and advisory on a hosted model. Host API 8 declines Ratio-defined tools.
 //! Imperium's harnesses grant no commitment keys until the host has a commitment store.
 //!
 //! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
@@ -42,6 +49,7 @@ mod approvals;
 mod call;
 mod chat;
 mod conv;
+mod fit;
 mod frames;
 mod gate;
 mod harness;
@@ -50,8 +58,11 @@ mod models;
 mod observe;
 mod ops;
 mod program;
+mod replay;
 mod requests;
+mod resend;
 mod store;
+mod thinking;
 mod turn;
 
 use std::collections::{BTreeMap, HashMap};
@@ -63,9 +74,9 @@ use ::ratio::frame::{FrameCtx, FrameKind, FrameOrigin, Location, Mode, Scope};
 use ::ratio::host::{
     ApprovalKind, ApprovalRequest, ChatRequest as RatioChatRequest, ConvId, ConvSelector,
     CountMethod, Countable, DeniedBy, Digest, EffectCtx, FrameOutcome, Host, HostError, HostFuture,
-    Labelled, ModelCard, ModelRef, ModelRequest, ModelResponse, ModelStream, Operation, RatioEvent,
-    SinkRule, StreamItem, TokenCount, ToolClass, ToolInvocation, ToolOutcome, WallClock,
-    operation_rule,
+    Labelled, ModelCard, ModelRef, ModelRequest, ModelResponse, ModelStream, OpFamily, Operation,
+    RatioEvent, SinkRule, StreamItem, TokenCount, ToolClass, ToolInvocation, ToolOutcome,
+    WallClock, operation_rule,
 };
 use ::ratio::{Labels, Prepared, Value};
 
@@ -80,22 +91,25 @@ pub use ::ratio as lang;
 pub(crate) use accounting::ContextAccounting;
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
 pub use conv::{ConvCall, ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
-pub(crate) use gate::{AgentDispatch, DispatchJob};
+pub(crate) use gate::{AgentDispatch, DispatchJob, PSEUDO_TOOLS, Questions};
 pub use gate::{
     BROWSER_BOUND, CallGate, CallOutcome, ClassTable, DispatchCall, DispatchFuture, Dispatched,
-    Dispatcher, call_scope, check_secrecy, check_tools, is_sink,
+    Dispatcher, HostTool, HostToolKind, call_scope, check_secrecy, check_tools, is_sink,
 };
 pub(crate) use harness::{AgentSide, ROOT as HARNESS_ROOT, authority, run as run_harness_turn};
 pub(crate) use harness::{CancelEntry, HarnessRun, RunEntries, TurnCarve};
 pub use harness::{
     Carve, FrameLedger, Harness, HarnessNamer, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL,
-    RunFrame, SubagentHarness, SubagentHarnesses, scope_meet, subagent_scope, within_caller,
+    RunChoice, RunFrame, SubagentHarness, SubagentHarnesses, scope_meet, subagent_scope,
+    within_caller,
 };
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
 pub use observe::{CallDone, Observer, SafePoints, TextSink};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
 pub use program::{MainSystemText, Program, ProgramError, compile};
+pub use replay::{ReplayedTurn, SetupModel, TapeReport, TurnSetup, replay_turn};
 pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
+pub(crate) use thinking::EffortNow;
 pub use turn::{
     EntryInput, Reply, TapeMode, TaskStart, TurnExtras, TurnInput, TurnOutcome, run_entry,
     run_turn, run_turn_with,
@@ -103,10 +117,17 @@ pub use turn::{
 
 use approvals::Pending;
 use frames::FrameRecords;
+pub(crate) use models::TurnOver;
 use models::{StreamRequest, Task, sleep_until};
 
 /// The most output-only events a host keeps for its session's notices and logs.
 const MAX_EVENTS: usize = 4096;
+
+/// The most bytes of data a `session.emit` carries, as JSON (Ratio chapter 06).
+const MAX_EVENT_BYTES: usize = 16 * 1024;
+
+/// Reads the session's permission mode, which the user may change during a turn.
+pub(crate) type ModeNow = Arc<dyn Fn() -> imperium_api::PermissionMode + Send + Sync>;
 
 /// How a session's `RatioHost` is built.
 pub struct HostConfig {
@@ -114,8 +135,9 @@ pub struct HostConfig {
     pub runtime: tokio::runtime::Handle,
     /// The root of the session's frame paths (`turn` for a `@turn` entry).
     pub root: String,
-    /// The session's scope: the agent's effective authority (its tools, mode, rules, paths,
-    /// location, budgets and whether anyone attends).
+    /// The session's scope: the agent's effective authority (its tools, rules, paths, location,
+    /// budgets and whether anyone attends). A mode in it limits the whole run; an agent's turn
+    /// has none there (`mode` below).
     pub scope: Scope,
     /// The models a program may name.
     pub models: Vec<ModelEntry>,
@@ -152,6 +174,8 @@ pub struct HostConfig {
     pub observer: Option<Arc<dyn Observer>>,
     /// What waits for the next safe point (steering, background notices).
     pub safe_points: Option<Arc<dyn SafePoints>>,
+    /// The effort a local model's calls have when the program sets none.
+    pub(crate) effort: Option<thinking::EffortNow>,
     /// Runs the program's tool calls through the engine's dispatch (the agent whose turn the
     /// harness runs). Without one, a tool call is checked and then answered `Unsupported`.
     pub dispatcher: Option<Arc<dyn Dispatcher>>,
@@ -167,12 +191,29 @@ pub struct HostConfig {
     pub tool_specs: Vec<imperium_api::ToolSpec>,
     /// What `session.info` answers.
     pub info: SessionFacts,
+    /// The session's permission mode now, for `session.info`; `None` for a host no agent built.
+    pub(crate) mode: Option<ModeNow>,
     /// The agent's latest plan (`session.plan`).
     pub plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
     /// What goes before the turn's message when `context.append_turn` or `context.append_task`
     /// appends it (RATIO-CTX-GATE): the load manifest, recalled memories and attached files, as a
     /// native turn's message has them. Empty for a host no agent built.
     pub(crate) preamble: crate::turn_message::TurnPreamble,
+    /// Told of each text a model request carries that is labelled secret.
+    pub watch: Option<Arc<dyn HarnessWatch>>,
+    /// Whether the run's subagents are answered from recordings, which a replay asks before its
+    /// tape.
+    pub recorded_subagents: bool,
+    /// The user's global memory and the environment's `Memory.md` (`memory.*`).
+    pub memory: Option<crate::SessionMemory>,
+    /// The user's secret paths while `ratio.secrets.enabled`; `None` labels nothing.
+    pub secrecy: Option<Arc<imperium_policy::permissions::Secrecy>>,
+    /// Checkpoints, rewinds and branches of the session (`session.checkpoint`, ...).
+    pub checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+    /// The harness aids' state as the turn starts, as JSON (`session.state`).
+    pub(crate) aid_state: String,
+    /// The messages waiting for later turns (`session.queued`).
+    pub(crate) queued: Option<Arc<crate::queue::Inbox>>,
 }
 
 /// What `session.info` answers about the session the harness runs in.
@@ -182,6 +223,8 @@ pub struct SessionFacts {
     pub title: String,
     pub environment: String,
     pub folders: Vec<String>,
+    /// The session's scratch folder, where it has one.
+    pub scratch: Option<String>,
     pub model: String,
     pub turn_index: i64,
     /// `agents.max_steps`: the model calls a turn may make.
@@ -212,13 +255,22 @@ impl HostConfig {
             text: None,
             observer: None,
             safe_points: None,
+            effort: None,
             dispatcher: None,
             classes: ClassTable::default(),
             redact_key: None,
             tool_specs: Vec::new(),
             info: SessionFacts::default(),
+            mode: None,
             plan: None,
             preamble: crate::turn_message::TurnPreamble::default(),
+            watch: None,
+            recorded_subagents: false,
+            memory: None,
+            secrecy: None,
+            checkpoints: None,
+            aid_state: String::new(),
+            queued: None,
         }
     }
 }
@@ -243,14 +295,21 @@ pub struct RatioHost {
     dropped: Mutex<std::collections::BTreeSet<&'static str>>,
     record: Mutex<RunRecord>,
     convs: Conversations,
+    fits: fit::Fits,
     system_default: (String, crate::breakdown::Spans),
     entry_package: String,
     entry_may_replace: bool,
     /// Whether this turn's message was appended to the main conversation.
     turn_appended: Mutex<bool>,
+    /// The main conversation's latest reply was an answer, with no tool call: a harness agent's
+    /// call from here on checks it, which the session is told once.
+    answered: AtomicBool,
+    /// This turn's `model.chat` requests.
+    requests: Arc<call::TurnRequests>,
     text: Option<Arc<dyn TextSink>>,
     observer: Option<Arc<dyn Observer>>,
     safe_points: Option<Arc<dyn SafePoints>>,
+    effort: Option<thinking::EffortNow>,
     /// Conversations whose labelling the observer was told of.
     announced: Mutex<std::collections::BTreeSet<i64>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
@@ -265,8 +324,24 @@ pub struct RatioHost {
     tool_specs: Vec<imperium_api::ToolSpec>,
     context_accounting: Option<ContextAccounting>,
     info: SessionFacts,
+    mode: Option<ModeNow>,
     plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
     preamble: crate::turn_message::TurnPreamble,
+    watch: Option<Arc<dyn HarnessWatch>>,
+    recorded_subagents: bool,
+    /// The keys of the effects this host was asked for, while a replay watches
+    /// ([`replay`]): those its tape did not answer.
+    asked: Mutex<Option<std::collections::BTreeSet<String>>>,
+    memory: Option<crate::SessionMemory>,
+    secrecy: Option<Arc<imperium_policy::permissions::Secrecy>>,
+    checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+    aid_state: Mutex<serde_json::Value>,
+    queued: Option<Arc<crate::queue::Inbox>>,
+    approvals: approvals::TurnApprovals,
+    /// The names of the memories this turn read (`memory.used`).
+    memories_used: Mutex<Vec<String>>,
+    /// The turn's input, as its `@turn` entry was given it (`session.turn`).
+    turn_input: Mutex<Option<Value>>,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -393,13 +468,17 @@ impl RatioHost {
             dropped: Mutex::new(std::collections::BTreeSet::new()),
             record: Mutex::new(RunRecord::default()),
             convs,
+            fits: fit::Fits::default(),
             system_default: (config.system_default, config.system_default_spans),
             entry_package: config.entry_package,
             entry_may_replace: config.entry_may_replace,
             turn_appended: Mutex::new(false),
+            answered: AtomicBool::new(false),
+            requests: Arc::default(),
             text: config.text,
             observer: config.observer,
             safe_points: config.safe_points,
+            effort: config.effort,
             announced: Mutex::new(std::collections::BTreeSet::new()),
             prepared: Mutex::new(None),
             changes: config.changes,
@@ -411,8 +490,20 @@ impl RatioHost {
             tool_specs: config.tool_specs,
             context_accounting: config.context_accounting,
             info: config.info,
+            mode: config.mode,
             plan: config.plan,
             preamble: config.preamble,
+            watch: config.watch,
+            recorded_subagents: config.recorded_subagents,
+            asked: Mutex::new(None),
+            memory: config.memory,
+            secrecy: config.secrecy,
+            checkpoints: config.checkpoints,
+            aid_state: Mutex::new(serde_json::from_str(&config.aid_state).unwrap_or_default()),
+            queued: config.queued,
+            approvals: approvals::TurnApprovals::default(),
+            memories_used: Mutex::new(Vec::new()),
+            turn_input: Mutex::new(None),
         })
     }
 
@@ -470,7 +561,17 @@ impl RatioHost {
     pub fn new_turn(&self) {
         *lock(&self.seed) = fresh_seed();
         *lock(&self.turn_appended) = false;
+        self.answered.store(false, Ordering::SeqCst);
+        self.requests.clear();
+        lock(&self.memories_used).clear();
+        *lock(&self.turn_input) = None;
+        self.approvals.new_turn();
         self.convs.new_turn();
+    }
+
+    /// What the turn's `@turn` entry is started with, for `session.turn`.
+    fn note_turn_input(&self, turn: Value) {
+        *lock(&self.turn_input) = Some(turn);
     }
 
     /// The session's conversations.
@@ -538,6 +639,37 @@ impl RatioHost {
             && lock(&self.announced).insert(conv)
         {
             observer.conversation_labelled(conv, message, labels.bits());
+        }
+    }
+
+    /// Tells the watch each text of a chat request that is labelled secret: the labelled
+    /// messages, or the whole conversation when the label is on it and on no message.
+    fn tell_labelled(&self, view: &ConvView) {
+        let Some(watch) = self.watch.as_ref().filter(|_| !view.labels.is_empty()) else {
+            return;
+        };
+        let whole = view.messages.iter().all(|m| m.labels.is_empty());
+        if whole {
+            watch.labelled(&view.system);
+        }
+        for message in &view.messages {
+            if whole || !message.labels.is_empty() {
+                watch.labelled(&message.text);
+                for call in &message.calls {
+                    watch.labelled(&call.arguments);
+                }
+            }
+        }
+    }
+
+    /// The size of an event's `data`, as JSON.
+    fn event_bytes(&self, event: &RatioEvent) -> usize {
+        let Some((_, data)) = event.args.iter().find(|(n, _)| &**n == "data") else {
+            return 0;
+        };
+        match lock(&self.prepared).clone() {
+            Some(prepared) => ::ratio::interp::to_json_text(&prepared, data).len(),
+            None => value_text(data).len(),
         }
     }
 

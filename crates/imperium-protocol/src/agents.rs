@@ -70,6 +70,11 @@ pub struct EnvironmentAgent {
     /// sessions and subagents it starts.
     #[serde(default)]
     pub permissions: AgentPermissions,
+    /// Why the agent is not running, when its last start failed; filled in by
+    /// `environments.list` and `environments.agent_list`, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start_error: Option<String>,
 }
 
 /// `environments.agent_list`: the environment's persistent agents.

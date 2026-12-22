@@ -5,6 +5,7 @@
 
 #![warn(unreachable_pub)]
 
+mod core_rules;
 mod docs;
 pub mod imports;
 mod lane;
@@ -17,6 +18,9 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use imperium_api::framing::defuse_harness_tags;
+
+pub use core_rules::{CATALOGUE_HEAD, CORE_TOKENS};
 pub use docs::DocChunk;
 pub use pack::{Candidate, Pack, PackError, PackSkill};
 pub use personality::{DEFAULT_PERSONALITY, Personality, PersonalityInfo};
@@ -64,6 +68,12 @@ pub struct LoadManifest {
     /// References that were required but do not fit the session's context budget
     /// ([`LoadManifest::fit`]): offered as suggestions, to load on demand.
     pub demoted: Vec<String>,
+    /// The tokens of the short core of rules this manifest requires
+    /// ([`ContextIndex::resolve_core`]); 0 without one.
+    pub core_tokens: u32,
+    /// The other rules by name, one line each ([`ContextIndex::catalogue`]); empty when the
+    /// conversation holds the list already, or the manifest is a full one.
+    pub catalogue: Vec<String>,
 }
 
 /// How many of an index row's words a task must share for the row to be required.
@@ -128,9 +138,17 @@ impl LoadManifest {
             for pointer in &self.documentation {
                 text.push_str(&format!(
                     "- {} ({}): {}\n",
-                    pointer.reference, pointer.reason, pointer.summary
+                    defuse_harness_tags(&pointer.reference),
+                    pointer.reason,
+                    defuse_harness_tags(&pointer.summary)
                 ));
             }
+        }
+        if !self.catalogue.is_empty() {
+            text.push_str(&format!(
+                "{CATALOGUE_HEAD}\n- {}\n",
+                self.catalogue.join("\n- ")
+            ));
         }
         if !self.demoted.is_empty() {
             text.push_str(&format!(

@@ -7,9 +7,9 @@
 // shown as off, and nothing downloads, installs or starts (models/localModels.ts). It replaced the
 // Local models panel; the model browser (models/browser) is where models are found.
 
-import { Check, FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
-import { useRef, useState } from "react";
-import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelUseResult } from "@imperium/protocol";
+import { Check, FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelTuneCancelResult, ModelTuneStatusResult, ModelUseResult, TuneRun } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
 import { Badge, EmptyState, Notice } from "@imperium/ui";
@@ -27,7 +27,22 @@ import { LOCAL_OFF_NOTE, localEnabled, offReason, rowIsOff, runRescan, setLocalE
 import { arrangeModels, markOf, type ModelMark } from "../modelPrefs";
 import { HfDownload } from "./HfDownload";
 import { RuntimeCard } from "./RuntimeCard";
-import { canRemove, downloadFolders, removeFolder, removeModel, removeQuestion, removedText, unloadModel } from "./overview";
+import { TuneState } from "./TuneState";
+import {
+  answerDefaultOffer,
+  canRemove,
+  defaultOffer,
+  defaultOfferAnswered,
+  downloadFolders,
+  mergeTuneRun,
+  refusalsRemovedTitle,
+  removeFolder,
+  removeModel,
+  removeQuestion,
+  removedText,
+  tuningOf,
+  unloadModel,
+} from "./overview";
 
 const GIB = 1024 ** 3;
 
@@ -54,7 +69,7 @@ function placement(row: LocalModelRow): string {
 
 /** A context length in words: 131072 → "128K". */
 function context(tokens: number | null): string {
-  if (!tokens) return "?";
+  if (!tokens) return "unknown";
   return tokens >= 1024 ? `${Math.round(tokens / 1024)}K` : String(tokens);
 }
 
@@ -283,6 +298,37 @@ function LocalSwitchCard({
   );
 }
 
+/** The tuned models and tuning runs, kept current, with the calls that start and stop a run. */
+function useTuning(client: DaemonClient | null, onError: (error: string | null) => void) {
+  const [status, setStatus] = useState<ModelTuneStatusResult | null>(null);
+  const load = useCallback(() => {
+    client?.call<ModelTuneStatusResult>("models.tune_status", {}).then(setStatus, (failure) => onError(message(failure)));
+  }, [client, onError]);
+  useEffect(() => {
+    if (!client) return;
+    load();
+    // Follows runs started anywhere (the CLI, another window).
+    return client.onNotification((notification) => {
+      if (notification.method !== "models.tune_progress") return;
+      const run = notification.params as TuneRun;
+      setStatus((now) => now && { ...now, runs: mergeTuneRun(now.runs, run) });
+      if (run.state !== "running") load();
+    });
+  }, [client, load]);
+  const tune = (model: string) => {
+    if (!client) return;
+    onError(null);
+    callGated<TuneRun>(client, "models.tune", { model }).then(
+      (run) => setStatus((now) => now && { ...now, runs: mergeTuneRun(now.runs, run) }),
+      (failure) => onError(message(failure)),
+    );
+  };
+  const cancel = (runId: string) => {
+    if (client) callGated<ModelTuneCancelResult>(client, "models.tune_cancel", { run_id: runId }).catch((failure) => onError(message(failure)));
+  };
+  return { status, tune, cancel };
+}
+
 /**
  * The models found, each with Use (make it the default), Test (load it and send a prompt), Unload
  * while loaded, Remove for a download, Settings, and the favourite and hide toggles: favourites
@@ -311,6 +357,8 @@ function ModelTable({
   const [removing, setRemoving] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
   const { marks, toggle } = useModelMarks();
+  const [offerAnswered, setOfferAnswered] = useState(() => defaultOfferAnswered(localStorage));
+  const tuning = useTuning(client, setError);
 
   if (listing.models.length === 0) {
     return (
@@ -325,6 +373,11 @@ function ModelTable({
     if (!client) return;
     // `models.default` is the user's own setting: the app's own connection.
     callAsUser<ModelUseResult>(client, "models.use", { model: localSpec(row) }).then(onChanged, (failure) => setError(message(failure)));
+  };
+  const offered = defaultOffer(listing, offerAnswered);
+  const answerOffer = () => {
+    answerDefaultOffer(localStorage);
+    setOfferAnswered(true);
   };
   const test = async (row: LocalModelRow) => {
     if (!client) return;
@@ -364,6 +417,7 @@ function ModelTable({
     if (client) void act(row, () => removeModel(asUser(client), row).then(removedText));
   };
   const arranged = arrangeModels(listing.models, localSpec, marks);
+  const busyTuning = tuning.status?.runs.some((run) => run.state === "running") ?? false;
   const modelRows = (row: LocalModelRow, hidden: boolean) => {
     const spec = localSpec(row);
     return (
@@ -400,11 +454,46 @@ function ModelTable({
         onCancelRemove={() => setRemoving(null)}
         onSettings={() => onConfigure(row.id)}
         onMark={(mark) => toggle(spec, mark)}
+        tune={
+          row.runtime === "llamacpp" ? (
+            <TuneState
+              name={row.alias ?? row.id}
+              {...tuningOf(tuning.status, row.id)}
+              inUse={tuning.status?.in_use ?? true}
+              disabled={!client || busyTuning || row.problem != null || rowIsOff(listing, row)}
+              onTune={() => tuning.tune(row.id)}
+              onCancel={tuning.cancel}
+            />
+          ) : null
+        }
       />
     );
   };
   return (
     <>
+      {offered && (
+        <Notice
+          tone="info"
+          className="local-offer"
+          action={
+            <div className="local-offer-actions">
+              <button
+                className="small"
+                disabled={!client}
+                onClick={() => {
+                  use(offered);
+                  answerOffer();
+                }}
+              >
+                Make default
+              </button>
+              <IconButton size="sm" icon={X} label="Not now" onClick={answerOffer} />
+            </div>
+          }
+        >
+          No default model is set. Use {offered.alias ?? offered.id} for new sessions?
+        </Notice>
+      )}
       <table className="table compact local-model-table" role="table">
         <thead role="rowgroup">
           <tr role="row">
@@ -463,6 +552,7 @@ function ModelRows({
   onCancelRemove,
   onSettings,
   onMark,
+  tune,
 }: {
   row: LocalModelRow;
   isDefault: boolean;
@@ -491,6 +581,8 @@ function ModelRows({
   onConfirmRemove: () => void;
   onCancelRemove: () => void;
   onSettings: () => void;
+  /** The tuning line, for a llama.cpp model. */
+  tune: ReactNode;
 }) {
   const fit = `${placement(row)}${row.tokens_per_s != null ? ` · ${row.tokens_per_s.toFixed(1)} tok/s` : ""}`;
   const name = row.alias ?? row.id;
@@ -508,29 +600,35 @@ function ModelRows({
             {row.runtime === "ncm" && <Badge>NCM</Badge>}
             {row.mmproj && <Badge title={row.mmproj}>vision</Badge>}
             {isDefault && <Badge tone="ok">default</Badge>}
+            {row.refusals_removed && (
+              <Badge tone="warn" title={refusalsRemovedTitle(row.refusals_removed)}>
+                refusals removed
+              </Badge>
+            )}
             {offReason !== null && (
               <Badge className="off" title={offReason}>
                 off
               </Badge>
             )}
             <span className="muted spec-inline">
-              {row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context > 0 && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
+              {row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context != null && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
             </span>
             <span className="muted fit-inline">{fit}</span>
           </span>
+          {tune}
         </td>
         <td role="cell">{row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")}</td>
         <td role="cell">{gib(row.size_bytes)}</td>
         <td
           role="cell"
           title={
-            row.context > 0
+            row.context != null
               ? `Trained for ${context(row.context_length)} tokens; one agent may use up to ${context(row.context)}${row.context_auto ? " (auto: what fits in memory)" : ""}. The KV cache reserves ${context(row.pool_tokens)} now and grows on demand.`
               : undefined
           }
         >
           {context(row.context_length)}
-          {row.context > 0 && row.context !== row.context_length && <span className="muted"> · {context(row.context)}/agent</span>}
+          {row.context != null && row.context !== row.context_length && <span className="muted"> · {context(row.context)}/agent</span>}
         </td>
         <td role="cell" className="model-fit">
           <Badge tone={row.loaded ? "ok" : "neutral"} title={row.problem ?? `needs ${gib(row.required_bytes)}`}>

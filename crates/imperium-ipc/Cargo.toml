@@ -36,14 +36,21 @@ windows-api = { package = "windows", version = "0.62.2", features = [
 ] }
 windows-future = "0.3.2"
 windows-sys = { version = "0.61.2", features = [
+    # Opening and renaming relative to a held folder (`windows/replace.rs`).
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    # The owners of TCP sockets (`windows/tcp_table.rs`).
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Isolation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -77,9 +84,11 @@ imperium-ipc = { path = ".", features = ["test-support"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["net", "io-util", "time", "rt", "macros"] }
 
-# The Windows named-pipe ACL, the process handle, the DLL search, Windows Hello, Reveal in folder and the elevated
-# run (`windows/elevate.rs`, a UAC prompt for the machine-wide runtime install) need Win32 and
-# WinRT calls, and the macOS sandbox and presence checks need C and Objective-C calls, all unsafe.
+# The Windows named-pipe ACL, the process handle, the DLL search, Windows Hello, Reveal in folder, the
+# elevated run (`windows/elevate.rs`, a UAC prompt for the machine-wide runtime install) and the
+# replacement of a saved file (`windows/replace.rs`) need Win32, native and WinRT calls, and the
+# macOS sandbox and presence checks and the copy of a file's access list (`copy_metadata.rs`) need
+# C and Objective-C calls, all unsafe.
 # Only those modules opt in (`#[allow(unsafe_code)]`); the rest of the workspace still forbids it.
 [lints.rust]
 unsafe_code = "deny"

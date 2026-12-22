@@ -1,5 +1,5 @@
 // A session's beginning and end, and which one is open: create one from the composer, open a
-// worktree as one, choose one, delete one, and save one's transcript.
+// worktree as one, choose one, move one to another project, delete one, and save one's transcript.
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
@@ -15,7 +15,8 @@ import { environmentOf } from "../../panels/NavigationPanels";
 import type { NewSessionOptions } from "../../panels/NewSessionPanel";
 import { eraseSession } from "../../sessions/deleteSession";
 import { exportSession } from "../../sessions/exportSession";
-import { notConnected, type SessionCtx } from "./context";
+import { moveSession } from "../../sessions/moveSession";
+import { notConnected, patchSummary, type SessionCtx } from "./context";
 import { sendWithBudget } from "./messaging";
 
 /** Whether the model `spec` (a table id or `<endpoint>:<model>`) can reason, from the model rows. */
@@ -112,6 +113,15 @@ export const eraseAsked = (ctx: SessionCtx) => async () => {
   if (!ctx.deleting) return;
   if (!isTauri()) throw new Error("A session is deleted only from the desktop app.");
   await eraseSession(withAttachedDaemon(invoke), ctx.deleting);
+};
+
+/** Moves a session to another project, or answers what it would allow there. */
+export const moveToProject = (ctx: SessionCtx) => async (sessionId: string, project: string, accepted: string[]) => {
+  if (!ctx.client) throw notConnected();
+  const result = await moveSession(ctx.client, sessionId, project, accepted);
+  // Its row moves now; the daemon's own summary follows.
+  if (result.moved) patchSummary(ctx, sessionId, { environment_id: project });
+  return result;
 };
 
 /** Saves a session's transcript as Markdown or JSON through the save dialog (a download in a browser). */

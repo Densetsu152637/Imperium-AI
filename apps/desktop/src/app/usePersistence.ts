@@ -16,7 +16,7 @@ import { setDoc } from "../shared/store";
 export type RememberedLayout = {
   envId: string | null;
   selected: string | null;
-  envView: boolean;
+  collapsedProjects: string[];
   shapes: Shapes;
   detached: Record<string, DetachedPanel>;
   sessionSort: SessionSort;
@@ -27,7 +27,7 @@ export type RememberedSessions = { sessions: Record<string, SessionState>; envir
 
 /** Saves the layout as it changes, and the sessions and environments while connected. */
 export function usePersistence(isDetached: boolean, layout: RememberedLayout, seen: RememberedSessions): void {
-  const { envId, selected, envView, shapes, detached, sessionSort } = layout;
+  const { envId, selected, collapsedProjects, shapes, detached, sessionSort } = layout;
   const { sessions, environments, connected } = seen;
   // Remember the selection, the arrangement, closed panels, and detached windows. Only the main
   // window writes the layout.
@@ -36,7 +36,7 @@ export function usePersistence(isDetached: boolean, layout: RememberedLayout, se
     updateLayout({
       environment: envId,
       session: selected,
-      projectView: envView,
+      collapsedProjects,
       arrangement: shapes.global.arrangement,
       hidden: shapes.global.hidden,
       modules: shapes.global.modules,
@@ -44,7 +44,7 @@ export function usePersistence(isDetached: boolean, layout: RememberedLayout, se
       detached,
       sessionSort,
     });
-  }, [isDetached, envId, selected, envView, shapes, detached, sessionSort]);
+  }, [isDetached, envId, selected, collapsedProjects, shapes, detached, sessionSort]);
 
   // Remember the sessions as last seen, for the next time the daemon is away.
   useEffect(() => {

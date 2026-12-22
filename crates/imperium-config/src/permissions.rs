@@ -84,6 +84,11 @@ pub struct AutoPermissionSettings {
     /// session's model runs here. A named hosted row is refused for a session whose model is
     /// local (the call would leave the machine), and the user is asked instead.
     pub model: Option<String>,
+    /// A model whose refusals were removed ([`crate::refusals_removed`]) that may classify all
+    /// the same, as a model table `id` or a spec. It enables nothing alone: each session asks
+    /// the user, who alone may answer, before that model decides anything. Unset, no such model
+    /// ever classifies.
+    pub flagged_model: Option<String>,
     /// Seconds one classification may take, a local model's loading included; a late answer is
     /// an ask.
     pub timeout_s: u64,
@@ -98,6 +103,7 @@ impl Default for AutoPermissionSettings {
     fn default() -> Self {
         AutoPermissionSettings {
             model: None,
+            flagged_model: None,
             timeout_s: 20,
             max_fallbacks: 3,
             cooldown_s: 300,
@@ -225,6 +231,44 @@ fn rule_value(rule: &PermissionRule) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project's file never sets the override, and neither does the environment of a process
+    /// an agent's command started. What the user's own file sets still needs the session's
+    /// confirmation (the engine's `auto_permission` tests).
+    #[test]
+    fn a_project_file_or_an_agents_environment_never_sets_the_flagged_classifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let table = "[permissions.auto]\nflagged_model = 'llamacpp:x-abliterated'\n";
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".imperium")).unwrap();
+        std::fs::write(project.join(".imperium").join("config.toml"), table).unwrap();
+        let env = [
+            (
+                "IMPERIUM_PERMISSIONS__AUTO__FLAGGED_MODEL",
+                "'llamacpp:x-abliterated'",
+            ),
+            ("IMPERIUM_SPAWNED_BY_DAEMON", "1"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        let loaded = |env: Vec<(String, String)>| {
+            crate::load(&paths, Some(&project), env)
+                .unwrap()
+                .settings()
+                .unwrap()
+                .permissions
+                .auto
+                .flagged_model
+        };
+        assert_eq!(loaded(Vec::new()), None);
+        assert_eq!(loaded(env.to_vec()), None);
+        std::fs::write(paths.user_config_file(), table).unwrap();
+        assert_eq!(
+            loaded(Vec::new()).as_deref(),
+            Some("llamacpp:x-abliterated")
+        );
+    }
 
     #[test]
     fn permissions_round_trip_through_the_user_file_keeping_comments() {

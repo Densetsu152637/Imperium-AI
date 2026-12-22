@@ -157,6 +157,7 @@ fn settings(gpu_rebalance: bool, swap_cache_mb: u64) -> LlamaCppSettings {
         flash_attn: "auto".into(),
         max_output_tokens: 256,
         models: BTreeMap::new(),
+        max_thinking_tokens: 4096,
         ram_headroom_mb: 0,
         cache_ram_mb: 0,
         swap_cache_mb,
@@ -212,6 +213,8 @@ fn start_with(
         &hardware,
         launcher,
     );
+    // These tests upgrade a model right after loading it; the dwell has a test of its own.
+    supervisor.set_promote_dwell(Duration::ZERO);
     (supervisor, log)
 }
 
@@ -285,6 +288,20 @@ async fn a_model_gets_all_its_layers_once_the_vram_frees_up() {
     assert_eq!(*lock(&log.stopped), vec!["a".to_string()]);
     let loaded = supervisor.loaded();
     assert!(loaded[0].all_layers_on_gpu, "{loaded:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_model_is_not_restarted_right_after_its_load() {
+    let (supervisor, log) = start(4, true);
+    supervisor.set_promote_dwell(imperium_local::elastic::GROW_DWELL);
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    free_vram(&supervisor, 32).await;
+    assert!(rebalance(&supervisor).await.is_empty());
+    assert_eq!(log.layers().len(), 1);
+
+    tokio::time::advance(imperium_local::elastic::GROW_DWELL).await;
+    assert_eq!(rebalance(&supervisor).await.len(), 1);
+    assert_eq!(log.layers().last(), Some(&999));
 }
 
 #[tokio::test]

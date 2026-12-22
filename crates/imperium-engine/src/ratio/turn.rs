@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use ::ratio::frame::Session;
 use ::ratio::host::Host;
-use ::ratio::tape::{RecordOptions, ReplayOptions, Tape, TapeHost};
 use ::ratio::{CancelToken, Labels, Limits, Outcome, SessionStore, Value};
 
+use super::replay::{TapeReport, Taped};
 use super::{Program, RatioHost};
 
 /// What the user sent this turn.
@@ -68,6 +68,8 @@ pub struct TurnOutcome {
     pub steps: u64,
     /// The turn's tape, when it was recorded.
     pub tape: Option<String>,
+    /// What the turn did with its tape, recorded or replayed.
+    pub tape_report: Option<TapeReport>,
 }
 
 /// Whether a turn records its effects, or replays them from a tape, and the session's tape key (redaction digests of labelled data are keyed with it).
@@ -76,8 +78,19 @@ pub enum TapeMode {
     Record {
         key: [u8; 32],
     },
+    /// As `Record`, with a digest-only entry for every output-only effect, which a replay checks
+    /// where it happens.
+    RecordFull {
+        key: [u8; 32],
+    },
     /// Every effect answered from `tape`, verified against it: no model is called.
     Replay {
+        tape: String,
+        key: [u8; 32],
+    },
+    /// As `Replay`, but an effect whose request differs from the tape's is made live and listed
+    /// ([`TapeReport::diverged`]).
+    Lenient {
         tape: String,
         key: [u8; 32],
     },
@@ -175,6 +188,24 @@ pub async fn run_entry(
     cancel: CancelToken,
     extras: TurnExtras,
 ) -> Result<TurnOutcome, String> {
+    let taped = extras
+        .tape
+        .as_ref()
+        .map(|mode| Taped::new(host, mode))
+        .transpose()?;
+    run_taped(host, program, input, limits, cancel, extras.store, taped).await
+}
+
+/// [`run_entry`] on a tape already opened for the turn.
+pub(super) async fn run_taped(
+    host: &Arc<RatioHost>,
+    program: &Program,
+    input: &EntryInput,
+    limits: Limits,
+    cancel: CancelToken,
+    store: Option<Arc<SessionStore>>,
+    taped: Option<Taped>,
+) -> Result<TurnOutcome, String> {
     let ((entry, origin), value) = match input {
         EntryInput::Turn(turn) => (
             program
@@ -191,33 +222,17 @@ pub async fn run_entry(
     };
     host.load(&program.prepared);
     host.new_turn();
+    if let EntryInput::Turn(_) = input {
+        host.note_turn_input(value.clone());
+    }
     host.start_entry(origin);
     let session = Session {
         scope: host.session_scope(),
         root: Arc::from(host.root()),
     };
-    let inner: Arc<dyn Host> = Arc::clone(host) as Arc<dyn Host>;
-    let tape = match &extras.tape {
-        None => None,
-        Some(TapeMode::Record { key }) => {
-            let options = RecordOptions::new(*key)
-                .map_err(|e| format!("the tape cannot be recorded: {}", e.0))?
-                .headless(true);
-            Some(Arc::new(TapeHost::record(Arc::clone(&inner), options)))
-        }
-        Some(TapeMode::Replay { tape, key }) => {
-            let options = ReplayOptions {
-                redaction_key: Some(*key),
-                ..ReplayOptions::default()
-            };
-            let replay = TapeHost::replay(Arc::clone(&inner), tape, options)
-                .map_err(|e| format!("the tape was refused: {}", e.0))?;
-            Some(Arc::new(replay))
-        }
-    };
-    let evaluated: Arc<dyn Host> = match &tape {
-        Some(tape) => Arc::clone(tape) as Arc<dyn Host>,
-        None => inner,
+    let evaluated: Arc<dyn Host> = match &taped {
+        Some(taped) => taped.host(),
+        None => Arc::clone(host) as Arc<dyn Host>,
     };
     let mut evaluation = ::ratio::evaluate_with(
         Arc::clone(&program.prepared),
@@ -229,16 +244,19 @@ pub async fn run_entry(
         evaluated,
     )
     .map_err(|e| format!("{}: the turn could not start: {e}", program.name))?;
-    if let Some(store) = &extras.store {
-        evaluation = evaluation.with_store(Arc::clone(store));
+    if let Some(store) = store {
+        evaluation = evaluation.with_store(store);
     }
-    if let Some(tape) = &tape {
-        evaluation = evaluation.with_tape(Arc::clone(tape) as Arc<dyn Tape>);
+    if let Some(taped) = &taped {
+        evaluation = evaluation.with_tape(taped.tape());
     }
     let finished = evaluation.await;
-    let recorded = match (&extras.tape, &tape) {
-        (Some(TapeMode::Record { .. }), Some(tape)) => Some(tape.tape()),
-        _ => None,
+    let (recorded, tape_report) = match &taped {
+        Some(taped) => {
+            let (tape, report) = taped.finish();
+            (tape, Some(report))
+        }
+        None => (None, None),
     };
     let mut notices = finished.notices.clone();
     notices.extend(host.take_notices());
@@ -265,6 +283,7 @@ pub async fn run_entry(
         notices,
         steps: finished.steps,
         tape: recorded,
+        tape_report,
     })
 }
 

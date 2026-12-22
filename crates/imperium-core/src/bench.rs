@@ -60,7 +60,7 @@ struct Prompt {
 
 /// A passage of plain prose, repeated to make the longer prompts. Fixed, so results from
 /// different days compare.
-const PASSAGE: &str = "A harbour town keeps its ledger in three columns: what arrived by sea, \
+pub(crate) const PASSAGE: &str = "A harbour town keeps its ledger in three columns: what arrived by sea, \
 what left by road, and what was promised but never came. The clerk, a patient woman named Ilsa, \
 checks each entry against the tide tables, because a ship that was late for the tide was late \
 for everything else. In spring the cargoes are timber and salt; in autumn they are wool, \
@@ -410,6 +410,12 @@ pub(crate) fn start(
     if models.is_empty() {
         return Err(invalid("There are no local models that can run here."));
     }
+    if state
+        .local_runtime()
+        .is_some_and(|local| local.tuning_running())
+    {
+        return Err(invalid("A model is being tuned; wait for it or cancel it."));
+    }
     let bench = state.bench();
     let run = {
         let mut runs = bench.lock();
@@ -683,6 +689,7 @@ async fn measure_model(
         priority: Priority::Background,
         prompt_tokens: Some(reserve),
         uncapped: false,
+        extra_reply: 0,
     };
     let acquiring = supervisor.acquire_with(id, &caller, request);
     tokio::pin!(acquiring);
@@ -980,13 +987,13 @@ impl Peak {
 
 /// Reads the model's server process's memory every [`MEMORY_INTERVAL`], from before the model
 /// loads until its prompts are done; the process is found by the model's id each time.
-struct MemoryWatch {
+pub(crate) struct MemoryWatch {
     peak: Arc<Mutex<Peak>>,
     task: JoinHandle<()>,
 }
 
 impl MemoryWatch {
-    fn start(supervisor: Arc<Supervisor>, model: String) -> Self {
+    pub(crate) fn start(supervisor: Arc<Supervisor>, model: String) -> Self {
         let peak = Arc::new(Mutex::new(Peak::default()));
         let shared = Arc::clone(&peak);
         let task = tokio::spawn(async move {
@@ -1028,7 +1035,7 @@ impl MemoryWatch {
         MemoryWatch { peak, task }
     }
 
-    fn finish(self) -> Peak {
+    pub(crate) fn finish(self) -> Peak {
         *self.peak.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

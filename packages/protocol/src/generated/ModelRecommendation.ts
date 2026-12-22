@@ -32,4 +32,10 @@ known_publisher: boolean,
 /**
  * Why it was ranked where it is, in words.
  */
-reason: string, };
+reason: string, 
+/**
+ * Why the model reads as one whose refusals were removed (abliterated, uncensored), such as
+ * `the repository name says "abliterated"`: it never decides auto-mode permissions unless the user
+ * allows it. Absent when nothing says so.
+ */
+refusals_removed?: string, };

@@ -82,18 +82,35 @@ fn describe_lists_known_keys_with_defaults_and_sources() {
     assert_eq!(get("workflow.enforce").default, Json::from("warn"));
 
     let search = get("web.search");
-    assert_eq!(search.default, Json::from("none"));
+    assert_eq!(search.default, Json::from("local"));
     assert_eq!(search.value, Json::from("brave"));
     assert_eq!(search.source.kind(), "user");
     assert_eq!(
         search.def.options,
-        ["none", "searxng", "brave", "tavily", "kagi", "exa"]
+        ["none", "local", "searxng", "brave", "tavily", "kagi", "exa"]
     );
 
     let key = get("web.api_key");
     assert_eq!(key.def.kind, SettingKind::SecretRef);
     assert_eq!(key.value, Json::from("brave"), "only the secret's name");
     assert_eq!(key.source.kind(), "user");
+}
+
+/// Every key of `[web.local]` is a setting with words for a person, and none is a setting only on
+/// paper.
+#[test]
+fn every_local_search_key_is_described() {
+    let defaults = default_values();
+    let Json::Object(local) = lookup(&defaults, "web.local") else {
+        panic!("[web.local] is a table");
+    };
+    let described: std::collections::BTreeSet<&str> = SETTINGS
+        .iter()
+        .filter(|def| !def.description.is_empty() && !def.restart)
+        .filter_map(|def| def.key.strip_prefix("web.local."))
+        .collect();
+    let keys: std::collections::BTreeSet<&str> = local.keys().map(String::as_str).collect();
+    assert_eq!(described, keys);
 }
 
 #[test]
@@ -147,6 +164,26 @@ shell = [\"./planted\"]
 }
 
 #[test]
+fn saves_are_on_by_default_and_only_the_users_file_turns_them_off() {
+    let (home, paths) = home();
+    let project = home.path().join("project");
+    std::fs::create_dir_all(project.join(".imperium")).unwrap();
+    let project_file = project.join(".imperium/config.toml");
+    let enabled = || {
+        let config = load(&paths, Some(&project), owned(&[])).unwrap();
+        config.settings().unwrap().files.write_enabled
+    };
+    assert!(enabled());
+    std::fs::write(&project_file, "[files]\nwrite_enabled = false\n").unwrap();
+    assert!(enabled(), "a project cannot turn the user's saves off");
+
+    set_user_setting(&paths, "files.write_enabled", &Json::from(false), []).unwrap();
+    assert!(!enabled());
+    std::fs::write(&project_file, "[files]\nwrite_enabled = true\n").unwrap();
+    assert!(!enabled(), "nor on again");
+}
+
+#[test]
 fn automerge_allows_by_default_and_a_project_file_does_not_change_it() {
     let (home, paths) = home();
     let config = load(&paths, None, owned(&[])).unwrap();
@@ -194,5 +231,42 @@ default_method = \"rebase\"
             []
         )
         .is_err()
+    );
+}
+
+#[test]
+fn code_mode_is_listed_set_and_read_back() {
+    let (_home, paths) = home();
+    let listed = entry(&paths, "harness.code_mode", &[]);
+    assert_eq!(
+        (listed.value, listed.def.kind, listed.def.options),
+        (
+            Json::from("off"),
+            SettingKind::Enum,
+            &["off", "on", "auto"][..]
+        )
+    );
+    assert!(!listed.def.restart);
+    for value in ["off", "on", "auto"] {
+        assert!(
+            listed.def.description.contains(&format!("{value}:")),
+            "{value}"
+        );
+    }
+
+    set_user_setting(&paths, "harness.code_mode", &Json::from("auto"), []).unwrap();
+    assert_eq!(
+        entry(&paths, "harness.code_mode", &[]).value,
+        Json::from("auto")
+    );
+    let saved = std::fs::read_to_string(paths.user_config_file()).unwrap();
+
+    let refused = set_user_setting(&paths, "harness.code_mode", &Json::from("always"), [])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("off, on, auto"), "{refused}");
+    assert_eq!(
+        std::fs::read_to_string(paths.user_config_file()).unwrap(),
+        saved
     );
 }

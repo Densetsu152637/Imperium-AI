@@ -17,6 +17,8 @@ the result, so an override is checked as merged into the base, not on its own:
   `no-new-privileges`; no service but `prepare` runs as root or adds a capability;
 * no service has `pid: host`, `privileged: true`, `network_mode: host`, `userns_mode: host` or
   `ipc: host`; no `seccomp=unconfined` or `apparmor=unconfined`; no `devices` on `imperium`;
+* `imperium` does not change the isolation tier the image sets: `IMPERIUM_ISOLATION__TIER`, if set
+  at all, is `os`;
 * `prepare` keeps its fixed shape: the daemon's image, root with exactly CHOWN, FOWNER and
   DAC_OVERRIDE after dropping all, `network_mode: none`, a read-only root, no secrets, no ports,
   no network, the one script as entrypoint, no command, only the daemon's own volumes and the
@@ -65,6 +67,10 @@ DAEMON = "imperium"
 PREPARE_ENTRYPOINT = ["/usr/local/lib/imperium/prepare-volumes"]
 PREPARE_CAPS = {"CHOWN", "FOWNER", "DAC_OVERRIDE"}
 PREPARE_ENV = {"IMPERIUM_UID", "IMPERIUM_GID"}
+# The setting an override could lower (the daemon reads the part after the prefix in any case) and
+# the only value the check accepts for it.
+TIER_VARIABLE = "IMPERIUM_ISOLATION__TIER"
+TIER = "os"
 # What `prepare` may mount: the daemon's own volumes and its socket folder.
 PREPARE_TARGETS = {
     "/var/lib/imperium/config",
@@ -188,6 +194,14 @@ def check_hardening(name: str, service: dict, problems: list[str]) -> None:
             problems.append(f"{name}: adds capabilities {service['cap_add']}; only {PREPARE} may")
 
 
+def check_isolation(name: str, service: dict, problems: list[str]) -> None:
+    if name != DAEMON:
+        return
+    for key, value in environment_of(service).items():
+        if key.upper() == TIER_VARIABLE and value != TIER:
+            problems.append(f"{name}: {key} is {value!r}; the server's isolation tier must stay {TIER!r}")
+
+
 def check_prepare(config: dict, problems: list[str]) -> None:
     services = config.get("services", {})
     prepare = services.get(PREPARE)
@@ -282,6 +296,7 @@ def check_config(config: dict, pins: dict[str, str]) -> list[str]:
         check_mounts(name, service, problems)
         check_secrets(name, service, problems)
         check_hardening(name, service, problems)
+        check_isolation(name, service, problems)
     check_prepare(config, problems)
     check_images(config, pins, problems)
     return problems

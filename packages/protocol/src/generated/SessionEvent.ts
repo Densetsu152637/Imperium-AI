@@ -8,6 +8,7 @@ import type { ExtensionKind } from "./ExtensionKind";
 import type { KnowledgeCard } from "./KnowledgeCard";
 import type { LocalWaitReason } from "./LocalWaitReason";
 import type { PauseCause } from "./PauseCause";
+import type { PermissionOption } from "./PermissionOption";
 import type { PermissionRule } from "./PermissionRule";
 import type { Plan } from "./Plan";
 import type { Question } from "./Question";
@@ -49,6 +50,17 @@ parent_call_id?: string, } | { "type": "permission_requested", request_id: numbe
  * one: the command and its subcommand, the file's folder, or the whole tool.
  */
 suggested_rule?: PermissionRule, 
+/**
+ * The answers the daemon offers, in the order to show them; absent from daemons that
+ * predate it. An answer that is not offered saves, remembers and switches nothing. A
+ * request asked one time only offers `allow` and `deny` alone.
+ */
+options?: Array<PermissionOption>, 
+/**
+ * The rules `allow_always` may save, at most five: for a command line one for each command
+ * in it that needed approval. `suggested_rule` is the first when it is the only one.
+ */
+suggested_rules?: Array<PermissionRule>, 
 /**
  * The daemon says only the user may answer this request (an extension install or
  * removal, or a write to a project's extension files, judged on the path the call
@@ -163,7 +175,13 @@ cost_usd: number | null,
 /**
  * Model calls made in this turn.
  */
-steps: number, } | { "type": "turn_failed", message: string, } | { "type": "notice", message: string, } | { "type": "harness_call_started", agent: string, harness: string, model: string, } | { "type": "harness_call_completed", agent: string, harness: string, model: string, usage: TokenUsage, finish: string, duration_ms: number, } | { "type": "conversation_labelled", conversation: number, message: number, labels: number, } | { "type": "scope_ejected", scope: string, fingerprint: string, } | { "type": "memory_used", names: Array<string>, } | { "type": "memory_saved", name: string, scope: string, } | { "type": "context_manifest", role: string, items: Array<ContextItem>, documentation: Array<ContextPointer>, } | { "type": "context_loaded", references: Array<string>, } | { "type": "extension_loaded", kind: ExtensionKind, name: string, 
+steps: number, 
+/**
+ * The session's model is local and nothing that could write a file ran in the turn,
+ * so no file was changed, whatever the answer says. Set by the engine for a caller
+ * that is another agent (protocol 0.124).
+ */
+no_file_changed?: boolean, } | { "type": "turn_failed", message: string, } | { "type": "notice", message: string, } | { "type": "harness_call_started", agent: string, harness: string, model: string, } | { "type": "harness_call_completed", agent: string, harness: string, model: string, usage: TokenUsage, finish: string, duration_ms: number, } | { "type": "conversation_labelled", conversation: number, message: number, labels: number, } | { "type": "scope_ejected", scope: string, fingerprint: string, } | { "type": "memory_used", names: Array<string>, } | { "type": "memory_saved", name: string, scope: string, } | { "type": "context_manifest", role: string, items: Array<ContextItem>, documentation: Array<ContextPointer>, } | { "type": "context_loaded", references: Array<string>, } | { "type": "extension_loaded", kind: ExtensionKind, name: string, 
 /**
  * For a plugin: the tools it added (`mcp__<server>__<tool>`).
  */

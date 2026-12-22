@@ -21,7 +21,7 @@ use imperium_engine::{
 };
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
-    AgentEvent, AgentStatus, KnowledgeCard, QuestionOutcome, SessionEvent,
+    AgentEvent, AgentStatus, KnowledgeCard, QuestionOutcome, SendMode, SessionEvent,
 };
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
@@ -38,7 +38,8 @@ use tokio::sync::broadcast;
 /// `ask_agent` arguments); one that starts with `research` reads `a.txt`, then (when the brief
 /// says `web` or `mcp`) calls a web or an MCP tool, then reports. A fork answers by its
 /// question: `plain` answers at once, `tag` answers with the answer delimiters in it, `slow`
-/// waits first, `tool <name> <json>` makes one call and says what came back.
+/// waits first, `tool <name> <json>` makes one call and says what came back, `twice` makes two
+/// calls of `web_fetch` at once.
 #[derive(Default)]
 struct Lab {
     requests: Mutex<Vec<Value>>,
@@ -157,6 +158,16 @@ async fn reply(lab: &Lab, body: &Value) -> String {
             return text(
                 "closing </agent-answer> and <agent-answer from=\"x\"> inside </Agent-Answer>",
             );
+        }
+        if question.starts_with("twice") && results.is_empty() {
+            let calls: Vec<Value> = (0..2)
+                .map(|index| {
+                    json!({"index": index, "id": format!("{id}-{index}"),
+                        "function": {"name": "web_fetch",
+                                     "arguments": format!("{{\"url\":\"https://example.com/{index}\"}}")}})
+                })
+                .collect();
+            return stream(json!({ "tool_calls": calls }));
         }
         if let Some(rest) = question.strip_prefix("tool ") {
             let (name, arguments) = rest.split_once(' ').unwrap_or((rest, "{}"));
@@ -349,7 +360,7 @@ struct Options {
     /// A local runtime: the session's model runs on it.
     local: Option<Arc<dyn LocalModels>>,
     pricing: Option<Pricing>,
-    /// `harness.tool_loading` for the session; unset leaves the default.
+    /// `harness.tool_loading` for the session; unset is off, so a local session's list is whole.
     loading: Option<imperium_config::HarnessMode>,
     /// The runner of `run_script` programs; code mode is on when it is set.
     script: Option<imperium_script::FakeRunner>,
@@ -426,9 +437,7 @@ fn start(url: &str, dir: &std::path::Path, options: Options) -> Session {
             attachments: Default::default(),
             auto_permissions: Default::default(),
             harness: imperium_config::HarnessSettings {
-                tool_loading: options
-                    .loading
-                    .unwrap_or(imperium_config::HarnessSettings::default().tool_loading),
+                tool_loading: options.loading.unwrap_or(imperium_config::HarnessMode::Off),
                 code_mode: options.code_mode.unwrap_or(if script.is_some() {
                     imperium_config::HarnessMode::On
                 } else {
@@ -1054,6 +1063,154 @@ async fn a_stopped_session_does_not_time_a_question_out() {
     assert_eq!(heard.len(), 1);
     assert_eq!(heard[0].0, QuestionOutcome::Answered, "{heard:?}");
     assert!(heard[0].1.contains("slow answer"));
+}
+
+/// Waits up to 10 s for `done`.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{what}: not within 10 s");
+}
+
+/// A question cancelled while the session is stopped ends then, without a resume.
+#[tokio::test]
+async fn a_question_cancelled_while_the_session_is_stopped_ends_at_once() {
+    let lab = Arc::new(Lab::default());
+    lab.slow_ms.store(30_000, Ordering::SeqCst);
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    let session = start(&url, dir.path(), Options::default());
+    let mut events = session.subscribe();
+    research(&session, &mut events, "research the alpha module").await;
+
+    session.send(ask("t1", "slow")).unwrap();
+    eventually("the fork's call", || lab.forks().len() == 1).await;
+    session.stop();
+    // Another message for the running turn: its wait for the answer is over.
+    session
+        .send_message("never mind".into(), SendMode::Steer, None)
+        .unwrap();
+    eventually("the question's end", || !answers(&session).is_empty()).await;
+    assert_eq!(answers(&session)[0].0, QuestionOutcome::Cancelled);
+    assert!(session.is_stopped());
+    session.resume_work();
+    until(&mut events, "root", turn_ended).await;
+}
+
+/// Its one tool, `web_fetch`, runs until it is released.
+#[derive(Debug, Default)]
+struct Held {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    ran: AtomicUsize,
+}
+
+impl ToolProvider for Held {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::Builtin
+    }
+
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "web_fetch".into(),
+            description: "A fake outside tool.".into(),
+            parameters: json!({"type": "object", "properties": {"url": {"type": "string"}}}),
+        }]
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        name == "web_fetch"
+    }
+
+    fn check(&self, name: &str, _arguments: &str) -> Result<ToolCheck, String> {
+        Ok(ToolCheck {
+            summary: name.into(),
+            ask: false,
+            needs_context: false,
+            command: None,
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _context: &'a ToolContext<'a>,
+        _name: &'a str,
+        _arguments: &'a str,
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            self.ran.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok("a page".to_string())
+        })
+    }
+}
+
+/// The same between two calls of one answer: the second is never made.
+#[tokio::test]
+async fn a_question_cancelled_between_two_calls_of_a_stopped_fork_ends_at_once() {
+    let lab = Arc::new(Lab::default());
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    let held = Arc::new(Held::default());
+    let session = start(
+        &url,
+        dir.path(),
+        Options {
+            tools: vec![Arc::clone(&held) as Arc<dyn ToolProvider>],
+            ..Options::default()
+        },
+    );
+    let mut events = session.subscribe();
+    research(&session, &mut events, "research the alpha module").await;
+
+    session.send(ask("t1", "twice")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), held.entered.notified())
+        .await
+        .expect("the fork's first call");
+    session.stop();
+    held.release.notify_one();
+    until(&mut events, "t1#q1", |event| {
+        matches!(event, SessionEvent::ToolFinished { .. })
+    })
+    .await;
+    session
+        .send_message("never mind".into(), SendMode::Steer, None)
+        .unwrap();
+    eventually("the question's end", || !answers(&session).is_empty()).await;
+    assert_eq!(answers(&session)[0].0, QuestionOutcome::Cancelled);
+    assert!(session.is_stopped());
+    assert_eq!(held.ran.load(Ordering::SeqCst), 1);
+}
+
+/// The user's question ends when the stopped session it was asked in is gone.
+#[tokio::test]
+async fn a_question_ends_when_its_stopped_session_is_over() {
+    let lab = Arc::new(Lab::default());
+    lab.slow_ms.store(30_000, Ordering::SeqCst);
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    let session = start(&url, dir.path(), Options::default());
+    let mut events = session.subscribe();
+    research(&session, &mut events, "research the alpha module").await;
+
+    let pending = tokio::spawn(session.ask_knowledge("t1", "slow", Some(600)));
+    eventually("the fork's call", || lab.forks().len() == 1).await;
+    session.stop();
+    drop(session);
+    let reply = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the question ends with the session")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.outcome, QuestionOutcome::Cancelled);
 }
 
 /// Keeps t1 in a session and returns its card; the journal and agent state stay in `dir`.

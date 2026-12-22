@@ -15,7 +15,7 @@ export type WorkspaceViewInputs = {
   fold: Pick<FoldState, "layoutWidth" | "narrow" | "sheet" | "setSheet">;
   /** Whether a panel is in a window of its own. */
   isDetached: (id: string) => boolean;
-  approvalsWaiting: boolean;
+  approvalsListed: boolean;
   editingLayout: boolean;
 };
 
@@ -26,9 +26,9 @@ export type WorkspaceView = ReturnType<typeof workspaceView>;
 type SheetColumn = { column: string; panel?: string; label: string; heading: string; side: "left" | "right"; full: boolean; onClose: () => void };
 
 /** The panels on screen, by id, as the workspace draws them; the session spans its column. */
-const shownPanelsOf = ({ panels, placement, isDetached, approvalsWaiting }: WorkspaceViewInputs): Map<string, PanelSpec> => {
+const shownPanelsOf = ({ panels, placement, isDetached, approvalsListed }: WorkspaceViewInputs): Map<string, PanelSpec> => {
   const { leftPanels, approvalsPanel, sessionPanel, rightPanels } = panels;
-  const shown = placement.visible([...leftPanels, ...(approvalsWaiting ? [approvalsPanel] : []), ...rightPanels]);
+  const shown = placement.visible([...leftPanels, ...(approvalsListed ? [approvalsPanel] : []), ...rightPanels]);
   const session: [string, PanelSpec][] = isDetached(sessionPanel.id) ? [] : [[sessionPanel.id, { ...placement.decorate(sessionPanel), span: true }]];
   return new Map<string, PanelSpec>([...shown.map((panel): [string, PanelSpec] => [panel.id, panel]), ...session]);
 };

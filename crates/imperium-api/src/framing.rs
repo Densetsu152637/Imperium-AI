@@ -6,6 +6,8 @@
 
 pub mod ratio;
 
+pub use crate::tools::ToolOutput;
+
 /// The tag a tool's output is wrapped in.
 pub const TOOL_RESULT_FRAME: &str = "imperium_tool_result";
 
@@ -35,7 +37,7 @@ pub fn defuse_tool_frame(text: &str) -> String {
 
 /// The tags the harness and the rest of the conversation's framing use; text that names one is
 /// defused before it goes into a block, so a tool result cannot close or open one.
-pub const HARNESS_TAGS: [&str; 15] = [
+pub const HARNESS_TAGS: [&str; 19] = [
     "session-state",
     "current-plan",
     "ambiguity-hints",
@@ -51,6 +53,10 @@ pub const HARNESS_TAGS: [&str; 15] = [
     "steering",
     "background-notice",
     "loaded-tools",
+    "current-task",
+    "working-files",
+    "loop-notice",
+    "loaded-references",
 ];
 
 /// `text` with the harness's tag names defused (`<tag` becomes `< tag`), so text from a tool

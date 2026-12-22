@@ -207,7 +207,7 @@ pub(crate) async fn snapshot(state: &DaemonState) -> ResourceSnapshot {
         .iter()
         .filter_map(|(id, endpoint)| Some((id.clone(), host(&endpoint.base_url)?)))
         .collect();
-    assemble(&Inputs {
+    let mut snapshot = assemble(&Inputs {
         sample,
         daemon_pid,
         loaded: &loaded,
@@ -216,7 +216,13 @@ pub(crate) async fn snapshot(state: &DaemonState) -> ResourceSnapshot {
         hosts: &hosts,
         unified_memory: cfg!(all(target_os = "macos", target_arch = "aarch64")),
         now: Instant::now(),
-    })
+    });
+    // The capped units and what the watchdog did are the daemon's own, not the sample's.
+    if let Some(limits) = crate::limits::current() {
+        snapshot.units = crate::watchdog::unit_rows(&limits);
+    }
+    snapshot.watchdog_events = crate::watchdog::recent_events();
+    snapshot
 }
 
 /// Everything a snapshot is made from.
@@ -344,6 +350,8 @@ pub(crate) fn assemble(inputs: &Inputs<'_>) -> ResourceSnapshot {
         .collect();
 
     ResourceSnapshot {
+        units: Vec::new(),
+        watchdog_events: Vec::new(),
         taken_at_ms: imperium_api::time::unix_ms(),
         cpu: CpuUsage {
             total_percent: sample.cpu_percent,

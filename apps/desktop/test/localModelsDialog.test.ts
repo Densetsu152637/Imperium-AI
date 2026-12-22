@@ -11,7 +11,21 @@ import { reconcile } from "../src/layout/arrangement.ts";
 import { parsePreset, presetText } from "../src/layout/presets.ts";
 import { readProjectLayout, type FileCaller } from "../src/layout/projectFile.ts";
 import { REMOVED_PANELS, layoutWithoutRemoved, namesRemoved, shapeWithoutRemoved } from "../src/layout/removedPanels.ts";
-import { canRemove, downloadFolders, removeFolder, removeModel, removeQuestion, removedText, unloadModel, type Call } from "../src/models/local/overview.ts";
+import {
+  answerDefaultOffer,
+  canRemove,
+  defaultOffer,
+  defaultOfferAnswered,
+  downloadFolders,
+  refusalsRemovedTitle,
+  removeFolder,
+  removeModel,
+  removeQuestion,
+  removedText,
+  runtimeBuildName,
+  unloadModel,
+  type Call,
+} from "../src/models/local/overview.ts";
 import { TOUR_STEPS } from "../src/tour/tourSteps.ts";
 
 import { appSource } from "./appSource.ts";
@@ -72,6 +86,12 @@ test("the page keeps the panel's features: switch, folders, rescan, the models' 
   assert.match(page, /confirmingRemove && \(/, "Remove waits for a yes");
 });
 
+test("a model whose refusals were removed carries a badge with the reason", () => {
+  assert.match(refusalsRemovedTitle('the file name says "abliterated"'), /the file name says "abliterated".*does not decide auto-mode permissions/);
+  const page = src("models/local/LocalOverview.tsx");
+  assert.match(page, /\{row\.refusals_removed && \(\s*<Badge tone="warn" title=\{refusalsRemovedTitle\(row\.refusals_removed\)\}>\s*refusals removed/);
+});
+
 test("rows and their state are keyed by path, so two repositories' models with one id stay apart", () => {
   const page = src("models/local/LocalOverview.tsx");
   for (const keyed of ["key={row.path}", "testing === row.path", "results[row.path]", "removing === row.path", "setRemoving(row.path)", "setTesting(row.path)"]) {
@@ -103,6 +123,42 @@ test("the dialog opened on its local tab with no model shows the Local models pa
   assert.match(dialog, /const overview = tab === "local" && selected === null;/);
   assert.match(dialog, /\{overview && \(\s*<LocalOverview/);
   assert.match(dialog, /if \(!config \|\| overview\) return;/, "the selection effect leaves the page alone");
+});
+
+// ---- The default offer and the runtime row ----------------------------------------------------
+
+const found = (id: string, more: object = {}) => ({ id, enabled: true, problem: null, loaded: false, placement: "gpu", ...more });
+const scanned = (more: object = {}) =>
+  ({ default_model: null, local_enabled: true, models: [found("broken", { problem: "unreadable" }), found("good")], ...more }) as unknown as Parameters<typeof defaultOffer>[0];
+
+test("a scan with no default set offers the found model that can run", () => {
+  assert.equal(defaultOffer(scanned(), false)?.id, "good");
+  assert.equal(defaultOffer(scanned({ default_model: "llamacpp:other" }), false), null);
+  assert.equal(defaultOffer(scanned({ local_enabled: false }), false), null);
+  assert.equal(defaultOffer(scanned({ models: [found("off", { enabled: false }), found("big", { placement: "none" })] }), false), null);
+});
+
+test("the default offer does not repeat after a decline", () => {
+  const kept = new Map<string, string>();
+  const store = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value) };
+  assert.equal(defaultOfferAnswered(store), false);
+  answerDefaultOffer(store);
+  assert.equal(defaultOfferAnswered(store), true);
+  assert.equal(defaultOffer(scanned(), defaultOfferAnswered(store)), null);
+});
+
+test("the Local models page shows the offer with Make default and Not now", () => {
+  const page = src("models/local/LocalOverview.tsx");
+  assert.match(page, /useState\(\(\) => defaultOfferAnswered\(localStorage\)\)/);
+  assert.match(page, /\{offered && \(\s*<Notice/);
+  assert.match(page, /use\(offered\);\s*answerOffer\(\);[\s\S]*?Make default/);
+  assert.match(page, /label="Not now" onClick=\{answerOffer\}/);
+});
+
+test("the runtime row names the reported build, not the pinned release", () => {
+  assert.equal(runtimeBuildName({ build: 13368, llama_cpp_ref: "b12180" } as Parameters<typeof runtimeBuildName>[0]), "b13368");
+  assert.equal(runtimeBuildName({ build: null }), "(build unknown)");
+  assert.match(src("models/local/RuntimeCard.tsx"), /llama\.cpp \$\{runtimeBuildName\(status\)\}/);
 });
 
 // ---- Every way in opens the dialog ------------------------------------------------------------
@@ -157,14 +213,14 @@ test("the tour points at the model buttons, and at no Local models panel", () =>
 // ---- Saved layouts drop the panel, one test per source ----------------------------------------
 
 const DEFAULTS = [
-  { id: "left", panels: ["projects", "sessions", "approvals"] },
+  { id: "left", panels: ["project-list", "approvals"] },
   { id: "main", panels: ["session"] },
   { id: "right", panels: ["agents", "review", "models", "telemetry"] },
 ];
 
 const OLD_SHAPE = {
   arrangement: [
-    { id: "left", panels: ["projects", "sessions"] },
+    { id: "left", panels: ["project-list"] },
     { id: "main", panels: ["session"] },
     { id: "right", panels: ["agents", "local-models", "models"] },
   ],
@@ -203,7 +259,7 @@ test("an imported preset that places the panel opens without it", () => {
   const result = parsePreset(text);
   assert.ok(result.ok, result.ok ? "" : result.error);
   if (!result.ok) return;
-  assert.deepEqual(result.preset.shape, { ...shapeWithoutRemoved(OLD_SHAPE), hidden: [...shapeWithoutRemoved(OLD_SHAPE).hidden, "files"] });
+  assert.deepEqual(result.preset.shape, { ...shapeWithoutRemoved(OLD_SHAPE), hidden: [...shapeWithoutRemoved(OLD_SHAPE).hidden, "files", "terminal"] });
   assert.ok(!namesRemoved(result.preset.shape));
   // Exported again, it no longer names the panel.
   assert.doesNotMatch(presetText(result.preset), /local-models/);
@@ -222,5 +278,5 @@ test("a repository's layout file that places the panel opens without it", async 
   if (result.kind !== "found") return;
   assert.ok(!namesRemoved(result.shape));
   assert.deepEqual(result.shape.arrangement?.[2].panels, ["agents", "models"]);
-  assert.deepEqual(result.shape.hidden, ["usage", "files"]);
+  assert.deepEqual(result.shape.hidden, ["usage", "files", "terminal"]);
 });

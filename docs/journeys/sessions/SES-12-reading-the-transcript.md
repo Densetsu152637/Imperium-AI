@@ -19,6 +19,8 @@ Steps
 | 9 | Assumptions and open questions | A turn that ends with them | Entries titled "Assumptions" and "Open questions" |
 | 10 | Subagent notices | A delegation | Entry with the task id, title and model; clicking opens the agent view (SES-10) |
 | 11 | Copy and branch | Hover or focus a message | Actions such as "Branch from here" appear (SES-08); text is selectable for comments (SES-02 step 9) |
+| 12 | Thinking that was ended | A local model thinks past its allowance (SET-06) | The reasoning row closes; a notice says how long the model thought, names the effort and its limit, suggests a higher effort first and `runtime.llamacpp.max_thinking_tokens` second, and says the call goes out once more with thinking off; the answer follows in the same turn |
+| 13 | The answer is being checked | A profile that reviews its work (Emperor) after a turn with edits | After the answer, one notice "checking the answer: ..." names the reviewer and the model; the turn stays running until the review ends, and Stop ends it (SES-06) |
 
 Success criteria
 
@@ -29,6 +31,7 @@ Edge and error branches
 | 1 | Model emits no reasoning | No row |
 | 2 | Very long reasoning | Scrolls inside the row, page still reachable |
 | 4 | Huge output | Cut with "Show more"; the full output is in the Context drawer's Outputs (SES-10) |
+| 4 | A `run_script` program | One card: the program, the calls it makes nested as rows while it runs, what it printed and a line of counts; open while it runs, closed after unless clicked, and the same after resuming the session |
 | 6 | Plan replaced mid-turn | Updates in place |
 | 8 | Offline during a turn | Banner (ONB-01) and the turn marked failed or paused on return |
 | any | Render Markdown off | Raw text in messages; tool bodies unchanged |
@@ -46,3 +49,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (surface-completeness pass).
+- 2026-12-22 65/3b: program card added to the edge branches; not yet walked.

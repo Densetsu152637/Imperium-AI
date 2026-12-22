@@ -2,7 +2,7 @@
 //! its controls for usage limits: how to wait when a provider says usage has run out, and a
 //! way to resume early.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -33,6 +33,12 @@ struct Tracker {
     hold: Option<SessionHold>,
     /// A message waits for the session to be given a model.
     needs_model: bool,
+    /// The error of the last failed turn when it says the session's model is unusable.
+    unusable: Option<String>,
+    /// Messages wait in the root's queue.
+    queued: bool,
+    /// A resume set a failed session working for its queued message, whose turn has not begun.
+    awaiting_turn: bool,
     /// Set by the daemon: the session is watching a pull request, or it merged.
     overlay: Option<(SessionStatus, String)>,
     shown: Option<(SessionStatus, Option<String>)>,
@@ -67,6 +73,7 @@ impl Tracker {
         }
         match (&base, &self.overlay) {
             (SessionStatus::Idle, Some((status, detail))) => (*status, Some(detail.clone())),
+            (SessionStatus::NeedsAttention, _) => (base, self.unusable.clone()),
             _ => (base, None),
         }
     }
@@ -84,6 +91,10 @@ pub(crate) struct Controls {
     /// Whether the user stopped the session: agents halt at their next safe point while set.
     /// Follows `work_stopped` and `work_resumed`, so a replayed journal restores it.
     stop: watch::Sender<bool>,
+    /// Whether the session's own task has ended: a stop still set then is never lifted.
+    over: watch::Sender<bool>,
+    /// Agents that wait for the resume of a stopped session that is over.
+    abandoned: watch::Sender<HashSet<String>>,
     /// The id of the queued message whose turn the root agent is running, while it runs.
     turn_message: Mutex<Option<String>>,
     /// Reports from the daemon for the root agent's next turn (see `Session::report`), already
@@ -100,6 +111,8 @@ impl Controls {
             wake: Notify::new(),
             run_now: RunNow::default(),
             stop: watch::Sender::new(false),
+            over: watch::Sender::new(false),
+            abandoned: watch::Sender::default(),
             turn_message: Mutex::new(None),
             reports: Mutex::new(Vec::new()),
         }
@@ -134,6 +147,39 @@ impl Controls {
         self.stop.subscribe()
     }
 
+    /// The session's own task has ended: nobody can resume the session any more.
+    pub(crate) fn set_over(&self) {
+        self.over.send_replace(true);
+    }
+
+    /// Follows the end of the session: `true` once its own task has ended.
+    pub(crate) fn over_signal(&self) -> watch::Receiver<bool> {
+        self.over.subscribe()
+    }
+
+    /// `agent` waits until the stopped session is resumed. When the session is over nobody can
+    /// resume it: the agent is then marked as abandoned, for its task to end
+    /// ([`Controls::abandoned`]), and this never returns.
+    pub(crate) async fn until_resumed(&self, agent: &str) {
+        let (mut stop, mut over) = (self.stop.subscribe(), self.over.subscribe());
+        let resumed = tokio::select! {
+            _ = stop.wait_for(|stopped| !*stopped) => true,
+            _ = over.wait_for(|over| *over) => false,
+        };
+        if resumed {
+            return;
+        }
+        self.abandoned
+            .send_if_modified(|agents| agents.insert(agent.to_string()));
+        std::future::pending::<()>().await;
+    }
+
+    /// Resolves once `agent` waits for a resume that cannot come any more.
+    pub(crate) async fn abandoned(&self, agent: &str) {
+        let mut agents = self.abandoned.subscribe();
+        let _ = agents.wait_for(|agents| agents.contains(agent)).await;
+    }
+
     /// Why background work is waiting for a quiet machine, if it is.
     pub(crate) fn hold(&self) -> Option<SessionHold> {
         lock(&self.tracker).hold.clone()
@@ -164,13 +210,27 @@ impl Controls {
         let mut tracker = lock(&self.tracker);
         let root = event.agent_id == imperium_protocol::session::ROOT_AGENT;
         match &event.event {
-            SessionEvent::TurnStarted { .. } if root => tracker.base = Some(SessionStatus::Working),
+            SessionEvent::TurnStarted { .. } if root => {
+                tracker.base = Some(SessionStatus::Working);
+                tracker.unusable = None;
+                tracker.awaiting_turn = false;
+            }
+            SessionEvent::MessageQueued { .. } if root => tracker.queued = true,
+            SessionEvent::QueueChanged { messages } if root => {
+                tracker.queued = !messages.is_empty();
+            }
             SessionEvent::TurnCompleted { .. } if root => {
                 tracker.base = Some(SessionStatus::Idle);
+                tracker.awaiting_turn = false;
                 tracker.clear_asking();
+                tracker.unusable = None;
             }
-            SessionEvent::TurnFailed { .. } if root => {
+            SessionEvent::TurnFailed { message } if root => {
                 tracker.base = Some(SessionStatus::NeedsAttention);
+                tracker.unusable = message
+                    .contains(imperium_api::UNUSABLE_MODEL_MARKER)
+                    .then(|| message.clone());
+                tracker.awaiting_turn = false;
                 tracker.clear_asking();
                 tracker.paused = false;
                 tracker.hold = None;
@@ -226,9 +286,24 @@ impl Controls {
             }
             SessionEvent::WorkResumed {} if root => {
                 tracker.stopped = false;
+                // An earlier failure is not news while a waiting message is about to run.
+                if tracker.queued && tracker.base == Some(SessionStatus::NeedsAttention) {
+                    tracker.base = Some(SessionStatus::Working);
+                    tracker.awaiting_turn = true;
+                }
                 self.stop.send_replace(false);
             }
             _ => {}
+        }
+        Self::changed(&mut tracker)
+    }
+
+    /// The message a resume was working towards is gone with no turn (a hook refused it).
+    pub(crate) fn turn_dropped(&self) -> Option<SessionEvent> {
+        let mut tracker = lock(&self.tracker);
+        if tracker.awaiting_turn && !tracker.queued {
+            tracker.awaiting_turn = false;
+            tracker.base = Some(SessionStatus::Idle);
         }
         Self::changed(&mut tracker)
     }
@@ -361,6 +436,28 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn a_wait_for_the_resume_ends_with_the_resume_or_gives_the_agent_up() {
+        let controls = Controls::new(policy("stop"));
+        controls.stop.send_replace(true);
+        let short = Duration::from_millis(50);
+        // Stopped, and the session still there: it waits.
+        let waits = tokio::time::timeout(short, controls.until_resumed("t1")).await;
+        assert!(waits.is_err());
+        controls.stop.send_replace(false);
+        controls.until_resumed("t1").await;
+
+        // Stopped, and over: only the agent that waits is given up.
+        controls.stop.send_replace(true);
+        controls.set_over();
+        tokio::select! {
+            () = controls.until_resumed("t1") => panic!("nobody resumed it"),
+            () = controls.abandoned("t1") => {}
+        }
+        let other = tokio::time::timeout(short, controls.abandoned("t2")).await;
+        assert!(other.is_err());
+    }
+
     #[test]
     fn policies_choose_when_to_retry() {
         let now = at(22, 41);
@@ -414,6 +511,8 @@ mod tests {
                 tool: "w".into(),
                 summary: "s".into(),
                 suggested_rule: None,
+                options: Vec::new(),
+                suggested_rules: Vec::new(),
                 user_only: None,
             },
         });
@@ -440,6 +539,7 @@ mod tests {
             usage: Default::default(),
             cost_usd: None,
             steps: 1,
+            no_file_changed: false,
         }));
         assert_eq!(controls.status().0, SessionStatus::Idle);
         let watching = controls.set_overlay(Some((SessionStatus::Watching, "o/r#7".into())));
@@ -463,6 +563,28 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_failed_on_an_unusable_model_says_so_in_the_status_detail() {
+        let controls = Controls::new(policy("stop"));
+        let root = |event| AgentEvent {
+            agent_id: "root".into(),
+            event,
+        };
+        let message = format!("`m` {}", imperium_api::UNUSABLE_MODEL_MARKER);
+        controls.observe(&root(SessionEvent::TurnFailed {
+            message: message.clone(),
+        }));
+        assert_eq!(
+            controls.status(),
+            (SessionStatus::NeedsAttention, Some(message))
+        );
+        controls.observe(&root(SessionEvent::TurnStarted {
+            text: "again".into(),
+            attachments: Vec::new(),
+        }));
+        assert_eq!(controls.status(), (SessionStatus::Working, None));
+    }
+
+    #[test]
     fn a_subagent_that_outlives_the_roots_turn_keeps_the_session_working() {
         let controls = Controls::new(policy("stop"));
         let by = |agent: &str, event| {
@@ -476,6 +598,7 @@ mod tests {
             usage: Default::default(),
             cost_usd: None,
             steps: 1,
+            no_file_changed: false,
         };
         let started = || SessionEvent::TurnStarted {
             text: "x".into(),
@@ -508,6 +631,8 @@ mod tests {
             tool: "write_file".into(),
             summary: String::new(),
             suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
             user_only: None,
         };
         assert_eq!(by("t2", asked), SessionStatus::NeedsAttention);
@@ -535,6 +660,8 @@ mod tests {
             tool: "memory_lesson".into(),
             summary: String::new(),
             suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
             user_only: Some(true),
         }));
         assert!(controls.is_asking());

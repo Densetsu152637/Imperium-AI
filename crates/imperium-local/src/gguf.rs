@@ -72,7 +72,8 @@ pub struct GgufInfo {
     pub load_problem: Option<String>,
 }
 
-/// The descriptive `general.*` fields of a GGUF header.
+/// The descriptive `general.*` fields of a GGUF header, and what is known of the model's
+/// repository on the Hub.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct About {
     /// `general.basename`, such as `Qwen3-Coder`.
@@ -87,6 +88,25 @@ pub struct About {
     pub tags: Vec<String>,
     /// `general.languages`.
     pub languages: Vec<String>,
+    /// Where the model says it comes from, as (key, value): its own and its base models'
+    /// repositories, addresses and names ([`names_a_source`]).
+    pub sources: Vec<(String, String)>,
+    /// Why the model's repository on the Hub reads as one whose refusals were removed. Not in the
+    /// header: whoever scans the folders adds it from what was recorded at the download.
+    pub hub_mark: Option<String>,
+}
+
+/// Whether a header key says where the model comes from: `general.repo_url`,
+/// `general.source.url`, `general.source.huggingface.repository`,
+/// `general.base_model.0.name` and the like.
+fn names_a_source(key: &str) -> bool {
+    key.strip_prefix("general.").is_some_and(|key| {
+        let field = key.rsplit('.').next().unwrap_or(key);
+        field == "url"
+            || field == "repository"
+            || field.ends_with("_url")
+            || (key.starts_with("base_model.") && field == "name")
+    })
 }
 
 impl GgufInfo {
@@ -119,6 +139,16 @@ impl GgufInfo {
         let bytes =
             (layers * kv_heads) as f64 * (key as f64 * key_bytes + value as f64 * value_bytes);
         Some(bytes.ceil() as u64)
+    }
+
+    /// The quantisation label for the file at `path`: the one its name shows when recognised
+    /// (Unsloth Dynamic files set `general.file_type` to their dominant base type, so a
+    /// `UD-Q3_K_XL` file would read as `Q3_K_M`), else [`GgufInfo::quantization`].
+    pub fn quantization_label(&self, path: &Path) -> Option<String> {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(label_in_name)
+            .or_else(|| self.quantization().map(str::to_string))
     }
 
     /// The quantisation's usual name, such as `Q4_K_M`.
@@ -160,6 +190,50 @@ impl GgufInfo {
             _ => return None,
         })
     }
+}
+
+/// The last quantisation name among a file name's `-` and `.` separated parts, upper-cased,
+/// with a leading `UD-` kept.
+fn label_in_name(name: &str) -> Option<String> {
+    let parts: Vec<String> = name
+        .split(['-', '.'])
+        .map(str::to_ascii_uppercase)
+        .collect();
+    let at = parts.iter().rposition(|part| is_quantization_name(part))?;
+    let dynamic = at > 0 && parts[at - 1] == "UD";
+    Some(if dynamic {
+        format!("UD-{}", parts[at])
+    } else {
+        parts[at].clone()
+    })
+}
+
+/// Whether an upper-cased part names a llama.cpp quantisation, such as `Q4_K_M` or `IQ4_XS`.
+fn is_quantization_name(part: &str) -> bool {
+    if matches!(part, "F16" | "BF16" | "F32" | "MXFP4" | "TQ1_0" | "TQ2_0") {
+        return true;
+    }
+    let Some(rest) = part.strip_prefix("IQ").or_else(|| part.strip_prefix('Q')) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    chars
+        .next()
+        .is_some_and(|digit| ('1'..='8').contains(&digit))
+        && matches!(
+            chars.as_str(),
+            "_0" | "_1"
+                | "_K"
+                | "_K_S"
+                | "_K_M"
+                | "_K_L"
+                | "_K_XL"
+                | "_XXS"
+                | "_XS"
+                | "_S"
+                | "_M"
+                | "_NL"
+        )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -237,6 +311,7 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
                     "tokenizer.chat_template" => {
                         info.template_reasons = Some(imperium_api::template_reasons(&text));
                     }
+                    source if names_a_source(source) => about.sources.push((key.clone(), text)),
                     _ => {}
                 }
             }
@@ -250,6 +325,11 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
         }
     }
     let arch = info.architecture.clone().unwrap_or_default();
+    // Some files key the trained context under another prefix than the architecture's name.
+    let other_context = numbers
+        .iter()
+        .find(|(key, _)| key.ends_with(".context_length"))
+        .map(|(key, number)| (key.clone(), *number));
     for (key, number) in numbers {
         let field = match key
             .strip_prefix(arch.as_str())
@@ -286,6 +366,12 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
             _ => continue,
         };
         *slot = Some(number);
+    }
+    if info.context_length.is_none()
+        && let Some((key, number)) = other_context
+    {
+        tracing::warn!("no context length under the architecture {arch:?}; using {key} = {number}");
+        info.context_length = Some(number);
     }
     read_tensors(reader, tensor_count, &mut info)?;
     Ok(info)
@@ -411,7 +497,7 @@ enum Value {
 }
 
 /// Most strings of an array kept as [`Value::Texts`]; longer arrays (the vocabulary) are skipped.
-const MAX_TEXTS: u64 = 64;
+const MAX_TEXTS: u64 = 1024;
 /// Most per-layer flags of a sliding-window pattern read.
 const MAX_PATTERN: u64 = 4096;
 
@@ -639,6 +725,43 @@ mod tests {
     use super::fixture::{V, header, llama};
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_context_length_under_an_unknown_architecture_key_is_used() {
+        let bytes = header(&[
+            ("general.architecture", V::Str("newarch")),
+            ("otherarch.context_length", V::U32(65_536)),
+        ]);
+        let info = read(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(info.context_length, Some(65_536));
+
+        let bytes = header(&[
+            ("general.architecture", V::Str("newarch")),
+            ("newarch.rope.scaling.original_context_length", V::U32(4096)),
+        ]);
+        let info = read(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(info.context_length, None, "unread stays unknown");
+    }
+
+    #[test]
+    fn the_file_name_label_wins_over_the_file_type() {
+        // `general.file_type` 12 is `Q3_K_M`, the dominant type of an Unsloth Dynamic file.
+        let info = GgufInfo {
+            file_type: Some(12),
+            ..GgufInfo::default()
+        };
+        let label = |name: &str| info.quantization_label(Path::new(name));
+        assert_eq!(
+            label("Qwen3-8B-UD-Q3_K_XL.gguf").as_deref(),
+            Some("UD-Q3_K_XL")
+        );
+        assert_eq!(
+            label("big-iq4_xs-00001-of-00002.gguf").as_deref(),
+            Some("IQ4_XS")
+        );
+        assert_eq!(label("plain.gguf").as_deref(), Some("Q3_K_M"));
+        assert_eq!(label("Qwen3-8B.gguf").as_deref(), Some("Q3_K_M"));
+    }
 
     #[test]
     fn reads_architecture_fields_and_skips_arrays() {

@@ -36,7 +36,7 @@ impl Agent {
         // whether a program is running).
         self.end_program();
         for (index, call) in calls.iter().enumerate() {
-            if index >= ahead_until {
+            if index >= ahead_until && !self.turn_declined() {
                 ahead_until = index + self.prefetch_reads(&calls[index..]).await;
             }
             // Stopped between two calls of the answer: the rest wait for the resume, and are
@@ -56,6 +56,10 @@ impl Agent {
         }
         // A safe point: every tool call has its result.
         self.checkpoint();
+        // The user's bare No ends the turn, whatever the loop guard would say of the round.
+        if self.turn_declined() {
+            return ControlFlow::Continue(());
+        }
         self.end_round(run, round_text)
     }
 
@@ -70,7 +74,24 @@ impl Agent {
         touched: &mut Vec<PathBuf>,
     ) {
         self.last_tool_ok.store(false, Ordering::SeqCst);
-        let output = self.run_tool(call).await;
+        *lock(&self.refused_by) = None;
+        let output = if self.turn_declined() {
+            let refused = DECLINED_BEFORE_RUNNING.to_owned();
+            self.tool_finished(
+                call,
+                &effective_call(call).function.name,
+                false,
+                refused,
+                None,
+            )
+        } else {
+            self.run_tool(call).await
+        };
+        // A call that worked is not refused, even if a call nested in it was.
+        let refused = matches!(
+            lock(&self.refused_by).take(),
+            Some(crate::ratio::CallOutcome::Denied(_))
+        ) && !self.last_tool_ok.load(Ordering::SeqCst);
         self.forget_prefetched(&call.id);
         let output =
             call_repair::with_close_names(&output, &effective_call(call).function.name, close)
@@ -97,11 +118,12 @@ impl Agent {
         let planned = Self::plan_set_by(call, &output);
         {
             let effective = effective_call(call);
-            guard.record_call(
-                &effective.function.name,
-                &effective.function.arguments,
-                &output,
-            );
+            let (name, arguments) = (&effective.function.name, &effective.function.arguments);
+            if refused {
+                guard.record_refused(name, arguments);
+            } else {
+                guard.record_call(name, arguments, &output);
+            }
         }
         self.messages.push(ChatMessage::Tool {
             tool_call_id: call.id.clone(),
@@ -138,8 +160,10 @@ impl Agent {
                 self.emit(SessionEvent::Notice {
                     message: format!("loop guard: {what}; the agent is told to change approach"),
                 });
-                let (content, spans) =
-                    join_parts(vec![(Category::User, crate::loop_guard::nudge_text(&what))]);
+                let (content, spans) = join_parts(vec![(
+                    Category::Notice,
+                    crate::loop_guard::nudge_text(&what),
+                )]);
                 self.spans.insert(self.messages.len(), spans);
                 self.messages.push(ChatMessage::User {
                     content,

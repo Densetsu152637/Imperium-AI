@@ -36,6 +36,17 @@ links only and would serve role files and nothing matched to tasks; this version
 load time if a pack still yields only role files. A pack pinned with `imperium pack` shows the
 change in `imperium pack diff`, including the items it stops offering, before you accept it.
 
+### Re-pinning the bundled Doctrine
+
+Fetch an Imperium-Doctrine checkout, then run `scripts/pin-doctrine.sh <checkout> [revision]` (default
+`origin/main`). It replaces `policy/imperium-doctrine` with the committed runtime files of that
+revision, records the commit in `PINNED` and stages the result. `cargo test` checks that every file the
+manifest names exists.
+
+`imperium pack list` shows the Doctrine version sessions use and the newest one installed, with a
+warning when they differ. A pack whose manifest names a missing file is skipped with a notice naming
+the manifest, the files and the pack version.
+
 ## Pack updates
 
 **Status:** implemented, as the `imperium pack` command. It needs no

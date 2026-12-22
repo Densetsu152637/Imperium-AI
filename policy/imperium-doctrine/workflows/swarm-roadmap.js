@@ -31,6 +31,8 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  *   tier        number     optional intensity 1-3 (default 2): tier 1 delivers 1 node in at most 3 agents; tier 3 gives each node 5 critic rounds
  *   only        [string]   optional node ids to restrict dispatch to (the whole table still decides readiness)
  *   stack       boolean    optional: start a dependent on its single converged input's branch (default false)
+ *   handoffOnly boolean    optional prepare each node for root to bind its PR workers
+ *   assignments { ... }    optional per-node root records with owners and completion
  *   noBuilds    boolean    optional: the machine is CPU-bound; nodes skip builds and rely on CI
  *   model       string     optional model for each node's implementer, fixer and documenter, passed to implement-node
  *                          (default "economy" there: an omitted model would inherit root's)
@@ -114,10 +116,14 @@ log(`tier ${TIER}: ${initial.length} ready node(s) across ${repos.length} repo(s
 // agent budget.
 const planAgents = a.nodes ? 0 : 1
 // The child workflow's registered name is unverified on a live host: `doctrine:implement-node` is tried first, then
-// the bare name on any error (logged). `implementNode` (a name or { scriptPath }) overrides both.
+// the bare name only on a name-resolution error (logged). `implementNode` (a name or { scriptPath }) overrides both.
 const runNode = async (n, from) => {
+  const assignment = a.assignments?.[n.id]
   const input = {
     id: n.id, brief: n.brief, acceptance: n.acceptance, base: from,
+    ...(a.handoffOnly ? { handoffOnly: true } : {}),
+    ...(assignment?.owners ? { owners: assignment.owners } : {}),
+    ...(assignment?.completion ? { completion: assignment.completion } : {}),
     branch: `node/${n.id.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
     ...(a.repoKeys?.[n.repo] ? { repoKey: a.repoKeys[n.repo] } : {}),
     ...(a.repos?.[n.repo] ? { repo: a.repos[n.repo] } : n.root ? { repo: n.root } : {}),
@@ -127,6 +133,7 @@ const runNode = async (n, from) => {
   }
   if (a.implementNode) return workflow(a.implementNode, input)
   try { return await workflow('doctrine:implement-node', input) } catch (e) {
+    if (!/^(?:unknown workflow\b|workflow not found\b|workflow .+ is not registered$)/i.test(e?.message || '')) throw e
     log(`workflow('doctrine:implement-node') failed (${e?.message || e}); trying 'implement-node'`)
     return workflow('implement-node', input)
   }
@@ -153,7 +160,11 @@ for (;;) {
   if (!running.size) break
   const { id, r, e } = await Promise.race([...running.values()].map((x) => x.p))
   running.delete(id)
-  if (r && r.status === 'converged') { state[id] = 'converged'; branches[id] = r.branch; delivered.push(r) } else {
+  if (r?.handoff && r.status !== 'converged') {
+    state[id] = r.status
+    delivered.push(r)
+    log(`${id}: PR work remains with root; its dependents stay blocked`)
+  } else if (r && r.status === 'converged') { state[id] = 'converged'; branches[id] = r.branch; delivered.push(r) } else {
     state[id] = 'failed'
     failed.push(id)
     if (r) delivered.push(r)

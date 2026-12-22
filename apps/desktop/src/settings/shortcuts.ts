@@ -13,11 +13,12 @@ export type ShortcutId =
   | "session.next"
   | "session.previous"
   | "panel.projects.toggle"
-  | "panel.sessions.toggle"
   | "panel.review.toggle"
   | "panel.models.toggle"
   | "panel.usage.toggle"
   | "panel.files.toggle"
+  | "panel.terminal.toggle"
+  | "terminal.leave"
   | "panel.approvals.focus"
   | "panel.agents.toggle"
   | "panel.telemetry.toggle"
@@ -32,8 +33,7 @@ export type ShortcutId =
  * shortcut shows it and moves focus to the first request waiting.
  */
 export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
-  projects: "panel.projects.toggle",
-  sessions: "panel.sessions.toggle",
+  "project-list": "panel.projects.toggle",
   approvals: "panel.approvals.focus",
   agents: "panel.agents.toggle",
   review: "panel.review.toggle",
@@ -45,6 +45,7 @@ export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
   preview: "panel.preview.toggle",
   browser: "panel.browser.toggle",
   files: "panel.files.toggle",
+  terminal: "panel.terminal.toggle",
 };
 
 export type ShortcutAction = {
@@ -61,12 +62,13 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "session.stop", label: "Stop or resume session", description: "Stop the running session, or resume a stopped one.", default: "Mod+." },
   { id: "session.next", label: "Next session", description: "Switch to the next open session in the list (archived ones are skipped).", default: "Mod+PageDown" },
   { id: "session.previous", label: "Previous session", description: "Switch to the previous open session in the list.", default: "Mod+PageUp" },
-  { id: "panel.projects.toggle", label: "Environments panel", description: "Show or hide the Environments panel.", default: "Mod+Shift+E" },
-  { id: "panel.sessions.toggle", label: "Sessions panel", description: "Show or hide the Sessions panel.", default: "Mod+Shift+S" },
+  { id: "panel.projects.toggle", label: "Projects panel", description: "Show or hide the Projects panel.", default: "Mod+Shift+E" },
   { id: "panel.review.toggle", label: "Review panel", description: "Show or hide the Review panel.", default: "Mod+Shift+D" },
   { id: "panel.models.toggle", label: "Models panel", description: "Show or hide the Models panel.", default: "Mod+Shift+M" },
   { id: "panel.usage.toggle", label: "Usage panel", description: "Show or hide the Usage panel.", default: "Mod+Shift+U" },
   { id: "panel.files.toggle", label: "Toggle files", description: "Show or hide the Files panel.", default: "Mod+Shift+F" },
+  { id: "panel.terminal.toggle", label: "Toggle terminal", description: "Show or hide the Terminal panel.", default: "Mod+`" },
+  { id: "terminal.leave", label: "Leave terminal", description: "In a terminal, move the keyboard to the next panel; every other key goes to the shell.", default: "F6" },
   { id: "panel.approvals.focus", label: "Approvals", description: "Go to the first approval waiting for your answer, showing the Approvals panel.", default: "Mod+Shift+A" },
   { id: "panel.agents.toggle", label: "Agents panel", description: "Show or hide the Agents panel (G for aGents).", default: "Mod+Shift+G" },
   { id: "panel.telemetry.toggle", label: "Telemetry panel", description: "Show or hide the Telemetry panel (L for teLemetry).", default: "Mod+Shift+L" },
@@ -247,6 +249,65 @@ export function findConflict(
   }
   return null;
 }
+
+/**
+ * The push-to-talk key as saved: "off", or a chord that writes Mod as "Ctrl" ("Ctrl+Space"), the
+ * spelling older versions saved.
+ */
+export type PttKey = string;
+
+export const DEFAULT_PTT_KEY: PttKey = "Ctrl+Space";
+
+/** The saved push-to-talk key as a registry chord; null when it is off or does not parse. */
+export const pttChord = (key: PttKey): string | null =>
+  key === "off" ? null : normalizeChord(key.replace(/^Ctrl\+/, "Mod+"));
+
+/** A saved push-to-talk key made safe to use: one that is not "off" or a bindable chord is the default. */
+export function savedPttKey(saved: unknown): PttKey {
+  if (saved === "off") return saved;
+  const chord = typeof saved === "string" ? pttChord(saved) : null;
+  return chord && chordProblem(chord) === null ? (saved as string) : DEFAULT_PTT_KEY;
+}
+
+export type PttChoice = { readonly ok: true; readonly value: PttKey } | { readonly ok: false; readonly error: string };
+
+/**
+ * Whether a chord may become the push-to-talk key: the value to save, or why not, with what
+ * already uses it named. A shortcut's default is refused too, even while that shortcut is
+ * rebound, so its Reset can never put two uses on one key.
+ */
+export function choosePttKey(
+  overrides: ShortcutOverrides | undefined,
+  chord: string,
+  show: (chord: string) => string = (text) => formatChord(text, false),
+): PttChoice {
+  const refuse = (error: string): PttChoice => ({ ok: false, error });
+  const parsed = parseChord(chord);
+  if (!parsed) return refuse("That is not a key combination.");
+  const wanted = chordText(parsed);
+  // Every Enter combination but Shift+Enter (a new line) sends or steers.
+  if (parsed.key === "Enter") return refuse(`${show(wanted)} is already used by sending a message.`);
+  const problem = chordProblem(wanted);
+  if (problem) return refuse(problem);
+  const holder = allBindings(overrides).find((binding) => normalizeChord(binding.chord) === wanted)?.action;
+  if (holder) return refuse(`${show(wanted)} is already used by the ${holder.label} shortcut.`);
+  const owner = SHORTCUT_ACTIONS.find((action) => normalizeChord(action.default) === wanted);
+  if (owner) return refuse(`${show(wanted)} is the default of the ${owner.label} shortcut, so it stays with it.`);
+  if (RESERVED_CHORDS.some((fixed) => normalizeChord(fixed) === wanted)) {
+    return refuse(`${show(wanted)} is already used by text editing.`);
+  }
+  return { ok: true, value: wanted.replace(/^Mod\+/, "Ctrl+") };
+}
+
+/** A keyboard event as push-to-talk reads it: the space bar is "Space" whatever character it types. */
+export const pttEvent = (event: KeyLike & { code?: string }): KeyLike => ({
+  key: event.code === "Space" ? "Space" : event.key,
+  ctrlKey: event.ctrlKey,
+  metaKey: event.metaKey,
+  altKey: event.altKey,
+  shiftKey: event.shiftKey,
+  getModifierState: (name) => event.getModifierState?.(name) === true,
+});
 
 /** Every pair of actions that share a binding under these overrides (empty when consistent). */
 export function conflictsIn(overrides: ShortcutOverrides | undefined): [ShortcutId, ShortcutId][] {

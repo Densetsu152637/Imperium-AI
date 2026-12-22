@@ -81,7 +81,7 @@ test("a mod switches once per press, and the unsent message stays with its sessi
   await expect(mod.getByText("answers true false")).toBeVisible();
   await expect(messageBox(page)).toHaveValue("");
 
-  await panel(page, "Sessions").getByRole("button", { name: /Fix the parser/ }).first().click();
+  await panel(page, "Projects").getByRole("button", { name: /Fix the parser/ }).first().click();
   await expect(messageBox(page)).toHaveValue("half-written");
 });
 

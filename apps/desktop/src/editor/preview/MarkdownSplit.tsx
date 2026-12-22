@@ -8,14 +8,19 @@
 // other stops at its end, and a slow engine such as WebKit delivers those scrolls well after
 // `ECHO_MS`; taking one for the user's scroll moved the preview off the heading an anchor had just
 // shown and took the link tooltip with it). The user's own wheel, key, touch or press on a side
-// ends that side's quiet at once, so a real scroll is followed straight away.
+// ends that side's quiet at once, so a real scroll is followed straight away. *Present* (its button,
+// or F5) shows the file as slides (editor/slides/); leaving puts the keyboard in the source at the
+// line of the slide left.
 
 import { EditorView } from "@codemirror/view";
-import { Eye } from "lucide-react";
-import { useEffect, useRef, type ReactNode } from "react";
+import { Eye, Presentation } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Notice } from "@imperium/ui";
+import { isCapturing } from "../../settings/shortcuts.ts";
 import { formatBytes } from "../../files/content.ts";
+import { MODAL_SELECTOR } from "../../tour/tourSteps.ts";
+import { SlideShow } from "../slides/SlideShow.tsx";
 import { PREVIEW_MAX_BYTES } from "./paths.ts";
 import { Preview, type PreviewActions, type PreviewFile } from "./Preview.tsx";
 
@@ -121,6 +126,38 @@ function useScrollSync(source: React.RefObject<HTMLDivElement | null>, preview: 
   }, [source, preview, shown]);
 }
 
+/** Puts the keyboard in the source's text. */
+function focusSource(host: HTMLElement | null): void {
+  const dom = host?.querySelector<HTMLElement>(".cm-editor");
+  if (dom) EditorView.findFromDOM(dom)?.focus();
+}
+
+/**
+ * F5 starts the show while the file's toolbar is on screen and no dialog is over it; the page is
+ * never reloaded by it then.
+ */
+function usePresentKey(toolbar: React.RefObject<HTMLDivElement | null>, start: (() => void) | null) {
+  const run = useRef(start);
+  run.current = start;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "F5" || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      if (event.defaultPrevented || isCapturing()) return;
+      const bar = toolbar.current;
+      if (!bar || bar.getClientRects().length === 0) return;
+      const modals = document.querySelectorAll(MODAL_SELECTOR);
+      const top = modals[modals.length - 1];
+      // Over the show itself the key does nothing; a sheet holding the file does not stop it.
+      if (top?.classList.contains("slide-show")) return event.preventDefault();
+      if (!run.current || (top && !top.contains(bar))) return;
+      event.preventDefault();
+      run.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toolbar]);
+}
+
 export function MarkdownSplit({
   size,
   text,
@@ -148,12 +185,35 @@ export function MarkdownSplit({
   const showing = shown && !tooLarge;
   useScrollSync(source, preview, showing);
 
+  // The file being presented: another one opened in the panel ends the show.
+  const [presenting, setPresenting] = useState<string | null>(null);
+  const key = `${file.root}:${file.path}`;
+  const present = tooLarge ? null : () => setPresenting(key);
+  const toolbar = useRef<HTMLDivElement>(null);
+  usePresentKey(toolbar, present);
+  // In the show a click on a block moves nothing, and a link to a file leaves the show for it.
+  const showActions = useMemo<PreviewActions>(
+    () => ({
+      ...actions,
+      onLine: () => undefined,
+      openFile: (root, path) => {
+        setPresenting(null);
+        actions.openFile(root, path);
+      },
+    }),
+    [actions],
+  );
+
   return (
     <>
-      <div className="md-toolbar">
+      <div ref={toolbar} className="md-toolbar">
         <button type="button" className="ghost small md-toggle" aria-pressed={showing} disabled={tooLarge} onClick={onToggle}>
           <Eye aria-hidden="true" />
           Preview
+        </button>
+        <button type="button" className="ghost small md-toggle" disabled={tooLarge} aria-keyshortcuts="F5" onClick={() => present?.()}>
+          <Presentation aria-hidden="true" />
+          Present
         </button>
         {tooLarge && <span className="muted">Preview is off for files over {formatBytes(PREVIEW_MAX_BYTES)}.</span>}
       </div>
@@ -164,6 +224,20 @@ export function MarkdownSplit({
         </div>
         {showing && <Preview text={text} name={name} file={file} actions={actions} scroller={preview} />}
       </div>
+      {!tooLarge && presenting === key && (
+        <SlideShow
+          text={text}
+          name={name}
+          file={file}
+          actions={showActions}
+          onClose={(line) => {
+            setPresenting(null);
+            // The source's cursor goes to that line, marked and brought into view.
+            actions.onLine(line);
+            focusSource(source.current);
+          }}
+        />
+      )}
     </>
   );
 }

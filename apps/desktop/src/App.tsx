@@ -17,7 +17,7 @@ import { MainWindow } from "./app/view/MainWindow";
 /** The app's root component: the main window, or one detached panel's window. */
 export function App() {
   const app = useAppModel();
-  const { state, panels, placement, approvalsWaiting } = app;
+  const { state, panels, placement, approvalsListed } = app;
   const { detachedId, layout, fold } = state;
   if (detachedId !== null) return <DetachedWindow app={app} id={detachedId} />;
 
@@ -26,7 +26,7 @@ export function App() {
     placement,
     fold,
     isDetached: (id) => Boolean(layout.detached[id]),
-    approvalsWaiting,
+    approvalsListed,
     editingLayout: state.overlays.editingLayout,
   });
   // A sheet whose columns came back (the window widened) or went (its panel was closed) is forgotten, not reopened later.

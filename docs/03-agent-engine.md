@@ -480,9 +480,23 @@ may use: 21 tools and 14,375 bytes of tool JSON for a headless root, a floor of 
 prompt tokens on each call of a small local model. With `harness.tool_loading` on, an agent is
 offered a small **fixed** list instead (5,328 bytes in the same run) and reaches every other
 tool on demand. The setting is `auto`, `on` or `off` in `[harness]`
-([10](10-configuration.md)); `auto` is on for an agent whose own model runs on this machine and
-follows the model at turn boundaries. It is `off` by default until it is measured. With it off nothing changes: the tools sent are byte-identical to before and dispatch is
-exactly as it was.
+([10](10-configuration.md)). `auto`, the default, is on for an agent whose own model runs on this
+machine with a **small context**: at most 65,536 tokens, or a window nobody knows. It is decided
+once for each model the agent has, and follows a model switch at the turn boundary. A setting of
+`on` or `off` wins on every window. With it off nothing changes: the tools sent are byte-identical
+to before and dispatch is exactly as it was.
+
+**The threshold.** In a measured session with the usual integrations the full list took 10,684
+tokens, the system prompt 3,033 and loaded workflow references 9,978: 23,695 tokens before any
+work. A [compaction](#switching-models-and-compaction) aims at 60% of the budget, which is 51% of
+the window. At 43,008 tokens that is 21,933, so nothing is left; at 65,536 it is 33,423, which
+leaves about 9,700 tokens for the task, the summary and the recent messages. Up to that size the
+full list is therefore loaded on demand; above it, the list is offered whole.
+
+**What the agent sees** below the threshold: its file and command tools with full schemas, then
+`tool_search`, whose description names the built-in tools that are not listed, and `call_tool`;
+and one sentence in the system prompt that says how the two are used. Above it, or with `off`,
+it sees every tool and no such sentence.
 
 **The list.** The core tools in their usual order, then `tool_search`, then `call_tool`. The core
 is `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep` and `run_command`, and the
@@ -589,8 +603,8 @@ loader did; see [harness variants](#harness-variants) and the output keys under
 
 ## Programs (code mode)
 
-**Implemented behind `harness.code_mode` (off by default; the tool, driver and dispatch; not yet
-in the settings list, the forks, reviews or the desktop's program card).** A small local model
+**Implemented behind `harness.code_mode` (off by default; the tool, driver, dispatch,
+the setting and the desktop's program card; not yet the forks or reviews).** A small local model
 computes in its head and aggregates by reading rows. With code mode on, the agent is offered one
 more tool, `run_script(code)`, whose argument is a short Python program. Inside the program every
 tool the agent may use is a Python function: call it with keyword arguments named as in its
@@ -1120,7 +1134,7 @@ event. The counting starts again, and a second detection in the same turn ends i
 `agents.loop_window` calls that did not repeat came in between (then the next is a first
 detection again; only calls not seen lately count toward that, so a cycle that goes on after the warning is stopped): `turn_failed`
 with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
-attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Evaluation runs do not use the guard. The protocol has
+attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Calls the permission system refuses (denied or unanswered among them) are not progress, however they differ. `agents.loop_repeat_limit` of them in a row, with no allowed call between, are nudged; a second run ends the turn as blocked on approval. Evaluation runs do not use the guard. The protocol has
 no new field or value.
 
 ## Context management
@@ -1157,6 +1171,7 @@ manifest, instruction files, and memories in restored conversations by their wra
 | `summary` | A [compacted](#switching-models-and-compaction) conversation's summary of its older turns |
 | `manifest`, `memories` | Workflow context (the manifest and instruction files) and recalled memories, from user-message preambles; the [harness](#harness-aids-for-small-models)'s state and ambiguity-hint blocks count under `memories` |
 | `user`, `assistant`, `tool_results` | The conversation |
+| `notices` | What the app tells the agent in a user message: a finished background command, a file the user changed, the loop guard, the status of stopped subagents |
 | `overhead` | Chat template and formatting: roles, call ids, separators, template markup |
 
 Empty categories are left out. Counting uses the best method available, named in `method`:
@@ -1209,8 +1224,9 @@ turn. The desktop shows it in the session's *Context and outputs* section
   stops further attempts for that turn, and a failed one is a notice (not tried again until the
   conversation has grown) while the turn continues with the conversation as it is. A
   compaction aims at 80% of the trigger at most, so the next call does not trigger it again,
-  and none is tried when the system prompt, tools, and carried context alone take 80% of the
-  trigger (summarising could not get under it); the agent then gives one notice saying so, once
+  and none is tried when what never gives way (the system prompt, the tools, the current task and
+  the paths) alone takes 80% of the trigger (summarising could not get under it, and would leave no
+  room for a useful summary); the agent then gives one notice saying so, once
   for the agent's lifetime (not once per turn), and stays quiet afterwards. The session's `auto_compact` flag stays what it was: also fit
   the root conversation at the start of each turn (environment agents).
 - **Clearing stale tool results first (implemented):** when a compaction is due
@@ -1233,18 +1249,79 @@ turn. The desktop shows it in the session's *Context and outputs* section
   `harness.clear_stale_results` (default `true`: it changes nothing below the compaction
   threshold, and a conversation of one long turn has nothing old enough to clear); turn it off
   to always summarise. A restored conversation keeps the stubs.
+- **What gives way, in order (implemented):** a compaction never lets go of the user's task. Text
+  leaves in this order, and only as far as the room asks for:
+  1. old results of repeatable tools (the stubs above);
+  2. loaded reference text: what `context_load` returned, then loaded skills, then instruction
+     files met while exploring, then the context manifest, the oldest of a kind first and always a
+     whole item;
+  3. older messages, which the summary stands in for;
+  4. the summary's own length, down to a useful one: 256 tokens, or 2% of the budget on a window
+     where that is less (never under 32).
+
+  | Share | Size |
+  | --- | --- |
+  | Never gives way | The system prompt, the tools, the plan (its open steps), the current task and the files' paths |
+  | Current task | The user's requests word for word, up to 4,096 tokens and an eighth of the budget; past that a request keeps its start and end, with a mark that says how many characters are missing |
+  | Files read and changed | Paths only, changed ones first, newest first, up to 512 tokens and a thirty-second of the budget; the block says how many are not listed |
+  | Loaded reference text | At most half of the room that is left, or what the required references need when that is more (less a useful summary) |
+  | Summary | A third of the rest, at most 2,048 tokens |
+  | Recent messages | What remains |
+
+  The room is counted to 60% of the budget (and 80% of the trigger). When what never gives way
+  leaves less than an eighth of the budget there, it is counted to 80% of the budget or trigger
+  instead. If not even a useful summary fits the budget, the compaction is refused with the
+  reason: mid-turn as a notice (old tool results are then trimmed, and the turn fails rather than
+  sending what does not fit), at a turn's start as that turn's failure.
+
+  The task is what the user asked for, and later words win. What the user added while the agent
+  worked (`<steering>`) gets its room first, at least half of the limit. Then come the latest
+  message, less up to a third held for the ones before it, and the message before it, since a
+  follow-up rarely replaces the task it refers to. Older messages follow whole while there is
+  room. The requests stand in a `<current-task>` block, the paths in a `<working-files>` block,
+  both inside `<conversation-summary>` after the model's text, so a later compaction reads them
+  back unchanged. The model's own text cannot open either block (the tags are broken in it). A
+  request that is among the kept messages is not repeated. Paths come from `read_file`,
+  `write_file` and `edit_file` calls that worked, not from commands or programs.
+
+  Who wrote a part decides what it is: only parts recorded as the user's count as a request, and
+  only the summary part of the first message is read for the blocks. Notices from the app
+  (finished commands, the loop guard, the status of stopped subagents) are parts of their own.
+  After a restart the conversation has its text alone; the tags the app leads a message with are
+  then all there is to go by. So every such part has a tag of its own (the references a Ratio
+  turn carries are in `<loaded-references>`), text from files, memories and subagents cannot
+  close one, and attached files end where the app closed the last of them. Of a message the app
+  rewrote for a small model, only the original is the user's.
+
+  Each reference of a `context_load` result gives way on its own, and the ones the workflow
+  requires are kept before every other, in the manifest's order. What was left out is named in
+  the kept-context block with the tool that loads it again (`- context_load: pack:file.md`), and
+  a notice says how many were left out. `load_skill` then gives a left-out skill's text again. A
+  reference that was left out no longer counts as loaded, on any size of context: a required one
+  holds the next write or command until it is loaded again ([workflow
+  gate](18-workflow-contract.md)). The recent messages leave room for that, and no compaction
+  runs between the load and the next model call while the conversation is within its budget.
+  When a compaction had to leave the reloaded reference out twice in a row, the turn ends and
+  says that the rules do not fit this context.
+
+  **In a Ratio turn** the stored conversation is never compacted, because the program's marks and
+  rollbacks count its messages (`context.safe_point` answers `compacted: false`). Instead, a
+  `model.chat` whose conversation does not fit the model's window sends a summary of the older
+  messages in their place, with the user's requests, the file paths and the app's notices, as far as
+  size limits allow; older requests may be dropped, long ones shortened. The summary is a model call of the same model, counts against the same budgets, and is
+  reused until the window is full again. A request that cannot be made to fit is sent as it is,
+  and the model's own error ends the call. Loaded rules can be left out too; they still count as loaded and hold no write or command. Between turns the same compaction applies to a
+  Ratio session on a model switch, on `compact` and with `auto_compact`.
 - **What compaction never touches:** the system prompt (the policy index and role instructions,
   project instruction files such as `AGENTS.md`, eager skills, memory and web rules) is always
   kept as it was. Workflow context loaded during the conversation is carried over verbatim
-  too, next to the summary, in a `<context-manifest kept="true">` block (recognised again after a restart): the latest
+  too while there is room for it (the order above), next to the summary, in a `<context-manifest kept="true">` block (recognised again after a restart): the latest
   context manifest, what `context_load` returned (each result once; one that holds an earlier
   one replaces it) (workflow companions), and what `load_skill`
   returned (skill instructions; a skill therefore stays loaded; journals written before this carried nothing over, and
   replay still drops their skills at such a compaction). Everything else is up for
   summarising: messages, tool calls and results, subagent reports, attachments. Text inside a carried item that looks like the block's own
-  delimiters is backslash-escaped, so no item can end the block or split itself. The carried
-  context counts against the budget, so a conversation whose kept context alone is too large is
-  refused like one whose system prompt is.
+  delimiters is backslash-escaped, so no item can end the block or split itself.
 - Large tool outputs never fill the conversation: one past a sixteenth of the agent's window is
   saved to a file and the model keeps a preview and the path ([large tool
   results](#large-tool-results)); one that would fill the root's window is an artefact
@@ -1275,7 +1352,8 @@ fail to start without one.
 ## Switching models and compaction
 
 Compaction never summarises instruction files an agent met while exploring: they are workflow
-context, carried over verbatim after the summary, inside the same kept-context block as the
+context, carried over verbatim after the summary while there is [room for
+them](#context-management), inside the same kept-context block as the
 loaded workflow references and skills (once per file, also across repeated compactions and
 restarts; see [what compaction never touches](#context-management) and the
 [workflow contract](18-workflow-contract.md#instruction-files-met-while-exploring)).
@@ -1316,8 +1394,8 @@ in the model folders (`-32004` otherwise, or when no local runtime is set up).
 - **Compaction:** otherwise older messages are replaced by a summary, still before the turn's
   message is added. The system prompt is
   always kept; the most recent messages are kept verbatim, as many as fit in 60% of the budget
-  (so the conversation can go on) after the system prompt, tools, and room for the summary (a
-  third of what is left, 32 to 2,048 tokens). The kept part starts at a user turn when one
+  (so the conversation can go on) after the system prompt, the tools, the current task and room
+  for the summary ([the order and the shares](#context-management)). The kept part starts at a user turn when one
   fits, else at an assistant message within the last turn; it never starts at a tool result,
   so every kept tool call keeps its result. The model **switched from** writes the summary,
   since it has been reading the conversation and its window holds it (switching several times
@@ -1333,8 +1411,8 @@ in the model folders (`-32004` otherwise, or when no local runtime is set up).
   summary, see [mid-turn compaction](#context-management)): a summary too long is shortened, and if the kept messages are still too
   many, fewer are kept and the summary rewritten, up to six attempts.
 - **Failure at the first turn:** when the model cannot be reached or loaded (no runtime, the
-  server missing, not enough memory), when the system prompt and tools alone (plus a minimal
-  summary) exceed the budget, when compaction cannot get under it, or when no model could
+  server missing, not enough memory), when the system prompt, the tools and the current task alone
+  (plus a useful summary) exceed the budget, when compaction cannot get under it, or when no model could
   write the summary, the turn fails (`turn_started`, then `turn_failed` naming the model and
   the reason) without the message reaching any model and with the conversation untouched. The
   session stays on the selected model and usable: sending again retries, and picking another
@@ -1483,7 +1561,10 @@ outside the session's folders or one a permission rule guards is reported and no
   out and save the slot. `hold_while_stopped` in the engine is the single place where an
   explicit slot release from the local runtime will be wired in, and `ensure_resident` is
   where the restore goes. State is kept: a subagent's conversation is saved at each safe
-  point, and the root's after its turn.
+  point, and the root's after its turn. A turn run by a Ratio profile is cancelled instead, with its
+  parallel branches and its subagents that run a profile, and is not continued on resume. A turn that
+  waits for a local model's slot leaves the queue.
+- **Archiving or deleting a session** ends everything that waits for it: a scheduled run and an auto-fix wake fail with the reason, a question to a knowledge agent is cancelled, and open approval cards are taken back. A foreground command is ended as well, also in a remote runtime. Stopping a session gives up a tool call that came over the MCP bridge, and ends its foreground command in the same way. A background command that starts just after a stop is ended at once.
 - **Queue:** queued messages do not start while the session is stopped, and messages sent
   meanwhile (to an idle root too) join the queue. Steering a stopped session takes effect on
   resume.
@@ -1495,11 +1576,20 @@ outside the session's folders or one a permission rule guards is reported and no
   ends a usage-limit wait. Stopping a stopped session, or resuming a running one, changes
   nothing.
 - **Restarts:** the stop is journalled, so a resumed session starts stopped and does not
-  resume on its own; its queue waits for `resume`. As with any restart, a turn the restart
-  cut off is reported failed, and subagents that were working are marked interrupted
+  resume on its own; its queue waits for `resume`. Resuming continues the turn that was running
+  when the session was stopped, also after the daemon restarts. A turn stopped while a call waited
+  for approval goes on too: the request does not outlive the restart, the model is told that the
+  call did not finish, and a call it makes again is asked again. If the turn could not be kept (for
+  example a tool was still running when the daemon stopped, or the turn ran under a limit that holds
+  for that turn only), the session says so and you send the
+  message again. A turn a restart cut off without a stop is reported failed, and subagents that were
+  working are marked interrupted
   ([agent state](#agent-state)). If every handle to a stopped session is dropped mid-turn,
   that turn is abandoned rather than left waiting forever.
-- **Archiving:** a stopped session is not idle-done. It is never archived when its pull
+- **Archiving:** archiving or ending a session with work in progress stops it first and takes back a
+  pending permission request, with its card in the approval queue; an unattended run that waited for
+  the session ends as failed. Unarchived, the session is ready for work; the cut-off turn is reported
+  as failed. A stopped session is not idle-done. It is never archived when its pull
   request closes, and the inactivity check archives it only after
   `sessions.auto_archive_after_days`, like an idle one (still not with queued messages).
 
@@ -1733,7 +1823,15 @@ harness), and is pinned when chosen:
   uncapped before anything is sent (once per call). Without a cap of its own it is sent with the
   reservation, and a reply the reservation cuts is `max_tokens` with a notice. A call that fails
   with a full context before any delta is sent once more on an uncapped lease; after deltas the
-  program gets the failure and nothing is resent, so a program never sees a delta twice. Token
+  program gets the failure and nothing is resent, so a program never sees a delta twice.
+  The model's card gives its reply limit (`max_output_tokens`) as `max_output`, so Ratio asks for
+  that much when a program sets no cap, and calls made side by side fit the pool together. What
+  that limit cuts, and no cap of the program's, is made good (`ratio/resend.rs`): thinking that
+  used up its room is sent again [with thinking
+  off](04-models-and-routing.md#thinking-allowance-of-local-models), an answer in plain text goes
+  on in up to three more calls of the same size (a reply with a schema does not), and a tool call
+  cut in its arguments is made once more with the whole context. The first harness agent's call
+  after the main conversation's answer is announced: "checking the answer". Token
   counts of a local model are the native loop's estimate, as no tokenizer is asked without a
   slot. The slot is pinned on chat and raw requests (`id_slot`). The saved slots of the pool
   holders are dropped when the session ends (a subagent can be resumed until then).
@@ -1769,6 +1867,10 @@ harness), and is pinned when chosen:
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).
   `imperium harness list | check | test` call them. None installs, edits or deletes a package.
   They, and the prompt preview, pass no project, so a `project:` harness reports "not trusted" there.
+- **Replaying a turn.** `harnesses.replay` (0.124) runs a recorded harness turn of a session again
+  from its tape: `imperium harness replay <session> <turn>`. No model is called and no tool runs. A
+  session keeps the tapes of its 20 newest harness turns. A turn recorded by another Ratio version,
+  or by a package that has changed since, is refused.
 - **`--print-prompt --harness`** prints, without calling a model, the main conversation's system
   prompt as the entry sees it (the engine's assembled prompt followed by the entry's
   `system_append`, or its `system` for a `std` or `user` package), the offered tools, and under
@@ -1967,10 +2069,13 @@ model's own call id.
   (`RatioHost::stop_session`), but nothing calls it yet: `session.control stop` does not reach
   a harness's calls. A cancelled or timed-out dispatch keeps the results already appended.
 - **Session facts.** `session.info` answers the session id, its folders, the model, the turn's
-  index and `agents.max_steps` (0, no cap, reaches a harness as the largest count, 4294967295, so `model.loop(max_steps: ...)` and a `steps >= max_steps` test never stop it at step 0), and `session.plan` the agent's latest plan. Ratio gives a host
+  index, the session's permission mode at that time within the frame's own limit (`meta.permissions().mode` is the frame's limit alone, `full` when the program set none) and `agents.max_steps` (0, no cap, reaches a harness as the largest count, 4294967295, so `model.loop(max_steps: ...)` and a `steps >= max_steps` test never stop it at step 0), and `session.plan` the agent's latest plan. Ratio gives a host
   no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
   names as text, `effort` is none, and `context.pending` reports nothing pending (steering that
   arrives while the model writes its last reply joins at the next turn's first safe point).
+  `model.resolve` says what a model of the session is (its id, window, whether it reasons and whether
+  it runs on this machine) without loading it, with `location` as text and no tier.
+- **A plain No.** After a plain No to the main agent's own request (not a subagent's or bridged call), no other call of that turn starts, even one the session's mode would run without asking. Parallel calls a Ratio profile still has queued are dropped, and a running `run_script` program ends at its next call. A No with a comment lets the turn go on.
 - **Not yet.** The typed tool built-ins (`tools.read_file`, `tools.run_command` and the rest)
   answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
   by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it
@@ -2103,7 +2208,11 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
 | `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused when your own config sets `ratio.enabled = false` (on by default; an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--mode <chat\|code>` | State the run's mode: `chat` is the native loop (no `--harness`), `code` runs the harness `--harness` names, else your code harness. Without it a run is a Home run, in chat, unless `--harness` is given; the result's `harness` reports which ran ([session modes](#session-modes-chat-and-code-implemented)). |
-| `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
+| `--ratio-tape <file>`, `--ratio-tape-mode record\|full\|replay\|lenient` | Record the harness's turn to a tape file (default), or replay it (the modes `full` and `lenient` are below): a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
+| `--ratio-tape-mode full`, `--ratio-tape-mode lenient` | `full` records a digest of every output too, which a replay checks. `lenient` makes an effect live where its request differs from the tape's, and lists its key in `ratio.tape.diverged`; once a conversation differs from the tape's, every later `model.chat` on it is live. |
+| `--subagent-harness <profile\|package\|file>`, `--force-subagent-harness` | The harness every subagent of the run starts with (`native` for the native loop). A harness that `spawn_agent` or an agent file names still wins, unless forced. A profile that also sets a model, tools or instructions is refused: name its package. |
+| `--flag ratio.steps\|heap_mb\|call_depth=<n>` | Lowers a limit of `ratio.limits` for the run; a higher value is refused. |
+| `--flag ratio.trust=allow\|ask\|deny` | Makes `ratio.trust` stricter for the run, or relaxes `ask` to `allow` for a package of your own. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
 | `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`), except commands (see [no host processes](#headless-runs-start-no-process-on-the-host)), and warns on stderr; `auto` is refused (it asks a classifier model). |
@@ -2116,6 +2225,19 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--local` | The root model runs on this machine, so the harness aids set to `auto` count as on. |
 | `--timeout-s`, `--journal <file>` | A wall-clock limit (default 1800), enforced by the daemon too (the session stops at the deadline and is deleted 30 seconds later, even if the command is gone), and a file the session's events are written to, one JSON object per line. The session itself is not kept: it is deleted when the run ends, or when the connection that made it closes. |
 | `--print-prompt` | Print the resolved system prompt (with `{workspace}` where the working folder goes) and tool schemas as JSON and stop. No model is called: the daemon builds the session as for a run (`session.prompt_preview`) and answers it with a stand-in model, so the output is what a run would first send. With `tool_loading` on it also prints `deferred_tools` (the tools outside the list, with the full schemas `tool_search` returns, after the variant's edits) and `tool_loading` (`mode`, `core`, `deferred`). |
+
+With `--subagent-replay`, a replayed turn takes its subagents' reports from the recordings before the
+tape. The result's `ratio` object has `metrics`, `scores`, `labels`, `expectations`, `trust_sites`,
+`authored` and `tape` (`mode`, `entries`, `replayed`, `diverged`, `redacted`). A value labelled secret
+is shown as `[secret: <digest>]`.
+
+`--permission-mode full` and `accept_edits`, `--harness`, `--agent` and `--plugin-dir` need your own
+terminal on this machine, or an SSH session from another machine (Windows, and Linux with
+systemd-logind; not macOS). They are refused to a process an agent started, in the app's Terminal
+pane, and in an SSH session from the machine to itself. On Windows an administrator's SSH session
+runs elevated; a daemon that does not run elevated cannot read its environment, so it refuses these
+options there. A run without them starts from any of these places. See
+[who may start one over SSH](05-tools-and-isolation.md#headless-runs-over-ssh).
 
 The root agent has the engine's own tools, plus `web_search` and `web_fetch`: the schemas and
 citation rules are the real ones, search returns an error ("turned off in headless evals"), and

@@ -1,6 +1,6 @@
-/* The sidebar: environment and session rows, session search, groups, archived sessions and project icons. */
+/* The sidebar: project (environment) and session rows, session search, groups, archived sessions and project icons. */
 
-/* Lists: rows that tint on hover; the current one sits on the accent wash. Every navigation row is
+/* Lists: rows that tint on hover; the current one carries the accent wash, a bar and its weight. Every navigation row is
    --row-h tall at every density, with its leading mark (a project tile or a status dot) in one
    --nav-lead column, so session rows line up with environment rows. */
 .list {
@@ -40,10 +40,28 @@
   background: var(--surface-active);
 }
 
+/* The selected row: the accent wash, a 2 px accent bar and medium weight, never colour alone
+   (docs/22, Colour and tokens). Under the pointer, on press and with keyboard focus the selected
+   layers replace the wash; a state layer is never stacked on it. */
 .list button.selected,
-.list button.selected:hover:not(:disabled) {
-  background: var(--accent-soft);
+.list button.selected:hover:not(:disabled),
+.list button.selected:active:not(:disabled) {
   border-color: transparent;
+  box-shadow: inset 2px 0 0 var(--accent-strong);
+  font-weight: var(--fw-medium);
+}
+
+.list button.selected {
+  background: var(--accent-soft);
+}
+
+.list button.selected:hover:not(:disabled),
+.list button.selected:focus-visible {
+  background: var(--selected-hover);
+}
+
+.list button.selected:active:not(:disabled) {
+  background: var(--selected-press);
 }
 
 .list .name {
@@ -101,7 +119,7 @@
   min-width: 0;
 }
 
-/* Environment and session rows: a leading mark, the title, a pin mark, and (sessions) how long ago. */
+/* Project and session rows: a leading mark, the title, a pin mark, and (sessions) how long ago. */
 .list button.nav-row-main {
   flex-direction: row;
   align-items: center;
@@ -143,7 +161,7 @@
 .session-rename {
   flex: 1;
   min-width: 0;
-  margin: 0;
+  margin: 0 calc(var(--control-h-sm) + var(--sp-2)) 0 0;
   font-size: var(--fs-md);
 }
 
@@ -155,8 +173,9 @@
   transform: rotate(35deg);
 }
 
-/* The "more" menu: hidden until the row is hovered or holds focus (always shown on touch screens),
-   and it takes the place of the time or the pin mark while it shows. */
+/* The "more" menu, a row's one ⋯ button: it rests at --opacity-rest, so it can be found without
+   hovering, and is full when its row is hovered or holds focus and while its menu is open. Under a
+   coarse pointer it is always full (docs/22, Layout and density). */
 .list button.row-menu-button {
   width: var(--control-h-sm);
   height: var(--control-h-sm);
@@ -165,15 +184,25 @@
   flex-direction: row;
   justify-content: center;
   color: var(--text-muted);
-  opacity: 0;
+  opacity: var(--opacity-rest);
   transition: opacity var(--dur-fast) var(--ease-standard);
 }
 
+/* On a navigation row it lies over the row's right end, where the row keeps a place for it: the
+   time, the pin mark and the count sit beside it, never under it. */
 .list .nav-row .row-menu-button {
   position: absolute;
   inset-block: 0;
   right: var(--sp-1);
   margin-block: auto;
+}
+
+.list button.session-row-main {
+  padding-right: calc(var(--control-h-sm) + var(--sp-2));
+}
+
+.list .project-row:has(.row-menu-button) > .session-group-count {
+  margin-right: calc(var(--control-h-sm) + var(--sp-1));
 }
 
 .list .row:hover .row-menu-button,
@@ -186,23 +215,16 @@
   color: var(--text);
 }
 
-.list .row:hover .session-ago,
-.list .row:focus-within .session-ago,
-.list .row:has(.row-menu-button.open) .session-ago,
-.environments .row:hover .pin-mark,
-.environments .row:focus-within .pin-mark,
-.environments .row:has(.row-menu-button.open) .pin-mark {
-  visibility: hidden;
-}
-
-@media (hover: none) {
+@media (pointer: coarse) {
   .list button.row-menu-button {
     opacity: 1;
   }
+}
 
-  .list .session-row .session-ago {
-    display: none;
-  }
+/* A row's tooltip says one thing to a line: a project's folders, a session's place, model and worktrees. */
+.tooltip-line {
+  display: block;
+  overflow-wrap: anywhere;
 }
 
 /* Session search: a box above the sessions; its results replace the list while a query is entered. */
@@ -291,19 +313,40 @@
   padding: 0 calc(1 * var(--px));
 }
 
-/* Sessions: a sort control, then the sessions, under headings when grouped. */
-.sessions-toolbar {
-  display: flex;
+/* Projects: each environment's row (a disclosure, then the environment) over its sessions, indented
+   under it. */
+.list button.project-toggle {
+  flex: none;
+  flex-direction: row;
   align-items: center;
-  gap: var(--sp-2);
+  justify-content: center;
+  width: var(--control-h-sm);
+  height: var(--row-h);
+  padding: 0;
+  color: var(--text-muted);
 }
 
-.sessions-toolbar .sessions-scope {
-  flex: 1;
-  min-width: 0;
+.project-toggle .lucide {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.project-row > .session-group-count {
+  flex: none;
+  padding-inline: var(--sp-1);
+  font-size: var(--fs-xs);
+}
+
+.list.project-sessions {
+  margin-top: calc(2 * var(--px));
+  padding-left: var(--control-h-sm);
+}
+
+.project-empty {
   margin: 0;
-  padding-bottom: 0;
-  border-bottom: none;
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) calc(var(--control-h-sm) + var(--sp-2));
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
 }
 
 button.select.sessions-sort {
@@ -312,10 +355,6 @@ button.select.sessions-sort {
   width: auto;
   font-size: var(--fs-sm);
   border-color: var(--border);
-}
-
-.session-group + .session-group {
-  margin-top: var(--sp-2);
 }
 
 .session-group-label {
@@ -354,10 +393,6 @@ button.select.sessions-sort {
 
 .sessions > :has(+ .archived-sessions) {
   margin-bottom: var(--sp-2);
-}
-
-.sessions > .session-group + .archived-sessions {
-  margin-top: auto;
 }
 
 .archived-sessions > summary {
@@ -402,46 +437,6 @@ button.select.sessions-sort {
   color: var(--text-muted);
 }
 
-/* Sessions list: global, or one environment's with a way back */
-.sessions-scope {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-1) var(--sp-2);
-  margin: 0 0 var(--sp-2);
-  padding-bottom: var(--sp-2);
-  border-bottom: 1px solid var(--border);
-}
-
-.sessions-scope .back {
-  height: var(--control-h-sm);
-  padding: 0 var(--sp-2);
-  font-size: var(--fs-sm);
-  background: transparent;
-  box-shadow: none;
-  color: var(--text-muted);
-}
-
-.sessions-scope .back:hover:not(:disabled) {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.scope-name {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-2);
-  min-width: 0;
-  font-size: var(--fs-md);
-  font-weight: var(--fw-semibold);
-}
-
-.scope-name > span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .list .row-meta {
   display: flex;
   align-items: center;
@@ -453,9 +448,11 @@ button.select.sessions-sort {
   flex: none;
 }
 
-/* Narrow panels: session rows drop the project/model line, the limits stack. */
+/* Narrow panels: session rows drop the project/model line, the limits stack. A session's row
+   gives the time's place to its title; the time stays in the row's tooltip (SessionRow.tsx). */
 @container (max-width: 16rem) {
-  .list .row-meta .detail {
+  .list .row-meta .detail,
+  .session-row-main > .session-ago {
     display: none;
   }
 }

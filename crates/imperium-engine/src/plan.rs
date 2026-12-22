@@ -143,7 +143,8 @@ pub(crate) fn block(plan: &Plan) -> Option<String> {
     }
     Some(format!(
         "{PLAN_OPEN}\n{INTRO}\n{}\n{PLAN_CLOSE}",
-        json(&plan)
+        // Still the same JSON, but no text in it can close the block.
+        json(&plan).replace("</", "\\u003c/")
     ))
 }
 
@@ -421,8 +422,8 @@ pub(crate) fn reattach(
         return;
     };
     if let ChatMessage::User { content, .. } = &mut messages[index] {
-        *content = with_plan_block(content.as_str(), &wanted);
-        spans.remove(&index);
+        let new = with_plan_block(content.as_str(), &wanted);
+        crate::breakdown::put_block(content, new, spans, index);
     }
 }
 

@@ -33,6 +33,7 @@ use crate::commands::session::SessionCommand;
 use crate::commands::workflow::WorkflowCommand;
 use crate::commands::workspaces::WorkspacesCommand;
 use crate::plugins;
+use crate::search::SearchCommand;
 
 /// The release tag and short commit this build came from, as `--version` prints them
 /// (`0.2.281-experimental (223a0d02)`; `0.2.0-dev (<commit or unknown>)` for a local build).
@@ -222,6 +223,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: RuntimeCommand,
     },
+    /// Web search on this computer: SearXNG, run by Imperium.
+    Search {
+        #[command(subcommand)]
+        command: SearchCommand,
+    },
     /// Serve the Claude harness: an MCP server on standard input and output that lets an
     /// external agent such as Claude Code start sessions, follow them and answer their
     /// permission requests through this daemon. Register it in `.mcp.json`. With `--tools` it
@@ -266,8 +272,9 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: AgentsCommand,
     },
-    /// Ratio harnesses: list the packages and profiles a session can run, check one, or run
-    /// its tests. Read-only: packages are files under your configuration's harnesses folder.
+    /// Ratio harnesses: list the packages and profiles a session can run, check one, run its
+    /// tests, or replay a session's recorded turn. Read-only: packages are files under your
+    /// configuration's harnesses folder.
     Harness {
         #[command(subcommand)]
         command: HarnessCommand,

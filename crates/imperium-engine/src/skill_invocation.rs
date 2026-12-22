@@ -300,6 +300,13 @@ impl SkillLimits {
     }
 
     /// The turn of `agent` ended: every tool is available again.
+    /// Whether a skill limits `agent`'s tools now.
+    pub(crate) fn is_limited(&self, agent: &str) -> bool {
+        lock(&self.active)
+            .get(agent)
+            .is_some_and(|limits| !limits.is_empty())
+    }
+
     pub(crate) fn end_turn(&self, agent: &str) {
         lock(&self.active).remove(agent);
     }

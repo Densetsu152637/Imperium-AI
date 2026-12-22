@@ -31,6 +31,7 @@ import type {
   HandshakeResult,
   HarnessInfo,
   LocalModelListResult,
+  LocalSearchStatusResult,
   ModelRow,
   PermissionsResult,
   PetListResult,
@@ -39,9 +40,12 @@ import type {
   SessionCreateParams,
   SessionCreateResult,
   PermissionDecision,
+  PermissionOption,
   PermissionRule,
   QueuedMessage,
   SessionEvent,
+  SessionMoveParams,
+  SessionMoveResult,
   SessionQueueParams,
   SessionRespondParams,
   SessionSendParams,
@@ -157,6 +161,8 @@ export class FakeDaemon {
   models: ModelRow[] = [];
   /** The daemon settings `config.describe` lists; none until a test adds some. */
   config: ConfigEntry[] = [];
+  /** What `session.move` says each project (by id, or `unsorted`) allows that a session could not do before. */
+  moveWidens: Record<string, string[]> = {};
   /** Every method the app called, in order. */
   readonly calls: { method: string; params: unknown }[] = [];
   private readonly handlers = new Map<string, Handler>();
@@ -390,6 +396,24 @@ export class FakeDaemon {
       };
     });
     this.on("session.skills", () => ({ skills: [] }));
+    // Local search: another provider is chosen and nothing is installed, so its card offers nothing.
+    this.on(
+      "local_search.status",
+      (): LocalSearchStatusResult => ({
+        state: "not_installed",
+        selected: false,
+        commit: null,
+        previous: null,
+        pinned: "0".repeat(40),
+        update_available: false,
+        offer: null,
+        job: null,
+        engines: [],
+        problem: null,
+        licence: "AGPL-3.0",
+        source: "https://github.com/searxng/searxng",
+      }),
+    );
     this.on("config.describe", (): ConfigDescribeResult => ({ entries: this.config, user_file: "/config/imperium.toml" }));
     this.on("session.subscribe", (): SessionSubscribeResult => ({ history: [] }));
     this.on("mods.list", (): ModListResult => ({ mods: [], problems: [] }));
@@ -401,6 +425,24 @@ export class FakeDaemon {
         status: [],
       }),
     );
+    // A move to another project: `moveWidens` says what each project allows more, which the caller
+    // has to accept first; then the session is listed there and announced.
+    this.on("session.move", (params): SessionMoveResult => {
+      const { session_id, environment_id, accepted } = params as SessionMoveParams;
+      const target = this.environments.find((env) => env.id === environment_id);
+      if (this.sessions.find((session) => session.session_id === session_id)?.status === "working") {
+        throw new RpcFailure(INVALID_PARAMS, "This session cannot be moved: a turn is running: wait for it to end, then move it.");
+      }
+      const widens = this.moveWidens[environment_id ?? "unsorted"] ?? [];
+      if (widens.some((line) => !accepted.includes(line))) return { moved: false, widens };
+      this.sessions = this.sessions.map((session) =>
+        session.session_id === session_id
+          ? { ...session, environment_id: environment_id ?? "unsorted", folders: target?.folders ?? session.folders, project_dir: target?.folders[0] ?? session.project_dir }
+          : session,
+      );
+      this.notify("session.updated", this.sessions.find((session) => session.session_id === session_id));
+      return { moved: true, widens };
+    });
     this.on("environments.list", (): EnvironmentListResult => ({ environments: this.environments, git: [] }));
     // A new environment: listed and announced (`environments.changed`). The window that makes one
     // also asks for the pets and the global permissions.
@@ -501,6 +543,8 @@ export class FakeDaemon {
         processes: [],
         local_models: [],
         endpoints: [],
+        units: [],
+        watchdog_events: [],
       }),
     );
     this.on("system.resources_subscribe", () => null);
@@ -579,7 +623,7 @@ export class LiveSession {
       this.decisions.set(request_id, decision);
       const call = this.asking.get(request_id);
       if (call) {
-        const ok = decision !== "deny";
+        const ok = typeof decision === "object" ? "allow_always" in decision : decision !== "deny";
         this.event({ type: "tool_finished", call_id: call, ok, output: ok ? "done" : "denied by the user" });
       }
       return null;
@@ -614,12 +658,15 @@ export class LiveSession {
     this.event({ type: "tool_finished", call_id: callId, ok: true, output, tool });
   }
 
-  /** A tool call that waits for the user's permission; `rule` is what "always allow" would add. */
-  ask(requestId: number, tool: string, summary: string, rule?: PermissionRule): void {
+  /**
+   * A tool call that waits for the user's permission, with the answers in `offer`; without one, as a
+   * daemon that predates them asks.
+   */
+  ask(requestId: number, tool: string, summary: string, offer?: { options: PermissionOption[]; suggested_rules?: PermissionRule[] }): void {
     const callId = `ask-${requestId}`;
     this.asking.set(requestId, callId);
     this.event({ type: "tool_started", call_id: callId, tool, summary, arguments: "{}" });
-    this.event({ type: "permission_requested", request_id: requestId, tool, summary, ...(rule ? { suggested_rule: rule } : {}) });
+    this.event({ type: "permission_requested", request_id: requestId, tool, summary, ...offer });
   }
 
   /** The agent delegates a task to a subagent, which starts working. */

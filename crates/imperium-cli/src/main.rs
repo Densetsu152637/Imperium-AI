@@ -35,6 +35,7 @@ mod resources;
 mod rpc;
 mod sandbox;
 mod schedule;
+mod search;
 mod server;
 mod session;
 mod settings;
@@ -100,6 +101,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Secret { command } => commands::secret::run(command),
         Command::Models { command } => commands::models::run(command),
         Command::Runtime { command } => commands::runtime::run(command),
+        Command::Search { command } => search::run(command),
         Command::Run(args) => commands::direct::run_eval(args),
         Command::Resources { watch } => resources::show(watch),
         Command::McpServe {

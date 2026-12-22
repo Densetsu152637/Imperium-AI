@@ -73,6 +73,9 @@ pub struct Entry {
     pub created: String,
     pub source: String,
     pub body: String,
+    /// `private: true` in the entry's file, which only the user writes: its text is a secret
+    /// source for Ratio harnesses, and it is never put into a prompt unasked.
+    pub private: bool,
     pub path: PathBuf,
 }
 
@@ -80,13 +83,14 @@ impl Entry {
     /// The entry as its file holds it.
     fn to_markdown(&self) -> String {
         format!(
-            "---\nname: {}\ndescription: {}\ntype: {}\nscope: {}\ncreated: {}\nsource: {}\n---\n\n{}\n",
+            "---\nname: {}\ndescription: {}\ntype: {}\nscope: {}\ncreated: {}\nsource: {}\n{}---\n\n{}\n",
             self.name,
             self.description.replace('\n', " "),
             self.kind,
             self.scope.as_str(),
             self.created,
             self.source,
+            if self.private { "private: true\n" } else { "" },
             self.body.trim()
         )
     }
@@ -194,7 +198,7 @@ impl Store {
     }
 
     /// Saves an entry, replacing one of the same name in the same scope, and rewrites the
-    /// scope's `INDEX.md`.
+    /// scope's `INDEX.md`. An entry the user marked private stays private.
     pub fn save(&self, new: NewEntry) -> Result<Entry, MemoryError> {
         validate(&new)?;
         let dir = self
@@ -202,7 +206,9 @@ impl Store {
             .ok_or(MemoryError::NoScope(new.scope.as_str()))?;
         std::fs::create_dir_all(dir).map_err(|error| io(dir, error))?;
         let path = dir.join(format!("{}.md", new.name));
-        let created = read_entry(&path, new.scope).map_or_else(today, |old| old.created);
+        let old = read_entry(&path, new.scope);
+        let private = old.as_ref().is_some_and(|old| old.private);
+        let created = old.map_or_else(today, |old| old.created);
         let entry = Entry {
             name: new.name,
             description: new.description.trim().to_string(),
@@ -211,6 +217,7 @@ impl Store {
             created,
             source: new.source,
             body: new.body,
+            private,
             path: path.clone(),
         };
         std::fs::write(&path, entry.to_markdown()).map_err(|error| io(&path, error))?;
@@ -299,10 +306,10 @@ impl Store {
         Ok(Some(target))
     }
 
-    /// The index lines agents always see, cut at `max_chars`.
+    /// The index lines agents always see, cut at `max_chars`. Private entries are left out.
     pub fn index(&self, max_chars: usize) -> String {
         let mut text = String::new();
-        for entry in self.list() {
+        for entry in self.list().into_iter().filter(|entry| !entry.private) {
             let line = format!(
                 "- {} ({}, {}): {}\n",
                 entry.name,
@@ -382,8 +389,18 @@ fn read_entry(path: &Path, scope: Scope) -> Option<Entry> {
         created: fields.get("created").cloned().unwrap_or_default(),
         source: fields.get("source").cloned().unwrap_or_default(),
         body: body.trim().to_string(),
+        private: fields.get("private").is_some_and(|v| is_private(v)),
         path: path.to_path_buf(),
     })
+}
+
+/// Whether a `private` field says so: anything but a plain no does, so a misspelt mark keeps the
+/// entry private.
+fn is_private(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "false" | "no"
+    )
 }
 
 fn validate(new: &NewEntry) -> Result<(), MemoryError> {
@@ -409,40 +426,10 @@ fn validate(new: &NewEntry) -> Result<(), MemoryError> {
     Ok(())
 }
 
-/// A reason the text looks like it holds a credential, if it does.
+/// A reason the text looks like it holds a credential, if it does: any finding of
+/// [`imperium_api::secrets`], certain or not.
 pub fn looks_secret(text: &str) -> Option<&'static str> {
-    const PREFIXES: [(&str, &str); 8] = [
-        ("-----BEGIN", "a private key"),
-        ("sk-", "an API key"),
-        ("ghp_", "a GitHub token"),
-        ("github_pat_", "a GitHub token"),
-        ("xox", "a Slack token"),
-        ("AKIA", "an AWS key"),
-        ("AIza", "a Google API key"),
-        ("hf_", "a Hugging Face token"),
-    ];
-    for word in text.split(|c: char| c.is_whitespace() || "\"'`=:,;()[]{}<>".contains(c)) {
-        for (prefix, reason) in PREFIXES {
-            if word.starts_with(prefix) && word.len() >= prefix.len() + 16 {
-                return Some(reason);
-            }
-        }
-        if word.starts_with("-----BEGIN") {
-            return Some("a private key");
-        }
-        // Long unbroken runs of key-like characters with both letters and digits.
-        let keyish = word.len() >= 32
-            && word.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+' || b == b'/'
-            })
-            && word.bytes().any(|b| b.is_ascii_digit())
-            && word.bytes().any(|b| b.is_ascii_alphabetic())
-            && !word.contains('/');
-        if keyish {
-            return Some("a long token-like string");
-        }
-    }
-    None
+    imperium_api::secrets::any(text)
 }
 
 /// A stable folder name for a project: FNV-1a of its canonical path, in hex.
@@ -539,6 +526,31 @@ mod tests {
             .unwrap_err();
         store.edit("absent", "a", "b", "s").unwrap_err();
         assert_eq!(store.get("tools").unwrap().body, "Use bun.\nUse vitest.");
+    }
+
+    #[test]
+    fn a_private_entry_stays_private_and_out_of_the_index() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path());
+        let saved = store
+            .save(entry("pin", Scope::Global, "The door", "It is 0000."))
+            .unwrap();
+        assert!(!saved.private);
+        let text = std::fs::read_to_string(&saved.path).unwrap();
+        std::fs::write(
+            &saved.path,
+            text.replacen("---\n", "---\nprivate: true\n", 1),
+        )
+        .unwrap();
+        assert!(store.get("pin").unwrap().private);
+        assert!(!store.index(1000).contains("pin"));
+        // Neither an edit nor a replacement by an agent takes the mark off.
+        assert!(store.edit("pin", "0000", "1111", "s").unwrap().private);
+        assert!(store.get("pin").unwrap().private);
+        store
+            .save(entry("pin", Scope::Global, "The door", "It is 2222."))
+            .unwrap();
+        assert!(store.get("pin").unwrap().private);
     }
 
     #[test]
@@ -654,14 +666,27 @@ mod tests {
             "key",
             Scope::Global,
             "the key",
-            "token is sk-abcdefghijklmnopqrstuvwx",
+            &["token is sk-", "abcdefghijklmnopqrstuvwx"].concat(),
         ));
         assert!(matches!(key, Err(MemoryError::LooksSecret(_))));
         assert_eq!(
             looks_secret("see docs/backlog.md and https://example.com/a/b"),
             None
         );
-        assert!(looks_secret("ghp_0123456789abcdefghijABCDEFGHIJ").is_some());
+        assert!(looks_secret(&["ghp_", "0123456789abcdefghijABCDEFGHIJ"].concat()).is_some());
+        let jwt = [
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl",
+        ]
+        .concat();
+        let url = ["postgres://admin:", "hunter2", "@db.internal/app"].concat();
+        for (case, body) in [jwt, url].iter().enumerate() {
+            let saved = store.save(entry("key", Scope::Global, "the key", body));
+            assert!(
+                matches!(saved, Err(MemoryError::LooksSecret(_))),
+                "case {case}"
+            );
+        }
     }
 
     #[test]

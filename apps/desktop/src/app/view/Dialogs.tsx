@@ -1,5 +1,5 @@
-// The dialogs over the workspace: merging a branch, the tour and its tips, deleting a session,
-// the model picker, browser and configuration, and an environment's window.
+// The dialogs over the workspace: merging a branch, the tour and its tips, moving or deleting a
+// session, the model picker, browser and configuration, and an environment's window.
 
 import { sessionTitle } from "@imperium/client";
 
@@ -10,7 +10,10 @@ import { ModelBrowser } from "../../models/browser/ModelBrowser";
 import { ModelConfigDialog } from "../../models/ModelConfigDialog";
 import { CloudModelPicker } from "../../panels/CloudModelPicker";
 import { DeleteSessionDialog } from "../../panels/DeleteSessionDialog";
+import { MoveSessionDialog } from "../../panels/MoveSessionDialog";
+import { projectOf, sortEnvironments } from "../../panels/NavigationPanels";
 import { MergeDialog } from "../../sessions/MergeDialog";
+import { focusRow, moveTargets } from "../../sessions/moveSession";
 import { FirstUseTips } from "../../tour/FirstUseTips";
 import { Tour } from "../../tour/Tour";
 import type { AppModel } from "../useAppModel";
@@ -18,7 +21,31 @@ import type { AppModel } from "../useAppModel";
 /** What the dialogs take of the window. */
 export type DialogsProps = { app: Pick<AppModel, "state" | "link" | "workspace" | "actions" | "tour" | "approvalsWaiting"> };
 
-/** The merge dialog, the tour and its tips, and the delete confirmation. */
+/** Asks where a session goes, while a move is asked for and the session still exists. */
+function MoveDialog({ app }: DialogsProps) {
+  const { store, envs, overlays, setProjectOpen } = app.state;
+  const { moving, setMoving } = overlays;
+  const session = moving && store.sessions[moving.sessionId];
+  if (!moving || !session) return null;
+  const { sessionId, to } = moving;
+  return (
+    <MoveSessionDialog
+      key={sessionId}
+      title={sessionTitle(session)}
+      targets={moveTargets(sortEnvironments(envs.environments), projectOf(session, envs.environments))}
+      initial={to}
+      onMove={async (project, accepted) => {
+        const result = await app.actions.moveToProject(sessionId, project, accepted);
+        if (result.moved) setProjectOpen(project, true);
+        return result;
+      }}
+      onGone={() => focusRow(sessionId)}
+      onClose={() => setMoving(null)}
+    />
+  );
+}
+
+/** The merge dialog, the tour and its tips, and the move and delete confirmations. */
 export function SessionDialogs({ app }: DialogsProps) {
   const { state, actions, approvalsWaiting } = app;
   const { isDetached, client } = state;
@@ -43,6 +70,7 @@ export function SessionDialogs({ app }: DialogsProps) {
       {/* Tips point at features in use, so none shows over a window whose daemon is away (F-13). */}
       {!touring && !isDetached && client && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
       {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
+      <MoveDialog app={app} />
       {deleting && sessions[deleting] && (
         <DeleteSessionDialog
           key={deleting}

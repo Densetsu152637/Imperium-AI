@@ -710,6 +710,9 @@ fn a_failed_github_read_says_the_elevated_run_ignores_proxies() {
     let why = PromoteError::describe_exit(PromoteError::Release("x".into()).exit_code().into());
     assert!(why.contains("api.github.com"), "{why}");
     assert!(why.contains("ignores proxies"), "{why}");
+    // The elevated run reports only an exit code, so this names a refusal and when to retry.
+    assert!(why.contains("refuses requests"), "{why}");
+    assert!(why.contains("try again in an hour"), "{why}");
 }
 
 static ELEVATED: AtomicUsize = AtomicUsize::new(0);

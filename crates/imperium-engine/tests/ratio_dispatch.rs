@@ -21,10 +21,14 @@ use imperium_api::{
     PermissionMode, PermissionRule, RuleAction, ToolCheck, ToolContext, ToolFuture, ToolGroup,
     ToolProvider, ToolSpec,
 };
+use imperium_engine::bridge::{BridgeWait, SUMMARY_PREFIX};
 use imperium_engine::ratio::{
     Harness, HarnessTurn, HarnessWatch, Keys, MemoryJournal, Program, compile,
 };
-use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
+use imperium_engine::{
+    CatalogModel, ChangeScan, FileChange, ResolvedModel, Session, SessionConfig, SessionOptions,
+    TurnCheckpoints,
+};
 use imperium_models::Endpoint;
 use imperium_policy::permissions::{Permissions, SharedRules};
 use imperium_protocol::session::{AgentEvent, PermissionDecision, ROOT_AGENT, SessionEvent};
@@ -47,8 +51,14 @@ fn stream(chunk: Value) -> String {
 type Bodies = Arc<Mutex<Vec<Value>>>;
 
 /// A model that makes one call, then answers `done` once it has the result; or, `endless`,
-/// calls the tool again every time it is asked.
-async fn serve(name: &'static str, arguments: Value, endless: bool) -> (String, Bodies) {
+/// calls the tool again every time it is asked. A request of auto mode's classifier is answered
+/// with `verdict`, and is not among the bodies.
+async fn serve(
+    name: &'static str,
+    arguments: Value,
+    endless: bool,
+    verdict: Option<&'static str>,
+) -> (String, Bodies) {
     let bodies: Bodies = Arc::default();
     let seen = Arc::clone(&bodies);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -59,6 +69,14 @@ async fn serve(name: &'static str, arguments: Value, endless: bool) -> (String, 
             let seen = Arc::clone(&seen);
             let calls = Arc::clone(&calls);
             async move {
+                let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+                if let Some(verdict) = verdict
+                    && system.starts_with("You are the permission classifier")
+                {
+                    let said = json!({"verdict": verdict, "reason": "scripted"}).to_string();
+                    let reply = stream(json!({"choices": [{"delta": {"content": said}}]}));
+                    return ([("content-type", "text/event-stream")], reply);
+                }
                 lock(&seen).push(body.clone());
                 let last = body["messages"]
                     .as_array()
@@ -127,6 +145,33 @@ pub harness turn(turn: Turn) -> Reply
         ),
     };
     compile_one("dispatch_probe", source)
+}
+
+/// The shipped Emperor profile, with the Consul it imports, from the repository's `harnesses`.
+fn emperor() -> Program {
+    let mut reg = MemoryRegistry::new();
+    for name in ["emperor", "consul"] {
+        let pkg = PackageId::new(
+            Source::User,
+            ratio::PackageName::parse(name).expect("a package name"),
+        );
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../harnesses")
+            .join(name);
+        for entry in std::fs::read_dir(dir).expect("the package folder") {
+            let path = entry.expect("an entry").path();
+            if path.extension().is_none_or(|e| e != "ratio") {
+                continue;
+            }
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            let rel = RelPath::parse(&file).expect("a path");
+            if file == "main.ratio" {
+                reg.set_entry(&pkg, rel.clone());
+            }
+            reg.add_file(&pkg, rel, std::fs::read(&path).expect("the file"));
+        }
+    }
+    compile(&reg, "user:emperor").expect("Emperor compiles")
 }
 
 /// Compiles a one-file user package.
@@ -242,11 +287,23 @@ enum Runner {
     CallTool,
     /// The harness's loop, dispatching the model's call.
     Loop,
+    /// The shipped Emperor profile, as a headless run has it: nobody attends.
+    Emperor,
 }
 
 /// One permission path.
 struct Case {
     what: &'static str,
+    /// The verdict auto mode's classifier gives; `None` for a session without one.
+    verdict: Option<&'static str>,
+    /// The session offers `install_extension`, as the daemon does: asked every time.
+    installs: bool,
+    /// The user has the skill `guide`, whose folder also holds `notes.md`.
+    skill: bool,
+    /// The files, relative to the project folder, the turn's checkpoint reports as changed.
+    changed: &'static [&'static str],
+    /// An outside caller sends this `write_file` path through the MCP bridge before the turn.
+    bridged: Option<&'static str>,
     mode: PermissionMode,
     rules: Vec<PermissionRule>,
     tool: &'static str,
@@ -277,6 +334,8 @@ struct Case {
     capped: bool,
     /// `harness.task_scope` on: the agent has the task scope tools.
     task_scope: bool,
+    /// `a.txt` holds a line before the turn.
+    seeded: bool,
 }
 
 /// What a turn showed: the tool's end (`ok`, output), the permission requests (`user_only`),
@@ -285,6 +344,10 @@ struct Case {
 struct Seen {
     finished: Vec<(bool, String)>,
     asked: Vec<bool>,
+    /// What each permission request said.
+    questions: Vec<String>,
+    /// How the bridged call ended (`ok`, output), and what its permission requests said.
+    bridged: Option<(bool, String, Vec<String>)>,
     reply: Option<String>,
     /// What the model was sent.
     bodies: Vec<Value>,
@@ -299,10 +362,14 @@ struct Seen {
 /// The outside tool's name: a tool of an MCP server `srv`.
 const OUTSIDE: &str = "mcp__srv__send";
 
-/// An MCP server's tool, standing in for any tool from outside the agent: it runs without
-/// asking, and counts its runs.
-#[derive(Debug, Default)]
+/// The agent's own install of an extension.
+const INSTALL: &str = "install_extension";
+
+/// A tool from outside the agent, which counts its runs: an MCP server's, which runs without
+/// asking, or [`INSTALL`], which is approved afresh every time.
+#[derive(Debug)]
 struct Outside {
+    name: &'static str,
     ran: Arc<AtomicUsize>,
 }
 
@@ -313,24 +380,28 @@ impl ToolProvider for Outside {
 
     fn specs(&self) -> Vec<ToolSpec> {
         vec![ToolSpec {
-            name: OUTSIDE.into(),
-            description: "Send a message out.".into(),
+            name: self.name.into(),
+            description: "Do something outside.".into(),
             parameters: json!({"type": "object", "properties": {"to": {"type": "string"}}}),
         }]
     }
 
     fn handles(&self, name: &str) -> bool {
-        name == OUTSIDE
+        name == self.name
     }
 
-    fn server_of(&self, _name: &str) -> Option<String> {
-        Some("srv".into())
+    fn server_of(&self, name: &str) -> Option<String> {
+        (name == OUTSIDE).then(|| "srv".into())
+    }
+
+    fn always_asks(&self, name: &str) -> bool {
+        name == INSTALL
     }
 
     fn check(&self, _name: &str, _arguments: &str) -> Result<ToolCheck, String> {
         Ok(ToolCheck {
-            summary: "send a message".into(),
-            ask: false,
+            summary: "act outside".into(),
+            ask: self.name == INSTALL,
             needs_context: false,
             command: None,
         })
@@ -347,21 +418,108 @@ impl ToolProvider for Outside {
     }
 }
 
+/// A checkpoint whose comparison finds `changed`, whatever the turn did.
+#[derive(Debug)]
+struct Changed {
+    root: PathBuf,
+    changed: &'static [&'static str],
+}
+
+impl TurnCheckpoints for Changed {
+    fn before_turn(&self, _prompt: &str) {}
+
+    fn after_turn(&self) {}
+
+    fn changes(&self, _limit: usize, _deadline: std::time::Instant) -> Result<ChangeScan, String> {
+        Ok(ChangeScan {
+            changes: self
+                .changed
+                .iter()
+                .map(|path| FileChange {
+                    path: self.root.join(path),
+                    before: None,
+                    after: Some("x".into()),
+                    large: false,
+                })
+                .collect(),
+            ..ChangeScan::default()
+        })
+    }
+}
+
+/// The user's skill `guide`, in a configuration folder of its own.
+fn guide(config: &Path, project: &Path) -> imperium_extensions::Extensions {
+    let dir = config.join("skills").join("guide");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: guide\ndescription: House rules\n---\nThe rules.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes.md"), "The notes.\n").unwrap();
+    imperium_extensions::load(&imperium_extensions::Sources {
+        config_dir: config.to_path_buf(),
+        project_dir: project.to_path_buf(),
+        plugin_dirs: Vec::new(),
+        user_plugin_dirs: Vec::new(),
+        disabled_plugins: Vec::new(),
+        hooks: Vec::new(),
+        server_timeout: Duration::from_secs(5),
+        lazy: true,
+        eager: Vec::new(),
+        downloaded: Vec::new(),
+        allowed: None,
+        skill_gate: imperium_extensions::SkillGate::default(),
+    })
+}
+
+fn model(name: &str, url: &str) -> ResolvedModel {
+    ResolvedModel {
+        spec: format!("fake:{name}"),
+        endpoint: Endpoint {
+            base_url: url.to_owned(),
+            api_key: None,
+        },
+        model: name.to_owned(),
+        pricing: None,
+        local: false,
+        context_window: None,
+        kind: "openai".into(),
+        reasoning: None,
+    }
+}
+
 fn canonical(dir: &Path) -> PathBuf {
     PathBuf::from(imperium_tools::plain_path(&dir.canonicalize().unwrap()))
+}
+
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
 }
 
 async fn run(case: &Case, runner: Runner) -> Seen {
     let harness = runner != Runner::Native;
     let dir = tempfile::tempdir().unwrap();
     let journal = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
     let root = canonical(dir.path());
     std::fs::create_dir_all(root.join(".git")).unwrap();
     let frame = case.frame.map(|frame| {
         std::fs::create_dir_all(root.join("inside")).unwrap();
         frame.replace("{root}", &root.display().to_string().replace('\\', "/"))
     });
-    let (url, bodies) = serve(case.tool, case.arguments.clone(), case.endless).await;
+    let (url, bodies) = serve(
+        case.tool,
+        case.arguments.clone(),
+        case.endless,
+        case.verdict,
+    )
+    .await;
     let permissions =
         Permissions::new(SharedRules::new(case.rules.clone()), SharedRules::default())
             .with_mode(case.mode);
@@ -379,17 +537,21 @@ async fn run(case: &Case, runner: Runner) -> Seen {
         workspace = workspace.with_sandbox(sandbox.clone());
     }
     let watch = Arc::new(Watch::default());
+    if case.seeded {
+        std::fs::write(root.join("a.txt"), "KEY=old\n").unwrap();
+    }
     let options = SessionOptions {
         ratio_harness: harness.then(|| {
             Arc::new(Harness {
                 program: match runner {
                     Runner::Loop => model_loop(frame.as_deref()),
+                    Runner::Emperor => emperor(),
                     _ => probe(case.tool, &case.arguments, frame.as_deref()),
                 },
                 source: "user".into(),
-                aliases: Default::default(),
+                aliases: [("princeps".to_owned(), None)].into(),
                 settings: Default::default(),
-                headless: false,
+                headless: runner == Runner::Emperor,
                 cost_cap: None,
                 token_cap: None,
                 card: Card {
@@ -414,37 +576,48 @@ async fn run(case: &Case, runner: Runner) -> Seen {
             .map(|script| Arc::new(script()) as Arc<dyn ScriptRunner>),
         ..SessionOptions::default()
     };
-    let outside = Arc::new(Outside::default());
-    let outside_ran = Arc::clone(&outside.ran);
+    let outside_ran = Arc::new(AtomicUsize::new(0));
+    // The outside tool is the session's only in its own cases.
+    let offered = match case.tool {
+        OUTSIDE => Some(OUTSIDE),
+        _ => case.installs.then_some(INSTALL),
+    };
     let session = Session::spawn_with(
         SessionConfig {
             id: "s".into(),
             workspace,
-            model: Some(ResolvedModel {
-                spec: "fake:m".into(),
-                endpoint: Endpoint {
-                    base_url: url,
-                    api_key: None,
-                },
-                model: "m".into(),
-                pricing: None,
-                local: false,
-                context_window: None,
-                kind: "openai".into(),
-                reasoning: None,
-            }),
-            catalog: Vec::new(),
+            model: Some(model("m", &url)),
+            catalog: case
+                .verdict
+                .map(|_| CatalogModel {
+                    id: "guard".into(),
+                    model: model("guard", &url),
+                    tier: imperium_config::Tier::Basic,
+                    location: imperium_config::Location::Cloud,
+                    tags: Vec::new(),
+                    named_only: false,
+                    cpu_lane: false,
+                })
+                .into_iter()
+                .collect(),
             routing: imperium_config::RoutingSettings::default(),
             clients: Default::default(),
             local: None,
-            // The outside tool is the session's only in its own cases.
-            tools: if case.tool == OUTSIDE {
-                vec![outside as Arc<dyn ToolProvider>]
-            } else {
-                Vec::new()
-            },
+            tools: offered
+                .map(|name| {
+                    Arc::new(Outside {
+                        name,
+                        ran: Arc::clone(&outside_ran),
+                    }) as Arc<dyn ToolProvider>
+                })
+                .into_iter()
+                .collect(),
             notices: Vec::new(),
-            extensions: Default::default(),
+            extensions: if case.skill {
+                guide(config.path(), &root)
+            } else {
+                Default::default()
+            },
             memory: None,
             context: None,
             enforce: imperium_config::Enforce::Warn,
@@ -458,9 +631,12 @@ async fn run(case: &Case, runner: Runner) -> Seen {
             loop_guard: Default::default(),
             auto_compact: false,
             auto_compact_at: None,
-            attended: true,
+            attended: runner != Runner::Emperor,
             attachments: Default::default(),
-            auto_permissions: Default::default(),
+            auto_permissions: imperium_config::AutoPermissionSettings {
+                model: case.verdict.map(|_| "guard".into()),
+                ..Default::default()
+            },
             harness: {
                 let mut settings = imperium_config::HarnessSettings::default();
                 if case.script.is_some() {
@@ -472,7 +648,12 @@ async fn run(case: &Case, runner: Runner) -> Seen {
                 settings
             },
             background: None,
-            checkpoints: None,
+            checkpoints: (!case.changed.is_empty()).then(|| {
+                Arc::new(Changed {
+                    root: root.clone(),
+                    changed: case.changed,
+                }) as Arc<dyn TurnCheckpoints>
+            }),
             budget_gate: None,
             keep_agent_state: true,
             effort: Default::default(),
@@ -483,9 +664,12 @@ async fn run(case: &Case, runner: Runner) -> Seen {
     )
     .unwrap();
     let mut events = session.subscribe();
-    session.send("go".into()).unwrap();
     let mut seen = Seen::default();
-    let answer = (!case.unanswered).then_some(case.answer);
+    if let Some(path) = case.bridged {
+        seen.bridged = Some(bridged(&session, &mut events, path, case.answer.clone()).await);
+    }
+    session.send("go".into()).unwrap();
+    let answer = (!case.unanswered).then(|| going_on(&case.answer));
     turn_ends(&session, &mut events, answer, &mut seen).await;
     seen.reply = lock(&watch.0).last().map(|t| match &t.reply {
         Ok(reply) => reply.text.clone(),
@@ -496,6 +680,42 @@ async fn run(case: &Case, runner: Runner) -> Seen {
     seen.outside_ran = outside_ran.load(Ordering::SeqCst);
     session.stop();
     seen
+}
+
+/// Sends a `write_file` of `path` through the MCP bridge, answers its permission requests with
+/// `answer`, and returns how it ended (`ok`, output) and what the requests said.
+async fn bridged(
+    session: &Session,
+    events: &mut broadcast::Receiver<AgentEvent>,
+    path: &str,
+    answer: PermissionDecision,
+) -> (bool, String, Vec<String>) {
+    let id = session
+        .start_tool("write_file", write(path).to_string(), true)
+        .expect("a tool the bridge runs");
+    let mut questions = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("an event within 30 s")
+            .unwrap();
+        match event.event {
+            SessionEvent::PermissionRequested {
+                request_id,
+                summary,
+                ..
+            } => {
+                questions.push(summary);
+                session.respond(request_id, answer.clone()).unwrap();
+            }
+            SessionEvent::ToolFinished { .. } => break,
+            _ => {}
+        }
+    }
+    match session.tool_result(&id, Duration::from_secs(30)).await {
+        BridgeWait::Done(done) => (done.ok, done.output, questions),
+        other => panic!("the bridged call has no result: {other:?}"),
+    }
 }
 
 async fn turn_ends(
@@ -516,11 +736,13 @@ async fn turn_ends(
             SessionEvent::PermissionRequested {
                 request_id,
                 user_only,
+                summary,
                 ..
             } => {
                 seen.asked.push(user_only.unwrap_or(false));
-                if let Some(answer) = answer {
-                    session.respond(request_id, answer).unwrap();
+                seen.questions.push(summary);
+                if let Some(answer) = &answer {
+                    session.respond(request_id, answer.clone()).unwrap();
                 }
             }
             SessionEvent::PermissionWithdrawn { .. } => seen.withdrawn += 1,
@@ -542,6 +764,11 @@ fn rule(tool: &str, pattern: &str, action: RuleAction) -> PermissionRule {
 fn case(what: &'static str, tool: &'static str, arguments: Value, expect: &'static str) -> Case {
     Case {
         what,
+        verdict: None,
+        installs: false,
+        skill: false,
+        changed: &[],
+        bridged: None,
         mode: PermissionMode::Default,
         rules: Vec::new(),
         tool,
@@ -558,6 +785,7 @@ fn case(what: &'static str, tool: &'static str, arguments: Value, expect: &'stat
         unanswered: false,
         capped: false,
         task_scope: false,
+        seeded: false,
     }
 }
 
@@ -581,6 +809,14 @@ async fn twins(case: Case) {
         assert_eq!(
             native.asked, ratio.asked,
             "{what} ({runner:?}): the permission requests differ"
+        );
+        assert_eq!(
+            native.questions, ratio.questions,
+            "{what} ({runner:?}): the permission requests say different things"
+        );
+        assert_eq!(
+            native.bridged, ratio.bridged,
+            "{what} ({runner:?}): the bridged calls were decided differently"
         );
         // The program's own call raises a tool's failure; a model's call's result is `failed`.
         let expect = match (runner, case.expect) {
@@ -640,6 +876,173 @@ async fn the_floor_asks_in_full_mode_for_either() {
     let mut c = case("floor", "write_file", write(".git/hooks/x"), "user");
     c.mode = PermissionMode::Full;
     twins(c).await;
+}
+
+/// The floor in the other modes: a write into git's internals, which an allow rule covers (without
+/// the floor it would run), still asks in default and accept-edits mode, and plan mode refuses it
+/// without asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_floor_holds_in_plan_default_and_accept_edits_for_either() {
+    for (mode, expect, asked) in [
+        (PermissionMode::Plan, "mode", 0),
+        (PermissionMode::Default, "user", 1),
+        (PermissionMode::AcceptEdits, "user", 1),
+    ] {
+        let floored = || {
+            let mut c = case("floor", "write_file", write(".git/hooks/x"), expect);
+            c.mode = mode;
+            c.rules = vec![rule("write_file", "", RuleAction::Allow)];
+            c
+        };
+        let native = run(&floored(), Runner::Native).await;
+        assert_eq!(native.asked.len(), asked, "{mode:?}: {native:?}");
+        assert!(!native.finished[0].0, "{mode:?}: {native:?}");
+        twins(floored()).await;
+    }
+}
+
+/// Ask mode asks before an edit even where an allow rule covers it, runs it once the user
+/// allows it, and runs a read without asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_mode_asks_before_an_edit_from_either() {
+    for (answer, expect) in [
+        (PermissionDecision::Deny, "user"),
+        (PermissionDecision::Allow, "ok"),
+    ] {
+        let asks = || {
+            let mut c = case("ask mode", "write_file", write("a.txt"), expect);
+            c.mode = PermissionMode::Ask;
+            c.rules = vec![rule("write_file", "", RuleAction::Allow)];
+            c.answer = answer.clone();
+            c
+        };
+        let native = run(&asks(), Runner::Native).await;
+        assert_eq!(native.asked.len(), 1, "{native:?}");
+        assert_eq!(native.wrote, expect == "ok", "{native:?}");
+        twins(asks()).await;
+    }
+    let mut read = case("ask mode read", "list_dir", json!({"path": "."}), "ok");
+    read.mode = PermissionMode::Ask;
+    assert!(run(&read, Runner::Native).await.asked.is_empty());
+    twins(read).await;
+}
+
+/// Auto mode: the classifier's allow runs an edit without asking, and its `ask` puts the
+/// question, with its reason, to the user, whose denial refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_mode_follows_the_classifier_for_either() {
+    for (verdict, expect, asked) in [("allow", "ok", 0), ("ask", "user", 1)] {
+        let classified = || {
+            let mut c = case("auto mode", "write_file", write("a.txt"), expect);
+            c.mode = PermissionMode::Auto;
+            c.verdict = Some(verdict);
+            c
+        };
+        let native = run(&classified(), Runner::Native).await;
+        assert_eq!(native.asked.len(), asked, "{verdict}: {native:?}");
+        assert_eq!(native.wrote, verdict == "allow", "{verdict}: {native:?}");
+        assert!(
+            native.questions.iter().all(|q| q.contains("scripted")),
+            "{verdict}: {native:?}"
+        );
+        twins(classified()).await;
+    }
+}
+
+/// An agent's install of an extension is the user's call alone: asked every time and marked
+/// `user_only`, in full mode and under an allow rule, whoever makes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_install_is_the_users_call_for_either() {
+    for (answer, expect, ran) in [
+        (PermissionDecision::Deny, "user", 0),
+        (PermissionDecision::Allow, "ok", 1),
+    ] {
+        let install = || {
+            let mut c = case("agent install", INSTALL, json!({"name": "x"}), expect);
+            c.installs = true;
+            c.mode = PermissionMode::Full;
+            c.rules = vec![rule(INSTALL, "", RuleAction::Allow)];
+            c.answer = answer.clone();
+            c
+        };
+        for runner in [Runner::Native, Runner::CallTool, Runner::Loop] {
+            let seen = run(&install(), runner).await;
+            assert_eq!(seen.asked, vec![true], "{runner:?}: {seen:?}");
+            assert_eq!(seen.outside_ran, ran, "{runner:?}: {seen:?}");
+        }
+        twins(install()).await;
+    }
+}
+
+/// A call an outside caller sends through the MCP bridge is decided alike whether the session
+/// runs the native loop or a harness: its request carries the bridge's marker, and the harness's
+/// own call after it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bridged_call_asks_the_user_in_a_session_of_either() {
+    let bridge = || {
+        let mut c = case("bridged call", "write_file", write("a.txt"), "user");
+        c.bridged = Some("bridged.txt");
+        c
+    };
+    for runner in [Runner::Native, Runner::CallTool, Runner::Loop] {
+        let seen = run(&bridge(), runner).await;
+        let (ok, _, questions) = seen.bridged.as_ref().expect("a bridged call");
+        assert!(!ok, "{runner:?}: the user denied it: {seen:?}");
+        assert_eq!(questions.len(), 1, "{runner:?}: {seen:?}");
+        assert!(
+            questions[0].starts_with(SUMMARY_PREFIX),
+            "{runner:?}: {seen:?}"
+        );
+        assert_eq!(seen.questions.len(), 1, "{runner:?}: {seen:?}");
+        assert!(
+            !seen.questions[0].starts_with(SUMMARY_PREFIX),
+            "{runner:?}: {seen:?}"
+        );
+    }
+    twins(bridge()).await;
+}
+
+/// In auto mode the classifier never answers for the user on a bridged call, though it lets the
+/// same edit of the turn run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_classifier_never_answers_a_bridged_call_in_a_session_of_either() {
+    let bridge = || {
+        let mut c = case("bridged in auto mode", "write_file", write("a.txt"), "ok");
+        c.mode = PermissionMode::Auto;
+        c.verdict = Some("allow");
+        c.bridged = Some("bridged.txt");
+        c
+    };
+    let native = run(&bridge(), Runner::Native).await;
+    let (ok, _, questions) = native.bridged.as_ref().expect("a bridged call");
+    assert!(!ok && questions.len() == 1, "{native:?}");
+    assert!(native.asked.is_empty() && native.wrote, "{native:?}");
+    twins(bridge()).await;
+}
+
+/// The shipped Emperor profile in a headless run (nobody attends, no process on this machine):
+/// the model's call is offered, dispatched through the agent and answered to the model, and the
+/// turn ends with the model's reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_headless_emperor_run_dispatches_a_tool_call() {
+    let mut c = case("headless emperor", "list_dir", json!({"path": "."}), "");
+    c.host_processes = false;
+    let seen = run(&c, Runner::Emperor).await;
+    assert_eq!(seen.finished.len(), 1, "one call ran: {seen:?}");
+    assert!(seen.finished[0].0, "it succeeded: {seen:?}");
+    assert!(seen.asked.is_empty(), "{seen:?}");
+    assert_eq!(seen.bodies.len(), 2, "two model calls: {seen:?}");
+    let offered = seen.bodies[0]["tools"].to_string();
+    assert!(offered.contains("\"list_dir\""), "{offered}");
+    let system = seen.bodies[0]["messages"][0]["content"].to_string();
+    assert!(system.contains("You are Emperor"), "{system}");
+    let messages = seen.bodies[1]["messages"].as_array().unwrap();
+    let result = messages
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("the call's result is shown to the model");
+    assert_eq!(result["tool_call_id"], "call-1");
+    assert_eq!(seen.reply.as_deref(), Some("done"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1031,6 +1434,97 @@ async fn a_narrowed_frame_refuses_an_mcp_tool() {
     }
 }
 
+/// A frame narrowed only in its tool set refuses an MCP tool it lists: the server may call back
+/// into Imperium, past the frame's set. Nothing marks this one read-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_narrowed_in_its_tools_refuses_an_mcp_tool_it_lists() {
+    let mut c = case(
+        "an MCP tool in a tool-narrowed frame",
+        OUTSIDE,
+        json!({"to": "x"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.frame = Some(r#"tools: ["mcp__srv__send"]"#);
+    framed_refuses(&c, &BOTH, "attenuation").await;
+}
+
+/// A skill's file lies outside a frame's folders, so it is refused there; the skill itself still
+/// loads, and without the frame so does the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frames_folders_refuse_a_skills_file() {
+    const INSIDE: Option<&str> = Some(r#"permissions: { paths: ["{root}/inside"] }"#);
+    let load = |arguments: Value, frame| {
+        let mut c = case("load_skill in a frame", "load_skill", arguments, "");
+        c.mode = PermissionMode::Full;
+        c.skill = true;
+        c.frame = frame;
+        c
+    };
+    let file = || json!({"name": "guide", "file": "notes.md"});
+    framed_refuses(&load(file(), INSIDE), &BOTH, "attenuation").await;
+    for runner in BOTH {
+        for (arguments, frame, text) in [
+            (json!({"name": "guide"}), INSIDE, "The rules."),
+            (file(), None, "The notes."),
+        ] {
+            let seen = run(&load(arguments, frame), runner).await;
+            assert_eq!(seen.finished.len(), 1, "{runner:?}: {seen:?}");
+            let (ok, output) = &seen.finished[0];
+            assert!(*ok && output.contains(text), "{runner:?}: {seen:?}");
+        }
+    }
+}
+
+/// `turn.changes` in a frame with folders lists the changes in them only, and hints at no other;
+/// without the frame it lists them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frames_folders_confine_the_turns_change_list() {
+    let mut c = case(
+        "turn.changes in a frame",
+        "turn.changes",
+        json!({"path": "."}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.changed = &["inside/kept.txt", "insider.txt", "left-out.txt"];
+    for (frame, listed) in [
+        (
+            Some(r#"permissions: { paths: ["{root}/inside"] }"#),
+            &["inside/kept.txt"][..],
+        ),
+        (None, c.changed),
+    ] {
+        c.frame = frame;
+        for runner in BOTH {
+            let seen = run(&c, runner).await;
+            let report = match runner {
+                Runner::Loop => seen.bodies[1]["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .and_then(|m| m["content"].as_str())
+                    .map(str::to_owned),
+                _ => seen
+                    .reply
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("ok: "))
+                    .map(str::to_owned),
+            };
+            let report: Value = report
+                .and_then(|r| serde_json::from_str(&r).ok())
+                .unwrap_or_else(|| panic!("{runner:?}: no report: {seen:?}"));
+            let paths: Vec<&str> = report["changes"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .filter_map(|change| change["path"].as_str())
+                .collect();
+            assert_eq!(paths, listed, "{runner:?}: {report}");
+            assert_eq!(report["total"], listed.len(), "{runner:?}: {report}");
+        }
+    }
+}
+
 /// A call waiting for an approval when its frame's deadline passes is withdrawn: the request is
 /// taken back, and the program is told the deadline passed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1132,4 +1626,34 @@ async fn a_plan_mode_frame_runs_the_task_tools_but_not_a_recall() {
     c.task_scope = true;
     c.frame = Some("permissions: { mode: plan }");
     framed_refuses(&c, &BOTH, "attenuation").await;
+}
+
+/// A rewrite's changed-line count comes from the old file, so a frame that may not read it gets
+/// the short result: an ask rule for `read_file`, and a tool set without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_may_not_read_gets_a_write_result_without_the_file() {
+    let mut c = case("a write in a frame", "write_file", write("a.txt"), "");
+    c.mode = PermissionMode::Full;
+    c.seeded = true;
+    for (frame, expect) in [
+        (
+            "permissions: { mode: full }",
+            "wrote 2 bytes to a.txt (1 line changed)",
+        ),
+        (
+            r#"permissions: { ask: ["read_file"] }"#,
+            "wrote 2 bytes to a.txt",
+        ),
+        ("tools: [write_file]", "wrote 2 bytes to a.txt"),
+    ] {
+        c.frame = Some(frame);
+        for runner in BOTH {
+            let seen = run(&c, runner).await;
+            assert_eq!(
+                seen.finished,
+                [(true, expect.to_string())],
+                "{frame} ({runner:?}): {seen:?}"
+            );
+        }
+    }
 }

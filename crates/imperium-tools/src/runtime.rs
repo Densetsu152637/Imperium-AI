@@ -84,10 +84,7 @@ impl Remote {
     /// The command is one quoted word at each level, so nothing in it is read by the shells
     /// around it. `marker` keeps only letters, digits and `-`.
     pub fn background_script(command: &str, marker: &str, setsid: bool) -> String {
-        let marker: String = marker
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
+        let marker = marker_word(marker);
         let inner = format!("echo \"{marker} $$\"; exec sh -c {}", sh_quote(command));
         // Started in the background, so it is not a group leader and `setsid` does not fork:
         // the shell that prints `$$` (and then becomes the command) is the group's leader.
@@ -95,6 +92,46 @@ impl Remote {
         format!(
             "{leader}sh -c {} & wait $!; echo \"{marker} end\"",
             sh_quote(&inner)
+        )
+    }
+
+    /// The script that runs `command` in the foreground inside the runtime: standard output and
+    /// error and the exit code are the command's own. The command's process id is kept meanwhile
+    /// in a file named for `marker` in the runtime's temporary folder, where
+    /// [`Remote::stop_foreground_script`] finds it: ending the client here does not end the
+    /// command there. With `setsid` the command leads a process group of its own. A runtime where
+    /// the file cannot be made still runs the command. In braces, as `ssh` puts a `cd … &&` before
+    /// it: nothing of it may run when that fails.
+    pub fn foreground_script(command: &str, marker: &str) -> String {
+        let marker = marker_word(marker);
+        let inner = format!(
+            "(umask 077; set -C; echo $$ > \"$1\") 2>/dev/null; exec sh -c {}",
+            sh_quote(command)
+        );
+        format!(
+            "{{ f=\"${{TMPDIR:-/tmp}}/{marker}\"; s=; \
+             if command -v setsid >/dev/null 2>&1; then s=setsid; fi; \
+             $s sh -c {} sh \"$f\" & wait $!; c=$?; rm -f \"$f\"; exit $c; }}",
+            sh_quote(&inner)
+        )
+    }
+
+    /// The script that stops the command [`Remote::foreground_script`] runs under `marker`, as
+    /// [`Remote::stop_script`] stops one whose id is known: its process group when it leads one,
+    /// else the process alone. A command that is only starting is waited for briefly. Without an
+    /// id it stops nothing and exits before the [`STOP_SENTINEL`].
+    pub fn stop_foreground_script(marker: &str) -> String {
+        let marker = marker_word(marker);
+        format!(
+            "f=\"${{TMPDIR:-/tmp}}/{marker}\"; i=0; \
+             while [ ! -s \"$f\" ] && [ \"$i\" -lt 2 ]; do sleep 1; i=$((i+1)); done; \
+             p=$(cat \"$f\" 2>/dev/null); \
+             case \"$p\" in ''|0|1|*[!0-9]*) exit 3;; esac; \
+             if kill -0 \"-$p\" 2>/dev/null; then p=\"-$p\"; fi; \
+             kill -TERM \"$p\" 2>/dev/null; i=0; \
+             while [ \"$i\" -lt 3 ] && kill -0 \"$p\" 2>/dev/null; do sleep 1; i=$((i+1)); done; \
+             if kill -0 \"$p\" 2>/dev/null; then kill -KILL \"$p\" 2>/dev/null; fi; \
+             rm -f \"$f\"; echo {STOP_SENTINEL}"
         )
     }
 
@@ -125,6 +162,14 @@ impl Remote {
              echo {STOP_SENTINEL}"
         ))
     }
+}
+
+/// `marker` with only what may stand unquoted in a script: letters, digits and `-`.
+fn marker_word(marker: &str) -> String {
+    marker
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
 }
 
 /// The word a stop script prints last: its presence in the call's output, not the client's exit
@@ -309,6 +354,17 @@ fn client_command(spec: &ProcessSpec) -> Command {
     command
 }
 
+/// What a client's resource unit is called. The program is one word here; quoted when it holds
+/// a space, so a reader of the label never takes part of a folder name for the program.
+fn client_label(spec: &ProcessSpec) -> String {
+    let program = if spec.program.contains(char::is_whitespace) {
+        format!("\"{}\"", spec.program)
+    } else {
+        spec.program.clone()
+    };
+    format!("{program} {}", spec.args.join(" "))
+}
+
 /// A background command's client, started by `caps::Capped::spawn`.
 struct CappedChild(crate::caps::Capped);
 
@@ -346,13 +402,17 @@ impl Runner for ProcessRunner {
         // Counted against the session and environment of the workspace that asked
         // ([`crate::caps::with_scope_sync`]), as a call is.
         let scope = crate::caps::current_scope();
-        let label = format!("{} {}", spec.program, spec.args.join(" "));
+        let label = client_label(spec);
         let run = crate::caps::RunSpec::new(crate::caps::CapClass::Command, &label, &scope, None);
         let mut capped =
             crate::caps::Capped::spawn(command, run, false, None).map_err(|error| match error {
                 ToolError::Io(message) => ToolError::Io(format!("{}: {message}", spec.program)),
                 other => other,
             })?;
+        // Only a background command's client starts here (`run_blocking` is the call's).
+        if let Some(handle) = capped.handle() {
+            handle.mark_background();
+        }
         let stdout = capped
             .stdout
             .take()
@@ -428,7 +488,7 @@ impl Runner for ProcessRunner {
             // environment of the workspace that asked ([`crate::caps::with_scope`]); the
             // runtime's own limits are its own (the container's, the remote host's).
             let scope = crate::caps::current_scope();
-            let label = format!("{} {}", spec.program, spec.args.join(" "));
+            let label = client_label(spec);
             let run =
                 crate::caps::RunSpec::new(crate::caps::CapClass::Command, &label, &scope, None);
             let output = crate::caps::run_capped(command, run, stdin, timeout)
@@ -528,6 +588,19 @@ pub fn normalize_posix(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_label_quotes_a_program_path_with_a_space() {
+        let spaced = ProcessSpec::new(r"C:\Users\Jane Doe\bin\ssh.exe", ["-V"]);
+        assert_eq!(
+            client_label(&spaced),
+            r#""C:\Users\Jane Doe\bin\ssh.exe" -V"#
+        );
+        assert_eq!(
+            client_label(&ProcessSpec::new("docker", ["ps"])),
+            "docker ps"
+        );
+    }
 
     #[test]
     fn docker_runs_in_the_container_at_the_folder() {
@@ -682,6 +755,36 @@ mod tests {
             ssh.args.last().unwrap().matches("sh -c").count(),
             3,
             "{ssh}"
+        );
+    }
+
+    #[test]
+    fn a_foreground_script_quotes_the_command_and_its_stop_reads_the_same_file() {
+        let command = "x'; touch /tmp/pwn; echo '$(id)`id`";
+        let script = Remote::foreground_script(command, "imperium-pid-1");
+        let inner = format!(
+            "(umask 077; set -C; echo $$ > \"$1\") 2>/dev/null; exec sh -c {}",
+            sh_quote(command)
+        );
+        assert!(
+            script.contains(&format!(
+                "$s sh -c {} sh \"$f\" & wait $!",
+                sh_quote(&inner)
+            )),
+            "{script}"
+        );
+        // Whatever the marker holds, only letters, digits and `-` get into either script.
+        let file = "f=\"${TMPDIR:-/tmp}/abcx\";";
+        for script in [
+            Remote::foreground_script("true", "a b';c\"$(x)"),
+            Remote::stop_foreground_script("a b';c\"$(x)"),
+        ] {
+            assert!(script.contains(file), "{script}");
+        }
+        let stop = Remote::stop_foreground_script("imperium-pid-1");
+        assert!(
+            stop.ends_with(&format!("echo {STOP_SENTINEL}")) && stop.contains("exit 3;; esac;"),
+            "{stop}"
         );
     }
 

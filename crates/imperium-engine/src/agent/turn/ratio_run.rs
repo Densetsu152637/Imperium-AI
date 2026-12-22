@@ -113,6 +113,17 @@ impl Agent {
             history,
             preamble.clone(),
         );
+        side.turn_over = {
+            let shared = Arc::clone(&self.shared);
+            let declined = Arc::clone(&self.declined_turn);
+            let (run, turn) = (cancel.clone(), turn_cancel.clone());
+            Arc::new(move || {
+                shared.controls.is_stopped()
+                    || declined.load(Ordering::SeqCst)
+                    || run.is_cancelled()
+                    || turn.is_cancelled()
+            })
+        };
         side.safe_points = Some(Arc::clone(&watch) as Arc<dyn crate::ratio::SafePoints>);
         let run = self
             .drive_ratio(harness, side, &text, index, &mut jobs, &watch)
@@ -219,6 +230,7 @@ impl Agent {
     ) -> crate::ratio::AgentSide {
         let bridge = Arc::new(RatioEvents::new(Arc::clone(&self.shared), self.id.clone()));
         let shared = Arc::clone(&self.shared);
+        let (own_effort, session) = (self.effort, Arc::clone(&self.shared));
         let agent_id = self.id.clone();
         let (tools, tool_categories) = self.tool_universe();
         let context_accounting = crate::ratio::ContextAccounting::new(&tools, tool_categories);
@@ -232,6 +244,7 @@ impl Agent {
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
+            scratch: self.workspace.scratch().map(|p| p.display().to_string()),
             model: model.spec.clone(),
             turn_index: i64::try_from(index).unwrap_or(0),
             // 0 is no cap (`agents.max_steps`), but a harness reads this as a count: Ratio's
@@ -282,9 +295,15 @@ impl Agent {
             holder: self.holder(),
             priority: self.call_priority(),
             emit: Arc::new(move |event| shared.emitter.emit(&agent_id, event)),
+            // Set by the turn, which owns its cancellation.
+            turn_over: Arc::new(|| false),
+            effort: Arc::new(move || own_effort.unwrap_or_else(|| session.effort.get())),
             alias_models: self.alias_models(harness, model),
             local: model.local,
-            mode: self.shared.workspace.permissions().mode(),
+            mode: {
+                let shared = Arc::clone(&self.shared);
+                Arc::new(move || shared.workspace.permissions().mode())
+            },
             attended: self.shared.attended,
             gate: self.shared.budget_gate.clone(),
             changes: Some(Arc::new(crate::turn_changes::SessionChanges::new(
@@ -294,6 +313,13 @@ impl Agent {
             preamble,
             // Set by the turn, which owns the loop watch.
             safe_points: None,
+            recorded_subagents: self.shared.replay.is_some(),
+            memory: self.shared.memory.clone(),
+            secrecy: self.workspace.permissions().secrecy().cloned(),
+            // They are the session's own: a subagent's harness gets none.
+            checkpoints: self.shared.checkpoints.clone().filter(|_| sub.is_none()),
+            aid_state: self.state.json(),
+            queued: Some(Arc::clone(&self.inbox)),
         }
     }
 
@@ -312,7 +338,9 @@ impl Agent {
         )
     }
 
-    /// Runs the harness's turn, serving the tool calls its program sends back meanwhile.
+    /// Runs the harness's turn, serving the tool calls its program sends back meanwhile. After
+    /// the user's bare No, the calls still queued (parallel branches send theirs at once) are
+    /// dropped unstarted: the session's mode could run them without asking anyone.
     async fn drive_ratio(
         &mut self,
         harness: &crate::ratio::Harness,
@@ -328,7 +356,17 @@ impl Agent {
         loop {
             tokio::select! {
                 done = &mut turn => break done,
-                Some(job) = jobs.recv() => self.serve_dispatch(job, watch).await,
+                Some(job) = jobs.recv() => {
+                    if self.turn_declined() {
+                        // Its reply goes with it, which tells the program it did not run.
+                        drop(job);
+                        continue;
+                    }
+                    self.serve_dispatch(job, watch).await;
+                    if self.turn_declined() {
+                        watch.stop(super::run::DECLINED_NOTICE);
+                    }
+                }
             }
         }
     }
@@ -380,6 +418,9 @@ impl Agent {
                     usage: token_usage(&usage),
                     cost_usd: self.cost(&usage),
                     steps: 1,
+                    no_file_changed: sub.is_none()
+                        && self.model.local
+                        && self.shared.activity.wrote_nothing(),
                 });
                 // A subagent's report succeeded only when its harness said so (`Report.ok`, or
                 // a `done` reply); the root's turn completed whatever its status.

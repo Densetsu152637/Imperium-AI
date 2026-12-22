@@ -1,11 +1,12 @@
-// The panels on the right by default: the open session's agents, review, preview, browser and
-// files, and the daemon's models, telemetry, resources, usage and worktrees.
+// The panels on the right by default: the open session's agents, review, preview, browser,
+// files and terminals, and the daemon's models, telemetry, resources, usage and worktrees.
 
 import { filesMenu } from "../../files/menu.ts";
 import type { PanelSpec } from "../../layout/Columns";
 import { localEnabled } from "../../models/localModels";
 import { AgentsPanel } from "../../panels/AgentsPanel";
 import { ApprovalsPanel } from "../../panels/ApprovalsPanel";
+import { waitingApprovals } from "../../sessions/approvals";
 import { BrowserPanel } from "../../panels/BrowserPanel";
 import { FilesPanel } from "../../panels/FilesPanel";
 import { ModelsPanel } from "../../panels/ModelsPanel";
@@ -15,13 +16,14 @@ import { ReviewPanel } from "../../panels/ReviewPanel";
 import { TelemetryPanel } from "../../panels/TelemetryPanel";
 import { UsagePanel } from "../../panels/UsagePanel";
 import { WorktreesPanel } from "../../panels/WorktreesPanel";
+import { TerminalPanel } from "../../terminal/TerminalPanel";
 import type { PanelCtx } from "./context";
 
 /** The approvals waiting for the user's answer. */
 export const approvalsPanel = ({ state, workspace }: PanelCtx): PanelSpec => ({
   id: "approvals",
-  title: `Approvals (${state.data.approvals.length})`,
-  body: <ApprovalsPanel approvals={state.data.approvals} onRespond={workspace.respondToApproval} />,
+  title: `Approvals (${waitingApprovals(state.data.approvals).length})`,
+  body: <ApprovalsPanel approvals={state.data.approvals} onRespond={workspace.respondToApproval} onDismiss={workspace.dismissApproval} />,
 });
 
 /** The open session's subagents. */
@@ -47,22 +49,22 @@ const agentsPanel = ({ state, actions }: PanelCtx): PanelSpec => {
 
 /** The panels about models and the machine. */
 const daemonPanels = ({ state, actions }: PanelCtx): PanelSpec[] => {
-  const { client, envs, overlays } = state;
+  const { client, overlays } = state;
   const { modelTable, localModels } = state.data;
-  const { setModelDialog, setCloudPicker } = overlays;
+  const { setModelDialog, setCloudPicker, openLocalModels } = overlays;
   return [
-    { id: "models", title: "Models", body: <ModelsPanel table={modelTable} localOn={localEnabled(localModels)} onConfigure={() => setModelDialog({ tab: "table" })} onAddCloudModel={client ? () => setCloudPicker(true) : undefined} /> },
+    { id: "models", title: "Models", body: <ModelsPanel table={modelTable} localOn={localEnabled(localModels)} local={localModels} onOpenLocal={openLocalModels} onConfigure={() => setModelDialog({ tab: "table" })} onAddCloudModel={client ? () => setCloudPicker(true) : undefined} /> },
     { id: "telemetry", title: "Telemetry", body: <TelemetryPanel sessions={state.store.allSessions} models={modelTable?.models ?? []} /> },
     { id: "resources", title: "Resources", body: <ResourcesPanel client={client} /> },
     { id: "usage", title: "Usage", body: <UsagePanel client={client} /> },
-    { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={envs.envView ? envs.envId : null} onOpen={actions.openWorktree} /> },
+    { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={null} onOpen={actions.openWorktree} /> },
   ];
 };
 
 /** The right-hand panels, without the mods' own. */
 export const sidePanels = (ctx: PanelCtx): PanelSpec[] => {
   const { client } = ctx.state;
-  const { session } = ctx.state.store;
+  const { session, selected } = ctx.state.store;
   const { files } = ctx;
   return [
     agentsPanel(ctx),
@@ -71,5 +73,6 @@ export const sidePanels = (ctx: PanelCtx): PanelSpec[] => {
     { id: "preview", title: "Preview", body: <PreviewPanel session={session} /> },
     { id: "browser", title: "Browser", body: <BrowserPanel session={session} client={client} /> },
     { id: "files", title: "Files", body: <FilesPanel model={files} client={client} onNewSession={ctx.actions.newSessionView} />, menu: filesMenu(files) },
+    { id: "terminal", title: "Terminal", body: <TerminalPanel sessionId={selected} client={client} onNewSession={ctx.actions.newSessionView} /> },
   ];
 };

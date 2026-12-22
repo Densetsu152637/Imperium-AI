@@ -81,6 +81,7 @@ read again, so such a save never brings an old value back.
 | `models.use` `{model}` | `imperium models use <id>` | Sets `models.default` from a local model id (`llamacpp:<id>`), a model-table id (its spec), or a spec |
 | `models.test` `{model, prompt?}` | `imperium models test <id>` | Loads the model if needed (as any session would, through the supervisor) and sends one short prompt; returns the reply, completion tokens, seconds, tokens per second (llama.cpp's own measurement when it reports one), and the load wait, or why it failed. Works for hosted models too |
 | `models.bench` `{model?, cold?}`, `models.bench_results` `{model?}`, `models.bench_cancel` `{run_id}` | `imperium models bench [<id>] [--results] [--warm]` | The [local model benchmark](#local-model-benchmark-implemented): starts a run (one run at a time), lists saved results and this session's runs, stops a run |
+| `models.tune`, `models.tune_status`, `models.tune_cancel` | `imperium models tune <model> [--minutes N]` | [Tunes a local model](#tuning-a-local-model-implemented) on this computer: starts the search, reports it and the kept profiles, stops it. Starting and stopping are the user's own calls |
 | `models.add_endpoint` `{id, base_url, api_key?, model?, make_default}` | — | Writes `[endpoints.<id>]` with the key as a keychain reference (`<id>-api-key`), optionally making `<id>:<model>` the default |
 | `runtime.status` | `imperium runtime status` | See [runtime readiness](#runtime-readiness); also `update_check` (the last daily check, [updates](#llamacpp-updates)) and `offers` (the downloads on offer, none started) |
 | `runtime.set_server` `{path}` | `imperium runtime use [<path>]` | Sets (or with null clears) `runtime.llamacpp.custom_path`; models loaded from then on use it. Answered only to a process of the user's own on the local socket ([who may call it](#llamacpp-updates)) |
@@ -156,6 +157,14 @@ imperium models cancel dl-1
   running have left. When that would leave less than 2 GiB free, `models.download` refuses and
   says how much is needed and free. `models.local` reports the same free space as
   `hardware.download_dir_free_bytes`.
+- **Card tags.** Before a download's first byte, the daemon reads the repository's card tags from
+  the Hub and records what they say in `hub-card-tags.json` in the data folder; every scan puts it
+  back on the repository's models. A model only its tags mark as one whose refusals were removed so
+  keeps the mark in `models.local` and does not decide auto-mode permissions unless you allow it
+  ([auto mode](05-tools-and-isolation.md)). Tags that cannot be read count as a mark until another
+  download from the repository reads them; a mark, once read, stays. A reading that cannot be
+  recorded fails the download. Models downloaded before this record existed have no reading:
+  downloading one again reads the tags without fetching the files again.
 - **Removing.** `models.remove` (`model`, `repo?`) deletes a model the daemon downloaded: each
   finished download is recorded in `model-downloads.json` in the data folder, and only those
   records are removed, from `models.download_dir` only. The record's folder must be where the
@@ -366,7 +375,7 @@ before it downloads:
   (checked again for each asset just before it is fetched, whatever planned the install), and
   an installed release is always a plain `b<digits>` build (it names a folder; see *Release tags* below). Every asset is checked
   against the SHA-256 `digest` GitHub publishes for it; an asset without one, or with a
-  different hash, is refused and nothing is replaced.
+  different hash, is refused and nothing is replaced. GitHub limits requests made without an account per network address. When it refuses the machine-wide llama.cpp install, try again in an hour, or from another network.
 - **Release tags.** llama.cpp has named its releases in two ways, and Imperium reads both.
   Build tags (`b12900`) carry the binaries. Stable releases are now semantic versions
   (`v1.2.0`, optionally with a pre-release such as `-rc.1`), and a semver release carries no
@@ -689,6 +698,15 @@ never does:
   page) loads the model to send it one prompt, and `session.control` `compact` asks the
   session's model for a summary at once.
 
+While local models are on and no default model is set, the Local models page offers the first
+model that can run, with *Make default* and *Not now*; an answered offer is not made again. A
+context length that was never read is listed as unknown.
+
+**Models that cannot load.** When a local model's server exits twice running while loading, for the
+same cause, the model is flagged unusable. The local model listing shows the cause, the session's
+status detail shows the error, and the error names another local model to use. The flag clears when
+the model loads, when its file or its settings change, or when the daemon restarts.
+
 **Implemented (stage 2c):** one loaded local model serves many sessions at once. The daemon has
 one supervisor, loaded models are keyed by id, and every session that asks for `llamacpp:<id>`
 reuses the same `llama-server`. What changed is how long a slot is held:
@@ -697,8 +715,8 @@ reuses the same `llama-server`. What changed is how long a slot is held:
   releases it when the request ends, whether it succeeded or failed. Tool calls, `await_tasks`,
   waiting for the user, and usage-limit pauses hold no slot, so any number of roots asleep in
   `await_tasks` leave the slots to the sessions that are working, even on a model with a single
-  slot. The model is loaded on the first call, and stays loaded within `idle_unload_s` of the last
-  call that used it. Hosted endpoints are unaffected.
+  slot. The model is loaded on the first call, and stays loaded as [idle unload](#idle-unload)
+  says. Hosted endpoints are unaffected.
 - **A token reservation.** A llama.cpp lease also reserves tokens from the model's KV pool, which
   is budgeted in tokens. The agent estimates the call's prompt: after its first call, the last
   call's exact prompt and completion tokens plus the messages added since (estimated with a 1.25
@@ -712,7 +730,8 @@ reuses the same `llama-server`. What changed is how long a slot is held:
   `finish_reason = "length"` (or fails with "Context size has been exceeded.") is retried once,
   without a cap and with the whole context reserved, after a `Notice`; only the retry's reply is
   kept in the conversation. A call that was sent uncapped is not retried, since the retry would be
-  the same request. A prompt larger than its estimate is logged as a warning, so how often the
+  the same request. A reply that is only [thinking](#thinking-allowance-of-local-models) is
+  never retried without a cap: it is sent again with thinking off. A prompt larger than its estimate is logged as a warning, so how often the
   pool is overcommitted is visible. vLLM manages its own paged KV cache, so a vLLM lease reserves no
   tokens and carries no `max_tokens`.
 - **A queue.** Calls that find every slot busy, or too few tokens left in the pool, wait for at
@@ -911,9 +930,9 @@ model and the machine allow (`imperium-local/src/context.rs`):
   agents to finish their turns, since the agent that needs the room is mid-turn itself: the slots
   of agents that can come back are saved and restored into the larger pool (the slot key leaves
   out a pool that grows), and a slot that cannot be restored is read again. A model that is
-  unloaded (idle, swapped out for room, or `models.unload`) forgets its grown pool and starts
-  small again next time, so the memory goes back once the sessions that needed it are done. A
-  fixed `pool_tokens` never grows and caps the ceiling.
+  unloaded (idle, swapped out for room, or `models.unload`) gives its grown pool's memory back once
+  the sessions that needed it are done; what the next load starts with is under
+  [idle unload](#idle-unload). A fixed `pool_tokens` never grows and caps the ceiling.
 - **Weights on the GPU first (fix: keep weights on GPU by shrinking the KV pool instead of
   offloading layers).** On a discrete GPU the KV memory gives way before the layers do: when the
   weights and the runtime overhead fit in the VRAM free at start, the ceiling and the pool are cut
@@ -982,8 +1001,8 @@ model and the machine allow (`imperium-local/src/context.rs`):
     loaded with now (swap reason `grow`): the queued call restarts it, or with none queued it is
     loaded again at once.
   - The thresholds are constants in `imperium_local::elastic`; no setting changes them. A pool
-    fixed by `pool_tokens`, and vLLM's own cache, are never resized this way. A model unloaded
-    (after `idle_unload_s`, or swapped out for room) still forgets its grown pool.
+    fixed by `pool_tokens`, and vLLM's own cache, are never resized this way. A model that is
+    unloaded or has its pool shrunk is remembered with the pool it needed ([idle unload](#idle-unload)).
 - **Several models in parallel.** A model loaded beside others gets its weights on the GPU first
   and the KV pool from the VRAM left (the arbiter places it with the memory the loaded models
   hold already deducted): when its pool would push layers off the GPU, the pool is cut to fit,
@@ -1086,8 +1105,8 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
 - **The plan loop.** Whenever the supervisor signals a change (a slot freed, an agent waiting or
   going on, settings changed) and at least every 15 s, the controller reads the loaded models
   and plans: a model whose settings changed restarts once no slot, queued call or mid-turn agent
-  of any session holds it (`config`), and a model nobody has used for `idle_unload_s` unloads
-  (`idle`); at most every 15 s it also measures the KV pools and resizes one that stayed nearly
+  of any session holds it (`config`), and an idle model unloads (`idle`) as
+  [idle unload](#idle-unload) says; at most every 15 s it also measures the KV pools and resizes one that stayed nearly
   empty (`shrink`) or that was squeezed and has room again (`grow`), see
   the elastic pools item under the one KV pool. The supervisor executes each action (`Supervisor::execute`) and refuses one that would
   move a model or slot in use, or an idle unload of a model used again since it was planned. The
@@ -1433,6 +1452,19 @@ and passing it to `Supervisor::with_backends`.
   memory reservation. Multiple slots (`--parallel`) over one KV pool (`--kv-unified`) let one
   loaded model serve several agents concurrently; an agent holds a slot and a token reservation
   only while a model call runs.
+
+#### Idle unload
+
+A model is unloaded once idle for `idle_unload_s` (default 60) when no live session uses it, that
+is, every session whose agents ran on it has been deleted or archived, or has moved its agents to
+another model. While an open session uses it, it stays for at least 15 minutes. Unloading releases
+its Hardware-Lock holder record. A call for a model that does not fit evicts an idle model without
+waiting for either timeout.
+
+A model that is unloaded or has its pool shrunk is remembered with the pool it needed, for an hour
+from when the pool was given up or a call last needed it: the next call that loads it starts it at
+that size, and a pool shrunk while the model stays loaded grows straight back to it. A model is not
+restarted to move it to the GPU within a minute of being loaded.
 
 #### vLLM in WSL2 (Windows, implemented)
 
@@ -1946,12 +1978,59 @@ its host (every endpoint speaks Chat Completions):
 | Backend | What is sent |
 |---|---|
 | OpenAI and other OpenAI-compatible services | `reasoning_effort`: `low`, `medium`, `high` (`max` is sent as `high`, the highest level every server accepts) |
-| llama.cpp, vLLM, Ollama (local servers) | the same `reasoning_effort`; llama.cpp hands it to the chat template, so templates without levels only see that reasoning is on. llama.cpp has no per-request thinking budget (only the server's `--reasoning-budget`), so none is sent. A call on a llama.cpp slot at `low` effort also sends `chat_template_kwargs: {"enable_thinking": false}`, which switches thinking off in templates that have the switch (others ignore it); every other effort sends no such field, so those requests are unchanged and the template's own default applies. An evaluation's explicit `--chat-template-kwargs` is merged over it (its keys win), and `--thinking` sets `enable_thinking` itself |
+| llama.cpp, vLLM, Ollama (local servers) | the same `reasoning_effort`; llama.cpp hands it to the chat template, so templates without levels only see that reasoning is on. llama.cpp has no per-request thinking budget (only the server's `--reasoning-budget`), so none is sent; Imperium [ends the thinking itself](#thinking-allowance-of-local-models). What it ends at follows the effort, so `low` thinks briefly. No effort switches thinking off; a call that must not think sends `chat_template_kwargs: {"enable_thinking": false}`, which works in templates that have the switch (others ignore it). An evaluation's explicit `--chat-template-kwargs` is merged over it (its keys win), and `--thinking` sets `enable_thinking` itself |
 | OpenRouter (`openrouter.ai`) | `reasoning: {"effort": ...}`, `max` included |
 | Anthropic (`api.anthropic.com`, its OpenAI-compatible endpoint, which ignores `reasoning_effort`) | `thinking: {"type": "enabled", "budget_tokens": N}` with 1024, 4096, 12288 or 24000 tokens; `max_tokens` is set to the budget plus 8000 when the call sets none, and a smaller cap shrinks the budget (no thinking below 1024). Claude 5 models think adaptively whatever the budget |
 | DeepSeek (`deepseek.com`), Mistral (`mistral.ai`) | nothing: no effort control is known |
 
-Summaries for compaction and session titles are sent no effort.
+A Ratio profile's calls carry what its program asks: `opts.thinking` and `opts.effort` of the call,
+else the frame's `thinking` and `effort`. `thinking: { off: true }` and a `budget_tokens` of 0 turn
+a local model's thinking off. A program that asks for nothing has the effort of its agent now (its
+own, else the session's) on a local model; to a hosted model nothing is sent, as before. One that
+asks for what the endpoint does not take gets a notice once a session: Anthropic's form is a thinking budget, which refuses the temperature most programs
+set, so none is sent there.
+
+Side calls with no tools (the summary of a compaction or of a finished task, the session title, the
+auto-mode classifier, the rewrite of a message, an image's description, an MCP server's sampling
+request) need no deliberation: a llama.cpp model is asked to answer without thinking
+(`enable_thinking: false`), each with its own `max_tokens`. A local summary may take 4,096 tokens.
+
+#### Thinking allowance of local models
+
+**Implemented.** How long a local model may think in one call follows the effort in force for that
+call: the session's, an agent's own, or the one a Ratio program asks for. The setting
+`runtime.llamacpp.max_thinking_tokens` is the limit at medium:
+
+| Effort | Limit | With the default of 4,096 |
+|---|---|---|
+| Low | a quarter | 1,024 |
+| Medium | the setting | 4,096 |
+| High | twice | 8,192 |
+| Max | four times | 16,384 |
+
+0 is no limit at any effort. A changed effort applies from the next call. The limit bounds one call,
+never how many calls an agent makes, and hosted models are not affected. Imperium counts the reasoning as it streams, in the native loop and
+in a Ratio profile's calls alike. A token is counted per streamed fragment, or per four characters
+when that is more.
+
+- **Room for the answer.** 4,096 tokens of a call are kept for its answer (the whole reply limit when
+  that is smaller), and half of a call that has less than twice that. At high and max effort the
+  call reserves more than `max_output_tokens` for this: 12,288 and 20,480 tokens at the default
+  settings. A small context or a program's own `max_tokens` lowers the thinking, not the answer, and
+  the notice names the limit really used.
+- **At the limit**, or when the reasoning repeats one block at least four times in a row, the
+  request is ended and the call is sent once more with thinking off, after a notice. The resend
+  carries the last 8,000 bytes of the reasoning (about 2,000 tokens) with the instruction to use
+  what it settled, so the model goes on from its work. Reasoning that repeated itself is not
+  carried. It joins only that request, never the conversation.
+- **A hard task** is therefore answered from the reasoning done so far, not refused. When the answers
+  suffer, choose a higher effort first, then raise the setting.
+- **A model that thinks on** although thinking is off (its template has no switch) fails the call
+  with a message that names the settings. There is no third request.
+- **A program's own cap** (`thinking.budget_tokens`) counts too: the lower of the two applies.
+- Only reasoning the server reports as such (`reasoning_content`) is counted. Thinking that a
+  server leaves in the reply text is bounded by the reply limit.
+- A knowledge agent's answers are bounded by the reply limit only.
 
 #### Per-call effort
 
@@ -1962,9 +2041,8 @@ already made, and the first call of a turn and any call after a tool call that f
 refused are sent the session's effort. The policy never raises the effort above the session's
 and applies to models that can reason only. With the setting off, every call carries the
 session's effort. The rule is one pure function (`call_effort` in
-`crates/imperium-engine/src/agent/effort_policy.rs`). On llama.cpp the `low` call also turns
-thinking off (see the table above); the call that returns to a higher effort sends no switch,
-so the template's default decides.
+`crates/imperium-engine/src/agent/effort_policy.rs`). On a local model the `low` call also thinks
+[to a quarter of the limit](#thinking-allowance-of-local-models).
 
 Changing the effort between calls changes the request's reasoning fields, which can break a
 provider's cached prompt prefix. Anthropic's budgeted thinking is the clear case: a change of the thinking
@@ -2482,6 +2560,14 @@ is a separate, later item; the benchmark is how its gain will be judged.
   runtime now in use `(this machine)`. A paired phone's connection may
   not call the benchmark methods and is not sent `models.bench_progress` (it names models and
   carries error text).
+
+### Tuning a local model (implemented)
+
+`imperium models tune <model>` (or Tune in the Local models dialog) searches the server settings you
+have not set yourself and keeps the fastest that fits in memory. It loads the model many times, takes
+at most 30 minutes unless `--minutes` says otherwise, and can be cancelled. The profile is used until
+the model file, the runtime build or the hardware changes. `models.local.tuned_profiles = false`
+([10](10-configuration.md)) loads every model as your own settings say and keeps the profiles.
 
 ## Cost accounting
 

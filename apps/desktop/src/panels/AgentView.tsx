@@ -15,6 +15,7 @@ import { JumpToLatest } from "../components/JumpToLatest";
 import { ModelName } from "../components/ModelName";
 import { Menu } from "../components/Menu";
 import { Notice, ToolGroup } from "@imperium/ui";
+import { ProgramCard } from "./ProgramCard";
 import { WaitLine } from "../components/WaitLine";
 import {
   type DaemonClient,
@@ -183,7 +184,7 @@ export function AgentView({
               onClick={() => act(() => onResume(task.taskId, RESUME_TEXT))}
               title="Resume from where it paused, with its saved conversation"
             >
-              <Play aria-hidden="true" /> Resume
+              <Play aria-hidden="true" /> {busyAction ? "Working…" : "Resume"}
             </button>
           )}
           {paused && onCancel && !archived && (
@@ -195,6 +196,7 @@ export function AgentView({
                   icon: CircleX,
                   danger: true,
                   disabled: busyAction,
+                  reason: busyAction ? "wait for the action in progress" : undefined,
                   title: "End it without resuming",
                   onSelect: () => act(() => onCancel(task.taskId)),
                 },
@@ -212,6 +214,8 @@ export function AgentView({
         {items.map((item) =>
           item.kind === "tools" ? (
             <ToolGroup key={item.index} calls={item.calls} />
+          ) : item.kind === "program" ? (
+            <ProgramCard key={item.index} program={item.program} calls={item.calls} />
           ) : (
             <EntryView
               key={item.index}

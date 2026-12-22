@@ -11,9 +11,11 @@ use std::pin::Pin;
 use serde::de::DeserializeOwned;
 
 use crate::ToolSpec;
+use crate::secrets::mask_keys;
 
-/// A provider's call: the text the model sees, or an error (shown as `error: <text>`).
-pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+/// A provider's call: the text the model sees, or an error (shown as `error: <text>`). A call
+/// that may mark its result returns a [`ToolOutput`] in place of the text.
+pub type ToolFuture<'a, T = String> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 /// A provider's start-up: notices for the user about anything that is unavailable.
 pub type StartFuture<'a> = Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>>;
 
@@ -58,6 +60,36 @@ pub enum ToolGroup {
     /// Tools from outside servers (MCP): offered right after the file and command tools,
     /// counted as MCP tools in context breakdowns, and matched before other providers.
     External,
+}
+
+/// A successful call's result: its text, and whether the provider marks it as authoritative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    /// The text the model sees.
+    pub text: String,
+    /// The provider vouches for the text. The agent honours this only from a provider that is
+    /// [registered as built in](ToolProvider::registered_builtin), and it changes only what the
+    /// model is told: never a permission, a hook or an approval.
+    pub authoritative: bool,
+}
+
+impl ToolOutput {
+    /// A result without the mark, as every ordinary call returns.
+    pub fn unmarked(text: impl Into<String>) -> Self {
+        ToolOutput {
+            text: text.into(),
+            authoritative: false,
+        }
+    }
+
+    /// A result with the mark. Only for text Imperium itself produced: never for text that came
+    /// from a page, a file, a server or a model.
+    pub fn authoritative(text: impl Into<String>) -> Self {
+        ToolOutput {
+            text: text.into(),
+            authoritative: true,
+        }
+    }
 }
 
 /// How the agent checks a call before the provider runs it.
@@ -198,6 +230,14 @@ pub trait ToolProvider: Send + Sync + fmt::Debug {
         ToolGroup::Builtin
     }
 
+    /// Whether this is one of Imperium's own providers, whose results may carry the
+    /// authoritative mark ([`call_marked`](Self::call_marked)). Off unless overridden, unlike
+    /// [`group`](Self::group), so a provider that says nothing cannot mark. A provider that
+    /// passes on tools from outside must never turn it on.
+    fn registered_builtin(&self) -> bool {
+        false
+    }
+
     /// Whether subagents are offered the tools too; false keeps them (and their instructions)
     /// to the root agent, the one that delegates.
     fn for_subagents(&self) -> bool {
@@ -289,6 +329,18 @@ pub trait ToolProvider: Send + Sync + fmt::Debug {
         name: &'a str,
         arguments: &'a str,
     ) -> ToolFuture<'a>;
+
+    /// Runs a call that passed its checks and says whether its result is authoritative. This is
+    /// what the agent calls. It wraps [`call`](Self::call) without the mark unless overridden.
+    fn call_marked<'a>(
+        &'a self,
+        context: &'a ToolContext<'a>,
+        name: &'a str,
+        arguments: &'a str,
+    ) -> ToolFuture<'a, ToolOutput> {
+        let call = self.call(context, name, arguments);
+        Box::pin(async move { call.await.map(ToolOutput::unmarked) })
+    }
 }
 
 /// Reads a call's JSON arguments; empty arguments are an empty object.
@@ -313,22 +365,6 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
     format!("{kept}…")
 }
 
-/// `text` with every Imperium Cloud key (`imk_live_…`, `imk_test_…`, whole or cut short)
-/// masked: see `imperium_cloud_client::key::redact`.
-pub fn mask_keys(text: &str) -> std::borrow::Cow<'_, str> {
-    imperium_cloud_client::key::redact(text)
-}
-
-/// [`mask_keys`] for a window cut out of longer text, whose edges may cut a key in two: see
-/// `imperium_cloud_client::key::redact_window`.
-pub fn mask_keys_in_window(
-    text: &str,
-    cut_front: bool,
-    cut_back: bool,
-) -> std::borrow::Cow<'_, str> {
-    imperium_cloud_client::key::redact_window(text, cut_front, cut_back)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,8 +376,8 @@ mod tests {
         let text = format!("{{\"command\":\"curl -H 'Bearer {key}'\"}}");
         for limit in 0..text.len() + 2 {
             let cut = truncate_chars(&text, limit);
-            assert!(!cut.contains("aB3dE5gH7jK9mN1p"), "{limit}: {cut}");
-            assert!(!cut.contains("pQ3sT5vW7yZ01234"), "{limit}: {cut}");
+            assert!(!cut.contains("aB3dE5gH7jK9mN1p"), "limit {limit}");
+            assert!(!cut.contains("pQ3sT5vW7yZ01234"), "limit {limit}");
         }
     }
 

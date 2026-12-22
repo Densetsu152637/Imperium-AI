@@ -168,6 +168,22 @@ impl DaemonState {
         crate::project_agent::start_environment_agents(self);
     }
 
+    /// Tries again to start the persistent agents that could not, after a settings change.
+    pub(crate) fn retry_failed_environment_agents(&self) {
+        let failed = self.project_agents.environments_with_start_errors();
+        // Starting a session needs the async runtime.
+        if failed.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        for environment_id in failed {
+            me.sync_environment_agent(&environment_id);
+        }
+        self.announce_environments();
+    }
+
     /// Starts an environment's persistent agents that are not running and stops the ones that
     /// were deleted.
     pub fn sync_environment_agent(self: &Arc<Self>, environment_id: &str) {
@@ -268,7 +284,10 @@ impl DaemonState {
 
     /// The environments, with which of them can start sessions on git worktrees.
     pub fn environment_list(&self) -> imperium_protocol::methods::EnvironmentListResult {
-        let environments = self.environments.list();
+        let mut environments = self.environments.list();
+        for env in &mut environments {
+            self.project_agents.fill_start_errors(&mut env.agents);
+        }
         let git = environments
             .iter()
             .filter(|env| env.runtime == imperium_protocol::methods::EnvironmentRuntime::Local)

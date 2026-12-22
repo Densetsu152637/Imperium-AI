@@ -13,11 +13,13 @@ use imperium_local::runtime::{
     Roots, SOURCE_CUSTOM, SOURCE_DETECTED, llama_cpp_ref, resolve, server_path,
 };
 use imperium_local::runtime_check::home_dir;
-use imperium_local::scan::{Format, Skipped, scan};
+use imperium_local::scan::{Format, Scan, Skipped, scan};
 use imperium_local::supervisor::{CPU_LANE_SLOTS, CpuLane, LoadedStatus, Runtimes, Supervisor};
 use imperium_protocol::methods::{
     GpuInfo, HardwareInfo, LocalModelListResult, LocalModelRow, RuntimeInfo, SkippedModel,
 };
+
+pub(crate) mod tune;
 
 use crate::residency::{MachineProbe, MemoryProbe, ResidencyController};
 
@@ -44,6 +46,8 @@ pub struct LocalRuntime {
     /// The data folder, where an approved `ncm-server` is recorded
     /// ([`imperium_local::ncm_runtime`]); `None` in tests.
     ncm_data: Option<PathBuf>,
+    /// Tuning runs and the tuned-profile files ([`tune`]).
+    tuning: Arc<tune::Tuning>,
 }
 
 fn set_server(
@@ -68,6 +72,17 @@ pub(crate) fn scan_folders(paths: &Paths, settings: &Settings) -> Vec<PathBuf> {
         folders.push(downloads);
     }
     folders
+}
+
+/// Scans `folders`, with what the Hub's card tags said of the downloaded models put on them.
+fn scan_marked(paths: &Paths, settings: &Settings, folders: &[PathBuf]) -> Scan {
+    let mut found = scan(folders);
+    crate::hub_tags::mark(
+        paths.data_dir(),
+        &settings.models.download_dir(paths.data_dir()),
+        &mut found.models,
+    );
+    found
 }
 
 /// The local models pinned to the CPU lane by `placement = "cpu"` rows of the model table, with
@@ -107,6 +122,7 @@ impl LocalRuntime {
             launcher: None,
             vllm_available: VLLM_NATIVE,
             ncm_data: None,
+            tuning: Arc::new(tune::Tuning::new(None)),
         }
     }
 
@@ -119,7 +135,7 @@ impl LocalRuntime {
         if folders.is_empty() {
             return None;
         }
-        let found = scan(&folders);
+        let found = scan_marked(paths, settings, &folders);
         let hardware = probe(&settings.hardware);
         let llamacpp = &settings.runtime.llamacpp;
         let (pack, server) = server_path(llamacpp, &Roots::of(paths), &hardware);
@@ -156,6 +172,7 @@ impl LocalRuntime {
             )),
         );
         supervisor.set_cpu_pinned(cpu_pins(settings));
+        supervisor.set_not_offered(switched_off(&supervisor, settings));
         // Memory estimates corrected by what benchmark runs measured on this hardware.
         let (fingerprint, _) = crate::bench::fingerprint(&hardware, "llamacpp", &pack, &server);
         supervisor.set_calibration(Arc::new(imperium_local::calibration::Calibration::open(
@@ -177,7 +194,12 @@ impl LocalRuntime {
             launcher: Some(launcher),
             vllm_available,
             ncm_data: Some(paths.data_dir().to_path_buf()),
+            tuning: Arc::new(tune::Tuning::new(Some(paths.data_dir().to_path_buf()))),
         };
+        local
+            .supervisor
+            .set_use_tuned_profiles(settings.models.local.tuned_profiles);
+        local.refresh_tuned();
         local.detect_if_missing(paths, settings);
         Some(local)
     }
@@ -236,6 +258,7 @@ impl LocalRuntime {
     /// `detected`).
     pub fn set_server(&self, label: String, server: PathBuf) {
         set_server(&self.server, self.launcher.as_deref(), label, server);
+        self.refresh_tuned();
     }
 
     /// When neither a custom `llama-server` nor an installed build is there, looks for a
@@ -254,6 +277,7 @@ impl LocalRuntime {
         let hardware = self.hardware.clone();
         let llamacpp = settings.runtime.llamacpp.clone();
         let roots = Roots::of(paths);
+        let (supervisor, tuning) = (Arc::clone(&self.supervisor), Arc::clone(&self.tuning));
         tokio::spawn(async move {
             let resolved = resolve(&llamacpp, &roots, &hardware, home_dir().as_deref()).await;
             if resolved.source != SOURCE_DETECTED {
@@ -271,6 +295,8 @@ impl LocalRuntime {
                     resolved.label(),
                     resolved.server,
                 );
+                let server = slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                tune::refresh(&tuning, &supervisor, &hardware, &server);
             }
         });
     }
@@ -280,10 +306,21 @@ impl LocalRuntime {
     /// saves (see `DaemonState::rescan_local_models`), so a save made meanwhile is not undone.
     pub fn rescan(&self, paths: &Paths, settings: &Settings) {
         let folders = scan_folders(paths, settings);
-        let found = scan(&folders);
+        let found = scan_marked(paths, settings, &folders);
         tracing::info!(models = found.models.len(), "local models scanned again");
         self.supervisor.set_models(found.models);
         *self.scanned.lock().unwrap_or_else(PoisonError::into_inner) = (folders, found.skipped);
+        self.refresh_tuned();
+    }
+
+    /// Hands the supervisor the tuned profiles that are still valid.
+    pub(crate) fn refresh_tuned(&self) {
+        tune::refresh(
+            &self.tuning,
+            &self.supervisor,
+            &self.hardware,
+            &self.server(),
+        );
     }
 
     /// `gpu`, `partial`, `cpu`, or `none`: how a model with `placement` would load.
@@ -298,9 +335,13 @@ impl LocalRuntime {
     /// Hands the supervisor the per-model settings and CPU-lane pins in `settings`; loaded models
     /// whose launch shape changed restart once nothing is using them.
     pub fn apply_model_settings(&self, settings: &Settings) {
+        self.supervisor
+            .set_not_offered(switched_off(&self.supervisor, settings));
         self.supervisor.set_cpu_pinned(cpu_pins(settings));
         self.supervisor
             .set_model_settings(settings.runtime.llamacpp.models.clone());
+        self.supervisor
+            .set_use_tuned_profiles(settings.models.local.tuned_profiles);
     }
 
     /// The memory local models may use.
@@ -347,6 +388,9 @@ impl LocalRuntime {
 
     /// Why a model cannot load, if it cannot: its own problem, or no vLLM to serve its folder.
     fn model_problem(&self, model: &imperium_local::scan::LocalModel) -> Option<String> {
+        if let Some(cause) = self.supervisor.unusable_cause(&model.id) {
+            return Some(format!("unusable: it failed to load twice with {cause}"));
+        }
         self.ncm_problem(model).or_else(|| {
             (model.format == Format::Safetensors && !self.vllm_available).then(|| {
                 let message = if cfg!(windows) {
@@ -380,11 +424,12 @@ impl LocalRuntime {
         };
         // A pool cut to fit beside the loaded models is all one agent could use.
         let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool).max(1);
-        let planned_context = if planned_pool < launch.pool_tokens {
-            launch.context.min(planned_pool)
-        } else {
-            launch.context
-        };
+        let context = crate::model_config::listed_context(
+            status.map(|s| s.context),
+            launch.context,
+            launch.pool_tokens,
+            planned_pool,
+        );
         let mut row = LocalModelRow {
             overhead_base_bytes: None,
             overhead_bytes_per_token: None,
@@ -397,8 +442,9 @@ impl LocalRuntime {
             repo: model.repo.clone(),
             mmproj: model.mmproj.as_ref().map(|path| path.display().to_string()),
             problem: self.model_problem(model),
+            refusals_removed: model.refusals_removed(),
             architecture: model.info.architecture.clone(),
-            quantization: model.info.quantization().map(str::to_string),
+            quantization: model.info.quantization_label(&model.path),
             parts: model.parts,
             size_bytes: model.size_bytes,
             context_length: model.info.context_length,
@@ -426,7 +472,7 @@ impl LocalRuntime {
             queued: status.map_or(0, |s| s.queued),
             cpu_lane,
             tokens_per_s: self.supervisor.tokens_per_s(&model.id),
-            context: status.map_or(planned_context, |s| s.context),
+            context,
             context_auto: launch.context_auto,
             pool_tokens: status.map_or(planned_pool, |s| s.pool_tokens),
             pool_reserved_tokens: status.map_or(0, |s| s.pool_reserved_tokens),
@@ -451,7 +497,11 @@ impl LocalRuntime {
             expert_layers: (footprint.experts.layers > 0).then_some(footprint.experts.layers),
         };
         // The KV cache at the context an agent gets on it.
-        crate::downloads::Kv::of_local(&model.info, row.context).fill_row(&mut row);
+        let kv = match crate::model_config::kv_context(row.context, model.info.context_length) {
+            Some(tokens) => crate::downloads::Kv::of_local(&model.info, tokens),
+            None => crate::downloads::Kv::unknown("the model's context is unknown".into()),
+        };
+        kv.fill_row(&mut row);
         row
     }
 
@@ -528,6 +578,19 @@ impl LocalRuntime {
             local_enabled: true,
         }
     }
+}
+
+/// The local models the settings keep from running.
+fn switched_off(supervisor: &Supervisor, settings: &Settings) -> std::collections::HashSet<String> {
+    supervisor
+        .models()
+        .into_iter()
+        .filter(|model| {
+            let spec = format!("{}:{}", model.format.endpoint(), model.id);
+            settings.models.is_disabled(&spec)
+        })
+        .map(|model| model.id)
+        .collect()
 }
 
 /// The launcher for the model servers, and whether vLLM can run (inside WSL2 on Windows).

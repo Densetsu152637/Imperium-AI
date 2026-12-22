@@ -147,6 +147,12 @@ async fn a_call_runs_on_the_cpu_only_beside_a_generating_agent_and_moves_to_the_
     assert_eq!(supervisor.loaded().len(), 2);
     drop(lease);
     drop(generating);
+    // Just loaded, it is not restarted at once: this call runs on it as it is.
+    drop(supervisor.acquire("worker", "b/root").await.unwrap());
+    assert!(!worker(&supervisor).all_layers_on_gpu);
+    tokio::time::pause();
+    tokio::time::advance(imperium_local::elastic::GROW_DWELL).await;
+    tokio::time::resume();
     // The GPU went idle: at its next call the worker is placed on the GPU (the idle emperor
     // gives way) instead of running on the CPU alone.
     let lease = tokio::time::timeout(
@@ -168,6 +174,14 @@ async fn a_call_runs_on_the_cpu_only_beside_a_generating_agent_and_moves_to_the_
     );
     drop(lease);
     assert_eq!(reason_of(&moves, "unload", "worker").await, Reason::Promote);
+    // The load after the restart says why it happened. The recorder runs in a task of its own.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(lock(&moves).iter().any(|m| {
+        m.action.name() == "load"
+            && m.detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("restarted to move it to the GPU"))
+    }));
 }
 
 #[tokio::test]

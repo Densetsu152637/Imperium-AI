@@ -9,7 +9,7 @@ use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
 use imperium_policy::permissions::{Permissions, SharedRules};
-use imperium_protocol::session::{AgentEvent, PermissionDecision, SessionEvent};
+use imperium_protocol::session::{AgentEvent, PermissionDecision, PermissionOption, SessionEvent};
 use imperium_tools::Workspace;
 use tokio::sync::broadcast;
 
@@ -209,6 +209,7 @@ async fn an_approved_write_changes_the_file_and_the_turn_reports_cost() {
         usage,
         cost_usd,
         steps,
+        ..
     } = next(&mut events).await
     else {
         panic!("expected the turn to complete");
@@ -272,11 +273,12 @@ async fn a_denied_command_does_not_run() {
     assert!(!dir.path().join("ran.txt").exists());
 }
 
+/// Commands have no session allowance: an older client that answers "for this session" allows the
+/// one call, and the same line asks again.
 #[tokio::test]
-async fn always_this_session_on_a_command_covers_that_exact_command_only() {
+async fn a_command_allowed_for_the_session_asks_again() {
     let endpoint = scripted_endpoint(vec![
         tool_call_body("run_command", r#"{"command":"echo one > one.txt"}"#),
-        tool_call_body("run_command", r#"{"command":"echo two > two.txt"}"#),
         tool_call_body("run_command", r#"{"command":"echo one > one.txt"}"#),
         text_body("Done."),
     ])
@@ -286,22 +288,257 @@ async fn always_this_session_on_a_command_covers_that_exact_command_only() {
     let mut events = session.subscribe();
     session.send("run them".into()).unwrap();
     let (seen, asked) = run_turn(&session, &mut events, PermissionDecision::AllowForSession).await;
-    // Allowing `echo one` for the session did not allow `echo two`, which asked in its turn;
-    // `echo one` again ran without asking.
-    let summaries: Vec<&String> = seen
-        .iter()
-        .filter_map(|event| match event {
-            SessionEvent::PermissionRequested { summary, .. } => Some(summary),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(asked, ["run_command", "run_command"], "{summaries:?}");
-    assert!(summaries[0].contains("echo one"), "{summaries:?}");
-    assert!(summaries[1].contains("echo two"), "{summaries:?}");
-    assert_eq!(finished(&seen).len(), 3, "{seen:?}");
+    assert_eq!(asked, ["run_command", "run_command"], "{seen:?}");
+    assert_eq!(finished(&seen).len(), 2, "{seen:?}");
     assert!(finished(&seen).iter().all(|(ok, _)| *ok), "{seen:?}");
     assert!(dir.path().join("one.txt").exists());
-    assert!(dir.path().join("two.txt").exists());
+}
+
+/// The options and suggested rule patterns of each permission request in `seen`.
+fn offers(seen: &[SessionEvent]) -> Vec<(Vec<PermissionOption>, Vec<String>)> {
+    seen.iter()
+        .filter_map(|event| match event {
+            SessionEvent::PermissionRequested {
+                options,
+                suggested_rules,
+                ..
+            } => Some((
+                options.clone(),
+                suggested_rules
+                    .iter()
+                    .map(|rule| rule.pattern.clone())
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn edits_allowed_for_the_session_run_in_the_working_folder_and_commands_still_ask() {
+    use PermissionOption::{
+        Allow, AllowAlways, AllowAndSwitchMode, AllowForSession, Deny, DenyWithComment,
+    };
+    let endpoint = scripted_endpoint(vec![
+        tool_call_body("write_file", r#"{"path":"a.txt","content":"a"}"#),
+        tool_call_body("write_file", r#"{"path":"sub/b.txt","content":"b"}"#),
+        tool_call_body(
+            "edit_file",
+            r#"{"path":"a.txt","old_string":"a","new_string":"c"}"#,
+        ),
+        tool_call_body(
+            "run_command",
+            r#"{"command":"cargo --list && git status && npm run x"}"#,
+        ),
+        text_body("Done."),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(endpoint, dir.path());
+    let mut events = session.subscribe();
+    session.send("edit".into()).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let event = next(&mut events).await;
+        if let SessionEvent::PermissionRequested {
+            request_id, tool, ..
+        } = &event
+        {
+            let answer = if tool == "run_command" {
+                PermissionDecision::deny_with("not now")
+            } else {
+                PermissionDecision::AllowForSession
+            };
+            session.respond(*request_id, answer).unwrap();
+        }
+        let done = matches!(event, SessionEvent::TurnCompleted { .. });
+        seen.push(event);
+        if done {
+            break;
+        }
+    }
+    // One question for the three edits, one for the command.
+    let offers = offers(&seen);
+    assert_eq!(offers.len(), 2, "{offers:?}");
+    assert_eq!(
+        offers[0].0,
+        [
+            Allow,
+            AllowAlways,
+            AllowForSession,
+            AllowAndSwitchMode,
+            Deny,
+            DenyWithComment
+        ]
+    );
+    assert_eq!(
+        offers[1].0,
+        [
+            Allow,
+            AllowAlways,
+            AllowAndSwitchMode,
+            Deny,
+            DenyWithComment
+        ]
+    );
+    // `cargo --list` would allow every cargo command, `cargo run` included: it gets no rule.
+    assert_eq!(offers[1].1, ["git status", "npm run"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "c"
+    );
+    assert!(dir.path().join("sub/b.txt").exists());
+}
+
+/// Two writes in one answer of the model, then whatever `after` holds.
+fn two_writes(after: &str) -> Vec<String> {
+    let calls = serde_json::json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"id":"a","function":{"name":"write_file",
+            "arguments":"{\"path\":\"a.txt\",\"content\":\"a\"}"}},
+        {"index":1,"id":"b","function":{"name":"write_file",
+            "arguments":"{\"path\":\"b.txt\",\"content\":\"b\"}"}}
+    ]}}]});
+    vec![
+        format!("data: {calls}\n\ndata: [DONE]\n\n"),
+        text_body(after),
+    ]
+}
+
+/// Answers the first request of a turn with `answer` and allows the rest; the turn's events.
+async fn answer_first(
+    session: &Session,
+    events: &mut broadcast::Receiver<AgentEvent>,
+    answer: PermissionDecision,
+) -> Vec<SessionEvent> {
+    let mut answer = Some(answer);
+    let mut seen = Vec::new();
+    loop {
+        let event = next(events).await;
+        if let SessionEvent::PermissionRequested { request_id, .. } = &event {
+            let decision = answer.take().unwrap_or(PermissionDecision::Allow);
+            session.respond(*request_id, decision).unwrap();
+        }
+        let done = matches!(
+            event,
+            SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+        );
+        seen.push(event);
+        if done {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bare_no_stops_the_root_turn_and_the_next_message_starts_another() {
+    let (endpoint, requests) = recording_endpoint(two_writes("Understood.")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(endpoint, dir.path());
+    let mut events = session.subscribe();
+    session.send("write both".into()).unwrap();
+    let seen = answer_first(&session, &mut events, PermissionDecision::Deny).await;
+    // The second write neither asked nor ran, and the model was not called again.
+    assert_eq!(offers(&seen).len(), 1, "{seen:?}");
+    let results = finished(&seen);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results.iter().all(|(ok, _)| !ok), "{results:?}");
+    assert!(results[1].1.contains("was not run"), "{results:?}");
+    assert!(!dir.path().join("a.txt").exists() && !dir.path().join("b.txt").exists());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(seen.iter().any(|event| matches!(event,
+        SessionEvent::Notice { message } if message.contains("the turn stopped"))));
+    assert!(matches!(
+        seen.last(),
+        Some(SessionEvent::TurnCompleted { .. })
+    ));
+
+    // The stop belongs to that turn: the next one runs, with both results in its history.
+    session.send("go on".into()).unwrap();
+    let again = answer_first(&session, &mut events, PermissionDecision::Allow).await;
+    assert!(matches!(
+        again.last(),
+        Some(SessionEvent::TurnCompleted { .. })
+    ));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let tools = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count();
+    assert_eq!(tools, 2);
+}
+
+#[tokio::test]
+async fn a_comment_on_a_no_reaches_the_agent_and_the_turn_goes_on() {
+    let (endpoint, requests) = recording_endpoint(two_writes("Using b.txt.")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(endpoint, dir.path());
+    let mut events = session.subscribe();
+    session.send("write both".into()).unwrap();
+    let seen = answer_first(
+        &session,
+        &mut events,
+        PermissionDecision::deny_with("only b.txt, please"),
+    )
+    .await;
+    assert_eq!(offers(&seen).len(), 2, "{seen:?}");
+    assert!(!dir.path().join("a.txt").exists() && dir.path().join("b.txt").exists());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let told = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .unwrap();
+    assert!(told.starts_with("The user denied this action."), "{told}");
+    assert!(told.contains("only b.txt, please"), "{told}");
+}
+
+/// A call the floor covers, an ask rule's call and a call in a capped turn are asked one time only.
+#[tokio::test]
+async fn a_call_that_must_ask_every_time_offers_this_call_or_no() {
+    for (what, command, ask_rule, capped) in [
+        ("floor", "rm -rf keep", false, false),
+        ("ask rule", "git status", true, false),
+        ("cap", "git status", false, true),
+    ] {
+        let endpoint = scripted_endpoint(vec![
+            tool_call_body(
+                "run_command",
+                &serde_json::json!({"command": command}).to_string(),
+            ),
+            text_body("Done."),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let list: &[_] = if ask_rule {
+            &[("run_command", "git", RuleAction::Ask)]
+        } else {
+            &[]
+        };
+        let workspace = Workspace::new(dir.path())
+            .unwrap()
+            .with_permissions(Permissions::new(rules(list), SharedRules::default()));
+        if capped {
+            workspace.permissions().cap_for_life();
+        }
+        let session = start_in(endpoint, dir.path(), workspace);
+        let mut events = session.subscribe();
+        session.send("go".into()).unwrap();
+        let seen = answer_first(&session, &mut events, PermissionDecision::Deny).await;
+        assert_eq!(
+            offers(&seen),
+            [(
+                vec![PermissionOption::Allow, PermissionOption::Deny],
+                Vec::new()
+            )],
+            "{what}"
+        );
+    }
 }
 
 fn rules(list: &[(&str, &str, RuleAction)]) -> SharedRules {
@@ -379,21 +616,22 @@ async fn a_deny_rule_refuses_without_asking_and_an_ask_rule_asks_for_reads() {
     assert!(output.contains("permission rule denies"), "{output}");
     assert!(!dir.path().join("secrets").exists());
 
-    // The read asks, because of the environment's ask rule, and offers a rule to always allow.
+    // The read asks, because of the environment's ask rule: every time, so it offers no rule.
     next(&mut events).await;
     let SessionEvent::PermissionRequested {
         request_id,
         tool,
         suggested_rule,
+        options,
+        suggested_rules,
         ..
     } = next(&mut events).await
     else {
         panic!("expected the read to ask");
     };
     assert_eq!(tool, "read_file");
-    let suggested = suggested_rule.expect("a suggested rule");
-    assert_eq!(suggested.tool, "read_file");
-    assert!(suggested.pattern.ends_with("/**"), "{}", suggested.pattern);
+    assert!(suggested_rule.is_none() && suggested_rules.is_empty());
+    assert_eq!(options, [PermissionOption::Allow, PermissionOption::Deny]);
     session
         .respond(request_id, PermissionDecision::Allow)
         .unwrap();
@@ -614,6 +852,15 @@ async fn a_single_call_subagent_ignores_stray_tool_calls() {
     assert_eq!(result.report, "x = 2");
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 /// Every event until the turn ends, answering permission requests with `answer` (and recording
 /// which tools asked).
 async fn run_turn(
@@ -630,7 +877,7 @@ async fn run_turn(
         } = &event
         {
             asked.push(tool.clone());
-            session.respond(*request_id, answer).unwrap();
+            session.respond(*request_id, going_on(&answer)).unwrap();
         }
         let done = matches!(
             event,

@@ -1,6 +1,14 @@
+use ::ratio::host::DeniedBy;
+use imperium_protocol::session::PermissionOption;
 use imperium_protocol::subagent_result::ResultLesson;
 
 use super::*;
+
+/// What the agent is told when the user declined to save a memory.
+const DECLINED_SAVE: &str = "The user declined to save this memory.";
+
+/// The most memories `memory_search` answers with.
+const MAX_FOUND: usize = 8;
 
 impl Agent {
     pub(super) fn memory(&self) -> Result<&SessionMemory, String> {
@@ -10,6 +18,29 @@ impl Agent {
             .ok_or_else(|| "memory is disabled".to_string())
     }
 
+    /// Whether this agent's memory tools keep private memories to themselves: the session has
+    /// secrecy labels on and a Ratio harness runs, its root's or this subagent's own. A tool
+    /// result carries no label, so only the harness's typed built-ins read a private memory
+    /// there. It is decided here, where the text is made, so it holds however the call came: from
+    /// a program, a subagent, or with arguments a hook rewrote.
+    fn withholds_private(&self) -> bool {
+        self.shared.workspace.permissions().secrecy().is_some()
+            && (self.ratio.is_some() || lock(&self.shared.ratio_harness).is_some())
+    }
+
+    /// The refusal of a read because of `what`: how the text asked for is private.
+    fn private_denied(&self, what: &str) -> String {
+        self.denied(
+            DeniedBy::Secrecy,
+            format!(
+                "{what}, and this session keeps private memories out of tool results \
+                 (`ratio.secrets.enabled`)"
+            ),
+        )
+    }
+
+    /// The memories that match. Private ones are left out, unmentioned, where
+    /// [`Self::withholds_private`].
     pub(super) fn memory_search(&self, arguments: &str) -> Result<String, String> {
         #[derive(Deserialize)]
         struct Args {
@@ -20,6 +51,9 @@ impl Agent {
         let args: Args = parse(arguments)?;
         let memory = self.memory()?;
         let (wanted, alias) = search_scopes(args.scope.as_deref())?;
+        let withhold = self.withholds_private();
+        // Private hits are dropped before the count, so they take no public one's place.
+        let limit = if withhold { usize::MAX } else { MAX_FOUND };
         let mut found = Vec::new();
         if wanted.contains(&Scope::Environment)
             && let Some(environment) = &memory.environment
@@ -27,13 +61,14 @@ impl Agent {
             found.extend(imperium_memory::environment::search(
                 &environment.read(),
                 &args.query,
-                8,
+                limit,
             ));
         }
         if wanted.contains(&Scope::Global) {
-            found.extend(memory.store.search(&args.query, 8));
+            found.extend(memory.store.search(&args.query, limit));
         }
-        found.truncate(8);
+        found.retain(|entry| !(withhold && entry.private));
+        found.truncate(MAX_FOUND);
         let mut text = if found.is_empty() {
             "No memories match.".to_string()
         } else {
@@ -75,7 +110,8 @@ impl Agent {
     }
 
     /// `Memory.md`, a section of it, or a global entry, by name; a section of the environment's
-    /// first, since environment memory takes precedence over global memory.
+    /// first, since environment memory takes precedence over global memory. A private one, or a
+    /// `Memory.md` with a private section, is refused where [`Self::withholds_private`].
     pub(super) fn memory_read_named(
         &self,
         memory: &SessionMemory,
@@ -88,6 +124,15 @@ impl Agent {
                 .as_ref()
                 .ok_or("this session is not in an environment, so it has no Memory.md")?;
             let text = environment.read();
+            if self.withholds_private()
+                && imperium_memory::environment::sections(&text)
+                    .iter()
+                    .any(|section| section.private)
+            {
+                return Err(self.private_denied(
+                    "Memory.md has a section the user keeps private (read another by its name)",
+                ));
+            }
             return Ok(if text.trim().is_empty() {
                 "Memory.md is empty.".to_string()
             } else {
@@ -103,6 +148,9 @@ impl Agent {
                 .into_iter()
                 .find(|section| section.name == name)
         {
+            if section.private && self.withholds_private() {
+                return Err(self.private_denied("the user keeps this memory private"));
+            }
             let kind = if section.kind.is_empty() {
                 "project"
             } else {
@@ -119,6 +167,9 @@ impl Agent {
             None
         };
         let entry = found.ok_or_else(|| format!("no memory named {name:?}"))?;
+        if entry.private && self.withholds_private() {
+            return Err(self.private_denied("the user keeps this memory private"));
+        }
         Ok(format!(
             "{} ({}, {}, saved {}): {}\n\n{}",
             entry.name,
@@ -149,7 +200,8 @@ impl Agent {
         }
         match memory.policy(scope) {
             WritePolicy::Off => {
-                return Err(format!("saving {} memories is turned off", scope.as_str()));
+                let text = format!("saving {} memories is turned off", scope.as_str());
+                return Err(self.denied(DeniedBy::Rule, text));
             }
             WritePolicy::Ask => {
                 let summary = format!(
@@ -159,9 +211,8 @@ impl Agent {
                     args.description,
                     truncate(&args.body, 600)
                 );
-                if !self.approve("memory_remember", &summary).await {
-                    return Err("The user declined to save this memory.".into());
-                }
+                self.approve("memory_remember", &summary, DECLINED_SAVE)
+                    .await?;
             }
             WritePolicy::Auto => {}
         }
@@ -365,16 +416,14 @@ impl Agent {
             memory.policy(scope)
         };
         match policy {
-            WritePolicy::Off => Err(format!(
-                "changing {} memories is turned off (cannot {verb})",
-                scope.as_str()
-            )),
+            WritePolicy::Off => {
+                let scope = scope.as_str();
+                let text = format!("changing {scope} memories is turned off (cannot {verb})");
+                Err(self.denied(DeniedBy::Rule, text))
+            }
             WritePolicy::Ask => {
-                if self.approve(tool, summary).await {
-                    Ok(())
-                } else {
-                    Err(format!("The user declined to {verb} this memory."))
-                }
+                let declined = format!("The user declined to {verb} this memory.");
+                self.approve(tool, summary, &declined).await
             }
             WritePolicy::Auto => Ok(()),
         }
@@ -396,7 +445,8 @@ impl Agent {
             .map_err(|error| error.to_string())?;
         match memory.environment_policy() {
             WritePolicy::Off => {
-                return Err("saving environment memories is turned off".into());
+                let text = "saving environment memories is turned off".into();
+                return Err(self.denied(DeniedBy::Rule, text));
             }
             WritePolicy::Ask => {
                 // The whole entry, so what is approved is what is written.
@@ -404,9 +454,8 @@ impl Agent {
                     "save environment memory {}: {}\n{}",
                     args.name, args.description, args.body
                 );
-                if !self.approve("memory_remember", &summary).await {
-                    return Err("The user declined to save this memory.".into());
-                }
+                self.approve("memory_remember", &summary, DECLINED_SAVE)
+                    .await?;
             }
             WritePolicy::Auto => {}
         }
@@ -587,6 +636,8 @@ impl LessonAsk {
                     tool: "memory_lesson".into(),
                     summary: proposal.summary(self.scope, &self.from),
                     suggested_rule: None,
+                    options: vec![PermissionOption::Allow, PermissionOption::Deny],
+                    suggested_rules: Vec::new(),
                     user_only: Some(true),
                 },
             );

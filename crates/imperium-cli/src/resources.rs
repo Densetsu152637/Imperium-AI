@@ -305,6 +305,8 @@ mod tests {
                 errors: 1,
                 last_error: Some("rate limited".into()),
             }],
+            units: Vec::new(),
+            watchdog_events: Vec::new(),
         };
         let mut drafted = snapshot.clone();
         drafted.local_models[0].draft_model = Some("qwen-0.5b".into());

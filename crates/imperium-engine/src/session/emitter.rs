@@ -213,7 +213,7 @@ pub(crate) struct PermissionBroker {
 pub(super) const WITHDRAWN_KEPT: usize = 64;
 
 /// How a permission request ended, as the engine sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reply {
     /// A client answered it.
     Decided(PermissionDecision),
@@ -284,6 +284,11 @@ impl PermissionBroker {
             withdrawn.pop_front();
         }
         true
+    }
+
+    /// Whether the request still waits for an answer.
+    pub(crate) fn is_pending(&self, id: u64) -> bool {
+        lock(&self.pending).contains_key(&id)
     }
 
     /// Whether the request was taken back unanswered (among the latest [`WITHDRAWN_KEPT`]).
@@ -389,18 +394,123 @@ impl Emitter {
             .unwrap_or(false)
     }
 
-    /// Whether the root's last recorded turn started without finishing.
-    pub(super) fn turn_was_running(&self) -> bool {
-        self.history
-            .lock()
-            .iter()
-            .rev()
-            .filter(|event| event.agent_id == ROOT_AGENT)
-            .find_map(|event| match event.event {
-                SessionEvent::TurnStarted { .. } => Some(true),
-                SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false)
+    /// What became of the root's last recorded turn.
+    pub(super) fn cut_off_turn(&self) -> CutOff {
+        let history = self.history.lock();
+        // The newest of `work_stopped` and `work_resumed`, if any. One from before the turn
+        // began counts too: a stop can arrive between a message being taken off the queue and
+        // its turn starting.
+        let mut stopped = None;
+        let mut began = false;
+        for event in history.iter().rev().filter(|e| e.agent_id == ROOT_AGENT) {
+            match event.event {
+                SessionEvent::WorkStopped {} => {
+                    stopped.get_or_insert(true);
+                }
+                SessionEvent::WorkResumed {} => {
+                    stopped.get_or_insert(false);
+                }
+                SessionEvent::TurnStarted { .. } => began = true,
+                SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } if !began => {
+                    break;
+                }
+                _ => {}
+            }
+            if began && stopped.is_some() {
+                break;
+            }
+        }
+        match (began, stopped) {
+            (false, _) => CutOff::No,
+            (true, Some(true)) => CutOff::Stopped,
+            (true, _) => CutOff::Running,
+        }
+    }
+
+    /// What a restart found of the root's last turn. Read as the session starts, before anyone
+    /// can act on it (a resume would otherwise read as a turn that was running), and tells the
+    /// session which message a held turn answers, which the daemon holds to limits.
+    pub(super) fn restart(&self, scopes_dir: &Path) -> Restart {
+        let cut_off = self.cut_off_turn();
+        let held = (cut_off == CutOff::Stopped)
+            .then(|| read_held_turn(scopes_dir))
+            .flatten();
+        if let Some(held) = &held {
+            self.controls.set_turn_message(held.message_id.clone());
+        }
+        Restart { cut_off, held }
+    }
+}
+
+/// Whether, and how, a restart cut off the root's last turn.
+#[derive(Debug, PartialEq, Eq, Default)]
+pub(super) enum CutOff {
+    /// The turn finished, or there was none.
+    #[default]
+    No,
+    /// It was running.
+    Running,
+    /// The user had it stopped.
+    Stopped,
+}
+
+/// The root's conversation as a stop halted it in the middle of a turn, kept so the turn can go
+/// on after a daemon restart.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct HeldTurn {
+    /// The message the turn answers: the daemon holds some messages' turns to limits.
+    pub(super) message_id: Option<String>,
+    pub(super) messages: Vec<imperium_api::ChatMessage>,
+}
+
+/// The root's last turn as a restart left it. The default is a new session's: none.
+#[derive(Debug, Default)]
+pub(super) struct Restart {
+    pub(super) cut_off: CutOff,
+    /// The conversation of a stopped turn, when it was kept.
+    pub(super) held: Option<HeldTurn>,
+}
+
+/// Beside the subagents' conversations, so it is deleted with the session. Not `.json`, which
+/// is read as a subagent's record.
+fn held_turn_path(scopes_dir: &Path) -> PathBuf {
+    agents_dir(scopes_dir).join("root.held")
+}
+
+fn read_held_turn(scopes_dir: &Path) -> Option<HeldTurn> {
+    let bytes = std::fs::read(held_turn_path(scopes_dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+impl Shared {
+    /// Keeps the running turn's conversation while the root waits out a stop.
+    pub(crate) fn keep_held_turn(&self, messages: &[imperium_api::ChatMessage]) {
+        let held = HeldTurn {
+            message_id: self.controls.turn_message(),
+            messages: messages.to_vec(),
+        };
+        let path = held_turn_path(&self.scopes_dir);
+        let written = serde_json::to_vec(&held)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| {
+                std::fs::create_dir_all(agents_dir(&self.scopes_dir))?;
+                let partial = path.with_extension("held.tmp");
+                std::fs::write(&partial, bytes)?;
+                std::fs::rename(&partial, &path)
+            });
+        if let Err(error) = written {
+            tracing::warn!(path = %path.display(), %error, "could not keep the stopped turn");
+            // An older copy would repeat work already done.
+            self.drop_held_turn();
+        }
+    }
+
+    pub(crate) fn drop_held_turn(&self) {
+        let path = held_turn_path(&self.scopes_dir);
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "could not remove the stopped turn");
+        }
     }
 }

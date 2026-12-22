@@ -277,3 +277,22 @@ async fn a_load_failure_fails_the_first_message_and_another_model_can_be_picked(
     ));
     assert_eq!(*script.calls.lock().unwrap(), ["hosted"]);
 }
+
+#[tokio::test]
+async fn only_a_local_turn_that_wrote_nothing_is_marked_so() {
+    for (model, marked) in [(local(), true), (hosted(), false)] {
+        let (runtime, script) = (Arc::new(Runtime::default()), Arc::new(Script::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let session = start(model, &runtime, &script, dir.path());
+        let mut events = session.subscribe();
+        // The model answers without calling any tool, whatever it was asked to do.
+        let end = turn(&session, &mut events, "make the replacements").await;
+        let SessionEvent::TurnCompleted {
+            no_file_changed, ..
+        } = end
+        else {
+            panic!("expected the turn to complete: {end:?}");
+        };
+        assert_eq!(no_file_changed, marked);
+    }
+}

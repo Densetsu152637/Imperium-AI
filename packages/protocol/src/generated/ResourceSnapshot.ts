@@ -5,6 +5,8 @@ import type { CpuUsage } from "./CpuUsage";
 import type { GpuUsage } from "./GpuUsage";
 import type { MemoryUsage } from "./MemoryUsage";
 import type { ProcessUsage } from "./ProcessUsage";
+import type { UnitUsage } from "./UnitUsage";
+import type { WatchdogEvent } from "./WatchdogEvent";
 
 /**
  * What the machine and the sessions are using.
@@ -29,4 +31,12 @@ local_models: Array<ActiveLocalModel>,
 /**
  * Hosted endpoints that live sessions use, with their last 15 minutes of calls.
  */
-endpoints: Array<ActiveEndpoint>, };
+endpoints: Array<ActiveEndpoint>, 
+/**
+ * The process trees Imperium started that still run, each against its cap.
+ */
+units: Array<UnitUsage>, 
+/**
+ * What the low-memory watchdog did lately, oldest first.
+ */
+watchdog_events: Array<WatchdogEvent>, };

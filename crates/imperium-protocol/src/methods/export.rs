@@ -240,6 +240,12 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub mode: Option<SessionMode>,
+    /// With `worktree: true`: when no worktree can be made (`worktrees.mode` is `off`, or no
+    /// folder is in a git repository), refuse the request before a session, an environment or a
+    /// folder is created, instead of sharing the folders. Ignored without `worktree: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktree_strict: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

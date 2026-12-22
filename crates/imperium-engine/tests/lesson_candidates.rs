@@ -264,7 +264,7 @@ async fn drive(
     let patience = Duration::from_secs(if expect_ask { 10 } else { 1 });
     loop {
         for request_id in waiting.drain(..) {
-            session.respond(request_id, decision).unwrap();
+            session.respond(request_id, decision.clone()).unwrap();
         }
         if expect_ask && decision == PermissionDecision::Deny && !asked.is_empty() {
             // A decline has no event: give the answer a moment to be handled, then stop.

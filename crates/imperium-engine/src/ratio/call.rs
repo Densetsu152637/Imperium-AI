@@ -1,24 +1,122 @@
 //! One model call of a Ratio program: the attempts it takes, what each is charged, and how its
 //! stream ends.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use ::ratio::frame::{
+    Admission, Amounts, Ledgers, MIN_REPLY_TOKENS, ModelCall, NodeId, Reservation,
+};
 use ::ratio::host::{
     EffectCtx, Finish, HostError, Labelled, MAX_STREAM_BYTES, MAX_STREAM_DELTAS, StreamEnd,
     StreamItem, Usage,
 };
+use imperium_api::Effort;
 use imperium_models::{ChatRequest, ModelError, RawRequest, SeamCompletion, StreamDelta};
 use imperium_protocol::session::SessionEvent;
 use tokio::sync::mpsc;
 
 use super::models::{Extras, ModelEntry, StreamRequest, UsageSink, cost_of, sleep_until};
+use super::resend::{CallState, at_reply_limit};
 use crate::runtime::{CallError, CallSpec, CallTicket, Held};
+use crate::thinking::{ThinkingWatch, most_tokens};
+use crate::{BudgetGate, BudgetVerdict};
+
+/// What a turn's `model.chat` calls have asked so far.
+#[derive(Debug, Default)]
+pub(super) struct TurnRequests {
+    made: AtomicU32,
+    asked_again: AtomicBool,
+}
+
+impl TurnRequests {
+    /// A `model.chat` sends its request.
+    pub(super) fn count(&self) {
+        self.made.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A new turn.
+    pub(super) fn clear(&self) {
+        self.made.store(0, Ordering::SeqCst);
+        self.asked_again.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The limits a `model.chat` must find room under to ask again after an empty answer.
+#[derive(Clone, Debug)]
+pub(super) struct AskAgain {
+    pub(super) turn: Arc<TurnRequests>,
+    /// `agents.max_steps`; 0 is no cap.
+    pub(super) max_steps: u32,
+    pub(super) gate: Option<Arc<dyn BudgetGate>>,
+    /// The calling frame's ledger.
+    pub(super) ledgers: Ledgers,
+    pub(super) node: NodeId,
+}
+
+impl AskAgain {
+    /// Takes room for the turn's one second request, or `None` when a limit leaves none. A
+    /// budget that would ask the user leaves none: a Ratio turn cannot wait for the answer.
+    fn take(&self, req: &StreamRequest) -> Option<SecondRequest> {
+        if self.max_steps != 0 && self.turn.made.load(Ordering::SeqCst) >= self.max_steps {
+            return None;
+        }
+        if let Some(gate) = &self.gate
+            && gate.check(&req.entry.spec) != BudgetVerdict::Go
+        {
+            return None;
+        }
+        // Admitted as Ratio admitted the first: a call, its input and its whole reply.
+        let call = ModelCall {
+            input: req.input_estimate,
+            max_tokens: req.max_tokens,
+            card: req.entry.card,
+            min_reply: MIN_REPLY_TOKENS,
+        };
+        let Admission::Admitted(reservation) = self.ledgers.admit_model(self.node, &call) else {
+            return None;
+        };
+        let most = req.entry.card.max_output;
+        let asked = req
+            .max_tokens
+            .map(|asked| most.map_or(asked, |most| asked.min(most)));
+        // Less room than the request asks for is no room: it is sent as it was.
+        let short = matches!((asked, reservation.max_tokens), (Some(a), Some(left)) if left < a);
+        if short || self.turn.asked_again.swap(true, Ordering::SeqCst) {
+            let _ = self.ledgers.cancel(&reservation);
+            return None;
+        }
+        self.turn.count();
+        Some(SecondRequest {
+            ledgers: self.ledgers.clone(),
+            reservation,
+        })
+    }
+}
+
+/// A second request's place in the frame's ledger. Its tokens and cost reach the ledger with
+/// the call's reply; the model call is counted when this drops.
+struct SecondRequest {
+    ledgers: Ledgers,
+    reservation: Reservation,
+}
+
+impl Drop for SecondRequest {
+    fn drop(&mut self) {
+        let used = Amounts {
+            model_calls: 1,
+            ..Amounts::default()
+        };
+        let _ = self.ledgers.complete(&self.reservation, used);
+    }
+}
 
 /// How the request's future ended.
-enum Ended<T> {
+pub(super) enum Ended<T> {
     Done(T),
+    /// A local model's thinking passed its allowance or repeated itself, and was ended.
+    Thought,
     /// The runtime had no client for the call.
     Closed(CallError),
     Over,
@@ -26,18 +124,53 @@ enum Ended<T> {
     Deadline,
 }
 
-/// What the stream delivered so far.
+/// What the stream delivered so far, over all of the call's attempts, and what the current one
+/// thought.
 #[derive(Default)]
-struct Counts {
+pub(super) struct Counts {
     deltas: AtomicU64,
     bytes: AtomicU64,
     chars: AtomicU64,
     over: AtomicBool,
-    /// When the first delta arrived.
+    /// When the attempt's first delta arrived, reasoning included.
     first: Mutex<Option<Instant>>,
+    /// The text delivered.
+    said: Mutex<String>,
+    thinking: Mutex<ThinkingWatch>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Counts {
+    /// Starts an attempt, whose reasoning `thinking` counts.
+    fn begin(&self, thinking: ThinkingWatch) {
+        *lock(&self.first) = None;
+        *lock(&self.thinking) = thinking;
+    }
+
+    /// Counts a fragment of reasoning; `false` once the thinking is to be ended.
+    fn think(&self, text: &str) -> bool {
+        lock(&self.first).get_or_insert_with(Instant::now);
+        lock(&self.thinking).take(text)
+    }
+
+    /// The current attempt's reasoning.
+    pub(super) fn thinking(&self) -> MutexGuard<'_, ThinkingWatch> {
+        lock(&self.thinking)
+    }
+
+    /// The text the program was given so far.
+    pub(super) fn said(&self) -> String {
+        lock(&self.said).clone()
+    }
+
+    /// Whether the program was given any text.
+    pub(super) fn delivered(&self) -> bool {
+        self.deltas.load(Ordering::SeqCst) > 0
+    }
+
     /// Counts one delta; `false` once it passes a bound (and it is not delivered).
     fn take(&self, text: &str) -> bool {
         if self.over.load(Ordering::SeqCst) {
@@ -51,14 +184,12 @@ impl Counts {
         }
         self.chars
             .fetch_add(text.chars().count() as u64, Ordering::SeqCst);
-        self.first
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(Instant::now);
+        lock(&self.first).get_or_insert_with(Instant::now);
+        lock(&self.said).push_str(text);
         true
     }
 
-    fn output_estimate(&self) -> u64 {
+    fn text_estimate(&self) -> u64 {
         self.chars.load(Ordering::SeqCst).div_ceil(4)
     }
 }
@@ -71,6 +202,8 @@ struct Charge {
     entry: ModelEntry,
     input: u64,
     counts: Arc<Counts>,
+    /// The estimate of the text earlier attempts delivered, which they were charged for.
+    earlier: u64,
     started: std::time::Instant,
     /// How long the call waited for the runtime to open it.
     queue_wait: Option<std::time::Duration>,
@@ -88,6 +221,7 @@ impl Charge {
             entry: req.entry.clone(),
             input: req.input_estimate,
             counts: Arc::clone(counts),
+            earlier: counts.text_estimate(),
             started: Instant::now(),
             queue_wait: None,
             reported: None,
@@ -96,9 +230,11 @@ impl Charge {
         }
     }
 
-    /// The estimate: the input as counted at the start, the text received so far.
+    /// The estimate: the input as counted at the start, the text and the reasoning this attempt
+    /// gave so far.
     fn estimate(&self) -> Usage {
-        let output = self.counts.output_estimate();
+        let text = self.counts.text_estimate().saturating_sub(self.earlier);
+        let output = text + self.counts.thinking().tokens();
         Usage {
             input_tokens: self.input,
             output_tokens: output,
@@ -108,6 +244,32 @@ impl Charge {
 
     fn charge(&mut self, usage: &Usage) {
         self.charge_with(usage, true);
+    }
+
+    /// Charges an attempt the call goes on after, by what the server reported for it when it
+    /// did, and gives what it was charged.
+    fn charge_attempt(&mut self, ended: &Attempted) -> Usage {
+        let reported = match ended {
+            Ended::Done(Ok(sent)) => sent.completion.usage,
+            _ => None,
+        };
+        let usage = match reported {
+            Some(reported) => self.reported_usage(reported),
+            None => self.estimate(),
+        };
+        self.charge(&usage);
+        usage
+    }
+
+    /// The usage the server reported, kept for the event.
+    fn reported_usage(&mut self, reported: imperium_api::Usage) -> Usage {
+        self.reported = Some(reported);
+        let (input, output) = (reported.prompt_tokens, reported.completion_tokens);
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cost: cost_of(&self.entry.card, input, output),
+        }
     }
 
     /// Charges the usage to the sink only, telling the session nothing: a call that failed
@@ -164,7 +326,7 @@ impl Drop for Charge {
 }
 
 /// How the one attempt at a call ended.
-type Attempted = Ended<Result<SeamCompletion, ModelError>>;
+pub(super) type Attempted = Ended<Result<SeamCompletion, ModelError>>;
 
 /// Why a call got no ticket.
 enum NotOpened {
@@ -181,18 +343,6 @@ impl NotOpened {
             NotOpened::Closed(error) => Ended::Closed(error),
         }
     }
-}
-
-/// What a call remembers across its attempts.
-#[derive(Default)]
-struct CallState {
-    /// The lease was opened uncapped once already; it is never done twice.
-    reopened: bool,
-    /// The call is made on a lease with no reservation of its reply's size.
-    uncapped: bool,
-    /// The attempt was sent with the lease's reservation as its only cap, which may cut the
-    /// reply short.
-    cut: bool,
 }
 
 /// What a call holds while it runs: the holder it is made under (a local model's turn holders),
@@ -218,7 +368,7 @@ async fn open_for(
         None => None,
     };
     let holder = held.as_ref().map_or(calls.holder.as_str(), Held::holder);
-    let mut ticket = open_ticket(cx, req, holder, state.uncapped).await?;
+    let mut ticket = open_ticket(cx, req, holder, state).await?;
     if req.entry.model.local
         && !state.uncapped
         && !state.reopened
@@ -227,7 +377,7 @@ async fn open_for(
         drop(ticket);
         state.reopened = true;
         state.uncapped = true;
-        ticket = open_ticket(cx, req, holder, true).await?;
+        ticket = open_ticket(cx, req, holder, state).await?;
     }
     Ok((held, ticket))
 }
@@ -237,48 +387,75 @@ async fn open_ticket(
     cx: &EffectCtx,
     req: &StreamRequest,
     holder: &str,
-    uncapped: bool,
+    state: &CallState,
 ) -> Result<CallTicket, NotOpened> {
     let calls = &req.entry.calls;
     let spec = CallSpec {
         model: &req.entry.model,
         holder,
-        prompt_tokens: req.prompt_tokens,
-        uncapped,
+        prompt_tokens: req
+            .prompt_tokens
+            .map(|tokens| tokens.saturating_add(state.extra_prompt)),
+        uncapped: state.uncapped,
+        extra_reply: state.extra_reply(req),
         priority: calls.priority,
         agent: &calls.agent,
     };
+    // A call already taken back opens nothing, so the cancellation is looked at first.
     tokio::select! {
-        opened = calls.runtime.open(spec, &*calls.emit) => opened.map_err(NotOpened::Closed),
+        biased;
         () = cx.cancel.cancelled() => Err(NotOpened::Cancelled),
+        opened = calls.runtime.open(spec, &*calls.emit) => opened.map_err(NotOpened::Closed),
         () = sleep_until(cx.deadline) => Err(NotOpened::Deadline),
     }
 }
 
 /// The `max_tokens` a request is sent with. A local model's is its program's own, or the
 /// lease's reservation when the program set none (a reply that reservation cuts short is the
-/// local model's, not the program's: `state.cut` says so).
+/// local model's, not the program's: `state.cut` says so). With the model's own reply limit, which
+/// Ratio filled in, the whole reservation is sent: it holds the thinking beside the answer.
 fn max_tokens_to_send(
     req: &StreamRequest,
     ticket: &CallTicket,
     state: &mut CallState,
 ) -> Option<u32> {
+    if state.whole {
+        return None;
+    }
     let asked = req.max_tokens.map(|m| u32::try_from(m).unwrap_or(u32::MAX));
-    if !req.entry.model.local || state.uncapped {
+    if !req.entry.model.local {
         return asked;
     }
+    if state.uncapped {
+        return asked.map(|asked| with_thinking(req, state, asked));
+    }
     match (ticket.max_tokens(), asked) {
+        (Some(room), Some(_)) if at_reply_limit(req) => Some(room),
         (Some(room), Some(asked)) => Some(asked.min(room)),
         (Some(room), None) => {
             state.cut = true;
             Some(room)
         }
-        (None, asked) => asked,
+        (None, asked) => asked.map(|asked| with_thinking(req, state, asked)),
     }
 }
 
+/// `asked`, the model's reply limit, and what the call may think beyond it, on a lease that sets
+/// no cap: as far as the window goes, since some servers refuse a request for more.
+fn with_thinking(req: &StreamRequest, state: &CallState, asked: u32) -> u32 {
+    let more = asked.saturating_add(state.extra_reply(req));
+    let prompt = req
+        .prompt_tokens
+        .unwrap_or(0)
+        .saturating_add(state.extra_prompt);
+    let left = most_tokens(Some(more), req.entry.card.window, prompt);
+    left.and_then(|left| u32::try_from(left).ok())
+        .map_or(more, |left| left.max(asked))
+}
+
 /// Opens a ticket on the runtime and sends the request on its client, until the reply ends, the
-/// stream passes a bound, the call is cancelled or its deadline passes.
+/// stream passes a bound, a local model's thinking is ended, the call is cancelled or its deadline
+/// passes.
 async fn attempt(
     cx: &EffectCtx,
     req: &StreamRequest,
@@ -288,6 +465,7 @@ async fn attempt(
     state: &mut CallState,
 ) -> Attempted {
     state.cut = false;
+    counts.begin(ThinkingWatch::counting());
     let (_held, ticket) = match open_for(cx, req, state).await {
         Ok(opened) => opened,
         Err(not_opened) => return not_opened.into_ended(),
@@ -297,20 +475,37 @@ async fn attempt(
     let labels = req.labels;
     let max_tokens = max_tokens_to_send(req, &ticket, state);
     charged.reserved_output = max_tokens;
+    if req.entry.model.local {
+        let most = most_tokens(
+            max_tokens,
+            req.entry.card.window,
+            req.prompt_tokens
+                .unwrap_or(0)
+                .saturating_add(state.extra_prompt),
+        );
+        let allowance = req.thinking.allowance;
+        counts.begin(ThinkingWatch::local(allowance.map(|a| a.within(most))));
+    }
     let request = ChatRequest {
         model: &req.entry.model_id,
-        messages: &req.messages,
+        messages: state.messages.as_deref().unwrap_or(&req.messages),
         tools: &req.tools,
         slot: ticket.slot(),
         max_tokens,
-        effort: None,
+        effort: if state.quiet {
+            Some(Effort::Low)
+        } else {
+            req.thinking.effort
+        },
     };
-    let seam = req.seam.clone();
+    let mut seam = req.seam.clone();
+    seam.thinking_off = state.quiet || req.thinking.off;
+    let muted = state.muted;
     let deliver = tx.clone();
     let seen = Arc::clone(counts);
     let stop = Arc::clone(&over);
     let on_text = move |text: &str| {
-        if text.is_empty() {
+        if text.is_empty() || muted {
             return;
         }
         if seen.take(text) {
@@ -319,12 +514,19 @@ async fn attempt(
             stop.notify_one();
         }
     };
-    let mut on_delta = |d: StreamDelta<'_>| {
-        if let StreamDelta::Text(text) = d {
-            on_text(text);
+    let mut on_delta = |d: StreamDelta<'_>| match d {
+        StreamDelta::Text(text) => on_text(text),
+        StreamDelta::Thinking(text) => {
+            if !counts.think(text) {
+                over.notify_one();
+            }
         }
     };
     let mut on_raw = |text: &str| on_text(text);
+    // The last look before the request goes out, at the first one and at every resend.
+    if req.entry.calls.over() {
+        return Ended::Cancelled;
+    }
     let client = Arc::clone(&ticket.client);
     let mut work = match &req.raw {
         Some(prompt) => client.stream_raw(
@@ -339,10 +541,16 @@ async fn attempt(
         ),
         None => client.stream_seam(request, &seam, &mut on_delta),
     };
+    // The cancellation first: the request is sent when `work` is first polled.
     tokio::select! {
-        r = &mut work => Ended::Done(r),
-        () = over.notified() => Ended::Over,
+        biased;
         () = cx.cancel.cancelled() => Ended::Cancelled,
+        r = &mut work => Ended::Done(r),
+        () = over.notified() => if counts.over.load(Ordering::SeqCst) {
+            Ended::Over
+        } else {
+            Ended::Thought
+        },
         () = sleep_until(cx.deadline) => Ended::Deadline,
     }
     // `work` and the ticket drop here: a stopped request's HTTP stream closes, a local slot is
@@ -362,7 +570,8 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
     let counts = Arc::new(Counts::default());
     let mut retried = false;
     let mut state = CallState::default();
-    let mut asked_again = false;
+    let mut spent = Usage::default();
+    let mut second = None;
     let item = loop {
         // Charged once per attempt whatever happens next, a dropped request included.
         let mut charged = Charge::new(&req, &counts);
@@ -379,38 +588,83 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
                 retried = true;
                 let usage = charged.estimate();
                 charged.charge_quietly(&usage);
+                add_usage(&mut spent, &usage);
                 *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
                 continue;
             }
         }
+        if let Some(message) = state.go_on(&ended, &req, &counts) {
+            add_usage(&mut spent, &charged.charge_attempt(&ended));
+            *lock(&req.extras) = Extras::default();
+            (req.entry.calls.emit)(SessionEvent::Notice { message });
+            continue;
+        }
         if resend_uncapped(&ended, &req, &counts, &mut state) {
             let usage = charged.estimate();
             charged.charge_quietly(&usage);
+            add_usage(&mut spent, &usage);
             *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
             continue;
         }
-        // A chat answer with neither text nor a tool call is asked for once more; nothing of
-        // it reached the program. One cut at its length limit has its own resend.
+        let ended = state.keep_answer(ended);
+        // A chat answer with neither text nor a tool call is asked for once more, where the
+        // turn's limits leave room for it; nothing of it reached the program. One cut at its
+        // length limit has its own resend, and thinking that was ended has its own second try
+        // (`CallState::go_on`).
         if let Ended::Done(Ok(sent)) = &ended
-            && req.route != crate::runtime::Route::default()
-            && counts.deltas.load(Ordering::SeqCst) == 0
+            && let Some(ask) = &req.ask_again
+            && !counts.delivered()
             && sent.completion.text.trim().is_empty()
             && sent.completion.tool_calls.is_empty()
         {
-            if !asked_again && sent.completion.finish_reason.as_deref() != Some("length") {
-                asked_again = true;
-                let usage = reply_usage(&mut charged, &req, sent.completion.usage);
-                charged.charge(&usage);
-                continue;
+            if sent.completion.finish_reason.as_deref() != Some("length") {
+                // Charged first, so the session's budgets have it when they are asked. With no
+                // second request, the call ends on this attempt and it is not charged again.
+                let used = charged.charge_attempt(&ended);
+                // The call was taken back meanwhile (the user's No, a stop): nothing more is
+                // asked of the model.
+                if cx.cancel.is_cancelled() || req.entry.calls.over() {
+                    break StreamItem::End(StreamEnd {
+                        usage: used,
+                        finish: Finish::Cancelled,
+                    });
+                }
+                if let Some(taken) = ask.take(&req) {
+                    second = Some(taken);
+                    add_usage(&mut spent, &used);
+                    *lock(&req.extras) = Extras::default();
+                    continue;
+                }
             }
             (req.entry.calls.emit)(SessionEvent::Notice {
                 message: crate::turn_message::NO_ANSWER_NOTICE.to_string(),
             });
         }
-        break settle(ended, charged, &req, &counts, &tx, state.cut);
+        break settle(ended, charged, &req, &counts, &tx, &state);
     };
+    // The program's own budget pays for every attempt, resends included: `spent` holds what the
+    // earlier ones were charged.
+    let item = with_spent(item, &spent);
+    // Before the program reads the reply, so its ledger counts both requests by then.
+    drop(second);
     tell(&item);
     let _ = tx.send(item);
+}
+
+fn add_usage(total: &mut Usage, usage: &Usage) {
+    total.input_tokens += usage.input_tokens;
+    total.output_tokens += usage.output_tokens;
+    total.cost += usage.cost;
+}
+
+/// The call's last item with what its earlier attempts used added.
+fn with_spent(mut item: StreamItem, spent: &Usage) -> StreamItem {
+    match &mut item {
+        StreamItem::End(end) => add_usage(&mut end.usage, spent),
+        StreamItem::Failed(_, Some(usage)) => add_usage(usage, spent),
+        StreamItem::Failed(_, None) | StreamItem::Delta(_) => {}
+    }
+    item
 }
 
 /// Whether a local call that got nothing back (its reply cut at the reservation with no text,
@@ -442,25 +696,6 @@ fn resend_uncapped(
     wanted
 }
 
-/// What a reply that came back is charged: the provider's report, else Imperium's estimate.
-fn reply_usage(
-    charged: &mut Charge,
-    req: &StreamRequest,
-    reported: Option<imperium_api::Usage>,
-) -> Usage {
-    match reported {
-        Some(u) => {
-            charged.reported = Some(u);
-            Usage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cost: cost_of(&req.entry.card, u.prompt_tokens, u.completion_tokens),
-            }
-        }
-        None => charged.estimate(),
-    }
-}
-
 /// The last item of a call whose reply came back: its text (when the client gave it whole),
 /// its extras and its usage, charged.
 fn settle_reply(
@@ -469,7 +704,7 @@ fn settle_reply(
     req: &StreamRequest,
     counts: &Counts,
     tx: &mpsc::UnboundedSender<StreamItem>,
-    cut: bool,
+    state: &CallState,
 ) -> StreamItem {
     let labels = req.labels;
     {
@@ -477,10 +712,15 @@ fn settle_reply(
         extras.tokens = sent.logprobs;
         extras.enforced = sent.enforced;
         extras.tool_calls.clone_from(&sent.completion.tool_calls);
+        extras.prompt = (sent.completion.usage)
+            .filter(|_| state.messages.is_none())
+            .map(|usage| usage.prompt_tokens);
     }
     let completion = sent.completion;
-    // A client that does not stream gives the whole reply at the end.
-    if counts.deltas.load(Ordering::SeqCst) == 0 && !completion.text.is_empty() {
+    // A client that does not stream gives the whole reply at the end. So does an attempt made
+    // again for its tool call that made none: its text is the answer.
+    let unread = !counts.delivered() || (state.muted && completion.tool_calls.is_empty());
+    if unread && !completion.text.is_empty() {
         if counts.take(&completion.text) {
             let _ = tx.send(StreamItem::Delta(Labelled::new(
                 completion.text.clone(),
@@ -492,7 +732,10 @@ fn settle_reply(
             return over_bound(usage);
         }
     }
-    let usage = reply_usage(&mut charged, req, completion.usage);
+    let usage = match completion.usage {
+        Some(u) => charged.reported_usage(u),
+        None => charged.estimate(),
+    };
     charged.charge(&usage);
     if let Some(context) = &req.context {
         (req.entry.calls.emit)(context.event(
@@ -505,7 +748,7 @@ fn settle_reply(
     let finish = if !completion.tool_calls.is_empty() {
         Finish::ToolCalls
     } else if completion.finish_reason.as_deref() == Some("length") {
-        if cut {
+        if req.entry.model.local && state.cut_here(req) {
             // The program set no cap: the lease's reservation ended the reply, which is the
             // local runtime's limit, not the model's own stop.
             let calls = &req.entry.calls;
@@ -530,7 +773,7 @@ fn settle(
     req: &StreamRequest,
     counts: &Counts,
     tx: &mpsc::UnboundedSender<StreamItem>,
-    cut: bool,
+    state: &CallState,
 ) -> StreamItem {
     // A reply that passed a bound fails whichever way the request's future ended.
     let ended = match ended {
@@ -538,7 +781,7 @@ fn settle(
         ended => ended,
     };
     match ended {
-        Ended::Done(Ok(sent)) => settle_reply(sent, charged, req, counts, tx, cut),
+        Ended::Done(Ok(sent)) => settle_reply(sent, charged, req, counts, tx, state),
         Ended::Done(Err(e)) => {
             let usage = charged.estimate();
             charged.charge_quietly(&usage);
@@ -552,6 +795,18 @@ fn settle(
                 }
             };
             StreamItem::Failed(error, Some(usage))
+        }
+        // Sent again with thinking off, it thought past its allowance once more.
+        Ended::Thought => {
+            let message = counts.thinking().failure(&req.entry.name);
+            let usage = charged.estimate();
+            charged.charge(&usage);
+            StreamItem::Failed(
+                HostError::ModelFailed {
+                    message: Labelled::plain(message),
+                },
+                Some(usage),
+            )
         }
         // Nothing was sent, so nothing is spent.
         Ended::Closed(error) => {

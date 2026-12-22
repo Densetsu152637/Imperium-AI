@@ -143,6 +143,8 @@ pub struct LlamaCppSettings {
     /// install; off, a machine-wide build installed by an administrator serves every account.
     #[serde(default)]
     pub prefer_user_build: bool,
+    /// Seconds a model no live session uses stays loaded while idle. One a live session has used
+    /// stays at least 15 minutes, or this long when longer; 0 unloads any idle model at once.
     pub idle_unload_s: u64,
     /// Most tokens one agent may use on a local model: `auto` or a number.
     pub context: ContextLimit,
@@ -169,6 +171,12 @@ pub struct LlamaCppSettings {
     /// Most tokens one reply may generate before it is retried without a cap; 0 = no cap.
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u32,
+    /// Most tokens a local model may think in one call at medium effort before the thinking is
+    /// ended and the call sent once more with thinking off; low, high and max scale it (a quarter,
+    /// twice, four times). 0 = no limit at any effort. It bounds one call's thinking, never how many
+    /// calls an agent makes.
+    #[serde(default = "default_max_thinking_tokens")]
+    pub max_thinking_tokens: u32,
     /// Settings of single local models, by model id.
     #[serde(default)]
     pub models: BTreeMap<String, LocalModelSettings>,
@@ -206,6 +214,10 @@ fn default_flash_attn() -> String {
 
 fn default_max_output_tokens() -> u32 {
     8192
+}
+
+fn default_max_thinking_tokens() -> u32 {
+    4096
 }
 
 /// Overrides for the hardware probe, for machines it cannot read (or to plan as if memory were

@@ -2,14 +2,15 @@
 // (registry.ts) in the main window and in panel windows, drawn on the shared Dialog (one column, no
 // navigation). Arrow keys move, Enter runs, Tab and
 // Shift+Tab jump between groups, Escape closes; the mouse works too. Recently run commands
-// lead the list. A panel window sends the chosen command to the main window, which runs it,
+// lead the list. Closing gives focus back to what had it, or to the session pane when that is gone.
+// A panel window sends the chosen command to the main window, which runs it,
 // remembers it as recent, and comes forward; see docs/07-desktop-ui.md#command-palette-implemented.
 
 import { Search, SearchX } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { Dialog } from "../components/Dialog";
-import { EmptyState } from "@imperium/ui";
+import { EmptyState, focusHomeWhenLost } from "@imperium/ui";
 import { Kbd } from "../components/Kbd";
 import { useSettings } from "../settings/settings";
 import { bindingFor, isCapturing, triggers } from "../settings/shortcuts";
@@ -32,10 +33,15 @@ export function useRegisterCommands(name: string, build: CommandSource): void {
   useEffect(() => registerCommands(name, () => latest.current()), [name]);
 }
 
-/** Runs a command in this (the main) window and remembers it as recently run. */
+/**
+ * Runs a command in this (the main) window and remembers it as recently run. A command may replace
+ * the view that focus went back to when the palette closed (another session's column); focus then
+ * goes to the window's focus home, not to the page.
+ */
 function execute(command: Command): void {
   updateLayout({ recentCommands: pushRecent(getLayout().recentCommands ?? [], command.id) });
   command.run();
+  focusHomeWhenLost();
 }
 
 /** Mount once per window. `detached`: this is a panel window, which hands commands to the main window. */
@@ -45,6 +51,8 @@ export function CommandPalette({ detached }: { detached: boolean }) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // A terminal's keys are its shell's (Ctrl+K edits a command line there).
+      if (event.target instanceof Element && event.target.closest("[data-terminal-host]")) return;
       if (!isCapturing() && triggers(event, shortcuts, "palette.toggle")) {
         event.preventDefault();
         event.stopPropagation();

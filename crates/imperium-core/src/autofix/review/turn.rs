@@ -35,8 +35,8 @@ pub(super) enum Owned {
 /// wake's own turn runs), and a question the model asks the user is left for the user to
 /// answer. Turn events before the turn of `id` started (a turn of the user's own) are not the
 /// wake's: if one starts first, the wake message is taken back out of the queue and `Ok(true)`
-/// says so; `Ok(false)` is the wake's own turn ending. Archiving the session stops its turn for
-/// good, so callers also end the wait then ([`DaemonState::until_archived`]).
+/// says so; `Ok(false)` is the wake's own turn ending. Archiving or deleting the session stops
+/// its turn for good, so callers also end the wait then ([`DaemonState::until_gone`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn follow(
     state: Option<&Arc<DaemonState>>,
@@ -82,12 +82,37 @@ pub(super) async fn follow(
     }
 }
 
-/// Waits until no subagent of the session is working. A paused one is cancelled: it would run
-/// on the session's permissions again when resumed. They share the session's permissions, so
-/// the cap stays on until they are done. `None` waits without limit. A session is woken only
-/// when none of its subagents is working or paused ([`ready`]), so the paused ones cancelled
-/// here are the wake's own.
-pub(super) async fn settle_agents(session: &Session, within: Option<Duration>) -> bool {
+/// How the wait for a session's subagents ended.
+pub(super) enum Settled {
+    /// None of them is working.
+    Done,
+    /// The time ran out first.
+    TimedOut,
+    /// The session was archived or deleted: they are stopped for good, and nothing resumes them.
+    Gone(String),
+}
+
+/// Waits until no subagent of the session is working, or the session is gone. A paused one is
+/// cancelled: it would run on the session's permissions again when resumed. They share the
+/// session's permissions, so the cap stays on until they are done. `None` waits without limit. A
+/// session is woken only when none of its subagents is working or paused ([`ready`]), so the
+/// paused ones cancelled here are the wake's own.
+pub(super) async fn settle_agents(
+    state: &DaemonState,
+    session: &Arc<Session>,
+    within: Option<Duration>,
+) -> Settled {
+    tokio::select! {
+        biased;
+        settled = settled_within(session, within) => {
+            if settled { Settled::Done } else { Settled::TimedOut }
+        }
+        why = state.until_gone(session) => Settled::Gone(why),
+    }
+}
+
+/// [`settle_agents`] for a session that stays: whether they were done in time.
+async fn settled_within(session: &Session, within: Option<Duration>) -> bool {
     let deadline = within.map(|within| Instant::now() + within);
     loop {
         let mut working = false;
@@ -114,10 +139,13 @@ pub(super) async fn settle_agents(session: &Session, within: Option<Duration>) -
 }
 
 /// Denies what the session still waits for, and the approval cards that stand for it (found by
-/// the session id stored with each card, never by their text).
-pub(super) fn deny_waiting(state: &DaemonState, session: &Session) {
+/// the session id stored with each card, never by their text). The cards of a session that is
+/// gone went with it: any under its id now are another run's.
+pub(super) fn deny_waiting(state: &DaemonState, session: &Arc<Session>) {
     session.deny_pending_requests();
-    state.approvals().deny_session(session.id(), "tool");
+    if state.is_live(session) {
+        state.approvals().deny_session(session.id(), "tool");
+    }
 }
 
 /// Runs `work` for at most `timeout`; `None` when the time ran out first.
@@ -141,9 +169,9 @@ pub(crate) async fn in_time<T>(
 }
 
 /// Tells clients the session's mode may have changed (the cap shows as `ask`). Not for an
-/// archived session: its summary here would list it as running again.
-pub(super) fn announce_session(state: &DaemonState, session: &Session) {
-    if state.is_archived(session.id()) {
+/// archived or deleted session: its summary here would list it as running again.
+pub(super) fn announce_session(state: &DaemonState, session: &Arc<Session>) {
+    if !state.is_live(session) {
         return;
     }
     state.announce(SESSION_UPDATED, state.summary(session));
@@ -261,7 +289,7 @@ pub(super) async fn owner_turn(
         tokio::select! {
             biased;
             ended = turn => ended,
-            () = state.until_archived(session.id()) => Err("the session was archived".to_string()),
+            why = state.until_gone(session) => Err(why),
         }
     };
     let outcome = in_time(session.id(), timeout, ended).await;
@@ -273,13 +301,17 @@ pub(super) async fn owner_turn(
         }
         Some(result) => {
             // The root's turn ended; its subagents may still work under the same permissions.
-            let settled = settle_agents(session, Some(timeout)).await;
-            if !settled {
-                stop_and_keep(state, session, hold, events, (&id, prompt), started);
-                return Owned::Failed(
-                    "subagents were still working when the wake ended; the session was stopped and stays capped until they end"
-                        .to_string(),
-                );
+            match settle_agents(state, session, Some(timeout)).await {
+                Settled::Done => {}
+                Settled::TimedOut => {
+                    stop_and_keep(state, session, hold, events, (&id, prompt), started);
+                    return Owned::Failed(
+                        "subagents were still working when the wake ended; the session was stopped and stays capped until they end"
+                            .to_string(),
+                    );
+                }
+                // They never run again, so nothing is left to cap: the hold goes now.
+                Settled::Gone(why) => return Owned::Failed(why),
             }
             drop(hold);
             announce_session(state, session);
@@ -322,7 +354,7 @@ fn stop_and_keep(
 }
 
 /// Keeps `hold` until the woken turn has really ended (it may be paused, and runs capped when
-/// resumed) and the subagents are done, or the session is archived, then lets go of it.
+/// resumed) and the subagents are done, or the session is gone, then lets go of it.
 pub(super) fn keep_until_done(
     state: Arc<DaemonState>,
     session: Arc<Session>,
@@ -348,10 +380,10 @@ pub(super) fn keep_until_done(
             );
             tokio::select! {
                 _ = turn => {}
-                () = state.until_archived(session.id()) => {}
+                _ = state.until_gone(&session) => {}
             }
         }
-        settle_agents(&session, None).await;
+        settle_agents(&state, &session, None).await;
         drop(hold);
         announce_session(&state, &session);
     });

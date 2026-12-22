@@ -12,7 +12,7 @@
       {
         "matcher": "Agent|Task|SendMessage|mcp__imperium__start_session|mcp__imperium__send_message",
         "hooks": [
-          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/writer-cap.mjs"], "timeout": 10 }
+          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/pursue-policy.mjs"], "timeout": 10 }
         ]
       },
       {
@@ -60,7 +60,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "mcp__imperium__start_session|mcp__imperium__send_message",
+        "matcher": "Agent|mcp__imperium__start_session|mcp__imperium__send_message",
         "hooks": [
           { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/writer-cap.mjs"], "timeout": 10 }
         ]

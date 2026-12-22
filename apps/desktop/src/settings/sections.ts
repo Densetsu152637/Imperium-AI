@@ -56,6 +56,7 @@ export const SECTION_PANES: Record<string, string> = {
   resume: "config:sessions",
   attachments: "config:sessions",
   terminal: "config:sessions",
+  files: "config:sessions",
   worktrees: "config:worktrees",
   workspaces: "data",
   daemon: "daemon",

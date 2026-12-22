@@ -3,7 +3,8 @@
 use super::*;
 
 /// What a card says its backend enforces of a schema and returns, from its client's support (an
-/// `ncm:` row, which has no schema route, enforces none).
+/// `ncm:` row, which has no schema route, enforces none, and returns no log probabilities until
+/// its server reports that it does).
 fn card_support(support: imperium_models::SeamSupport, ncm: bool) -> (Structured, bool) {
     let structured = match support.schema {
         Some(_) if ncm => Structured::None,
@@ -11,18 +12,18 @@ fn card_support(support: imperium_models::SeamSupport, ncm: bool) -> (Structured
         Some(imperium_models::Enforced::Grammar) => Structured::Grammar,
         None => Structured::None,
     };
-    (structured, support.logprobs)
+    (structured, support.logprobs && !ncm)
 }
 
 /// The card of an alias that resolved to a model of its own: the run's card with that model's
-/// prices (micro-units of money per million tokens), window (a local model's is the one its
-/// launch settings plan) and what its own backend enforces.
+/// prices (micro-units of money per million tokens), reply limit (a local model's), window (a
+/// local model's is the one its launch settings plan) and what its own backend enforces.
 fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRuntime) -> Card {
     let micros = |usd: f64| (usd * 1_000_000.0).round().max(0.0) as u64;
     let (structured, logprobs) =
         card_support(runtime.seam_support(model), model.spec.starts_with("ncm:"));
     Card {
-        max_output: None,
+        max_output: runtime.reply_cap(model),
         window: if model.local {
             Some(runtime.window(model, None))
         } else {
@@ -30,7 +31,7 @@ fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRunti
         },
         structured,
         logprobs,
-        thinking_cap: false,
+        thinking_cap: model.local,
         prices: model.pricing.as_ref().map(|p| ::ratio::frame::Prices {
             input: micros(p.input_usd_per_mtok),
             output: micros(p.output_usd_per_mtok),
@@ -86,6 +87,13 @@ fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMa
         } else {
             harness.card.window
         },
+        // A local reply's limit is its reservation: Ratio then asks for that much, not for the
+        // whole window, and calls made side by side fit the pool together.
+        max_output: side
+            .model_runtime
+            .reply_cap(&side.model)
+            .or(harness.card.max_output),
+        thinking_cap: side.local,
         structured,
         logprobs,
         ..harness.card
@@ -109,6 +117,7 @@ fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMa
                 Arc::clone(&side.emit),
             )
             .with_holders(turn)
+            .until(Arc::clone(&side.turn_over))
     };
     let mut models = vec![entry(ROOT_MODEL, &side.model, card)];
     let mut aliases = BTreeMap::new();
@@ -135,7 +144,7 @@ fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMa
                                 id,
                                 &pinned,
                                 Card {
-                                    max_output: None,
+                                    max_output: side.model_runtime.reply_cap(&pinned),
                                     window: None,
                                     prices: None,
                                     ..card
@@ -182,6 +191,7 @@ fn finish_turn(
     mut opened: Vec<String>,
     spent: &Spent,
     carved: Option<carve::CarveHold>,
+    setup: Option<TurnSetup>,
 ) -> HarnessRun {
     let appended = *crate::ratio::lock(&host.turn_appended);
     let mut turn = match outcome {
@@ -194,6 +204,8 @@ fn finish_turn(
             notices: outcome.notices,
             record: host.run_record(),
             tape: outcome.tape,
+            tape_report: outcome.tape_report,
+            setup,
         },
         Err(message) => HarnessTurn {
             labels: host.main_labels(),
@@ -201,6 +213,8 @@ fn finish_turn(
             notices: host.take_notices(),
             record: host.run_record(),
             tape: None,
+            tape_report: None,
+            setup: None,
         },
     };
     // After every turn, completed or not: the store's records as one batch.
@@ -248,10 +262,54 @@ fn tape_mode(harness: &Harness) -> Option<TapeMode> {
         HarnessTape::Record => TapeMode::Record {
             key: harness.keys.tape(),
         },
+        HarnessTape::RecordFull => TapeMode::RecordFull {
+            key: harness.keys.tape(),
+        },
         HarnessTape::Replay(text) => TapeMode::Replay {
             tape: text.clone(),
             key: harness.keys.tape(),
         },
+        HarnessTape::Lenient(text) => TapeMode::Lenient {
+            tape: text.clone(),
+            key: harness.keys.tape(),
+        },
+    })
+}
+
+/// Whether a package of `source` may replace the main system prompt: only the ones Imperium
+/// ships and the user's own.
+fn may_replace(source: &str) -> bool {
+    matches!(source, "std" | "user (shipped)" | "user")
+}
+
+/// What the turn is run with, for a replay of its recording with no session; `None` when it is
+/// not recorded, and for a subagent, whose scope is also its parent's.
+fn setup_of(
+    harness: &Harness,
+    side: &AgentSide,
+    models: &[ModelEntry],
+    aliases: &BTreeMap<String, String>,
+    text: &str,
+    index: i64,
+) -> Option<TurnSetup> {
+    let recorded = matches!(
+        harness.tape,
+        Some(HarnessTape::Record | HarnessTape::RecordFull)
+    );
+    (recorded && side.parent.is_none()).then(|| TurnSetup {
+        message: text.to_owned(),
+        index,
+        may_replace: may_replace(&harness.source),
+        mode: (side.mode)().as_str().to_owned(),
+        tools: scope::tool_names(side).map(|names| names.into_iter().map(str::to_owned).collect()),
+        changes: side.changes.is_some(),
+        attended: side.attended,
+        cost_cap: harness.cost_cap,
+        token_cap: harness.token_cap,
+        models: super::super::SetupModel::all(models, aliases),
+        steps: harness.limits.steps,
+        heap: harness.limits.heap,
+        call_depth: harness.limits.call_depth,
     })
 }
 
@@ -291,6 +349,8 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
                 notices: Vec::new(),
                 record: RunRecord::default(),
                 tape: None,
+                tape_report: None,
+                setup: None,
                 labels: ::ratio::Labels::NONE,
             };
             return HarnessRun {
@@ -302,6 +362,7 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     };
     let mut config = HostConfig::new(side.runtime.clone(), scope);
     let (models, aliases) = turn_models(harness, &side);
+    let setup = setup_of(harness, &side, &models, &aliases, text, index);
     config.models = models;
     config.aliases = aliases;
     config.gate = side.gate.clone();
@@ -314,18 +375,26 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.history.clone_from(&side.history);
     config.history_spans.clone_from(&side.history_spans);
     config.context_accounting = Some(side.context_accounting.clone());
-    // Only the packages Imperium ships and the user's own may replace the system prompt.
     config.entry_package = harness.program.name.clone();
-    config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");
+    config.entry_may_replace = may_replace(&harness.source);
     config.text = side.text.clone();
     config.observer = side.observer.clone();
     config.dispatcher = side.dispatcher.clone();
     config.redact_key = Some(harness.keys.redact());
     config.tool_specs = side.tools.clone();
     config.info = side.info.clone();
+    config.mode = Some(Arc::clone(&side.mode));
     config.plan = side.plan.clone();
     config.preamble = side.preamble.clone();
     config.safe_points = side.safe_points.clone();
+    config.effort = Some(Arc::clone(&side.effort));
+    config.watch.clone_from(&harness.watch);
+    config.recorded_subagents = side.recorded_subagents;
+    config.memory = side.memory.clone();
+    config.secrecy = side.secrecy.clone();
+    config.checkpoints = side.checkpoints.clone();
+    config.aid_state.clone_from(&side.aid_state);
+    config.queued = side.queued.clone();
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),
@@ -350,5 +419,33 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     )
     .await;
     cancel_on_drop.disarm();
-    finish_turn(harness, &host, outcome, opened, &spent, carved)
+    finish_turn(harness, &host, outcome, opened, &spent, carved, setup)
+}
+
+#[cfg(test)]
+mod card_support_tests {
+    use super::*;
+
+    fn support() -> imperium_models::SeamSupport {
+        imperium_models::SeamSupport {
+            schema: Some(imperium_models::Enforced::Native),
+            logprobs: true,
+            ..imperium_models::SeamSupport::default()
+        }
+    }
+
+    // Once an NCM server reports the capability, the expected value follows that report
+    // instead of the `ncm:` prefix.
+    #[test]
+    fn an_ncm_row_returns_no_logprobs_whatever_the_client_says() {
+        assert_eq!(card_support(support(), true), (Structured::None, false));
+    }
+
+    #[test]
+    fn a_row_that_is_not_ncm_keeps_the_clients_support() {
+        assert_eq!(
+            card_support(support(), false),
+            (Structured::JsonSchema, true)
+        );
+    }
 }

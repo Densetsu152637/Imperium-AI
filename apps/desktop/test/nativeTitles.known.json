@@ -39,10 +39,6 @@
     "count": 5,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/layout/Columns.tsx": {
-    "count": 1,
-    "stage": "UIX/3"
-  },
   "apps/desktop/src/models/ConfigParts.tsx": {
     "count": 1,
     "stage": "UIX/6"
@@ -79,21 +75,9 @@
     "count": 3,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/panels/AgentInitiative.tsx": {
-    "count": 3,
-    "stage": "UIX/5"
-  },
   "apps/desktop/src/panels/AgentView.tsx": {
     "count": 6,
     "stage": "UIX/4"
-  },
-  "apps/desktop/src/panels/AgentsPanel.tsx": {
-    "count": 1,
-    "stage": "UIX/5"
-  },
-  "apps/desktop/src/panels/BrowserPanel.tsx": {
-    "count": 2,
-    "stage": "UIX/5"
   },
   "apps/desktop/src/panels/ComparePanel.tsx": {
     "count": 7,
@@ -111,37 +95,13 @@
     "count": 1,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/panels/KnowledgeSection.tsx": {
-    "count": 4,
-    "stage": "UIX/5"
-  },
   "apps/desktop/src/panels/ModelSelect.tsx": {
     "count": 4,
     "stage": "UIX/4"
   },
-  "apps/desktop/src/panels/ModelSetup.tsx": {
-    "count": 2,
-    "stage": "UIX/5"
-  },
-  "apps/desktop/src/panels/ModelsPanel.tsx": {
-    "count": 1,
-    "stage": "UIX/5"
-  },
-  "apps/desktop/src/panels/NavigationPanels.tsx": {
-    "count": 2,
-    "stage": "UIX/3"
-  },
   "apps/desktop/src/panels/NewSessionPanel.tsx": {
     "count": 4,
     "stage": "UIX/4"
-  },
-  "apps/desktop/src/panels/PullRequestCard.tsx": {
-    "count": 2,
-    "stage": "UIX/5"
-  },
-  "apps/desktop/src/panels/ResourcesPanel.tsx": {
-    "count": 10,
-    "stage": "UIX/5"
   },
   "apps/desktop/src/panels/QueueView.tsx": {
     "count": 3,
@@ -158,22 +118,6 @@
   "apps/desktop/src/panels/SessionPanel.tsx": {
     "count": 10,
     "stage": "UIX/4"
-  },
-  "apps/desktop/src/panels/SessionRow.tsx": {
-    "count": 1,
-    "stage": "UIX/3"
-  },
-  "apps/desktop/src/panels/TelemetryPanel.tsx": {
-    "count": 1,
-    "stage": "UIX/5"
-  },
-  "apps/desktop/src/panels/UsagePanel.tsx": {
-    "count": 2,
-    "stage": "UIX/5"
-  },
-  "apps/desktop/src/panels/WorktreesPanel.tsx": {
-    "count": 2,
-    "stage": "UIX/5"
   },
   "apps/desktop/src/plugins/MarketplacesView.tsx": {
     "count": 1,
@@ -202,14 +146,6 @@
   "apps/desktop/src/settings/WorktreeLocationNotice.tsx": {
     "count": 1,
     "stage": "UIX/6"
-  },
-  "apps/desktop/src/shared/UpdateControl.tsx": {
-    "count": 3,
-    "stage": "UIX/3"
-  },
-  "apps/desktop/src/panels/review/ReviewFiles.tsx": {
-    "count": 3,
-    "stage": "UIX/5"
   },
   "apps/desktop/src/panels/EnvironmentAgents.tsx": {
     "count": 1,

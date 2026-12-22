@@ -2,7 +2,7 @@
 # A fake of experimental-gh.sh for test-experimental-publish.sh: the same functions over a
 # directory ($FAKE_GH) instead of GitHub. It sources the real library and replaces only its
 # GitHub calls, so the real upload and download loops (xgh_upload, xgh_download) are what runs. Creating a tag and publishing a release are atomic
-# (mkdir), as on GitHub, so concurrent publishers race for real. Every upload is logged in order.
+# (exclusive create), as on GitHub, so concurrent publishers race for real. Every upload is logged in order.
 #   $FAKE_GH/refs/<tag>/sha                       tags
 #   $FAKE_GH/rel/<id>/{tag,draft,created,body}    releases, assets in rel/<id>/assets/
 #   $FAKE_GH/pub/<tag>/id                         the tag's published release
@@ -15,10 +15,15 @@ source "$(dirname "${BASH_SOURCE[0]}")/../../experimental-gh.sh"
 
 _fake_log() { echo "$*" >> "$FAKE_GH/log"; }
 
+# _fake_claim <file> <content>: create the file, failing if it exists. The shell's own exclusive
+# open, because mkdir is no lock: uutils mkdir (Ubuntu 26.04) succeeds for a losing caller.
+_fake_claim() { (set -C && echo "$2" > "$1") 2> /dev/null; }
+
 _fake_new_id() {
   local id=1
-  mkdir -p "$FAKE_GH/rel"
-  until mkdir "$FAKE_GH/rel/$id" 2> /dev/null; do id=$((id + 1)); done
+  until mkdir -p "$FAKE_GH/rel/$id" && _fake_claim "$FAKE_GH/rel/$id/claim" "$id"; do
+    id=$((id + 1))
+  done
   echo "$id"
 }
 
@@ -27,18 +32,18 @@ fake_release() {
   local id
   id="$(_fake_new_id)"
   mkdir -p "$FAKE_GH/rel/$id/assets"
-  echo "$1" > "$FAKE_GH/rel/$id/tag"
   echo "$2" > "$FAKE_GH/rel/$id/draft"
   echo $(($(date +%s) - $3)) > "$FAKE_GH/rel/$id/created"
   printf '%s' "$4" > "$FAKE_GH/rel/$id/body"
+  # The tag last: xgh_drafts skips a release that has none, so it never reads a half-made one.
+  echo "$1" > "$FAKE_GH/rel/$id/tag"
   if [ "$2" = 0 ]; then mkdir -p "$FAKE_GH/pub/$1" && echo "$id" > "$FAKE_GH/pub/$1/id"; fi
   echo "$id"
 }
 
 xgh_ref_create() {
-  mkdir -p "$FAKE_GH/refs"
-  if mkdir "$FAKE_GH/refs/$1" 2> /dev/null; then
-    echo "$2" > "$FAKE_GH/refs/$1/sha"
+  mkdir -p "$FAKE_GH/refs/$1"
+  if _fake_claim "$FAKE_GH/refs/$1/sha" "$2"; then
     _fake_log "ref $1"
     return 0
   fi
@@ -81,9 +86,8 @@ xgh_publish() {
     fake_release "$tag" 0 0 "published by another job" > /dev/null
     _fake_log "other-published $tag"
   fi
-  mkdir -p "$FAKE_GH/pub"
-  if mkdir "$FAKE_GH/pub/$tag" 2> /dev/null; then
-    echo "$1" > "$FAKE_GH/pub/$tag/id"
+  mkdir -p "$FAKE_GH/pub/$tag"
+  if _fake_claim "$FAKE_GH/pub/$tag/id" "$1"; then
     echo 0 > "$FAKE_GH/rel/$1/draft"
     _fake_log "publish $1"
     return 0

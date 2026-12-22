@@ -1,9 +1,11 @@
 //! The text matching behind `edit_file`: one unique occurrence of the model's `old_string`,
 //! found exactly or, when the exact search fails on a CRLF file, with line endings normalised.
 
+use std::ops::Range;
+
 use crate::ToolError;
 
-/// `text` with `old` replaced, and how many times. Without `replace_all` the one occurrence of
+/// `text` with `old` replaced, and where each replacement is in the result (byte ranges). Without `replace_all` the one occurrence of
 /// `old` is replaced and none or several is an error; with it every occurrence is replaced and
 /// only none is an error.
 ///
@@ -18,7 +20,7 @@ pub(crate) fn replace_matches(
     new: &str,
     path: &str,
     replace_all: bool,
-) -> Result<(String, usize), ToolError> {
+) -> Result<(String, Vec<Range<usize>>), ToolError> {
     let crlf = uses_crlf(text);
     let new_here = if crlf { to_crlf(new) } else { new.to_owned() };
     let count = text.matches(old).count();
@@ -48,10 +50,21 @@ fn replace_counted(
     count: usize,
     path: &str,
     replace_all: bool,
-) -> Result<(String, usize), ToolError> {
+) -> Result<(String, Vec<Range<usize>>), ToolError> {
+    // Where each replacement lands in the result: every match before it moved it by the
+    // difference of the two lengths.
+    let places = || -> Vec<Range<usize>> {
+        text.match_indices(old)
+            .enumerate()
+            .map(|(index, (at, _))| {
+                let start = at - index * old.len() + index * new.len();
+                start..start + new.len()
+            })
+            .collect()
+    };
     match count {
-        1 => Ok((text.replacen(old, new, 1), 1)),
-        n if replace_all => Ok((text.replace(old, new), n)),
+        1 => Ok((text.replacen(old, new, 1), places())),
+        _ if replace_all => Ok((text.replace(old, new), places())),
         n => Err(ToolError::Invalid(format!(
             "old_string occurs {n} times in {path}; include more context so it is unique, or set replace_all to change every occurrence"
         ))),
@@ -74,7 +87,8 @@ mod tests {
     use super::*;
 
     fn edit(text: &str, old: &str, new: &str, all: bool) -> Result<(String, usize), ToolError> {
-        replace_matches(text, old, new, "f", all)
+        let (out, places) = replace_matches(text, old, new, "f", all)?;
+        Ok((out, places.len()))
     }
 
     #[test]

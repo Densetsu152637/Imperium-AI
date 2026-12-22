@@ -1,6 +1,7 @@
 //! Planning and carrying out a load, including the swaps it needs.
 
 use super::*;
+use imperium_api::UNUSABLE_MODEL_MARKER;
 
 impl Supervisor {
     /// Decides, with loads held for this call, whether to load `model` now and what to swap
@@ -241,7 +242,8 @@ impl Supervisor {
         let swapping = self
             .swap_out_detached(victims, why, Some(&model.id), swapping)
             .await?;
-        lock(&self.waits).insert(holder.to_string(), LocalWait::Loading);
+        let wait = self.restart_wait(&model.id).unwrap_or(LocalWait::Loading);
+        lock(&self.waits).insert(holder.to_string(), wait);
         let boot = Boot {
             model,
             backend: &backend,
@@ -258,6 +260,7 @@ impl Supervisor {
             Ok(booted) => booted,
             Err(failure) => return Err(self.fail_load(swapping, &boot, failure)),
         };
+        lock(&self.load_failures).remove(&model.id);
         let key = self
             .slot_files
             .as_ref()
@@ -288,6 +291,7 @@ impl Supervisor {
             state.set_admitted(call, true);
             state.loaded.insert(model.id.clone(), loaded);
         }
+        lock(&self.memory).load_ended(&model.id, true);
         drop(swapping);
         self.changed.notify_waiters();
         if replaced || restorable > 0 {
@@ -316,6 +320,7 @@ impl Supervisor {
         failure: BootFailure,
     ) -> String {
         drop(swapping);
+        lock(&self.memory).load_ended(&boot.model.id, false);
         self.changed.notify_waiters();
         self.record(
             Move::failed(
@@ -325,7 +330,97 @@ impl Supervisor {
             )
             .took(failure.seconds, 0),
         );
-        failure.error.message
+        self.note_load_failure(boot.model, failure.error)
+    }
+
+    /// Records a server that exited while loading `model` and returns what the caller is told:
+    /// once the same cause has ended two loads running, that the model is unusable and which
+    /// one to use instead.
+    fn note_load_failure(&self, model: &LocalModel, error: LaunchError) -> String {
+        let LaunchError {
+            message,
+            exit_cause,
+            ..
+        } = error;
+        let Some(cause) = exit_cause else {
+            return message;
+        };
+        {
+            let mut failures = lock(&self.load_failures);
+            let times = match failures.get(&model.id) {
+                Some(last) if last.cause == cause => last.times.saturating_add(1),
+                _ => 1,
+            };
+            failures.insert(
+                model.id.clone(),
+                LoadFailure {
+                    cause,
+                    times,
+                    path: model.path.clone(),
+                    size_bytes: model.size_bytes,
+                },
+            );
+            if times < UNUSABLE_AFTER {
+                return message;
+            }
+        }
+        let next = match self.replacement_for(model) {
+            Some(other) => format!("Switch to the local model `{other}` instead."),
+            None => "No other local model here can take its place; pick a cloud model or \
+                     download another."
+                .to_string(),
+        };
+        format!(
+            "{message}. The model `{}` {UNUSABLE_MODEL_MARKER}: it failed to load twice with \
+             this error. {next}",
+            model.id
+        )
+    }
+
+    /// Why `id` is flagged unusable: the cause that ended its last two loads or more.
+    pub fn unusable_cause(&self, id: &str) -> Option<String> {
+        lock(&self.load_failures)
+            .get(id)
+            .filter(|failure| failure.times >= UNUSABLE_AFTER)
+            .map(|failure| failure.cause.clone())
+    }
+
+    /// The models the user switched off, which are never named as a replacement.
+    pub fn set_not_offered(&self, ids: HashSet<String>) {
+        *lock(&self.not_offered) = ids;
+    }
+
+    /// Another model to use instead of `failed`: a loaded one first, then the one closest to
+    /// it in size. Models that are switched off, have failed to load, cannot be served or
+    /// placed here, or only embed are left out.
+    fn replacement_for(&self, failed: &LocalModel) -> Option<String> {
+        let off = lock(&self.not_offered).clone();
+        let broken: HashSet<String> = lock(&self.load_failures).keys().cloned().collect();
+        let loaded: HashSet<String> = self.loaded().into_iter().map(|m| m.model_id).collect();
+        self.models()
+            .into_iter()
+            .filter(|model| {
+                let architecture = model.info.architecture.as_deref().unwrap_or_default();
+                model.id != failed.id
+                    && !off.contains(&model.id)
+                    && !broken.contains(&model.id)
+                    && model.info.load_problem.is_none()
+                    && !architecture.contains("bert")
+                    && !model.id.to_ascii_lowercase().contains("embed")
+                    && self
+                        .backends
+                        .iter()
+                        .any(|backend| backend.accepts(model.format))
+                    && (loaded.contains(&model.id) || self.placement_when_idle(model).is_some())
+            })
+            .min_by_key(|model| {
+                (
+                    !loaded.contains(&model.id),
+                    model.size_bytes.abs_diff(failed.size_bytes),
+                    model.id.clone(),
+                )
+            })
+            .map(|model| model.id)
     }
 
     /// Starts the server for `boot` with the placement the plan chose and the prompt cache sized
@@ -397,6 +492,7 @@ impl Supervisor {
             release_draft(&mut placement, draft.memory(served.pool_tokens, cpu_pinned));
         }
         let seconds = started.elapsed().as_secs_f64();
+        let restart = lock(&self.memory).restart_of(&model.id);
         self.record(
             Move::done(boot.load_action(), cause)
                 .took(seconds, placement.vram_bytes + placement.ram_bytes)
@@ -406,6 +502,7 @@ impl Supervisor {
                     served.pool_tokens,
                     &draft_used,
                     &draft_notice,
+                    restart,
                 )),
         );
         Ok(Booted {
@@ -672,6 +769,19 @@ struct Booted {
     seconds: f64,
 }
 
+/// How many loads running must end the same way for a model to be flagged unusable.
+const UNUSABLE_AFTER: u32 = 2;
+
+/// How the last loads of a model ended when its server exited.
+pub(super) struct LoadFailure {
+    cause: String,
+    /// Loads running that ended with this cause.
+    times: u32,
+    /// The file that failed, so a replaced one is tried afresh.
+    pub(super) path: PathBuf,
+    pub(super) size_bytes: u64,
+}
+
 /// A server that did not start, and how long the attempts took.
 struct BootFailure {
     error: LaunchError,
@@ -742,9 +852,15 @@ fn load_detail(
     pool_tokens: u32,
     draft_used: &Option<String>,
     draft_notice: &Option<String>,
+    restart: Option<Restart>,
 ) -> String {
+    let why = match restart {
+        Some(Restart::Growing) => "restarted to grow its KV pool: ",
+        Some(Restart::Promoting) => "restarted to move it to the GPU: ",
+        None => "",
+    };
     format!(
-        "{} of {} layers on the GPU, KV pool {} tokens{}",
+        "{why}{} of {} layers on the GPU, KV pool {} tokens{}",
         placement.gpu_layers,
         model
             .info

@@ -8,9 +8,9 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Open | Settings -> "Web and browser" | Rows for every key in the table below, in daemon order |
+| 1 | Open | Settings -> "Web and browser" | The "Local search" card, then rows for every key in the table below, in daemon order |
 | 2 | Web tools | Toggle "Web tools" | Off: agents get no web_fetch/web_search tools in new sessions |
-| 3 | Choose a provider | Select "Web search provider" (none, searxng, brave, tavily, kagi, exa) | "SearXNG URL" matters for searxng; the matching key row for the others ("Brave Search API key", "Tavily API key", "Kagi API token", "Exa API key", or the generic "Search API key") takes a secret name (placeholder "secret name"), never the key itself |
+| 3 | Choose a provider | Select "Web search provider" (none, local, searxng, brave, tavily, kagi, exa; local is the default and needs no URL or key, see WEB-03) | "SearXNG URL" matters for searxng; the matching key row for the others ("Brave Search API key", "Tavily API key", "Kagi API token", "Exa API key", or the generic "Search API key") takes a secret name (placeholder "secret name"), never the key itself |
 | 4 | Store the key | Terminal: `imperium secret set <name>`; type the name into the row | The row shows the name only; a session's search succeeds |
 | 5 | Fallbacks | "Search fallback providers" (one per line) | Used when the first fails or is rate limited |
 | 6 | Domains | "Allowed domains" (one per line) | Fetching other domains is refused with a message naming the setting |
@@ -25,10 +25,14 @@ Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `web.enabled` | Web tools | toggle | Offer web_fetch (and web_search with a provider) to agents. | user only |
-| `web.search` | Web search provider | select | none, searxng, brave, tavily, kagi, exa | user only |
+| `web.search` | Web search provider | select | none, local (default), searxng, brave, tavily, kagi, exa | user only |
+| `web.local.engines` | Local search engines | list, one per line | The search engines local search asks; a refused or unknown name is not saved. | user only |
+| `web.local.safe_search` | Local safe search | select | off, moderate, strict | user only |
+| `web.local.timeout_s` | Local engine timeout (seconds) | number | How long local search waits for one engine, 1 to 30. | user only |
+| `web.local.idle_stop_s` | Stop local search after idle (seconds) | number | 0 keeps it running. | user only |
 | `web.searxng_url` | SearXNG URL | text | A SearXNG instance with the JSON format enabled. | user only |
 | `web.api_key` | Search API key | text (secret name) | Keychain secret holding the Brave, Tavily, Kagi, or Exa key; a provider's own key below wins over it. | user only |
-| `web.search_fallback` | Search fallback providers | list, one per line | Providers tried in this order after the one above when it is blocked, fails or finds nothing: searxng, brave, tavily, kagi, or exa. The result says which one answered. Empty: no fallback. | user only |
+| `web.search_fallback` | Search fallback providers | list, one per line | Providers tried in this order after the one above when it is blocked, fails or finds nothing: local, searxng, brave, tavily, kagi, or exa. The result says which one answered. Empty: no fallback. | user only |
 | `web.brave_key` | Brave Search API key | text (secret name) | Keychain secret holding your Brave Search API key. | user only |
 | `web.tavily_key` | Tavily API key | text (secret name) | Keychain secret holding your Tavily key. | user only |
 | `web.kagi_key` | Kagi API token | text (secret name) | Keychain secret holding your Kagi Search API token. | user only |
@@ -68,4 +72,5 @@ Variants
 
 What changed
 
+- 2026-12-22 node 70/4: step 1 shows the Local search card, step 3 has the provider local, which is the default, and four `web.local.*` rows were added; not yet walked.
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

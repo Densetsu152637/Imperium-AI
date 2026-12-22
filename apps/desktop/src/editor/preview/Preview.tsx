@@ -11,6 +11,7 @@ import { toJsxRuntime, type Components } from "hast-util-to-jsx-runtime";
 import { FileImage, ImageOff } from "lucide-react";
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
+import type { Root as HastRoot } from "hast";
 import type { FileContent } from "@imperium/protocol";
 
 import { Notice } from "@imperium/ui";
@@ -204,8 +205,8 @@ const COMPONENTS: Partial<Components> = { a: PreviewLink as never, img: PreviewI
 
 export type PreviewState = { kind: "parsing" } | ParseResult;
 
-/** Parses `text` in the worker, 150 ms after it last changed; null until the first answer. */
-export function useParsed(text: string, prefix: string, spawn = browserWorker): PreviewState {
+/** Parses `text` in the worker, 150 ms after it last changed; `parsing` until the first answer. A null text is not parsed. */
+export function useParsed(text: string | null, prefix: string, spawn = browserWorker): PreviewState {
   const host = useRef<ParseHost | null>(null);
   const [state, setState] = useState<PreviewState>({ kind: "parsing" });
   useEffect(() => {
@@ -217,6 +218,7 @@ export function useParsed(text: string, prefix: string, spawn = browserWorker): 
     };
   }, [spawn]);
   useEffect(() => {
+    if (text === null) return;
     let live = true;
     const timer = window.setTimeout(() => {
       host.current
@@ -232,9 +234,18 @@ export function useParsed(text: string, prefix: string, spawn = browserWorker): 
   return state;
 }
 
-export function Preview({ text, name, file, actions, scroller }: { text: string; name: string; file: PreviewFile; actions: PreviewActions; scroller: RefObject<HTMLDivElement | null> }) {
-  const [prefix] = useState(() => `md-${++previews.count}-`);
-  const state = useParsed(text, prefix);
+/** A prefix for the ids of one preview, unlike every other's. */
+export const nextPrefix = (): string => `md-${++previews.count}-`;
+
+/** A part of a tree parsed already (a slide), drawn in place of `text`; `prefix` is the one it was parsed with. */
+export type PreviewPart = { tree: HastRoot; prefix: string; label: string };
+
+export function Preview({ text, name, file, actions, scroller, part }: { text: string; name: string; file: PreviewFile; actions: PreviewActions; scroller: RefObject<HTMLDivElement | null>; part?: PreviewPart }) {
+  const [own] = useState(nextPrefix);
+  const prefix = part?.prefix ?? own;
+  const parsed = useParsed(part ? null : text, prefix);
+  const tree = part?.tree;
+  const state = useMemo<PreviewState>(() => (tree ? { kind: "tree", tree } : parsed), [tree, parsed]);
   const [link, setLink] = useState<{ link: ExternalLink; text: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   // A new file (or a new parse of it) starts the image allowance again.
@@ -261,7 +272,7 @@ export function Preview({ text, name, file, actions, scroller }: { text: string;
 
   return (
     <PreviewContext.Provider value={context}>
-      <div ref={scroller} className="md-preview" role="document" aria-label={`Preview of ${name}`} tabIndex={0} onClick={onClick}>
+      <div ref={scroller} className="md-preview" role="document" aria-label={part?.label ?? `Preview of ${name}`} tabIndex={0} onClick={onClick}>
         {problem && (
           <Notice tone="danger" title="Link not opened" action={<button onClick={() => setProblem(null)}>Dismiss</button>}>
             {problem}

@@ -3,9 +3,10 @@
 
 import { sessionTitle } from "@imperium/client";
 
-import { environmentOf, groupSessions } from "../../panels/NavigationPanels";
+import { environmentOf, groupByProject } from "../../panels/NavigationPanels";
 import { adjacentSession, listedIds } from "../../sessions/cycle";
 import { getLayout } from "../../layout/state";
+import { approvalCounts } from "../../sessions/approvals";
 import { resolvedTheme } from "../../settings/settings";
 import { SETTINGS_SECTIONS } from "../../settings/sections";
 import { PANELS } from "../panelCatalog";
@@ -26,12 +27,11 @@ export type CommandCtx = {
   startTour: () => void;
 };
 
-/** Opens the session a step from the open one, in the order the Sessions panel lists them. */
+/** Opens the session a step from the open one, in the order the Projects panel lists them. */
 export const cycleSession = ({ state, actions }: Pick<CommandCtx, "state" | "actions">) => (delta: 1 | -1) => {
   const { envs, store, sessionSort } = state;
-  const scope = envs.envView ? envs.environment : null;
-  const open = store.allSessions.filter((s) => !s.summary.archived && (!scope || environmentOf(s, envs.environments)?.id === scope.id));
-  const order = listedIds(groupSessions(open, envs.environments, scope && sessionSort === "environment" ? "recent" : sessionSort));
+  const open = store.allSessions.filter((s) => !s.summary.archived);
+  const order = listedIds(groupByProject(open, envs.environments, sessionSort));
   const next = adjacentSession(order, store.selected, delta);
   if (next) actions.selectSession(next);
 };
@@ -74,7 +74,7 @@ export const commandListings = (ctx: CommandCtx) => {
     localModels: data.localModels?.models ?? [],
     modelMarks: settings.modelMarks,
     panels: panelRows(ctx),
-    approvalsWaiting: data.approvals.length,
+    approvalsWaiting: approvalCounts(data.approvals).waiting,
     settingsSections: SETTINGS_SECTIONS,
     theme: resolvedTheme(settings.theme),
     canCheckUpdates: !!updates,

@@ -1,5 +1,5 @@
-//! Web tools for agents: `web_search` through a chain of configured providers (SearXNG, Brave,
-//! Tavily, Kagi, or Exa; the next one answers when one is blocked, fails or finds nothing) and
+//! Web tools for agents: `web_search` through a chain of configured providers (SearXNG on this
+//! computer or elsewhere, Brave, Tavily, Kagi, or Exa; the next one answers when one is blocked, fails or finds nothing) and
 //! `web_fetch`, which reads a page as text, from a bounded on-disk cache when it can and only
 //! where `robots.txt` allows. A page that answers with a bot-protection block is reported as
 //! blocked, never read as content; when the user turned on `web.archive_fallback` it is then
@@ -40,8 +40,8 @@ use robots::Robots;
 pub use download::{Downloaded, safe_name};
 pub use preview::{PreviewTools, loopback_url};
 pub use search::{
-    Brave, Exa, Kagi, SearchConfig, SearchFuture, SearchProvider, SearchProviderBuilder,
-    SearchProviders, Searxng, Tavily,
+    Brave, Exa, Kagi, Local, LocalEndpoint, LocalEndpointFuture, LocalInstance, SearchConfig,
+    SearchFuture, SearchProvider, SearchProviderBuilder, SearchProviders, Searxng, Tavily,
 };
 pub use tools::{BrowserSetup, Downloads, Takeover, USER_DRIVING, WebTools};
 
@@ -789,6 +789,7 @@ mod tests {
             }) as Arc<dyn SearchProvider>)
         });
         let config = SearchConfig {
+            local: None,
             searxng_url: "",
             api_key: &|_: &str| Some("key".to_string()),
         };
@@ -816,10 +817,11 @@ mod tests {
             None
         };
         let empty = SearchConfig {
+            local: None,
             searxng_url: "",
             api_key: &no_key,
         };
-        for name in ["searxng", "brave", "tavily", "kagi", "exa", "none"] {
+        for name in ["local", "searxng", "brave", "tavily", "kagi", "exa", "none"] {
             assert!(providers.build(name, &empty).is_none(), "{name}");
         }
         assert_eq!(
@@ -828,6 +830,7 @@ mod tests {
             "only the key providers load the key"
         );
         let configured = SearchConfig {
+            local: None,
             searxng_url: "http://127.0.0.1:8080",
             api_key: &|_: &str| Some("key".to_string()),
         };

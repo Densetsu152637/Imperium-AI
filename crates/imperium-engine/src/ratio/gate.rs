@@ -17,6 +17,17 @@
 //! so exactly one of them wins and a withdrawn call never runs. A started `abort` call is
 //! dropped; a started `drain` call runs to its end, its deadline or its bound, and its result
 //! is discarded. After a session stop every call drains.
+//!
+//! **Confinement.** Three calls reach past what the agent's own check of a frame can see, so the
+//! host settles them here: an MCP tool in a frame with fewer tools than the session (its server
+//! may call back into Imperium, past the frame's set), a skill's resource file in a frame with
+//! folders, and the turn's change list, which such a frame gets for its own folders only.
+//!
+//! **Built-ins decided as tools.** A built-in with authority that the host runs itself (a memory
+//! read, a checkpoint, a rewind, a branch, an approval) goes to the agent as a [`HostTool`]: the
+//! agent decides it under the tool's or pseudo-tool's name, as it decides a provider's tool, and
+//! calls back what the host gave it only once it may run. No model can name one: a pseudo-tool is
+//! refused in a model's calls and in `tools.call_tool`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,13 +38,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ::ratio::frame::{Mode, Paths, Scope};
-use ::ratio::host::{CancelOutcome, DeniedBy, HostError, ToolCall, ToolClass, ToolResult};
+use ::ratio::host::{
+    CancelClass, CancelOutcome, DeniedBy, HostError, ToolCall, ToolClass, ToolResult,
+};
 use ::ratio::{CancelToken, Value};
 use imperium_api::{PermissionMode, RuleAction};
 use imperium_policy::scope::{CallScope, rule_of};
 
 use super::approvals::ApprovalDesk;
 use super::models::sleep_until;
+use crate::turn_changes::ChangeReport;
 
 /// The longest a browser tool runs once started (its own page loads time out sooner).
 pub const BROWSER_BOUND: Duration = Duration::from_secs(120);
@@ -133,6 +147,13 @@ impl ClassTable {
             return ToolClass::drain(BROWSER_BOUND);
         }
         ToolClass::UNLISTED
+    }
+
+    /// Whether the user's configuration marks `tool` read-only (an `abort` class of its own).
+    fn marks_read_only(&self, tool: &str) -> bool {
+        self.configured
+            .get(tool)
+            .is_some_and(|class| class.class == CancelClass::Abort)
     }
 
     /// Every tool the table names.
@@ -266,6 +287,145 @@ pub struct Dispatched {
     pub outcome: CallOutcome,
 }
 
+/// The pseudo-tools of the session built-ins (Ratio chapter 06): names that frame tool sets, the
+/// user's rules, the permission mode and hooks see, and no model is ever offered.
+pub(crate) const PSEUDO_TOOLS: &[&str] = &[
+    "ratio_approval",
+    "session_checkpoint",
+    "session_branch",
+    "session_rewind_files",
+];
+
+/// What a [`HostTool`] does, which decides how it is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostToolKind {
+    /// Reads; runs without asking unless a rule says otherwise.
+    Read,
+    /// Keeps a restore point and changes no file: runs without asking unless a rule says
+    /// otherwise.
+    Checkpoint,
+    /// Starts another session; asks like a tool that asks by default.
+    Branch,
+    /// Discards work: asks the user every time, whatever the rules and the mode say.
+    Rewind,
+    /// `session.request_approval`: the question is the call. An allow rule skips it.
+    Approval,
+    /// `declassify`: asks the user every time.
+    Declassify,
+    /// `session.ask`: questions the user answers in words.
+    Questions,
+}
+
+/// The questions of a `session.ask`, and where the agent puts the answers: not into the call's
+/// output, which is recorded, since one may be a secret.
+#[derive(Debug, Default)]
+pub(crate) struct Questions {
+    pub(crate) asked: Vec<imperium_protocol::session::Question>,
+    pub(crate) answers: Mutex<Vec<String>>,
+}
+
+/// What the host runs once the agent lets it: the text to show for it, or why it failed.
+type HostRun = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+/// A built-in the agent decides as a tool and the host runs.
+#[derive(Clone)]
+pub struct HostTool {
+    kind: HostToolKind,
+    summary: String,
+    /// The questions the turn's approvals may still ask; each question takes one.
+    prompts: Option<Arc<super::approvals::Prompts>>,
+    /// What the agent asks instead of running anything ([`HostToolKind::Questions`]).
+    questions: Option<Arc<Questions>>,
+    run: HostRun,
+}
+
+impl fmt::Debug for HostTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostTool")
+            .field("kind", &self.kind)
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostTool {
+    /// Whether it asks the user unless a rule or the mode lets it run.
+    pub(crate) fn asks(&self) -> bool {
+        !matches!(self.kind, HostToolKind::Read | HostToolKind::Checkpoint)
+    }
+
+    /// Whether the user is asked every time, whatever the rules, the mode and earlier answers.
+    pub(crate) fn asks_every_time(&self) -> bool {
+        matches!(self.kind, HostToolKind::Rewind | HostToolKind::Declassify)
+    }
+
+    /// Whether what it does reaches past a frame's mode, rules or folders, so a frame narrower
+    /// than the session refuses it.
+    pub(crate) fn reaches_out(&self) -> bool {
+        matches!(self.kind, HostToolKind::Rewind | HostToolKind::Branch)
+    }
+
+    /// Whether the user's no is the program's answer, and not a no to the turn.
+    pub(crate) fn is_question(&self) -> bool {
+        matches!(
+            self.kind,
+            HostToolKind::Approval | HostToolKind::Declassify | HostToolKind::Questions
+        )
+    }
+
+    pub(crate) fn questions(&self) -> Option<&Questions> {
+        self.questions.as_deref()
+    }
+
+    /// Takes one of the turn's questions; `false` when none is left.
+    pub(crate) fn may_ask(&self) -> bool {
+        self.prompts.as_ref().is_none_or(|prompts| prompts.take())
+    }
+}
+
+impl imperium_api::ToolProvider for HostTool {
+    fn always_asks(&self, _name: &str) -> bool {
+        self.asks_every_time()
+    }
+
+    fn read_only(&self, _name: &str) -> bool {
+        self.kind == HostToolKind::Read
+    }
+
+    fn specs(&self) -> Vec<imperium_api::ToolSpec> {
+        Vec::new()
+    }
+
+    fn handles(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn check(&self, _name: &str, _arguments: &str) -> Result<imperium_api::ToolCheck, String> {
+        Ok(imperium_api::ToolCheck {
+            summary: self.summary.clone(),
+            ask: self.asks(),
+            needs_context: false,
+            command: None,
+        })
+    }
+
+    /// On the blocking pool: it reads and writes files. Once started it runs to its end, so a
+    /// cancelled turn never leaves half a rewind.
+    fn call<'a>(
+        &'a self,
+        _context: &'a imperium_api::ToolContext<'a>,
+        _name: &'a str,
+        _arguments: &'a str,
+    ) -> imperium_api::ToolFuture<'a> {
+        let run = Arc::clone(&self.run);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || run())
+                .await
+                .unwrap_or_else(|e| Err(format!("the host's task ended: {e}")))
+        })
+    }
+}
+
 /// A call to run through the engine's dispatch.
 #[derive(Debug, Clone)]
 pub struct DispatchCall {
@@ -293,6 +453,9 @@ pub struct DispatchCall {
     /// The tools the frame offers its model, which the answer to an unknown name points at; empty
     /// for a program's own call.
     pub offered: Vec<String>,
+    /// Set for a built-in the host runs itself: the agent decides it under `name` and then runs
+    /// this, never a tool of that name.
+    pub host: Option<HostTool>,
 }
 
 /// The future a dispatcher returns.
@@ -304,6 +467,13 @@ pub trait Dispatcher: fmt::Debug + Send + Sync {
     /// right before the tool runs (and not run it when that fails), and register a pending
     /// approval's withdrawal with it. Dropping the future stops the call.
     fn dispatch(&self, call: DispatchCall) -> DispatchFuture;
+
+    /// Whether it decides a [`HostTool`] by the agent's permissions before running it. One that
+    /// does not is never given one: the built-ins that need a decision are then refused, and an
+    /// approval is asked at the host's own desk.
+    fn decides(&self) -> bool {
+        false
+    }
 }
 
 /// A call waiting for the agent whose turn the harness runs, with where its result goes.
@@ -338,6 +508,10 @@ impl Dispatcher for AgentDispatch {
             }
             answer.await.unwrap_or_else(|_| gone())
         })
+    }
+
+    fn decides(&self) -> bool {
+        true
     }
 }
 
@@ -390,6 +564,71 @@ pub fn check_tools(scope: &Scope, tool: &str) -> Result<(), HostError> {
             message: format!("`{tool}` is outside the frame's tools"),
         })
     }
+}
+
+/// What the names of the tools MCP servers offer start with.
+const MCP_PREFIX: &str = "mcp__";
+
+/// Why the frame refuses a call to a tool in its set whose reach the agent's check of the frame
+/// does not see; `None` when nothing here is against it. `tools_narrowed`: the frame's tool set
+/// is narrower than the session's.
+///
+/// - An MCP tool in a tool-narrowed frame: its server may call back into Imperium and start work
+///   the frame's set never sees. Only one the user's configuration marks read-only runs.
+/// - `load_skill` with a file in a frame with folders: the file lies in the skill's folder, which
+///   the host does not know, so it is taken to be outside. A skill's own instructions still load.
+fn unconfined(
+    scope: &Scope,
+    tools_narrowed: bool,
+    classes: &ClassTable,
+    tool: &str,
+    arguments: &str,
+) -> Option<String> {
+    if tools_narrowed && tool.starts_with(MCP_PREFIX) && !classes.marks_read_only(tool) {
+        return Some(format!(
+            "`{tool}` is an MCP tool not marked read-only, and the frame has fewer tools than the \
+             session: what the server calls in turn could not be held to them"
+        ));
+    }
+    if tool == "load_skill" && scope.paths != Paths::Any && !names_a_skill_only(arguments) {
+        return Some(
+            "`load_skill` with a file reads outside the frame's folders; without one it loads \
+             the skill's instructions"
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// Whether a `load_skill` call's arguments name a skill and no file of it. Arguments that cannot
+/// be read, or hold anything else, are not taken to.
+fn names_a_skill_only(arguments: &str) -> bool {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(arguments) else {
+        return false;
+    };
+    fields.iter().all(|(name, value)| match name.as_str() {
+        "name" => true,
+        "file" => value.is_null() || value.as_str() == Some(""),
+        _ => false,
+    })
+}
+
+/// `report` with only the files in the frame's folders. A listed path is absolute or relative to
+/// `root`, the working folder; one that cannot be placed is left out. `total` counts what is
+/// kept, so the files left out are not hinted at.
+fn within_folders(mut report: ChangeReport, root: Option<&str>, scope: &CallScope) -> ChangeReport {
+    report.changes.retain(|change| {
+        let path = change.path.as_str();
+        let absolute = if std::path::Path::new(path).is_absolute() {
+            Some(path.to_owned())
+        } else {
+            root.map(|root| format!("{}/{path}", root.trim_end_matches('/')))
+        };
+        !path.split('/').any(|part| part == "..")
+            && absolute.is_some_and(|absolute| scope.holds(&absolute))
+    });
+    report.total = report.changes.len();
+    report
 }
 
 /// Whether a call of `builtin` to `tool` is a secrecy sink.
@@ -460,7 +699,7 @@ pub(super) async fn run_gated(
     if gate.withdraw() {
         return Err(HostError::Cancelled(CancelOutcome::Withdrawn));
     }
-    if stopped.load(Ordering::SeqCst) || class.class == ::ratio::host::CancelClass::Drain {
+    if stopped.load(Ordering::SeqCst) || class.class == CancelClass::Drain {
         // Runs to its end, its deadline or its bound; its result is discarded.
         tokio::select! {
             biased;
@@ -479,7 +718,8 @@ pub(super) async fn run_gated(
 
 /// What a tool call turned into once its checks passed.
 pub(super) enum Begun {
-    /// `turn.changes`, which the host answers itself.
+    /// `turn.changes` in a frame without folders, which the host answers itself. In a frame with
+    /// folders it is a `Dispatch`, whose scope [`super::RatioHost::dispatch_call`] confines it to.
     Changes,
     /// A call for the dispatcher.
     Dispatch(DispatchCall),
@@ -502,10 +742,19 @@ pub(super) struct ModelCalls {
 enum Step {
     /// Refused here, before the agent saw it: its result.
     Refused(ToolResult),
-    /// `turn.changes`, which the host answers itself.
-    Changes(ToolCall),
+    /// `turn.changes`, which the host answers itself for the frame's folders.
+    Changes(ToolCall, Arc<Scope>),
     /// For the agent, through the native loop's path.
     Run(ToolCall, DispatchCall),
+}
+
+/// Why the tool `name` is not run where it would read a private memory: its text would reach
+/// the conversation, and the session's record, without its label.
+fn private_refusal(name: &str) -> String {
+    format!(
+        "`{name}` would read a memory the user keeps private; only `memory.read`, `memory.search` \
+         and `memory.recall` do, as labelled values"
+    )
 }
 
 /// A typed result's text, unlabelled.
@@ -527,7 +776,8 @@ fn result_of(call: &ToolCall, done: Dispatched) -> ToolResult {
 
 impl super::RatioHost {
     /// The checks a call passes before it is dispatched, in order: the frame's record, the
-    /// frame's tool set (its `CallScope`), the secrecy of its arguments; then what runs it.
+    /// frame's tool set (its `CallScope`), the secrecy of its arguments, the calls only the host
+    /// can confine ([`unconfined`]); then what runs it.
     pub(super) fn begin_call(
         &self,
         frame: &::ratio::frame::FrameCtx,
@@ -552,7 +802,13 @@ impl super::RatioHost {
         let tool = &*call.tool;
         check_tools(&scope, tool)?;
         check_secrecy(builtin, tool, &call.args, call.secret)?;
-        if tool == crate::turn_changes::TOOL {
+        if PSEUDO_TOOLS.contains(&tool) {
+            return Err(HostError::NotFound {
+                message: format!("no tool `{tool}`: it stands for a `session` built-in in rules"),
+            });
+        }
+        let changes = tool == crate::turn_changes::TOOL;
+        if changes && scope.paths == Paths::Any {
             return Ok(Begun::Changes);
         }
         let arguments = match builtin {
@@ -564,11 +820,20 @@ impl super::RatioHost {
                 )));
             }
         };
-        if self.dispatcher.is_none() {
+        if self.reads_private_memory(tool, &arguments) {
+            return Err(HostError::secrecy(private_refusal(tool)));
+        }
+        let tools_narrowed = scope.tools != self.scope.tools;
+        if let Some(message) = unconfined(&scope, tools_narrowed, &self.classes, tool, &arguments) {
+            return Err(HostError::Denied {
+                by: DeniedBy::Attenuation,
+                message,
+            });
+        }
+        if self.dispatcher.is_none() && !changes {
             return Err(super::no_tools(tool));
         }
         let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
-        let tools_narrowed = scope.tools != self.scope.tools;
         let width = scope.width;
         Ok(Begun::Dispatch(DispatchCall {
             id: format!("ratio-{n}"),
@@ -585,7 +850,188 @@ impl super::RatioHost {
             tools_narrowed,
             turn_appended: *super::lock(&self.turn_appended),
             offered: Vec::new(),
+            host: None,
         }))
+    }
+
+    /// A call of `name` the host makes itself for a built-in, from `frame`: decided and run by the
+    /// agent like the program's own (`host` unset), or decided by it and run by the host.
+    fn own_call(
+        &self,
+        frame: &::ratio::frame::FrameCtx,
+        name: &str,
+        arguments: String,
+        host: Option<HostTool>,
+    ) -> Result<DispatchCall, HostError> {
+        let scope = self
+            .frames
+            .scope_of(&frame.path)
+            .ok_or_else(|| HostError::Denied {
+                by: DeniedBy::Attenuation,
+                message: format!("no record of the frame `{}`", frame.path),
+            })?;
+        // `declassify` and `session.ask` need no tool of the frame's, only somebody to ask.
+        let free = [HostToolKind::Declassify, HostToolKind::Questions];
+        if !host.as_ref().is_some_and(|tool| free.contains(&tool.kind)) {
+            check_tools(&scope, name)?;
+        }
+        let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let width = scope.width;
+        Ok(DispatchCall {
+            id: format!("ratio-{n}"),
+            name: name.to_owned(),
+            arguments,
+            tools_narrowed: scope.tools != self.scope.tools,
+            scope,
+            ledger: super::FrameLedger {
+                ledgers: frame.ledgers.clone(),
+                node: frame.node,
+                width,
+            },
+            gate: Arc::new(CallGate::default()),
+            desk: Arc::clone(&self.desk),
+            turn_appended: *super::lock(&self.turn_appended),
+            offered: Vec::new(),
+            host,
+        })
+    }
+
+    /// Runs one of the agent's own tools for a typed built-in, with `arguments` as the tool takes
+    /// them, and answers with its text.
+    pub(super) fn agent_tool(
+        self: &Arc<Self>,
+        frame: &::ratio::frame::FrameCtx,
+        cx: &::ratio::host::EffectCtx,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> ::ratio::host::HostFuture<Result<String, HostError>> {
+        let call = match self.own_call(frame, name, arguments.to_string(), None) {
+            Ok(call) => call,
+            Err(e) => return super::ready(Err(e)),
+        };
+        let run = self.dispatch_call(call, cx.clone(), false);
+        self.spawn(async move {
+            let done = run.await?;
+            Ok(done
+                .value
+                .field("text")
+                .and_then(|t| t.as_text().map(str::to_owned))
+                .unwrap_or_default())
+        })
+    }
+
+    /// Runs `run` once the agent has decided the built-in under the tool or pseudo-tool `name`:
+    /// what it returns, or its error; a refusal is the agent's. `run` also says what the user is
+    /// shown for the call.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn host_tool<T: Send + 'static>(
+        self: &Arc<Self>,
+        frame: &::ratio::frame::FrameCtx,
+        cx: &::ratio::host::EffectCtx,
+        name: &str,
+        arguments: &serde_json::Value,
+        kind: HostToolKind,
+        summary: String,
+        run: impl Fn() -> Result<(T, String), HostError> + Send + Sync + 'static,
+    ) -> ::ratio::host::HostFuture<Result<T, HostError>> {
+        let made: Arc<Mutex<Option<Result<T, HostError>>>> = Arc::default();
+        let slot = Arc::clone(&made);
+        let tool = HostTool {
+            kind,
+            summary,
+            prompts: matches!(kind, HostToolKind::Approval | HostToolKind::Declassify)
+                .then(|| self.approvals.prompts()),
+            questions: None,
+            run: Arc::new(move || match run() {
+                Ok((value, shown)) => {
+                    *super::lock(&slot) = Some(Ok(value));
+                    Ok(shown)
+                }
+                Err(e) => {
+                    let why = super::ops::message_of(&e);
+                    *super::lock(&slot) = Some(Err(e));
+                    Err(why)
+                }
+            }),
+        };
+        let run = self.run_decided(frame, cx, name, arguments, tool);
+        let name = name.to_owned();
+        Box::pin(async move {
+            let done = run.await?;
+            let answer = super::lock(&made).take();
+            match (answer, done.outcome == CallOutcome::Ok) {
+                (Some(Ok(value)), true) => Ok(value),
+                (Some(Err(e)), _) => Err(e),
+                _ => Err(not_run(done, &name)),
+            }
+        })
+    }
+
+    /// `session.ask`: the user's answers to `asked`, one per question in order, blank where they
+    /// gave none.
+    pub(super) fn host_questions(
+        self: &Arc<Self>,
+        frame: &::ratio::frame::FrameCtx,
+        cx: &::ratio::host::EffectCtx,
+        asked: Vec<imperium_protocol::session::Question>,
+    ) -> ::ratio::host::HostFuture<Result<Vec<String>, HostError>> {
+        let arguments = serde_json::json!({ "questions": asked });
+        let questions = Arc::new(Questions {
+            asked,
+            answers: Mutex::default(),
+        });
+        let tool = HostTool {
+            kind: HostToolKind::Questions,
+            summary: "ask the user".to_owned(),
+            prompts: None,
+            questions: Some(Arc::clone(&questions)),
+            run: Arc::new(|| Err("the questions were not asked".to_owned())),
+        };
+        let run = self.run_decided(frame, cx, "ask_user", &arguments, tool);
+        Box::pin(async move {
+            let done = run.await?;
+            if done.outcome == CallOutcome::Ok {
+                Ok(std::mem::take(&mut *super::lock(&questions.answers)))
+            } else {
+                Err(not_run(done, "ask_user"))
+            }
+        })
+    }
+
+    /// Hands a host tool to the agent, under its class, deadline and token.
+    fn run_decided(
+        self: &Arc<Self>,
+        frame: &::ratio::frame::FrameCtx,
+        cx: &::ratio::host::EffectCtx,
+        name: &str,
+        arguments: &serde_json::Value,
+        tool: HostTool,
+    ) -> ::ratio::host::HostFuture<Result<Dispatched, HostError>> {
+        let Some(dispatcher) = self.dispatcher.clone().filter(|d| d.decides()) else {
+            return super::ready(Err(super::no_tools(name)));
+        };
+        // What waits for the user, or only reads, is taken back at once; what writes runs to its
+        // end once it started.
+        let class = match tool.kind {
+            HostToolKind::Read
+            | HostToolKind::Approval
+            | HostToolKind::Declassify
+            | HostToolKind::Questions => ToolClass::abort(false),
+            HostToolKind::Checkpoint | HostToolKind::Branch | HostToolKind::Rewind => {
+                ToolClass::UNLISTED
+            }
+        };
+        let call = match self.own_call(frame, name, arguments.to_string(), Some(tool)) {
+            Ok(call) => call,
+            Err(e) => return super::ready(Err(e)),
+        };
+        let gate = Arc::clone(&call.gate);
+        let (cancel, deadline) = (cx.cancel.clone(), cx.deadline);
+        let stopped = Arc::clone(&self.stopped);
+        let run = dispatcher.dispatch(call);
+        self.spawn(run_gated(
+            run, gate, class, cancel, deadline, stopped, false,
+        ))
     }
 
     /// A `Json` argument as JSON text (`{}` when the program gave none).
@@ -690,7 +1136,38 @@ impl super::RatioHost {
                     && scope.tools.allows(&name)
                     && !crate::agent::call_repair::unreadable(&c.arguments.value)
                 {
-                    return Step::Changes(c);
+                    return Step::Changes(c, Arc::clone(scope));
+                }
+                if PSEUDO_TOOLS.contains(&name.as_str()) {
+                    return Step::Refused(ToolResult::denied(
+                        &c,
+                        DeniedBy::Attenuation,
+                        plain(format!("error: there is no tool {name}; it was not run.")),
+                    ));
+                }
+                if self.reads_private_memory(&name, &c.arguments.value) {
+                    return Step::Refused(ToolResult::denied(
+                        &c,
+                        DeniedBy::Secrecy,
+                        plain(format!(
+                            "error: {}; it was not run.",
+                            private_refusal(&name)
+                        )),
+                    ));
+                }
+                let tools_narrowed = scope.tools != self.scope.tools;
+                if let Some(why) = unconfined(
+                    scope,
+                    tools_narrowed,
+                    &self.classes,
+                    &name,
+                    &c.arguments.value,
+                ) {
+                    return Step::Refused(ToolResult::denied(
+                        &c,
+                        DeniedBy::Attenuation,
+                        plain(format!("error: {why}; it was not run.")),
+                    ));
                 }
                 let dispatch = DispatchCall {
                     id: c.id.to_string(),
@@ -704,9 +1181,10 @@ impl super::RatioHost {
                     },
                     gate: Arc::new(CallGate::default()),
                     desk: Arc::clone(&self.desk),
-                    tools_narrowed: scope.tools != self.scope.tools,
+                    tools_narrowed,
                     turn_appended: *super::lock(&self.turn_appended),
                     offered: offered.clone(),
+                    host: None,
                 };
                 Step::Run(c, dispatch)
             })
@@ -763,7 +1241,7 @@ impl super::RatioHost {
                         }
                         result
                     }
-                    Step::Changes(call) => match host.turn_changes().await {
+                    Step::Changes(call, scope) => match host.changes_within(&scope).await {
                         Ok(outcome) => ToolResult::ok(
                             &call,
                             plain(
@@ -795,6 +1273,9 @@ impl super::RatioHost {
                             in_defer,
                         )
                         .await?;
+                        if *call.name == *crate::harness::UPDATE_STATE_TOOL {
+                            host.note_state(&done.text);
+                        }
                         result_of(&call, done)
                     }
                 };
@@ -815,6 +1296,37 @@ impl super::RatioHost {
         })
     }
 
+    /// `turn.changes` for a frame: the turn's change list, and in a frame with folders only the
+    /// files in them.
+    fn changes_within(
+        &self,
+        scope: &Scope,
+    ) -> ::ratio::host::HostFuture<Result<::ratio::host::ToolOutcome, HostError>> {
+        let scope = call_scope(scope);
+        let source = match &self.changes {
+            Some(source) if scope.folders.is_some() => Arc::clone(source),
+            _ => return self.turn_changes(),
+        };
+        // The report's relative paths are relative to the working folder, the session's first.
+        let root = self.info.folders.first().map(|folder| {
+            imperium_tools::plain_path(std::path::Path::new(folder)).replace('\\', "/")
+        });
+        self.spawn(async move {
+            let tool = crate::turn_changes::TOOL;
+            let report = source
+                .changes()
+                .await
+                .map_err(|message| HostError::Invalid {
+                    message: format!("`{tool}`: {message}"),
+                })?;
+            let done = Dispatched {
+                text: within_folders(report, root.as_deref(), &scope).to_json(),
+                outcome: CallOutcome::Ok,
+            };
+            outcome_of(done, tool, tool)
+        })
+    }
+
     /// Runs a checked call through the dispatcher under its class, deadline and token, and
     /// turns how it ended into the built-in's result or error. The dispatcher is called before
     /// anything is spawned, so a request it queues (an approval) is pending before the call's
@@ -825,6 +1337,10 @@ impl super::RatioHost {
         cx: ::ratio::host::EffectCtx,
         in_defer: bool,
     ) -> ::ratio::host::HostFuture<Result<::ratio::host::ToolOutcome, HostError>> {
+        // A frame with folders asked for the change list: the host's to answer, not the agent's.
+        if call.name == crate::turn_changes::TOOL {
+            return self.changes_within(&call.scope);
+        }
         let Some(dispatcher) = self.dispatcher.clone() else {
             return super::ready(Err(super::no_tools(&call.name)));
         };
@@ -846,6 +1362,17 @@ impl super::RatioHost {
             .await?;
             outcome_of(done, &id, &name)
         })
+    }
+}
+
+/// Why a host tool that the agent did not run gives no value.
+fn not_run(done: Dispatched, name: &str) -> HostError {
+    match outcome_of(done, "", name) {
+        Err(e) => e,
+        // An agent that says it ran what it did not: nothing is made up for it.
+        Ok(_) => HostError::Invalid {
+            message: format!("`{name}` did not run"),
+        },
     }
 }
 
@@ -955,6 +1482,84 @@ mod tests {
         assert!(check_secrecy("tools.read_file", "read_file", &args, true).is_ok());
         assert!(check_secrecy("tools.call_tool", "read_file", &[], true).is_err());
         assert!(check_secrecy("tools.write_file", "write_file", &[], false).is_ok());
+    }
+
+    fn in_folder(folder: &str) -> Scope {
+        let mut scope = Scope::session();
+        scope.paths = Paths::Within(
+            [::ratio::frame::Folder::parse(folder).expect("a folder")]
+                .into_iter()
+                .collect(),
+        );
+        scope
+    }
+
+    #[test]
+    fn a_tool_narrowed_frame_runs_only_the_mcp_tools_marked_read_only() {
+        let table = ClassTable::default()
+            .read_only_mcp("mcp__s__lookup")
+            .mcp_timeout("mcp__s__slow", 30);
+        let scope = Scope::session();
+        let why = |narrowed, tool| unconfined(&scope, narrowed, &table, tool, "{}");
+        assert!(why(true, "mcp__s__send").is_some());
+        assert!(why(true, "mcp__s__slow").is_some(), "a timeout is no mark");
+        assert!(why(true, "mcp__s__lookup").is_none());
+        assert!(why(true, "read_file").is_none());
+        assert!(why(false, "mcp__s__send").is_none());
+    }
+
+    #[test]
+    fn a_frame_with_folders_loads_a_skill_but_no_file_of_it() {
+        let table = ClassTable::default();
+        let (confined, open) = (in_folder("/work"), Scope::session());
+        let refused =
+            |scope, arguments| unconfined(scope, false, &table, "load_skill", arguments).is_some();
+        for arguments in [
+            r#"{"name": "s"}"#,
+            r#"{"name": "s", "file": ""}"#,
+            r#"{"name": "s", "file": null}"#,
+        ] {
+            assert!(!refused(&confined, arguments), "{arguments}");
+        }
+        for arguments in [
+            r#"{"name": "s", "file": "a.md"}"#,
+            r#"{"name": "s", "file": ["a.md"]}"#,
+            r#"{"name": "s", "other": "a.md"}"#,
+            "```json\n{\"name\": \"s\", \"file\": \"a.md\"}\n```",
+            "",
+        ] {
+            assert!(refused(&confined, arguments), "{arguments}");
+            assert!(!refused(&open, arguments), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn a_change_list_keeps_only_the_files_in_the_frames_folders() {
+        let change = |path: &str| crate::turn_changes::Change {
+            path: path.to_owned(),
+            status: "modified",
+            before: None,
+            after: None,
+            large: false,
+            source: crate::turn_changes::Source::Command,
+            possible: Vec::new(),
+        };
+        let report = || ChangeReport {
+            changes: ["src/a.rs", "srcs/b.rs", "c.txt", "src/../c.txt"]
+                .map(change)
+                .to_vec(),
+            total: 9,
+            truncated: true,
+            unwatched_folders: 0,
+        };
+        let scope = call_scope(&in_folder("/work/src"));
+        let kept = within_folders(report(), Some("/work"), &scope);
+        let paths: Vec<&str> = kept.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["src/a.rs"]);
+        assert_eq!(kept.total, 1, "what was left out is not counted");
+        assert!(kept.truncated);
+        // Without a working folder a relative path cannot be placed.
+        assert!(within_folders(report(), None, &scope).changes.is_empty());
     }
 
     #[test]

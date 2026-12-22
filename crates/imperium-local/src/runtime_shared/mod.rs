@@ -112,7 +112,9 @@ impl PromoteError {
             5 => "the elevated install could not write the machine-wide folder".into(),
             6 => "the elevated install could not read llama.cpp's release from GitHub (it \
                   contacts api.github.com directly and ignores proxies, so behind a proxy or \
-                  offline nothing can be installed machine-wide)"
+                  offline nothing can be installed machine-wide). GitHub also refuses requests \
+                  once its limit for this network address is used up: then try again in an \
+                  hour, or from another network"
                 .into(),
             7 => "the machine-wide folder can be changed by accounts other than administrators"
                 .into(),
