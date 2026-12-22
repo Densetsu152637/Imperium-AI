@@ -14,7 +14,7 @@ use imperium_config::HarnessSettings;
 use imperium_engine::{ReadGate, ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_policy::permissions::{Permissions, SharedRules};
-use imperium_protocol::session::SessionEvent;
+use imperium_protocol::session::{PermissionDecision, SessionEvent};
 use imperium_tools::{Invocation, Workspace};
 use serde_json::{Value, json};
 
@@ -151,7 +151,7 @@ struct Step {
 
 /// Runs one step that reads three files and then edits two of them, with `refusing` on top of
 /// a rule that lets edits run without asking.
-async fn step(refusing: &[(&str, &str)]) -> Step {
+async fn step(refusing: &[(&str, &str, RuleAction)]) -> Step {
     let fake = Arc::new(Fake {
         calls: vec![
             ("c1", "read_file", json!({"path": "a.txt"})),
@@ -184,7 +184,7 @@ async fn step(refusing: &[(&str, &str)]) -> Step {
     rules.extend(
         refusing
             .iter()
-            .map(|(tool, pattern)| rule(tool, pattern, RuleAction::Deny)),
+            .map(|(tool, pattern, action)| rule(tool, pattern, *action)),
     );
     let workspace = Workspace::new(dir.path())
         .unwrap()
@@ -203,6 +203,12 @@ async fn step(refusing: &[(&str, &str)]) -> Step {
             .unwrap()
             .event;
         match event {
+            // Nobody allows what a rule asks about.
+            SessionEvent::PermissionRequested { request_id, .. } => {
+                session
+                    .respond(request_id, PermissionDecision::deny_with("Not that file."))
+                    .unwrap();
+            }
             SessionEvent::TurnCompleted { .. } => break,
             SessionEvent::TurnFailed { .. } => panic!("turn failed: {event:?}"),
             _ => {}
@@ -222,20 +228,29 @@ async fn step(refusing: &[(&str, &str)]) -> Step {
 
 #[tokio::test]
 async fn one_refusing_rule_holds_for_a_call_a_read_ahead_and_an_edits_lines() {
-    let Step { ahead, results } = step(&[("read_file", "notes.txt")]).await;
+    // An ask rule on reading does not reach edits, so the edit of the file runs; the read asks
+    // and is answered no.
+    let Step { ahead, results } = step(&[("read_file", "notes.txt", RuleAction::Ask)]).await;
     // Not read ahead.
     assert_eq!(ahead, ["a.txt", "b.txt"]);
-    // Refused at its turn.
-    assert!(
-        results[2].contains("A permission rule denies"),
-        "{results:?}"
-    );
+    // Not read at its turn.
     assert!(!results[2].contains("sesame"), "{results:?}");
     // The edit is done and says only which file it changed.
     assert!(results[3].starts_with("edited "), "{results:?}");
     assert_eq!(results[3].trim_end().lines().count(), 1, "{results:?}");
     assert!(!results[3].contains("poppy"), "{results:?}");
     // A file the rule does not name still shows its lines.
+    assert!(results[4].contains("omega"), "{results:?}");
+}
+
+#[tokio::test]
+async fn a_deny_rule_on_reading_refuses_the_edit_too() {
+    let Step { ahead, results } = step(&[("read_file", "notes.txt", RuleAction::Deny)]).await;
+    assert_eq!(ahead, ["a.txt", "b.txt"]);
+    for refused in &results[2..4] {
+        assert!(refused.contains("A permission rule denies"), "{results:?}");
+    }
+    assert!(!results[2].contains("sesame"), "{results:?}");
     assert!(results[4].contains("omega"), "{results:?}");
 }
 
