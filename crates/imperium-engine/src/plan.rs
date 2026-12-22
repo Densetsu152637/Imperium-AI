@@ -421,8 +421,8 @@ pub(crate) fn reattach(
         return;
     };
     if let ChatMessage::User { content, .. } = &mut messages[index] {
-        *content = with_plan_block(content.as_str(), &wanted);
-        spans.remove(&index);
+        let new = with_plan_block(content.as_str(), &wanted);
+        crate::breakdown::put_block(content, new, spans, index);
     }
 }
 

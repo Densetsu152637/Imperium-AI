@@ -1161,6 +1161,7 @@ manifest, instruction files, and memories in restored conversations by their wra
 | `summary` | A [compacted](#switching-models-and-compaction) conversation's summary of its older turns |
 | `manifest`, `memories` | Workflow context (the manifest and instruction files) and recalled memories, from user-message preambles; the [harness](#harness-aids-for-small-models)'s state and ambiguity-hint blocks count under `memories` |
 | `user`, `assistant`, `tool_results` | The conversation |
+| `notices` | What the app tells the agent in a user message: a finished background command, a file the user changed, the loop guard, the status of stopped subagents |
 | `overhead` | Chat template and formatting: roles, call ids, separators, template markup |
 
 Empty categories are left out. Counting uses the best method available, named in `method`:
@@ -1251,9 +1252,9 @@ turn. The desktop shows it in the session's *Context and outputs* section
   | Share | Size |
   | --- | --- |
   | Never gives way | The system prompt, the tools, the plan (its open steps), the current task and the files' paths |
-  | Current task | Word for word up to 4,096 tokens and an eighth of the budget; past that its start and end stay, with a mark that says how many characters are missing |
+  | Current task | The user's requests word for word, up to 4,096 tokens and an eighth of the budget; past that a request keeps its start and end, with a mark that says how many characters are missing |
   | Files read and changed | Paths only, changed ones first, newest first, up to 512 tokens and a thirty-second of the budget; the block says how many are not listed |
-  | Loaded reference text | At most half of the room that is left |
+  | Loaded reference text | At most half of the room that is left, or what the required references need when that is more (less a useful summary) |
   | Summary | A third of the rest, at most 2,048 tokens |
   | Recent messages | What remains |
 
@@ -1263,19 +1264,34 @@ turn. The desktop shows it in the session's *Context and outputs* section
   reason: mid-turn as a notice (old tool results are then trimmed, and the turn fails rather than
   sending what does not fit), at a turn's start as that turn's failure.
 
-  The task is the user's latest message, with what they added while the agent worked
-  (`<steering>`) and, when it is very short ("yes, go on"), the message before it. It stands in a
-  `<current-task>` block, the paths in a `<working-files>` block, both inside
-  `<conversation-summary>` after the model's text, so a later compaction and a restart read them
+  The task is what the user asked for, and later words win. What the user added while the agent
+  worked (`<steering>`) gets its room first, at least half of the limit. Then come the latest
+  message, less up to a third held for the ones before it, and the message before it, since a
+  follow-up rarely replaces the task it refers to. Older messages follow whole while there is
+  room. The requests stand in a `<current-task>` block, the paths in a `<working-files>` block,
+  both inside `<conversation-summary>` after the model's text, so a later compaction reads them
   back unchanged. The model's own text cannot open either block (the tags are broken in it). A
-  task that is among the kept messages is not repeated. Paths come from `read_file`, `write_file`
-  and `edit_file` calls that worked, not from commands or programs.
+  request that is among the kept messages is not repeated. Paths come from `read_file`,
+  `write_file` and `edit_file` calls that worked, not from commands or programs.
 
-  Reference text that was left out is named in the kept-context block with the tool that loads it
-  again (`- context_load: pack:file.md`), and a notice says how many were left out. `load_skill`
-  then gives a left-out skill's text again. The [workflow
-  gate](18-workflow-contract.md) stays as it was: the agent has read what was required, and
-  asking for it again would fill the context it was taken out of.
+  Who wrote a part decides what it is: only parts recorded as the user's count as a request, and
+  only the summary part of the first message is read for the blocks. Notices from the app
+  (finished commands, the loop guard, the status of stopped subagents) are parts of their own.
+  After a restart the conversation has its text alone; the tags the app leads a message with are
+  then all there is to go by, and attached files end at the last closing tag.
+
+  Each reference of a `context_load` result gives way on its own, and the ones the workflow
+  requires are kept before every other, in the manifest's order. What was left out is named in
+  the kept-context block with the tool that loads it again (`- context_load: pack:file.md`), and
+  a notice says how many were left out. `load_skill` then gives a left-out skill's text again. A
+  reference that was left out no longer counts as loaded, on any size of context: a required one
+  holds the next write or command until it is loaded again ([workflow
+  gate](18-workflow-contract.md)).
+
+  **In a Ratio turn** none of this runs: a turn's own conversations are append-only
+  (`context.safe_point` answers `compacted: false`), so a turn that fills the window ends with
+  the model's error and keeps the user's message. Between turns the same compaction applies to a
+  Ratio session on a model switch, on `compact` and with `auto_compact`.
 - **What compaction never touches:** the system prompt (the policy index and role instructions,
   project instruction files such as `AGENTS.md`, eager skills, memory and web rules) is always
   kept as it was. Workflow context loaded during the conversation is carried over verbatim
