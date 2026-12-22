@@ -4,11 +4,14 @@ use imperium_protocol::methods::{
     HarnessesCheck, HarnessesCheckParams, HarnessesList, HarnessesListParams, HarnessesReplay,
     HarnessesReplayParams, HarnessesSource, HarnessesSourceParams,
 };
+use imperium_protocol::session::{ScopePin, ScopePinParams, ScopePinResult, ScopeUnpin};
 
 impl Connection {
-    /// The `harnesses` methods (RatioHost stage 4): `None` for a method of another group. All
-    /// read-only: none installs, edits or deletes a package, and the only turn one runs is a
-    /// recorded one, from its tape with no live effect. Listing and checking are open
+    /// The `harnesses` methods (RatioHost stage 4), and `scope.pin` and `scope.unpin`, which say
+    /// what the task scopes of `[harness]` leave in a conversation: `None` for a method of another
+    /// group. The `harnesses` methods are read-only: none installs, edits or deletes a package,
+    /// and the only turn one runs is a recorded one, from its tape with no live effect. Listing
+    /// and checking are open
     /// as `agent_files.list` is; a package's source is the user's own files, so reading it is
     /// the user's call, and so is a session's recorded turn ([`Self::user_only`]).
     pub(super) fn dispatch_harnesses(
@@ -53,7 +56,26 @@ impl Connection {
                     },
                 )
             }
+            ScopePin::NAME => call::<ScopePin>(c.params.take(), |p| self.pin_scope(&p, true)),
+            ScopeUnpin::NAME => call::<ScopeUnpin>(c.params.take(), |p| self.pin_scope(&p, false)),
             _ => return None,
         })
+    }
+
+    /// `scope.pin` and `scope.unpin`. What stays in an agent's conversation, and so what every
+    /// one of its model calls costs, is the user's choice, not another agent's.
+    fn pin_scope(
+        &self,
+        params: &ScopePinParams,
+        pinned: bool,
+    ) -> Result<ScopePinResult, ErrorObject> {
+        self.user_only_widening(false, "pin what an agent keeps in its conversation")?;
+        let session = self
+            .state
+            .session(&params.session_id)
+            .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
+        session
+            .pin(params, pinned)
+            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
     }
 }

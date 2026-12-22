@@ -64,6 +64,7 @@ impl Agent {
                     spec: &self.model.spec,
                 },
                 summary,
+                outcome: &found.named.line.outcome,
             },
         )
     }

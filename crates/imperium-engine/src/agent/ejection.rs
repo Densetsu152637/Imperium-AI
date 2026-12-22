@@ -12,11 +12,7 @@ impl Agent {
     /// The key this agent's scopes are kept and named under: the root agent's are bare, a
     /// subagent's carry its task id.
     pub(super) fn scope_agent(&self) -> AgentKey {
-        if self.id == ROOT_AGENT {
-            AgentKey::Root
-        } else {
-            AgentKey::subagent(&self.id)
-        }
+        AgentKey::of_agent(&self.id)
     }
 
     /// This agent's part of the session's scope store.
@@ -67,13 +63,16 @@ impl Agent {
             self.scopes.disable();
             return;
         }
+        self.sync_pins();
         let len = self.messages.len();
         let ready: Vec<ScopeId> = self
             .scopes
             .scopes()
             .iter()
             .filter(|scope| {
-                scope.state == ScopeState::Closed && !self.scopes.is_held(scope.id, len)
+                scope.state == ScopeState::Closed
+                    && !self.scopes.is_needed(scope.id)
+                    && !self.scopes.is_held(scope.id, len)
             })
             .map(|scope| scope.id)
             .collect();
@@ -86,7 +85,11 @@ impl Agent {
         let Some(scope) = self.scopes.scope(id).cloned() else {
             return;
         };
-        let tagged = self.scopes.tagged(id);
+        // A result the user pinned stays when the rest of its scope goes.
+        let mut tagged = self.scopes.tagged(id);
+        let all = tagged.len();
+        tagged.retain(|index| !self.is_pinned_result(*index));
+        let pinned_in_it = tagged.len() < all;
         if !scope_eject::eligible(&scope, &self.messages, &tagged) {
             return;
         }
@@ -117,7 +120,10 @@ impl Agent {
             self.scope_limits().min_tokens,
         ) {
             Verdict::Keep => {
-                self.scopes.hold(id, None);
+                // Too little is left to be worth a summary, unless a pin in it is taken back.
+                if !pinned_in_it {
+                    self.scopes.hold(id, None);
+                }
                 return;
             }
             Verdict::Refuse(message) => {
@@ -136,6 +142,15 @@ impl Agent {
         );
         let failure = match self.complete_summary(&model, &request).await {
             Ok(Ok(text)) => {
+                // Pinned while the summary was written: looked at again before the next call.
+                self.sync_pins();
+                if material
+                    .indices
+                    .iter()
+                    .any(|index| self.is_pinned_result(*index))
+                {
+                    return;
+                }
                 self.replace_scope(&scope, &material, outcome, &text);
                 return;
             }

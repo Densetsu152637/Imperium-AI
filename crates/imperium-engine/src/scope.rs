@@ -9,11 +9,16 @@
 //!
 //! Scope ids are `u32`, never reused within a session, and never derived from message indexes
 //! (those shift when a compaction rebuilds the conversation). Scopes nest one level at most.
+//!
+//! Two things keep a closed scope's results in the conversation: the user pinned it (or a result
+//! in it), and an unfinished step of the plan depends on the step it belongs to. Steps are matched
+//! by their engine-side id, so a retitled step is a new one and the old one's scope is let go.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::plan::{PlanIds, StepId};
 use crate::scope_eject::{self, IndexLine};
+use crate::scope_store::Pins;
 use imperium_protocol::session::StepStatus;
 
 /// A scope's id. `0` is [`UNSCOPED`].
@@ -41,7 +46,7 @@ pub(crate) enum ScopeKind {
     Turn,
 }
 
-/// Where a scope is in its life. Closing is TSC1; ejecting and pinning come later.
+/// Where a scope is in its life. `Pinned` is closed, and kept by the user's pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScopeState {
     Open,
@@ -263,6 +268,19 @@ pub(crate) struct ScopeBook {
     /// Every fingerprint each ejected id was stored with, in this session and (restored) as the
     /// journal's `scope_ejected` events say. More than one means the id was given to two scopes.
     fingerprints: HashMap<ScopeId, BTreeSet<String>>,
+    /// What the user pinned, as the agent last read it from the store.
+    pins: Pins,
+    /// The scopes of steps an unfinished step of the plan depends on, with the step of each.
+    needed: BTreeMap<ScopeId, StepId>,
+}
+
+/// Where a compaction put the messages it kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Kept {
+    /// The results kept out of the summarised part, from their old index to their new one.
+    pub(crate) moved: HashMap<usize, usize>,
+    /// The messages put between the summary and the first message kept whole.
+    pub(crate) added: usize,
 }
 
 impl ScopeBook {
@@ -280,6 +298,8 @@ impl ScopeBook {
             index: Vec::new(),
             ejected: BTreeSet::new(),
             fingerprints: HashMap::new(),
+            pins: Pins::default(),
+            needed: BTreeMap::new(),
         }
     }
 
@@ -430,8 +450,13 @@ impl ScopeBook {
             .into_iter()
             .flat_map(|inner| self.close(inner, at))
             .collect();
+        let pinned = self.is_pinned(id);
         let scope = &mut self.scopes[found];
-        scope.state = ScopeState::Closed;
+        scope.state = if pinned {
+            ScopeState::Pinned
+        } else {
+            ScopeState::Closed
+        };
         scope.closed_at_message = Some(at);
         closed.push(id);
         closed
@@ -528,6 +553,99 @@ impl ScopeBook {
         self.fingerprints.get(&id).cloned().unwrap_or_default()
     }
 
+    /// Takes up what the user pinned: a closed scope that is pinned (or sits in a pinned one) is
+    /// kept, and one that no longer is may go again.
+    pub(crate) fn set_pins(&mut self, pins: Pins) {
+        if !self.enabled {
+            return;
+        }
+        self.pins = pins;
+        let states: Vec<ScopeState> = self
+            .scopes
+            .iter()
+            .map(|scope| match scope.state {
+                ScopeState::Closed | ScopeState::Pinned if self.is_pinned(scope.id) => {
+                    ScopeState::Pinned
+                }
+                ScopeState::Pinned => ScopeState::Closed,
+                state => state,
+            })
+            .collect();
+        for (scope, state) in self.scopes.iter_mut().zip(states) {
+            scope.state = state;
+        }
+    }
+
+    /// What the user pinned, as [`Self::set_pins`] last took it up.
+    pub(crate) fn pins(&self) -> &Pins {
+        &self.pins
+    }
+
+    /// Whether the user pinned scope `id` or the scope it sits in.
+    pub(crate) fn is_pinned(&self, id: ScopeId) -> bool {
+        self.pins.scopes.contains_key(&id)
+            || self
+                .scope(id)
+                .and_then(|scope| scope.parent)
+                .is_some_and(|parent| self.pins.scopes.contains_key(&parent))
+    }
+
+    /// Whether the user pinned the result of call `call`: by its id, or with its scope.
+    pub(crate) fn is_pinned_call(&self, call: &str) -> bool {
+        self.pins.results.contains(call)
+            || self.pins.scopes.values().any(|calls| calls.contains(call))
+    }
+
+    /// Finds the scopes an unfinished step of `plan` depends on, which stay in the conversation
+    /// until that step finishes or drops the dependency. Returns the titles of the scopes let go
+    /// because their step is no longer in the plan (retitled or removed), for the user to be told.
+    pub(crate) fn follow_plan(&mut self, plan: &PlanIds) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let wanted: BTreeSet<StepId> = plan
+            .steps()
+            .iter()
+            .filter(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+            .flat_map(|step| step.depends_on.iter().copied())
+            .collect();
+        let needed: BTreeMap<ScopeId, StepId> = self
+            .scopes
+            .iter()
+            .filter(|scope| scope.state != ScopeState::Ejected)
+            .filter_map(|scope| match scope.kind {
+                ScopeKind::PlanStep { step_id } if wanted.contains(&step_id) => {
+                    Some((scope.id, step_id))
+                }
+                _ => None,
+            })
+            .collect();
+        let before = std::mem::replace(&mut self.needed, needed);
+        before
+            .into_iter()
+            .filter(|(id, step)| !self.needed.contains_key(id) && plan.step(*step).is_none())
+            .filter_map(|(id, _)| self.scope(id).map(|scope| scope.title.clone()))
+            .collect()
+    }
+
+    /// Whether an unfinished step of the plan depends on the step of scope `id`, or of the scope
+    /// it sits in: what a task or a subagent found inside a step is that step's result too.
+    pub(crate) fn is_needed(&self, id: ScopeId) -> bool {
+        self.needed.contains_key(&id)
+            || self
+                .scope(id)
+                .and_then(|scope| scope.parent)
+                .is_some_and(|parent| self.needed.contains_key(&parent))
+    }
+
+    /// Whether scope `id` is over: closed, and neither pinned nor needed by the plan.
+    pub(crate) fn is_over(&self, id: ScopeId) -> bool {
+        !self.is_needed(id)
+            && self.scope(id).is_some_and(|scope| {
+                matches!(scope.state, ScopeState::Closed | ScopeState::Ejected)
+            })
+    }
+
     /// Keeps closed scope `id` from being ejected: until the conversation is `until` messages
     /// long (a failed summary is tried again once it has grown), or for good with `None`.
     pub(crate) fn hold(&mut self, id: ScopeId, until: Option<usize>) {
@@ -547,16 +665,24 @@ impl ScopeBook {
     /// ([`crate::compact::rebuild`]): a message kept moves down to its new index, and one that
     /// was summarised loses its tag (it is gone). `merged`: the summary went into the first
     /// kept message, `messages[cut]`, which is the user's and so carries no tag of its own; its
-    /// parts' tags are dropped, since the summary's parts now come before them. A scope that
-    /// straddles the cut keeps the tags of what is left of it.
-    pub(crate) fn rebuilt(&mut self, cut: usize, merged: bool) {
-        // The first message copied as it was, and where it lands (after the system prompt and
-        // the summary's message).
+    /// parts' tags are dropped, since the summary's parts now come before them. `kept`: the
+    /// results kept out of the summarised part ([`crate::compact::rebuild_keeping`]), which keep
+    /// their tags. A scope that straddles the cut keeps the tags of what is left of it.
+    pub(crate) fn rebuilt(&mut self, cut: usize, merged: bool, kept: &Kept) {
+        // The first message copied as it was, and where it lands (after the system prompt, the
+        // summary's message and the results kept).
         let first = if merged { cut + 1 } else { cut };
-        let moved = move |index: usize| index.checked_sub(first).map(|offset| offset + 2);
+        let added = kept.added;
+        let moved = move |index: usize| index.checked_sub(first).map(|offset| offset + 2 + added);
         self.scope_of = std::mem::take(&mut self.scope_of)
             .into_iter()
-            .filter_map(|(index, id)| moved(index).map(|index| (index, id)))
+            .filter_map(|(index, id)| {
+                kept.moved
+                    .get(&index)
+                    .copied()
+                    .or_else(|| moved(index))
+                    .map(|index| (index, id))
+            })
             .collect();
         self.part_scope = std::mem::take(&mut self.part_scope)
             .into_iter()
@@ -943,7 +1069,7 @@ mod tests {
         book.tag_part(8, 1);
         book.hold(1, Some(12));
         // The summary went into message 8 (a user message), so 9 is now 2.
-        book.rebuilt(8, true);
+        book.rebuilt(8, true, &Kept::default());
         assert_eq!(book.tagged(1), [2, 3]);
         assert_eq!(book.part_scope(1, 1), UNSCOPED);
         assert_eq!(book.scope(1).unwrap().opened_at_message, 2);
@@ -953,11 +1079,192 @@ mod tests {
         book.handle(&ScopeEvent::BeginTask { title: "t".into() }, 1);
         book.tag(5);
         book.tag_part(5, 0);
-        book.rebuilt(5, false);
+        book.rebuilt(5, false, &Kept::default());
         assert_eq!((book.tagged(1), book.part_scope(2, 0)), (vec![2], 1));
         assert!(!book.is_held(1, 0));
         book.hold(1, None);
         assert!(book.is_held(1, 1_000));
+    }
+
+    #[test]
+    fn a_kept_result_keeps_its_tag_through_a_compaction() {
+        let mut book = ScopeBook::new(true, default_policies());
+        book.handle(&ScopeEvent::BeginTask { title: "t".into() }, 1);
+        for index in [3, 5, 9] {
+            book.tag(index);
+        }
+        // Message 5 was kept, with its call before it: summary 1, call 2, result 3, then 8 on.
+        let kept = Kept {
+            moved: HashMap::from([(5, 3)]),
+            added: 2,
+        };
+        book.rebuilt(8, false, &kept);
+        assert_eq!(book.tagged(1), [3, 5]);
+    }
+
+    /// A plan whose third step depends on the first, with the first's status.
+    fn dependent(first: &str, status: StepStatus, third: StepStatus, on: &str) -> Plan {
+        let mut plan = plan(&[
+            (first, status),
+            ("think", StepStatus::Pending),
+            ("report", third),
+        ]);
+        plan.steps[2].depends_on = vec![on.into()];
+        plan
+    }
+
+    fn follow(book: &mut ScopeBook, ids: &mut PlanIds, plan: &Plan) -> Vec<String> {
+        ids.ingest(plan);
+        book.handle(&ScopeEvent::PlanChanged(PlanStepView::of(ids)), 1);
+        book.follow_plan(ids)
+    }
+
+    #[test]
+    fn a_step_another_unfinished_step_depends_on_is_kept_until_that_step_ends() {
+        use StepStatus::{Done, InProgress, Pending};
+        let mut ids = PlanIds::default();
+        let mut book = ScopeBook::new(true, default_policies());
+        follow(
+            &mut book,
+            &mut ids,
+            &dependent("read", InProgress, Pending, "read"),
+        );
+        assert!(
+            follow(
+                &mut book,
+                &mut ids,
+                &dependent("read", Done, Pending, "read")
+            )
+            .is_empty()
+        );
+        assert_eq!(book.scope(1).unwrap().state, ScopeState::Closed);
+        assert!(book.is_needed(1) && !book.is_over(1));
+        // Still needed while the dependent step runs, and let go without a word when it is done.
+        follow(
+            &mut book,
+            &mut ids,
+            &dependent("read", Done, InProgress, "read"),
+        );
+        assert!(book.is_needed(1));
+        assert!(follow(&mut book, &mut ids, &dependent("read", Done, Done, "read")).is_empty());
+        assert!(!book.is_needed(1) && book.is_over(1));
+    }
+
+    #[test]
+    fn a_task_and_a_subagents_report_inside_a_needed_step_are_kept_with_it() {
+        use StepStatus::{Done, InProgress, Pending};
+        // The step's scope is 1, the task's 2 and the report's 3.
+        let with_nested = |on: &str| {
+            let mut ids = PlanIds::default();
+            let mut book = ScopeBook::new(true, default_policies());
+            follow(
+                &mut book,
+                &mut ids,
+                &dependent("read", InProgress, Pending, on),
+            );
+            let task = ScopeEvent::BeginTask {
+                title: "look".into(),
+            };
+            book.handle(&task, 1);
+            book.handle(&ScopeEvent::EndTask, 2);
+            let report = ScopeEvent::SubagentFinished {
+                task_id: "t1".into(),
+                title: "subagent t1".into(),
+            };
+            book.handle(&report, 3);
+            for id in [2, 3] {
+                let scope = book.scope(id).unwrap();
+                assert_eq!(
+                    (scope.parent, scope.state),
+                    (Some(1), ScopeState::Closed),
+                    "{id}"
+                );
+            }
+            (ids, book)
+        };
+        let (mut ids, mut book) = with_nested("read");
+        // Kept while the step itself runs, and once it is done.
+        for status in [InProgress, Done] {
+            follow(
+                &mut book,
+                &mut ids,
+                &dependent("read", status, Pending, "read"),
+            );
+            for id in [2, 3] {
+                assert!(book.is_needed(id) && !book.is_over(id), "{id}");
+            }
+        }
+        follow(&mut book, &mut ids, &dependent("read", Done, Done, "read"));
+        for id in [2, 3] {
+            assert!(!book.is_needed(id) && book.is_over(id), "{id}");
+        }
+        // Inside a step nothing depends on, they go as before.
+        let (_, book) = with_nested("think");
+        for id in [2, 3] {
+            assert!(!book.is_needed(id) && book.is_over(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_retitled_step_is_a_new_step_and_lets_the_old_scope_go_with_a_notice() {
+        use StepStatus::{Done, InProgress, Pending};
+        let mut ids = PlanIds::default();
+        let mut book = ScopeBook::new(true, default_policies());
+        follow(
+            &mut book,
+            &mut ids,
+            &dependent("read", InProgress, Pending, "read"),
+        );
+        follow(
+            &mut book,
+            &mut ids,
+            &dependent("read", Done, Pending, "read"),
+        );
+        assert!(book.is_needed(1));
+        // The dependency names the new title, which is another step.
+        let released = follow(
+            &mut book,
+            &mut ids,
+            &dependent("read it all", Done, Pending, "read it all"),
+        );
+        assert_eq!(released, ["read"]);
+        assert!(!book.is_needed(1));
+        // Told once.
+        let again = dependent("read it all", Done, Pending, "read it all");
+        assert!(follow(&mut book, &mut ids, &again).is_empty());
+    }
+
+    #[test]
+    fn a_pinned_scope_closes_pinned_and_may_go_once_unpinned() {
+        let pins = |scopes: &[ScopeId]| Pins {
+            scopes: scopes.iter().map(|id| (*id, BTreeSet::new())).collect(),
+            results: BTreeSet::from(["call-9".to_string()]),
+        };
+        let mut book = ScopeBook::new(true, default_policies());
+        book.handle(&ScopeEvent::BeginTask { title: "t".into() }, 0);
+        // Pinned while it is open; a step inside it is kept with it.
+        book.set_pins(pins(&[1]));
+        let mut ids = PlanIds::default();
+        let event = changed(&mut ids, &[("inner", StepStatus::InProgress)]);
+        book.handle(&event, 1);
+        assert_eq!(book.scope(1).unwrap().state, ScopeState::Open);
+        book.handle(&ScopeEvent::EndTask, 2);
+        for id in [1, 2] {
+            assert_eq!(book.scope(id).unwrap().state, ScopeState::Pinned, "{id}");
+            assert!(!book.is_over(id));
+        }
+        assert!(book.is_pinned_call("call-9") && !book.is_pinned_call("call-1"));
+        book.set_pins(pins(&[]));
+        assert_eq!(book.scope(1).unwrap().state, ScopeState::Closed);
+        // A closed scope can be pinned too; one that left already stays out.
+        book.set_state(2, ScopeState::Ejected);
+        book.set_pins(pins(&[1, 2]));
+        assert_eq!(book.scope(1).unwrap().state, ScopeState::Pinned);
+        assert_eq!(book.scope(2).unwrap().state, ScopeState::Ejected);
+        // A book that is off takes up nothing.
+        let mut off = ScopeBook::new(false, default_policies());
+        off.set_pins(pins(&[1]));
+        assert!(!off.is_pinned(1) && !off.is_pinned_call("call-9"));
     }
 
     #[test]
