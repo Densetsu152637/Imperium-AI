@@ -678,6 +678,25 @@ fn served_links_skip_code_and_resume_after_the_matching_fence() {
 }
 
 #[test]
+fn served_scripts_are_not_rewritten_as_markdown() {
+    let pack = pack_dir();
+    let project = project();
+    let script = "const x = rows[g](p, r)\nmine.push(gateRow[g](p, r, ctx))\n";
+    write(pack.path(), "workflows/gates.js", script);
+    write(pack.path(), "workflows/UPPER.MD", "[Guide](gates.js)\n");
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+    let name = &index.packs()[0].name;
+    assert_eq!(
+        index.load(&format!("{name}:workflows/gates.js")).unwrap(),
+        script
+    );
+    assert_eq!(
+        index.load(&format!("{name}:workflows/UPPER.MD")).unwrap(),
+        format!("[Guide]({name}:workflows/gates.js)\n")
+    );
+}
+
+#[test]
 fn plugin_root_placeholders_become_pack_references() {
     let project = project();
     // A loader that leaves the placeholder as written.

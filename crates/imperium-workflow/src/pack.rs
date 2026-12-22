@@ -587,6 +587,13 @@ impl Pack {
         let Some(file) = file else {
             return content;
         };
+        // Only Markdown has Markdown links: in a script, `rows[g](p)` is a call.
+        if !Path::new(&file)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            return content;
+        }
         text::rewrite_links(&content, |target| {
             if let Some(rooted) = target.strip_prefix(&local) {
                 let resolved = text::resolve_link("", &file, rooted)?;
