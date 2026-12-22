@@ -18,4 +18,5 @@ export const PANELS: PanelEntry[] = [
   { id: "preview", title: "Preview" },
   { id: "browser", title: "Browser" },
   { id: "files", title: "Files" },
+  { id: "terminal", title: "Terminal" },
 ];

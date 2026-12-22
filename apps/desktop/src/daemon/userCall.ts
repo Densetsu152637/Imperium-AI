@@ -42,6 +42,9 @@ export const attachDaemon = (connection: DaemonConnection | null, client: Caller
   attachedClient.set(connection ? client : null);
 };
 
+/** The URL of the daemon this window is attached to; empty when none. The terminal relay compares it with the local one. */
+export const attachedUrl = (): string => attached.get()?.url ?? "";
+
 /** What a call the window cannot make says: no daemon is attached. */
 export const NOT_CONNECTED = "This window is not connected to Imperium Core. Connect first, then try again.";
 

@@ -201,7 +201,10 @@ test("every built-in panel has a shortcut, and Approvals' goes to it rather than
   // The scheme stays one family: Mod+Shift and a letter, none clashing with another or a reserved chord.
   for (const action of Object.values(PANEL_SHORTCUTS)) {
     const chord = bindingFor({}, action);
-    assert.match(chord, /^Mod\+Shift\+[A-Z]$/, action);
+    // The one exception: Ctrl+Backquote is what opens a terminal in editors, so the terminal panes
+    // plan gives Toggle terminal that chord.
+    if (action === "panel.terminal.toggle") assert.equal(chord, "Mod+`");
+    else assert.match(chord, /^Mod\+Shift\+[A-Z]$/, action);
     assert.equal(findConflict({}, action, chord), null, action);
     // Not a chord browsers keep for themselves (new or reopened tab or window, private window,
     // developer tools) or a text box's paste-as-plain-text, so it also works in a browser preview.
