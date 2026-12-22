@@ -341,9 +341,10 @@ impl Agent {
         let offered: Vec<String> = run.tools.iter().map(|tool| tool.name.clone()).collect();
         // An answer with neither text nor a tool call is asked for once more, and left out of
         // the conversation so that the same request is sent. One cut at its length limit has
-        // its own resend.
+        // its own resend, and a single-call task makes exactly one call.
         let unanswered = completion.text.trim().is_empty() && completion.tool_calls.is_empty();
         let ask_again = unanswered
+            && !self.single_call
             && !run.asked_again
             && completion.finish_reason.as_deref() != Some("length")
             && (self.shared.max_steps == 0 || step < self.shared.max_steps);
