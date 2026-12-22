@@ -1547,8 +1547,9 @@ outside the conversation: `spawn_agent`, `start_session`, `steer_agent`, `queue_
 `memory_edit` and `memory_forget`, also when reached through `call_tool`. Deny rules still refuse
 and plan mode still refuses. Reads (`read_file`, `list_dir`, `glob`, `grep`, `memory_search`,
 `memory_read`, `recall_scope`) run. `update_plan`, `update_state`, `begin_task` and `end_task` are
-**refused** ("not available in a turn woken by review comments"): what they
-write is read again at the top of later turns and after a compaction, where it would be trusted, so nothing a capped turn plants outlives it; `await_tasks`,
+**refused** ("not available in a turn woken by review comments"): what they write is read again at
+the top of later turns and after a compaction, where it would be trusted, so nothing a capped turn
+plants outlives it; `await_tasks`,
 `list_agents`, `list_knowledge_agents`, `load_skill`, `context_load` and `ask_user` read or wait.
 The cap also counts as the safety floor, so a tool the session was started with pre-approved still
 asks. A session the daemon starts for a wake (a deleted or archived owner, or a failed checkout) is
