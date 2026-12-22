@@ -9,7 +9,10 @@
 //! an agent runs) fails it, as do loopback TCP (a mod frame, a page), a paired phone (refused by
 //! its scopes before the gate) and a forwarded remote client. Every method whose name holds
 //! `terminal` passes through it before its params are read, so a method added later cannot leave
-//! it out. It runs once, on the connection's first such call, behind [`TerminalGate`], and the
+//! it out. A release daemon also refuses a development build of the app, which is never shipped and
+//! takes its page from a local server: the build is read from the app's executable
+//! (`imperium_config::BuildProfile`), not from what the app says. A development daemon accepts
+//! either. `files.write` passes through the same gate (`rpc/files.rs`). It runs once, on the connection's first such call, behind [`TerminalGate`], and the
 //! verdict is kept for the connection's life. No lease is involved: a `system.lease` of kind
 //! `desktop` is something any token holder can claim and counts for nothing here.
 //!
@@ -27,6 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use imperium_config::BuildProfile;
 use imperium_protocol::jsonrpc::Notification;
 use imperium_protocol::methods::{
     TERMINAL_CHANGED, TERMINAL_OUTPUT, TerminalAttach, TerminalAttachParams, TerminalAttachResult,
@@ -110,7 +114,7 @@ impl TerminalGate for DesktopGate {
         };
         #[cfg(not(any(test, feature = "testing")))]
         let identify: &dyn crate::app_identity::Identify = &installed;
-        desktop_verdict(identify, caller, |pid, accepted_at| {
+        desktop_verdict(identify, installed_build, caller, |pid, accepted_at| {
             crate::peer::may_grant(caller.daemon, pid, accepted_at).is_ok()
         })
     }
@@ -121,7 +125,10 @@ impl TerminalGate for DesktopGate {
 /// unit tests and the `testing` feature have it.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use imperium_config::BuildProfile;
 
     static SKIP_APP_CHECK: AtomicBool = AtomicBool::new(false);
 
@@ -153,6 +160,19 @@ pub mod testing {
         }
     }
 
+    type Builds = (BuildProfile, Option<BuildProfile>);
+    static BUILDS: Mutex<Option<Builds>> = Mutex::new(None);
+
+    /// While `Some`, the desktop gate takes the daemon and the app beside it for builds of these
+    /// kinds (`None`: an app without a mark) instead of reading them.
+    pub fn force_builds(builds: Option<(BuildProfile, Option<BuildProfile>)>) {
+        *super::lock(&BUILDS) = builds;
+    }
+
+    pub(super) fn forced_builds() -> Option<Builds> {
+        *super::lock(&BUILDS)
+    }
+
     pub(super) fn app_check_skipped() -> bool {
         SKIP_APP_CHECK.load(Ordering::SeqCst)
     }
@@ -167,13 +187,55 @@ pub mod testing {
     }
 }
 
+/// Why a release daemon refuses a development build of the app.
+const DEVELOPMENT_APP: &str = "the desktop app is a development build and this daemon is a release \
+     build: install a released desktop app";
+/// Why a release daemon refuses an app whose executable has no build mark.
+const UNMARKED_APP: &str =
+    "the desktop app does not say how it was built: update or reinstall Imperium";
+
+/// [`build_verdict`] for this daemon and the desktop app installed beside it.
+fn installed_build() -> Result<(), String> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some((daemon, app)) = testing::forced_builds() {
+        return build_verdict(daemon, || Ok(app));
+    }
+    #[cfg(any(test, feature = "testing"))]
+    if testing::app_check_skipped() {
+        return Ok(());
+    }
+    build_verdict(BuildProfile::THIS, || {
+        let app = crate::app_identity::installed_app()?;
+        BuildProfile::of_program(&app)
+            .map_err(|error| format!("cannot read the desktop app ({}): {error}", app.display()))
+    })
+}
+
+/// Whether a daemon built as `daemon` serves an app built as `app` (`None`: it has no mark),
+/// which is read only when it matters.
+fn build_verdict(
+    daemon: BuildProfile,
+    app: impl FnOnce() -> Result<Option<BuildProfile>, String>,
+) -> Result<(), String> {
+    if daemon == BuildProfile::Debug {
+        return Ok(());
+    }
+    match app()? {
+        Some(BuildProfile::Release) => Ok(()),
+        Some(BuildProfile::Debug) => Err(DEVELOPMENT_APP.to_string()),
+        None => Err(UNMARKED_APP.to_string()),
+    }
+}
+
 /// Why a peer that passed the app check still gets no terminal.
 pub(crate) const NOT_A_PERSON: &str = "the caller was started by the daemon or runs below a process it \
      started (an agent's command, a hook, a terminal), or came through SSH";
 
-/// The desktop-app check (`identify`), then the grant check (`may_grant`) of the peer.
+/// The desktop-app check (`identify`), then the check of its `build`, then the grant check
+/// (`may_grant`) of the peer.
 fn desktop_verdict(
     identify: &dyn crate::app_identity::Identify,
+    build: impl FnOnce() -> Result<(), String>,
     caller: &TerminalCaller<'_>,
     may_grant: impl FnOnce(u32, u64) -> bool,
 ) -> Result<(), String> {
@@ -181,6 +243,7 @@ fn desktop_verdict(
     let (pid, accepted_at) = caller
         .peer
         .ok_or_else(|| "the connection did not come in on the local socket".to_string())?;
+    build()?;
     if may_grant(pid, accepted_at) {
         Ok(())
     } else {
@@ -784,6 +847,8 @@ impl TerminalGate for AdmitAll {
 mod tests {
     use std::process::{Command, Stdio};
 
+    use imperium_protocol::jsonrpc::Outcome;
+
     use super::*;
 
     /// L13: only the production desktop gate is "the gate"; any other (a stub, a future client)
@@ -859,19 +924,20 @@ mod tests {
         };
         let app = App(Ok(()));
         assert_eq!(
-            desktop_verdict(&app, &caller(Some(person.id())), grant),
+            desktop_verdict(&app, || Ok(()), &caller(Some(person.id())), grant),
             Ok(())
         );
         assert_eq!(
-            desktop_verdict(&app, &caller(Some(agent.id())), grant),
+            desktop_verdict(&app, || Ok(()), &caller(Some(agent.id())), grant),
             Err(NOT_A_PERSON.to_string())
         );
         // No peer: not the local socket.
-        assert!(desktop_verdict(&app, &caller(None), grant).is_err());
+        assert!(desktop_verdict(&app, || Ok(()), &caller(None), grant).is_err());
         // The app check comes first, and its refusal is the answer.
         let asked = std::cell::Cell::new(false);
         let refused = desktop_verdict(
             &App(Err("not the app")),
+            || Ok(()),
             &caller(Some(person.id())),
             |_, _| {
                 asked.set(true);
@@ -883,17 +949,54 @@ mod tests {
             !asked.get(),
             "the grant check ran after the app check failed"
         );
+        // The build check is part of it, for a person's own app too.
+        assert_eq!(
+            desktop_verdict(
+                &app,
+                || Err(DEVELOPMENT_APP.to_string()),
+                &caller(Some(person.id())),
+                grant
+            ),
+            Err(DEVELOPMENT_APP.to_string())
+        );
         for process in [&mut person, &mut agent] {
             let _ = process.kill();
             let _ = process.wait();
         }
     }
 
-    /// The production gate's own composition runs the grant check: with the app check passed, a
-    /// real process carrying the spawn mark is still refused. Fails if `may_grant` is dropped
-    /// from `DesktopGate::admit`.
+    /// A release daemon serves only an app marked as a release build; a development daemon serves
+    /// any, without reading it.
     #[test]
-    fn the_production_gate_runs_the_grant_check() {
+    fn a_release_daemon_refuses_a_development_app() {
+        use BuildProfile::{Debug, Release};
+        assert_eq!(build_verdict(Release, || Ok(Some(Release))), Ok(()));
+        let refused = |app| build_verdict(Release, || app).unwrap_err();
+        assert_eq!(refused(Ok(Some(Debug))), DEVELOPMENT_APP);
+        assert_eq!(refused(Ok(None)), UNMARKED_APP);
+        assert_eq!(refused(Err("unreadable".into())), "unreadable");
+        assert_eq!(
+            build_verdict(Debug, || panic!("a development daemon read the app")),
+            Ok(())
+        );
+    }
+
+    /// The code and message `method` is refused with on `connection`.
+    fn refusal_of(connection: &mut Connection, method: &str, params: Value) -> (i32, String) {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let handled = connection.handle_text(&frame.to_string());
+        match handled.response.expect("refused at once").outcome {
+            Outcome::Error(error) => (error.code, error.message),
+            Outcome::Result(value) => panic!("{method} was answered: {value}"),
+        }
+    }
+
+    /// The production gate's own composition runs the build check and the grant check. With the
+    /// app check passed, a development app (or one without a mark) on a release daemon is refused
+    /// `terminal.*` and `files.write` alike, and behind a release app a real process carrying the
+    /// spawn mark is still refused. Fails if either check is dropped from `DesktopGate::admit`.
+    #[test]
+    fn the_production_gate_runs_the_build_check_and_the_grant_check() {
         let (state, _home) = daemon();
         let mut agent = child(true);
         let later = std::time::SystemTime::now()
@@ -908,8 +1011,34 @@ mod tests {
         };
         testing::skip_app_check(true);
         let verdict = DesktopGate.admit(&caller);
+        // One test for both checks, because the stand-ins are the whole process's.
+        let mut refusals = Vec::new();
+        for (app, why) in [
+            (Some(BuildProfile::Debug), DEVELOPMENT_APP),
+            (None, UNMARKED_APP),
+            (Some(BuildProfile::Release), NOT_A_PERSON),
+        ] {
+            testing::force_builds(Some((BuildProfile::Release, app)));
+            for method in ["terminal.list", "files.write"] {
+                let peer = Some((agent.id(), later));
+                let mut connection = Connection::new(Arc::clone(&state)).with_peer(peer);
+                connection.handle_text(
+                    &json!({"jsonrpc": "2.0", "id": 0, "method": "system.handshake", "params": {
+                        "client": {"name": "test", "version": "0"},
+                        "protocol": imperium_protocol::PROTOCOL_VERSION,
+                    }})
+                    .to_string(),
+                );
+                refusals.push((method, why, refusal_of(&mut connection, method, json!({}))));
+            }
+        }
+        testing::force_builds(None);
         testing::skip_app_check(false);
         assert_eq!(verdict, Err(NOT_A_PERSON.to_string()));
+        for (method, why, (code, message)) in refusals {
+            assert_eq!(code, codes::FORBIDDEN, "{method}: {message}");
+            assert!(message.ends_with(why), "{method}: {message}");
+        }
         let _ = agent.kill();
         let _ = agent.wait();
     }

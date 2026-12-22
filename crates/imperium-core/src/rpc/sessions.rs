@@ -1,5 +1,6 @@
 use imperium_protocol::jsonrpc::server_features;
-use imperium_protocol::methods::SessionPrepareEnvelope;
+use imperium_protocol::methods::{SessionMove, SessionMoveParams, SessionPrepareEnvelope};
+use imperium_protocol::session::{PermissionDecision, PermissionOption, SessionEvent};
 
 use super::pull_requests::forbidden;
 
@@ -413,8 +414,14 @@ impl Connection {
                     let admitted = self.steering_gate(&params.session_id, "ask an agent");
                     let session = admitted.and_then(|()| self.session(&params.session_id));
                     async move {
-                        let answer = session?
-                            .ask_knowledge(&params.agent_id, &params.question, params.timeout_s)
+                        // In a statement of its own: the session's handle is let go before the
+                        // wait, which must not keep an archived or deleted session.
+                        let asked = session?.ask_knowledge(
+                            &params.agent_id,
+                            &params.question,
+                            params.timeout_s,
+                        );
+                        let answer = asked
                             .await
                             .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
                         Ok(SessionAgentAskResult {
@@ -479,6 +486,19 @@ impl Connection {
                     crate::suggestions::respond(Arc::clone(&self.state), params)
                 })
             }
+            // Another project's folders, rules and grants: the user's own process only.
+            SessionMove::NAME => call_later::<SessionMove, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionMoveParams| {
+                    let admitted = self.user_only("move a session to another project");
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        blocking(move || state.move_session(&params)).await
+                    }
+                },
+            ),
             // The user's own process only (see `Connection::delete_gate`): an agent's command, a
             // mod, a phone or a plain token holder cannot delete sessions.
             SessionDelete::NAME => {
@@ -521,7 +541,9 @@ impl Connection {
                     // them (an agent's own command polling for them) could tell an agent "yes" to
                     // anything it asked, a floor question included.
                     self.user_only_widening(false, "answer an agent's questions")?;
-                    self.session(&params.session_id)?
+                    let session = self.session(&params.session_id)?;
+                    refuse_earlier_run(&session, params.request_id)?;
+                    session
                         .answer(params.request_id, params.answers)
                         .map_err(stopped)?;
                     Ok(Accepted {})
@@ -604,36 +626,7 @@ impl Connection {
             ),
             SessionRespond::NAME => {
                 call::<SessionRespond>(c.params.take(), |params: SessionRespondParams| {
-                    // Allowing a permission request is the user's own call, so an agent's command
-                    // cannot approve its own; denying narrows, so anyone may (the MCP bridge
-                    // denies what nobody answered in time). The one exception is the session's
-                    // creator, presenting the caller key it was given at `session.create`
-                    // (`caller_key_gate`): it answers its own session's requests, as a
-                    // subagent's caller does.
-                    let allows =
-                        params.decision != imperium_protocol::session::PermissionDecision::Deny;
-                    if allows && params.caller_key.is_none() {
-                        self.user_only_widening(false, "allow a permission request")?;
-                    }
-                    let session = self.session(&params.session_id)?;
-                    if allows && let Some(key) = &params.caller_key {
-                        self.caller_key_gate(&session, &params.session_id, params.request_id, key)?;
-                    }
-                    // A request a program waited too long for was taken back (it was denied
-                    // and a `permission_withdrawn` event said so): the answer comes too late.
-                    if session.request_expired(params.request_id) {
-                        return Err(ErrorObject::new(
-                            codes::INVALID_PARAMS,
-                            format!(
-                                "permission request {} expired: it was withdrawn before it was answered",
-                                params.request_id
-                            ),
-                        ));
-                    }
-                    session
-                        .respond(params.request_id, params.decision)
-                        .map_err(stopped)?;
-                    Ok(Accepted {})
+                    self.answer_permission(params)
                 })
             }
             _ => return None,
@@ -641,10 +634,200 @@ impl Connection {
     }
 }
 
+/// The rules permission request `request_id` of `session` suggested, when it offered `option`; an
+/// error when it did not, or the session raised no such request.
+fn offered(
+    session: &Session,
+    request_id: u64,
+    option: PermissionOption,
+) -> Result<Vec<imperium_protocol::permissions::PermissionRule>, ErrorObject> {
+    let (history, _) = session.subscribe_with_history();
+    let asked = history
+        .into_iter()
+        .rev()
+        .find_map(|event| match event.event {
+            SessionEvent::PermissionRequested {
+                request_id: id,
+                options,
+                suggested_rules,
+                ..
+            } if id == request_id => Some((options, suggested_rules)),
+            _ => None,
+        });
+    match asked {
+        Some((options, rules)) if options.contains(&option) => Ok(rules),
+        _ => Err(ErrorObject::new(
+            codes::INVALID_PARAMS,
+            format!("permission request {request_id} does not offer this answer"),
+        )),
+    }
+}
+
+/// Whether permission request `request_id` of `session` is the one that lets a model whose refusals
+/// were removed classify auto-mode calls.
+fn lets_flagged_model_classify(session: &Session, request_id: u64) -> bool {
+    let (history, _) = session.subscribe_with_history();
+    history.iter().any(|event| {
+        matches!(&event.event, SessionEvent::PermissionRequested { request_id: id, tool, .. }
+            if *id == request_id && tool == imperium_engine::FLAGGED_CLASSIFIER_REQUEST)
+    })
+}
+
+/// An error unless permission request `request_id` still waits for its answer. An answer that saves
+/// something must be to such a request: [`offered`] reads the history, which keeps answered requests
+/// and goes with the session to another project, where an old card's rule was never offered.
+fn still_waiting(session: &Session, request_id: u64) -> Result<(), ErrorObject> {
+    if session.request_pending(request_id) {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        codes::INVALID_PARAMS,
+        format!(
+            "permission request {request_id} no longer waits for an answer: nothing was saved or \
+             switched"
+        ),
+    ))
+}
+
+/// An error for an answer to a request or question from before the session was last rebuilt from its
+/// record: what asked it ended with that run.
+fn refuse_earlier_run(session: &Session, request_id: u64) -> Result<(), ErrorObject> {
+    if session.asked_before_start(request_id) {
+        return Err(ErrorObject::new(
+            codes::INVALID_PARAMS,
+            format!(
+                "request {request_id} no longer waits for an answer: it was asked before the \
+                 session was last started"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Why `session.delete` refused a caller.
 const NOT_A_USER: &str = "deleting a session needs a process of your own on the local socket (not one an agent ran, not a mod's page, not over TCP or SSH): run `imperium session delete` from your own terminal, or delete it in the desktop app";
 
+/// What the agent is told when the program that started its session, not the user, declines.
+const DECLINED_BY_CREATOR: &str = "declined by the program that started this session";
+
 impl Connection {
+    /// `session.respond`.
+    ///
+    /// Allowing a permission request is the user's own call, so an agent's command cannot approve
+    /// its own; denying narrows, so anyone may (the MCP bridge denies what nobody answered in
+    /// time), but a comment on the denial speaks to the agent in the user's name, so it is gated as
+    /// allowing is. The one exception is the session's creator, presenting the caller key it was
+    /// given at `session.create` (`caller_key_gate`): it answers its own session's requests, as a
+    /// subagent's caller does. What outlives the request, a saved rule or the mode switch, is the
+    /// user's alone, key or not, and only what the request offered.
+    fn answer_permission(&self, params: SessionRespondParams) -> Result<Accepted, ErrorObject> {
+        let SessionRespondParams {
+            session_id,
+            request_id,
+            decision,
+            caller_key,
+        } = params;
+        let lasting = matches!(
+            decision,
+            PermissionDecision::AllowAlways { .. } | PermissionDecision::AllowAndSwitchMode
+        );
+        let gated = decision != PermissionDecision::Deny;
+        if lasting && caller_key.is_some() {
+            return Err(forbidden(
+                "a session's caller key answers one request at a time: saving a permission rule or \
+                 switching the session's mode is the user's own call",
+            ));
+        }
+        if lasting {
+            self.user_only_widening(false, "save a permission rule or switch a session's mode")?;
+        } else if gated && caller_key.is_none() {
+            let what = if decision.allows() {
+                "allow a permission request"
+            } else {
+                "comment on a denied permission request"
+            };
+            self.user_only_widening(false, what)?;
+        }
+        let session = self.session(&session_id)?;
+        if gated
+            && !lasting
+            && let Some(key) = &caller_key
+        {
+            self.caller_key_gate(&session, &session_id, request_id, key)?;
+        }
+        // Letting a model whose refusals were removed decide permissions is the user's own call
+        // everywhere: where nobody can be told from a person (a server), nobody may.
+        if decision.allows() && lets_flagged_model_classify(&session, request_id) {
+            self.user_only("let a model whose refusals were removed decide permissions")?;
+        }
+        refuse_earlier_run(&session, request_id)?;
+        // A request a program waited too long for was taken back (it was denied and a
+        // `permission_withdrawn` event said so): the answer comes too late.
+        if session.request_expired(request_id) {
+            return Err(ErrorObject::new(
+                codes::INVALID_PARAMS,
+                format!(
+                    "permission request {request_id} expired: it was withdrawn before it was answered"
+                ),
+            ));
+        }
+        let decision = match decision {
+            PermissionDecision::AllowAlways { rules } => {
+                self.save_offered_rules(&session, &session_id, request_id, &rules)?;
+                PermissionDecision::AllowAlways { rules }
+            }
+            PermissionDecision::AllowAndSwitchMode => {
+                offered(&session, request_id, PermissionOption::AllowAndSwitchMode)?;
+                still_waiting(&session, request_id)?;
+                self.state
+                    .set_permission_mode(&session, imperium_api::PermissionMode::Auto);
+                PermissionDecision::AllowAndSwitchMode
+            }
+            // The creator is a program, not the user: its bare No does not stop the turn.
+            PermissionDecision::Deny
+                if caller_key
+                    .as_deref()
+                    .is_some_and(|key| self.state.caller_key_matches(&session_id, key)) =>
+            {
+                PermissionDecision::deny_with(DECLINED_BY_CREATOR)
+            }
+            decision => decision,
+        };
+        session.respond(request_id, decision).map_err(stopped)?;
+        Ok(Accepted {})
+    }
+
+    /// Saves the rules of an `allow_always` answer to the session's environment. Each must be one
+    /// the request suggested: what is saved is never wider than what the user was shown.
+    fn save_offered_rules(
+        &self,
+        session: &Session,
+        session_id: &str,
+        request_id: u64,
+        rules: &[imperium_protocol::permissions::PermissionRule],
+    ) -> Result<(), ErrorObject> {
+        let suggested = offered(session, request_id, PermissionOption::AllowAlways)?;
+        if rules.is_empty() || !rules.iter().all(|rule| suggested.contains(rule)) {
+            return Err(ErrorObject::new(
+                codes::INVALID_PARAMS,
+                "allow_always takes one or more of the request's suggested_rules; add any other \
+                 rule with permissions.add_rule",
+            ));
+        }
+        still_waiting(session, request_id)?;
+        for rule in rules {
+            crate::permissions::add_rule(
+                &self.state,
+                imperium_protocol::permissions::PermissionAddRuleParams {
+                    rule: rule.clone(),
+                    environment_id: None,
+                    session_id: Some(session_id.to_owned()),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Whether this connection may delete sessions with `session.delete`: it is not a paired
     /// device's and the daemon is not a server (`-32010`). `Ok(None)`: yes already (a test that
     /// stands in for the user, or the `imperium` command deleting its own evaluation session).
@@ -734,6 +917,8 @@ impl Connection {
         });
         if widening_mode
             || options.harness.is_some()
+            || options.subagent_harness.is_some()
+            || options.variant.flags.contains_key("ratio.trust")
             || options.agent.is_some()
             || !options.plugin_dirs.is_empty()
         {
@@ -1167,9 +1352,14 @@ impl Connection {
         self.state
             .release_taken_over(&params.session_id, self.release_id);
         // A message that starts a turn waits on the session's budgets; steering
-        // joins a running turn, which always finishes.
+        // joins a running turn, which always finishes. When only a subagent works,
+        // there is no turn to join: the message starts one.
         let steering = params.mode == Some(imperium_protocol::session::SendMode::Steer)
-            && session.status().0 == imperium_protocol::session::SessionStatus::Working;
+            && session.status().0 == imperium_protocol::session::SessionStatus::Working
+            && session.agents().iter().any(|agent| {
+                agent.agent_id == imperium_protocol::session::ROOT_AGENT
+                    && agent.status == imperium_protocol::session::AgentStatus::Running
+            });
         if !steering {
             crate::budgets::check(
                 &self.state,
@@ -1199,6 +1389,13 @@ impl Connection {
     }
 
     pub(super) fn session(&self, id: &str) -> Result<Arc<Session>, ErrorObject> {
+        // What is sent to a session on its way to another project would run under the old one.
+        if self.state.is_moving(id) {
+            return Err(ErrorObject::new(
+                codes::SESSION_BUSY,
+                "the session is being moved to another project; try again in a moment",
+            ));
+        }
         self.state
             .session(id)
             .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, format!("no session {id:?}")))

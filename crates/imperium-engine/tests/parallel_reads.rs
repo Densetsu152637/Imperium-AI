@@ -560,17 +560,17 @@ async fn a_stop_while_reads_run_changes_no_result() {
     .expect("all three reads reach the gate");
     session.stop();
 
-    // The reads that were cut off are read again in order, as in a sequential run, and the
-    // turn holds at the next model call until it is resumed.
+    // The reads that were cut off wait for the resume, and are then read again in order, as in
+    // a sequential run.
     let mut seen = Vec::new();
-    while seen
-        .iter()
-        .filter(|event| matches!(event, SessionEvent::ToolFinished { .. }))
-        .count()
-        < 3
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await
     {
-        seen.push(next(&mut events).await);
+        seen.push(event.event);
     }
+    assert!(!seen.iter().any(|event| matches!(
+        event,
+        SessionEvent::ToolStarted { .. } | SessionEvent::ToolFinished { .. }
+    )));
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
     session.resume_work();
     seen.extend(to_the_end(&mut events).await);
@@ -1121,6 +1121,15 @@ async fn page_site(failing: Vec<u32>) -> (String, Arc<InFlight>, Arc<Mutex<Vec<S
     (site, flight, arrivals)
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 /// Runs a step of `web_fetch` calls (ids `w1`..) of `urls` against the real web tools, with
 /// only `127.0.0.1` an allowed domain. When a call asks, `answer` is the decision and
 /// `at_question` is given the paths the site has seen so far. Returns the tool messages.
@@ -1159,7 +1168,7 @@ async fn run_fetches(
                 if let Some(check) = at_question.take() {
                     check(&arrivals.lock().unwrap());
                 }
-                session.respond(request_id, answer).unwrap();
+                session.respond(request_id, going_on(&answer)).unwrap();
             }
             SessionEvent::TurnCompleted { .. } => break,
             _ => {}

@@ -9,14 +9,21 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest};
+use imperium_api::{
+    AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest, ToolCheck, ToolContext,
+    ToolFuture, ToolProvider, ToolSpec,
+};
+use imperium_engine::bridge::BridgeWait;
 use imperium_engine::ratio::{Harness, Keys, MemoryJournal, compile};
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, PermissionDecision, SendMode, SessionEvent, SessionStatus,
 };
-use imperium_tools::Workspace;
+use imperium_tools::runtime::{
+    BoxFuture, RunFuture, STOP_SENTINEL, SpawnEnd, Spawned, SpawnedChild,
+};
+use imperium_tools::{ProcessSpec, Remote, RunOutput, Runner, ToolError, Workspace};
 use ratio::frame::Card;
 use ratio::{MemoryRegistry, PackageId, RelPath, Source};
 use serde_json::{Value, json};
@@ -85,6 +92,11 @@ async fn answer(body: &Value) -> String {
         ("user", "delegate") => call("spawn", "spawn_agent", json!({"brief": "sub work"})),
         ("tool", said) if said.starts_with("started t1") => call("await", "await_tasks", json!({})),
         ("tool", said) if said.contains("## t1") => text("all done"),
+        ("user", "serve") => call(
+            "s",
+            "run_command",
+            json!({"command": "serve", "background": true}),
+        ),
         ("user", "write") => call("w", "write_file", json!({"path": "b.txt", "content": "x"})),
         ("user", "slow") => {
             pause().await;
@@ -451,8 +463,7 @@ async fn a_stop_during_a_permission_wait_withdraws_the_request_and_asks_again_on
 }
 
 /// The pilot's state at its daemon restart: stopped while a permission request waited. After the
-/// restart the session is still stopped, its cut-off turn is reported, and nothing runs or asks
-/// until it is resumed.
+/// restart the session is still stopped, and nothing runs or asks until it is resumed.
 #[tokio::test]
 async fn a_session_stopped_during_a_permission_wait_stays_stopped_across_a_restart() {
     let fake = Arc::new(Fake::default());
@@ -564,6 +575,11 @@ pub harness turn(turn: Turn) -> Reply
 "#;
 
 fn branches() -> Harness {
+    profile(BRANCHES)
+}
+
+/// A harness that runs `source`, a package named `branches`.
+fn profile(source: &str) -> Harness {
     let mut registry = MemoryRegistry::new();
     let package = PackageId::new(
         Source::User,
@@ -571,7 +587,7 @@ fn branches() -> Harness {
     );
     let main = RelPath::parse("main.ratio").unwrap();
     registry.set_entry(&package, main.clone());
-    registry.add_file(&package, main, BRANCHES.as_bytes().to_vec());
+    registry.add_file(&package, main, source.as_bytes().to_vec());
     Harness {
         program: compile(&registry, "user:branches")
             .unwrap_or_else(|error| panic!("the profile does not compile: {error:?}")),
@@ -725,4 +741,500 @@ async fn a_stop_takes_a_turn_out_of_the_queue_for_a_slot() {
         "{turn:?}"
     );
     assert_eq!(fake.requests().len(), 1);
+}
+
+/// Two tools: `held` runs until it is released, `mark` counts its runs. With `stops` set, the
+/// session is stopped while a call of `mark` is judged, after the turn last looked for a stop.
+#[derive(Debug, Default)]
+struct Pair {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    marks: AtomicUsize,
+    stops: Mutex<Option<std::sync::Weak<Session>>>,
+}
+
+impl ToolProvider for Pair {
+    fn specs(&self) -> Vec<ToolSpec> {
+        ["held", "mark"]
+            .map(|name| ToolSpec {
+                name: name.into(),
+                description: "A test tool.".into(),
+                parameters: json!({"type": "object"}),
+            })
+            .into()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        ["held", "mark"].contains(&name)
+    }
+
+    fn check(&self, name: &str, _arguments: &str) -> Result<ToolCheck, String> {
+        if name == "mark"
+            && let Some(session) = self.stops.lock().unwrap().take()
+        {
+            session.upgrade().unwrap().stop();
+        }
+        Ok(ToolCheck {
+            summary: name.into(),
+            ask: false,
+            needs_context: false,
+            command: None,
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _context: &'a ToolContext<'a>,
+        name: &'a str,
+        _arguments: &'a str,
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            if name == "held" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            } else {
+                self.marks.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok("ran".to_string())
+        })
+    }
+}
+
+/// A session with the tools `pair`, on a model that answers a message with a call of each of
+/// `calls` at once and their results with `done`.
+async fn start_with_calls(
+    pair: &Arc<Pair>,
+    dir: &std::path::Path,
+    calls: &'static [&'static str],
+) -> Arc<Session> {
+    start_on(&serve_calls(calls).await, pair, dir, false)
+}
+
+fn start_on(url: &str, pair: &Arc<Pair>, dir: &std::path::Path, resume: bool) -> Arc<Session> {
+    let mut config = config(url, dir, resume);
+    config.tools = vec![Arc::clone(pair) as Arc<dyn ToolProvider>];
+    Arc::new(Session::spawn(config).unwrap())
+}
+
+async fn serve_calls(calls: &'static [&'static str]) -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| async move {
+            let answer = if last_message(&body).0 == "user" {
+                let calls: Vec<Value> = calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        json!({"index": index, "id": name,
+                            "function": {"name": name, "arguments": "{}"}})
+                    })
+                    .collect();
+                stream(json!({"choices": [{"delta": {"tool_calls": calls}}]}))
+            } else {
+                text("done")
+            };
+            ([("content-type", "text/event-stream")], answer)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// A stop during the first call of an answer holds the others: they run on resume.
+#[tokio::test]
+async fn a_stop_between_two_calls_of_an_answer_holds_the_second_until_the_resume() {
+    let pair = Arc::new(Pair::default());
+    let dir = tempfile::tempdir().unwrap();
+    let session = start_with_calls(&pair, dir.path(), &["held", "mark"]).await;
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    pair.entered.notified().await;
+
+    session.stop();
+    pair.release.notify_one();
+    until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::ToolFinished { .. })
+    })
+    .await;
+    let quiet = drain(&mut events, Duration::from_millis(500)).await;
+    assert!(
+        !quiet
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::ToolStarted { .. })),
+        "{quiet:?}"
+    );
+    assert_eq!(pair.marks.load(Ordering::SeqCst), 0);
+
+    session.resume_work();
+    let turn = until(&mut events, "root", root_turn_ended).await;
+    assert!(
+        matches!(
+            turn.last().unwrap().event,
+            SessionEvent::TurnCompleted { .. }
+        ),
+        "{turn:?}"
+    );
+    assert_eq!(pair.marks.load(Ordering::SeqCst), 1);
+}
+
+/// A stop that lands after a call was judged, just before it would start, still keeps it from
+/// running; the model reads that it did not run.
+#[tokio::test]
+async fn a_stop_just_before_a_call_starts_keeps_it_from_running() {
+    let pair = Arc::new(Pair::default());
+    let dir = tempfile::tempdir().unwrap();
+    let session = start_with_calls(&pair, dir.path(), &["mark"]).await;
+    *pair.stops.lock().unwrap() = Some(Arc::downgrade(&session));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::ToolFinished { .. })
+    })
+    .await;
+    assert!(session.is_stopped());
+    assert!(matches!(
+        seen.last().unwrap().event,
+        SessionEvent::ToolFinished { ok: false, .. }
+    ));
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::ToolStarted { .. })),
+        "{seen:?}"
+    );
+    session.resume_work();
+    until(&mut events, "root", root_turn_ended).await;
+    assert_eq!(pair.marks.load(Ordering::SeqCst), 0);
+}
+
+/// Stopped between two calls of an answer and restarted there, the turn goes on when it is
+/// resumed; the call that was not reached is not run for it.
+#[tokio::test]
+async fn a_turn_stopped_between_two_calls_is_kept_across_a_restart() {
+    let pair = Arc::new(Pair::default());
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_calls(&["held", "mark"]).await;
+    let session = start_on(&url, &pair, dir.path(), false);
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    pair.entered.notified().await;
+    session.stop();
+    pair.release.notify_one();
+    until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::ToolFinished { .. })
+    })
+    .await;
+    drain(&mut events, Duration::from_millis(500)).await;
+    drop(events);
+    drop(session);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let resumed = start_on(&url, &pair, dir.path(), true);
+    assert!(resumed.is_stopped());
+    let mut events = resumed.subscribe();
+    resumed.resume_work();
+    let turn = until(&mut events, "root", root_turn_ended).await;
+    assert!(
+        matches!(
+            turn.last().unwrap().event,
+            SessionEvent::TurnCompleted { .. }
+        ),
+        "{turn:?}"
+    );
+    assert_eq!(pair.marks.load(Ordering::SeqCst), 0);
+}
+
+/// A review in branches that ask again when an answer fails, as a profile's reviewers do.
+const REVIEW: &str = r#"meta { name: "branches", version: "0.1.0", description: "session stop test: a review that retries" }
+
+harness branch(question: Str) -> Untrusted<Str>
+  with { context: none, tools: [] }
+{
+  model.generate(prompt {
+    system "Answer in one word."
+    data question as "question"
+  })
+}
+
+harness reviewer(question: Str) -> Untrusted<Str>
+  with { context: none, tools: [] }
+{
+  if let Ok { value } = result(|| branch(question)) {
+    return value
+  }
+  branch(question)
+}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let settled = par_map_settled(["a", "b", "c"], |q: Str| reviewer(q), limit: 3)
+  { text: "{list.len(settled)} branches ended", status: ReplyStatus.done }
+}
+"#;
+
+/// Stopping a session whose review waits for a local model's slot takes the waiting call out of
+/// the queue, and neither the calls behind it nor a reviewer's second try joins the queue or is
+/// sent once the model is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_a_review_that_waits_for_a_local_model_with_its_retries() {
+    let (url, sent, _) = serve_hanging().await;
+    let dir = tempfile::tempdir().unwrap();
+    let busy = Arc::new(Busy {
+        url: url.clone(),
+        free: tokio::sync::watch::Sender::new(false),
+        queued: AtomicUsize::new(0),
+        left: Arc::default(),
+    });
+    let mut config = config(&url, dir.path(), false);
+    if let Some(model) = &mut config.model {
+        model.local = true;
+    }
+    config.local = Some(Arc::clone(&busy) as Arc<dyn LocalModels>);
+    let session = Session::spawn_with(
+        config,
+        SessionOptions {
+            ratio_harness: Some(Arc::new(profile(REVIEW))),
+            ..SessionOptions::default()
+        },
+    )
+    .unwrap();
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    reaches(&busy.queued, 1, "calls waiting for a slot").await;
+
+    session.stop();
+    let ended = until(&mut events, "root", root_turn_ended).await;
+    assert!(
+        matches!(&ended.last().unwrap().event, SessionEvent::TurnFailed { message }
+            if message.starts_with("Cancelled")),
+        "{ended:?}"
+    );
+    let queued = busy.queued.load(Ordering::SeqCst);
+    reaches(&busy.left, queued, "calls out of the queue").await;
+    busy.free.send_replace(true);
+    drain(&mut events, Duration::from_millis(800)).await;
+    assert_eq!(
+        busy.queued.load(Ordering::SeqCst),
+        queued,
+        "no retry joined the queue after the stop"
+    );
+    assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing was sent");
+}
+
+/// A subagent stopped with its session is let go, with all it holds, once the session is over:
+/// nobody can resume it any more.
+#[tokio::test]
+async fn a_stopped_subagent_is_let_go_when_its_session_is_over() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pair = Arc::new(Pair::default());
+    let session = start_on(&url, &pair, dir.path(), false);
+    let mut events = session.subscribe();
+    session.send("delegate".into()).unwrap();
+    until(&mut events, "t1", |event| {
+        matches!(event, SessionEvent::TurnStarted { .. })
+    })
+    .await;
+    session.stop();
+    // Every agent reaches its safe point.
+    drain(&mut events, Duration::from_millis(500)).await;
+    drop(events);
+    drop(session);
+    for _ in 0..400 {
+        if Arc::strong_count(&pair) == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("something still holds the session's tools");
+}
+
+/// A runtime that is asked what it has before a command starts, and answers when it is released.
+#[derive(Debug, Default)]
+struct SlowRuntime {
+    asked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    started: AtomicUsize,
+    ended: Arc<AtomicUsize>,
+}
+
+/// A command that ends only when it is killed.
+struct Endless(Arc<AtomicUsize>);
+
+impl SpawnedChild for Endless {
+    fn wait(&mut self) -> BoxFuture<'_, SpawnEnd> {
+        Box::pin(std::future::pending())
+    }
+
+    fn kill(&mut self) -> BoxFuture<'_, ()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+impl Runner for SlowRuntime {
+    fn run<'a>(
+        &'a self,
+        spec: &'a ProcessSpec,
+        _stdin: Option<&'a [u8]>,
+        _timeout: Duration,
+    ) -> RunFuture<'a> {
+        let probe = spec
+            .args
+            .last()
+            .is_some_and(|script| script.starts_with("for t in rg"));
+        Box::pin(async move {
+            if probe {
+                self.asked.notify_one();
+                self.release.notified().await;
+            }
+            Ok(RunOutput {
+                code: Some(0),
+                ..RunOutput::default()
+            })
+        })
+    }
+
+    fn spawn(&self, _spec: &ProcessSpec) -> Result<Spawned, ToolError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Ok(Spawned {
+            stdout: None,
+            stderr: None,
+            child: Box::new(Endless(Arc::clone(&self.ended))),
+        })
+    }
+}
+
+/// A background command that had passed every check when the stop came, and starts after it, is
+/// ended at once; the model reads that.
+#[tokio::test]
+async fn a_background_command_that_starts_after_the_stop_is_ended_at_once() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(SlowRuntime::default());
+    let mut config = config(&url, dir.path(), false);
+    config.workspace = Workspace::remote(
+        Remote::Docker {
+            container: "web".into(),
+        },
+        &["/app".into()],
+        Arc::clone(&runtime) as Arc<dyn Runner>,
+    )
+    .unwrap();
+    config.pre_approved = vec!["run_command".into()];
+    let session = Session::spawn(config).unwrap();
+    let mut events = session.subscribe();
+    session.send("serve".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), runtime.asked.notified())
+        .await
+        .expect("the command is about to start");
+
+    session.stop();
+    runtime.release.notify_one();
+    let seen = until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::ToolFinished { .. })
+    })
+    .await;
+    let SessionEvent::ToolFinished { ok, output, .. } = &seen.last().unwrap().event else {
+        unreachable!()
+    };
+    assert!(
+        !ok && output.contains("the session was stopped"),
+        "{output}"
+    );
+    assert_eq!(runtime.started.load(Ordering::SeqCst), 1);
+    assert_eq!(session.workspace().processes().running(), 0);
+    reaches(&runtime.ended, 1, "commands ended").await;
+    assert!(session.is_stopped());
+}
+
+/// A runtime whose foreground commands never end by themselves; it records their scripts and the
+/// calls that stop them.
+#[derive(Debug, Default)]
+struct HeldRuntime {
+    entered: tokio::sync::Notify,
+    held: Mutex<Vec<String>>,
+    stops: Mutex<Vec<String>>,
+    stopped: AtomicUsize,
+}
+
+impl Runner for HeldRuntime {
+    fn run<'a>(
+        &'a self,
+        spec: &'a ProcessSpec,
+        _stdin: Option<&'a [u8]>,
+        _timeout: Duration,
+    ) -> RunFuture<'a> {
+        Box::pin(async move {
+            let script = spec.args.last().cloned().unwrap_or_default();
+            if script.contains("imperium-pid-") {
+                self.held.lock().unwrap().push(script);
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(RunOutput {
+                code: Some(0),
+                ..RunOutput::default()
+            })
+        })
+    }
+
+    fn run_blocking(&self, spec: &ProcessSpec, _timeout: Duration) -> Result<RunOutput, ToolError> {
+        let script = spec.args.last().cloned().unwrap_or_default();
+        self.stops.lock().unwrap().push(script);
+        self.stopped.fetch_add(1, Ordering::SeqCst);
+        Ok(RunOutput {
+            code: Some(0),
+            stdout: format!("{STOP_SENTINEL}\n").into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// A stop gives up a bridged call in flight; its foreground command is ended in the remote
+/// runtime as well, as a local one is.
+#[tokio::test]
+async fn a_stop_ends_a_bridged_foreground_command_in_the_runtime() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(HeldRuntime::default());
+    let mut config = config(&url, dir.path(), false);
+    config.workspace = Workspace::remote(
+        Remote::Docker {
+            container: "web".into(),
+        },
+        &["/app".into()],
+        Arc::clone(&runtime) as Arc<dyn Runner>,
+    )
+    .unwrap();
+    config.pre_approved = vec!["run_command".into()];
+    let session = Session::spawn(config).unwrap();
+    let id = session
+        .start_tool("run_command", json!({"command": "serve"}).to_string(), true)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), runtime.entered.notified())
+        .await
+        .expect("the command runs");
+
+    session.stop();
+    let result = session.tool_result(&id, Duration::from_secs(15)).await;
+    assert!(
+        matches!(&result, BridgeWait::Done(result) if !result.ok
+            && result.output.contains("the session was stopped")),
+        "the call was not given up"
+    );
+    reaches(&runtime.stopped, 1, "stop calls").await;
+    let held = runtime.held.lock().unwrap().clone();
+    let stops = runtime.stops.lock().unwrap().clone();
+    assert_eq!((held.len(), stops.len()), (1, 1), "{stops:?}");
+    let file = held[0].split('"').nth(1).unwrap();
+    assert!(file.contains("imperium-pid-"), "{}", held[0]);
+    assert!(stops[0].contains(file), "{} has not {file}", stops[0]);
 }

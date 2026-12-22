@@ -3,7 +3,7 @@
 use super::cancel::CancelOnDrop;
 use std::collections::BTreeSet;
 
-use ::ratio::frame::{Dimension, Folder, FrameKind, Paths, Sees, SeesItem, check_within};
+use ::ratio::frame::{Dimension, Folder, FrameKind, Mode, Paths, Sees, SeesItem, check_within};
 
 use super::*;
 
@@ -53,7 +53,6 @@ fn narrow() -> Scope {
 fn parents() -> Vec<Scope> {
     let session = Scope::session();
     let native = authority(
-        PermissionMode::Default,
         Some(["read_file", "write_file", "spawn_agent"].into_iter()),
         true,
         true,
@@ -69,7 +68,6 @@ fn owns() -> Vec<Scope> {
     let mut wide = Scope::session();
     wide.rules = rules(&["read_file", "run_command", "write_file"], &[], &[]);
     let agent = authority(
-        PermissionMode::Full,
         Some(["read_file", "write_file", "run_command", "grep"].into_iter()),
         true,
         true,
@@ -99,6 +97,17 @@ fn a_subagents_scope_is_never_wider_than_its_parents() {
     assert!(!child.tools.allows("write_file"));
     assert!(!child.attended);
     assert_eq!(child.depth, 3);
+}
+
+/// The scope of an agent's turn sets no mode: the session's is read afresh for each call. So a mode
+/// in a frame is one its program set, and a subagent keeps its parent's.
+#[test]
+fn an_agents_scope_holds_no_mode_of_the_session() {
+    let own = authority(Some(["read_file"].into_iter()), true, true, None, None);
+    assert_eq!(own.mode, Mode::Full);
+    let mut frame = own.clone();
+    frame.mode = Mode::Default;
+    assert_eq!(subagent_scope(&frame, &own).unwrap().mode, Mode::Default);
 }
 
 /// The twin: the same check fails for a child widened in any one dimension, so the test

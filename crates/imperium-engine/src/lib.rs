@@ -56,15 +56,17 @@ mod session;
 mod skill_invocation;
 mod spill;
 mod status;
+mod thinking;
 mod title;
 mod tool_edits;
 pub mod turn_changes;
 mod turn_message;
 
+pub use agent::FLAGGED_CLASSIFIER_REQUEST;
 pub use agents::agents_dir;
 pub use branch::{BranchPlan, mark_turn, plan_branch, plan_branch_at_end, turns_path};
 pub use budget_gate::{BudgetGate, BudgetVerdict};
-pub use checkpoints::{ChangeScan, FileChange, TurnCheckpoints};
+pub use checkpoints::{BranchedSession, ChangeScan, CheckpointError, FileChange, TurnCheckpoints};
 pub use compact::SwitchError;
 pub use imperium_models::{ChatClient, ChatClients, ChatRequest, Endpoint};
 pub use instructions::{INIT_FILE, init_prompt};
@@ -77,7 +79,7 @@ pub use model::{
     route_noted,
 };
 pub use permission_envelope::validate_permission_envelope;
-pub use queue::QueueError;
+pub use queue::{QueueError, turn_capped_id};
 pub use quiet::{Background, RunNow, Waited, wait_for_quiet};
 #[cfg(feature = "testing")]
 pub use read_gate::ReadGate;
@@ -88,7 +90,7 @@ pub use runtime::ModelRuntime;
 pub use scope_store::{inherit_scopes, scopes_dir};
 pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
-    new_session_id,
+    cut_off_by_restart, new_session_id,
 };
 pub use skill_invocation::BUILTIN_SLASH_COMMANDS;
 pub use spill::{RESULT_LIKE_DIRS, SAVED_TO, SPILL_MARKER, is_result_like, results_dir};

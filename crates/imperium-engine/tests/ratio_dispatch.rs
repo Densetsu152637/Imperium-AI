@@ -334,6 +334,8 @@ struct Case {
     capped: bool,
     /// `harness.task_scope` on: the agent has the task scope tools.
     task_scope: bool,
+    /// `a.txt` holds a line before the turn.
+    seeded: bool,
 }
 
 /// What a turn showed: the tool's end (`ok`, output), the permission requests (`user_only`),
@@ -491,6 +493,15 @@ fn canonical(dir: &Path) -> PathBuf {
     PathBuf::from(imperium_tools::plain_path(&dir.canonicalize().unwrap()))
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 async fn run(case: &Case, runner: Runner) -> Seen {
     let harness = runner != Runner::Native;
     let dir = tempfile::tempdir().unwrap();
@@ -526,6 +537,9 @@ async fn run(case: &Case, runner: Runner) -> Seen {
         workspace = workspace.with_sandbox(sandbox.clone());
     }
     let watch = Arc::new(Watch::default());
+    if case.seeded {
+        std::fs::write(root.join("a.txt"), "KEY=old\n").unwrap();
+    }
     let options = SessionOptions {
         ratio_harness: harness.then(|| {
             Arc::new(Harness {
@@ -652,10 +666,10 @@ async fn run(case: &Case, runner: Runner) -> Seen {
     let mut events = session.subscribe();
     let mut seen = Seen::default();
     if let Some(path) = case.bridged {
-        seen.bridged = Some(bridged(&session, &mut events, path, case.answer).await);
+        seen.bridged = Some(bridged(&session, &mut events, path, case.answer.clone()).await);
     }
     session.send("go".into()).unwrap();
-    let answer = (!case.unanswered).then_some(case.answer);
+    let answer = (!case.unanswered).then(|| going_on(&case.answer));
     turn_ends(&session, &mut events, answer, &mut seen).await;
     seen.reply = lock(&watch.0).last().map(|t| match &t.reply {
         Ok(reply) => reply.text.clone(),
@@ -692,7 +706,7 @@ async fn bridged(
                 ..
             } => {
                 questions.push(summary);
-                session.respond(request_id, answer).unwrap();
+                session.respond(request_id, answer.clone()).unwrap();
             }
             SessionEvent::ToolFinished { .. } => break,
             _ => {}
@@ -727,8 +741,8 @@ async fn turn_ends(
             } => {
                 seen.asked.push(user_only.unwrap_or(false));
                 seen.questions.push(summary);
-                if let Some(answer) = answer {
-                    session.respond(request_id, answer).unwrap();
+                if let Some(answer) = &answer {
+                    session.respond(request_id, answer.clone()).unwrap();
                 }
             }
             SessionEvent::PermissionWithdrawn { .. } => seen.withdrawn += 1,
@@ -771,6 +785,7 @@ fn case(what: &'static str, tool: &'static str, arguments: Value, expect: &'stat
         unanswered: false,
         capped: false,
         task_scope: false,
+        seeded: false,
     }
 }
 
@@ -898,7 +913,7 @@ async fn ask_mode_asks_before_an_edit_from_either() {
             let mut c = case("ask mode", "write_file", write("a.txt"), expect);
             c.mode = PermissionMode::Ask;
             c.rules = vec![rule("write_file", "", RuleAction::Allow)];
-            c.answer = answer;
+            c.answer = answer.clone();
             c
         };
         let native = run(&asks(), Runner::Native).await;
@@ -947,7 +962,7 @@ async fn an_install_is_the_users_call_for_either() {
             c.installs = true;
             c.mode = PermissionMode::Full;
             c.rules = vec![rule(INSTALL, "", RuleAction::Allow)];
-            c.answer = answer;
+            c.answer = answer.clone();
             c
         };
         for runner in [Runner::Native, Runner::CallTool, Runner::Loop] {
@@ -1347,6 +1362,20 @@ async fn a_tool_outside_a_narrowed_frames_set_is_refused() {
     }
 }
 
+/// A name no tool of the session has gets the close names of the frame's own tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_tool_in_a_narrowed_frame_is_pointed_at_the_frames_tools() {
+    let mut c = case("frame hint", "read_fil", json!({"path": "a.txt"}), "");
+    c.mode = PermissionMode::Full;
+    c.frame = Some("tools: [read_file]");
+    let seen = framed_refuses(&c, &[Runner::Loop], "attenuation").await;
+    let sent = seen[0].bodies.last().unwrap()["messages"].to_string();
+    assert!(
+        sent.contains("Closest valid names: read_file."),
+        "the model was told: {sent}"
+    );
+}
+
 /// The fake interpreter's program: it writes `a.txt` through the agent's `write_file`.
 fn writing_script() -> FakeRunner {
     FakeRunner::new().script(vec![
@@ -1597,4 +1626,34 @@ async fn a_plan_mode_frame_runs_the_task_tools_but_not_a_recall() {
     c.task_scope = true;
     c.frame = Some("permissions: { mode: plan }");
     framed_refuses(&c, &BOTH, "attenuation").await;
+}
+
+/// A rewrite's changed-line count comes from the old file, so a frame that may not read it gets
+/// the short result: an ask rule for `read_file`, and a tool set without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_that_may_not_read_gets_a_write_result_without_the_file() {
+    let mut c = case("a write in a frame", "write_file", write("a.txt"), "");
+    c.mode = PermissionMode::Full;
+    c.seeded = true;
+    for (frame, expect) in [
+        (
+            "permissions: { mode: full }",
+            "wrote 2 bytes to a.txt (1 line changed)",
+        ),
+        (
+            r#"permissions: { ask: ["read_file"] }"#,
+            "wrote 2 bytes to a.txt",
+        ),
+        ("tools: [write_file]", "wrote 2 bytes to a.txt"),
+    ] {
+        c.frame = Some(frame);
+        for runner in BOTH {
+            let seen = run(&c, runner).await;
+            assert_eq!(
+                seen.finished,
+                [(true, expect.to_string())],
+                "{frame} ({runner:?}): {seen:?}"
+            );
+        }
+    }
 }

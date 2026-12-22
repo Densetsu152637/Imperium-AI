@@ -146,6 +146,24 @@ pub const MAX_DIFF_CHARS = 12000
 /// The most characters of an undecoded call's raw arguments put in the diff.
 const MAX_RAW_CHARS = 2000
 
+/// A small change: at most this many files and changed lines. Its review asks one question.
+pub const SMALL_FILES = 3
+/// The changed lines (added and removed) of a small change.
+pub const SMALL_LINES = 150
+
+/// Parts of a path (in lower case) that make a change to it never small: what guards or runs the
+/// project, or decides who may do what. Too many matches only cost a full review.
+const SENSITIVE = [
+  "auth", "login", "passw", "secret", "token", "credential", "crypt", "cert", "key", "session",
+  "permission", "polic", "access", "role", "guard", "secur", "sandbox", "safety", "hook", "workflow",
+  "pipeline", "deploy", "release", "install", "update", "migrat", "schema", "payment", "billing",
+  "config", "setting", "docker", "makefile", "script", "build", "ci/", "ci\\", "package", "lock",
+  ".toml", ".yml", ".yaml", ".json", ".ini", ".env", ".sh", ".ps1", ".psm1", ".bat", ".cmd", ".sql", "~",
+]
+
+/// What the file line of an edit in one place ends in (`change_of`).
+const ONE_EDIT = " (edited)"
+
 const CUT_NOTE = "[Earlier changes were cut to fit the review: only the newest are shown, and the cut part is not reviewed.]"
 
 /// One file-changing call's change, as a unified diff built from the call's own arguments. A
@@ -233,4 +251,248 @@ pub fn diff_window(edits: [Untrusted<Str>]) -> Untrusted<Str> {
   } else {
     all
   }
+}
+
+/// Whether what a review reads (`diff_window`) is a small change: nothing was cut from it, it holds
+/// at most `SMALL_FILES` files and `SMALL_LINES` changed lines, and all of them are edits in one
+/// place (`plain_edit`). A file edited several times counts once; its lines count each time. Edited
+/// text cannot pass for a file line: in a diff every line of a file starts with a space, `+`, `-` or
+/// `@`.
+pub fn small_change(changes: Untrusted<Str>) -> Bool {
+  if text.starts_with(changes, CUT_NOTE) {
+    return false
+  }
+  let lines = text.lines(changes)
+  var files: [Untrusted<Str>] = []
+  for l in lines {
+    if text.starts_with(l, "File: ") {
+      if not plain_edit(l) {
+        return false
+      }
+      if not list.contains(files, l) {
+        files = list.push(files, l)
+      }
+    }
+  }
+  let changed = list.count(lines, |l| text.starts_with(l, "+") or text.starts_with(l, "-"))
+  not list.is_empty(files) and list.len(files) <= SMALL_FILES and changed <= SMALL_LINES
+}
+
+/// Whether a file line names an edit whose size its diff shows, in a file with nothing sensitive in
+/// its path. Not one: arguments that did not decode, a file written in full (what it held before is
+/// not shown), every occurrence replaced (how many is not shown), a path that breaks the line, a
+/// hidden file or folder, and a path that leaves its folder.
+fn plain_edit(line: Untrusted<Str>) -> Bool {
+  let lower = text.lower(line)
+  text.ends_with(line, ONE_EDIT) and not re.is_match(r"[ /\\]\.", lower) and not list.any(SENSITIVE, |part| text.contains(lower, part))
+}
+
+/// The most commits of one report that are looked up.
+pub const MAX_COMMITS = 10
+
+/// The most failed claims of one report that are named.
+pub const MAX_PROBLEMS = 20
+
+/// What git says of one commit a subagent's result names. `found` is none when it could not be
+/// asked (not a commit id, no command tool, refused, failed or timed out).
+pub type CommitCheck = { sha: Untrusted<Str>, found: Bool?, files: [Untrusted<Str>] }
+
+/// The files a commit changed, or none when git could not list them.
+@allow(model_guard)
+fn commit_files(sha: Untrusted<Str>) -> [Untrusted<Str>]? {
+  let command = "git -c core.quotePath=false diff-tree --root --no-commit-id --name-only -r -m {sha}"
+  match result(|| tools.run_command(command, timeout: 60s)) {
+    Ok { value } => {
+      if value.timed_out or value.exit_code != 0 {
+        none
+      } else {
+        [line for line in text.lines(value.stdout) if not text.is_empty(text.trim(line))]
+      }
+    },
+    Err { error } => {
+      log.warn("a commit's files could not be listed", data: text.show(error))
+      none
+    },
+  }
+}
+
+/// Looks up a commit a result names, under the session's own command permissions. The id is
+/// checked to be hexadecimal before it goes into a command line.
+@allow(model_guard)
+pub fn check_commit(sha: Untrusted<Str>) -> CommitCheck {
+  let unknown: CommitCheck = { sha: sha, found: none, files: [] }
+  if not re.is_match(r"^[0-9a-fA-F]{7,40}$", sha) or not tools.has("run_command") {
+    return unknown
+  }
+  let command = "git cat-file -t {sha}"
+  match result(|| tools.run_command(command, timeout: 60s)) {
+    Ok { value } => {
+      if value.timed_out {
+        return unknown
+      }
+      if value.exit_code != 0 or text.trim(value.stdout) != "commit" {
+        let missing: CommitCheck = { sha: sha, found: false, files: [] }
+        return missing
+      }
+      if let files = commit_files(sha) {
+        let found: CommitCheck = { sha: sha, found: true, files: files }
+        return found
+      }
+      unknown
+    },
+    Err { error } => {
+      log.warn("a commit could not be looked up", data: text.show(error))
+      unknown
+    },
+  }
+}
+
+/// A path of a result or of git in one form: `/` separators, no leading `./`, no trailing `/`.
+pub fn plain_path(raw: Untrusted<Str>) -> Untrusted<Str> {
+  let slashed = text.replace(text.trim(raw), "\\", "/")
+  re.replace(r"/+$", re.replace(r"^(\./)+", slashed, ""), "")
+}
+
+/// What the engine's own lines say of one report: whether it came from a writer, whose work is in
+/// a worktree the turn's change list does not cover, and the commits the engine made of that work
+/// (`writers.rs` writes them, one per worktree). A paused report counts as a writer's: its work
+/// is not committed yet and nothing says where it is.
+pub type WriterNote = { writer: Bool, commits: [Untrusted<Str>] }
+
+pub fn writer_note(section: Untrusted<Str>) -> WriterNote {
+  var writer = re.is_match(r"^## \S+ \(.*, paused\)", section)
+  var commits: [Untrusted<Str>] = []
+  for line in text.lines(section) {
+    if re.is_match(r"^Branch \S+ (\(.*\)(:| holds )|in .* could not be committed)", line) {
+      writer = true
+      if let c = re.captures(r"\) holds the writer's work as commit ([0-9a-f]{7,40}),", line) {
+        commits = list.push(commits, c.groups[1].unwrap_or(""))
+      }
+    }
+  }
+  let note: WriterNote = { writer: writer, commits: commits }
+  note
+}
+
+/// The failed claims of one report. The engine's commits are not claims: those git finds add
+/// their files, and the rest name no problem. A writer's change list is never whole, so a path
+/// its commits do not cover is unconfirmed rather than untouched.
+pub fn report_problems(paths: [Untrusted<Str>], claimed: [CommitCheck], engine: [CommitCheck], unchecked: Int, writer: Bool, changes: ChangeSet?) -> [Untrusted<Str>] {
+  var checked = claimed
+  for c in engine {
+    if let found = c.found {
+      if found {
+        checked = list.push(checked, c)
+      }
+    }
+  }
+  var seen: ChangeSet? = changes
+  if writer {
+    if let set = changes {
+      let partial: ChangeSet = { files: set.files, complete: false }
+      seen = partial
+    }
+  }
+  claim_problems(paths, checked, unchecked, seen)
+}
+
+/// Whether the claimed path (a file or a folder, relative or absolute) covers the touched file.
+pub fn same_path(claimed: Untrusted<Str>, touched: Untrusted<Str>) -> Bool {
+  let c = plain_path(claimed)
+  let t = plain_path(touched)
+  if text.is_empty(c) or text.is_empty(t) {
+    return false
+  }
+  if re.is_match(r"^([A-Za-z]:)?/", c) {
+    return c == t or text.ends_with(c, "/{t}")
+  }
+  c == t or text.ends_with(t, "/{c}") or text.starts_with(t, "{c}/")
+}
+
+/// The claims of a result that do not check out: a commit git does not have or could not be asked
+/// about, and a path that is in no claimed commit and not in the turn's change list. `unchecked`
+/// counts the commits past `MAX_COMMITS`. A path the harness cannot rule out is said to be
+/// unconfirmed, never confirmed.
+pub fn claim_problems(paths: [Untrusted<Str>], commits: [CommitCheck], unchecked: Int, changes: ChangeSet?) -> [Untrusted<Str>] {
+  var problems: [Untrusted<Str>] = []
+  var touched: [Untrusted<Str>] = []
+  var whole = false
+  if let set = changes {
+    touched = [f.path for f in set.files]
+    whole = set.complete
+  }
+  for c in commits {
+    if let found = c.found {
+      if found {
+        touched = list.concat(touched, c.files)
+      } else {
+        problems = list.push(problems, "commit {c.sha} was not found by git")
+      }
+    } else {
+      whole = false
+      problems = list.push(problems, "commit {c.sha} could not be checked")
+    }
+  }
+  if unchecked > 0 {
+    whole = false
+    problems = list.push(problems, "{unchecked} more commits were not checked")
+  }
+  for p in paths {
+    if not list.any(touched, same_path(p, _)) {
+      let why = if whole { "was not touched" } else { "could not be confirmed as touched" }
+      problems = list.push(problems, "path {p} {why}")
+    }
+  }
+  list.take(problems, MAX_PROBLEMS)
+}
+
+test "a claimed path matches the same file, a fuller path of it and its folder" {
+  assert(same_path("src/a.rs", "src/a.rs"), "the same path")
+  assert(same_path(".\\src\\a.rs", "src/a.rs"), "other separators")
+  assert(same_path("/work/repo/src/a.rs", "src/a.rs"), "an absolute claim")
+  assert(same_path("src/a.rs", "repo/src/a.rs"), "a change listed under its folder")
+  assert(same_path("src/", "src/a.rs"), "a claimed folder")
+  assert(not same_path("src/a.rs", "src/b.rs"), "another file")
+  assert(not same_path("a.rs", "src/data.rs"), "a name that only ends alike")
+  assert(not same_path("", "src/a.rs"), "an empty claim")
+}
+
+test "claims that check out name no problem" {
+  let commit: CommitCheck = { sha: "abc1234", found: true, files: ["src/a.rs"] }
+  assert(list.is_empty(claim_problems(["src/a.rs"], [commit], 0, none)), "the commit holds the path")
+}
+
+test "a missing commit and an untouched path are named" {
+  let change: FileChange = { path: "src/a.rs", status: ChangeStatus.modified, source: ChangeSource.subagent, large: false }
+  let set: ChangeSet = { files: [change], complete: true }
+  let gone: CommitCheck = { sha: "abc1234", found: false, files: [] }
+  let problems = claim_problems(["src/a.rs", "src/b.rs"], [gone], 0, set)
+  assert_eq(problems, ["commit abc1234 was not found by git", "path src/b.rs was not touched"])
+}
+
+test "what could not be checked is never taken as confirmed" {
+  let unknown: CommitCheck = { sha: "abc1234", found: none, files: [] }
+  let problems = claim_problems(["src/a.rs"], [unknown], 0, none)
+  assert_eq(problems, ["commit abc1234 could not be checked", "path src/a.rs could not be confirmed as touched"])
+}
+
+test "the engine's writer lines give the commits it made" {
+  let done = writer_note("## agent-1 (princeps, finished)\nBranch agent/a-1 (C:/w (x)/a) holds the writer's work as commit 0123abcd, 1 file(s) changed:\nM src/a.rs\nBranch agent/a-1 (C:/w/b) holds the writer's work as commit 4567cdef, 1 file(s) changed:\nM src/b.rs\n\nDone.")
+  assert(done.writer, "a writer's report")
+  assert_eq(done.commits, ["0123abcd", "4567cdef"])
+  let kept = writer_note("## agent-2 (princeps, finished)\nBranch agent/a-2 (C:/w/a): not committed, because a permission rule (git_commit) or plan mode forbids committing.")
+  assert(kept.writer, "uncommitted work is a writer's too")
+  assert(list.is_empty(kept.commits), "no commit")
+  assert(writer_note("## agent-3 (princeps, finished)\nBranch agent/a-3 in C:/w/a could not be committed (x).").writer, "a failed commit")
+  assert(writer_note("## agent-4 (princeps, paused)\nHalfway.").writer, "a paused report")
+  assert(not writer_note("## agent-5 (princeps, finished)\nBranch coverage is fine.").writer, "prose is no writer line")
+}
+
+test "the engine's commit covers a writer's claimed paths" {
+  let empty: ChangeSet = { files: [], complete: true }
+  let made: CommitCheck = { sha: "0123abcd", found: true, files: ["src/a.rs"] }
+  assert(list.is_empty(report_problems(["src/a.rs"], [], [made], 0, true, empty)), "the commit holds the path")
+  let elsewhere: CommitCheck = { sha: "0123abcd", found: false, files: [] }
+  assert_eq(report_problems(["src/a.rs"], [], [elsewhere], 0, true, empty), ["path src/a.rs could not be confirmed as touched"])
+  assert_eq(report_problems(["src/a.rs"], [], [], 0, false, empty), ["path src/a.rs was not touched"])
 }

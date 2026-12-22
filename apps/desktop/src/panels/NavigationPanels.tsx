@@ -3,21 +3,24 @@
 // use every folder, and the first is the working directory. Environments are created and edited in
 // the environment window (EnvironmentWindow.tsx). Sessions that belong to no environment sit under
 // "Unsorted". A session row is one line: a status dot, its title, and how long ago it was active,
-// with the rest in its tooltip; double-click the title, or use the "more" menu, to rename it.
+// with the rest in its tooltip; double-click the title, or use the "more" menu, to rename it. A
+// project's row names its folders in its tooltip.
 // Pinned environments and sessions come first; archived sessions are kept apart in a collapsed
 // Archived group at the bottom. A search box above the list searches what was said and done in them
 // (SessionSearch.tsx).
 
-import { Archive, ChevronDown, ChevronRight, FolderOpen, Pencil, Pin, PinOff, Trash } from "lucide-react";
+import { Archive, ChevronDown, ChevronRight, FolderInput, FolderOpen, Pencil, Pin, PinOff, Trash } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import type { EnvironmentInfo, SessionStatus } from "@imperium/protocol";
 
 import { EmptyState } from "@imperium/ui";
 import { Menu } from "../components/Menu";
+import { Tooltip } from "../components/Tooltip";
 import { environmentById } from "../environments/byId";
 import { Select } from "../components/Select";
 import { ProjectIcon, environmentIcon, sameFolder } from "../environments/projectIcons";
+import { UNSORTED, whyNotHere } from "../sessions/moveSession";
 import type { SearchClient } from "../sessions/sessionSearch";
 import { useJoined } from "../shared/joined.ts";
 import { nestBranches } from "../sessions/branches";
@@ -88,9 +91,6 @@ export function sortSessions(sessions: SessionState[]): SessionState[] {
   );
 }
 
-/** The id of the project for sessions that belong to no environment; no environment has it. */
-export const UNSORTED = "unsorted";
-
 /** The project a session is listed under. */
 export const projectOf = (session: SessionState, environments: EnvironmentInfo[]): string =>
   environmentOf(session, environments)?.id ?? UNSORTED;
@@ -127,9 +127,14 @@ function ArchivedSessions({ count, children }: { count: number; children: ReactN
   );
 }
 
-const envHoverText = (env: EnvironmentInfo): string =>
+/** What a project row's tooltip says: the environment's folders, one to a line, or why it has none. */
+const envHoverText = (env: EnvironmentInfo): ReactNode =>
   env.folders.length
-    ? env.folders.join("\n")
+    ? env.folders.map((folder, index) => (
+        <span key={index} className="tooltip-line">
+          {folder}
+        </span>
+      ))
     : env.builtin
       ? "Home: no project folders; sessions work in their own scratch folders"
       : "No folders yet";
@@ -144,6 +149,7 @@ function ProjectRow({
   onOpenChange,
   onSelect,
   actions,
+  moveHere,
   children,
 }: {
   project: Project;
@@ -155,6 +161,8 @@ function ProjectRow({
   onOpenChange: (open: boolean) => void;
   onSelect: (environmentId: string) => void;
   actions: EnvironmentActions;
+  /** Moves the open session here, or why it cannot be; no such item without it. */
+  moveHere?: { why: string | null; onSelect: () => void };
   children: ReactNode;
 }) {
   const { env, sessions } = project;
@@ -174,18 +182,19 @@ function ProjectRow({
         >
           <Chevron aria-hidden="true" />
         </button>
-        <button
-          type="button"
-          className={`row-main nav-row-main${selected ? " selected" : ""}`}
-          aria-current={selected ? "true" : undefined}
-          title={env ? envHoverText(env) : "Sessions that belong to no environment"}
-          onClick={() => (env ? onSelect(env.id) : onOpenChange(!open))}
-          onDoubleClick={() => env && connected && actions.onEdit(env.id)}
-        >
-          {env && <ProjectIcon choice={environmentIcon(env)} />}
-          <span className="name">{name}</span>
-          {env?.pinned && <Pin className="pin-mark" aria-label="Pinned" />}
-        </button>
+        <Tooltip text={env ? envHoverText(env) : "Sessions that belong to no environment"}>
+          <button
+            type="button"
+            className={`row-main nav-row-main${selected ? " selected" : ""}`}
+            aria-current={selected ? "true" : undefined}
+            onClick={() => (env ? onSelect(env.id) : onOpenChange(!open))}
+            onDoubleClick={() => env && connected && actions.onEdit(env.id)}
+          >
+            {env && <ProjectIcon choice={environmentIcon(env)} />}
+            <span className="name">{name}</span>
+            {env?.pinned && <Pin className="pin-mark" aria-label="Pinned" />}
+          </button>
+        </Tooltip>
         <span className="session-group-count" aria-hidden="true">
           {sessions.length}
         </span>
@@ -197,6 +206,17 @@ function ProjectRow({
               env.pinned
                 ? { label: "Unpin", icon: PinOff, onSelect: () => actions.onSetPinned(env, false), disabled: !connected }
                 : { label: "Pin", icon: Pin, onSelect: () => actions.onSetPinned(env, true), disabled: !connected },
+              ...(moveHere
+                ? [
+                    {
+                      label: "Move the open session here…",
+                      icon: FolderInput,
+                      onSelect: moveHere.onSelect,
+                      disabled: !connected || moveHere.why !== null,
+                      reason: moveHere.why ?? undefined,
+                    },
+                  ]
+                : []),
               ...(env.builtin
                 ? []
                 : [{ label: "Delete…", icon: Trash, danger: true, onSelect: () => actions.onDelete(env.id), disabled: !connected }]),
@@ -238,6 +258,8 @@ type ProjectsPanelProps = {
   onSetPinned: (sessionId: string, pinned: boolean) => void;
   /** Archives a session (`true`) or resumes an archived one. */
   onSetArchived: (sessionId: string, archived: boolean) => void;
+  /** Asks to move a session: to the project given, or to one the user then chooses; no move items without it. */
+  onMove?: (sessionId: string, project: string | null) => void;
   /** Asks to delete a session for good (the app confirms first); no Delete item without it. */
   onDelete?: (sessionId: string) => void;
   /** Renames a session; an empty title lets it be titled automatically again. */
@@ -269,6 +291,7 @@ export function ProjectsPanel({
   onSelect,
   onSetPinned,
   onSetArchived,
+  onMove,
   onDelete,
   onRename,
   onExport,
@@ -300,7 +323,22 @@ export function ProjectsPanel({
     (a, b) => (b.summary.archived_at ?? 0) - (a.summary.archived_at ?? 0),
   );
 
-  const actions: SessionRowActions = { onSelect, onSetPinned, onSetArchived, onDelete, onRename, onExport };
+  const actions: SessionRowActions = {
+    onSelect,
+    onSetPinned,
+    onSetArchived,
+    onMove: onMove && connected ? (id) => onMove(id, null) : undefined,
+    onDelete,
+    onRename,
+    onExport,
+  };
+  const open = sessions.find((session) => session.summary.session_id === selected);
+  /** The project row's move item: the open session, when it can come here. */
+  const moveHere = (project: string) =>
+    onMove && {
+      why: whyNotHere(open ? { summary: open.summary, project: projectOf(open, environments) } : null, project),
+      onSelect: () => open && onMove(open.summary.session_id, project),
+    };
   /** The title of the session a branch came from, for a row's hover text. */
   const titleOf = (sessionId: string): string | null => {
     const source = sessions.find((s) => s.summary.session_id === sessionId);
@@ -341,6 +379,7 @@ export function ProjectsPanel({
               onOpenChange={(open) => onProjectOpen(project.key, open)}
               onSelect={onSelectEnvironment}
               actions={environmentActions}
+              moveHere={moveHere(project.key)}
             >
               {nestBranches(project.sessions).map(row)}
             </ProjectRow>

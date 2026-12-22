@@ -1,7 +1,7 @@
 //! Reactive tool loading: with `harness.tool_loading`
 //! on, an agent is offered a fixed core list with `tool_search` and `call_tool` and reaches every
-//! other tool of its universe through them, with the checks of a direct call; with it off (the
-//! default) nothing changes. The model is a script, the MCP server and the plugin are fakes.
+//! other tool of its universe through them, with the checks of a direct call; with it off
+//! nothing changes. The model is a script, the MCP server and the plugin are fakes.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1884,7 +1884,7 @@ async fn a_capped_turn_asks_for_everything_but_a_read() {
                     .session
                     .respond(
                         request_id,
-                        imperium_protocol::session::PermissionDecision::Deny,
+                        imperium_protocol::session::PermissionDecision::deny_with("no"),
                     )
                     .unwrap();
             }

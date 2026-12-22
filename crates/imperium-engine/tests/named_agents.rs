@@ -320,7 +320,7 @@ async fn turn(session: &Session, text: &str, answer: PermissionDecision) -> Outc
                 ..
             } => {
                 outcome.asked.push(format!("{tool}: {summary}"));
-                session.respond(request_id, answer).unwrap();
+                session.respond(request_id, answer.clone()).unwrap();
             }
             SessionEvent::Notice { message } => outcome.notices.push(message),
             SessionEvent::TaskSpawned { model, .. } => outcome.started_on.push(model),

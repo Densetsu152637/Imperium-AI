@@ -1,7 +1,8 @@
 //! Messages waiting for an agent while it is busy. Queued messages become the agent's next
 //! turns, in order; steering messages join its running turn at the next safe point (after a
 //! model response and its tool calls, before the next model call). Every change is journalled
-//! as `queue_changed`, so a resumed session restores the root agent's queue.
+//! as `queue_changed`, so a resumed session restores the root agent's queue, except a message
+//! that may only run under a permission limit the daemon held for it ([`turn_capped_id`]).
 //!
 //! A queued message can be turned into steering in place ([`Inboxes::steer`]): one lock covers
 //! the change, so the message is never both waiting as a turn and delivered as steering, and it
@@ -9,7 +10,7 @@
 //! next turn, ahead of the other queued messages, whose order is kept.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use imperium_protocol::session::{AgentEvent, Attachment, QueuedMessage, ROOT_AGENT, SessionEvent};
@@ -230,8 +231,9 @@ impl Inbox {
         Ok(())
     }
 
+    /// Emits the event and lets the session's status see it: a resume asks whether messages wait.
     fn emit(&self, event: SessionEvent) {
-        self.emitter.emit_raw(&self.agent_id, event);
+        self.emitter.emit(&self.agent_id, event);
     }
 
     fn changed(&self, state: &InboxState) {
@@ -246,11 +248,15 @@ impl Inbox {
 pub(crate) struct Inboxes {
     emitter: Arc<Emitter>,
     next_id: AtomicU64,
+    /// A restored queue held a message whose permission limit ended with the daemon; it was
+    /// left out, and [`Inboxes::announce_dropped`] has not said so yet.
+    dropped: AtomicBool,
     agents: Mutex<HashMap<String, Arc<Inbox>>>,
 }
 
 impl Inboxes {
-    /// The inboxes for a session, with the root agent's queue as `history` left it.
+    /// The inboxes for a session, with the root agent's queue as `history` left it. A message
+    /// that may only run under a permission limit is left out: nothing holds the limit now.
     pub(crate) fn new(emitter: Arc<Emitter>, history: &[AgentEvent]) -> Self {
         let mut last_id = 0;
         let mut root_queue = None;
@@ -265,14 +271,34 @@ impl Inboxes {
                 _ => {}
             }
         }
+        let mut root_queue: VecDeque<QueuedMessage> = root_queue.unwrap_or_default().into();
+        let restored = root_queue.len();
+        root_queue.retain(|message| !is_turn_capped(&message.id));
         let inboxes = Inboxes {
             emitter,
             next_id: AtomicU64::new(last_id),
+            dropped: AtomicBool::new(root_queue.len() < restored),
             agents: Mutex::new(HashMap::new()),
         };
         let root = inboxes.open(ROOT_AGENT);
-        lock(&root.state).messages = root_queue.unwrap_or_default().into();
+        lock(&root.state).messages = root_queue;
         inboxes
+    }
+
+    /// Journals the queue without the messages [`Inboxes::new`] left out, and tells the user.
+    /// Does nothing when there were none.
+    pub(crate) fn announce_dropped(&self) {
+        if !self.dropped.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let root = self.open(ROOT_AGENT);
+        root.changed(&lock(&root.state));
+        root.emit(SessionEvent::Notice {
+            message: "A review wake was still waiting when the daemon stopped. It was removed \
+                      from the queue, because its permission limit ended with the daemon. Ask \
+                      for the review comments to be handled if they still need work."
+                .into(),
+        });
     }
 
     /// A fresh message id, `q1`, `q2`, ...
@@ -368,6 +394,23 @@ fn take_next(messages: &mut VecDeque<QueuedMessage>) -> Option<QueuedMessage> {
     messages.remove(index)
 }
 
+/// What the id of a message starts with that may only run while the daemon limits the session's
+/// permissions for it.
+const TURN_CAPPED: &str = "capped-";
+
+/// The id, made from a reserved one (`Session::reserve_message_id`), for a message that may only
+/// run while the sender holds a permission limit on the session. The limit lives in the daemon's
+/// memory; the id is journalled with the message, so a restart that ends the limit also removes
+/// the message instead of running it without.
+pub fn turn_capped_id(reserved: &str) -> String {
+    format!("{TURN_CAPPED}{reserved}")
+}
+
+/// Whether `id` was made by [`turn_capped_id`].
+pub(crate) fn is_turn_capped(id: &str) -> bool {
+    id.starts_with(TURN_CAPPED)
+}
+
 /// The number in a message id such as `q12`; 0 for anything else.
 fn id_number(id: &str) -> u64 {
     id.strip_prefix('q')
@@ -388,6 +431,10 @@ A message sent while you were working on this turn. Take it into account and car
 }
 
 const STEERING_OPEN: &str = "<steering>";
+
+/// What a steering message is followed by when subagents stopped for it: the engine's own words,
+/// a part of their own in the message.
+pub(crate) const STOPPED_STATUS: &str = "The subagents you were running stopped for this message:";
 
 /// Whether `message` is a report about a finished background command
 /// (`<background-notice>`), added by the harness and not a turn of the user's.

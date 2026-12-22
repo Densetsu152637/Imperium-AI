@@ -73,6 +73,17 @@
   color: var(--danger);
 }
 
+/* The failure chip on a row or a group of calls: words, so colour is not the only cue. */
+.tool-failure {
+  flex: none;
+  padding: 0 var(--sp-1);
+  border-radius: var(--radius-xs);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+
 /* Opened: the arguments and result hang off a hairline under the row's chevron. */
 .tool-body,
 .tool-group-calls {
@@ -124,6 +135,13 @@
 
 .tool-group-calls > .tool {
   max-width: none;
+}
+
+/* A program card: its calls are the ordinary rows; the closing line of counts sits under its output. */
+.program-summary {
+  margin-top: var(--sp-2);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---- Thinking: one quiet collapsed row per run of reasoning; the text opens under a hairline ---- */
@@ -199,28 +217,13 @@
   overflow-wrap: anywhere;
 }
 
-/* ---- Cards the agent raises: a permission request and questions (the model suggestion is a .card, house-models.css) ---- */
-.permission,
+/* ---- Cards the agent raises: questions (a permission request is the shared .approval-card; the model suggestion is a .card, house-models.css) ---- */
 .questions {
   padding: var(--sp-3) var(--sp-4);
   background: var(--surface-raised);
   border: 1px solid color-mix(in srgb, var(--accent-strong) 45%, transparent);
   border-radius: var(--radius);
   font-size: var(--fs-md);
-}
-
-.permission {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-}
-
-.permission .buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-1);
 }
 
 .questions {

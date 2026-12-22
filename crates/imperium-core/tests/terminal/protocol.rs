@@ -686,7 +686,8 @@ pub(super) async fn opening_while_archiving_or_stopping_leaves_nothing() {
     ));
 }
 
-/// The real gate, the real local socket, real processes. With the real app check, a helper of
+/// The real gate, the real local socket, real processes, for `terminal.*` and for `files.write`,
+/// which has the same gate. With the real app check, a helper of
 /// the test is refused by it (it is not the installed desktop app). With the app check set aside
 /// (`terminal_gate_testing`), the grant check alone judges: on Unix the helper is orphaned out of
 /// the daemon's process tree, so the spawn mark is the only thing that can refuse it, and the
@@ -705,9 +706,11 @@ pub(super) async fn a_real_child_with_the_spawn_mark_is_refused() {
         Arc::clone(&fixture.state),
         std::future::pending(),
     ));
+    let saved = fixture.project.path().join(SAVED_BY_HELPER);
     // The real gate: refused, and by the app check.
     let printed = helper_run(&address, token, &session, true, data.path()).await;
-    for method in ["terminal.open", "terminal.list"] {
+    assert!(!saved.exists(), "{printed}");
+    for method in ["terminal.open", "terminal.list", "files.write"] {
         let line = reply_line(&printed, method);
         assert!(
             line.starts_with(&format!("{method} {FORBIDDEN} ")),
@@ -718,13 +721,15 @@ pub(super) async fn a_real_child_with_the_spawn_mark_is_refused() {
     // The app check set aside: the grant check refuses the marked helper.
     imperium_core::terminal_gate_testing::skip_app_check(true);
     let marked = helper_run(&address, token, &session, true, data.path()).await;
+    let saved_by_marked = saved.exists();
     let unmarked = if cfg!(unix) {
         Some(helper_run(&address, token, &session, false, data.path()).await)
     } else {
         None
     };
     imperium_core::terminal_gate_testing::skip_app_check(false);
-    for method in ["terminal.open", "terminal.list"] {
+    assert!(!saved_by_marked, "{marked}");
+    for method in ["terminal.open", "terminal.list", "files.write"] {
         let line = reply_line(&marked, method);
         assert!(
             line.starts_with(&format!("{method} {FORBIDDEN} ")),
@@ -733,11 +738,17 @@ pub(super) async fn a_real_child_with_the_spawn_mark_is_refused() {
         assert!(line.contains("started by the daemon"), "{marked}");
     }
     if let Some(unmarked) = unmarked {
-        // The control: out of the daemon's tree and unmarked, the same helper gets terminals.
+        // The control: out of the daemon's tree and unmarked, the same helper gets terminals and
+        // saves its file.
         assert!(
             reply_line(&unmarked, "terminal.list").starts_with("terminal.list ok"),
             "{unmarked}"
         );
+        assert!(
+            reply_line(&unmarked, "files.write").starts_with("files.write ok"),
+            "{unmarked}"
+        );
+        assert_eq!(std::fs::read(&saved).unwrap(), b"saved\n");
     }
     server.abort();
     fixture.state.stop_terminals(BOUND).await;
@@ -814,9 +825,11 @@ async fn helper_run(
 
 /// The helper's argument.
 pub(super) const HELPER: &str = "--terminal-gate-helper";
+/// The new file the helper asks the daemon to save in the session's folder.
+const SAVED_BY_HELPER: &str = "saved-by-helper.txt";
 
 /// The helper process of [`a_real_child_with_the_spawn_mark_is_refused`]: connects to the
-/// daemon's local socket with the token and prints each terminal call's error code.
+/// daemon's local socket with the token and prints the error code of each call to the gate.
 pub(super) fn run_helper(args: &[String]) {
     let [address, token, daemon_pid, session] = args else {
         panic!("helper arguments: {args:?}");
@@ -849,6 +862,11 @@ pub(super) fn run_helper(args: &[String]) {
                 json!({"session_id": session, "cols": 80, "rows": 24}),
             ),
             ("terminal.list", json!({"session_id": session})),
+            (
+                "files.write",
+                json!({"session_id": session, "root": 0, "path": SAVED_BY_HELPER, "base": null,
+                       "create": true, "text": "saved\n", "encoding": "utf8", "bom": false}),
+            ),
         ];
         for (id, (method, params)) in (1u64..).zip(calls) {
             let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});

@@ -8,9 +8,15 @@ repository.workspace = true
 description = "Wire types for the Imperium daemon protocol (JSON-RPC 2.0)"
 
 [dependencies]
+imperium-api = { version = "0.2.0", path = "../imperium-api" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 ts-rs = "12.0.1"
+
+[features]
+# The machine pool's methods (`methods/pool.rs`). Off by default and in release builds; this crate's
+# own tests always compile them, so the exported types do not depend on the feature.
+pool = []
 
 [lints]
 workspace = true

@@ -6,6 +6,15 @@ impl Supervisor {
     /// The settings `id` is started with: its own, then the CPU lane's, then the globals, sized
     /// for the model ([`Supervisor::sized`]).
     pub fn launch(&self, id: &str) -> ModelLaunch {
+        let sized = self.untuned_launch(id);
+        match self.model(id) {
+            Some(model) => self.tuned_over(&model, sized),
+            None => sized,
+        }
+    }
+
+    /// [`Supervisor::launch`] without a tuned profile or a tuning trial: what tuning starts from.
+    pub fn untuned_launch(&self, id: &str) -> ModelLaunch {
         let lane = self.cpu_lane(id).map(CpuLane::row);
         let configured = self
             .settings
@@ -129,7 +138,11 @@ impl Supervisor {
             self.grow_to(id, pool);
             launch = self.launch(id);
         }
-        let Some(need) = context::demand(request.prompt_tokens, launch.max_output_tokens) else {
+        let Some(need) = context::demand(
+            request.prompt_tokens,
+            launch.max_output_tokens,
+            request.extra_reply,
+        ) else {
             return;
         };
         if cause == Reason::Call {

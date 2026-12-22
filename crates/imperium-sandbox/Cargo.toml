@@ -19,6 +19,7 @@ path = "src/bin/sandbox_launcher.rs"
 required-features = ["test-support"]
 
 [dependencies]
+imperium-api = { version = "0.2.0", path = "../imperium-api" }
 # Marking inherited descriptors close-on-exec before the sandbox's launcher starts.
 imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
 imperium-limits = { version = "0.2.0", path = "../imperium-limits" }
@@ -32,6 +33,10 @@ tokio = { version = "1.54.1", features = ["rt", "time", "sync", "io-util", "macr
 [target.'cfg(unix)'.dependencies]
 # Directory-relative, link-refusing opens and renames, with no `unsafe` of our own.
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# The confined launch the Windows backend shares with the script worker (its `windows` module).
+imperium-script = { version = "0.2.0", path = "../imperium-script" }
 
 [dev-dependencies]
 imperium-sandbox = { path = ".", features = ["test-support"] }

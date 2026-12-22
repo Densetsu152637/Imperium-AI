@@ -90,7 +90,7 @@ impl Drop for Handle {
 }
 
 /// The current user's SID as text, such as `S-1-5-21-...`.
-pub(crate) fn current_user_sid() -> io::Result<String> {
+pub fn current_user_sid() -> io::Result<String> {
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: the pseudo-handle of this process needs no closing; `token` is a valid out-pointer.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {

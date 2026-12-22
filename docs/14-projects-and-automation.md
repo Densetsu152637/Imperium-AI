@@ -107,6 +107,12 @@ either). A new environment has
 none: nothing is created until you add one, and turning the deprecated switch off or deleting an
 agent never brings one back by itself.
 
+Each agent may have its own model (`model` on `environments.agent_create` and `agent_update`: a
+model table id, an `<endpoint>:<model>` spec or an alias; an empty string goes back to the
+default). A change applies from the agent's next turn and keeps its session. An agent whose model
+cannot be used is not started, with a reason naming the model, and is never run on the default
+instead; it is tried again when the environment or the model settings change.
+
 Each agent has its own **name** (1 to 60 characters on one line, no control characters, line or paragraph separators (U+2028, U+2029) or bidirectional controls and marks (U+200E, U+200F, U+061C, U+202A to U+202E, U+2066 to U+2069), anywhere including the edges where only spaces are trimmed; an environment's name is checked the same way when it is set or changed (an existing name saved unchanged is not rechecked, so an environment named before a character was forbidden stays editable; the desktop's folder migration drops forbidden characters from a folder's name), unique in
 the environment ignoring case with Unicode case folding), an
 optional **role** (what it is for, up to 4000 characters, added to its instructions after "Your
@@ -137,7 +143,12 @@ an agent twice.
 | `environments.agent_update` | `{ environment_id, agent_id, name?, role?, initiative?, permissions? }` (`permissions` replaces the [permission profile](#agent-permission-profiles-implemented) and applies at once, without a restart) | `EnvironmentAgent` plus `started` and, when a changed agent could not restart, `reason`, like `agent_create` |
 | `environments.agent_delete` | `{ environment_id, agent_id }` | `{}` |
 
-`EnvironmentAgent` is `{ id, name, role, session_id, initiative, permissions }` (`session_id` is none until the agent has
+A persistent agent's session is recorded like any other, so its title, pin, checkpoints and (with
+`sessions.agent_state_keep`) subagent state survive a restart. If an agent cannot start,
+`environments.list` and `environments.agent_list` give the reason as `start_error`; it is tried again
+when the environment changes or model settings are applied, for example when `models.default` is set.
+
+`EnvironmentAgent` is `{ id, name, role, session_id, initiative, permissions, start_error }` (`session_id` is none until the agent has
 started; `initiative` is `off`, `suggest` or `act`, [off by default](#initiative-implemented); `permissions` is the [permission profile](#agent-permission-profiles-implemented)); `EnvironmentInfo.agents` carries them, and every change is announced as
 `environments.changed`. From the command line: `imperium env agent list <env>`, `imperium env
 agent add <env> <name> [--role TEXT] [profile flags]`, `imperium env agent set <env> <agent> [--name N] [--role
@@ -616,7 +627,7 @@ worktree_branch? }` (the **Start in a new worktree** switch in the desktop's
 --worktree [BRANCH]`) starts a session on git worktrees: every folder of the environment inside
 a git repository is replaced by a new worktree of that repository on a new branch,
 `imperium/<first 8 characters of the session id>` unless a branch is named, made from the
-repository's current `HEAD`. Folders outside git are used as they are, but a request (`worktree: true`) for an environment with no folder in a git repository is refused, and starts nothing; the MCP `start_session` also refuses it when `worktrees.mode` is `off`, instead of starting the agent in the main checkout. A subfolder of a
+repository's current `HEAD`. Folders outside git are used as they are, but a request (`worktree: true`) for an environment with no folder in a git repository is refused, and starts nothing. `session.create` accepts `worktree_strict`: with `worktree: true`, a request that cannot be met (`worktrees.mode` is `off`, or no folder is in a git repository) is refused and nothing is created, instead of starting on the shared folders. The MCP `start_session` tool sets it for `worktree: true`. A subfolder of a
 repository becomes the same subfolder of its worktree. Where worktrees go has one global home,
 Settings → Worktrees (the `[worktrees]` settings below), and one resolver that every consumer
 uses (session worktrees, writer subagents' worktrees, and the folders `imperium runtime ncm use`
@@ -687,7 +698,7 @@ repository that sit in a folder Imperium makes worktrees in (under any `location
 session records, whatever their branches are called; a worktree you added by hand elsewhere is not
 counted. The disk figure of a worktree is reused for five minutes, and a walk that stops at its
 200,000-entry limit is logged as a warning. `mode = "off"` answers a `worktree: true` request with
-a warning in the `session.create` result (`warnings`). With `on-archive`, archiving a session
+a warning in the `session.create` result (`warnings`), or refuses it with `worktree_strict`. With `on-archive`, archiving a session
 whose turn had ended and with nothing queued removes its worktrees (except any another session
 also works in) and its writers' worktrees, on a background thread after the archive has been
 recorded, and leaves the ones that hold work when `keep_unmerged` is on; a session that was
@@ -1007,7 +1018,7 @@ journal and root conversation, so it continues independently; nothing is merged 
   "… (branch)" unless `title` is given. Environment, folders, permissions and model are the
   source's, and the source may be running or archived (it must be a session the daemon
   knows; an id that is not a plain session id is refused). What belongs to the running session
-  rather than its record starts afresh: "always this session" approvals and the permission mode
+  rather than its record starts afresh: session allowances and the permission mode
   reset on a branch. The model, effort, skills and plugins carry over. Only the root conversation is carried:
   subagents that were running are reported as interrupted in the branch, and their kept state is
   not copied. Attachments stay where they are and are referenced by path, not copied.
@@ -1362,6 +1373,79 @@ Schedules emit `schedule.fire`, `schedule.complete`, and `schedule.failed` hook 
 hooks can create, pause, or trigger schedules through the CLI or protocol. A plugin can ship
 schedules and hooks together (for example, a "nightly dependency audit" plugin).
 
+### Stored tasks
+
+A client can store a scheduled task with `schedules.create` instead of writing a `[[schedules]]`
+entry. Stored tasks are kept in `<data>/schedules/tasks.json` and listed by `schedules.list` beside
+the configuration's schedules. **They are not started yet**: the row's `problem` says so, and
+`schedules.run` refuses them.
+
+`schedules.create` takes `{task}`, `schedules.update` takes `{id, task}` and changes only the fields
+given, `schedules.enable` takes `{id, enabled}`, and `schedules.delete` takes `{id}`. All four are the
+user's own call. A `[[schedules]]` entry is changed only in the configuration file.
+
+| Field | Meaning |
+| --- | --- |
+| `name`, `prompt` | Required. What the task is called, and what its session is told |
+| `enabled` | On (default) or off |
+| `triggers` | Required, 1 to 20 of: `{kind: "cron", expression, tz}` (five fields; `tz` is a zone name, local time when absent), `{kind: "every", interval}` (`30m`), `{kind: "at", time}` (`2026-11-08 15:00`, local time), `{kind: "on_daemon_start"}` |
+| `jitter` | The most a due time is moved by at random, such as `5m`; none by default |
+| `environment` | Required. An environment's id or name; the id is stored |
+| `folders` | Folders inside the environment's that a run may touch; its first folder only by default |
+| `profile`, `model`, `mode` | The Ratio profile, the model (`<endpoint>:<model>`) and the session mode (`chat` or `code`); the usual defaults when absent |
+| `permission` | `auto` (default), `default`, `accept_edits`, `plan` or `dont_ask`. `full` is always refused |
+| `allow` | Tools a run may use without asking, written as in `permissions.allow` |
+| `worktree` | `{enabled, name}`: a git worktree for each run, off by default; `name` holds `{run}` where the run number goes. Needs a git folder on this machine |
+| `budget` | `{tokens, seconds, cost_usd}` for one run; `seconds` is 3600 by default, the others have no limit |
+| `missed`, `catchup_max` | `skip`, `run_once_on_wake` (default) or `run_all`, which runs at most `catchup_max` (1 to 100, default 3) |
+| `overlap` | `skip` (default) or `allow` |
+| `notify` | `os`, and `failure_only` to hear only of runs that did not complete |
+| `prefer_quiet`, `max_defer` | As for `[[schedules]]` |
+
+The daemon sets `id`, `origin` (`config`, `user` or `agent`) and `approved_hash` (absent until a task
+is approved). An empty `jitter`, `profile`, `model` or `max_defer` clears it.
+
+If `tasks.json` cannot be read, the daemon renames it `tasks.json.unreadable` and refuses every change
+until it is restarted. To get the tasks back, repair the file, name it `tasks.json` again and restart
+the daemon.
+
+## Moving a session to another project (implemented)
+
+`session.move { session_id, environment_id, accepted }` takes a session to another environment;
+`environment_id: null` takes it out of all of them. The session keeps its conversation, title,
+model, effort and pin, and continues from its journal as after a restart of the daemon. The move is
+a notice in its journal, is announced as `session.updated`, and is kept in the session's meta file.
+
+- **Whose call:** the user's own process on the local socket only. A paired device, a client over
+  loopback TCP and a process an agent ran are refused with `-32005`, and so is everyone on a
+  server.
+- **What it takes from the new project:** its folders, path grants, permission rules, isolation
+  tier, plugins, MCP servers, limits and memory. The permission mode is the stricter of the
+  session's own and the new project's default.
+- **What does not come along:** calls allowed for the rest of the session, the caller key, a
+  subfolder the session was narrowed to, and a harness's release mark. Checkpoints are kept, but
+  files are rewound only in folders the session still works in.
+- **Asked first:** when the new project allows more, nothing moves and the answer is
+  `{ moved: false, widens }`, one sentence for each change. The call moves the session once
+  `accepted` holds every one of them, so a change made between the two calls is asked about too.
+  Losing one of the old project's ask or deny rules or limits counts as allowing more.
+- **Refused, with the reason (`-32602`):** a running turn or subagent, a request waiting for an
+  answer, paused work, a queued message, a background command, an open terminal or a watched pull
+  request. Nothing is stopped for a move. An environment's persistent agent, an archived session,
+  an evaluation session and one under a permission envelope cannot be moved.
+- **Worktrees:** a session on a git worktree keeps it, and its branch, when the new project has a
+  folder in the same repository; otherwise the move is refused. It is also refused when that folder
+  in the worktree is a link or leads out of it.
+- **Out of every project:** the session is listed with `environment_id: "unsorted"`, which no
+  environment has. It keeps its folders, under the user's own rules alone, and has no project
+  memory. "Always allow" has no project to add a rule to there: `permissions.add_rule` with such a
+  session is refused, and the app does not offer it. A session of Home takes the files of
+  its scratch folder along, wherever it goes; out of every project it goes on working in that
+  folder, which is made again, empty, when the session is unarchived and follows `workspaces.root`.
+
+In the desktop app a session's menu has "Move to project…" and a project's "Move the open session
+here…".
+
 ## Archiving sessions
 
 **Implemented:** a session can be archived, the way Claude's desktop app keeps its list tidy.
@@ -1468,6 +1552,8 @@ Merge conflicts and the `github.pr.review` hook event are described under
 [conflicts](#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9).
 Not yet: triage and workflow-failure responders, the other `github.*` hook events, webhooks, and
 labelled or all pull requests.
+
+Approval numbers count on across restarts of the daemon (the last one is kept in `last-approval-id` in the data folder), so a number never names two requests. Requests end with the daemon; an answer to one from an earlier run is refused and names the reason. The phone page only drops requests that no longer wait.
 
 **What a session's commands see of `gh`.** The daemon does not need a session's `gh`: it reads the
 login itself. Sessions' commands, MCP servers and hooks drop `GH_TOKEN`, `GITHUB_TOKEN` and
@@ -1612,7 +1698,7 @@ can comment, so nothing in it is trusted:
   each kind per wake.
 - **Capped turn.** The woken turn runs in the stricter of the session's mode and `ask`
   ([05](05-tools-and-isolation.md#permission-modes-implemented)): every edit, command and tool that
-  asks waits for the user, whatever allow rules, *Always this session* approvals, `accept_edits`,
+  asks waits for the user, whatever allow rules, session allowances, `accept_edits`,
   `full` access or `auto` say; `plan` stays `plan`. On top of the mode, **every call that is not a
   read asks, every time** (web, browser, MCP and extension tools, memory writes, `spawn_agent` and
   `start_session`, also through `call_tool`; the list is in
@@ -1691,7 +1777,7 @@ can comment, so nothing in it is trusted:
   send `text`. `comment = "auto"` posts without asking, **with a risk**: a reviewer with write
   access can ask the session to read a file (reads run in a capped turn) and put it in its
   summary, which is then posted on a public pull request. A reply that looks like a credential (a
-  GitHub, GitLab, Slack, OpenAI-style, Stripe, Google, Hugging Face or npm key, an AWS key, a
+  GitHub, GitLab, Slack, OpenAI-style, Stripe, Google, Hugging Face, npm or Imperium key, an AWS key, a
   JSON web token, a connection string with a password in it such as `scheme://user:pass@host`,
   or a PEM private key) is never posted unasked: it asks, with a warning, in either mode. The
   check is best-effort: anything else that is secret but does not look like one of these is not

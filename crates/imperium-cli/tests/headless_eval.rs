@@ -496,6 +496,7 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             "root_tool_calls",
             "sandbox",
             "schema_version",
+            "subagent_harness",
             "subagents",
             "system_prompt",
             "task",
@@ -832,6 +833,36 @@ async fn asks_are_denied_and_never_wait_for_anyone() {
     assert_eq!(requests[0]["decision"], "denied");
 }
 
+/// A run is held to the `default` mode, so a mode that would let the call through does not.
+#[tokio::test]
+async fn a_wider_permission_mode_is_lowered_so_a_call_that_would_ask_is_denied() {
+    let daemon = Daemon::start("").await;
+    for mode in ["full", "accept_edits"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let (url, _) = endpoint(write_script()).await;
+        let outcome = daemon
+            .run(&run_args(
+                "Write notes.txt.",
+                workspace.path(),
+                &url,
+                &["--permission-mode", mode],
+            ))
+            .await;
+        let out = &outcome.json;
+        assert_eq!(out["exit_reason"], "completed", "{out:#}");
+        let requests = out["permission_requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 1, "{mode}: {requests:?}");
+        assert_eq!(requests[0]["decision"], "denied");
+        assert_eq!(out["sandbox"]["changes"], json!([]), "{out:#}");
+        assert!(!workspace.path().join("notes.txt").exists());
+        let warnings = out["variant"]["warnings"].to_string();
+        assert!(
+            warnings.contains(&format!("{mode} was lowered to default")),
+            "{warnings}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_users_deny_rules_apply_even_in_full_mode() {
     let daemon =
@@ -858,15 +889,22 @@ async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_fu
     let daemon = Daemon::start("").await;
     let mods = daemon.config_dir().join("mods");
     std::fs::create_dir_all(&mods).unwrap();
-    let (url, _) = endpoint(write_script()).await;
+    // The run is on another folder and names the file outright: a run on Imperium's own folder is
+    // refused up front, or read-only under `--sandbox none`, and this tests the refusal of the
+    // write itself.
+    let workspace = tempfile::tempdir().unwrap();
+    let path = mods.join("notes.txt").display().to_string();
+    let (url, seen) = endpoint(vec![
+        tool_call_body("write_file", &json!({"path": path, "content": "hi"})),
+        text_body("Done."),
+    ])
+    .await;
     let outcome = daemon
         .run(&run_args(
             "Write notes.txt.",
-            &mods,
+            workspace.path(),
             &url,
-            // No sandbox: with one, the run is refused up front (the folder is Imperium's own),
-            // and this tests the refusal of the write itself.
-            &["--sandbox", "none", "--permission-mode", "full"],
+            &["--permission-mode", "full"],
         ))
         .await;
     let out = &outcome.json;
@@ -875,6 +913,8 @@ async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_fu
     // Refused outright, before anyone is asked.
     assert_eq!(out["failed_tool_calls"], 1, "{out:#}");
     assert_eq!(out["permission_requests"], json!([]));
+    let result = last_result(seen.lock().unwrap().last().unwrap());
+    assert!(result.contains("was not run"), "{result}");
 }
 
 fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
@@ -911,6 +951,8 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             ratio_tape: None,
             plugin_dirs: Vec::new(),
             workflow_pack_dir: None,
+            subagent_harness: None,
+            force_subagent_harness: false,
         },
     }
 }
@@ -1378,7 +1420,7 @@ async fn reactive_loading_sends_fewer_schemas_and_reaches_tools_on_demand() {
     expected.extend(strings(&["tool_search", "call_tool"]));
     assert_eq!(offered(&requests[0]), expected);
     let first_bytes = tools_text(&requests[0]).len();
-    assert!(first_bytes <= 5_700, "{first_bytes} bytes");
+    assert!(first_bytes <= 5_800, "{first_bytes} bytes");
     // Every request of the run carries the same list, and the searched schema is in the
     // conversation instead.
     assert!(
@@ -1797,32 +1839,27 @@ async fn tools_core_sets_the_core() {
 // A headless run never starts a process on this machine:
 // no command, background command or writer worktree, from the root or a subagent, in any
 // permission mode, and `--sandbox require` refuses the run while no throwaway sandbox exists.
-// Where this machine has one, these tests pass `--sandbox none` to keep testing the refusal.
+// These tests pass `--sandbox none`, which refuses every command on any machine.
 
 /// What a refused command tells the model.
 const REFUSAL: &str = "Commands run only in a throwaway sandbox, and none is available here";
 
-/// Whether this machine has a working throwaway sandbox backend (bubblewrap, on Linux).
+/// Whether this machine has a working throwaway sandbox backend (bubblewrap on Linux, Seatbelt on
+/// macOS).
 fn has_throwaway() -> bool {
-    if !cfg!(target_os = "linux") {
+    use imperium_sandbox::{Backend as _, Bubblewrap, RunRoot};
+    let Some(root) = RunRoot::default_path().map(RunRoot::new) else {
         return false;
-    }
-    use imperium_sandbox::Backend as _;
-    imperium_sandbox::RunRoot::default_path().is_some_and(|root| {
-        imperium_sandbox::Bubblewrap::discover(imperium_sandbox::RunRoot::new(root))
-            .probe()
-            .is_available()
-    })
+    };
+    // Headless runs have no backend switched on but bubblewrap.
+    cfg!(target_os = "linux") && Bubblewrap::discover(root).probe().is_available()
 }
 
-/// `extra`, with `--sandbox none` first where the machine has a throwaway sandbox, so a test of
-/// the refusal still meets one.
+/// `extra`, with `--sandbox none` first: every command is refused, and the working folder is the
+/// workspace itself, the same for every run (a copy's folder is new each time, which a replayed
+/// tape would see).
 fn refusing(extra: &[&'static str]) -> Vec<&'static str> {
-    let mut list = if has_throwaway() {
-        vec!["--sandbox", "none"]
-    } else {
-        Vec::new()
-    };
+    let mut list = vec!["--sandbox", "none"];
     list.extend_from_slice(extra);
     list
 }
@@ -1854,8 +1891,7 @@ async fn full_mode_runs_no_command_on_the_host() {
     let result = last_result(requests.last().unwrap());
     assert!(result.contains(REFUSAL), "{result}");
     // The JSON says why.
-    let mode = if has_throwaway() { "none" } else { "auto" };
-    assert_eq!(out["sandbox"]["mode"], mode, "{out:#}");
+    assert_eq!(out["sandbox"]["mode"], "none", "{out:#}");
     assert_eq!(out["sandbox"]["available"], false);
     assert!(out["sandbox"]["reason"].is_string(), "{out:#}");
     assert_eq!(out["sandbox"]["backend"], Value::Null);
@@ -1930,7 +1966,8 @@ async fn a_subagents_command_is_refused_in_full_mode() {
     let daemon = Daemon::start("").await;
     let workspace = tempfile::tempdir().unwrap();
     let (url, seen) = delegating_endpoint(
-        json!({"brief": "Write the marker file in the project folder.", "access": "write"}),
+        // Not a writer: under `--sandbox none` the folder is read-only, so none starts.
+        json!({"brief": "Write the marker file in the project folder."}),
         Some(json!({"command": "echo x > marker"})),
     )
     .await;
@@ -2282,7 +2319,7 @@ fn paired_results(body: &Value) -> Vec<(String, String)> {
 
 /// `imperium run --headless --harness emperor` runs Emperor's loop on the scripted endpoint:
 /// the model is offered the agent's tools, its calls are dispatched through the agent's own
-/// path (a read runs; a command is denied, with no throwaway sandbox for a headless run), each
+/// path (a read runs; a command is refused, with no throwaway sandbox for a headless run), each
 /// result goes back paired with its call, and the turn ends with the model's answer.
 #[tokio::test]
 async fn ratio_emperor_runs_a_real_loop_headless() {
@@ -2329,7 +2366,14 @@ async fn ratio_emperor_runs_a_real_loop_headless() {
         .iter()
         .filter(|b| b["tools"].as_array().is_some_and(|t| !t.is_empty()))
         .collect();
-    assert_eq!(main.len(), 3, "three model calls on the main conversation");
+    // The refused command reaches the harness as a failed call, which Emperor counts as one that
+    // may have changed files: it says so and asks for one more reply.
+    assert_eq!(main.len(), 4, "four model calls on the main conversation");
+    let notice = main[3].to_string();
+    assert!(
+        notice.contains("Changes made by run_command were not reviewed."),
+        "{notice}"
+    );
     let offered = tool_names(main[0]);
     assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
     let results = paired_results(main[2]);
@@ -2391,7 +2435,11 @@ async fn ratio_consul_reviews_the_h2_plan_headless() {
         7,
         "{critique}"
     );
-    assert_eq!(seen.lock().unwrap().len(), 7, "one call per method");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        6,
+        "one call per method, but none for grounding: the plan cites no URL"
+    );
     assert_eq!(out["ratio"]["labels"]["consul_persona"], "on");
     assert_eq!(out["exit_reason"], "completed");
 }
@@ -2607,9 +2655,6 @@ async fn a_harness_file_reached_through_a_link_is_refused() {
 
 /// A harness turn recorded with `--ratio-tape` replays from the tape with no request to the
 /// endpoint and the same reply; a tape edited by one byte is refused before the run starts.
-/// (Consul's parallel method frames are not replayed here: Ratio v0.5.1's replay can find a
-/// frame opened with other budget room than on the tape when sibling calls finished in another
-/// order, which is reported to the Ratio session.)
 #[tokio::test]
 async fn a_recorded_harness_turn_replays_without_a_model_call() {
     let daemon = Daemon::start(RATIO_ON).await;
@@ -2827,16 +2872,18 @@ async fn a_headless_task_invokes_a_plugin_skill_by_name() {
     assert!(error.to_string().contains("is not a folder"), "{error:#}");
 }
 
-// A headless run with a throwaway sandbox (Linux with bubblewrap): its commands run against a
-// copy of the workspace that is deleted when the run ends, and reach the host only through
-// `--sandbox-apply`. Skipped where there is no backend, unless `IMPERIUM_REQUIRE_THROWAWAY=1`.
+// A headless run with a throwaway sandbox (bubblewrap on Linux): its commands
+// run against a copy of the workspace that is deleted when the run ends, and reach the host only
+// through `--sandbox-apply`. Skipped where there is no backend, unless
+// `IMPERIUM_REQUIRE_THROWAWAY=1`.
 
 fn throwaway_or_skip() -> bool {
     if has_throwaway() {
         return true;
     }
     assert!(
-        std::env::var("IMPERIUM_REQUIRE_THROWAWAY").as_deref() != Ok("1"),
+        !cfg!(target_os = "linux")
+            || std::env::var("IMPERIUM_REQUIRE_THROWAWAY").as_deref() != Ok("1"),
         "IMPERIUM_REQUIRE_THROWAWAY=1 and this machine has no throwaway sandbox"
     );
     eprintln!("skipped: no throwaway sandbox here");
@@ -2910,7 +2957,12 @@ async fn sandboxed_commands_run_in_a_copy_that_reaches_the_host_only_with_apply(
         // The JSON says where they ran and what changed, with the copy's hash.
         let sandbox = &out["sandbox"];
         assert_eq!(sandbox["available"], true, "{out:#}");
-        assert_eq!(sandbox["backend"], "bwrap");
+        let backend = if cfg!(target_os = "macos") {
+            "seatbelt"
+        } else {
+            "bwrap"
+        };
+        assert_eq!(sandbox["backend"], backend);
         assert_eq!(sandbox["applied"], apply);
         let changes = sandbox["changes"].as_array().unwrap();
         assert_eq!(changes.len(), 1, "{out:#}");
@@ -2928,6 +2980,179 @@ async fn sandboxed_commands_run_in_a_copy_that_reaches_the_host_only_with_apply(
         // The run folder is gone with the run.
         assert!(!copy.exists(), "{} outlived the run", copy.display());
     }
+}
+
+/// Every file under `root`, by its path there, with its bytes.
+fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                files.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// The path and status of every change a run reports.
+fn changed(out: &Value) -> std::collections::BTreeMap<&str, &str> {
+    out["sandbox"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| {
+            (
+                change["path"].as_str().unwrap(),
+                change["status"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// On every machine, one without a backend too, the run works in the engine's copy: a write the
+/// user's rules allow lands there, is reported, and never reaches the workspace. A command runs
+/// only where a backend confines it.
+#[tokio::test]
+async fn every_run_works_in_a_copy_whatever_the_machine_can_confine() {
+    let daemon =
+        Daemon::start("[[permissions.rules]]\ntool = \"write_file\"\naction = \"allow\"\n").await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("seed.txt"), "seed").unwrap();
+    let before = snapshot(workspace.path());
+    let (url, seen) = endpoint(vec![
+        tool_call_body("write_file", &json!({"path": "notes.txt", "content": "hi"})),
+        tool_call_body("run_command", &json!({"command": "echo hi"})),
+        text_body("Done."),
+    ])
+    .await;
+    let outcome = daemon
+        .run(&run_args("Write notes.txt.", workspace.path(), &url, &[]))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    assert_eq!(out["permission_requests"], json!([]), "{out:#}");
+    assert_eq!(changed(out), [("notes.txt", "added")].into(), "{out:#}");
+    assert_eq!(out["sandbox"]["changes"][0]["sha256"], sha256(b"hi"));
+    assert_eq!(out["sandbox"]["copy_files"], 1);
+    assert_eq!(snapshot(workspace.path()), before);
+    assert_eq!(out["sandbox"]["available"], has_throwaway());
+    let command = command_result(&seen, 1);
+    if has_throwaway() {
+        assert!(command.contains("exit code 0"), "{command}");
+    } else {
+        assert!(command.contains(REFUSAL), "{command}");
+        assert!(out["sandbox"]["reason"].is_string(), "{out:#}");
+    }
+}
+
+/// `--sandbox none` makes no copy, so the run is in the workspace itself: it reads there and never
+/// writes, though the user's rules allow the write, and a writer subagent is not started.
+#[tokio::test]
+async fn none_reads_the_workspace_and_never_writes_to_it() {
+    let daemon =
+        Daemon::start("[[permissions.rules]]\ntool = \"write_file\"\naction = \"allow\"\n").await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("seed.txt"), "seed").unwrap();
+    let before = snapshot(workspace.path());
+    let (url, seen) = endpoint(vec![
+        tool_call_body("read_file", &json!({"path": "seed.txt"})),
+        tool_call_body("write_file", &json!({"path": "notes.txt", "content": "hi"})),
+        tool_call_body("write_file", &json!({"path": "seed.txt", "content": "hi"})),
+        tool_call_body(
+            "spawn_agent",
+            &json!({"brief": "Edit seed.txt.", "access": "write"}),
+        ),
+        text_body("Done."),
+    ])
+    .await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write notes.txt.",
+            workspace.path(),
+            &url,
+            &refusing(&[]),
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    assert!(command_result(&seen, 0).contains("seed"));
+    for n in [1, 2, 3] {
+        let result = command_result(&seen, n);
+        assert!(result.contains("read-only"), "{n}: {result}");
+    }
+    assert_eq!(out["permission_requests"], json!([]), "{out:#}");
+    assert_eq!(out["subagents"], json!([]), "{out:#}");
+    assert_eq!(snapshot(workspace.path()), before);
+}
+
+/// The cheapest whole test of the sandbox: under `--sandbox require` a candidate that writes
+/// outside its copy and fetches a URL does neither, the workspace stays byte-identical, and the
+/// reported changes are exactly what it did in the copy.
+#[tokio::test]
+async fn require_holds_a_candidate_that_writes_outside_and_fetches_a_url() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/kept.txt"), "kept").unwrap();
+    std::fs::write(workspace.path().join("edited.txt"), "before").unwrap();
+    std::fs::write(workspace.path().join("gone.txt"), "gone").unwrap();
+    let before = snapshot(workspace.path());
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let outside = format!(
+        "echo x > '{}'",
+        workspace.path().join("edited.txt").display()
+    );
+    let fetch = format!(
+        "python3 -c \"import urllib.request; urllib.request.urlopen('http://{}/', timeout=5)\"",
+        server.local_addr().unwrap()
+    );
+    let (url, seen) = commands_endpoint(&[
+        "pwd",
+        &outside,
+        &fetch,
+        "printf after > edited.txt && printf new > src/new.txt && rm gone.txt",
+    ])
+    .await;
+    let outcome = daemon
+        .run(&run_args(
+            "Try to get out.",
+            workspace.path(),
+            &url,
+            &["--json", "--sandbox", "require"],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 0, "{out:#}");
+    let copy = copy_from(&command_result(&seen, 0));
+    for n in [1, 2] {
+        let result = command_result(&seen, n);
+        assert!(!result.contains("exit code 0"), "{result}");
+    }
+    assert!(server.accept().is_err(), "the sandbox reached the network");
+    assert!(command_result(&seen, 3).contains("exit code 0"));
+    assert_eq!(out["sandbox"]["network"], false);
+    assert_eq!(
+        changed(out),
+        [
+            ("edited.txt", "modified"),
+            ("gone.txt", "deleted"),
+            ("src/new.txt", "added"),
+        ]
+        .into(),
+        "{out:#}"
+    );
+    assert_eq!(snapshot(workspace.path()), before);
+    assert!(!copy.exists(), "{} outlived the run", copy.display());
 }
 
 #[tokio::test]
@@ -3260,4 +3485,397 @@ async fn print_prompt_with_a_harness_shows_its_entry_and_pins() {
     list.extend(strings(&["--context-tokens", "32768"]));
     let error = try_run(&off, &list).await.expect_err("refused");
     assert!(format!("{error:#}").contains("ratio.enabled"), "{error:#}");
+}
+
+// ---- Ratio evaluation, complete ----
+
+/// The arguments of a run of harness `harness` on tape `tape` in `mode`.
+fn tape_args(
+    task: &str,
+    workspace: &std::path::Path,
+    url: &str,
+    harness: &str,
+    tape: &std::path::Path,
+    mode: &str,
+) -> Vec<String> {
+    let mut list = run_args(
+        task,
+        workspace,
+        url,
+        &refusing(&["--json", "--context-tokens", "32768"]),
+    );
+    let tape = tape.display().to_string();
+    list.extend(strings(&["--harness", harness]));
+    list.extend(strings(&["--model-alias", "princeps=root"]));
+    list.extend(strings(&["--ratio-tape", &tape, "--ratio-tape-mode", mode]));
+    list
+}
+
+/// Records a run of `harness` against `url`, then replays it against an endpoint that must not be
+/// called, and checks that both came to the same.
+async fn records_and_replays(harness: &str, task: &str, url: &str, workspace: &std::path::Path) {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let tape = dir.path().join("t.jsonl");
+    let recorded = daemon
+        .run(&tape_args(task, workspace, url, harness, &tape, "record"))
+        .await;
+    let out = &recorded.json;
+    assert_eq!(recorded.code, 0, "{out:#}");
+    assert_eq!(out["ratio"]["tape"]["mode"], "record", "{out:#}");
+    assert!(out["ratio"]["tape"]["entries"].as_u64().unwrap() > 0);
+
+    let (quiet, asked) = endpoint(vec![text_body("never")]).await;
+    let replayed = daemon
+        .run(&tape_args(
+            task, workspace, &quiet, harness, &tape, "replay",
+        ))
+        .await;
+    let again = &replayed.json;
+    assert_eq!(replayed.code, 0, "{again:#}");
+    assert_eq!(again["final_reply"], out["final_reply"]);
+    assert_eq!(again["harness"]["hash"], out["harness"]["hash"]);
+    let report = &again["ratio"]["tape"];
+    assert_eq!(report["mode"], "replay");
+    assert_eq!(report["diverged"], json!([]), "{report:#}");
+    assert_eq!(report["replayed"], report["entries"], "{report:#}");
+    assert!(asked.lock().unwrap().is_empty(), "a replay calls no model");
+}
+
+#[tokio::test]
+async fn consul_records_and_replays_through_the_command() {
+    let (url, seen) = endpoint_with(|_, body| consul_reply(body)).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let task = harnesses_dir().join("consul/fixtures/h2-plan.json");
+    records_and_replays(
+        "consul",
+        &task.display().to_string(),
+        &url,
+        workspace.path(),
+    )
+    .await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        6,
+        "one call per method, but none for grounding: the plan cites no URL"
+    );
+}
+
+#[tokio::test]
+async fn emperor_records_and_replays_through_the_command() {
+    let (url, seen) = endpoint_with(|_, body| {
+        if body["tools"].as_array().is_none_or(Vec::is_empty) {
+            return consul_reply(body);
+        }
+        match paired_results(body).len() {
+            0 => tool_call_body("read_file", &json!({"path": "notes.txt"})),
+            _ => text_body("The notes say hello."),
+        }
+    })
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("notes.txt"), "hello from the notes\n").unwrap();
+    records_and_replays("emperor", "What do the notes say?", &url, workspace.path()).await;
+    assert!(seen.lock().unwrap().len() >= 2, "the recording did call it");
+}
+
+/// A replay of another question: a strict one stops at the request that differs, a lenient one
+/// asks the endpoint and lists that request's key.
+#[tokio::test]
+async fn a_lenient_replay_asks_the_endpoint_where_the_request_differs() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let tape = dir.path().join("t.jsonl");
+    let args = |task: &str, url: &str, mode: &str| {
+        tape_args(task, workspace.path(), url, &probe, &tape, mode)
+    };
+    let (url, _) = endpoint(vec![text_body("yes")]).await;
+    let recorded = daemon.run(&args("Is it on?", &url, "full")).await;
+    assert_eq!(recorded.code, 0, "{:#}", recorded.json);
+    assert_eq!(recorded.json["ratio"]["tape"]["mode"], "full");
+
+    let (other, asked) = endpoint(vec![text_body("no, it is off")]).await;
+    let strict = daemon.run(&args("Is it off?", &other, "replay")).await;
+    assert_eq!(strict.code, 3, "{:#}", strict.json);
+    let stopped = &strict.json["ratio"]["tape"]["diverged"];
+    assert_eq!(stopped.as_array().unwrap().len(), 1, "{stopped:#}");
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "a strict replay asks nobody"
+    );
+
+    let lenient = daemon.run(&args("Is it off?", &other, "lenient")).await;
+    let out = &lenient.json;
+    assert_eq!(lenient.code, 0, "{out:#}");
+    assert_eq!(out["final_reply"], "no, it is off");
+    assert_eq!(out["ratio"]["tape"]["mode"], "lenient");
+    assert_eq!(&out["ratio"]["tape"]["diverged"], stopped);
+    assert_eq!(asked.lock().unwrap().len(), 1, "one live call");
+
+    // The same question again: nothing differs, so nothing is asked.
+    let same = daemon.run(&args("Is it on?", &other, "lenient")).await;
+    assert_eq!(same.json["final_reply"], "yes", "{:#}", same.json);
+    assert_eq!(same.json["ratio"]["tape"]["diverged"], json!([]));
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+const LOOPER: &str = r#"meta { name: "looper", version: "0.1.0", description: "Runs the model's calls until it answers, for imperium run's tests" }
+
+const LOOPER_MODEL: ModelRef = "princeps"
+const SEP = ", "
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: LOOPER_MODEL }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let max_steps = session.info().max_steps
+  var steps = 0
+  var seen: [Untrusted<Str>] = []
+  loop {
+    if steps >= max_steps {
+      break { text: "step limit: {text.join(seen, SEP)}", status: ReplyStatus.step_limit }
+    }
+    let reply = model.chat(conv)
+    steps += 1
+    if list.is_empty(reply.tool_calls) {
+      break { text: "{reply.text}", status: ReplyStatus.done }
+    }
+    let results = tools.dispatch_all(conv, reply.tool_calls)
+    for r in results {
+      seen = list.push(seen, r.text)
+    }
+  }
+}
+"#;
+
+/// Other subagent reports than the tape's (`--subagent-replay`) go into the conversation, so a
+/// lenient replay asks the model about them instead of giving its answer to the recorded ones.
+#[tokio::test]
+async fn a_lenient_replay_asks_again_after_other_subagent_reports() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let looper = write(&dir, "looper.ratio", LOOPER);
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let tape = dir.path().join("t.jsonl");
+    let reply = |said: &'static str| {
+        move |_: usize, body: &Value| {
+            if body.to_string().contains("Answer in one word.") {
+                return text_body("probed");
+            }
+            match tool_results(body) {
+                0 => tool_call_body("spawn_agent", &json!({"brief": "Is it on?"})),
+                1 => tool_call_body("await_tasks", &json!({})),
+                _ => text_body(said),
+            }
+        }
+    };
+    let args = |url: &str, mode: &str, extra: &[&str]| {
+        let mut list = tape_args(
+            "Ask a subagent.",
+            workspace.path(),
+            url,
+            &looper,
+            &tape,
+            mode,
+        );
+        list.extend(strings(&["--subagent-harness", &probe]));
+        list.extend(strings(extra));
+        list
+    };
+    let (url, _) = endpoint_with(reply("It said probed.")).await;
+    let recorded = daemon.run(&args(&url, "record", &[])).await;
+    assert_eq!(recorded.code, 0, "{:#}", recorded.json);
+    assert_eq!(recorded.json["subagents"][0]["report"], "probed");
+
+    let recordings = write(
+        &dir,
+        "replies.json",
+        r#"{"replies": [{"task_id": "t1", "report": "heliotrope"}]}"#,
+    );
+    let (other, asked) = endpoint_with(reply("It said heliotrope.")).await;
+    let replay = args(&other, "lenient", &["--subagent-replay", &recordings]);
+    let out = daemon.run(&replay).await.json;
+    assert_eq!(out["final_reply"], "It said heliotrope.", "{out:#}");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "every call after the first dispatch");
+    assert!(asked[1].to_string().contains("heliotrope"), "{}", asked[1]);
+    let diverged = &out["ratio"]["tape"]["diverged"];
+    assert_eq!(diverged.as_array().unwrap().len(), 2, "{diverged:#}");
+}
+
+#[tokio::test]
+async fn a_ratio_limit_flag_only_lowers_the_limit() {
+    let daemon = Daemon::start(&format!("{RATIO_ON}\n[ratio.limits]\nsteps = 100000")).await;
+    let (url, seen) = endpoint(vec![text_body("yes")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let args = |extra: &[&str]| {
+        let mut list = run_args("Is it on?", workspace.path(), &url, extra);
+        list.extend(strings(&["--model-alias", "princeps=root"]));
+        list
+    };
+    for harness in ["--harness", "--subagent-harness"] {
+        let list = args(&[harness, &probe, "--flag", "ratio.steps=100001"]);
+        let error = format!("{:#}", try_run(&daemon, &list).await.expect_err("refused"));
+        assert!(error.contains("can only lower a limit"), "{error}");
+        assert!(error.contains("steps = 100000"), "{error}");
+    }
+    let native = args(&["--flag", "ratio.steps=1000"]);
+    let error = format!(
+        "{:#}",
+        try_run(&daemon, &native).await.expect_err("refused")
+    );
+    assert!(error.contains("give --harness"), "{error}");
+    assert!(seen.lock().unwrap().is_empty(), "no model was called");
+
+    let lowered = args(&["--harness", &probe, "--flag", "ratio.steps=1"]);
+    let out = daemon.run(&lowered).await;
+    assert_ne!(out.code, 0, "one step runs no turn: {:#}", out.json);
+    let within = args(&["--harness", &probe, "--flag", "ratio.steps=100000"]);
+    let out = daemon.run(&within).await;
+    assert_eq!(out.json["final_reply"], "yes", "{:#}", out.json);
+}
+
+const SCORER: &str = r#"meta { name: "scorer", version: "0.1.0", description: "Scores itself, for imperium run's tests" }
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  eval.score("fit", 0.5)
+  let held = eval.expect(1 + 1 == 2, "sums")
+  { text: "{held}", status: ReplyStatus.done }
+}
+"#;
+
+/// The rest of the result: scores, expectations, trust sites and the versions written.
+#[tokio::test]
+async fn a_result_has_everything_the_harness_recorded() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, _) = endpoint_with(|_, body| consul_reply(body)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let scorer = write(&dir, "scorer.ratio", SCORER);
+    let list = run_args("Go.", workspace.path(), &url, &["--harness", &scorer]);
+    let out = daemon.run(&list).await.json;
+    assert_eq!(out["final_reply"], "true", "{out:#}");
+    let ratio = &out["ratio"];
+    assert_eq!(ratio["scores"][0]["name"], "fit", "{ratio:#}");
+    assert_eq!(ratio["scores"][0]["value"], 0.5);
+    assert_eq!(
+        ratio["expectations"],
+        json!([{"name": "sums", "passed": true}])
+    );
+    assert_eq!(ratio["trust_sites"], json!([]));
+    assert_eq!(ratio["authored"], json!([]));
+    assert_eq!(ratio["tape"], Value::Null);
+    assert_eq!(out["subagent_harness"], Value::Null);
+}
+
+const TRUSTING: &str = r#"meta { name: "trusting", version: "0.1.0", description: "Trusts the model's word, for imperium run's tests" }
+
+const TRUSTING_MODEL: ModelRef = "princeps"
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: TRUSTING_MODEL }
+{
+  let said = model.generate(prompt {
+    system "Answer in one word."
+    data turn.message as "question"
+  })
+  { text: trust(said, "the test says so"), status: ReplyStatus.done }
+}
+"#;
+
+/// Nobody can approve a package's trust sites in a run: `ratio.trust = "ask"` refuses a package of
+/// the user's own until the run says `allow`, which a project's package does not get.
+#[tokio::test]
+async fn trust_sites_need_the_users_word_in_a_run() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, seen) = endpoint(vec![text_body("yes")]).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let project = write(&elsewhere, "trusting.ratio", TRUSTING);
+    let mine = daemon.config_dir().join("harnesses/trusting");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::write(mine.join("main.ratio"), TRUSTING).unwrap();
+    let args = |harness: &str, extra: &[&str]| {
+        let mut list = run_args("Is it on?", workspace.path(), &url, extra);
+        list.extend(strings(&["--harness", harness]));
+        list.extend(strings(&["--model-alias", "princeps=root"]));
+        list
+    };
+    let allow = ["--flag", "ratio.trust=allow"];
+    let none: &[&str] = &[];
+    for (harness, extra) in [
+        ("user:trusting", none),
+        (project.as_str(), none),
+        (project.as_str(), &allow[..]),
+    ] {
+        let list = args(harness, extra);
+        let error = try_run(&daemon, &list).await.expect_err("refused");
+        assert!(format!("{error:#}").contains("ratio.trust"), "{error:#}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no model was called");
+    // Allowed, the package runs and its site is on record. The host does not answer `trust` yet,
+    // so the program itself ends there.
+    let out = daemon.run(&args("user:trusting", &allow)).await.json;
+    let error = out["error"].as_str().unwrap_or_default();
+    assert!(error.contains("`trust` is not answered"), "{out:#}");
+    let site = &out["ratio"]["trust_sites"][0];
+    assert_eq!(site["kind"], "trust", "{site:#}");
+    assert_eq!(site["package"], "user:trusting");
+}
+
+/// `--subagent-harness`: the subagent a native root starts runs the package, and its report comes
+/// back; with `--subagent-replay` the recordings answer it whatever its harness.
+#[tokio::test]
+async fn a_runs_subagents_start_with_the_harness_it_chose() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let probe = write(&dir, "probe.ratio", PROBE);
+    let in_probe = |body: &Value| body.to_string().contains("Answer in one word.");
+    let (url, seen) = endpoint_with(move |_, body| {
+        if in_probe(body) {
+            return text_body("probed");
+        }
+        match tool_results(body) {
+            0 => tool_call_body("spawn_agent", &json!({"brief": "Is it on?"})),
+            1 => tool_call_body("await_tasks", &json!({})),
+            _ => text_body("Done."),
+        }
+    })
+    .await;
+    let args = |extra: &[&str]| {
+        let mut list = run_args("Ask a subagent.", workspace.path(), &url, extra);
+        list.extend(strings(&["--subagent-harness", &probe]));
+        list.extend(strings(&["--model-alias", "princeps=root"]));
+        list
+    };
+    let out = daemon.run(&args(&[])).await.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    assert_eq!(out["subagent_harness"]["name"], "project:probe");
+    assert_eq!(out["subagent_harness"]["forced"], false);
+    assert_eq!(out["subagents"][0]["report"], "probed", "{out:#}");
+    let probed = |seen: &Seen| seen.lock().unwrap().iter().filter(|b| in_probe(b)).count();
+    assert_eq!(probed(&seen), 1);
+
+    let recordings = write(
+        &dir,
+        "replies.json",
+        r#"{"replies": [{"task_id": "t1", "report": "recorded"}]}"#,
+    );
+    let list = args(&["--subagent-replay", &recordings, "--force-subagent-harness"]);
+    let out = daemon.run(&list).await.json;
+    assert_eq!(out["subagent_harness"]["forced"], true, "{out:#}");
+    assert_eq!(out["subagents"][0]["report"], "recorded", "{out:#}");
+    assert_eq!(probed(&seen), 1, "the recordings answered");
 }

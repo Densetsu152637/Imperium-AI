@@ -65,6 +65,14 @@ impl RatioLoopWatch {
         lock(&self.state).stopped.clone()
     }
 
+    /// Ends the turn, as the user's bare No does: `why` is the turn's failure message.
+    pub(crate) fn stop(&self, why: &str) {
+        lock(&self.state)
+            .stopped
+            .get_or_insert_with(|| why.to_owned());
+        self.cancel.cancel();
+    }
+
     /// Ends the round the calls recorded since the last one made, and returns the notice for
     /// the model when it was a first detection.
     fn end_round(&self) -> Option<String> {
@@ -90,6 +98,12 @@ impl crate::ratio::SafePoints for RatioLoopWatch {
 
     fn notices(&self) -> Vec<String> {
         self.end_round().into_iter().collect()
+    }
+
+    fn refused(&self, tool: &str) {
+        let mut state = lock(&self.state);
+        state.guard.record_unlisted(tool);
+        state.pending = true;
     }
 }
 

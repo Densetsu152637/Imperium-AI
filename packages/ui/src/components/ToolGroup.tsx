@@ -12,6 +12,7 @@ export function ToolGroup({ calls }: { calls: ToolEntry[] }) {
   // The rows render only while open, so a long run of calls stays one line.
   const [open, setOpen] = useState(false);
   const { ok, current } = toolRunState(calls);
+  const failures = calls.filter((call) => call.ok === false).length;
   return (
     <details className="tool tool-group" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
@@ -19,6 +20,7 @@ export function ToolGroup({ calls }: { calls: ToolEntry[] }) {
           <ToolState ok={ok} />
         </span>
         <span className="tool-summary">{describeToolRun(calls)}</span>
+        {failures > 0 && <span className="tool-failure">{failures} failed</span>}
         {current && <span className="tool-current">{current.summary || current.tool}</span>}
       </summary>
       {open && (

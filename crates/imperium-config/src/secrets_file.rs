@@ -393,6 +393,10 @@ impl FileSecrets {
 impl crate::secrets::Sealed for FileSecrets {}
 
 impl SecretStore for FileSecrets {
+    fn stored_names(&self) -> Result<Option<Vec<SecretName>>, SecretError> {
+        self.names().map(Some)
+    }
+
     fn load_raw(&self, name: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
         Ok(self.read()?.get(name.as_str()).cloned())
     }

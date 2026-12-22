@@ -31,8 +31,10 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use imperium_api::glob::{exact, wide};
 use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 
+pub use crate::floor::Secrecy;
 use crate::migrate::{Scope, convert_rules};
 use crate::read_only;
 use crate::rules::{
@@ -288,6 +290,8 @@ pub struct Permissions {
     mirror: Option<Arc<Mirror>>,
     /// What a subagent's `git push` does (`permissions.subagent_push`), for the session.
     subagent_push: SubagentPush,
+    /// The paths the user calls secret, while `ratio.secrets.enabled`.
+    secrecy: Option<Arc<Secrecy>>,
 }
 
 impl PartialEq for Permissions {
@@ -302,6 +306,7 @@ impl PartialEq for Permissions {
             && self.folders == other.folders
             && self.mirror == other.mirror
             && self.subagent_push == other.subagent_push
+            && self.secrecy == other.secrecy
     }
 }
 
@@ -383,6 +388,20 @@ impl Permissions {
             subagent_push,
             ..self
         }
+    }
+
+    /// The same rules with the user's secret paths in force (`ratio.secrets.enabled`): a command
+    /// that names one asks every time, and is refused in an unattended session.
+    pub fn with_secrecy(self, secrecy: Secrecy) -> Self {
+        Permissions {
+            secrecy: Some(Arc::new(secrecy)),
+            ..self
+        }
+    }
+
+    /// The user's secret paths; `None` while secrecy labels are off.
+    pub fn secrecy(&self) -> Option<&Arc<Secrecy>> {
+        self.secrecy.as_ref()
     }
 
     /// Who makes a call, for [`Self::judge`]: the root agent, or a subagent held to this
@@ -968,7 +987,23 @@ impl Permissions {
                 floored: true,
             };
         }
-        let mut floored = floor_override.unwrap_or_else(|| safety_floor(kind, target));
+        // A command that names a path the user calls secret could read it and send it on: it is
+        // floored, so no rule, allowance or mode lifts the question.
+        let mut secret = false;
+        if let (CallKind::Execute, Target::Command(line), Some(secrecy)) =
+            (kind, target, &self.secrecy)
+            && crate::floor::names_secret_path(line, secrecy)
+        {
+            if !secrecy.attended() {
+                return Judgement {
+                    decision: Decision::Refuse(Refusal::SecretPath),
+                    rule,
+                    floored: true,
+                };
+            }
+            secret = true;
+        }
+        let mut floored = secret || floor_override.unwrap_or_else(|| safety_floor(kind, target));
         if let (CallKind::Execute, Target::Command(line), true) = (kind, target, caller.subagent) {
             let git = crate::git_rules::scan(line);
             if git.push && caller.subagent_push == SubagentPush::Deny {
@@ -1013,6 +1048,47 @@ impl Permissions {
             rule,
             floored,
         }
+    }
+
+    /// The rules "don't ask again" would save for a call that asks. A command line gets one per
+    /// command in it that would still ask on its own ([`suggest`]), at most
+    /// [`MAX_SUGGESTED_RULES`]; a command that gets no rule (its program is not in
+    /// [`SUGGESTED_PROGRAMS`]) is left out, so a line holding one keeps asking. Nothing is
+    /// suggested for a line that could not be read, substitutes commands or redirects to a file.
+    /// Any other call gets the one rule [`suggest`] makes.
+    pub fn suggest_rules(&self, tool: &str, target: &Target) -> Vec<PermissionRule> {
+        let Target::Command(line) = target else {
+            return suggest(tool, target).into_iter().collect();
+        };
+        if risky(line) {
+            return Vec::new();
+        }
+        // One command is suggested for as it is written, however it is quoted.
+        if split_command(line).len() == 1 {
+            return suggest(tool, target).into_iter().collect();
+        }
+        let read = analyse(line, Dialect::Posix);
+        if !read.parseable || !read.redirects.is_empty() {
+            return Vec::new();
+        }
+        let asks = |command: &Target| {
+            self.judge(Caller::ROOT, tool, command, CallKind::Execute, None)
+                .decision
+                != Decision::Run
+        };
+        let mut rules: Vec<PermissionRule> = Vec::new();
+        for part in read.parts.iter().filter(|part| !part.embedded) {
+            let command = Target::Command(part.text.clone());
+            if let Some(rule) = suggest(tool, &command)
+                && !part.dynamic
+                && !rules.contains(&rule)
+                && asks(&command)
+            {
+                rules.push(rule);
+            }
+        }
+        rules.truncate(MAX_SUGGESTED_RULES);
+        rules
     }
 
     /// Whether a capped turn is running, or the session is capped for its whole life.
@@ -1102,6 +1178,9 @@ pub enum Refusal {
     /// A subagent's command would `git push` ([`Caller`]): refused in every mode, whatever a
     /// rule says, unless the user set `permissions.subagent_push` to `ask`.
     SubagentPush,
+    /// A command names a path of `ratio.secret_paths` in an unattended session, where nobody can
+    /// be asked ([`Permissions::with_secrecy`]).
+    SecretPath,
 }
 
 /// Who makes a call: the root agent, or a subagent, which the floor holds to one rule more. Only
@@ -1642,8 +1721,8 @@ pub fn safety_floor(kind: CallKind, target: &Target) -> bool {
                 || project_extension_file(absolute)
                 || in_protected_dir(absolute)
                 || FLOOR_PATHS.iter().any(|pattern| {
-                    path_matches(pattern, absolute, None)
-                        || (fold && path_matches(pattern, &absolute.to_lowercase(), None))
+                    path_matches(pattern, absolute, None, true)
+                        || (fold && path_matches(pattern, &absolute.to_lowercase(), None, true))
                 })
         }
         _ => false,
@@ -1704,7 +1783,7 @@ fn patternless(rule: &PermissionRule) -> bool {
 
 fn tool_matches(rule: &PermissionRule, tool: &str) -> bool {
     let wanted = rule.tool.trim();
-    wanted == "*" || glob(wanted, tool, false)
+    wanted == "*" || action_glob(rule.action)(wanted, tool, false)
 }
 
 fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
@@ -1718,7 +1797,7 @@ fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
         Target::Path { absolute, relative } => {
             aliases::rule_path_matches(rule, absolute, relative.as_deref())
         }
-        Target::Command(line) => prefix_matches(&rule.pattern, &command_words(line)),
+        Target::Command(line) => prefix_matches(rule, &command_words(line)),
         Target::Other => false,
     }
 }
@@ -1754,7 +1833,7 @@ fn evaluate_command(
             if risky && rule.action == RuleAction::Allow {
                 return false;
             }
-            prefix_matches(&rule.pattern, &words)
+            prefix_matches(rule, &words)
         }));
     }
     if decisions.contains(&Some(RuleAction::Deny)) {
@@ -1869,10 +1948,11 @@ fn program_name(word: &str) -> String {
     }
 }
 
-/// Whether `pattern`'s words start `words`. A pattern word may use `*` and `?`; a final `*`
-/// word matches the rest of the line, including nothing.
-fn prefix_matches(pattern: &str, words: &[String]) -> bool {
-    let wanted = command_words(pattern);
+/// Whether the words of `rule`'s pattern start `words`. A pattern word may use `*` and `?`; a
+/// final `*` word matches the rest of the line, including nothing. A deny or ask rule's words
+/// match widely, an allow rule's exactly.
+fn prefix_matches(rule: &PermissionRule, words: &[String]) -> bool {
+    let wanted = command_words(&rule.pattern);
     let wanted = match wanted.split_last() {
         Some((last, rest)) if last == "*" => rest,
         _ => wanted.as_slice(),
@@ -1880,10 +1960,11 @@ fn prefix_matches(pattern: &str, words: &[String]) -> bool {
     if wanted.len() > words.len() {
         return false;
     }
+    let matches = action_glob(rule.action);
     wanted
         .iter()
         .zip(words)
-        .all(|(want, word)| glob(want, word, false))
+        .all(|(want, word)| matches(want, word, false))
 }
 
 /// The home folder, for `~` in grants and patterns: `HOME`, else `USERPROFILE`, as text; a value
@@ -1919,17 +2000,17 @@ fn is_absolute_pattern(pattern: &str) -> bool {
 /// at any depth (`.env`, `*.pem`); an absolute pattern (or one starting with `~`) matches the
 /// absolute path; any other pattern matches the path relative to the working directory. `*` and
 /// `?` stay within one path segment, `**` crosses segments, and `dir/**` also matches `dir`.
-/// Matching ignores case on Windows. The pattern is compared as written; a rule's pattern goes
-/// through [`aliases::rule_path_matches`], which also compares its resolved spelling.
-fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
+/// `blocks` says whether the pattern blocks (matches widely) or permits (matches exactly), see
+/// [`rule_glob`]. The pattern is compared as written; a rule's pattern goes through
+/// [`aliases::rule_path_matches`], which also compares its resolved spelling.
+fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>, blocks: bool) -> bool {
     let pattern = expand_home(pattern).replace('\\', "/");
     let pattern = pattern.trim().trim_start_matches("./");
-    let fold = cfg!(windows);
     let try_match = |text: &str| {
-        glob(pattern, text, fold)
+        rule_glob(pattern, text, blocks)
             || pattern
                 .strip_suffix("/**")
-                .is_some_and(|dir| glob(dir, text, fold))
+                .is_some_and(|dir| rule_glob(dir, text, blocks))
     };
     if !pattern.contains('/') {
         let name = absolute.rsplit('/').next().unwrap_or(absolute);
@@ -1941,85 +2022,68 @@ fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
     relative.is_some_and(try_match)
 }
 
-/// Glob matching: `**` matches anything, `*` anything but `/`, `?` one character but `/`.
-pub fn glob(pattern: &str, text: &str, fold: bool) -> bool {
-    let normalize = |s: &str| -> Vec<char> {
-        if fold {
-            s.chars().flat_map(char::to_lowercase).collect()
-        } else {
-            s.chars().collect()
-        }
-    };
-    let pattern = normalize(pattern);
-    let text = normalize(text);
-    // matches[i][j]: pattern[i..] matches text[j..].
-    let (p, t) = (pattern.len(), text.len());
-    let mut matches = vec![vec![false; t + 1]; p + 1];
-    matches[p][t] = true;
-    for i in (0..p).rev() {
-        let double = pattern[i] == '*' && pattern.get(i + 1) == Some(&'*');
-        for j in (0..=t).rev() {
-            matches[i][j] = match pattern[i] {
-                '*' if double => {
-                    // `**` (and a following `/`, so `a/**/b` matches `a/b`) matches any run.
-                    let next = if pattern.get(i + 2) == Some(&'/') {
-                        i + 3
-                    } else {
-                        i + 2
-                    };
-                    matches[i + 2][j]
-                        || (next != i + 2 && matches[next][j])
-                        || (j < t && matches[i][j + 1])
-                }
-                '*' => {
-                    // The second star of a `**` is handled by the first.
-                    if i > 0 && pattern[i - 1] == '*' {
-                        matches[i + 1][j]
-                    } else {
-                        matches[i + 1][j] || (j < t && text[j] != '/' && matches[i][j + 1])
-                    }
-                }
-                '?' => j < t && text[j] != '/' && matches[i + 1][j + 1],
-                c => j < t && text[j] == c && matches[i + 1][j + 1],
-            };
-        }
+/// How the tool names and command words of a rule with `action` match: exactly in one that
+/// permits, widely in one that blocks. See [`imperium_api::glob`].
+pub(crate) fn action_glob(action: RuleAction) -> fn(&str, &str, bool) -> bool {
+    if action == RuleAction::Allow {
+        exact
+    } else {
+        wide
     }
-    matches[0][0]
 }
+
+/// One comparison of a path rule. A rule that blocks (deny, ask) matches widely and ignores case
+/// on Windows and macOS, whose disks usually do; one that permits (allow) matches exactly and
+/// ignores case on Windows only. See [`imperium_api::glob`].
+pub(crate) fn rule_glob(pattern: &str, text: &str, blocks: bool) -> bool {
+    if blocks {
+        wide(pattern, text, cfg!(any(windows, target_os = "macos")))
+    } else {
+        exact(pattern, text, cfg!(windows))
+    }
+}
+
+/// Most rules one approval may save (Claude Code's limit).
+pub const MAX_SUGGESTED_RULES: usize = 5;
+
+/// How the browser's tools are named: which sites they may use unasked is decided by the browser's
+/// own site grants, so no rule and no session allowance is offered for them.
+const BROWSER_TOOLS: &str = "browser_";
 
 /// The rule "always allow" would add for a call: the program and its subcommand for a simple
 /// command line (none for a line with several commands, substitution, or redirection), the
-/// file's folder for a file tool, and the whole tool otherwise. No rule is offered for a
-/// command whose rule would run any code: an interpreter, a shell, a runner such as `npx` or
-/// `cargo run`, or a wrapper such as `env` or `sudo` that runs whatever follows it
-/// ([`over_broad_command`]).
+/// file's folder for a file tool, and the whole tool otherwise. A command gets a rule only when
+/// its program and subcommand are in [`SUGGESTED_PROGRAMS`]: any other may be an interpreter, a
+/// wrapper or a runner, whose rule would allow any code. None is offered either for a browser
+/// tool, nor for `web_fetch`: the call does not carry its host here, and a rule for the whole
+/// tool would allow every one.
 pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
+    if tool.starts_with(BROWSER_TOOLS) || canonical_tool(tool) == Some(Canonical::WebFetch) {
+        return None;
+    }
     let pattern = match target {
         Target::Command(line) => {
             if risky(line) || split_command(line).len() != 1 {
                 return None;
             }
-            // A program word that hides its name (`$SHELL`, `py''thon`) gets no rule, nor one
-            // that would run any code.
-            let raw = raw_program(line)?;
-            if obfuscated(raw, false) || over_broad_command(line).is_some() {
+            // A program word that hides its name (`$SHELL`, `py''thon`) gets no rule.
+            if obfuscated(raw_program(line)?, false) {
                 return None;
             }
             let words = command_words(line);
             let first = words.first()?;
+            let second = words.get(1).map(String::as_str);
+            let (_, subcommands) = SUGGESTED_PROGRAMS.iter().find(|(name, _)| name == first)?;
             let mut pattern = first.clone();
-            if let Some(second) = words.get(1)
-                && second.len() <= 30
-                && second
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
-                && !second.starts_with('-')
-            {
+            if subcommands.is_empty() {
+                if let Some(second) = second.filter(|word| is_plain_word(word)) {
+                    pattern.push(' ');
+                    pattern.push_str(second);
+                }
+            } else {
+                let subcommand = second.filter(|word| subcommands.contains(word))?;
                 pattern.push(' ');
-                pattern.push_str(second);
-            }
-            if over_broad_command(&pattern).is_some() {
-                return None;
+                pattern.push_str(subcommand);
             }
             pattern
         }
@@ -2039,10 +2103,83 @@ pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
     })
 }
 
+/// Whether an argument reads as a plain word (not an option, a path or a file name), so that a
+/// suggested rule may name it.
+fn is_plain_word(word: &str) -> bool {
+    word.len() <= 30
+        && !word.starts_with('-')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+}
+
+/// The programs a rule is suggested for, each with the subcommands it is suggested for (none
+/// listed: the program takes no subcommand). This is an allow list on purpose: a program missing
+/// from it only keeps asking, while one missing from a deny list would be offered a rule that
+/// runs anything.
+///
+/// The build, test and install subcommands run the project's own code, which is what approving
+/// them means. Before adding an entry, check that no argument after it runs a command the user
+/// did not see: that rules out `git fetch --upload-pack`, `git grep -O`, `go vet -vettool`,
+/// `sort --compress-program`, `rg --pre`, `find -exec` and `yarn run <any program>`. The list
+/// does not limit the rules a user writes; [`over_broad_command`] does.
+const SUGGESTED_PROGRAMS: &[(&str, &[&str])] = &[
+    ("ls", &[]),
+    ("cat", &[]),
+    ("grep", &[]),
+    ("echo", &[]),
+    ("pwd", &[]),
+    ("head", &[]),
+    ("tail", &[]),
+    ("wc", &[]),
+    ("git", &["status", "add", "log", "diff", "commit", "show"]),
+    ("cargo", &["test", "build", "check", "clippy", "fmt"]),
+    ("npm", &["run", "test", "install", "ci"]),
+    ("pnpm", &["run", "test", "install"]),
+    ("yarn", &["test", "install"]),
+    ("pip", &["install"]),
+    ("pip3", &["install"]),
+    ("uv", &["pip"]),
+    ("poetry", &["install"]),
+    ("bundle", &["install"]),
+    ("docker", &["ps", "images", "logs"]),
+];
+
 /// Programs that run whatever command follows them, so a rule naming one allows every command.
 const WRAPPERS: &[&str] = &[
-    "env", "sudo", "doas", "nohup", "timeout", "nice", "ionice", "xargs", "time", "command",
-    "exec", "stdbuf", "setsid", "runas", "watch", "wsl",
+    "env",
+    "sudo",
+    "doas",
+    "nohup",
+    "timeout",
+    "nice",
+    "ionice",
+    "xargs",
+    "time",
+    "command",
+    "exec",
+    "stdbuf",
+    "setsid",
+    "runas",
+    "watch",
+    "wsl",
+    // Shell built-ins that run a file, a string or the command after them.
+    "source",
+    ".",
+    "eval",
+    "builtin",
+    "noglob",
+    "coproc",
+    "parallel",
+    // What the Windows shells start programs with.
+    "start",
+    "call",
+    "forfiles",
+    "rundll32",
+    "schtasks",
+    "start-process",
+    "invoke-expression",
+    "iex",
 ];
 
 /// Interpreters and shells: a rule naming one allows any code they are given.
@@ -2067,6 +2204,11 @@ const INTERPRETERS: &[&str] = &[
     "fish",
     "dash",
     "ksh",
+    "ash",
+    "mksh",
+    "csh",
+    "tcsh",
+    "busybox",
     "pwsh",
     "powershell",
     "cmd",
@@ -2102,6 +2244,17 @@ const RUNNERS: &[(&str, &[&str])] = &[
     ("pnpm", &["dlx", "exec"]),
     ("yarn", &["dlx", "exec"]),
     ("bun", &["x"]),
+    ("poetry", &["run"]),
+    ("pipenv", &["run"]),
+    ("pdm", &["run"]),
+    ("hatch", &["run", "env"]),
+    ("rye", &["run"]),
+    ("pixi", &["run", "exec"]),
+    ("conda", &["run"]),
+    ("mamba", &["run"]),
+    ("micromamba", &["run"]),
+    ("bundle", &["exec"]),
+    ("nix", &["run", "shell", "develop"]),
 ];
 
 /// Whether `name` (a program's name, as [`command_words`] gives it) is an interpreter or a
@@ -2180,7 +2333,7 @@ pub fn over_broad_command(pattern: &str) -> Option<String> {
     let matches = |name: &str| {
         names.iter().any(|first| {
             if first.contains(['*', '?']) {
-                glob(first, name, true)
+                exact(first, name, true)
             } else {
                 first == name
             }
@@ -2205,7 +2358,7 @@ pub fn over_broad_command(pattern: &str) -> Option<String> {
         let runs = match second.as_deref() {
             None => subcommands.first(),
             Some(second) => subcommands.iter().find(|sub| {
-                second == **sub || (second.contains(['*', '?']) && glob(second, sub, true))
+                second == **sub || (second.contains(['*', '?']) && exact(second, sub, true))
             }),
         };
         if let Some(sub) = runs {
@@ -2239,18 +2392,39 @@ pub fn over_broad_rule(rule: &PermissionRule) -> Option<String> {
     over_broad_command(&rule.pattern)
 }
 
-/// What "Always this session" remembers for a call, as the session's allowance set holds it:
-/// the tool's name, except for `run_command`, where it is the exact command line (trimmed) and
-/// never the whole tool. `None` for a `run_command` call without a command line: nothing is
-/// remembered for it.
+/// What the session's allowance set holds once the user allowed edits for the session: one
+/// allowance for every file edit inside the working directory. Not a tool's name, so it can
+/// never be taken for one.
+const EDITS_ALLOWANCE: &str = "edits in the working directory";
+
+/// The tools, beside file tools in the working directory, that may be allowed for a session:
+/// whatever their arguments, a call reaches nothing the one the user saw did not. Every other
+/// tool's arguments decide what it reaches (a command, a URL, an MCP server's tool, a pull
+/// request, what is written to memory), so an answer to one call says nothing of the next. A
+/// list of the safe ones, so a new or a provider's tool has no allowance until it is named here.
+const SESSION_TOOLS: &[&str] = &["set_model_card"];
+
+/// Whether `relative` (a [`Target::Path`]'s) stays in the working directory as it is spelled.
+fn stays_inside(relative: &str) -> bool {
+    !relative.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// What "for this session" remembers for a call, as the session's allowance set holds it, or
+/// `None` when no such allowance is offered (nothing is remembered then, whatever a client
+/// answers): a file edit in the working directory allows every edit there
+/// ([`EDITS_ALLOWANCE`]), a file read there that tool there, and either outside it nothing; one of
+/// [`SESSION_TOOLS`] its name; any other tool nothing.
 pub fn session_allowance(tool: &str, target: &Target) -> Option<String> {
-    if tool != COMMAND_TOOL {
-        return Some(tool.to_string());
-    }
     match target {
-        Target::Command(line) if !line.trim().is_empty() => {
-            Some(format!("{COMMAND_TOOL} {}", line.trim()))
-        }
+        Target::Path {
+            relative: Some(relative),
+            ..
+        } if stays_inside(relative) => match canonical_tool(tool) {
+            Some(Canonical::Edit) => Some(EDITS_ALLOWANCE.to_string()),
+            Some(Canonical::Read) => Some(tool.to_string()),
+            _ => None,
+        },
+        Target::Other if SESSION_TOOLS.contains(&tool) => Some(tool.to_string()),
         _ => None,
     }
 }
@@ -2260,21 +2434,20 @@ pub fn session_allowance(tool: &str, target: &Target) -> Option<String> {
 pub struct SessionCheck {
     /// Whether the call runs without asking.
     pub allowed: bool,
-    /// Whether the set holds a tool-wide `run_command` allowance, which is ignored: an
-    /// allowance for commands covers one exact command line only.
+    /// Whether the set holds a tool-wide `run_command` allowance, which is ignored: commands
+    /// have no session allowance.
     pub ignored_tool_wide: bool,
 }
 
-/// Whether `allowed` (a session's "Always this session" answers, as [`session_allowance`] keys
-/// them) covers a call. A bare `run_command` entry, left by an older daemon or added by mistake,
-/// never covers a command: only the exact command line's entry does.
+/// Whether `allowed` (a session's "for this session" answers, as [`session_allowance`] keys
+/// them) covers a call. No entry covers a command, a bare `run_command` one left by an older
+/// daemon or added by mistake included.
 pub fn session_allows(
     allowed: &std::collections::HashSet<String>,
     tool: &str,
     target: &Target,
 ) -> SessionCheck {
     let ignored_tool_wide = tool == COMMAND_TOOL && allowed.contains(COMMAND_TOOL);
-    // A command's key is `run_command <line>`, never the bare tool name.
     let allowed = session_allowance(tool, target).is_some_and(|key| allowed.contains(&key));
     SessionCheck {
         allowed,
@@ -2740,17 +2913,39 @@ mod tests {
 
     #[test]
     fn globs_keep_single_stars_within_a_segment() {
-        assert!(glob("*.rs", "main.rs", false));
-        assert!(!glob("*.rs", "src/main.rs", false));
-        assert!(glob("src/**", "src/a/b.rs", false));
-        assert!(glob("src/**/*.rs", "src/main.rs", false));
-        assert!(glob("src/**/*.rs", "src/a/b/main.rs", false));
-        assert!(!glob("src/**/*.rs", "lib/main.rs", false));
-        assert!(glob("a?c", "abc", false));
-        assert!(!glob("a?c", "a/c", false));
-        assert!(glob("mcp__github__*", "mcp__github__get_issue", false));
-        assert!(glob("SRC/*.RS", "src/a.rs", true));
-        assert!(!glob("SRC/*.RS", "src/a.rs", false));
+        assert!(exact("*.rs", "main.rs", false));
+        assert!(!exact("*.rs", "src/main.rs", false));
+        assert!(exact("src/**", "src/a/b.rs", false));
+        assert!(exact("src/**/*.rs", "src/main.rs", false));
+        assert!(exact("src/**/*.rs", "src/a/b/main.rs", false));
+        assert!(!exact("src/**/*.rs", "lib/main.rs", false));
+        assert!(exact("a?c", "abc", false));
+        assert!(!exact("a?c", "a/c", false));
+        assert!(exact("mcp__github__*", "mcp__github__get_issue", false));
+        assert!(exact("SRC/*.RS", "src/a.rs", true));
+        assert!(!exact("SRC/*.RS", "src/a.rs", false));
+    }
+
+    #[test]
+    fn the_shipped_secret_patterns_cover_the_same_files_at_any_depth() {
+        let floored = |absolute: String| {
+            let target = Target::Path {
+                absolute,
+                relative: None,
+            };
+            safety_floor(CallKind::Edit, &target)
+        };
+        for pattern in FLOOR_PATHS {
+            // Names only: matched against the file name, so `**/` has no part in them.
+            assert!(!pattern.contains('/') && !pattern.contains("**"));
+            let name = pattern.replace('*', "x");
+            for folder in ["", "/work", "/work/a/b", "C:/work/a"] {
+                assert!(floored(format!("{folder}/{name}")), "{folder}/{name}");
+            }
+        }
+        for name in ["prod.env", "my.npmrc", "my-secrets.enc", "old-id_rsa"] {
+            assert!(!floored(format!("/work/a/{name}")), "{name}");
+        }
     }
 
     #[test]
@@ -2992,7 +3187,10 @@ mod tests {
         let file = suggest("write_file", &path("/p/src/a.rs", Some("src/a.rs"))).unwrap();
         assert_eq!(file.pattern, "/p/src/**");
         assert_eq!(file.action, Allow);
-        assert_eq!(suggest("web_fetch", &Target::Other).unwrap().pattern, "");
+        // Any other tool gets a rule for the whole of it, except where that would allow every host.
+        let tool = suggest("set_model_card", &Target::Other).unwrap();
+        assert_eq!(tool.pattern, "");
+        assert_eq!(suggest("web_fetch", &Target::Other), None);
     }
 
     #[test]
@@ -3060,7 +3258,8 @@ mod tests {
         // Ordinary programs still get their rule.
         assert_eq!(suggested("cargo test -p x"), Some("cargo test".into()));
         assert_eq!(suggested("uv pip list"), Some("uv pip".into()));
-        assert_eq!(suggested("go vet ./..."), Some("go vet".into()));
+        // `go vet -vettool=<program>` runs that program, so its rule is not offered.
+        assert_eq!(suggested("go vet ./..."), None);
         assert_eq!(suggested("git status"), Some("git status".into()));
     }
 
@@ -3204,15 +3403,46 @@ mod tests {
             "kubectl run tmp --image=busybox",
             "nerdctl run img",
             "nerdctl exec box sh",
+            "source venv/bin/activate",
+            ". ./env.sh",
+            "eval ls",
+            "builtin cd x",
+            "noglob ls",
+            "coproc ls",
+            "parallel ls ::: a b",
+            "start notepad",
+            "busybox ls",
+            "poetry run pytest",
+            "pipenv run pytest",
+            "pdm run pytest",
+            "hatch run test",
+            "hatch env run test",
+            "rye run test",
+            "pixi run test",
+            "conda run -n x pytest",
+            "conda --version",
+            "bundle exec rspec",
+            "nix run nixpkgs#hello",
+            "nix shell nixpkgs#hello",
+            "nix develop",
+            // They launch a command when an argument says so, which the rule would cover.
+            "find . -name x -exec rm {} +",
+            "find . -delete",
+            "fd -x rm",
+            "awk -f x.awk",
+            "ssh host uptime",
         ] {
             assert_eq!(suggested(line), None, "{line}");
         }
-        assert_eq!(suggested("kubectl get pods"), Some("kubectl get".into()));
+        assert_eq!(suggested("poetry install"), Some("poetry install".into()));
+        assert_eq!(suggested("bundle install"), Some("bundle install".into()));
         assert_eq!(suggested("docker compose"), None);
         assert_eq!(suggested("docker ps"), Some("docker ps".into()));
         assert_eq!(suggested("npm run build"), Some("npm run".into()));
         assert_eq!(suggested("pnpm install"), Some("pnpm install".into()));
-        assert_eq!(suggested("mise install"), Some("mise install".into()));
+        // Not in the list of programs a rule is suggested for.
+        assert_eq!(suggested("kubectl get pods"), None);
+        assert_eq!(suggested("mise install"), None);
         for pattern in [
             "docker exec",
             "docker",
@@ -3242,6 +3472,25 @@ mod tests {
             "kubectl",
             "nerdctl run",
             "nerdctl exec",
+            "source",
+            ".",
+            "eval",
+            "builtin",
+            "noglob",
+            "coproc",
+            "parallel",
+            "ash",
+            "poetry run",
+            "poetry",
+            "pipenv run",
+            "pdm run",
+            "hatch run",
+            "rye run",
+            "conda run",
+            "bundle exec",
+            "nix run",
+            "nix shell",
+            "nix develop",
         ] {
             assert!(
                 over_broad_rule(&rule(COMMAND_TOOL, pattern, Allow)).is_some(),
@@ -3256,6 +3505,11 @@ mod tests {
             "yarn add",
             "kubectl get",
             "uv pip",
+            "poetry install",
+            "conda install",
+            "nix build",
+            // Not suggested, but the user may write it.
+            "find",
         ] {
             assert!(
                 over_broad_rule(&rule(COMMAND_TOOL, pattern, Allow)).is_none(),
@@ -3282,20 +3536,189 @@ mod tests {
     }
 
     #[test]
-    fn a_session_allowance_for_one_command_covers_that_command_only() {
-        let mut allowed = std::collections::HashSet::new();
-        allowed.insert(session_allowance(COMMAND_TOOL, &command("cargo test")).unwrap());
-        allowed.insert(session_allowance("write_file", &Target::Other).unwrap());
-        let check = |line: &str| session_allows(&allowed, COMMAND_TOOL, &command(line));
-        assert!(check("cargo test").allowed);
-        assert!(check("  cargo test ").allowed);
-        assert!(!check("cargo test && rm -rf ~").allowed);
-        assert!(!check("cargo test -p x").allowed);
-        assert!(!check("python -c 'import os'").allowed);
-        assert!(session_allows(&allowed, "write_file", &Target::Other).allowed);
-        // A command without a line is never remembered.
-        assert_eq!(session_allowance(COMMAND_TOOL, &Target::Other), None);
-        assert!(!session_allows(&allowed, COMMAND_TOOL, &Target::Other).allowed);
+    fn a_session_allowance_is_offered_only_where_the_arguments_cannot_widen_it() {
+        // The arguments decide what these reach.
+        for tool in [
+            "run_command",
+            "mcp__github__create_issue",
+            "open_pull_request",
+            "browser_open",
+            "browser_click",
+            "browser_read",
+            "memory_remember",
+            "web_fetch",
+            "media_transcribe",
+            "start_session",
+            // A tool nobody has judged yet.
+            "some_new_tool",
+        ] {
+            assert_eq!(session_allowance(tool, &Target::Other), None, "{tool}");
+        }
+        assert_eq!(
+            session_allowance("some_new_tool", &path("/p/a.rs", Some("a.rs"))),
+            None
+        );
+        // Nor does an entry an older daemon kept for the whole tool cover a fetch.
+        let old = ["web_fetch".to_string()].into();
+        assert!(!session_allows(&old, "web_fetch", &Target::Other).allowed);
+        assert_eq!(
+            session_allowance(COMMAND_TOOL, &command("cargo test")),
+            None
+        );
+        // An older daemon's entry for one command line covers nothing either.
+        let old = ["run_command cargo test".to_string()].into();
+        assert!(!session_allows(&old, COMMAND_TOOL, &command("cargo test")).allowed);
+        assert_eq!(
+            session_allowance("set_model_card", &Target::Other).as_deref(),
+            Some("set_model_card")
+        );
+    }
+
+    #[test]
+    fn an_edit_allowance_covers_every_edit_in_the_working_directory_and_none_outside() {
+        let inside = path("/p/src/a.rs", Some("src/a.rs"));
+        let allowed = [session_allowance("write_file", &inside).unwrap()].into();
+        for tool in ["write_file", "edit_file"] {
+            assert!(session_allows(&allowed, tool, &path("/p/b.rs", Some("b.rs"))).allowed);
+            for outside in [
+                path("/other/b.rs", None),
+                path("/other/b.rs", Some("../other/b.rs")),
+                path("/other/b.rs", Some("src/../../other/b.rs")),
+                Target::Other,
+            ] {
+                assert_eq!(session_allowance(tool, &outside), None, "{outside:?}");
+                assert!(!session_allows(&allowed, tool, &outside).allowed);
+            }
+        }
+        assert!(!session_allows(&allowed, "set_model_card", &Target::Other).allowed);
+    }
+
+    #[test]
+    fn a_command_line_is_suggested_one_rule_per_command_that_asks() {
+        let patterns = |permissions: &Permissions, line: &str| -> Vec<String> {
+            permissions
+                .suggest_rules(COMMAND_TOOL, &command(line))
+                .into_iter()
+                .map(|rule| rule.pattern)
+                .collect()
+        };
+        let none = Permissions::default();
+        assert_eq!(patterns(&none, "cargo test -p x"), ["cargo test"]);
+        assert_eq!(
+            patterns(&none, "cargo test && npm run build && cargo test -p x"),
+            ["cargo test", "npm run"]
+        );
+        // A separator inside quotes starts no command of its own.
+        assert_eq!(
+            patterns(&none, "git add . && git commit -m \"a; reboot\""),
+            ["git add"]
+        );
+        // What a rule allows already needs no other.
+        let some = Permissions::new(
+            SharedRules::new(vec![rule(COMMAND_TOOL, "cargo test", Allow)]),
+            SharedRules::default(),
+        );
+        assert_eq!(patterns(&some, "cargo test && npm run build"), ["npm run"]);
+        // At most five.
+        let seven =
+            "git add a && git status && git log && git show && git diff && git commit && ls";
+        assert_eq!(patterns(&none, seven).len(), MAX_SUGGESTED_RULES);
+        // Interpreters, shells, wrappers and runners get none, alone or in a line.
+        for line in [
+            "python x.py && bash y.sh",
+            "timeout 5 ls && npx cowsay",
+            "docker exec box sh | node -e 1",
+        ] {
+            assert!(patterns(&none, line).is_empty(), "{line}");
+        }
+        assert_eq!(patterns(&none, "git status && python x.py"), ["git status"]);
+        // Nor does what runs a file, a string or another command, whichever way it is written.
+        for alone in [
+            "source venv/bin/activate",
+            ". ./env.sh",
+            "eval ls",
+            "poetry run pytest",
+            "pipenv run pytest",
+            "bundle exec rspec",
+            "conda run -n x pytest",
+            "nix develop",
+            "parallel ls ::: a b",
+            r"find . -name x -exec sh -c 'ls; id' \;",
+            "find . -name x -exec sh -c ls {} +",
+            "find . -delete",
+            // Interpreters, wrappers and subcommand runners that no deny list names.
+            "tsx scripts/gen.ts",
+            "ts-node x.ts",
+            "Rscript x.R",
+            "julia x.jl",
+            "cross-env NODE_ENV=test npm test",
+            "flock /tmp/l make",
+            "strace -f ls",
+            "xvfb-run npm test",
+            "chroot /srv ls",
+            "nodemon x.js",
+            "git submodule update --init",
+            "git bisect start",
+            "git -c core.pager=x log",
+            "git fetch origin",
+            "git",
+            "rbenv exec ruby x.rb",
+            "pyenv exec python x.py",
+            "asdf exec ruby x.rb",
+            "volta run node x.js",
+            "fnm exec node x.js",
+            "rustup run nightly cargo test",
+            "yarn run node x.js",
+            "tar -xf a.tar",
+            "a-program-nobody-listed x",
+        ] {
+            assert!(patterns(&none, alone).is_empty(), "{alone}");
+            let line = format!("{alone} && pip install x");
+            assert_eq!(patterns(&none, &line), ["pip install"], "{line}");
+        }
+        // Nor does a line with a substitution or a redirect, or one that cannot be read.
+        for line in [
+            "git add $(cat list) && git status",
+            "git log && git diff > out.txt",
+            "git status && git log 'open",
+        ] {
+            assert!(patterns(&none, line).is_empty(), "{line}");
+        }
+        // The browser's site grants decide for its tools.
+        assert!(
+            none.suggest_rules("browser_open", &Target::Other)
+                .is_empty()
+        );
+        // A rule for the whole of `web_fetch` would allow every host.
+        for tool in ["web_fetch", "WebFetch"] {
+            assert!(none.suggest_rules(tool, &Target::Other).is_empty());
+        }
+        assert_eq!(
+            none.suggest_rules("set_model_card", &Target::Other).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn every_suggested_program_makes_a_rule_that_may_be_saved() {
+        for (program, subcommands) in SUGGESTED_PROGRAMS {
+            let lines = if subcommands.is_empty() {
+                vec![(*program).to_string()]
+            } else {
+                subcommands
+                    .iter()
+                    .map(|subcommand| format!("{program} {subcommand}"))
+                    .collect()
+            };
+            for line in lines {
+                let suggested = suggest(COMMAND_TOOL, &command(&format!("{line} --flag")));
+                assert_eq!(suggested, Some(rule(COMMAND_TOOL, &line, Allow)), "{line}");
+                assert!(
+                    validate_rule(&rule(COMMAND_TOOL, &line, Allow)).is_ok(),
+                    "{line}"
+                );
+            }
+        }
     }
 
     #[test]

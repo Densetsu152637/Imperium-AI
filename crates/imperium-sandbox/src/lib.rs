@@ -15,11 +15,13 @@
 //! and read-grant checks ([`check_workspace`], [`check_read_grant`]), the stale-run sweep
 //! ([`sweep`]) and the disk cap's size poll ([`DiskWatcher`]) are shared by all of them.
 //!
-//! The Linux backend is [`Bubblewrap`]; [`execute`] runs a command in it inside an
-//! `imperium-limits` unit with a timeout and the disk cap's poll.
+//! The Linux backend is [`Bubblewrap`], the macOS one is [`Seatbelt`] and the Windows one is
+//! `AppContainer`; [`execute`] runs a command in any of them inside an `imperium-limits` unit with a
+//! timeout and the disk cap's poll.
 //!
 //! The crate contains no `unsafe`: on Unix the directory-relative, link-refusing calls come from
-//! `rustix`, and on Windows from `std` with `FILE_FLAG_OPEN_REPARSE_POINT`.
+//! `rustix`, and on Windows from `std` with `FILE_FLAG_OPEN_REPARSE_POINT`. The Windows backend's
+//! system calls are in `imperium-script`, whose confined launch it shares.
 
 #![warn(unreachable_pub)]
 
@@ -32,6 +34,7 @@ mod exec;
 mod extract;
 mod fsx;
 mod linux;
+mod macos;
 mod manifest;
 mod names;
 mod paths;
@@ -40,6 +43,8 @@ mod run;
 mod seccomp;
 mod throwaway;
 mod walk;
+#[cfg(windows)]
+mod windows;
 
 pub use backend::{Backend, Probe, ProbeReason, SandboxSpec};
 pub use copy::{
@@ -54,12 +59,25 @@ pub use extract::{
     MAX_FILE_BYTES, Refusal, RefusalReason, apply, check_final_path, diff, extract, refuse_reason,
 };
 pub use linux::{BWRAP_ENV, BWRAP_FIXED_PATHS, Bubblewrap, BubblewrapVersion};
+pub use macos::Seatbelt;
 pub use manifest::{Manifest, ManifestEntry};
 pub use names::HostRules;
 pub use paths::{HostPaths, check_read_grant, check_workspace};
 pub use programs::{default_path_dirs, system_program_folders};
 pub use run::{Run, RunPaths, RunRoot, Swept, sweep};
 pub use throwaway::{FinishOptions, Finished, PrepareOptions, Prepared, prepare};
+#[cfg(windows)]
+pub use windows::{AppContainer, allow_read, run_if_launcher};
+
+/// The canonical form of `path`, written the way the paths this crate returns are: without Windows'
+/// `\\?\` prefix.
+///
+/// # Errors
+///
+/// The path does not exist or cannot be read.
+pub fn canonical_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    paths::canonical(path)
+}
 
 /// A hook the tests use to change a file between the walk that saw it and the open that reads
 /// it. It is called with the path relative to the walked folder, before every open.

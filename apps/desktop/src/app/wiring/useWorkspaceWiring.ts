@@ -7,6 +7,7 @@ import { appCommands } from "../../commands/appCommands";
 import { useRegisterCommands } from "../../commands/CommandPalette";
 import { onOpenRequest, setOpenAtSession } from "../../files/openAt.ts";
 import { modCommandEntries } from "../../mods/modCommands";
+import { approvalCounts } from "../../sessions/approvals";
 import { modEnabled, type AppSettings } from "../../settings/settings";
 import { isCapturing, PANEL_SHORTCUTS, triggers, type ShortcutId } from "../../settings/shortcuts";
 import { anyModalOpen } from "../../tour/tourSteps";
@@ -55,7 +56,7 @@ export const NOTHING_TO_APPROVE = { title: "No approvals waiting", body: "Reques
 /** Goes to the approvals waiting, or says in a short toast that none is. */
 const approvalsRunner = (inputs: WiringInputs) => () => {
   const { state } = inputs;
-  if (goToApprovals(state.layout, inputs.panels)(state.data.approvals.length)) return;
+  if (goToApprovals(state.layout, inputs.panels)(approvalCounts(state.data.approvals).waiting)) return;
   state.failures.setFailureToasts((all) => [
     ...all.filter((toast) => toast.id !== "approvals:none").slice(-3),
     { id: "approvals:none", tone: "info", durationMs: 4000, ...NOTHING_TO_APPROVE },

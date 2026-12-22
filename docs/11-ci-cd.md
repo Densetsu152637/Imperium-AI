@@ -18,7 +18,7 @@ updates.
 | `github-live.yml`   | Weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
 | `skill-corpus.yml`  | Weekly, manual run, same-repository pull requests that change the skill loader or its tests | Runs the skill loader over a fresh checkout of the public skills repository (needs the network; informational) |
 | `searxng-live.yml`  | Manual run, same-repository pull requests that change the SearXNG pin, launcher, install code or scripts | The managed local SearXNG on three operating systems: the spike against a fake engine, and the real install (informational) |
-| `phone.yml`         | Pull requests and pushes to `experimental` that change the phone app or what it reads, manual run | Builds the phone app's Android debug APK and an iOS simulator app and launches each on an emulator and a simulator (see [Mobile](#mobile)) |
+| `phone.yml`         | Pull requests (not into `release/<version>`) and pushes to `experimental` that change the phone app or what it reads, manual run | Builds the phone app's Android debug APK and an iOS simulator app and launches each on an emulator and a simulator (see [Mobile](#mobile)) |
 | `lookup-packs.yml`  | Weekly, manual run, same-repository pull requests that change the lock, the builders or the workflow | Builds the real lookup packs from their pinned upstream artifacts, twice, and checks they are identical and answer lookups (informational) |
 
 ### Checks (`ci.yml`)
@@ -191,7 +191,9 @@ macOS included.
 
 `gate-any-os` therefore needs only `detect`, `lint`, `docs`, `workflows`, `web`, `python`, `harnesses` and
 `source`; `gate.sh` is given the others as `OS_FAMILIES` (judged by `gate-any-os.sh`) and `INFORMATIONAL`
-(not judged).
+(not judged). The gate's last step (`scripts/ci/gate-report.sh`) names in its job summary, and as
+warnings, every job of the run that failed, was cancelled or hit its time limit, and those that had not
+finished when the gate decided; it changes no result.
 
 **Windows legs on such a pull request.** `detect.sh` sets `windows=true` when the change touches
 `crates/imperium-{limits,pty,sandbox,tools,local,script-worker}/`, `apps/desktop/src-tauri/`, `Cargo.toml`,
@@ -285,18 +287,29 @@ another platform. The updater does not read the markers yet (a later node).
 
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |
-| `docs`      | Always               | markdownlint, relative-link check                             |
-| `workflows` | Always               | actionlint                                                    |
+| `docs`      | Always               | markdownlint, relative-link check, and a report of lines of code (below) |
+| `workflows` | Always               | actionlint; the publish scripts' tests (`test-experimental-{publish,prepare,report}.sh`) on pushes, merge groups and pull requests that change `scripts/ci/` or `.github/workflows/` |
 | `lint`      | Pull requests, `Cargo.toml` exists | Fast-fail stage: `check-rust.sh lint` (fmt and clippy `-D warnings`) on Linux, before the long test legs, which wait for it; also runs on drafts |
 | `rust`      | `Cargo.toml` exists  | fmt, clippy (`-D warnings`), tests on Linux, Windows, macOS (a pull request into `experimental`: Linux, plus Windows when OS-specific code or the `security` label is involved; macOS only for `main` and tags) |
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
 | `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch: the probe runs in the worker's AppContainer and checks that it cannot read a user-only file, a labelled file, the CI runner's own test Credential Manager entry or a loopback port, cannot start a second process or break away from its job, and holds no handle it was not given; the labels cover new and renamed files, and a file moved in keeps its old descriptor, so a user-only file moved in stays closed and one moved from a folder open to containers is logged as the residual), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
 | `limits` | `Cargo.toml` exists | The resource-cap probes (`imperium-limits`) on Linux, Windows and macOS, Linux inside a delegated cgroup v2 subtree that `sudo` creates with a hard ceiling of its own (`scripts/ci/limits-cgroup.sh`); then, on Linux, the peak tasks and processes of a workspace build and a headless Chromium session (`scripts/ci/limits-measure.sh`). `MEASURE` lines go to the step summary |
 | `confine (ubuntu-24.04)` | `Cargo.toml` exists | The CAS confinement profile's tests (`imperium-tools --test confine`) on Ubuntu 24.04, where AppArmor may restrict unprivileged user namespaces: the profile must either work or report `Unavailable` with a reason, never run unconfined. The `rust` job runs the same tests with `IMPERIUM_REQUIRE_CONFINE=1` on Ubuntu 22.04 and macOS |
-| `web-e2e`   | As `web` | The end-to-end journeys (`scripts/check-web.sh e2e`) in Chromium and WebKit; informational on a pull request into `experimental` |
+| `server`    | `deploy/server/` or what it packages changes | Builds the server image and checks it (below) |
+| `web-e2e`   | As `web` | The end-to-end journeys (`scripts/check-web.sh e2e`) in Chromium and WebKit, in four parts (`--shard`); informational on a pull request into `experimental` |
 | `web`       | `package.json` exists; on a pull request only when `apps/desktop/`, `packages/`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `scripts/check-web.sh`, `scripts/ci/detect.sh` or `ci.yml` change | pnpm install (frozen), lint (ESLint from the root, `eslint.config.mjs`: `prefer-const`, `no-var`, `no-param-reassign`, `array-callback-return` and no module-level `let`), typecheck, test, build (`SKIP_E2E=1`; the end-to-end checks are `web-e2e`) |
 | `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked; the media sidecar, no PyTorch in the default group), ruff, pytest over its stdio protocol with the `fake` pipelines (`scripts/check-python.sh media`) |
 | `python-cas` | `sidecars/cas/pyproject.toml` exists; on a pull request only when `sidecars/cas/`, `scripts/check-python.sh`, `scripts/limited.sh`, `scripts/ci/detect.sh` or `ci.yml` change | uv sync (locked, no build), ruff check and format, pytest on Linux, Windows, macOS |
+
+The `docs` job also reports lines of code: `node scripts/ci/loc-report.mjs` counts the tracked Rust
+and Markdown files per crate (src, inline tests, tests, doc comments, Markdown) and appends the table
+to the job summary. All counts are physical lines. "src + doc comments" is the non-test source figure;
+"all Rust" is every `.rs` line.
+
+The `server` job also starts the compose stack with the TLS override and
+`deploy/server/docker-compose.ci.yml`, waits until the daemon is healthy and removes it. Before the
+build it runs `check-compose.py` on those merged files, which fails on a port published beyond
+loopback or an isolation tier other than `os`.
 
 The `web-e2e` job's end-to-end checks (`pnpm --filter @imperium/desktop e2e`, run by `scripts/check-web.sh e2e`;
 the `web` job sets `SKIP_E2E=1`) serve the Vite build and drive the interface in Chromium and WebKit against a
@@ -312,8 +325,8 @@ The end-to-end checks also run the UI touch-up's user journeys (J1 to J16 and J1
 `apps/desktop/e2e/journeys.spec.ts`; J18 under forced colours, Chromium only), an axe accessibility
 pass after each journey (`e2e/a11y.ts`; serious or critical violations fail unless listed as known
 with the stage that fixes them) and the reduced-transparency check (`e2e/transparency.spec.ts`).
-Each journey's end state is captured in the theme and size matrix and uploaded as the `e2e-matrix`
-artefact (`e2e-traces` excludes it). See `apps/desktop/e2e/README.md`.
+Each journey's end state is captured in the theme and size matrix and uploaded as the `e2e-matrix-<part>`
+artefacts (`e2e-traces-<part>` excludes it). See `apps/desktop/e2e/README.md`.
 
 On Linux the `rust` job's tests also exercise how the daemon identifies the desktop app for plugin
 approvals ([06](06-extensibility.md#plugin-marketplaces)): pidfds from the socket (`SO_PEERPIDFD`,
@@ -712,7 +725,12 @@ Losing the key means installed apps can no longer update, so keep a copy outside
   new tool set.
   `scripts/ci/check-nsis-hooks.sh` (tested by `test-check-nsis-hooks.sh` in CI) fails when a
   sidecar in `build-desktop.sh` is missing from the hooks.
-  On Windows the CLI is in the install folder; on Linux the deb puts it on `PATH`.
+  The Windows `-setup.exe` installer adds its install folder to your user PATH, so a terminal opened
+  after the install finds `imperium`. The `.msi` installer does not. Uninstalling removes that entry.
+  A PATH entry you added yourself is left alone. The `.deb` and `.rpm` packages install `imperium` in
+  `/usr/bin`. The AppImage and the macOS app do not add it to your PATH. `build.yml` tests this on the
+  x64 bundles, in a container (`scripts/ci/test-installer-path.sh`) and on the Windows runner
+  (`scripts/ci/test-installer-path.ps1`).
 - Linux builds use Ubuntu 22.04 for an older glibc baseline.
 - The deb and rpm install polkit's action for plugin approvals' presence check
   (`/usr/share/polkit-1/actions/org.imperium.plugins.approve.policy`, from
@@ -746,7 +764,8 @@ vLLM is never packaged (see [04](04-models-and-routing.md#runtimes)).
 ## Mobile
 
 `phone.yml` builds `apps/phone` (Tauri 2 mobile) for every change under the paths it lists, so
-other pull requests do not pay for it. Four jobs, none signed:
+other pull requests do not pay for it. Pull requests into `release/<version>` skip these jobs; the
+train's own pull request runs them. Four jobs, none signed:
 
 - `android-build` builds the debug APK for arm64 and x86_64 and uploads it
   (`imperium-phone-debug-apk`).

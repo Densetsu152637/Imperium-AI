@@ -61,11 +61,14 @@ web_paths+=')'
 # into experimental they always run. On one, a normal change needs only Linux (the owner's merge rule
 # of 2026-12-20: the standardised tests on one OS); Windows runs when the change touches code that
 # differs per OS (the limits, terminal, sandbox, tools, local-model and script-worker crates, the
-# desktop shell, the toolchain, the CI scripts and workflows), or the pull request carries the
+# desktop shell, the toolchain, the CI scripts and workflows; the auto-mode command screen of the
+# policy crate with the shell reader and read-only set it reads through, and its tests, which on
+# Windows check it against the real cmd and NTFS), or the pull request carries the
 # `security` label (gate-any-os.sh then requires Windows and Linux green). PR_LABELS is the JSON list
 # of the pull request's label names.
 windows_paths='^('
 windows_paths+='crates/imperium-(limits|pty|sandbox|tools|local|script-worker)/|'
+windows_paths+='crates/imperium-policy/(src/(auto_scope/|rules/|read_only\.rs)|tests/(screen_|auto_corpus))|'
 windows_paths+='apps/desktop/src-tauri/|Cargo\.toml|rust-toolchain\.toml|\.cargo/|deny\.toml|'
 windows_paths+='scripts/ci/|scripts/check-rust\.sh|scripts/limited\.sh|\.github/workflows/'
 windows_paths+=')'

@@ -121,10 +121,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The parent too: a pull request's changes are the merge commit against its first parent.
+          fetch-depth: 2
       - name: actionlint
         uses: docker://rhysd/actionlint:1.7.12
         with:
           args: -color
+      # experimental.yml runs these only when it is about to publish. A pull request that touches
+      # neither folder skips them; a difference that cannot be read runs them.
+      - name: Test the publish scripts
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git diff --quiet HEAD^1 HEAD -- scripts/ci .github/workflows; then
+            echo "No change under scripts/ci or .github/workflows."
+            exit 0
+          fi
+          bash scripts/ci/test-experimental-publish.sh
+          bash scripts/ci/test-experimental-prepare.sh
+          bash scripts/ci/test-experimental-report.sh
 
   # Rust format and clippy fail fast before the test legs start.
   lint:
@@ -209,12 +222,23 @@ jobs:
           # The CAS confinement profile's tests (and Landlock's execve rule on Linux) likewise.
           IMPERIUM_REQUIRE_CONFINE: ${{ runner.os == 'Windows' && '0' || '1' }}
           IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
-          # The throwaway sandbox's escape suite must run on the Linux runner, not skip.
-          IMPERIUM_REQUIRE_THROWAWAY: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # The throwaway sandbox's escape suite must run where it has a backend (bubblewrap,
+          # Seatbelt), not skip.
+          IMPERIUM_REQUIRE_THROWAWAY: ${{ runner.os == 'Windows' && '0' || '1' }}
           # The real-browser tests (the proxy's, an `off` context's own proxy among them) use the
           # Chrome the hosted runners have installed, and fail rather than skip without it.
           IMPERIUM_REQUIRE_BROWSER: '1'
+          # Hosted Windows runners have no Windows Hello, so its presence check raises no prompt.
+          IMPERIUM_TEST_WINDOWS_HELLO: ${{ runner.os == 'Windows' && '1' || '0' }}
         run: bash scripts/check-rust.sh
+      # The headless tests read the same flag, and a headless run has no backend on Windows yet, so
+      # there the suite is required on its own. It opens the runner's Python to the AppContainer.
+      - name: Throwaway sandbox escape suite (AppContainer)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          IMPERIUM_REQUIRE_THROWAWAY: '1'
+        run: cargo test --locked -p imperium-sandbox --test escape -- --nocapture --test-threads=1
 
   # A pull request into a release train runs lint and typechecking only.
   web:
@@ -237,10 +261,15 @@ jobs:
           CHECK_MODE: ${{ needs.detect.outputs.train_light == 'true' && 'lint' || 'full' }}
           SKIP_E2E: '1'
 
-  # Desktop journeys in Chromium and WebKit.
+  # Desktop journeys in Chromium and WebKit, in four parts (Playwright's shards: every test runs in
+  # exactly one of them): in one job they outgrew its time limit.
   web-e2e:
     needs: detect
     if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -268,20 +297,20 @@ jobs:
         run: pnpm --filter @imperium/desktop exec playwright install --with-deps chromium webkit
       - if: steps.browsers.outputs.cache-hit == 'true'
         run: pnpm --filter @imperium/desktop exec playwright install-deps chromium webkit
-      - run: bash scripts/check-web.sh e2e
+      - run: bash scripts/check-web.sh e2e --shard=${{ matrix.shard }}/${{ strategy.job-total }}
       # The journeys' end states in every theme and window size (apps/desktop/e2e/matrix.ts), for a
       # person and for browser verification; kept whether the checks passed or not.
       - if: ${{ !cancelled() && needs.detect.outputs.train_push != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-matrix
+          name: e2e-matrix-${{ matrix.shard }}
           path: apps/desktop/test-results/matrix
           if-no-files-found: ignore
           retention-days: 7
       - if: failure() && needs.detect.outputs.train_push != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-traces
+          name: e2e-traces-${{ matrix.shard }}
           path: |
             apps/desktop/test-results
             !apps/desktop/test-results/matrix
@@ -320,8 +349,8 @@ jobs:
         run: bash scripts/check-python.sh cas
 
   # The server image (deploy/server): each architecture builds its release binaries natively, builds
-  # the image from them and checks the image and the compose files. No QEMU. The stack itself is
-  # driven by the job's later stage (server-package.md, stage 8).
+  # the image from them, checks the image and the compose files, and starts the compose stack with
+  # the TLS override and the CI override until it is healthy. No QEMU.
   server:
     name: server image (${{ matrix.arch }})
     needs: detect
@@ -353,6 +382,9 @@ jobs:
           IMPERIUM_REQUIRE_DOCKER: '1'
         run: |
           python3 deploy/server/check-compose.py
+          # The files the job starts below, merged: an unsafe CI override fails here, before the build.
+          python3 deploy/server/check-compose.py -f deploy/server/docker-compose.yml \
+            -f deploy/server/docker-compose.tls.yml -f deploy/server/docker-compose.ci.yml
           uv run --no-project --with pytest==8.4.2 python -m pytest deploy/server -q
       - name: Lint the Dockerfile and the scripts
         if: matrix.arch == 'amd64'
@@ -403,6 +435,48 @@ jobs:
             run --rm --no-deps imperium imperium config explain endpoints.llamacpp.base_url | tee /tmp/explain
           grep -q 'http://llamacpp:8080/v1' /tmp/explain
           docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml down --volumes --remove-orphans
+      # The image built above, started as an operator starts it, with a token made for this run.
+      - name: Start the server stack
+        working-directory: deploy/server
+        env:
+          IMPERIUM_IMAGE_TAG: ci
+          COMPOSE_FILE: docker-compose.yml:docker-compose.tls.yml:docker-compose.ci.yml
+        run: |
+          set -euo pipefail
+          (umask 077 && head -c 32 /dev/urandom | base64 | tr -d '\n' > secrets/imperium-remote-token)
+          echo "::add-mask::$(cat secrets/imperium-remote-token)"
+          # The daemon runs as this account, so it can read the token and owns its socket folder.
+          IMPERIUM_UID="$(id -u)"
+          IMPERIUM_GID="$(id -g)"
+          export IMPERIUM_UID IMPERIUM_GID
+          docker compose up --detach --wait --wait-timeout 180
+          container="$(docker compose ps --quiet imperium)"
+          health="$(docker inspect --format '{{.State.Health.Status}}' "$container")"
+          if [ "$health" != healthy ]; then
+            echo "::error::the server is $health, not healthy"
+            exit 1
+          fi
+          if docker compose exec -T imperium touch /usr/x; then
+            echo "::error::/usr is writable in the running server"
+            exit 1
+          fi
+      - name: Server logs
+        if: failure()
+        working-directory: deploy/server
+        env:
+          IMPERIUM_IMAGE_TAG: ci
+          COMPOSE_FILE: docker-compose.yml:docker-compose.tls.yml:docker-compose.ci.yml
+        run: |
+          # Without the token file the stack was never started.
+          if [ -f secrets/imperium-remote-token ]; then docker compose logs --tail 200; fi
+      - name: Stop the server stack
+        if: always()
+        working-directory: deploy/server
+        env:
+          IMPERIUM_IMAGE_TAG: ci
+          COMPOSE_FILE: docker-compose.yml:docker-compose.tls.yml:docker-compose.ci.yml
+        run: |
+          if [ -f secrets/imperium-remote-token ]; then docker compose down --volumes --remove-orphans; fi
 
   # Plugin approval end to end for merge-train pushes and changes touching the presence check.
   presence-e2e:
@@ -791,6 +865,15 @@ jobs:
           # A security pull request also needs the Linux sandbox, confinement, D-Bus and presence tests.
           REQUIRED_JOBS: ${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'confine (ubuntu-24.04);sandbox-noble;limits-dbus;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.presence == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'presence-e2e / presence e2e (linux);' || '' }}
         run: bash scripts/ci/gate-any-os.sh
+      # Informational jobs are not waited for, so a failed or stopped one is named here.
+      - name: Name the jobs that did not pass
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GATE_STATUS: ${{ job.status }}
+        run: bash scripts/ci/gate-report.sh
 
   # Update per-OS stability tags after experimental pushes.
   stable-markers:

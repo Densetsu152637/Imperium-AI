@@ -25,7 +25,7 @@ Success criteria
 Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 1 | SmartScreen / Gatekeeper warning | Documented in the README (record whether it is) |
-| 3 | PATH does not include the CLI | Command not found; the installer's last page or README says where it is (record) |
+| 3 | PATH does not include the CLI | Expected after an `.msi`, AppImage or macOS install, which do not change PATH; a terminal opened after the `-setup.exe`, `.deb` or `.rpm` install finds `imperium` |
 | 4 | Two daemons attempting to start | One wins ("already running"), the other exits; clients attach to the winner |
 | 5 | Daemon not running | Command starts it or fails with a clear message |
 | 7 | Offline | Clear error |
@@ -43,3 +43,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Light coverage by design.
+- 2026-12-22 CLOSE-1: step 3's PATH branch names the installers that change PATH. Not walked.

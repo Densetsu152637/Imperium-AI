@@ -1,15 +1,16 @@
 use super::*;
 
 use imperium_protocol::methods::{
-    HarnessesCheck, HarnessesCheckParams, HarnessesList, HarnessesListParams, HarnessesSource,
-    HarnessesSourceParams,
+    HarnessesCheck, HarnessesCheckParams, HarnessesList, HarnessesListParams, HarnessesReplay,
+    HarnessesReplayParams, HarnessesSource, HarnessesSourceParams,
 };
 
 impl Connection {
     /// The `harnesses` methods (RatioHost stage 4): `None` for a method of another group. All
-    /// read-only: none installs, edits, deletes or runs a package. Listing and checking are open
+    /// read-only: none installs, edits or deletes a package, and the only turn one runs is a
+    /// recorded one, from its tape with no live effect. Listing and checking are open
     /// as `agent_files.list` is; a package's source is the user's own files, so reading it is
-    /// the user's call ([`Self::user_only`]).
+    /// the user's call, and so is a session's recorded turn ([`Self::user_only`]).
     pub(super) fn dispatch_harnesses(
         &mut self,
         c: &mut Dispatch<'_>,
@@ -36,6 +37,21 @@ impl Connection {
                         .harnesses_source(&p.harness)
                         .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
                 })
+            }
+            HarnessesReplay::NAME => {
+                let admitted = self.user_only("replay a session's recorded turn");
+                let state = Arc::clone(&self.state);
+                call_later::<HarnessesReplay, _>(
+                    c.params.take(),
+                    c.later,
+                    |p: HarnessesReplayParams| async move {
+                        admitted?;
+                        state
+                            .harnesses_replay(p.session_id, p.turn)
+                            .await
+                            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+                    },
+                )
             }
             _ => return None,
         })

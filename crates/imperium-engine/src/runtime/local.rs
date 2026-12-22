@@ -25,6 +25,7 @@ pub(super) async fn acquire(
             priority: spec.priority,
             prompt_tokens: spec.prompt_tokens,
             uncapped: spec.uncapped,
+            extra_reply: spec.extra_reply,
         },
     );
     tokio::pin!(acquire);

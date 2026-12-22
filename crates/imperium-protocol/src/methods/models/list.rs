@@ -130,6 +130,12 @@ pub struct LocalModelRow {
     /// Why it cannot be used on this machine, when it cannot (such as vLLM models off Linux).
     #[serde(default)]
     pub problem: Option<String>,
+    /// Why the model reads as one whose refusals were removed (abliterated, uncensored), such as
+    /// `the file name says "abliterated"`: it never decides auto-mode permissions unless the user
+    /// allows it. Absent when nothing says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refusals_removed: Option<String>,
     pub architecture: Option<String>,
     pub quantization: Option<String>,
     pub parts: u32,

@@ -10,12 +10,14 @@ use imperium_local::hardware::probe;
 use imperium_local::runtime::{GITHUB_API, fetch_latest, fetch_release, llama_cpp_ref};
 use imperium_local::runtime_release::{SOURCE, plan, update_packs};
 use imperium_protocol::methods::{
-    LocalModelList, LocalModelListParams, LocalModelListResult, ModelFolderAdd, ModelFolderParams,
-    ModelFolderRemove, ModelRescan, ModelRescanParams, ModelTest, ModelTestParams, ModelUse,
-    ModelUseParams, RUNTIME_INSTALL_PROGRESS, RuntimeCheckUpdate, RuntimeCheckUpdateParams,
-    RuntimeDownloadOffer, RuntimeInstall, RuntimeInstallJob, RuntimeInstallParams,
-    RuntimeSetServer, RuntimeSetServerParams, RuntimeStatus, RuntimeStatusParams,
-    RuntimeStatusResult, RuntimeUpdate, RuntimeUpdateCheck, RuntimeUpdateParams,
+    LocalModelList, LocalModelListParams, LocalModelListResult, MODEL_TUNE_PROGRESS,
+    ModelFolderAdd, ModelFolderParams, ModelFolderRemove, ModelRescan, ModelRescanParams,
+    ModelTest, ModelTestParams, ModelTune, ModelTuneCancel, ModelTuneCancelParams, ModelTuneParams,
+    ModelTuneStatus, ModelTuneStatusParams, ModelUse, ModelUseParams, RUNTIME_INSTALL_PROGRESS,
+    RuntimeCheckUpdate, RuntimeCheckUpdateParams, RuntimeDownloadOffer, RuntimeInstall,
+    RuntimeInstallJob, RuntimeInstallParams, RuntimeSetServer, RuntimeSetServerParams,
+    RuntimeStatus, RuntimeStatusParams, RuntimeStatusResult, RuntimeUpdate, RuntimeUpdateCheck,
+    RuntimeUpdateParams, TuneRun,
 };
 
 use crate::rpc::{block_on, connect};
@@ -145,6 +147,86 @@ pub fn test_model(model: String, prompt: Option<String>) -> anyhow::Result<()> {
         );
         Ok(())
     })
+}
+
+/// `imperium models tune`: starts the search and follows it; Ctrl+C cancels it.
+pub fn tune(model: String, minutes: Option<u32>) -> anyhow::Result<()> {
+    block_on(async {
+        let (mut client, _) = connect().await?;
+        let started = client
+            .call::<ModelTune>(ModelTuneParams {
+                model,
+                time_limit_min: minutes,
+            })
+            .await?;
+        println!(
+            "{}: tuning {}. This loads it many times. Ctrl+C cancels.",
+            started.run_id, started.model
+        );
+        let followed = tokio::select! {
+            ended = follow_tuning(&mut client, &started.run_id) => Some(ended),
+            _ = tokio::signal::ctrl_c() => None,
+        };
+        let Some(ended) = followed else {
+            let (mut other, _) = connect().await?;
+            other
+                .call::<ModelTuneCancel>(ModelTuneCancelParams {
+                    run_id: started.run_id,
+                })
+                .await?;
+            anyhow::bail!("tuning was cancelled");
+        };
+        let ended = ended?;
+        if let Some(message) = &ended.message {
+            println!("{message}");
+        }
+        anyhow::ensure!(ended.state == "done", "tuning {}", ended.state);
+        let status = client
+            .call::<ModelTuneStatus>(ModelTuneStatusParams {})
+            .await?;
+        if let Some(tuned) = status.models.iter().find(|t| t.model == ended.model) {
+            println!("{}", tuned_line(tuned.gain_percent));
+        }
+        if !status.in_use {
+            println!("Tuned profiles are off (models.local.tuned_profiles).");
+        }
+        Ok(())
+    })
+}
+
+async fn follow_tuning(
+    client: &mut imperium_client::Client,
+    run_id: &str,
+) -> anyhow::Result<TuneRun> {
+    let mut last_step = None;
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method != MODEL_TUNE_PROGRESS {
+            continue;
+        }
+        let run: TuneRun = serde_json::from_value(notification.params)
+            .context("could not read tuning progress")?;
+        if run.run_id != run_id {
+            continue;
+        }
+        if run.state != "running" {
+            return Ok(run);
+        }
+        if run.step != last_step {
+            if let Some(step) = &run.step {
+                println!("  ... {step}");
+            }
+            last_step = run.step;
+        }
+    }
+}
+
+fn tuned_line(gain_percent: Option<f64>) -> String {
+    match gain_percent {
+        Some(gain) if gain >= 1.0 => format!("Tuned: {gain:.0}% faster than untuned."),
+        Some(_) => "Tuned: no faster than untuned.".into(),
+        None => "Tuned.".into(),
+    }
 }
 
 /// The build of Imperium's llama.cpp by the number the server reports, never the pinned

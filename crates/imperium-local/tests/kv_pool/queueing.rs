@@ -163,6 +163,19 @@ async fn a_full_pool_makes_calls_wait_not_fail() {
         assert!(supervisor.loaded()[0].pool_reserved_tokens <= 4096);
     }
 
+    // A call that thinks for longer reserves that beside the cap, as far as the context goes.
+    for (extra_reply, expected) in [(300, 3300), (5000, 3596)] {
+        let request = LocalRequest {
+            extra_reply,
+            ..small(500)
+        };
+        let lease = supervisor
+            .acquire_with("a", "s4/root", request)
+            .await
+            .unwrap();
+        assert_eq!(lease.max_tokens, Some(expected), "{extra_reply} more");
+    }
+
     // No output cap reserves the whole context and sends no `max_tokens`.
     let uncapped = supervisor
         .acquire_with("c", "s5/root", small(100))

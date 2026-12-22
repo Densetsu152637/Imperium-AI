@@ -1,8 +1,9 @@
 // What lies over the workspace: the windows and modes useWindows holds, the model picker and
-// browser, and the session a delete is being asked about.
+// browser, and the session a delete or a move is being asked about.
 
 import { useState } from "react";
 
+import type { MoveAsk } from "../sessions/moveSession";
 import type { AppSettings } from "../settings/settings";
 import { useWindows } from "../shared/useWindows";
 
@@ -13,6 +14,8 @@ export type Overlays = ReturnType<typeof useOverlays>;
 export function useOverlays(isDetached: boolean, shortcuts: AppSettings["shortcuts"]) {
   // The session a "Delete…" is waiting on the user's confirmation for.
   const [deleting, setDeleting] = useState<string | null>(null);
+  // The session a move to another project is being asked about.
+  const [moving, setMoving] = useState<MoveAsk | null>(null);
   const windows = useWindows(isDetached, shortcuts);
   // The Imperium Cloud model picker (opened from the Models panel).
   const [cloudPicker, setCloudPicker] = useState(false);
@@ -29,6 +32,8 @@ export function useOverlays(isDetached: boolean, shortcuts: AppSettings["shortcu
     ...windows,
     deleting,
     setDeleting,
+    moving,
+    setMoving,
     cloudPicker,
     setCloudPicker,
     showModelBrowser,

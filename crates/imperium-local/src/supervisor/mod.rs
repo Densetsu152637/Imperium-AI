@@ -91,7 +91,9 @@ mod state;
 mod swap;
 #[cfg(test)]
 mod tests;
+mod tuned;
 
+use self::load::LoadFailure;
 use self::presence::*;
 use self::rebalance::*;
 use self::slots::*;
@@ -149,6 +151,8 @@ struct Side {
 
 /// Supervises local model servers. Cheap to share: hand out `Arc<Supervisor>`.
 pub struct Supervisor {
+    /// Tuned profiles and the running tuning trial ([`tuned`]).
+    tuned: Mutex<tuned::Tuned>,
     /// Replaced when the folders are scanned again, such as after a download.
     models: Mutex<Vec<LocalModel>>,
     settings: LlamaCppSettings,
@@ -197,6 +201,11 @@ pub struct Supervisor {
     /// Per model, the draft model its server failed to start with and why: it loads without
     /// that draft until its settings or the installed models change.
     draft_failed: Mutex<HashMap<String, (String, String)>>,
+    /// Per model, how its last load ended when its server exited, until a load succeeds or the
+    /// model or its settings change.
+    load_failures: Mutex<HashMap<String, LoadFailure>>,
+    /// Models the user switched off, which are never named as a replacement.
+    not_offered: Mutex<HashSet<String>>,
     /// Why each waiting holder's call waits, while it does.
     waits: Mutex<HashMap<String, LocalWait>>,
     events: broadcast::Sender<SwapEvent>,

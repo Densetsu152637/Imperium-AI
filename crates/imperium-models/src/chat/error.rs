@@ -23,6 +23,9 @@ pub struct Completion {
 pub enum ModelError {
     #[error("request to the model endpoint failed: {0}")]
     Http(#[from] reqwest::Error),
+    /// The model used up what one call may think and never answered; the message says so.
+    #[error("{0}")]
+    NoAnswer(String),
     #[error("model endpoint returned HTTP {status}: {body}")]
     Status {
         status: u16,

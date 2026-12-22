@@ -914,3 +914,49 @@ async fn writes_open_a_path_reached_in_the_same_case() {
         cfg!(any(windows, target_os = "macos"))
     );
 }
+
+#[tokio::test]
+async fn an_edit_answers_with_the_changed_region_as_read_file_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    write_file(&workspace, "a.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
+        .await
+        .unwrap();
+    let result = edit_file(&workspace, "a.txt", "four", "FOUR\n4b", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        "edited a.txt\n     2\ttwo\n     3\tthree\n     4\tFOUR\n     5\t4b\n     6\tfive\n     7\tsix\n"
+    );
+}
+
+#[tokio::test]
+async fn replace_all_shows_the_count_and_each_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    let text: String = (1..=30)
+        .map(|n| if n % 14 == 1 { "old\n" } else { "-\n" })
+        .collect();
+    write_file(&workspace, "a.txt", &text).await.unwrap();
+    let result = edit_file(&workspace, "a.txt", "old", "newer", true)
+        .await
+        .unwrap();
+    assert!(
+        result.starts_with("edited a.txt (3 replacements)\n"),
+        "{result}"
+    );
+    for line in [1, 15, 29] {
+        assert!(result.contains(&format!("{line:>6}\tnewer\n")), "{result}");
+    }
+}
+
+#[tokio::test]
+async fn rewriting_a_file_says_how_many_lines_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    let first = write_file(&workspace, "a.txt", "a\nb\nc\n").await.unwrap();
+    assert_eq!(first, "wrote 6 bytes to a.txt");
+    let again = write_file(&workspace, "a.txt", "a\nB\nc\n").await.unwrap();
+    assert_eq!(again, "wrote 6 bytes to a.txt (1 line changed)");
+}

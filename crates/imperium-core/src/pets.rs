@@ -1,14 +1,19 @@
 //! The daemon's pet: one arbiter fed by every session's events, so every client shows the same
 //! pet in the same state. State changes go to clients as `pet.state` notifications. Pets see
 //! agent status only, never transcript content, and never call a model.
+//!
+//! Its sources are the agents of every session (`<session>/<agent>`), requests from unattended
+//! work (`approval:<id>`) and scheduled runs (`schedule:<id>`).
 
 use imperium_api::time::unix_ms;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use imperium_pets::{Arbiter, Pet, PetEvent, Shown, discover};
-use imperium_protocol::methods::{PET_STATE, PetInfo, PetStateInfo};
+use imperium_protocol::jsonrpc::Notification;
+use imperium_protocol::methods::{PET_STATE, PetInfo, PetStateInfo, SCHEDULE_EVENT};
 use imperium_protocol::session::{AgentEvent, SessionEvent};
 use tokio::sync::{broadcast, mpsc};
 
@@ -16,12 +21,40 @@ use crate::DaemonState;
 
 const TICK: Duration = Duration::from_millis(250);
 
+/// What the arbiter's task is told.
+#[derive(Debug)]
+enum Message {
+    /// A source's own event.
+    Event(String, PetEvent),
+    /// A request that stands for a call of this session waits for an answer.
+    SessionAsked(String),
+    /// Such a request is over.
+    SessionAnswered(String),
+}
+
 #[derive(Debug)]
 pub struct PetEngine {
-    events: mpsc::UnboundedSender<(String, PetEvent)>,
+    events: mpsc::UnboundedSender<Message>,
     pets: Vec<Pet>,
     selected: String,
-    state: Mutex<Option<PetStateInfo>>,
+    /// The last state sent, and when.
+    state: Mutex<Option<(PetStateInfo, Instant)>>,
+}
+
+/// Keeps the pet waiting for the answer to one request, until dropped.
+#[derive(Debug)]
+pub(crate) struct PetWait {
+    events: mpsc::UnboundedSender<Message>,
+    /// What the pet is told at the end; taken by the drop.
+    end: Option<Message>,
+}
+
+impl Drop for PetWait {
+    fn drop(&mut self) {
+        if let Some(end) = self.end.take() {
+            let _ = self.events.send(end);
+        }
+    }
 }
 
 impl PetEngine {
@@ -60,10 +93,10 @@ impl PetEngine {
             Arc::downgrade(daemon),
             arbiter,
             receiver,
+            // Subscribed here, not in the task, so a run that starts at once is not missed.
+            daemon.announcements(),
         ));
-        let _ = engine
-            .events
-            .send(("daemon".into(), PetEvent::Once("waving".into())));
+        engine.report("daemon".into(), PetEvent::Once("waving".into()));
         Some(engine)
     }
 
@@ -75,11 +108,20 @@ impl PetEngine {
         &self.selected
     }
 
+    /// The current state, as `pet.state` would send it now.
     pub fn state(&self) -> Option<PetStateInfo> {
-        self.state
+        let (state, sent) = self
+            .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone()?;
+        // Counted from when it was sent rather than read from the system clock, which may have
+        // been set since: the time between `since_unix_ms` and this is what clients draw by.
+        let now = state.now_unix_ms.map(|then| then + millis(sent));
+        Some(PetStateInfo {
+            now_unix_ms: now,
+            ..state
+        })
     }
 
     /// A strip PNG for an animation the pet draws; the selected pet when `pet_id` is `None`.
@@ -88,7 +130,30 @@ impl PetEngine {
     }
 
     pub fn report(&self, source: String, event: PetEvent) {
-        let _ = self.events.send((source, event));
+        let _ = self.events.send(Message::Event(source, event));
+    }
+
+    /// The pet waits for the answer to approval request `id` until the returned value is
+    /// dropped. A request that stands for a session's call (`session_id`) is no source of its
+    /// own: the session's `PermissionRequested` already made the pet wait, and here only the end
+    /// of that wait is told.
+    pub(crate) fn wait_for_approval(&self, id: u64, session_id: Option<&str>) -> PetWait {
+        let source = format!("approval:{id}");
+        let (begin, end) = match session_id {
+            Some(session) => (
+                Message::SessionAsked(session.into()),
+                Message::SessionAnswered(session.into()),
+            ),
+            None => (
+                Message::Event(source.clone(), PetEvent::Loop("waiting".into())),
+                Message::Event(source, PetEvent::Clear),
+            ),
+        };
+        let _ = self.events.send(begin);
+        PetWait {
+            events: self.events.clone(),
+            end: Some(end),
+        }
     }
 
     /// Follows a session's events for the pet. Subagents are their own sources.
@@ -181,43 +246,144 @@ pub(crate) fn pet_events(event: &SessionEvent) -> Vec<PetEvent> {
     }
 }
 
-fn info(pet_id: &str, shown: &Shown, started: Instant, epoch: u64) -> PetStateInfo {
-    let since_start = shown.since;
-    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+fn millis(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `shown` as clients get it. `started` is the arbiter's zero and `now` the system clock.
+fn info(pet_id: &str, shown: &Shown, started: Instant, now: u64) -> PetStateInfo {
+    let shown_for = millis(started).saturating_sub(shown.since);
     PetStateInfo {
         pet_id: pet_id.to_string(),
         animation: shown.animation.name.clone(),
         frames: shown.animation.frames,
         durations: shown.animation.durations.clone(),
         looping: shown.animation.looping,
-        since_unix_ms: epoch.saturating_sub(elapsed.saturating_sub(since_start)),
+        since_unix_ms: now.saturating_sub(shown_for),
         hidden: shown.hidden,
+        now_unix_ms: Some(now),
     }
+}
+
+/// How many of something are open, by name.
+#[derive(Debug, Default)]
+struct Open(HashMap<String, usize>);
+
+impl Open {
+    fn begin(&mut self, name: &str) {
+        *self.0.entry(name.to_string()).or_default() += 1;
+    }
+
+    /// Ends one; whether it was the last.
+    fn end(&mut self, name: &str) -> bool {
+        match self.0.get_mut(name) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => self.0.remove(name).is_some(),
+            None => false,
+        }
+    }
+}
+
+/// The arbiter with what is open around it.
+struct Feed {
+    arbiter: Arbiter,
+    /// Requests waiting for an answer, by the session whose call they stand for.
+    asked: Open,
+    /// Runs in progress, by schedule (a schedule may allow its runs to overlap).
+    runs: Open,
+}
+
+impl Feed {
+    fn new(arbiter: Arbiter) -> Self {
+        Feed {
+            arbiter,
+            asked: Open::default(),
+            runs: Open::default(),
+        }
+    }
+
+    fn message(&mut self, message: Message, now: u64) -> Option<Shown> {
+        match message {
+            Message::Event(source, event) => self.arbiter.handle(&source, event, now),
+            Message::SessionAsked(session) => {
+                self.asked.begin(&session);
+                None
+            }
+            Message::SessionAnswered(session) => self
+                .asked
+                .end(&session)
+                .then(|| self.arbiter.answered(&format!("{session}/"), now))
+                .flatten(),
+        }
+    }
+
+    /// A schedule's run works from its start to its end, whatever it runs. Only the schedule's
+    /// id and the run's status are read, never the summary.
+    fn notice(&mut self, notice: &Notification, now: u64) -> Option<Shown> {
+        if notice.method != SCHEDULE_EVENT {
+            return None;
+        }
+        let id = notice.params["schedule_id"].as_str()?;
+        let event = match notice.params["status"].as_str()? {
+            "started" => {
+                self.runs.begin(id);
+                PetEvent::Loop("working".into())
+            }
+            "completed" | "failed" if self.runs.end(id) => PetEvent::Clear,
+            _ => return None,
+        };
+        self.arbiter.handle(&schedule_source(id), event, now)
+    }
+
+    /// Notices were lost, a run's end perhaps among them: no run holds the pet any longer.
+    fn notices_lost(&mut self, now: u64) -> Option<Shown> {
+        let runs = std::mem::take(&mut self.runs);
+        runs.0.into_keys().fold(None, |changed, id| {
+            self.arbiter
+                .handle(&schedule_source(&id), PetEvent::Clear, now)
+                .or(changed)
+        })
+    }
+}
+
+fn schedule_source(id: &str) -> String {
+    format!("schedule:{id}")
 }
 
 async fn run(
     engine: Weak<PetEngine>,
     daemon: Weak<DaemonState>,
-    mut arbiter: Arbiter,
-    mut events: mpsc::UnboundedReceiver<(String, PetEvent)>,
+    arbiter: Arbiter,
+    mut events: mpsc::UnboundedReceiver<Message>,
+    mut notices: broadcast::Receiver<Notification>,
 ) {
+    let mut feed = Feed::new(arbiter);
     let started = Instant::now();
-    let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now = || millis(started);
     let mut ticks = tokio::time::interval(TICK);
     loop {
         let changed = tokio::select! {
             event = events.recv() => match event {
-                Some((source, event)) => arbiter.handle(&source, event, now()),
+                Some(message) => feed.message(message, now()),
                 None => return,
             },
-            _ = ticks.tick() => arbiter.tick(now()),
+            notice = notices.recv() => match notice {
+                Ok(notice) => feed.notice(&notice, now()),
+                Err(broadcast::error::RecvError::Lagged(_)) => feed.notices_lost(now()),
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            _ = ticks.tick() => feed.arbiter.tick(now()),
         };
         let Some(shown) = changed else { continue };
         let (Some(engine), Some(daemon)) = (engine.upgrade(), daemon.upgrade()) else {
             return;
         };
-        let state = info(&arbiter.pet().id, &shown, started, unix_ms());
-        *engine.state.lock().unwrap_or_else(PoisonError::into_inner) = Some(state.clone());
+        let state = info(&feed.arbiter.pet().id, &shown, started, unix_ms());
+        *engine.state.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((state.clone(), Instant::now()));
         daemon.announce(PET_STATE, state);
     }
 }
@@ -255,5 +421,58 @@ mod tests {
             pet_events(&text).is_empty(),
             "pets never see transcript content"
         );
+    }
+
+    fn feed() -> Feed {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../pets/pixel-clawd");
+        let pet = Pet::load(std::path::Path::new(folder)).unwrap();
+        Feed::new(Arbiter::new(pet, 0, 300_000, false))
+    }
+
+    fn shown(feed: &Feed) -> &str {
+        &feed.arbiter.shown().animation.name
+    }
+
+    fn run(status: &str) -> Notification {
+        let params = serde_json::json!({
+            "schedule_id": "nightly", "status": status, "session_id": null, "summary": "secret",
+        });
+        Notification::new(SCHEDULE_EVENT, params)
+    }
+
+    #[test]
+    fn overlapping_runs_hold_the_pet_until_the_last_ends() {
+        let mut feed = feed();
+        feed.notice(&run("deferred"), 1_000);
+        assert_eq!(shown(&feed), "idle");
+        feed.notice(&run("started"), 2_000);
+        feed.notice(&run("started"), 3_000);
+        feed.notice(&run("completed"), 4_000);
+        assert_eq!(shown(&feed), "working");
+        feed.notice(&run("failed"), 5_000);
+        assert_eq!(shown(&feed), "idle");
+    }
+
+    #[test]
+    fn lost_notices_never_leave_the_pet_working() {
+        let mut feed = feed();
+        feed.notice(&run("started"), 1_000);
+        feed.notices_lost(3_000);
+        assert_eq!(shown(&feed), "idle");
+        // The end that arrives after all changes nothing.
+        assert_eq!(feed.notice(&run("completed"), 4_000), None);
+    }
+
+    #[test]
+    fn a_session_waits_until_the_last_of_its_requests_is_answered() {
+        let mut feed = feed();
+        let waiting = PetEvent::Loop("waiting".into());
+        feed.message(Message::Event("s/root".into(), waiting), 1_000);
+        feed.message(Message::SessionAsked("s".into()), 1_000);
+        feed.message(Message::SessionAsked("s".into()), 1_100);
+        feed.message(Message::SessionAnswered("s".into()), 3_000);
+        assert_eq!(shown(&feed), "waiting");
+        feed.message(Message::SessionAnswered("s".into()), 4_000);
+        assert_eq!(shown(&feed), "working");
     }
 }

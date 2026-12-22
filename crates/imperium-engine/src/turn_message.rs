@@ -3,7 +3,11 @@
 //! `context.append_task` put the same parts before the message's text, so a Ratio turn reads the
 //! load manifest, recalled memories and attached files as a native turn does.
 
-use crate::breakdown::{Category, Spans, join_parts};
+use crate::breakdown::{Category, PART_SEPARATOR, Spans, join_parts};
+
+/// What the user is told when a model, asked again, still gave no answer.
+pub(crate) const NO_ANSWER_NOTICE: &str =
+    "the model gave no answer, neither text nor a tool call; send another message to continue";
 
 /// What goes before a turn's text in its user message, in order: the harness aids (native turns
 /// only), the load manifest, recalled memories and attached files' text, each already made safe.
@@ -20,6 +24,19 @@ impl TurnPreamble {
         let mut parts = self.parts.clone();
         parts.push((Category::User, defang_text(self.defang, text)));
         join_parts(parts)
+    }
+
+    /// As [`TurnPreamble::message`], with the `data` blocks that came with the turn after `text`.
+    /// They are a part of their own: whoever wrote them, it was not the user.
+    pub(crate) fn message_with_data(&self, text: String, data: &[String]) -> (String, Spans) {
+        let (mut content, mut spans) = self.message(text);
+        for block in data {
+            content.push_str(PART_SEPARATOR);
+            let start = content.len();
+            content.push_str(&defang_text(self.defang, block.clone()));
+            spans.push((Category::Attachments, start..content.len()));
+        }
+        (content, spans)
     }
 }
 
@@ -55,6 +72,25 @@ mod tests {
             [Category::Manifest, Category::Memories, Category::User]
         );
         assert_eq!(&content[spans[2].1.clone()], "hello");
+    }
+
+    #[test]
+    fn data_that_came_with_the_turn_is_not_the_users_text() {
+        let data = ["one".to_owned(), "two".to_owned()];
+        let (content, spans) = TurnPreamble::default().message_with_data("hello".into(), &data);
+        assert_eq!(content, "hello\n\none\n\ntwo");
+        let parts: Vec<_> = spans
+            .into_iter()
+            .map(|(category, range)| (category, &content[range]))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (Category::User, "hello"),
+                (Category::Attachments, "one"),
+                (Category::Attachments, "two"),
+            ]
+        );
     }
 
     #[test]

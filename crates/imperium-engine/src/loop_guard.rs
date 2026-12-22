@@ -33,6 +33,17 @@ const MAX_PERIOD: usize = 8;
 /// Whether the tool only looks: a different call to one of them does not start the count
 /// again. From the tools' own metadata (a built-in file tool's access, a model-facing tool's
 /// `read_only`); a tool nothing is known about (a plugin's, an MCP server's) changes things.
+/// The part of a result that says how a call went. An edit's result goes on to show the file
+/// around the change, whose line numbers move with each repeat of the same edit, so only its
+/// first line counts.
+fn outcome<'a>(name: &str, result: &'a str) -> &'a str {
+    if imperium_tools::Invocation::access_of(name) == Some(imperium_tools::Access::Write) {
+        imperium_tools::without_content(result)
+    } else {
+        result
+    }
+}
+
 fn observing(name: &str) -> bool {
     imperium_tools::Invocation::access_of(name) == Some(imperium_tools::Access::Read)
         || imperium_protocol::tools::is_read_only(name)
@@ -133,21 +144,53 @@ impl LoopGuard {
 
     /// Notes a finished tool call: its name, its arguments as sent, and what it returned.
     pub(crate) fn record_call(&mut self, name: &str, arguments: &str, result: &str) {
-        if !self.config.enabled || WAITING.contains(&name) {
+        // A call that could not be read, whose command or path was refused as it stood, or whose
+        // tool does not exist ran nothing. It counts as one entry, whatever its text: a model
+        // that writes the broken call a little differently each time makes no progress either.
+        let refused_text = result
+            .strip_prefix("error: ")
+            .is_some_and(|why| why.starts_with(imperium_tools::NOTHING_RAN));
+        if crate::agent::call_repair::unreadable(arguments) || refused_text {
+            self.record_idle(format!("{name}(arguments that could not be used)"));
+        } else if crate::agent::call_repair::is_unknown_tool(result) {
+            self.record_idle("a call to a tool that does not exist".to_owned());
+        } else if !WAITING.contains(&name) {
+            // An allowed call ends a run of refused ones; a call that ran nothing does not.
+            self.refused.clear();
+            self.refused_streak = 0;
+            let canonical = canonical_arguments(arguments);
+            let call = Call {
+                key: hash(&(name, &canonical)),
+                result: hash(&outcome(name, result)),
+                label: label(name, &canonical),
+            };
+            self.record(call, !observing(name));
+        }
+    }
+
+    /// Notes a call to `name`, a tool the caller does not have, which nothing could run.
+    pub(crate) fn record_unlisted(&mut self, name: &str) {
+        self.record_idle(format!("{name}(not among the tools here)"));
+    }
+
+    /// Notes a call that ran nothing: it neither waits nor changes anything, whatever its tool.
+    fn record_idle(&mut self, label: String) {
+        let call = Call {
+            key: hash(&label),
+            result: 0,
+            label,
+        };
+        self.record(call, false);
+    }
+
+    /// Notes `call`, which may have changed something when `changes`.
+    fn record(&mut self, call: Call, changes: bool) {
+        if !self.config.enabled {
             return;
         }
-        // An allowed call ends a run of refused ones.
-        self.refused.clear();
-        self.refused_streak = 0;
-        let canonical = canonical_arguments(arguments);
-        let call = Call {
-            key: hash(&(name, &canonical)),
-            result: hash(&result),
-            label: label(name, &canonical),
-        };
         let repeats_last = self.calls.back() == Some(&call);
         let novel = !self.calls.contains(&call);
-        if !observing(name) && !repeats_last && novel {
+        if changes && !repeats_last && novel {
             // A call that changes things, and did not just happen with the same result, is
             // progress: what came before it no longer counts. One that did (a failing edit
             // or test tried again) keeps the history, so a cycle through it is seen.
@@ -294,7 +337,8 @@ impl LoopGuard {
 
 /// The tell-the-model notice for a first detection.
 pub(crate) fn nudge_text(what: &str) -> String {
-    format!("<loop-notice>{}</loop-notice>", nudge_body(what))
+    let body = imperium_api::framing::defuse_harness_tags(&nudge_body(what));
+    format!("<loop-notice>{body}</loop-notice>")
 }
 
 /// The words of [`nudge_text`] without its tag, for a caller that frames the notice itself.
@@ -390,6 +434,69 @@ mod tests {
     }
 
     #[test]
+    fn calls_that_could_not_be_read_are_counted_whatever_their_tool() {
+        // A waiting tool, and two that change things in turn: none of these calls ran.
+        for names in [&["command_output"][..], &["write_file", "run_command"][..]] {
+            let mut guard = guard();
+            let mut found = Vec::new();
+            for turn in 0..names.len() * 6 {
+                // Never the same text twice.
+                let (name, broken) = (names[turn % names.len()], format!("{{x{turn}"));
+                found.extend(round(&mut guard, name, &broken, &format!("error {turn}")));
+            }
+            assert!(
+                matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
+                "{names:?}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_commands_and_paths_are_counted_whatever_their_text() {
+        let mut guard = guard();
+        let mut found = Vec::new();
+        for turn in 0..6 {
+            let arguments = format!(r#"{{"command":"echo D:\new{turn}"}}"#);
+            let error = imperium_tools::ToolError::ControlText(format!("text {turn}"));
+            let answer = format!("error: {error}");
+            found.extend(round(&mut guard, "run_command", &arguments, &answer));
+        }
+        assert!(
+            matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn calls_to_tools_that_do_not_exist_are_counted_whatever_their_name() {
+        let mut guard = guard();
+        let mut found = Vec::new();
+        for turn in 0..6 {
+            let name = format!("read_fil{turn}");
+            let answer = format!("error: unknown tool {name:?}\nClosest valid names: read_file.");
+            found.extend(round(&mut guard, &name, "{}", &answer));
+        }
+        assert!(
+            matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn refused_calls_are_counted_per_tool() {
+        let mut guard = guard();
+        let mut found = Vec::new();
+        for turn in 0..12 {
+            guard.record_unlisted(["write_file", "run_command"][turn % 2]);
+            found.extend(guard.end_round(""));
+        }
+        assert!(
+            matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn the_same_call_with_the_same_result_nudges_then_stops() {
         let mut guard = guard();
         assert_eq!(round(&mut guard, "read_file", r#"{"path":"a"}"#, "x"), None);
@@ -405,6 +512,21 @@ mod tests {
             round(&mut guard, "read_file", r#"{"path":"a"}"#, "x"),
             Some(Detection::Stop(_))
         ));
+    }
+
+    #[test]
+    fn an_edit_repeated_with_another_region_is_still_the_same_result() {
+        let mut guard = guard();
+        let mut found = None;
+        for region in ["     1\ta", "     2\ta", "     3\ta"] {
+            found = round(
+                &mut guard,
+                "edit_file",
+                "{}",
+                &format!("edited a.txt\n{region}\n"),
+            );
+        }
+        assert!(matches!(found, Some(Detection::Nudge(_))), "{found:?}");
     }
 
     #[test]
@@ -688,6 +810,21 @@ mod tests {
             assert_eq!(refused(&mut guard, &args), None);
             assert_eq!(round(&mut guard, "write_file", &args, "ok"), None);
         }
+    }
+
+    /// A call that could not be read or has no such tool ran nothing, so it is no way out of a run
+    /// of refused ones.
+    #[test]
+    fn a_call_that_ran_nothing_does_not_end_the_run_of_refused_ones() {
+        let mut guard = guard();
+        assert_eq!(refused(&mut guard, r#"{"n":1}"#), None);
+        assert_eq!(refused(&mut guard, r#"{"n":2}"#), None);
+        guard.record_unlisted("write_file");
+        assert_eq!(guard.end_round(""), None);
+        assert!(matches!(
+            refused(&mut guard, r#"{"n":3}"#),
+            Some(Detection::Nudge(_))
+        ));
     }
 
     #[test]

@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// How a turn that was running when the daemon stopped is failed.
+const CUT_OFF_RUNNING: &str = "the daemon stopped during this turn";
+
+/// How a stopped turn that was not kept is failed.
+const CUT_OFF_STOPPED: &str =
+    "this stopped turn could not be kept across the restart; send the message again";
+
+/// Whether a turn's failure `message` says that a restart cut the turn off, rather than that the
+/// turn ran and failed.
+pub fn cut_off_by_restart(message: &str) -> bool {
+    [CUT_OFF_RUNNING, CUT_OFF_STOPPED].contains(&message)
+}
+
 /// What a session's task starts with besides its configuration.
 pub(super) struct Started {
     pub(super) bridge: Arc<BridgeResults>,
@@ -9,6 +22,8 @@ pub(super) struct Started {
     pub(super) inboxes: Arc<Inboxes>,
     pub(super) agents: Arc<AgentStore>,
     pub(super) slot: SharedSlot,
+    /// See [`Session::asked_before_start`].
+    pub(super) requests_before: u64,
     pub(super) effort: SessionEffort,
     pub(super) replay: Option<Arc<dyn crate::SubagentReplay>>,
     pub(super) report_inbox: Option<Arc<dyn crate::ReportInbox>>,
@@ -44,6 +59,7 @@ pub(super) async fn run(
         checkpoints: config.checkpoints.clone(),
     };
     let (shared, bridge, root_agent) = build_shared(config, started, loaded_skills);
+    shared.inboxes.announce_dropped();
     shared
         .hook(
             HookEvent::SessionStart,
@@ -134,7 +150,7 @@ fn build_shared(
         session_id: config.id.clone(),
         controls: Arc::clone(&emitter.controls),
         emitter,
-        broker: PermissionBroker::default(),
+        broker: PermissionBroker::starting_after(started.requests_before),
         runtime: Arc::new(crate::runtime::ModelRuntime::new(
             config.clients,
             reqwest::Client::new(),
@@ -154,12 +170,13 @@ fn build_shared(
         attachments: config.attachments,
         auto_permissions: config.auto_permissions,
         auto_guard: Mutex::default(),
+        flagged_models: Default::default(),
         user_requests: Mutex::default(),
         descriptions: Mutex::new(std::collections::HashMap::new()),
         labels: Mutex::default(),
         attended: config.attended,
         // A pre-approved `run_command` is honoured through `pre_approved` (never for a floored
-        // call); it is not a session allowance, which covers one exact command line only.
+        // call); it is not a session allowance, which no command has.
         allowed_tools: Mutex::new(
             config
                 .pre_approved
@@ -186,7 +203,7 @@ fn build_shared(
         background: config.background,
         tokens: TokenCounter::default(),
         artefacts: Artefacts::default(),
-        questions: QuestionBroker::default(),
+        questions: QuestionBroker::starting_after(started.requests_before),
         chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
         chunk_agents: AtomicUsize::new(0),
         snapshot_ready: tokio::sync::watch::channel(true).0,
@@ -288,10 +305,8 @@ fn restore_root(
     // A turn the restart cut off never finished; say so, so clients stop waiting for it. A
     // stopped turn whose conversation was kept has not ended: it goes on.
     let failure = match cut_off {
-        CutOff::Running => Some("the daemon stopped during this turn"),
-        CutOff::Stopped if !is_held => {
-            Some("this stopped turn could not be kept across the restart; send the message again")
-        }
+        CutOff::Running => Some(CUT_OFF_RUNNING),
+        CutOff::Stopped if !is_held => Some(CUT_OFF_STOPPED),
         CutOff::Stopped | CutOff::No => None,
     };
     if let Some(message) = failure {
@@ -367,6 +382,8 @@ pub(super) fn serve_busy(
         }) => shared.questions.resolve(request_id, answers),
         // Busy: the message waits, or (steering) joins the turn at its next safe point.
         Some(Command::Message(message)) => shared.inboxes.queue_for_root(message),
+        // The model waits in the controls for the turn boundary.
+        Some(Command::ApplyNextModel) => {}
         // Never while busy: the conversation is in use. Answered at once, so a picker never
         // waits on a turn (or the model call before it) that is stuck.
         Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
@@ -476,6 +493,7 @@ pub(super) async fn run_bridged_calls(
                         Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
                             let _ = reply.send(Err(SwitchError::Busy));
                         }
+                        Some(Command::ApplyNextModel) => {}
                         Some(Command::SetHarness { reply, .. }) => {
                             let _ = reply.send(Err(SwitchError::Busy));
                         }
@@ -489,7 +507,6 @@ pub(super) async fn run_bridged_calls(
                 }
             }
         };
-        root.end_bridged();
         bridge.finish(&run.id, ok, output);
     }
     open
@@ -507,6 +524,7 @@ pub(super) fn harness_name(shared: &Shared) -> String {
 /// handle was dropped) or `stopped`. They run detached, so ending never waits for them.
 pub(super) fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
     crate::knowledge::session_closed(shared);
+    shared.controls.set_over();
     shared.runtime.drop_saved_pools();
     shared.observe_in(
         &shared.workspace,
@@ -518,6 +536,27 @@ pub(super) fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
 
 /// The longest observer-only hooks (see [`Shared::observe_in`]) may run in all.
 pub(super) const OBSERVER_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The root agent of a session that had no model, on the one it is given. Nothing is loaded
+/// now: the first turn loads the model and fits the conversation to it.
+fn first_model(
+    shared: &Arc<Shared>,
+    model: &Mutex<Option<String>>,
+    target: ResolvedModel,
+) -> (Agent, ContextFit) {
+    let spec = target.spec.clone();
+    *lock(&shared.root_model) = Some(target.clone());
+    let mut root = Agent::new(
+        ROOT_AGENT.into(),
+        Arc::clone(shared),
+        target,
+        true,
+        "root".into(),
+    );
+    let fit = root.adopt_first_model();
+    *lock(model) = Some(spec);
+    (root, fit)
+}
 
 /// Holds a session that has no model until one is set: messages wait in the root's queue and
 /// the status says a model is needed. Returns the root agent on the model it was given, or
@@ -559,22 +598,18 @@ pub(super) async fn wait_for_model(
                 model: target,
                 reply,
             } => {
-                // Nothing is loaded now: the first turn loads the model and fits the
-                // conversation to it.
-                let spec = target.spec.clone();
-                *lock(&shared.root_model) = Some((*target).clone());
-                let mut root = Agent::new(
-                    ROOT_AGENT.into(),
-                    Arc::clone(shared),
-                    *target,
-                    true,
-                    "root".into(),
-                );
-                let fit = root.adopt_first_model();
-                *lock(model) = Some(spec);
+                let (root, fit) = first_model(shared, model, *target);
                 needs_model(false);
                 let _ = reply.send(Ok(fit));
                 return Some(root);
+            }
+            Command::ApplyNextModel => {
+                if let Some((target, applied)) = shared.controls.take_next_model() {
+                    let (root, _) = first_model(shared, model, target);
+                    needs_model(false);
+                    let _ = applied.send(());
+                    return Some(root);
+                }
             }
             Command::Compact { reply } => {
                 let _ = reply.send(Err(SwitchError::NoModel));

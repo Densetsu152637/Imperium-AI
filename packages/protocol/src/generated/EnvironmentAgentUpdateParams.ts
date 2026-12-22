@@ -11,4 +11,9 @@ initiative?: Initiative,
  * Replaces the agent's permission profile; it applies at once, to the agent's running
  * session and to the sessions it started.
  */
-permissions?: AgentPermissions, };
+permissions?: AgentPermissions, 
+/**
+ * A new model (id, spec or alias); an empty string goes back to the default model, absent
+ * leaves it as it is. It applies from the agent's next turn and keeps its session.
+ */
+model?: string, };

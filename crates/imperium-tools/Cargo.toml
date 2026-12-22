@@ -25,6 +25,8 @@ serde_json = "1.0.154"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["process", "fs", "time", "io-util", "rt", "macros", "sync"] }
+# Line diff for the changed-line count of a rewritten file.
+similar = "3.2.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Tier 1 on a server: restricts the command's own file and TCP access before it runs, with no

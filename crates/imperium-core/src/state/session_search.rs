@@ -17,6 +17,7 @@ use imperium_memory::retrieval::Embedder;
 use imperium_memory::sessions::{SearchHit, SearchQuery, SearchScope, SessionIndex, SessionSource};
 use imperium_protocol::methods::{
     SearchHighlight, SessionSearchHit, SessionSearchParams, SessionSearchResult,
+    UNSORTED_ENVIRONMENT,
 };
 use serde::Deserialize;
 
@@ -357,8 +358,9 @@ impl DaemonState {
             .ok_or_else(|| format!("session {session_id} is not running"))?;
         let summary = self.summary(&session);
         Ok(match summary.environment_id {
-            Some(id) => SearchScope::Environment(id),
-            None => SearchScope::Folder(summary.project_dir),
+            // Sessions outside every project have nothing in common but their folder.
+            Some(id) if id != UNSORTED_ENVIRONMENT => SearchScope::Environment(id),
+            _ => SearchScope::Folder(summary.project_dir),
         })
     }
 }

@@ -152,7 +152,9 @@ impl Connection {
                     let env = envs.get(&p.environment_id).ok_or_else(|| {
                         failed(EnvironmentError::NotFound(p.environment_id.clone()))
                     })?;
-                    Ok(EnvironmentAgentListResult { agents: env.agents })
+                    let mut agents = env.agents;
+                    self.state.project_agents().fill_start_errors(&mut agents);
+                    Ok(EnvironmentAgentListResult { agents })
                 });
             }
             EnvironmentAgentCreate::NAME => {
@@ -167,6 +169,13 @@ impl Connection {
                         .map(crate::permissions::checked_agent_permissions)
                         .transpose()
                         .map_err(|message| failed(EnvironmentError::Invalid(message)))?;
+                    let model = p
+                        .model
+                        .as_deref()
+                        .map(crate::environments::checked_agent_model)
+                        .transpose()
+                        .map_err(failed)?
+                        .flatten();
                     let agent = envs
                         .add_agent(&p.environment_id, &p.name, p.role.as_deref())
                         .map_err(failed)?;
@@ -182,6 +191,12 @@ impl Connection {
                     let agent = match &permissions {
                         Some(permissions) => envs
                             .set_agent_permissions(&p.environment_id, &agent.id, permissions)
+                            .map_err(failed)?,
+                        None => agent,
+                    };
+                    let agent = match model {
+                        Some(model) => envs
+                            .set_agent_model(&p.environment_id, &agent.id, Some(model))
                             .map_err(failed)?,
                         None => agent,
                     };
@@ -205,13 +220,21 @@ impl Connection {
             }
             EnvironmentAgentUpdate::NAME => {
                 call::<EnvironmentAgentUpdate>(params, |p: EnvironmentAgentUpdateParams| {
-                    // Its permission profile and its initiative say what it may do on its own.
-                    if p.permissions.is_some() || p.initiative.is_some() {
+                    // Its permission profile and its initiative say what it may do on its own,
+                    // and its model where its conversation is sent and what it costs.
+                    if p.permissions.is_some() || p.initiative.is_some() || p.model.is_some() {
                         self.user_only_widening(
                             false,
-                            "change a persistent agent's permissions or initiative",
+                            "change a persistent agent's permissions, initiative or model",
                         )?;
                     }
+                    // Checked before anything changes, so a refused name changes nothing.
+                    let model = p
+                        .model
+                        .as_deref()
+                        .map(crate::environments::checked_agent_model)
+                        .transpose()
+                        .map_err(failed)?;
                     let permissions = p
                         .permissions
                         .as_ref()
@@ -246,6 +269,21 @@ impl Connection {
                         }
                         None => agent,
                     };
+                    let mut model_changed = false;
+                    let agent = match model {
+                        Some(model) if model != agent.model => {
+                            model_changed = true;
+                            let cleared = model.is_none();
+                            let agent = envs
+                                .set_agent_model(&p.environment_id, &agent.id, model)
+                                .map_err(failed)?;
+                            self.state
+                                .project_agents()
+                                .note_model_cleared(&agent.id, cleared);
+                            agent
+                        }
+                        _ => agent,
+                    };
                     // Only a changed name or role restarts the agent (resuming its
                     // conversation); saving the same values leaves it running untouched.
                     let changed = before.is_none_or(|before| {
@@ -262,6 +300,13 @@ impl Connection {
                             &p.environment_id,
                         );
                         could_not_start
+                    } else if model_changed {
+                        // The session is kept: the switch applies from its next turn.
+                        crate::project_agent::apply_agent_model(
+                            &self.state,
+                            &p.environment_id,
+                            &agent.id,
+                        )
                     } else {
                         Vec::new()
                     };

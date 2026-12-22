@@ -293,6 +293,22 @@ pub(super) fn backend_name(backend: SecretBackend) -> &'static str {
 impl crate::secrets::Sealed for AutoSecrets {}
 
 impl SecretStore for AutoSecrets {
+    /// The encrypted file's names while it is the store in use, or while a leftover one is still
+    /// read before the keychain, which itself cannot list. A leftover file that cannot be read
+    /// is ignored, as it is for a load.
+    fn stored_names(&self) -> Result<Option<Vec<SecretName>>, SecretError> {
+        if self.backend == SecretBackend::EncryptedFile {
+            return self.file.stored_names();
+        }
+        if !self.file.exists() {
+            return Ok(None);
+        }
+        Ok(self.file.names().map(Some).unwrap_or_else(|error| {
+            tracing::warn!(%error, "the leftover encrypted secret file could not be listed");
+            None
+        }))
+    }
+
     fn load_raw(
         &self,
         name: &SecretName,

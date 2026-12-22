@@ -1,6 +1,7 @@
 //! The per-call effort policy behind `harness.adaptive_effort` (docs/04-models-and-routing.md,
 //! "Per-call effort"): a call that follows a tool result that worked thinks at `low` effort,
-//! since the model is carrying out a plan it already made; the first call of a turn and a call
+//! since the model is carrying out a plan it already made (a local model then has a quarter of its
+//! thinking limit, `crate::thinking`); the first call of a turn and a call
 //! after a failure think at the session's effort.
 
 use imperium_api::{ChatMessage, Effort};

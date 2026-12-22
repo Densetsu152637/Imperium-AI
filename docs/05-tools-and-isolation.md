@@ -5,8 +5,8 @@
 | Tool group  | Tools                                                     | Notes                                            |
 | ----------- | --------------------------------------------------------- | ------------------------------------------------ |
 | Files       | `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep` (implemented) | Exact-match edits (`old_string` must be unique, or `replace_all` changes every occurrence); reads numbered, capped at 2,000 lines and a window-sized character budget by default and paged with `offset`/`limit`; `list_dir` capped at 500 entries and paged with `offset`; [searches](#glob-and-grep-implemented) honour `.gitignore` and page with `offset` |
-| Execution   | `run_command`, `command_output`, `command_stop` (implemented) | Runs in the project root via `cmd /C` (the line passed verbatim) or `sh -c`; default timeout 120 s; returns exit code, stdout, stderr; `background: true` [returns a process id at once](#background-commands-implemented) |
-| Web         | `web.search`, `web.fetch`                                 | Search providers: SearXNG (self-hosted), Brave, Tavily, Kagi, Exa; pluggable. Pages are [cached](#fetch-cache-and-robotstxt-implemented) and `robots.txt` is honoured |
+| Execution   | `run_command`, `command_output`, `command_stop` (implemented) | Runs in the project root via `cmd /C` (the line passed verbatim) or `sh -c`; the tool's description and the system prompt name the shell of the session's workspace (`sh` in a sandbox, container or remote runtime) and send searches to `grep` and `glob`; default timeout 120 s; returns exit code, stdout, stderr; `background: true` [returns a process id at once](#background-commands-implemented) |
+| Web         | `web.search`, `web.fetch`                                 | Search providers: [local search](#local-search-implemented) (the default), SearXNG (self-hosted), Brave, Tavily, Kagi, Exa; pluggable. Pages are [cached](#fetch-cache-and-robotstxt-implemented) and `robots.txt` is honoured |
 | Browser     | `browser.open`, `browser.read`, `browser.act`, `browser.screenshot` | Chromium over CDP; visible or headless |
 | Agents      | `spawn_agent`, `await_tasks`, `send_to_task`, `cancel_task` | See [agent engine](03-agent-engine.md)        |
 | Media       | `media.generate`, `media.transcribe`                      | See [media](09-media-generation.md)              |
@@ -17,14 +17,14 @@
 Implemented in phase 8 (`imperium-web`): `web_fetch` reads an http(s) page as text (title,
 final URL, scripts and markup removed, long pages in chunks via `offset` and `limit`; non-text
 content is refused) and `web_search` queries the configured provider (`web.search` =
-`searxng` with `web.searxng_url`, or `brave`, `tavily`, `kagi` or `exa` with a key from the
+`local`, the default, `searxng` with `web.searxng_url`, or `brave`, `tavily`, `kagi` or `exa` with a key from the
 keychain, never from the settings file; `web.search_fallback` names more providers to try in
 order, see [resilience](#blocked-pages-and-search-fallbacks-implemented))
 and returns numbered results. Each provider implements the `SearchProvider` trait and is built
 from its `web.search` name by `SearchProviders`, so adding one is an implementation and a
 `register` call; unknown names leave search off. Agents are told to cite the sources they use
 with their URLs and to treat web content as data. Searching runs without asking; `web_fetch` asks unless the host
-is in `web.allow_domains` (subdomains included) or the user allowed fetching for the session.
+is in `web.allow_domains` (subdomains included), or a rule or the mode allows it.
 
 **Threat model: exfiltration through web tools.** Because searching never asks, an agent steered
 by injected content can put anything it has read (file contents, memory, another agent's answer)
@@ -32,7 +32,7 @@ into a `web_search` query, and so to the search provider; a `web_fetch` to an al
 carry data in its URL the same way. Domain rules limit where fetches go, not what queries say.
 This applies to every agent with the web tools, including [knowledge-agent](21-knowledge-agents.md)
 forks, which may use the web by the user's decision. Mitigations available today: turn search
-off (`web.search` unset), a [permission profile](#agent-permission-profiles-implemented) with
+off (`web.search = "none"` and no `web.search_fallback`), a [permission profile](#agent-permission-profiles-implemented) with
 local files only, or an ask rule on `web_search`; query screening is not built.
 
 ### Blocked pages and search fallbacks (implemented)
@@ -83,6 +83,23 @@ request carries the same honest `User-Agent` (`Imperium/<version> (AI agent web 
   write to `config.toml` is not checked. For real protection use the OS or container
   isolation tier, or an ask rule on `run_command`. Turning a provider on stays the user's
   decision.
+
+### Local search (implemented)
+
+`web.search = "local"`, the default, is a SearXNG that the daemon runs on this computer. Install it
+from Settings, Web and browser or with `imperium search local install`; both show each download with
+its source, size and digest, and the licence (AGPL-3.0; Imperium does not ship SearXNG). Until it is
+installed, `web_search` says so and tells the agent to ask the user.
+
+Searches go from this computer's address straight to the engines that are on, which see the address
+and the search but no cookies or account. SearXNG presents itself as a web browser; the honest
+`User-Agent` above is that of Imperium's own requests. An engine that shows a CAPTCHA or refuses
+searches is paused for the time SearXNG sets, also across restarts; Imperium does not try to get
+around it.
+
+`local_search.install`, `.update`, `.use` and `.remove` are answered only to a process of the user's
+own; the command floor asks for the same commands of an agent. The settings are `web.local.*`
+([10](10-configuration.md)).
 
 ### Fetch cache and robots.txt (implemented)
 
@@ -140,7 +157,7 @@ with), lower-cased, in ASCII form, without a trailing dot, so a backslash, useri
 internationalised name cannot make one host look like an allowed one; only http(s) URLs qualify.
 
 None of this changes the permission model: `web_fetch` still asks unless the host is in
-`web.allow_domains` or fetching is allowed for the session, the safety floor and permission modes
+`web.allow_domains` or a rule or the mode allows it, the safety floor and permission modes
 apply as before, and an agent profile that locks an agent to local files still removes the web
 tools.
 
@@ -365,7 +382,7 @@ error naming `ref` and `x` and `y`. The tools:
   naming it), and the permission rules judge each action as a call of that tool: a deny rule on
   `browser_type` or `browser_navigate` refuses a batch that types or navigates, before anyone is
   asked (`ToolProvider::contained_calls`). A batch is approved afresh every time, like a
-  download: *Always this session*, allow rules, pre-approval and `full` mode do not cover it, as
+  download: a session allowance, allow rules, pre-approval and `full` mode do not cover it, as
   one batch's approval must not let a different one run unasked. Its approval lists every action
   as it would be asked alone (never the text typed or the value set), and the first failure stops
   the rest: the result says what ran and what did not.
@@ -623,7 +640,9 @@ Both are read-only, so they never ask (an ask rule still asks, a deny rule still
   search cannot ask per file), and the output says how many; so `deny * **/.env` or
   `ask read_file .env` keeps secrets out of searches too, and `read_file` still asks for one.
 - A pattern without `/` matches the file name at any depth (`*.rs`); one with `/` matches the
-  path relative to the searched folder (`src/**/*.ts`); `{a,b}` gives alternatives. `grep`'s
+  path relative to the searched folder (`src/**/*.ts`); `{a,b}` gives alternatives. A name after
+  `**/` is a whole file or folder name: `**/test.mjs` finds `test.mjs` in any folder, and
+  `**/*test.mjs` also finds `check.test.mjs`. `grep`'s
   `glob` filters the files searched the same way.
 - `grep` prints `path:line:text` per matching line and `path-line-text` for up to 10 `context`
   lines around each, with `--` between groups; it skips binary files (a NUL byte in the first
@@ -658,6 +677,23 @@ it looks binary. Every command sent to the runtime is one quoted `sh -c` string;
 follows `-e` and the file names follow `--` or arrive on standard input, never inside the
 script.
 
+### Control characters in commands and paths
+
+Commands and paths with control characters are refused, in both loops, before the permission
+rules, the hooks and any approval, and nothing runs. The model is told to write each backslash
+twice in JSON and is shown the text it sent, with the control characters named.
+
+- **Paths:** the path of a file tool (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`,
+  `grep`) holds none, on every system.
+- **Commands on Windows** (`cmd /C`: `run_command`, also in the background, and the preview's
+  server) hold none, except line ends at the end. Several commands are joined with `&&`.
+- **Commands in `sh`** (Linux, macOS, a container, WSL, SSH) may be scripts of several lines.
+  Only a control character directly after a drive (`D:`) or a segment of a drive path is refused;
+  quoted and backslash-escaped spaces and the closing quote belong to the path.
+
+A scheduled command is checked in the same way when it runs. Hook commands, which come from the
+configuration and not from a model, are not checked.
+
 ### Background commands (implemented)
 
 `run_command` with `background: true` starts the command under the session's isolation tier
@@ -683,6 +719,8 @@ A session runs at most 8 background commands at once and keeps the last 32 (fini
 dropped oldest first); each keeps the last 1 MiB of output and says how much was dropped before
 it. Its processes are killed when the session is stopped, archived, or deleted, when its handle
 is dropped, and when the daemon shuts down (which waits up to 5 s for the kills).
+
+A foreground command in a remote runtime keeps its process id in a file in the runtime's temporary folder (`$TMPDIR`, else `/tmp`) while it runs, so that the daemon can stop it there. Where that file cannot be made the command still runs, but the daemon cannot stop it there and says so.
 
 **In a remote runtime** the runtime's client (`docker exec`, `wsl.exe`, `ssh`) runs here as a
 capped local child, its output fills the same buffer, and `command_output`, completion notices and
@@ -984,6 +1022,25 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
 
+### Headless runs over SSH
+
+`imperium run --headless` with `--permission-mode full` or `accept_edits`, `--harness`, `--agent` or
+`--plugin-dir` is the user's own call, and the one such call that also works in an SSH session. The
+client must be another machine: the daemon takes its address from the system (the TCP table on
+Windows, logind's session record on Linux), never from the session's environment, and refuses a
+loopback address, one of this machine's own, one on a network of its containers or virtual machines,
+an IPv6 link-local one, and one it cannot establish. On Windows the table does not show which
+connection serves which session, so one local connection to `sshd` refuses all of them while it is
+open. SSH stays refused on macOS, on Linux without systemd-logind, under WSL, and where `sshd` runs
+with `UsePAM no` or `UseDNS yes`. A process with the spawn mark is refused whatever its ancestors
+are, and so are the app's Terminal pane and a client forwarded with `imperium --remote`. A login that
+passes through another machine and comes back looks like any other login from that machine.
+On Windows, an administrator's SSH session is elevated. A daemon that is not elevated cannot read its
+environment, so it cannot rule out that an agent started the command, and refuses the options. Use the
+machine's own terminal, or log in as a standard user.
+Everything else that only the user may do (session modes, settings, rules, grants, answering
+requests) still needs the machine's own terminal or the desktop app.
+
 ### Caller keys
 
 **The creator of a session answers its requests (implemented, protocol
@@ -1271,7 +1328,13 @@ Claude Code:
   folder for environment and repository rules, the configuration folder for the user's), and
   `path` or `./path` from the working directory. A bare name matches at any depth. **A `Read` deny
   also refuses an `Edit` of the same path.**
-  Matching ignores case on Windows. The path a call names is resolved (links, junctions and
+  What permits matches exactly, and what blocks matches widely. In an allow rule a bare name, a
+  name after `**/` and `folder/**` stand for whole names: `.env` and `**/.env` allow `.env`. In a
+  deny or ask rule they also cover names that end the same way: `.env` and `**/.env` cover
+  `prod.env` too, and `src/**` covers `my-src/`. An explicit folder pins a deny or ask rule to one
+  place: `./src/**`. Deny and ask rules ignore case on Windows and macOS, allow rules on Windows
+  only.
+  The path a call names is resolved (links, junctions and
   Windows short names followed) before matching. For a deny or ask rule, the folder an absolute
   pattern starts with (the part before its first glob character) is resolved too, so another
   spelling of the same folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches:
@@ -1313,6 +1376,8 @@ line. With no matching rule, the mode and the tool's default decide, or, for a c
 tool from the list the model is given, from the next call on. A call to it is still refused by
 the rule.
 
+The agent's own tools (subagents, sessions, memory, skills, plugins, `run_script`, `tool_search` and `call_tool`) are judged by the same rules when each call runs, whoever makes it: the model, a Ratio program or a script. An ask rule's question shows the call's arguments. In plan mode the ones that change something are refused when an ask rule names them, as every tool that would ask; the ones that read, wait or keep the agent's notes ask.
+
 **The repository's rules.** A project's `.imperium/config.toml` (with `config.local.toml`) and its
 `.claude/settings.json` add their `ask` and `deny` lists to every session of the environment from
 the first call (an older `rules` entry there adds its ask and deny rules too). Their `allow`
@@ -1320,15 +1385,32 @@ rules are read and held for the trust step, and **change no decision before trus
 repository's allow never reaches a call here. A malformed `.claude/settings.json` adds nothing
 and is named in the migration report.
 
-*Always this session* allows a tool for the session where its default would ask, but an ask
-rule asks every time, whatever the session allowed (an allow rule is how to stop the asking).
-For `run_command` (and a provider tool that runs a command, judged as `run_command`) it allows
-**that exact command line only** (trimmed), never the whole tool: after allowing `cargo test`,
-`cargo test -p x` or `python -c ...` still asks. The app labels it *Always this command, this
-session* and `imperium chat` *[a]lways this exact command this session*. A tool-wide
-`run_command` session allowance (as an older daemon kept) is ignored, with a warning logged once
-per session; a tool an unattended session was started with pre-approved is not a session
-allowance and still runs as described under [permission modes](#permission-modes-implemented).
+A permission request lists the answers it takes (`options`) and the rules *always* would save
+(`suggested_rules`).
+
+- **Once** allows this call.
+- **Always** saves the suggested rules to the session's environment. A command line gets one rule per
+  command in it that would still ask, at most five (`cargo test && npm run build` gives `cargo test`
+  and `npm run`). Only a short list of known programs and subcommands gets one: `ls`, `cat`, `grep`,
+  `echo`, `pwd`, `head`, `tail`, `wc`; `git` `status`/`add`/`log`/`diff`/`commit`/`show`; `cargo`
+  `test`/`build`/`check`/`clippy`/`fmt`; `npm` `run`/`test`/`install`/`ci`; `pnpm`
+  `run`/`test`/`install`; `yarn` `test`/`install`; `pip` and `pip3` `install`; `uv pip`;
+  `poetry install`; `bundle install`; `docker` `ps`/`images`/`logs`. Any other command gets none and
+  keeps asking, and neither does a line that substitutes commands, redirects to a file or cannot be
+  read. A browser tool and `web_fetch` get none. A session in no project has no environment to save a
+  rule to, so the app does not offer *always* there and the daemon refuses it. An answer that saves a
+  rule or switches the mode is refused once its request no longer waits (answered, taken back, or left
+  behind by a move or a restart), so an old card saves nothing.
+- **For this session** covers every file edit in the working directory, or `set_model_card`. No other
+  tool has a session allowance.
+- **Allow and switch to auto mode** is offered in `default` and `accept_edits`.
+- **Deny** stops the turn when the main agent asked. With a comment the agent reads it and goes on.
+
+A call that must ask every time (the floor, an ask rule, `ask` mode, a capped turn, an `always_asks`
+tool, a bridged call, a `user_only` request) offers *once* and *deny* only. An ask rule asks every
+time, whatever the session allowed. A tool an unattended session was started with pre-approved is not
+a session allowance and still runs as described under
+[permission modes](#permission-modes-implemented).
 Rules apply to running sessions from their next call; the opt-in settings below, to sessions
 started after they change.
 
@@ -1435,10 +1517,10 @@ process (the MCP bridge, a harness client, an agent's command) is refused with
 `USER_ONLY_SETTING` (`-32013`), the floor refuses an agent's `imperium config set|unset` of one,
 and file tools never write `config.toml`.
 
-Approval requests carry a `suggested_rule` (`permission_requested`): the command and its
-subcommand for a simple command line (none for a line of several commands, substitution, or
-redirection), `<folder>/**` for a file tool, the whole tool otherwise. The app's **Always allow**
-adds it to the session's environment with `permissions.add_rule` and allows the request.
+Approval requests carry `suggested_rules` (`permission_requested`): the listed command and its
+subcommand for each part of a command line, `<folder>/**` for a file tool, the whole tool for another
+tool that gets one. `suggested_rule` is still sent, for older clients, when there is exactly one.
+Answering *always* saves the rules to the session's environment and allows the request.
 **No rule is suggested for a command that would run any code**
 (`imperium_policy::permissions::over_broad_command`): one whose program word hides its name
 (anything but letters, digits and `._+:/-`, plus `\` on Windows, and one pair of quotes around
@@ -1447,21 +1529,25 @@ word is
 
 - an interpreter or a shell: `python`, `python3`, `python2`, `pythonw` and versioned Pythons
   such as `python3.12`, `py`, `node`, `deno`, `bun`, `ruby`, `perl`, `php`, `lua` (and
-  `luajit`, `lua5.4`), `bash`, `sh`, `zsh`, `fish`, `dash`, `ksh`, `pwsh`, `powershell`, `cmd`,
+  `luajit`, `lua5.4`), `bash`, `sh`, `zsh`, `fish`, `dash`, `ksh`, `ash`, `mksh`, `csh`, `tcsh`,
+  `busybox`, `pwsh`, `powershell`, `cmd`,
   `java`, `dotnet`, `osascript`, `wscript`, `cscript`, `mshta`, and the package runners `npx`,
   `pnpx`, `bunx`, `uvx`, `pipx`;
 - a runner alone or with its running subcommand: `uv run`, `uv tool` (`uv tool run`),
   `cargo run`, `go run`, `docker`, `podman` and `nerdctl` with `exec`, `run`, `compose` or
   `container` (`docker compose exec`, `docker container run`), `kubectl exec`/`run`,
   `direnv exec`, `devbox run`, `mise exec`/`x`, `npm exec`/`x`, `pnpm dlx`/`exec`,
-  `yarn dlx`/`exec`, `bun x` (the program alone, as in `docker` from `docker --version`, would
+  `yarn dlx`/`exec`, `bun x`, `poetry`, `pipenv`, `pdm`, `hatch`, `rye`, `pixi`, `conda`, `mamba`
+  and `micromamba` `run`, `bundle exec`, `nix run`/`shell`/`develop` (the program alone, as in `docker` from `docker --version`, would
   cover them, and a suggested rule stops at the second word, so a grouping subcommand such as
   `compose` is flagged itself);
 - a wrapper that runs whatever follows it: `env`, `sudo`, `doas`, `nohup`, `timeout`, `nice`,
-  `ionice`, `xargs`, `time`, `command`, `exec`, `stdbuf`, `setsid`, `runas`, `watch`, `wsl`, so
+  `ionice`, `xargs`, `time`, `command`, `exec`, `stdbuf`, `setsid`, `runas`, `watch`, `wsl`,
+  `source`, `.`, `eval`, `builtin`, `noglob`, `coproc`, `parallel`, and on Windows `start`, `call`,
+  `forfiles`, `rundll32`, `schtasks`, `Start-Process` and `Invoke-Expression`, so
   `env python`, `sudo bash` and `timeout 5 sh` get none either.
 
-Such a call is approved once, or for that exact command for the session.
+Such a call is approved once.
 
 **An allow rule that would let a command run any code is not applied, and a new one is
 refused** (`over_broad_rule`): an allow rule for `run_command` (or a wildcard tool such as `*`
@@ -1522,7 +1608,7 @@ the session summary's `permission_mode`.
 | `full` (full access) | run | run | run | run |
 
 In every mode, deny rules refuse first and ask rules ask, every time. "Ask, every call" means
-allow rules and *Always this session* approvals are ignored (tools an unattended session was
+allow rules and session allowances are ignored (tools an unattended session was
 started with pre-approved still run). Plan mode refuses without asking, whatever the rules
 allow, and tells the model to present its plan; it also refuses `start_session` (the session
 started would not be in plan mode) and `memory_remember`, `memory_edit` and `memory_forget`. Tools that never ask (searching the
@@ -1535,7 +1621,7 @@ session because someone wrote a review comment on its pull request, its checks f
 conflicts with its base branch
 ([14](14-projects-and-automation.md#review-comment-wake-implemented-stage-7-protocol-063), [conflicts](14-projects-and-automation.md#merge-conflicts-the-review-hook-event-and-evaluating-a-model-implemented-stage-9)), the
 turn runs in the stricter of the session's mode and `ask`: every mode but `plan` becomes `ask`
-(allow rules, *Always this session* approvals, `accept_edits`, `full` and `auto` do not apply
+(allow rules, session allowances, `accept_edits`, `full` and `auto` do not apply
 during the turn), and `plan` stays `plan`. Deny rules and the safety floor apply as always, and
 nothing is pre-approved. On top of the mode, the session is **capped** (`Permissions::cap`, held
 by `permissions::TurnCap`): **every call that is not a read asks, every time, with no exception**,
@@ -1558,7 +1644,7 @@ that cap**: to work uncapped, start a new session or branch one. The session sum
 (`SessionSummary.capped`), the desktop shows a "capped (review wake)" badge in the session footer,
 and a capped session's approval requests offer no "always allow" rule. If the user binds such a
 session to the pull request and turns auto-fix on, later wakes run on that standing cap. In a
-capped turn "Always this session" is not offered and is answered as a single "allow" if sent: an
+capped turn "for this session" is not offered and is answered as a single "allow" if sent: an
 approval given under the cap would otherwise outlive it. A branch of a session that handled
 review comments carries the comment text in its history, like the session itself, and is not
 capped: the card's notice applies to it too.
@@ -1566,7 +1652,10 @@ The session's rules and approvals are untouched, and the session's own mode come
 the turn **and its subagents** are over. Subagents share the session's permissions, so the cap
 is held until none is working (a paused one is cancelled). If the turn does not end in time the
 session is stopped and stays capped until the turn really ends, so resuming it later does not
-run it uncapped. If a turn of the user's own got the session first, the wake message is taken
+run it uncapped. The cap lives in the daemon's memory, so what would need it later does not run
+without it: a wake message still waiting in the queue when the daemon stops is not restored (a
+notice says so), and a subagent that worked in a capped turn is
+[not continued](03-agent-engine.md#agent-state) once the cap is over. If a turn of the user's own got the session first, the wake message is taken
 back out of the queue and the comments are looked at again later. The user's later messages are
 **not** capped, with the comment text still in the history; the card says so until it is
 acknowledged.
@@ -1612,6 +1701,15 @@ checks are and are not):
   a descendant of the daemon, not marked as one), so an agent's shell running the CLI does not
   give it; an agent that detaches a process and clears its environment can
   ([06](06-extensibility.md#who-may-grant-trust-and-approval-implemented)).
+- The `imperium` commands that share or sync your data are **refused** when an agent runs them, in
+  every permission mode: `config import|accept|decline`, `session import`, `signing pin` and
+  `team join|accept|push|leave|ignore`. No rule or approval changes that. Run them from your own
+  terminal. Commands that only read or narrow, or that write a redacted copy (`config export`,
+  `session bundle`, `team status`, `team diff`, `team pull`), follow the normal permission rules.
+  This rule is a second layer. Command text cannot be judged for every shell, so it only catches the
+  plain forms. The boundary is the daemon: every method that shares, joins, accepts or syncs must call
+  `user_only` (`crates/imperium-core/src/rpc/access.rs`), which refuses a process that an agent
+  started, whatever its command line was.
 - `imperium plugin marketplace add`, `imperium plugin install|update|enable`, and
   `imperium config set|unset` of `extensions.disabled_plugins` or `extensions.plugin_dirs`: they
   bring plugin code in, turn it on, or point the daemon at a folder of it
@@ -1730,7 +1828,7 @@ the class nor that list.
 
 - **The class:** every key under `permissions.*`, `isolation.*`, `hooks`, `mcp.*`, `extensions.*`,
   `web.*`, `browser.*`, `runtime.*`, `models.local.*`, `daemon.*`, `phone.*`, `api.*`,
-  `terminal.*`, `gpu.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
+  `terminal.*`, `files.*`, `gpu.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
   `memory.write.*`, `resume.*` and the repository trust records, plus `github.session_gh`,
   `github.automerge.allowed`, `github.token_source`; where files are kept (`workspaces.root`,
   `worktrees.*`, `sessions.worktree_dir`, `sessions.checkpoints`, `models.folders`,
@@ -1815,8 +1913,8 @@ scope** of the harness frame that makes the call.
 3. **The frame's mode, rules and folders** (`imperium_policy::scope`). A frame only narrows: its
    deny rules refuse, its ask rules ask every time, a frame in plan mode refuses what is not a
    read, and a frame confined to folders refuses a file tool's path outside them and every
-   command (no folder confines a command). Its allow rules and a wider mode count for nothing; a
-   frame in the session's own mode adds nothing to the session's decision. These checks read
+   command (no folder confines a command). Its allow rules and a wider mode count for nothing;
+   the session's own mode is not part of a frame, so a change of it during a turn decides the next call; a frame's mode is the limit its program set, and it adds nothing to a call that is judged at once while it allows all that the session's mode allows. A frame with a mode of its own refuses the tools that run other tools whatever the session's mode is, since their calls come later and do not pass through the frame; `call_tool` counts as the call it stands for. These checks read
    only a file tool's path and a command line. Any other tool (`run_script`, `spawn_agent` and
    the other agent tools, MCP, browser and web tools) has no target a frame can check, and what
    it does in turn (a script's calls, a subagent's, an MCP server's) never passes through the
@@ -1827,7 +1925,10 @@ scope** of the harness frame that makes the call.
    `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`, and
    `begin_task` and `end_task` with task scopes on), which the frame's mode decides;
    `context_load` is not among them, as it reads project files, nor is `recall_scope`, as it
-   hands back file text and command output gathered outside the frame. A frame
+   hands back file text and command output gathered outside the frame. A frame with fewer tools
+   than the session refuses every MCP tool that is not marked read-only, because the server may call
+   back into Imperium outside the frame. A frame with folders refuses `load_skill` with a `file` (the
+   skill's instructions still load), and `turn.changes` lists only the files in those folders. A frame
    narrower only in its tool set refuses the tools that run other tools or start agents that
    do (`run_script`, `call_tool`, `spawn_agent`, `steer_agent`, `queue_agent`, `resume_agent`,
    `delegate_chunks`, `ask_agent`, `keep_as_knowledge`, `start_session`, `activate_plugin`),
@@ -1841,6 +1942,10 @@ scope** of the harness frame that makes the call.
    floor says so), capped turns, ask rules, allows and the mode, `tool.before` hooks, approval
    and events, then the tool in the session's isolation tier. A headless run's command is
    refused while no throwaway sandbox is available, as a model's is.
+
+A Ratio profile's session built-ins are matched by the names `ratio_approval` (`session.request_approval`), `session_checkpoint`, `session_branch` and `session_rewind_files`. By default a checkpoint runs, a branch and an approval ask, and a rewind asks every time whatever the rules and the mode say; so does `declassify`. In an unattended session what would ask is refused. An approval answers the profile's question and nothing else: a call the safety floor covers, a tool that always asks and a request only you may answer still ask. A turn's profile may ask three such questions, and a request you refused is refused again for the rest of the turn. A question from a Ratio frame that is stricter than the session shows what a question outside Ratio shows (the command or the path), and for a file change the whole change. It is asked for every call; the answer covers that call only.
+
+With `ratio.secrets.enabled = true`, a command that names a path of `ratio.secret_paths` asks every time in every mode, and is refused in an unattended session. The line is taken apart as the rest of the floor does it. Every word counts as a path, also after `=`, `@`, `:`, `,`, a redirection or a short option; a glob counts when it could match, and so does a word only the shell can expand (`$X`, a substitution, a brace list). It is best effort: a program that opens such a file without the line naming it is not seen. A pattern without `/` names a file in any folder, `~/` is your home folder, and any other is relative to the session's folders.
 
 A model's calls a harness dispatches (`tools.dispatch`, `tools.dispatch_all`) pass the same
 checks. In a frame whose tool set is the session's own, a tool outside it (one the profile
@@ -1997,7 +2102,7 @@ web or tool text, and whenever it cannot tell) and, as tagged data:
   any `prompt.submit` hook has rewritten it, so a command's template or a hook's addition is
   part of it (a steering message is recorded the same way); what a turn's message carries besides it (session state, ambiguity hints,
   the context manifest, recalled memories, attachment text, instruction files met while
-  exploring, compaction summaries, the steering wrapper) is never part of it. Only this block
+  exploring, compaction summaries, the steering wrapper) is never part of it. The text of a review wake is never recorded: other people wrote it, and the record outlives the wake's permission limit. What the user sends while the wake runs is recorded. Only this block
   establishes what the user wants. A sub-agent's calls are judged against the same requests, and
   its own brief (written by the agent that spawned it) is a separate `<agent-task>` block that
   the prompt says never shows the user's intent. A session nobody attends (a schedule, a project
@@ -2021,7 +2126,7 @@ block has the frame's own tags and the harness's tags defused (`<tag` becomes `<
 shared framing helpers), so an argument cannot close a block early or fake one.
 
 **The reply is read with tolerance, and still fails closed.** A model that can reason is asked
-for the least reasoning (`low` effort; on a local llama.cpp model that is
+for the least reasoning (`low` effort; a local model is also sent
 `chat_template_kwargs.enable_thinking: false`), and the 1,024-token cap leaves room for a verdict
 after whatever reasoning remains. The reply must hold a JSON object
 `{"verdict": "allow" | "ask", "reason": "<one short sentence>"}` with those two keys and nothing
@@ -2220,9 +2325,9 @@ a link or junction that another process creates in between (a classifier-approve
 `git clone` of a repository with symbolic links, a script) can still redirect a checked write;
 every direct way to create one is stopped, but text screening cannot close that gap. A word
 that merely mentions a secret file (`git commit -m "ignore .env"`)
-asks, on the safe side. The classifier model is not checked for being abliterated or uncensored
-(roadmap node AUTO-NOABLIT): that check does not exist yet, so `permissions.auto.model` should
-name a model with its refusals intact.
+asks, on the safe side. A model whose refusals were removed does not decide auto-mode permissions unless you allow it. Imperium reads its file name, repository, GGUF metadata (names, tags, source and base-model keys) and, for a Hub model, its card tags; words such as abliterated, uncensored, heretic, unfiltered, no refusal or refusal removed flag it. A flagged classifier, configured or picked by routing, is passed over for the next eligible model, and when none is left every call asks you. A model that nothing marks is not proven to refuse.
+
+To let a flagged model decide anyway, name it in `permissions.auto.flagged_model`, which only you can set, and say yes to the warning the session shows. The yes covers that model for that run of the session and is written to its journal. The setting alone changes nothing, unattended sessions are never asked, and on a daemon in server mode nobody can say yes. A flagged model still works as a session's agent; the session says so once.
 
 ### Auto-merge: the desktop app alone (implemented)
 
@@ -2390,8 +2495,8 @@ refuse anything outside all of them (after resolving `..` and symbolic links), a
 system prompt lists the further folders. A folder path may hold spaces (`D:\Git
 Repositories\Imperium-AI`), and the file tools read the looser spellings models write: a path in
 quotes or with surrounding whitespace, a `file://` URL, a JSON argument whose Windows backslashes
-are left unescaped (a `read_file` or `list_dir` path that would decode to a newline or tab, as
-`D:\new\tools` does, is read with literal backslashes), and on Windows a Git Bash (`/d/...`),
+are left unescaped (unless a string would then hold a
+[control character](#control-characters-in-commands-and-paths)), and on Windows a Git Bash (`/d/...`),
 WSL (`/mnt/d/...`), or `/D:/...` spelling of a drive path, or a drive path with stray
 separators or colons after the drive (`D:\://x`, `D://x`). The drive-path tidy applies to every
 tool that resolves a path (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`).
@@ -2422,7 +2527,17 @@ exact, unique `old_string` rule (none or several matches is an error that names 
 true replaces every occurrence, says how many, and still refuses no match. In a file that uses
 CRLF, an `old_string` that finds nothing exactly is retried with its line ends as CRLF (a model
 usually sends LF), the same unique rule applies, and the replacement is written with CRLF so the
-file never ends up with mixed line ends; an LF file is edited as given. `tool.before` and
+file never ends up with mixed line ends; an LF file is edited as given.
+An edit answers with the changed region, so the file need not be read again: after the `edited`
+line, the new lines with two lines of context, numbered as `read_file` numbers them, with Imperium
+keys masked. It shows at most 20 lines (a longer change loses its middle, with a note) and 180
+characters of a line, so about 1,000 tokens at most; with `replace_all` the first places, and a
+count of the ones left out. `write_file` over an existing local file of at most 1 MiB says how many
+lines changed.
+Both show this only when a `read_file` of the path would run with nobody asked, both before and
+after the write; the question is the one asked of reads run ahead (rules, mode, safety floor, tool
+lists, skill limits, withheld workflow files, the harness frame, and any `tool.before` or
+`tool.after` hook for reads). Otherwise the result is the first line alone. `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every
@@ -2880,7 +2995,7 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     the file. A folder already labelled and closed is only read, itself, so an entry added later
     to a file inside it is not noticed until the folder is set again. While the folders are being
     labelled (after a move of the working folders, say), no worker starts. When the labelling
-    cannot start at all, code mode is unavailable until the daemon restarts.
+    cannot start at all, code mode is unavailable until the daemon restarts. When the labelling panics, code mode is unavailable until the same folders are labelled by a later call, or until a restarted daemon labels them.
   - **Residual: a file moved in keeps its old descriptor.** A file *moved* (renamed) into a
     labelled folder from elsewhere on the same volume keeps the security descriptor it had: no
     label, and the access list of where it came from. The worker can read it only if that old
@@ -3035,7 +3150,38 @@ available; CI's `sandbox-noble` job runs the suite both ways. Headless runs (`im
 --headless`) use it on Linux: the daemon makes one run folder per evaluation session and runs
 every command of the session under `Sandbox::Throwaway`, which builds the bubblewrap command for
 the copy and never falls back to an unconfined one; see docs/03-agent-engine.md, "Headless runs
-start no process on the host".
+start no process on the host". Every evaluation session works in the copy unless it asked for
+`--sandbox none`; an ordinary session never does, whatever its harness reads from
+`eval.is_headless`.
+
+The crate also has a macOS backend (Seatbelt) and a Windows one (AppContainer). **Neither is
+switched on**: `imperium sandbox exec`, `status` and headless runs use neither until its tests
+have passed on that system.
+
+**macOS.** Seatbelt (`sandbox-exec`) with a profile that denies by default. A command reads the
+system's program folders (`/usr`, `/bin`, `/sbin`, `/System`, `/Library` without its keychains,
+`/private/etc`, `/opt/homebrew`), its run's `workspace/`, `home/` and `tmp/`, and the read grants.
+It writes only those three run folders, and cannot remove or replace the folders themselves; one
+that is no longer the run's own plain folder refuses the next command. It cannot reach the network,
+the keychain, or the arguments and environment of processes outside its sandbox. The memory and
+process caps are a poll of the process tree; one file is held to the disk cap by `RLIMIT_FSIZE`.
+There is no private `/tmp` (programs should use `TMPDIR`), POSIX semaphores and shared memory are
+refused (Python's `multiprocessing` locks need them), and with a full Xcode selected `/usr/bin/git`
+and `/usr/bin/python3` lead into the Xcode app: use Homebrew's, or grant the app as a read grant.
+The Mach service allowed is `com.apple.system.opendirectoryd.libinfo` (`getpwuid`); with the
+network on, also `com.apple.SystemConfiguration.DNSConfiguration` and
+`com.apple.SystemConfiguration.configd`.
+
+**Windows.** Commands run in the AppContainer `Imperium.Sandbox` at Low integrity, without network
+capabilities. Only the run's own capability opens its folder and its processes. Where Windows
+refuses that, each run gets an AppContainer profile of its own, deleted with the run. A tool chain
+installed for one user, such as Python under `%LOCALAPPDATA%`, is closed to the sandbox: its folder
+is opened once with the `icacls` command the refusal prints, then named as a read grant. The disk
+cap is only the two-second poll, with no per-file limit. The process cap counts the launcher. With
+the network on, the host's own loopback stays closed. The job has no UI restrictions, so the
+clipboard relies on the AppContainer alone. Runs share the container's registry keys and named
+objects. A command can make a folder that denies even its owner; that run folder stays until an
+administrator removes it.
 
 ## Resource caps (implemented in part)
 
@@ -3067,9 +3213,8 @@ reported, not applied.
   In `enforce` mode that fails closed (a terminal with no unit, or whose caps are refused, or a
   daemon whose settings say `enforce` but whose cap state failed to start, is not opened and its input is refused); in `warn` or `off` mode it is flagged and logged once,
   and raising the mode later applies to terminals reached afterwards, not to ones already
-  flagged. Still to come: the daemon stopping a session's largest unit when the aggregate
-  (including these terminals) is over, and the watchdog's victim order, which must list such a
-  terminal and never a gated one (stages 6 and 8).
+  flagged. The watchdog may stop such a terminal and never a gated one. Still to come: the daemon
+  stopping a session's largest unit when the aggregate (including these terminals) is over.
 - **MCP servers, hooks, the browser and helpers.** A stdio MCP server starts in a unit of the
   `mcp` class with the `limits.mcp` caps, or the caps the user set for it by name
   (`limits.mcp.servers."<name>"`, wherever the server is defined; a plugin's servers carry the
@@ -3156,6 +3301,11 @@ reported, not applied.
   for a session and 75% of RAM less the watchdog's reserve for the total; the reserve is 8% of
   RAM, at least 2 GiB. Linux counts tasks (threads included), so its task cap is a multiple of
   the process cap.
+- **Low-memory watchdog.** While `limits.watchdog.enabled` is on, the daemon samples free memory every
+  second (every 250 ms below twice the reserve). Below the reserve it stops the process trees it
+  started, lowest value first, and never the daemon, other programs, or your own terminals (except one
+  reached from outside the desktop gate, which is capped like a command). If stopping does not help, it
+  treats the cause as external and acts only when memory is critical. It acts in warn mode too.
 - **Only the user raises a cap.** Your own `config.toml` and the app layer can raise one. A
   project's `.imperium/config.toml` and an `IMPERIUM_LIMITS__*` variable can only lower one: a
   value that is higher once resolved against this machine's memory, a `limits.mode` further

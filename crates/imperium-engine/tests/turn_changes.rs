@@ -204,6 +204,17 @@ fn answer(body: &Value) -> String {
         ("files", 2) => call("spawn", "spawn_agent", json!({"brief": "write sub.txt"})),
         ("files", 3) => call("await", "await_tasks", json!({})),
         ("mcp", 0) => call("mcp", "mcp_write", json!({})),
+        ("private", 0) => call(
+            "edit",
+            "edit_file",
+            json!({"path": "private.txt", "old_string": "=", "new_string": "=",
+                   "replace_all": true}),
+        ),
+        ("private", 1) => call(
+            "rewrite",
+            "write_file",
+            json!({"path": "private.txt", "content": "KEY=other\n"}),
+        ),
         _ => text("all done"),
     }
 }
@@ -403,4 +414,50 @@ async fn a_file_a_denied_read_covers_is_not_in_the_report() {
     );
     assert_eq!(changes.len(), 2, "{json}");
     assert_eq!(json["total"], 2, "the count does not include it either");
+}
+
+/// What the root's two writes of `private.txt` answered, under `rules`.
+async fn write_results(rules: Vec<PermissionRule>) -> Vec<String> {
+    let url = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("private.txt"), "KEY=hunter2\n").unwrap();
+    let session = start(&url, dir.path(), journal.path(), rules);
+    let mut events = session.subscribe();
+    session.send("private".into()).unwrap();
+    let mut results = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("an event within 30 s")
+            .unwrap();
+        match event.event {
+            SessionEvent::ToolFinished { output, .. } => results.push(output),
+            SessionEvent::TurnCompleted { .. } => return results,
+            SessionEvent::TurnFailed { message } => panic!("the turn failed: {message}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_write_shows_the_file_only_when_it_may_be_read_without_asking() {
+    let shown = write_results(Vec::new()).await;
+    assert!(shown[0].contains("KEY=hunter2"), "{shown:?}");
+    assert!(shown[1].ends_with("(1 line changed)"), "{shown:?}");
+
+    for (action, pattern) in [(RuleAction::Ask, "private.txt"), (RuleAction::Deny, "")] {
+        let rule = PermissionRule {
+            tool: "read_file".into(),
+            pattern: pattern.into(),
+            action,
+        };
+        assert_eq!(
+            write_results(vec![rule]).await,
+            [
+                "edited private.txt (1 replacements)",
+                "wrote 10 bytes to private.txt"
+            ],
+        );
+    }
 }

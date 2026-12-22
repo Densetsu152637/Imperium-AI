@@ -3,6 +3,7 @@
 
 import type {
   ApprovalInfo,
+  ApprovalWithdrawnParams,
   AutofixEventParams,
   BudgetAlert,
   BudgetsResult,
@@ -20,6 +21,7 @@ import { applyEvent, applyResidency, newSession, sessionTitle, type DaemonClient
 import { budgetNotice } from "../../models/budgets";
 import { downloadNotice, initiativeNotice, sessionNotice } from "../../shared/attention";
 import { failureNotice } from "../../shared/failureNotices";
+import { withdrawApproval } from "../../sessions/approvals";
 import { notify } from "../../shared/notify";
 import { sessionOptions } from "../migrateProjects";
 import type { ConnectionSinks } from "./sinks";
@@ -46,6 +48,11 @@ const approvalRequested = (ctx: NotificationContext): NotificationHandler => (pa
     void notify({ kind: "approval", title: "Approval needed", body: approval.summary }, ctx.settingsRef.current);
   }
   ctx.setApprovals((all) => [...all.filter((a) => a.id !== approval.id), approval]);
+};
+
+/** A request taken back unanswered stays listed with its reason, and can no longer be answered. */
+const approvalWithdrawn = (ctx: NotificationContext): NotificationHandler => (params) => {
+  ctx.setApprovals((all) => withdrawApproval(all, params as ApprovalWithdrawnParams));
 };
 
 const initiative = (ctx: NotificationContext): NotificationHandler => (params) => {
@@ -140,6 +147,7 @@ const sessionEvent = (ctx: NotificationContext): NotificationHandler => (raw) =>
 export function notificationHandlers(ctx: NotificationContext): ReadonlyMap<string, NotificationHandler> {
   return new Map<string, NotificationHandler>([
     ["approval.requested", approvalRequested(ctx)],
+    ["approval.withdrawn", approvalWithdrawn(ctx)],
     ["budgets.changed", (params) => ctx.setBudgets(params as BudgetsResult)],
     ["initiative.notice", initiative(ctx)],
     ["autofix.event", autofixEvent(ctx)],

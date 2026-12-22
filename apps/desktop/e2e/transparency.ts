@@ -120,5 +120,6 @@ export async function translucentGlass(page: Page, glass: Glass): Promise<string
  */
 export async function expectReducedTransparency(page: Page, glass: Glass | null = APP_GLASS): Promise<void> {
   expect(await backdropFilters(page), "elements with a backdrop-filter in reduced mode").toEqual([]);
-  if (glass) expect(await translucentGlass(page, glass), "translucent glass in reduced mode").toEqual([]);
+  // Polled: a control's background takes its transition's time to become opaque.
+  if (glass) await expect.poll(() => translucentGlass(page, glass), { message: "translucent glass in reduced mode" }).toEqual([]);
 }

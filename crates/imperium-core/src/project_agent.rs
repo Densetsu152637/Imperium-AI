@@ -19,8 +19,12 @@
 //! at once but gets its brief only when the machine is quiet, or after `max_defer`. The waiting
 //! brief is kept with the session, so a restart resumes the wait instead of losing it.
 
+mod model;
+
+pub(crate) use model::apply_agent_model;
+
 use imperium_api::time::unix_ms;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -114,12 +118,49 @@ pub struct ProjectAgents {
     /// One lock per environment, held while its agents are synced, so two syncs never start the
     /// same agent twice.
     sync_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Why each environment agent that could not start did not, by agent id: its environment
+    /// and the reason. Replaced by every sync of the environment.
+    start_errors: Mutex<HashMap<String, (String, String)>>,
     /// Each environment agent's launcher, by agent id. It outlives the agent's restarts, so the
     /// limits on the sessions it starts and the reports of sessions already running carry over.
     launchers: Mutex<HashMap<String, Arc<Launcher>>>,
+    /// Agents whose chosen model was cleared and whose session has not been put back on the
+    /// default yet: their next start takes the default, not the model their journal recorded.
+    cleared_models: Mutex<HashSet<String>>,
 }
 
 impl ProjectAgents {
+    fn lock_start_errors(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, String)>> {
+        self.start_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fills in why each of `agents` did not start, where it did not.
+    pub(crate) fn fill_start_errors(&self, agents: &mut [EnvironmentAgent]) {
+        let errors = self.lock_start_errors();
+        for agent in agents {
+            agent.start_error = errors.get(&agent.id).map(|(_, reason)| reason.clone());
+        }
+    }
+
+    /// The environments with an agent that could not start.
+    pub(crate) fn environments_with_start_errors(&self) -> BTreeSet<String> {
+        let errors = self.lock_start_errors();
+        errors.values().map(|(env, _)| env.clone()).collect()
+    }
+
+    fn record_start_errors(&self, environment_id: &str, failed: &[(String, String)]) {
+        let mut errors = self.lock_start_errors();
+        errors.retain(|_, (env, _)| env != environment_id);
+        for (agent_id, reason) in failed {
+            errors.insert(
+                agent_id.clone(),
+                (environment_id.to_string(), reason.clone()),
+            );
+        }
+    }
+
     fn lock_environments(&self) -> std::sync::MutexGuard<'_, HashMap<String, EnvironmentAgentRun>> {
         self.environments
             .lock()
@@ -368,15 +409,20 @@ fn start_one(
         .project_agents()
         .lock()
         .insert(key, Arc::clone(&session));
-    tokio::spawn(answer_permissions(Arc::downgrade(daemon), session, events));
+    tokio::spawn(answer_permissions(
+        Arc::downgrade(daemon),
+        Arc::downgrade(&session),
+        events,
+    ));
     tracing::info!(project = %path, "project agent started");
     Ok(launcher)
 }
 
-/// The agent's own permission requests go to the approval queue: nobody may be watching.
+/// The agent's own permission requests go to the approval queue: nobody may be watching. The
+/// session is not kept by this: its events end when it does.
 async fn answer_permissions(
     daemon: Weak<DaemonState>,
-    session: Arc<Session>,
+    session: Weak<Session>,
     mut events: broadcast::Receiver<imperium_protocol::session::AgentEvent>,
 ) {
     loop {
@@ -392,7 +438,7 @@ async fn answer_permissions(
             ..
         } = event.event
         {
-            let Some(daemon) = daemon.upgrade() else {
+            let (Some(daemon), Some(session)) = (daemon.upgrade(), session.upgrade()) else {
                 return;
             };
             daemon.bridge_permission(&session, request_id, &tool, summary);
@@ -401,6 +447,9 @@ async fn answer_permissions(
             questions,
         } = event.event
         {
+            let Some(session) = session.upgrade() else {
+                return;
+            };
             crate::state::answer_with_recommendations(&session, request_id, &questions);
         }
     }
@@ -418,7 +467,8 @@ pub(crate) fn start_environment_agents(daemon: &Arc<DaemonState>) {
 /// Starts an environment's persistent agents that are not running, and stops the running ones
 /// that were deleted (or whose environment is gone), archiving their sessions so their history
 /// stays listed with the other archived sessions. A start that fails (no folders yet, no model)
-/// is logged; the next change to the environment tries again.
+/// is logged and listed on the agent; the next change to the environment or to the model settings
+/// tries again.
 ///
 /// One sync of an environment runs at a time, so agents added or changed from several places at
 /// once are started exactly once.
@@ -477,7 +527,12 @@ fn sync_locked(daemon: &Arc<DaemonState>, environment_id: &str) -> Vec<(String, 
         }
         tracing::info!(environment = environment_id, agent = %agent_id, "environment agent stopped");
     }
-    let Some(env) = env else { return failed };
+    let Some(env) = env else {
+        daemon
+            .project_agents()
+            .record_start_errors(environment_id, &failed);
+        return failed;
+    };
     for agent in &env.agents {
         if daemon.project_agents().agent(&agent.id).is_some() {
             continue;
@@ -487,6 +542,9 @@ fn sync_locked(daemon: &Arc<DaemonState>, environment_id: &str) -> Vec<(String, 
             failed.push((agent.id.clone(), error));
         }
     }
+    daemon
+        .project_agents()
+        .record_start_errors(environment_id, &failed);
     failed
 }
 
@@ -595,10 +653,7 @@ fn start_environment_agent(
             && daemon.session(id).is_none()
     });
     let resumed = resume_id.is_some();
-    if let Some(id) = &resume_id {
-        daemon.reclaim_archived(id);
-    }
-    let model = resume_id.as_ref().and_then(|id| {
+    let recorded = resume_id.as_ref().and_then(|id| {
         imperium_engine::journalled_model(
             &daemon
                 .data_dir()
@@ -606,6 +661,21 @@ fn start_environment_agent(
                 .join(format!("{id}.jsonl")),
         )
     });
+    // The agent's own model, or the default after it was cleared, checked before anything is
+    // touched: an unusable one leaves the agent not started, naming it.
+    let cleared = daemon.project_agents().model_cleared(&agent.id);
+    let chosen = if agent.model.is_some() || cleared {
+        Some(model::usable(daemon, agent.model.as_deref())?)
+    } else {
+        None
+    };
+    if let Some(id) = &resume_id {
+        daemon.reclaim_archived(id);
+    }
+    let model = chosen
+        .as_ref()
+        .map(|chosen| chosen.spec.clone())
+        .or_else(|| recorded.clone());
     let (session, events) = daemon
         .create_in_environment(
             &env.id,
@@ -627,11 +697,14 @@ fn start_environment_agent(
     crate::initiative::restore_review(daemon, &agent.id, &session);
     launcher.agent.set(&session);
     // A new agent is listed under its name until its first exchange is worth titling; so is an
-    // agent made from an older persistent session, whose title was its first message.
+    // agent made from an older persistent session, whose title was its first message. Otherwise
+    // a resumed session keeps the title it recorded; one with none recorded is given it.
     let migrated = daemon.environments().take_migrated(&agent.id);
-    if !resumed || migrated {
-        let _ = daemon.set_title(session.id(), &agent_title(&env.name, &agent.name), true);
-    }
+    let _ = daemon.set_title(
+        session.id(),
+        &agent_title(&env.name, &agent.name),
+        !resumed || migrated,
+    );
     if agent.session_id.as_deref() != Some(session.id()) {
         if let Err(error) = daemon.environments().set_agent_session(
             &env.id,
@@ -643,10 +716,24 @@ fn start_environment_agent(
             daemon.project_agents().launchers().remove(&agent.id);
             if !resumed || daemon.archive_retired_agent(session.id()).is_err() {
                 daemon.forget_session(session.id());
+                // Nothing will resume a new session of a deleted agent: drop its record.
+                if !resumed {
+                    let record = format!("{}.meta.json", session.id());
+                    let _ = std::fs::remove_file(daemon.data_dir().join("sessions").join(record));
+                }
             }
             return Err(error.to_string());
         }
         daemon.announce_environments();
+    }
+    if cleared {
+        daemon.project_agents().note_model_cleared(&agent.id, false);
+        // Journalled, so a later restart does not bring the old model back.
+        if let Some(chosen) = chosen
+            && recorded.is_some_and(|recorded| recorded != chosen.spec)
+        {
+            model::switch_from_next_turn(daemon, Arc::clone(&session), chosen);
+        }
     }
     daemon.project_agents().lock_environments().insert(
         agent.id.clone(),
@@ -913,12 +1000,20 @@ fn dispatch(
         if waiting {
             // After `max_defer`, or when a person runs it now, it runs whatever the load, and
             // does not give way again.
-            if wait_for_quiet(&*view, session.run_now(), Some(max_defer)).await != Waited::Quiet {
+            let waited = tokio::select! {
+                waited = wait_for_quiet(&*view, session.run_now(), Some(max_defer)) => Some(waited),
+                _ = daemon.until_gone(&session) => None,
+            };
+            if waited.is_some_and(|waited| waited != Waited::Quiet) {
                 daemon.release_run_now(&session);
             }
             session.undefer();
         }
-        let result = if let Err(stop) = crate::budgets::check(&daemon, &id, false) {
+        let result = if !daemon.is_live(&session) {
+            // Its brief is not sent any more, nor kept for a later run of it.
+            daemon.set_deferred_brief(&id, None);
+            Err(daemon.until_gone(&session).await)
+        } else if let Err(stop) = crate::budgets::check(&daemon, &id, false) {
             Err(stop.message)
         } else if session.send(brief).is_ok() {
             daemon.set_deferred_brief(&id, None);

@@ -160,7 +160,7 @@ fn handle_event(daemon: &Arc<DaemonState>, agent_id: &str, event: AgentEvent) {
         // The turn a restart cut off is failed when the session comes back; that does not
         // end a review restored as still stopped.
         SessionEvent::TurnFailed { message }
-            if root && message.starts_with("the daemon stopped") => {}
+            if root && imperium_engine::cut_off_by_restart(&message) => {}
         SessionEvent::TurnFailed { message } if root => turn_ended(daemon, agent_id, Err(message)),
         _ => {}
     }

@@ -35,4 +35,15 @@ initiative: Initiative,
  * What the agent may use beyond the environment's own permissions; also binds the
  * sessions and subagents it starts.
  */
-permissions: AgentPermissions, };
+permissions: AgentPermissions, 
+/**
+ * The model the agent's session runs on: a model table id, an `<endpoint>:<model>` spec or
+ * a model's alias. None (the default) means the default model. An agent whose model cannot
+ * be used is not started, never run on another one.
+ */
+model?: string, 
+/**
+ * Why the agent is not running, when its last start failed; filled in by
+ * `environments.list` and `environments.agent_list`, never stored.
+ */
+start_error?: string, };

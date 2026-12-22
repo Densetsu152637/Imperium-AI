@@ -166,3 +166,26 @@ FULL_TRAIN=true PRESENCE=true expect "full train: the presence test skipped" 1 "
   printf '%s\tcompleted\tskipped\n' "$P"
 )
 FULL_TRAIN=true PRESENCE=true expect "full train: the presence test missing" 2 "" < <(train_jobs none)
+
+# gate-report.sh: every job that did not pass is named in the job summary, the gate jobs aside, and
+# the script never fails.
+report="$(dirname "$script")/gate-report.sh"
+summary="$(mktemp)"
+trap 'rm -f "$file" "$summary"' EXIT
+printf '%s\tcompleted\t%s\n' 'web-e2e (1)' success 'web-e2e (3)' cancelled 'deny' failure \
+  'sandbox-noble' timed_out 'server image (amd64)' skipped 'CI gate (experimental)' failure > "$file"
+printf '%s\tin_progress\t\n' 'limits (windows-latest)' 'CI gate (experimental)' >> "$file"
+: > "$summary"
+JOBS_FILE="$file" GITHUB_STEP_SUMMARY="$summary" GATE_STATUS=success bash "$report" > /dev/null
+for want in 'Informational jobs that did not pass' '`web-e2e (3)`: cancelled or stopped at its time limit' \
+  '`deny`: failed' '`sandbox-noble`: timed out' '`limits (windows-latest)`'; do
+  grep -qF -- "$want" "$summary" || { echo "FAILED: report: no '$want'" >&2; exit 1; }
+done
+if grep -qE 'web-e2e \(1\)|server image|CI gate \(' "$summary"; then
+  echo "FAILED: report: names a passed, skipped or gate job" >&2
+  exit 1
+fi
+echo "ok: report: names the failed, cancelled, timed out and unfinished jobs"
+JOBS_FILE="$file.missing" GITHUB_STEP_SUMMARY="$summary" GATE_STATUS=success bash "$report" > /dev/null 2>&1
+grep -qF 'could not be read' "$summary" || { echo "FAILED: report: unreadable jobs not said" >&2; exit 1; }
+echo "ok: report: says when the jobs cannot be read"

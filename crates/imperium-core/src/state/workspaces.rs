@@ -4,8 +4,9 @@
 //! changes.
 
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
+use imperium_engine::Session;
 use imperium_protocol::methods::SESSION_UPDATED;
 use imperium_protocol::session::SessionStatus;
 use imperium_protocol::workspaces::{
@@ -289,9 +290,7 @@ impl DaemonState {
         for (id, _) in &affected {
             match self.restart_session(id) {
                 Ok(()) => restarted.push(id.clone()),
-                Err(error) => warnings.push(format!(
-                    "session {id} could not be restarted and still points at the old folder: {error}"
-                )),
+                Err(warning) => warnings.push(warning),
             }
         }
         self.announce_environments();
@@ -312,22 +311,78 @@ impl DaemonState {
         })
     }
 
-    /// Continues a running session from its journal as after a daemon restart. The new session
-    /// takes the old one's place only once it started, so a failure leaves the old one running;
-    /// clients subscribed to it follow the replacement ([`crate::next_event`]).
+    /// Continues a running session from its journal as after a daemon restart, or through its
+    /// agent when it is a persistent agent's. An ordinary session's replacement takes the old
+    /// one's place only once it started, so a failure leaves the old one running; clients
+    /// subscribed to it follow the replacement ([`crate::next_event`]). An error is the
+    /// warning to report.
     fn restart_session(&self, id: &str) -> Result<(), String> {
-        let meta_path = self.meta_path(id);
-        let meta: serde_json::Value = std::fs::read_to_string(&meta_path)
+        let stale = |error: String| {
+            format!(
+                "session {id} could not be restarted and still points at the old folder: {error}"
+            )
+        };
+        let meta: serde_json::Value = std::fs::read_to_string(self.meta_path(id))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .ok_or("its record is missing")?;
-        match self.resume_from_meta(id, &meta, &self.journal_path(id), false) {
-            Ok((session, _)) => {
-                self.announce(SESSION_UPDATED, self.summary(&session));
-                Ok(())
-            }
-            Err(error) => Err(error.to_string()),
+            .ok_or_else(|| stale("its record is missing".into()))?;
+        // A persistent agent's session runs only as its agent, which has its launcher,
+        // instructions and tools.
+        let session = if meta["persistent"] == true {
+            self.restart_agent_session(id, &meta)?
+        } else {
+            self.resume_from_meta(id, &meta, &self.journal_path(id), false)
+                .map_err(|error| stale(error.to_string()))?
+                .0
+        };
+        self.announce(SESSION_UPDATED, self.summary(&session));
+        Ok(())
+    }
+
+    /// Restarts the agent whose session `id` is, as recorded in `meta`. The agent is stopped
+    /// first, so one that then fails to start is left stopped, and the warning says so.
+    fn restart_agent_session(
+        &self,
+        id: &str,
+        meta: &serde_json::Value,
+    ) -> Result<Arc<Session>, String> {
+        let stale = |why: &str| {
+            format!("session {id} could not be restarted and still points at the old folder: {why}")
+        };
+        let (Some(environment_id), Some(agent_id)) =
+            (meta["environment_id"].as_str(), meta["agent_id"].as_str())
+        else {
+            return Err(stale("its record does not name its agent"));
+        };
+        // Restarting an agent that runs some other session would start it a second one.
+        if self
+            .project_agents()
+            .agent(agent_id)
+            .is_none_or(|session| session.id() != id)
+        {
+            return Err(stale("its agent is not running it"));
         }
+        let me = self
+            .me
+            .upgrade()
+            .ok_or_else(|| stale("the daemon is stopping"))?;
+        let failed =
+            crate::project_agent::restart_environment_agents(&me, environment_id, Some(agent_id));
+        let reason = failed
+            .into_iter()
+            .find(|(failed, _)| failed == agent_id)
+            .map(|(_, reason)| reason);
+        self.project_agents()
+            .agent(agent_id)
+            .filter(|session| session.id() == id)
+            .ok_or_else(|| {
+                format!(
+                    "the agent of session {id} did not restart: {}",
+                    reason
+                        .as_deref()
+                        .unwrap_or("it did not take the session up again")
+                )
+            })
     }
 
     /// At start: if the configured root differs from where the working folders were last put

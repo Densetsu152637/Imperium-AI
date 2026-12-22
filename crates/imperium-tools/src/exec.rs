@@ -92,6 +92,7 @@ pub(crate) async fn run_command(
     // A workspace without host processes runs commands only in its throwaway sandbox, and none
     // at all in a remote runtime (its client is a process on this machine).
     crate::sandbox::check_commands(workspace)?;
+    crate::control_text::check_command(workspace, command)?;
     if workspace.runtime().is_some() {
         if workspace.is_read_only() {
             return Err(ToolError::Io(
@@ -100,7 +101,7 @@ pub(crate) async fn run_command(
                     .into(),
             ));
         }
-        let output = crate::remote_files::command(workspace, command, timeout).await?;
+        let output = crate::remote_files::foreground(workspace, command, timeout).await?;
         let status = match output.code {
             Some(code) => format!("exit code {code}"),
             None => "terminated by a signal".into(),

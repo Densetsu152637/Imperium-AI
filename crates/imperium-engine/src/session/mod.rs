@@ -8,6 +8,7 @@ mod turns;
 
 use emitter::*;
 pub(crate) use emitter::{Emitter, PermissionBroker, QuestionBroker, Reply, Resolved, lock};
+pub use run::cut_off_by_restart;
 use run::*;
 pub(crate) use shared::Shared;
 use shared::*;
@@ -198,6 +199,9 @@ enum Command {
         model: Box<ResolvedModel>,
         reply: FitReply,
     },
+    /// Wakes an idle session to take the model waiting in its controls; a busy one takes it
+    /// at the turn boundary.
+    ApplyNextModel,
     /// Compact the root agent's conversation now.
     Compact { reply: FitReply },
     /// Run the root agent's next turns as this Ratio harness (`None`: the native loop).
@@ -259,6 +263,10 @@ pub struct Session {
     events: broadcast::Sender<AgentEvent>,
     /// Every event so far, so late subscribers can catch up.
     history: History,
+    /// The last id a request of an earlier run may have; 0 in a new session.
+    requests_before: u64,
+    /// How many events of the history an earlier run recorded; 0 in a new session.
+    replayed: usize,
     background: bool,
     inboxes: Arc<Inboxes>,
     agents: Arc<AgentStore>,

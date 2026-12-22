@@ -37,6 +37,8 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "phone",
     "api",
     "terminal",
+    // Whether the user's own editor may save files.
+    "files",
     // A program the daemon launches (`gpu.afterburner_path`) and the clock profile the GPU runs.
     "gpu",
     "ratio",
@@ -197,6 +199,8 @@ mod tests {
             "permissions.mode",
             "permissions.default_mode",
             "permissions.auto.model",
+            "files.write_enabled",
+            "permissions.auto.flagged_model",
             "isolation.tier",
             "hooks",
             "mcp.servers.x",

@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::exec::DEFAULT_TIMEOUT_S;
 use crate::search::{GrepQuery, Scope};
-use crate::{Workspace, exec, files, search};
+use crate::{Workspace, control_text, exec, files, search};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ToolError {
@@ -14,6 +14,9 @@ pub enum ToolError {
     UnknownTool(String),
     #[error("invalid arguments: {0}")]
     Invalid(String),
+    /// A command or path with a control character in it (starts with [`NOTHING_RAN`]).
+    #[error("refused, nothing ran: {0}")]
+    ControlText(String),
     #[error(
         "{0} is outside the workspace; use a path inside it (a relative path works, and `.` is the workspace root)"
     )]
@@ -25,6 +28,9 @@ pub enum ToolError {
     #[error("timed out after {0} s")]
     Timeout(u64),
 }
+
+/// How [`ToolError::ControlText`] starts.
+pub const NOTHING_RAN: &str = "refused, nothing ran:";
 
 /// What a tool does to the machine, which decides whether it needs the user's approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,18 +231,31 @@ fn parse<T: for<'de> Deserialize<'de>>(arguments: &str) -> Result<T, ToolError> 
         arguments
     };
     serde_json::from_str(arguments).or_else(|error| {
-        // Models often leave a Windows path's backslashes unescaped (`"D:\Git Repositories"`),
-        // which is not JSON; read such a backslash as itself.
-        serde_json::from_str(&escape_backslashes(arguments, true))
-            .map_err(|_| ToolError::Invalid(error.to_string()))
+        read_literal_backslashes(arguments)
+            .and_then(|value| serde_json::from_value(value).ok())
+            .ok_or_else(|| {
+                let advice = if arguments.contains('\\') {
+                    " (in JSON a backslash is written twice)"
+                } else {
+                    ""
+                };
+                ToolError::Invalid(format!("{error}{advice}"))
+            })
     })
 }
 
-/// Arguments that name only a path. A path never holds control characters, so one that does
-/// came from unescaped backslashes that happen to form JSON escapes (`D:\new\tools` holds a
-/// newline and a tab); read every backslash in it as itself instead.
+/// Arguments that are no JSON because of a backslash that starts no escape, read with each such
+/// backslash as itself: models often leave a Windows path's backslashes single
+/// (`"D:\Git Repositories"`). `None` when they still are no JSON, or when a string then holds a
+/// control character: in `D:\Git\new` the `\n` may be a path's too, and nobody can tell.
+pub fn read_literal_backslashes(arguments: &str) -> Option<serde_json::Value> {
+    let value = serde_json::from_str(&escape_backslashes(arguments)).ok()?;
+    (!control_text::holds_control(&value)).then_some(value)
+}
+
+/// Arguments that name only a path.
 fn parse_path_args(arguments: &str) -> Result<PathArgs, ToolError> {
-    let args: PathArgs = parse(arguments).map_err(|error| match error {
+    parse(arguments).map_err(|error| match error {
         ToolError::Invalid(message) if message.starts_with("duplicate field `path`") => {
             ToolError::Invalid(
                 "the path is given twice (`path` and one of its other spellings such as \
@@ -245,20 +264,12 @@ fn parse_path_args(arguments: &str) -> Result<PathArgs, ToolError> {
             )
         }
         other => other,
-    })?;
-    if !args.path.chars().any(char::is_control) {
-        return Ok(args);
-    }
-    match serde_json::from_str::<PathArgs>(&escape_backslashes(arguments, false)) {
-        Ok(literal) if !literal.path.chars().any(char::is_control) => Ok(literal),
-        _ => Ok(args),
-    }
+    })
 }
 
-/// `text` with each backslash that does not already start an escaped backslash or quote
-/// doubled, so it reads as a literal backslash. With `keep_escapes`, valid JSON escapes
-/// (`\n`, `\t`, `\u0041`, …) are kept too.
-fn escape_backslashes(text: &str, keep_escapes: bool) -> String {
+/// `text` with each backslash that starts no JSON escape doubled, so it reads as a literal
+/// backslash.
+fn escape_backslashes(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() + 8);
     let mut index = 0;
@@ -274,9 +285,7 @@ fn escape_backslashes(text: &str, keep_escapes: bool) -> String {
             && chars
                 .get(index + 2..index + 6)
                 .is_some_and(|hex| hex.iter().all(char::is_ascii_hexdigit));
-        let kept = matches!(next, Some('\\' | '"'))
-            || (keep_escapes
-                && (unicode || matches!(next, Some('/' | 'b' | 'f' | 'n' | 'r' | 't'))));
+        let kept = unicode || matches!(next, Some('\\' | '"' | '/' | 'b' | 'f' | 'n' | 'r' | 't'));
         if kept {
             out.push('\\');
             out.extend(next);
@@ -290,8 +299,18 @@ fn escape_backslashes(text: &str, keep_escapes: bool) -> String {
 }
 
 impl Invocation {
-    /// Parses a model's tool call (name and JSON arguments).
+    /// Parses a model's tool call (name and JSON arguments). A path that holds a control
+    /// character is refused; a command is judged by the shell that would run it
+    /// ([`Workspace::check_command_text`]).
     pub fn parse(name: &str, arguments: &str) -> Result<Self, ToolError> {
+        let invocation = Self::read(name, arguments)?;
+        if let Some(path) = invocation.path() {
+            control_text::check_path(path)?;
+        }
+        Ok(invocation)
+    }
+
+    fn read(name: &str, arguments: &str) -> Result<Self, ToolError> {
         Ok(match name {
             "read_file" => {
                 let args = parse_path_args(arguments)?;
@@ -563,7 +582,8 @@ async fn blocking(
         .map_err(|error| ToolError::Io(format!("the search failed: {error}")))?
 }
 
-/// Definitions of every built-in tool, as offered to the model.
+/// Definitions of every built-in tool, as offered to the model in a workspace whose commands run
+/// in this system's own shell ([`crate::specs_for`] is the list for a given workspace).
 pub fn specs() -> Vec<ToolSpec> {
     let path = json!({"type": "string", "description": "Path relative to the project root, or an absolute path inside any of the environment's folders"});
     vec![
@@ -621,7 +641,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "run_command".into(),
-            description: "Run a shell command in the project root and return its exit code, stdout, and stderr. With background: true (for servers and watchers) it returns a process id at once; read its output with command_output and end it with command_stop.".into(),
+            description: crate::CommandShell::HOST.run_command_description(),
             parameters: json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_s": {"type": "integer", "description": "Default 120; not used in the background"},
@@ -841,28 +861,70 @@ mod tests {
             path_of("list_dir", &format!(r#"{{"path": "{spaced}"}}"#)),
             spaced
         );
-        // `\n` and `\t` are JSON escapes, but a path never holds a newline or a tab.
-        assert_eq!(
-            path_of("read_file", r#"{"path": "D:\new\tools.rs", "limit": 5}"#),
-            r"D:\new\tools.rs"
-        );
         // Properly escaped arguments are untouched.
         assert_eq!(
             path_of("read_file", r#"{"path": "D:\\Git Repositories\\a.txt"}"#),
             r"D:\Git Repositories\a.txt"
         );
-        // Content keeps its escapes: only the unparseable backslash is read literally.
-        assert_eq!(
+    }
+
+    #[test]
+    fn a_backslash_that_may_be_an_escape_is_refused_not_guessed() {
+        for escape in ["n", "t", "r", "b", "f"] {
+            // Valid JSON, whose path then holds a control character.
+            for name in ["read_file", "list_dir"] {
+                let arguments = format!(r#"{{"path": "D:\{escape}ew"}}"#);
+                let error = Invocation::parse(name, &arguments).unwrap_err();
+                assert!(matches!(error, ToolError::ControlText(_)), "{error}");
+            }
+            for (name, rest) in [
+                ("write_file", r#""content": "x""#),
+                ("edit_file", r#""old_string": "a", "new_string": "b""#),
+                ("grep", r#""pattern": "x""#),
+                ("glob", r#""pattern": "x""#),
+            ] {
+                let arguments = format!(r#"{{"path": "D:\{escape}ew", {rest}}}"#);
+                let error = Invocation::parse(name, &arguments).unwrap_err();
+                assert!(
+                    matches!(error, ToolError::ControlText(_)),
+                    "{name}: {error}"
+                );
+            }
+            // No JSON before the backslashes are read, and unclear after, whatever the string.
+            for arguments in [
+                format!(r#"{{"path": "D:\Git\{escape}ew"}}"#),
+                format!(r#"{{"path": "D:\Git", "content": "one\{escape}wo"}}"#),
+            ] {
+                assert_eq!(read_literal_backslashes(&arguments), None, "{arguments}");
+                let error = Invocation::parse("write_file", &arguments).unwrap_err();
+                assert!(error.to_string().contains("written twice"), "{error}");
+            }
+        }
+        // Content of valid arguments may hold any line break.
+        assert!(
             Invocation::parse(
                 "write_file",
-                r#"{"path": "C:\Temp\a.txt", "content": "one\ntwo"}"#
+                r#"{"path": "C:\\Temp\\a.txt", "content": "one\n\ttwo"}"#
             )
-            .unwrap(),
-            Invocation::WriteFile {
-                path: r"C:\Temp\a.txt".into(),
-                content: "one\ntwo".into()
-            }
+            .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_with_a_split_path_starts_in_no_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let command = "echo ran> ran.txt && echo D:\\Git\new";
+        let error = exec::run_command(&workspace, command, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::ControlText(_)), "{error}");
+        let error = workspace
+            .processes()
+            .start(&workspace, command)
+            .unwrap_err();
+        assert!(matches!(error, ToolError::ControlText(_)), "{error}");
+        assert!(!dir.path().join("ran.txt").exists());
     }
 
     #[tokio::test]

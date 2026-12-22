@@ -37,7 +37,9 @@ pub use login::{PendingLogin, begin};
 pub use source::{OAuthSource, Revocation, forget_for_removal, logout};
 #[cfg(test)]
 use store::expiry;
-pub use store::{CredentialStore, credential_keys, forget, forget_all, is_signed_in};
+pub use store::{
+    CredentialStore, all_credential_keys, credential_keys, forget, forget_all, is_signed_in,
+};
 #[cfg(test)]
 use token::{code_challenge, random_token, same_secret};
 #[cfg(test)]

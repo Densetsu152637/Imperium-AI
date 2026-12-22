@@ -30,6 +30,20 @@ def test_every_shipped_set_passes(files: list[Path]) -> None:
     assert check_compose.check_files(files) == []
 
 
+CI_SET = [HERE / name for name in ("docker-compose.yml", "docker-compose.tls.yml", "docker-compose.ci.yml")]
+
+
+def test_the_set_ci_starts_passes() -> None:
+    assert check_compose.check_files(CI_SET) == []
+
+
+@pytest.mark.parametrize("name", ["a public port", "a weaker isolation tier"])
+def test_the_set_ci_starts_refuses_an_unsafe_addition(tmp_path: Path, name: str) -> None:
+    override, expected = CASES[name]
+    problems = problems_of(tmp_path, override, "docker-compose.tls.yml", "docker-compose.ci.yml")
+    assert any(expected in problem for problem in problems), problems
+
+
 def test_main_passes_on_the_shipped_files() -> None:
     assert check_compose.main([]) == 0
 
@@ -68,6 +82,24 @@ CASES = {
             ports: ["0.0.0.0:7443:7443"]
         """,
         "publishes port",
+    ),
+    "a weaker isolation tier": (
+        """
+        services:
+          imperium:
+            environment:
+              IMPERIUM_ISOLATION__TIER: policy
+        """,
+        "isolation tier must stay 'os'",
+    ),
+    "a weaker isolation tier in another case": (
+        """
+        services:
+          imperium:
+            environment:
+              IMPERIUM_Isolation__Tier: policy
+        """,
+        "isolation tier must stay 'os'",
     ),
     "a port with no host address": (
         """

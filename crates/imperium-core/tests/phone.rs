@@ -334,7 +334,10 @@ enabled = false"
             "{name} is not in the protocol: {calls:?}"
         );
     }
-    calls.push("files.write");
+    // Asked whether or not the snapshot lists it yet.
+    if !calls.contains(&"files.write") {
+        calls.push("files.write");
+    }
     for (id, method) in (2..).zip(calls) {
         send(
             &mut phone,
@@ -346,6 +349,20 @@ enabled = false"
         let refused = next(&mut phone, Some(id), None).await;
         assert_eq!(refused["error"]["code"], -32005, "{method}: {refused}");
     }
+    // A save complete in every field is refused too, and makes nothing.
+    send(
+        &mut phone,
+        1000,
+        "files.write",
+        json!({
+            "session_id": session, "root": 0, "path": "made-by-phone.txt", "base": null,
+            "create": true, "text": "x", "encoding": "utf8", "bom": false,
+        }),
+    )
+    .await;
+    let refused = next(&mut phone, Some(1000), None).await;
+    assert_eq!(refused["error"]["code"], -32005, "{refused}");
+    assert!(!project.path().join("made-by-phone.txt").exists());
 }
 
 /// Settings with the phone listener on `bind`, plus `extra` TOML.

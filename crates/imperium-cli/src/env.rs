@@ -287,6 +287,7 @@ pub fn agent_add(
                 role,
                 initiative,
                 permissions,
+                model: None,
             })
             .await?;
         print!("{}", describe_agent(&agent.agent));
@@ -327,6 +328,7 @@ pub fn agent_set(
                 role,
                 initiative,
                 permissions,
+                model: None,
             })
             .await?;
         print!("{}", describe_agent(&agent.agent));
@@ -630,6 +632,8 @@ mod tests {
                 session_id: None,
                 initiative: Default::default(),
                 permissions: AgentPermissions::default(),
+                model: None,
+                start_error: None,
             });
         let shown = describe(&remote);
         assert!(shown.contains("runtime: wsl Ubuntu") && shown.contains("agent Planner"));

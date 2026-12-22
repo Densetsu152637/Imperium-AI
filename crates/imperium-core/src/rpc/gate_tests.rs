@@ -483,6 +483,8 @@ async fn model_and_initiative_calls_that_spend_are_the_users() {
         (ModelTest::NAME, json!({"model": "nope"})),
         (ModelDownload::NAME, json!({"repo": "o/r"})),
         (ModelBench::NAME, json!({"model": "nope"})),
+        (ModelTune::NAME, json!({"model": "nope"})),
+        (ModelTuneCancel::NAME, json!({"run_id": "tune-1"})),
         (ModelUnload::NAME, json!({"model": "nope"})),
         (
             InitiativeReview::NAME,

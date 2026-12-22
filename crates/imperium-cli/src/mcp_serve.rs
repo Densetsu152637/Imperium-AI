@@ -1155,7 +1155,7 @@ async fn create_ordinary_session(hub: &Hub, args: &Value) -> Result<profile::Cre
         params.insert("read_only".into(), json!(true));
     }
     if flag(args, "worktree") {
-        params.insert("worktree".into(), json!(true));
+        worktree::request(&mut params);
     }
     // The right to allow this session's permission requests ourselves: the daemon gives it only
     // to a process of the user's own on its local socket, never to one an agent ran.
@@ -1752,18 +1752,19 @@ async fn respond_permission(hub: &Hub, args: &Value) -> Result<Value, String> {
     }
     let mut params =
         json!({"session_id": session_id, "request_id": request_id, "decision": decision});
+    // `own_session` above already refused any session this server did not start.
+    let key = hub
+        .caller_keys
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .cloned();
     if decision != "deny" {
-        // `own_session` above already refused any session this server did not start.
-        let key = hub
-            .caller_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .cloned();
         keyless_refusal(session_id, key.is_some(), hub.server)?;
-        if let Some(key) = key {
-            params["caller_key"] = json!(key);
-        }
+    }
+    // With a denial the key says the creator declined, not the user, so the agent goes on.
+    if let Some(key) = key {
+        params["caller_key"] = json!(key);
     }
     hub.call("session.respond", params).await?;
     hub.note_answered(session_id, true, request_id).await;
@@ -1944,6 +1945,10 @@ fn open_turn_start(history: &[Value]) -> Option<usize> {
     (!ended).then_some(last)
 }
 
+/// The engine's fact about a turn whose local model ran nothing that could write a file,
+/// given beside the reply so a claimed change is not taken as made.
+const NO_FILE_CHANGED: &str = "Nothing that could write a file ran in this turn.";
+
 /// Reads `history` from the cursor `since` (default: the latest root turn start) on.
 ///
 /// A turn ends only if the window holds the root agent's `turn_started`, so a turn that was
@@ -2085,6 +2090,9 @@ fn analyze(
                 end = Some(index + 1);
                 for key in ["usage", "cost_usd", "steps"] {
                     detail.insert(key.to_string(), body[key].clone());
+                }
+                if body["no_file_changed"] == true {
+                    detail.insert("engine_note".into(), json!(NO_FILE_CHANGED));
                 }
                 if stop {
                     break;
@@ -2250,7 +2258,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "respond_permission",
-            "Answer a pending permission request in a session this server started, vetting it against your own rules as you would a subagent's. Only you decide: nothing is approved automatically, and another session's requests (or one only the user may answer) are the user's. allow_for_session also allows that tool for the rest of the session (for run_command, that exact command line only).",
+            "Answer a pending permission request in a session this server started, vetting it against your own rules as you would a subagent's. Only you decide: nothing is approved automatically, and another session's requests (or one only the user may answer) are the user's. allow_for_session also allows calls like it for the rest of the session where the request offers that (never for a command or an MCP tool).",
             json!({
                 "session_id": session,
                 "request_id": {"type": "integer", "description": "The request_id from pending_permissions."},
@@ -2428,6 +2436,19 @@ mod tests {
         assert_eq!(turn.report["tool_log"].as_array().unwrap().len(), 2);
         assert_eq!(turn.report["tool_log"][1]["ok"], true);
         assert_eq!(turn.report["cursor"], 6);
+    }
+
+    #[test]
+    fn a_turn_that_wrote_nothing_says_so_beside_the_reply() {
+        let quiet = event(
+            "root",
+            json!({"type": "turn_completed", "usage": {}, "cost_usd": null, "steps": 1,
+                   "no_file_changed": true}),
+        );
+        let turn = run(&[started(), quiet], None);
+        assert_eq!(turn.report["engine_note"], NO_FILE_CHANGED);
+        let turn = run(&[started(), completed()], None);
+        assert_eq!(turn.report.get("engine_note"), None);
     }
 
     #[test]

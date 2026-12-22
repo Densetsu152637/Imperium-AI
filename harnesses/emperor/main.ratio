@@ -35,7 +35,7 @@ import "./plan.ratio" as mod_plan {
   Disposition, rejected
 }
 import "./reviews.ratio" {
-  OPEN_RISKS, diff_goals, review_diff, review_plan, review_report
+  OPEN_RISKS, diff_goals, questions, review_diff, review_plan, review_report
 }
 import "./risks.ratio" as mod_risks {
   Finish
@@ -95,6 +95,10 @@ pub fn risk_lines(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [U
 pub fn with_risks(reply: Untrusted<Str>, risks: [Untrusted<Str>]) -> Untrusted<Str> { mod_risks.with_risks(reply, risks) }
 /// `MAX_DIFF_CHARS` of `changes.ratio`, for the driver's scenarios.
 pub const MAX_DIFF_CHARS = mod_changes.MAX_DIFF_CHARS
+/// `small_change` of `changes.ratio`, for the driver's scenarios.
+pub fn small_change(changes: Untrusted<Str>) -> Bool { mod_changes.small_change(changes) }
+/// Whether `questions` of `reviews.ratio` narrows the review of `changes`, for the driver's scenarios.
+pub fn narrows(changes: Untrusted<Str>, light: Bool) -> Bool { questions(changes, light) != none }
 /// `whole_upto` of `changes.ratio`, for the driver's scenarios.
 pub fn whole_upto(edits: [Untrusted<Str>], upto: Int) -> Int { mod_changes.whole_upto(edits, upto) }
 /// `finish` of `risks.ratio`, for the driver's scenarios.
@@ -129,7 +133,8 @@ pub const ROLE = """
   4. Consul reviews every new or changed plan before anything but reads runs. Fix or rebut each
      acceptance-changing finding with evidence, then revise the plan or proceed.
   5. Briefs. A subagent's brief holds only its goal, its check and the facts it needs.
-  6. Results. When a step reports, run its check yourself where a tool can.
+  6. Results. When a step reports, run its check yourself where a tool can. A subagent that
+     reports it is blocked has not done its step: revise the plan.
   7. Stop when every goal's check passes. When stuck, restate the goal, relax one assumption you
      hold, or park the step. If goals remain unmet, say which, and why.
   """
@@ -155,7 +160,8 @@ const MIN_REPORT_CHARS = 200
 //   5. Bookkeeping on the results: edits kept for the final-diff gate, calls whose changes no
 //      review sees, and the impasse rule (failures in a row).
 //   6. A changed plan is reviewed through the plan gate (or noted as unreviewed past the budget).
-//   7. A subagent's report is reviewed against the briefs it was given.
+//   7. A subagent's blocked report goes back to the plan; any other has its claimed commits and paths
+//      checked and is reviewed against the briefs it was given.
 // `gate`, `diff_gate` and `change_set` are the review state; `edits`, `briefs`, `unseen` and
 // `whole` are what the turn has done, for the reviews and the risk list.
 /// The root agent: `std:default`'s loop with Emperor's steps. The loop dispatches the calls the
@@ -337,7 +343,8 @@ pub harness turn(turn: Turn) -> Reply
       }
     }
 
-    // Step 6: a subagent's report is checked by Consul against the briefs it was given.
+    // Step 6: a blocked report goes back to the plan. Otherwise the harness checks the commits and paths
+    // a result claims, then Consul reviews the report against the briefs it was given (reviews.ratio).
     for (c, d) in list.zip(calls, plan) {
       if c.name == "spawn_agent" and d is run {
         if let b = json.get(c.arguments, "/brief") {

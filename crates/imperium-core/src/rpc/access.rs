@@ -8,7 +8,8 @@ pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
 
 /// The settings that widen what agents may do without asking: permission modes and the auto
 /// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
-/// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
+/// and the plugins switched off, every web setting (the search provider and its engines, domains
+/// fetched without asking), and the GitHub auto-fix and
 /// auto-merge switches and the Ratio harness keys. A token holder that is not the user (an
 /// agent's command, a mod's page) changing one would widen its own work, so `config.set` of one
 /// passes [`Connection::user_only_widening`]. The worktree keys are the user's through
@@ -22,7 +23,8 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "mcp.trusted_projects",
     "extensions.plugin_dirs",
     "extensions.disabled_plugins",
-    "web.allow_domains",
+    // Where searches and fetches go and what they may reach without asking.
+    "web",
     "github.autofix.push",
     "github.autofix.comment",
     "github.automerge.allowed",
@@ -44,13 +46,14 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
 ];
 
 /// The permission changes that are off until the user turns them on (the read-only command set,
-/// redirect targets, `accept_edits` commands): `user_only` settings, so `config.set` of one from
-/// anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
+/// redirect targets, `accept_edits` commands, a classifier without refusals): `user_only` settings,
+/// so `config.set` of one from anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
 /// refused with `USER_ONLY_SETTING` (`-32013`), before the older widening gate looks at it.
 pub(super) const OPT_IN_SETTINGS: &[&str] = &[
     "permissions.read_only_commands",
     "permissions.check_redirect_targets",
     "permissions.accept_edits_commands",
+    "permissions.auto.flagged_model",
 ];
 
 /// Whether `key` is one of [`OPT_IN_SETTINGS`].
@@ -156,6 +159,97 @@ impl Connection {
             ApiToken::NAME => call::<ApiToken>(c.params.take(), |params| {
                 self.secret_write_gate(params.rotate, "read or rotate the API token")?;
                 crate::openai::token(&self.state, params)
+            }),
+            #[cfg(feature = "pool")]
+            _ => return self.dispatch_pool(c),
+            #[cfg(not(feature = "pool"))]
+            _ => return None,
+        })
+    }
+
+    /// The `pool.*` methods: `None` for any other. Each says who may send work to this machine or
+    /// take it from here, or lists that, so each is the user's own call ([`Self::user_only`]).
+    #[cfg(feature = "pool")]
+    fn dispatch_pool(&self, c: &mut Dispatch<'_>) -> Option<Result<Value, ErrorObject>> {
+        use std::net::{AddrParseError, SocketAddr};
+
+        use crate::pool::{self, PoolError};
+        use imperium_protocol::methods::{
+            PoolPairAccept, PoolPairAcceptResult, PoolPairBegin, PoolPairBeginResult, PoolPeers,
+            PoolPeersParams, PoolPeersResult, PoolRevoke, PoolRevokeResult,
+        };
+        let refused = |error: PoolError| {
+            let code = if error.is_the_callers() {
+                codes::INVALID_PARAMS
+            } else {
+                codes::INTERNAL_ERROR
+            };
+            ErrorObject::new(code, error.to_string())
+        };
+        let state = Arc::clone(&self.state);
+        Some(match c.method {
+            PoolPairBegin::NAME => {
+                call_later::<PoolPairBegin, _>(c.params.take(), c.later, |params| {
+                    let admitted = self.user_only("pair a computer");
+                    async move {
+                        admitted?;
+                        let not_an_address = |_: AddrParseError| {
+                            let message =
+                                "listen is not an address and port such as 192.168.1.20:7700";
+                            ErrorObject::new(codes::INVALID_PARAMS, message)
+                        };
+                        let listen = match params.listen {
+                            Some(listen) => Some(
+                                listen
+                                    .trim()
+                                    .parse::<SocketAddr>()
+                                    .map_err(not_an_address)?,
+                            ),
+                            None => None,
+                        };
+                        let code = pool::begin(&state, listen, pool::CODE_LIFETIME)
+                            .await
+                            .map_err(refused)?;
+                        Ok(PoolPairBeginResult {
+                            code: code.to_string(),
+                            expires_in_s: pool::CODE_LIFETIME.as_secs(),
+                            addresses: code.addresses.iter().map(ToString::to_string).collect(),
+                        })
+                    }
+                })
+            }
+            PoolPairAccept::NAME => {
+                call_later::<PoolPairAccept, _>(c.params.take(), c.later, |params| {
+                    let admitted = self.user_only("pair a computer");
+                    async move {
+                        admitted?;
+                        let peer = pool::accept(&state, &params.code).await.map_err(refused)?;
+                        Ok(PoolPairAcceptResult { peer })
+                    }
+                })
+            }
+            PoolPeers::NAME => call::<PoolPeers>(c.params.take(), |_: PoolPeersParams| {
+                self.user_only("list the paired computers")?;
+                let pool = pool::of(&state).map_err(refused)?;
+                Ok(PoolPeersResult {
+                    peers: pool.peers(),
+                    pairing_open: pool.pairing_open(),
+                })
+            }),
+            PoolRevoke::NAME => call_later::<PoolRevoke, _>(c.params.take(), c.later, |params| {
+                let admitted = self.user_only("unpair a computer");
+                async move {
+                    admitted?;
+                    let pool = pool::of(&state).map_err(refused)?;
+                    let revoked = pool
+                        .revoke(&params.id, params.right)
+                        .await
+                        .map_err(refused)?;
+                    Ok(PoolRevokeResult {
+                        found: revoked.found,
+                        peer_told: revoked.peer_told,
+                    })
+                }
             }),
             _ => return None,
         })
@@ -381,6 +475,20 @@ mod tests {
     use super::*;
     use imperium_config::{Config, Layer, Paths};
     use imperium_protocol::jsonrpc::Outcome;
+
+    /// A personal setting applies on import without a review, so it may be none of the settings
+    /// that widen agents or open the machine; nothing that opens the machine syncs at all.
+    #[test]
+    fn no_personal_sync_unit_widens_agents_and_no_access_setting_syncs() {
+        use imperium_config::{SYNC_UNITS, SyncScope};
+        for unit in SYNC_UNITS {
+            assert!(!user_only_setting(unit.key), "{}", unit.key);
+            if unit.scope == SyncScope::Personal {
+                assert!(!widening_setting(unit.key), "{}", unit.key);
+                assert!(!opt_in_setting(unit.key), "{}", unit.key);
+            }
+        }
+    }
 
     /// `phone.public_url` is where a pairing QR code sends a phone, so only the user sets or
     /// unsets it: a loopback token holder and a paired phone get `-32005`, and nothing is saved.

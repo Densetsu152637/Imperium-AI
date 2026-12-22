@@ -448,6 +448,8 @@ export type ListItem = {
   updated: string | null;
   updatedShort: string | null;
   gated: boolean;
+  /** Why it reads as a model whose refusals were removed; null when nothing says so. */
+  refusalsRemoved: string | null;
   /** Recommended for this machine. */
   recommended: boolean;
 };
@@ -472,6 +474,7 @@ export function searchItems(models: HfModelSummary[], recommendations: ModelReco
       updated: updatedText(model.updated, now),
       updatedShort: updatedShort(model.updated, now),
       gated: model.gated,
+      refusalsRemoved: model.refusals_removed ?? null,
       recommended: recommendations.some((rec) => rec.repo === model.repo),
     };
   });
@@ -494,6 +497,7 @@ export function recommendationItems(recommendations: ModelRecommendation[]): Lis
         updated: null,
         updatedShort: null,
         gated: false,
+        refusalsRemoved: rec.refusals_removed ?? null,
         recommended: true,
       },
     ];
@@ -532,6 +536,7 @@ export function cardLabel(item: ListItem): string {
     item.likes === null ? null : `${item.likes.toLocaleString("en-US")} likes`,
     item.updated ? `updated ${item.updated}` : null,
     item.gated ? "gated" : null,
+    item.refusalsRemoved ? `refusals removed: ${item.refusalsRemoved}` : null,
     item.recommended ? "recommended for this machine" : null,
     item.reason,
   ]

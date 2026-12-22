@@ -158,6 +158,7 @@ async fn the_seam_is_sent_in_the_form_the_endpoint_takes_and_its_results_come_ba
                     top_k: false,
                     ..SamplingFields::ALL
                 },
+                thinking_switch: false,
             },
         }),
         |_| {},
@@ -259,6 +260,7 @@ async fn a_raw_completion_goes_to_the_completions_route_without_a_template() {
             raw: true,
             temperature: true,
             sampling: SamplingFields::ALL,
+            thinking_switch: true,
         },
         |t| streamed.push_str(t),
     )
@@ -637,15 +639,9 @@ fn slot_body(effort: Option<Effort>, slot: Option<u32>, url: &str) -> serde_json
 }
 
 #[test]
-fn only_low_effort_on_a_slot_switches_thinking_off() {
+fn no_effort_switches_thinking_off_by_itself() {
     let local = "http://127.0.0.1:8080/v1";
-    let low = slot_body(Some(Effort::Low), Some(0), local);
-    assert_eq!(
-        low["chat_template_kwargs"],
-        json!({ "enable_thinking": false })
-    );
-    // Above `low` the body is what it was before: no template kwargs at all.
-    for effort in [Effort::Medium, Effort::High, Effort::Max] {
+    for effort in Effort::ALL {
         let body = slot_body(Some(effort), Some(0), local);
         assert!(body.get("chat_template_kwargs").is_none(), "{effort}");
         assert!(body.get("reasoning_effort").is_some(), "{effort}");
@@ -656,6 +652,8 @@ fn only_low_effort_on_a_slot_switches_thinking_off() {
 fn explicit_template_kwargs_merge_with_the_engines_switch() {
     let local = "http://127.0.0.1:8080/v1";
     let mut body = slot_body(Some(Effort::Low), Some(0), local);
+    // As the seam's `thinking_off` writes it.
+    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
     merge_extra(
         &mut body,
         &json!({"chat_template_kwargs": {"preserve_thinking": true}}),

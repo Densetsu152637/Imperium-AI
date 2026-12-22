@@ -1,5 +1,7 @@
 use super::*;
 
+use imperium_protocol::methods::UNSORTED_ENVIRONMENT;
+
 /// How long `erase_session` waits for a stopped session to end its turn before it deletes.
 const ERASE_STOP_WAIT: Duration = Duration::from_secs(10);
 /// How many times `erase_session` sweeps for files a halting agent wrote, and how long it lets
@@ -73,6 +75,10 @@ impl DaemonState {
                 self.remember_archived(&id, meta, &journal);
                 continue;
             }
+            // A persistent agent's session is resumed by its agent, with its launcher.
+            if meta.as_ref().is_some_and(|meta| meta["persistent"] == true) {
+                continue;
+            }
             let (Some(meta), true) = (meta, recent) else {
                 continue;
             };
@@ -92,7 +98,8 @@ impl DaemonState {
         }
         let meta: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(self.meta_path(id)).ok()?).ok()?;
-        if meta["archived"] == true {
+        // A persistent agent's session runs only as its agent.
+        if meta["archived"] == true || meta["persistent"] == true {
             return None;
         }
         self.resume_from_meta(id, &meta, &self.journal_path(id), false)
@@ -149,7 +156,7 @@ impl DaemonState {
                 Some(env) if self.environments.get(env).is_some() => {
                     self.create_in_environment(env, model, options)
                 }
-                Some(_) => {
+                Some(env) => {
                     let recorded: Vec<String> = meta["folders"]
                         .as_array()
                         .map(|folders| {
@@ -160,8 +167,25 @@ impl DaemonState {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let unsorted = env == UNSORTED_ENVIRONMENT;
+                    // Its own scratch folder is made again where the working folders are now: an
+                    // archive deleted it, a move of the working folders took it along, and a
+                    // branch has another one. The lock is kept until the session exists.
+                    let own_folder = unsorted && meta["own_folder"] == true;
+                    let _workspaces = own_folder.then(|| {
+                        self.workspaces_lock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                    });
+                    let scratch = own_folder.then(|| self.unsorted_folder(&id)).transpose()?;
+                    let project = scratch.as_deref().unwrap_or(project);
                     let options = SessionOptions {
+                        own_folder,
+                        workspaces_locked: own_folder,
                         folders: recorded,
+                        // Moved out of every project by the user: it stays out, where a session
+                        // with no environment recorded would get one for its folder.
+                        environment_id: unsorted.then(|| env.to_string()),
                         ..options
                     };
                     self.create_session_with(project, model, options)
@@ -198,6 +222,16 @@ impl DaemonState {
             }
             Ok((session, events))
         }
+    }
+
+    /// The scratch folder of a session in no environment, made when it is not there. The caller
+    /// holds the working-folders lock.
+    fn unsorted_folder(&self, id: &str) -> Result<String, CreateError> {
+        crate::workspaces::ensure_session_dir(&self.workspaces_root(), UNSORTED_ENVIRONMENT, id)
+            .map(|dir| dir.display().to_string())
+            .map_err(|error| {
+                CreateError::Start(format!("could not make the session's folder: {error}"))
+            })
     }
 
     /// Briefs restored by [`DaemonState::resume_sessions`] that have not been sent yet.
@@ -340,6 +374,11 @@ impl DaemonState {
             .workspaces_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.is_moving(id) {
+            return Err(format!(
+                "session {id} is being moved to another project; try again in a moment"
+            ));
+        }
         let placement = self
             .placements
             .lock()
@@ -364,8 +403,10 @@ impl DaemonState {
         }
         // Its background commands end first, and the kills finish before the scratch folder is
         // deleted below: a command still running in it would keep the folder from being removed.
+        // Its agents are stopped first: a subagent goes on without the handle.
         let handle = self.session(id);
         if let Some(session) = &handle {
+            session.stop();
             super::archive::run_blocking(|| session.stop_processes_now());
         }
         self.forget_session(id);
@@ -711,8 +752,14 @@ impl DaemonState {
     }
 
     /// Sets a session's permission mode from its agents' next calls on, records it with the
-    /// session so it survives a restart, and tells every client.
+    /// session so it survives a restart, and tells every client. An evaluation session is held to
+    /// `default` for its whole life, not only when it is made: a wider mode becomes `default`.
     pub fn set_permission_mode(&self, session: &Session, mode: imperium_api::PermissionMode) {
+        let mode = if self.eval_run(session.id()).is_some() {
+            crate::eval::at_most_default(mode)
+        } else {
+            mode
+        };
         session.set_permission_mode(mode);
         self.update_meta(session.id(), |meta| {
             meta.insert("permission_mode".into(), mode.as_str().into());
@@ -852,6 +899,9 @@ impl DaemonState {
         // So do its terminals, and its file handles (before anything is removed).
         self.end_session_terminals(id);
         self.end_session_files(id);
+        // So do the approval cards that stand for its calls. After the session left the map:
+        // `bridge_permission` queues no card for it from then on, so none is left behind.
+        self.approvals().deny_session(id, "tool");
         if let Some(local) = self.local_supervisor() {
             local.end_session(id);
         }

@@ -76,8 +76,8 @@ pub(super) fn reattach_state(
         return;
     };
     if let ChatMessage::User { content, .. } = &mut messages[index] {
-        *content = harness::with_state_block(content.as_str(), Some(&block));
-        spans.remove(&index);
+        let new = harness::with_state_block(content.as_str(), Some(&block));
+        crate::breakdown::put_block(content, new, spans, index);
     }
 }
 

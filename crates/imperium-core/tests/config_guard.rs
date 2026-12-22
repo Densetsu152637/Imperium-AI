@@ -50,6 +50,7 @@ fn guarded(paths: &Paths) {
         "initiative.json",
         "schedules/s1.json",
         "config-changes.json",
+        "pool/peers.json",
     ] {
         let path = paths.data_dir().join(store);
         assert!(refused_write(&slash(&path)), "{store}");

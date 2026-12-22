@@ -81,8 +81,13 @@ longer visible on the wire, but anyone on the network can still try the code, so
 after a few wrong tries stays. The staged fix continues with a PAKE-authenticated Noise channel
 for the native app.
 
-Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (QR
-pairing, key exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri
+`imperium phone pair --qr` shows a QR code for the phone app, with the address, the key to pin and the
+one-time code. `--url` gives another address; `phone.public_url` saves one. Behind `tailscale serve`,
+add `--trust system`: the phone then checks the publicly trusted certificate instead of pinning a key.
+This works only for `*.ts.net` addresses.
+
+Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (key
+exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri
 mobile app, replying to sessions from the phone, and per-device scope editing.
 
 ## Scope
@@ -128,6 +133,26 @@ format, limits and test vectors are in `crates/imperium-remote-proto/README.md`.
 
 The daemon's remote listener is off until the first phone is paired and only accepts paired
 keys. (Today it is off until `phone.bind` is set, and accepts paired device tokens.)
+
+## Machine pool (not in release builds yet)
+
+With the `pool` build feature, two of your own computers on the same local network can be paired.
+On the computer that will take work run `imperium pool pair`: it shows a code that works once, for
+five minutes, and waits. On the computer that will send work run `imperium pool pair <code>` (`-`
+reads the code from standard input). A pairing goes one way; for the other direction pair again
+the other way round. `imperium pool peers` lists the paired computers and `imperium pool revoke
+<id>` takes a pairing back (`--right serves` or `--right uses` for one direction). Nothing is sent
+between them yet.
+
+The waiting computer listens on a free port on every network interface, or on `--listen
+<address>`; its firewall must let the other one in. Both the code's addresses and the other
+computer must be on a private, link-local or loopback address. The connection is TLS 1.3 to the
+remote listener's pinned key with a Noise session inside it. Each computer keeps its key in the
+secret store as `imperium.remote.noise`, the paired computers in `<data>/pool/peers.json`, and a
+log of pairings, refusals, revocations and channels in `<data>/pool/audit.jsonl`.
+
+`pool.pair_begin`, `pool.pair_accept`, `pool.peers` and `pool.revoke` are the user's own calls:
+any other caller gets `-32005`, and so does everyone on a server.
 
 ## Notifications
 

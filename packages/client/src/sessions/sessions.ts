@@ -8,6 +8,7 @@ import type {
   ContextCategory,
   PauseCause,
   PermissionDecision,
+  PermissionOption,
   PermissionRule,
   Plan,
   QueuedMessage,
@@ -24,6 +25,7 @@ import { taskTitle } from "./agentView.ts";
 import { applyKnowledge, emptyKnowledge, type KnowledgeState } from "./knowledge.ts";
 import { applyBrowserView, applyPreviewEvent, type BrowserDriver, type BrowserMirror } from "./preview.ts";
 import { closeThinking, foldThinking, type ThinkingEntry } from "./thinking.ts";
+import { PROGRAM_TOOL } from "./toolCalls.ts";
 import { applySent, applyWait, type Sent, type Waits } from "./waits.ts";
 
 export { taskTitle };
@@ -56,6 +58,10 @@ type EntryBody =
       summary: string;
       /** The rule "Always allow" adds, when the daemon suggests one. */
       suggestedRule?: PermissionRule;
+      /** The answers the daemon offers, in order; absent from one that predates them. */
+      options?: PermissionOption[];
+      /** The rules `allow_always` saves. */
+      suggestedRules?: PermissionRule[];
       answered: boolean;
       /**
        * How it was answered, when known: the user's decision in this window, `allow` once its
@@ -64,7 +70,8 @@ type EntryBody =
       decision?: PermissionOutcome;
       withdrawnReason?: string;
     }
-  | { kind: "questions"; requestId: number; questions: Question[]; answered: boolean }
+  /** `closedReason` is set when the turn that asked failed before they were answered. */
+  | { kind: "questions"; requestId: number; questions: Question[]; answered: boolean; closedReason?: string }
   | { kind: "task"; taskId: string; title: string; brief: string; model: string }
   | { kind: "turn"; usage: TokenUsage; costUsd: number | null; steps: number }
   | { kind: "error"; message: string }
@@ -85,6 +92,8 @@ export type ToolEntry = {
   output: string;
   /** Run time; `null` while it runs or when it never started (denied, invalid, blocked). */
   durationMs: number | null;
+  /** For a call a `run_script` program made: the id of that program's own call (see toolCalls.ts). */
+  parentCallId?: string;
 };
 
 /** A model download suggestion and what became of it (see docs/07-desktop-ui.md). */
@@ -258,6 +267,17 @@ export function sessionTitle(session: SessionState): string {
   return first ? first.split("\n")[0].slice(0, 80) : "New session";
 }
 
+/** The `run_script` call that a finish with no start belongs to, from its id (`<program>:<n>`):
+ * an inner call refused before it started names no parent in its event. */
+function programOf(entries: readonly { kind: string }[], callId: string): string | undefined {
+  const at = callId.lastIndexOf(":");
+  if (at <= 0) return undefined;
+  const parent = callId.slice(0, at);
+  const isProgram = (entry: { kind: string }) =>
+    entry.kind === "tool" && (entry as ToolEntry).callId === parent && (entry as ToolEntry).tool === PROGRAM_TOOL;
+  return entries.some(isProgram) ? parent : undefined;
+}
+
 /** Applies one event to a transcript; returns a new array (inputs are never mutated). `tasks`
  * names subagents in the lines that mention them. */
 function applyToEntries(
@@ -301,6 +321,7 @@ function applyToEntries(
         ok: null,
         output: "",
         durationMs: null,
+        ...(event.parent_call_id ? { parentCallId: event.parent_call_id } : {}),
       });
       break;
     case "tool_finished": {
@@ -312,7 +333,9 @@ function applyToEntries(
         // Denied, invalid, and blocked calls finish without a start event: the first line of
         // the reason is the row, and a longer reason opens below it.
         const [first, ...rest] = event.output.split("\n");
+        const parentCallId = programOf(next, event.call_id);
         next.push({
+          ...(parentCallId ? { parentCallId } : {}),
           kind: "tool",
           callId: event.call_id,
           tool: event.tool ?? "",
@@ -449,6 +472,19 @@ function applyToEntries(
   return next;
 }
 
+/** Closes the unanswered cards of `agentId`: the root agent's since its turn began (a lesson proposed
+ * after an earlier turn still waits) with its questions, which only it asks; all of a subagent's. */
+function closeOpen(entries: Entry[], agentId: string, reason: string): Entry[] {
+  const from = agentId === ROOT ? entries.findLastIndex((entry) => entry.kind === "user") : 0;
+  return entries.map((entry, index) => {
+    if (index < from) return entry;
+    if (entry.kind === "permission" && entry.agentId === agentId && !entry.answered)
+      return { ...entry, answered: true, decision: "withdrawn" as const, withdrawnReason: reason };
+    if (entry.kind === "questions" && agentId === ROOT && !entry.answered) return { ...entry, answered: true, closedReason: reason };
+    return entry;
+  });
+}
+
 /** Applies one event; returns a new state (inputs are never mutated). `now` stamps waits that begin;
  * `options` carries what the app supplies. */
 export function applyEvent(
@@ -480,6 +516,10 @@ export function applyEvent(
         : entry,
     );
   }
+  // An agent whose turn failed or whose task ended waits for nothing. The daemon ends both this way
+  // for a session it rebuilds after a restart.
+  if (event.type === "turn_failed") entries = closeOpen(entries, agentId, event.message);
+  if (event.type === "task_finished") entries = closeOpen(entries, agentId, "the task ended");
   if (event.type === "permission_requested") {
     entries = [
       ...entries,
@@ -490,6 +530,8 @@ export function applyEvent(
         tool: event.tool,
         summary: event.summary,
         suggestedRule: event.suggested_rule,
+        options: event.options,
+        suggestedRules: event.suggested_rules,
         answered: false,
       },
     ];
@@ -696,11 +738,14 @@ export function markAnswered(state: SessionState, requestId: number, decision?: 
 
 /** The words an answered permission request shows for its outcome ("Answered" when it is not known). */
 export function describeOutcome(entry: { decision?: PermissionOutcome; withdrawnReason?: string }): string {
+  if (typeof entry.decision === "object") return "allow_always" in entry.decision ? "Always allowed" : "Denied with a comment";
   switch (entry.decision) {
     case "allow":
       return "Allowed";
     case "allow_for_session":
       return "Allowed for this session";
+    case "allow_and_switch_mode":
+      return "Allowed, and switched to auto mode";
     case "deny":
       return "Denied";
     case "withdrawn":

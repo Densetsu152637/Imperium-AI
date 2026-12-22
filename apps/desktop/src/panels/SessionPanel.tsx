@@ -28,6 +28,7 @@ import { entryForEvent } from "../sessions/sessionSearch";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 
 import { Badge, Notice, ToolGroup } from "@imperium/ui";
+import { ProgramCard } from "./ProgramCard";
 import { IconButton } from "../components/IconButton";
 
 import { Switch } from "../components/Switch";
@@ -73,6 +74,7 @@ import {
   type PermissionMode,
 } from "./ModelSelect";
 import { StatusBadge } from "./StatusBadge";
+import { ToolFailureCounter } from "./ToolFailureCounter";
 import { formatShortcut } from "../commands/registry";
 import { useSettings } from "../settings/settings";
 import { bindingFor, isCapturing, triggers } from "../settings/shortcuts";
@@ -291,6 +293,7 @@ export function SessionPanel({
             {sessionTitle(session)}
           </h3>
           <StatusBadge session={session} />
+          <ToolFailureCounter session={session} />
           {stoppable && (
             <button
               className="stop-session ghost danger"
@@ -363,6 +366,8 @@ export function SessionPanel({
         {items.map((item) =>
           item.kind === "tools" ? (
             <ToolGroup key={item.index} calls={item.calls} />
+          ) : item.kind === "program" ? (
+            <ProgramCard key={item.index} program={item.program} calls={item.calls} />
           ) : item.entry.kind === "suggestion" ? (
             <ModelSuggestionCard
               key={item.index}

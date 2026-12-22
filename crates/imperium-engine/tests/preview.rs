@@ -160,6 +160,15 @@ struct Turn {
     previews: Vec<Option<String>>,
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 async fn run(session: &Session, decision: PermissionDecision) -> Turn {
     let mut events = session.subscribe();
     session.send("Show me the app".into()).unwrap();
@@ -181,7 +190,7 @@ async fn run(session: &Session, decision: PermissionDecision) -> Turn {
                 turn.asked.push(summary);
                 turn.requests
                     .push((tool, suggested_rule.map(|rule| rule.pattern)));
-                session.respond(request_id, decision).unwrap();
+                session.respond(request_id, going_on(&decision)).unwrap();
             }
             SessionEvent::ToolFinished { ok, output, .. } => turn.results.push((ok, output)),
             SessionEvent::PreviewChanged { url, .. } => turn.previews.push(url),
@@ -481,10 +490,11 @@ async fn preview_commands_follow_run_command_rules_and_suggestions() {
     )
     .await;
     let turn = run(&session, PermissionDecision::Deny).await;
-    // The approval names run_command, so "always allow" cannot add a blanket preview_open rule.
+    // The approval names run_command, the tool whose rules decide.
     assert_eq!(turn.requests.len(), 1, "{turn:?}");
     assert_eq!(turn.requests[0].0, "run_command");
-    assert!(turn.requests[0].1.is_some(), "{turn:?}");
+    // An ask rule asks every time, so no rule is offered at all.
+    assert!(turn.requests[0].1.is_none(), "{turn:?}");
     assert!(!listening(port).await);
 
     // A deny rule refuses it outright.

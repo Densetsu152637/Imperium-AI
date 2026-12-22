@@ -36,11 +36,16 @@
 //! The worker itself refuses to run unless its token is Low, holds no privilege but
 //! `SeChangeNotifyPrivilege`, is an AppContainer token and it is in a job (the worker crate's
 //! `confine/windows.rs`), so a launch that skipped one of those steps still runs no program.
+//!
+//! Steps 1 and 6 to 10 are `ConfinedLaunch`. The worker ([`spawn`]) and the throwaway sandbox's
+//! commands ([`spawn_tree`]) both go through it; what differs is the container, its capabilities,
+//! the access list, the environment, the job and how the standard handles arrive.
 
 use std::{
     ffi::{OsStr, OsString, c_void},
     io,
     mem::{offset_of, size_of, size_of_val},
+    os::windows::io::{AsRawHandle as _, BorrowedHandle},
     path::{Path, PathBuf},
     ptr,
     sync::{
@@ -60,12 +65,16 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
+use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::CreateFileW;
+use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_CHAR;
+use windows_sys::Win32::Storage::FileSystem::GetFileType;
 use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -95,11 +104,13 @@ use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::PEB;
+use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST;
 use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES;
 use windows_sys::Win32::System::Threading::PROCESS_BASIC_INFORMATION;
 use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
 use windows_sys::Win32::System::Threading::RTL_USER_PROCESS_PARAMETERS;
 use windows_sys::Win32::System::Threading::ResumeThread;
+use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
 use windows_sys::Win32::System::Threading::STARTUPINFOEXW;
 use windows_sys::Win32::System::Threading::TerminateProcess;
 use windows_sys::Win32::System::Threading::UpdateProcThreadAttribute;
@@ -116,6 +127,9 @@ use super::wide;
 /// The worker's working folder: labelled Low (and what it holds inherits that), so the Low worker
 /// may use it.
 const LOW_FOLDER_LABEL: &str = "S:(ML;OICI;NW;;;LW)";
+
+/// `SE_GROUP_ENABLED`: a capability in a [`SECURITY_CAPABILITIES`] list counts.
+const SE_GROUP_ENABLED: u32 = 4;
 
 /// A program launched confined, with the daemon's ends of its pipes.
 #[derive(Debug)]
@@ -152,17 +166,26 @@ impl ConfinedProcess {
     /// Waits for the process to exit and returns its exit code.
     pub async fn wait(&self) -> Option<u32> {
         let process = Arc::clone(&self.process);
-        tokio::task::spawn_blocking(move || {
-            // SAFETY: the process handle stays open while `process` is held here.
-            unsafe { WaitForSingleObject(process.0, INFINITE) };
-            let mut code = 0_u32;
-            // SAFETY: as above, with a valid out-pointer.
-            (unsafe { GetExitCodeProcess(process.0, &raw mut code) } != 0).then_some(code)
-        })
-        .await
-        .ok()
-        .flatten()
+        tokio::task::spawn_blocking(move || wait_for(&process))
+            .await
+            .ok()
+            .flatten()
     }
+
+    /// As [`Self::wait`], blocking this thread.
+    #[must_use]
+    pub fn wait_blocking(&self) -> Option<u32> {
+        wait_for(&self.process)
+    }
+}
+
+/// Waits for `process` to exit; its exit code.
+fn wait_for(process: &Handle) -> Option<u32> {
+    // SAFETY: the process handle stays open while it is borrowed here.
+    unsafe { WaitForSingleObject(process.0, INFINITE) };
+    let mut code = 0_u32;
+    // SAFETY: as above, with a valid out-pointer.
+    (unsafe { GetExitCodeProcess(process.0, &raw mut code) } != 0).then_some(code)
 }
 
 impl Drop for ConfinedProcess {
@@ -214,13 +237,7 @@ pub fn spawn(
     memory_mb: u64,
     forced: Option<&str>,
 ) -> Result<Confined, String> {
-    let fail_if = |stage: &str| -> Result<(), String> {
-        if forced == Some(stage) {
-            Err(format!("{stage}: forced to fail by the test hook"))
-        } else {
-            Ok(())
-        }
-    };
+    let fail_if = |stage: &str| fail_if(forced, stage);
 
     fail_if("token")?;
     let token = low_token().map_err(|err| format!("token: {err}"))?;
@@ -238,59 +255,27 @@ pub fn spawn(
     let access = owner_only().map_err(|err| format!("access: {err}"))?;
 
     fail_if("process")?;
-    let mut command = quote(program.as_os_str());
-    for arg in args {
-        command.push(' ');
-        command.push_str(&quote(arg));
-    }
+    let environment = container_environment();
     #[cfg(test)]
     tests::before_create(&pipes.child.iter().map(|end| end.0).collect::<Vec<_>>());
-    let child = create_suspended(&token, program, &command, folder.path(), package, &access)
-        .map_err(|err| format!("process: {err}"))?;
-    let process = Handle(child.hProcess);
-    let thread = Handle(child.hThread);
-    // From here on dropping `confined` ends the process, whatever fails.
-    let confined = ConfinedProcess {
-        process: Arc::new(process),
-        job,
-        pid: child.dwProcessId,
-    };
-    let Pipes {
-        servers,
-        child: child_ends,
-    } = pipes;
-
-    let assign = (|| {
-        fail_if("access")?;
-        restrict_default_dacl(confined.process.0, &access)
-            .map_err(|err| format!("access: {err}"))?;
-        fail_if("handles")?;
-        give_standard_handles(confined.process.0, &child_ends)
-            .map_err(|err| format!("handles: {err}"))?;
-        // The child holds its own copies of the pipe ends now.
-        drop(child_ends);
-        fail_if("assign")?;
-        // SAFETY: both handles are open and owned here; the process is still suspended.
-        if unsafe { AssignProcessToJobObject(confined.job.0, confined.process.0) } == 0 {
-            return Err(format!("assign: {}", io::Error::last_os_error()));
-        }
-        fail_if("resume")?;
-        // SAFETY: the primary thread of the suspended process, owned here.
-        if unsafe { ResumeThread(thread.0) } == u32::MAX {
-            return Err(format!("resume: {}", io::Error::last_os_error()));
-        }
-        Ok(())
-    })();
-    if let Err(err) = assign {
-        // It may not be in the job yet, so end it directly.
-        // SAFETY: the process handle owned by `confined`.
-        unsafe { TerminateProcess(confined.process.0, 1) };
-        return Err(err);
+    let Pipes { servers, child } = pipes;
+    let process = ConfinedLaunch {
+        token: &token,
+        container: package,
+        capabilities: &[],
+        access: &access,
+        program,
+        command: &command_line(program, args),
+        folder: folder.path(),
+        environment: &environment,
+        // No console: it would need a `conhost`, which the one-process limit refuses.
+        detached: true,
+        stdio: ChildStdio::Written(child),
     }
-    drop(thread);
+    .start(job, forced)?;
     let [stdin, stdout, stderr] = servers;
     Ok(Confined {
-        process: confined,
+        process,
         stdin,
         stdout,
         stderr,
@@ -298,8 +283,194 @@ pub fn spawn(
     })
 }
 
-/// The job object of step 2.
-fn job(memory_mb: u64) -> io::Result<Handle> {
+/// The test hook: an error when `stage` is the one `forced` to fail.
+fn fail_if(forced: Option<&str>, stage: &str) -> Result<(), String> {
+    if forced == Some(stage) {
+        Err(format!("{stage}: forced to fail by the test hook"))
+    } else {
+        Ok(())
+    }
+}
+
+/// How a confined process gets its standard input, output and error.
+enum ChildStdio {
+    /// Duplicated into the suspended process and written into its parameters (step 8). Nothing is
+    /// inheritable, so a process this one starts meanwhile cannot take them.
+    Written([Handle; 3]),
+    /// Inheritable handles, the only ones the process inherits (a handle list). For a launcher that
+    /// starts nothing else: its console programs pass their standard handles on to their children.
+    Listed([Handle; 3]),
+}
+
+/// A program started suspended in an AppContainer with a restricted token, put in its job, and only
+/// then resumed (steps 6 to 10).
+struct ConfinedLaunch<'a> {
+    /// The token of step 1.
+    token: &'a Handle,
+    /// The container's package SID.
+    container: &'a Sid,
+    capabilities: &'a [Sid],
+    /// The access list of the process and its threads, and the default of what it creates (step 7).
+    access: &'a Descriptor,
+    /// The program, an absolute path.
+    program: &'a Path,
+    /// The whole command line.
+    command: &'a str,
+    folder: &'a Path,
+    /// The environment block.
+    environment: &'a [u16],
+    /// No console at all; otherwise the process shares its parent's.
+    detached: bool,
+    stdio: ChildStdio,
+}
+
+impl ConfinedLaunch<'_> {
+    /// Starts the process in `job`. Errors name the stage; a process whose launch fails after its
+    /// creation is ended before it ran an instruction.
+    fn start(self, job: Handle, forced: Option<&str>) -> Result<ConfinedProcess, String> {
+        let child = create_suspended(&self).map_err(|err| format!("process: {err}"))?;
+        let process = Handle(child.hProcess);
+        let thread = Handle(child.hThread);
+        // From here on dropping `confined` ends the process, whatever fails.
+        let confined = ConfinedProcess {
+            process: Arc::new(process),
+            job,
+            pid: child.dwProcessId,
+        };
+        let access = self.access;
+        let stdio = self.stdio;
+
+        let assign = (|| {
+            fail_if(forced, "access")?;
+            restrict_default_dacl(confined.process.0, access)
+                .map_err(|err| format!("access: {err}"))?;
+            fail_if(forced, "handles")?;
+            if let ChildStdio::Written(ends) = &stdio {
+                give_standard_handles(confined.process.0, ends)
+                    .map_err(|err| format!("handles: {err}"))?;
+            }
+            // The child holds its own copies now.
+            drop(stdio);
+            fail_if(forced, "assign")?;
+            // SAFETY: both handles are open and owned here; the process is still suspended.
+            if unsafe { AssignProcessToJobObject(confined.job.0, confined.process.0) } == 0 {
+                return Err(format!("assign: {}", io::Error::last_os_error()));
+            }
+            fail_if(forced, "resume")?;
+            // SAFETY: the primary thread of the suspended process, owned here.
+            if unsafe { ResumeThread(thread.0) } == u32::MAX {
+                return Err(format!("resume: {}", io::Error::last_os_error()));
+            }
+            Ok(())
+        })();
+        if let Err(err) = assign {
+            // It may not be in the job yet, so end it directly.
+            // SAFETY: the process handle owned by `confined`.
+            unsafe { TerminateProcess(confined.process.0, 1) };
+            return Err(err);
+        }
+        Ok(confined)
+    }
+}
+
+/// A command of the throwaway sandbox: a process tree in an AppContainer.
+#[derive(Debug)]
+pub struct TreeLaunch<'a> {
+    /// The container's package SID.
+    pub container: &'a Sid,
+    /// The capabilities its token carries.
+    pub capabilities: &'a [Sid],
+    /// The SID the tree's own processes are open to, besides the user and the system: one no other
+    /// tree in the same container carries.
+    pub own: &'a Sid,
+    /// The program, an absolute path.
+    pub program: &'a Path,
+    /// The whole command line, the program's own name first ([`command_line`]).
+    pub command: &'a str,
+    pub folder: &'a Path,
+    /// The whole environment. It must hold [`CONTAINER_VARIABLES`]; Windows points `LOCALAPPDATA`,
+    /// `TEMP` and `TMP` at `Packages\<container>\AC` under the `LOCALAPPDATA` given.
+    pub environment: &'a [(OsString, OsString)],
+    /// Standard input, output and error. The process gets copies of these three handles and no
+    /// other handle of this process.
+    pub stdio: [BorrowedHandle<'a>; 3],
+}
+
+/// Starts `launch` in a job that ends the whole tree when the returned process is dropped (the caps
+/// are those of the job the caller itself is in). Only for a process that starts nothing else: the
+/// copies of the standard handles are inheritable until this returns. Errors name the stage.
+pub fn spawn_tree(launch: &TreeLaunch<'_>) -> Result<ConfinedProcess, String> {
+    let token = low_token().map_err(|err| format!("token: {err}"))?;
+    let access = tree_access(launch.own).map_err(|err| format!("access: {err}"))?;
+    let job = limited_job(
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        |_| {},
+    )
+    .map_err(|err| format!("job: {err}"))?;
+    let copy = |handle: BorrowedHandle<'_>| {
+        inheritable_copy(handle).map_err(|err| format!("handles: {err}"))
+    };
+    let [stdin, stdout, stderr] = launch.stdio;
+    let stdio = [copy(stdin)?, copy(stdout)?, copy(stderr)?];
+    ConfinedLaunch {
+        token: &token,
+        container: launch.container,
+        capabilities: launch.capabilities,
+        access: &access,
+        program: launch.program,
+        command: launch.command,
+        folder: launch.folder,
+        environment: &environment_block(launch.environment),
+        detached: false,
+        stdio: ChildStdio::Listed(stdio),
+    }
+    .start(job, None)
+}
+
+/// The access list of a tree's processes, and the default of what they create: the user, the system
+/// and `own`. The default Windows would use names the package SID, which other trees share.
+fn tree_access(own: &Sid) -> io::Result<Descriptor> {
+    Descriptor::from_sddl(&format!(
+        "D:P(A;;GA;;;{})(A;;GA;;;SY)(A;;GA;;;{})",
+        current_user_sid()?,
+        own.to_text()?
+    ))
+}
+
+/// An inheritable copy of `handle`.
+fn inheritable_copy(handle: BorrowedHandle<'_>) -> io::Result<Handle> {
+    let mut copy: HANDLE = ptr::null_mut();
+    // SAFETY: `handle` is open while borrowed; the copy goes to this process, into a valid
+    // out-pointer.
+    if unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle.as_raw_handle(),
+            GetCurrentProcess(),
+            &raw mut copy,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Handle(copy))
+}
+
+/// Whether `handle` is a character device: a console, or `NUL`.
+#[must_use]
+pub fn is_character_device(handle: BorrowedHandle<'_>) -> bool {
+    // SAFETY: `handle` is open while borrowed.
+    unsafe { GetFileType(handle.as_raw_handle()) == FILE_TYPE_CHAR }
+}
+
+/// A new job object with the limits `flags` names; `set` fills in their values.
+fn limited_job(
+    flags: JOB_OBJECT_LIMIT,
+    set: impl FnOnce(&mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+) -> io::Result<Handle> {
     // SAFETY: no attributes and no name: an anonymous job.
     let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if job.is_null() {
@@ -308,13 +479,8 @@ fn job(memory_mb: u64) -> io::Result<Handle> {
     let job = Handle(job);
     // SAFETY: an all-zero JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a valid "no limits" value.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-    limits.BasicLimitInformation.ActiveProcessLimit = 1;
-    limits.ProcessMemoryLimit =
-        usize::try_from(memory_mb.saturating_mul(2 * 1024 * 1024)).unwrap_or(usize::MAX);
+    limits.BasicLimitInformation.LimitFlags = flags;
+    set(&mut limits);
     // SAFETY: `job` is open; `limits` is the structure the class names, with its size.
     if unsafe {
         SetInformationJobObject(
@@ -327,6 +493,22 @@ fn job(memory_mb: u64) -> io::Result<Handle> {
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(job)
+}
+
+/// The worker's job object (step 3).
+fn job(memory_mb: u64) -> io::Result<Handle> {
+    let job = limited_job(
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        |limits| {
+            limits.BasicLimitInformation.ActiveProcessLimit = 1;
+            limits.ProcessMemoryLimit =
+                usize::try_from(memory_mb.saturating_mul(2 * 1024 * 1024)).unwrap_or(usize::MAX);
+        },
+    )?;
     let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
         UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
             | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
@@ -435,17 +617,26 @@ impl Pipes {
 pub const CONTAINER_VARIABLES: [&str; 5] =
     ["APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE"];
 
-/// A Unicode environment block of the daemon's values of [`CONTAINER_VARIABLES`], sorted, each
-/// `NAME=value` NUL-terminated, then a final NUL.
+/// The daemon's values of [`CONTAINER_VARIABLES`], as an environment block.
 fn container_environment() -> Vec<u16> {
+    let variables: Vec<(OsString, OsString)> = CONTAINER_VARIABLES
+        .iter()
+        .filter_map(|name| Some((OsString::from(name), std::env::var_os(name)?)))
+        .collect();
+    environment_block(&variables)
+}
+
+/// A Unicode environment block: `variables` sorted by name, each `NAME=value` NUL-terminated, then
+/// a final NUL.
+fn environment_block(variables: &[(OsString, OsString)]) -> Vec<u16> {
+    let mut sorted: Vec<&(OsString, OsString)> = variables.iter().collect();
+    sorted.sort_by_key(|(name, _)| name.to_ascii_uppercase());
     let mut block: Vec<u16> = Vec::new();
-    for name in CONTAINER_VARIABLES {
-        if let Some(value) = std::env::var_os(name) {
-            let mut entry = OsString::from(name);
-            entry.push("=");
-            entry.push(value);
-            block.extend(wide(entry));
-        }
+    for (name, value) in sorted {
+        let mut entry = name.clone();
+        entry.push("=");
+        entry.push(value);
+        block.extend(wide(entry));
     }
     if block.is_empty() {
         block.push(0);
@@ -454,80 +645,111 @@ fn container_environment() -> Vec<u16> {
     block
 }
 
-/// Step 6: `CreateProcessAsUserW` in the AppContainer, suspended, inheriting nothing. `access` is
-/// the access list of the process and its first thread (step 7).
-fn create_suspended(
-    token: &Handle,
-    program: &Path,
-    command: &str,
-    folder: &Path,
-    package: &Sid,
-    access: &Descriptor,
-) -> io::Result<PROCESS_INFORMATION> {
+/// Step 6: `CreateProcessAsUserW` in the AppContainer, suspended, inheriting nothing but listed
+/// standard handles.
+fn create_suspended(launch: &ConfinedLaunch<'_>) -> io::Result<PROCESS_INFORMATION> {
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: access.as_ptr(),
+        lpSecurityDescriptor: launch.access.as_ptr(),
         bInheritHandle: 0,
     };
+    let mut held: Vec<SID_AND_ATTRIBUTES> = launch
+        .capabilities
+        .iter()
+        .map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid.as_psid(),
+            Attributes: SE_GROUP_ENABLED,
+        })
+        .collect();
     let capabilities = SECURITY_CAPABILITIES {
-        AppContainerSid: package.as_psid(),
-        Capabilities: ptr::null_mut(),
-        CapabilityCount: 0,
+        AppContainerSid: launch.container.as_psid(),
+        Capabilities: if held.is_empty() {
+            ptr::null_mut()
+        } else {
+            held.as_mut_ptr()
+        },
+        CapabilityCount: held.len() as u32,
         Reserved: 0,
     };
+    let inherited: Option<[HANDLE; 3]> = match &launch.stdio {
+        ChildStdio::Written(_) => None,
+        ChildStdio::Listed(ends) => Some([ends[0].0, ends[1].0, ends[2].0]),
+    };
+    let count = if inherited.is_some() { 2 } else { 1 };
     let mut size = 0_usize;
     // SAFETY: a size query with no list.
-    unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut size) };
+    unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &raw mut size) };
     if size == 0 {
         return Err(io::Error::last_os_error());
     }
     let mut list = vec![0_u64; size.div_ceil(8)];
     let list_ptr = list.as_mut_ptr().cast::<c_void>();
     // SAFETY: `list` holds `size` bytes, aligned.
-    if unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &raw mut size) } == 0 {
+    if unsafe { InitializeProcThreadAttributeList(list_ptr, count, 0, &raw mut size) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let result = (|| {
-        // SAFETY: the list was initialized for one attribute; `capabilities` and the SID it
-        // points to outlive its use.
-        if unsafe {
-            UpdateProcThreadAttribute(
-                list_ptr,
-                0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                (&raw const capabilities).cast(),
-                size_of::<SECURITY_CAPABILITIES>(),
-                ptr::null_mut(),
-                ptr::null(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let set = |attribute: u32, value: *const c_void, bytes: usize| {
+            // SAFETY: the list was initialized for `count` attributes; `value` points to `bytes`
+            // bytes of a local of this function, which outlives the list's use, as do the SIDs and
+            // handles it names.
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    list_ptr,
+                    0,
+                    attribute as usize,
+                    value,
+                    bytes,
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        set(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&raw const capabilities).cast(),
+            size_of::<SECURITY_CAPABILITIES>(),
+        )?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.lpAttributeList = list_ptr;
-        let application = wide(program);
-        let mut command = wide(command);
-        let folder = wide(folder);
-        let environment = container_environment();
+        if let Some(handles) = &inherited {
+            set(
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                size_of_val(handles),
+            )?;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = handles[0];
+            startup.StartupInfo.hStdOutput = handles[1];
+            startup.StartupInfo.hStdError = handles[2];
+        }
+        let mut flags =
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+        if launch.detached {
+            flags |= DETACHED_PROCESS;
+        }
+        let application = wide(launch.program);
+        let mut command = wide(launch.command);
+        let folder = wide(launch.folder);
         let mut info = PROCESS_INFORMATION::default();
         // SAFETY: every pointer is valid and outlives the call (`attributes` and the descriptor
-        // it points to included); `command` is writable as the call requires; no handle is
-        // inherited.
+        // it points to included); `command` is writable as the call requires; the environment block
+        // ends with an empty string; handles are inherited only with the handle list set above.
         let created = unsafe {
             CreateProcessAsUserW(
-                token.0,
+                launch.token.0,
                 application.as_ptr(),
                 command.as_mut_ptr(),
                 &raw const attributes,
                 &raw const attributes,
-                0,
-                CREATE_SUSPENDED
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | DETACHED_PROCESS
-                    | EXTENDED_STARTUPINFO_PRESENT,
-                environment.as_ptr().cast(),
+                i32::from(inherited.is_some()),
+                flags,
+                launch.environment.as_ptr().cast(),
                 folder.as_ptr(),
                 (&raw const startup).cast(),
                 &raw mut info,
@@ -654,6 +876,17 @@ fn read_child<T: Copy>(process: HANDLE, address: *const u8, value: &mut T) -> io
         return Err(io::Error::other("a short read of the child's memory"));
     }
     Ok(())
+}
+
+/// The command line of `program` with `args`, each quoted the way the C runtime parses it back.
+#[must_use]
+pub fn command_line(program: &Path, args: &[OsString]) -> String {
+    let mut command = quote(program.as_os_str());
+    for arg in args {
+        command.push(' ');
+        command.push_str(&quote(arg));
+    }
+    command
 }
 
 /// Quotes one command-line argument the way the C runtime parses it back.

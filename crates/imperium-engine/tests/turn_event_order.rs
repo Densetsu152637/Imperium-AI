@@ -207,7 +207,7 @@ async fn tool_rounds_and_a_mid_turn_compaction_keep_their_order() {
     }))
     .await;
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("a.txt"), "word ".repeat(1_500)).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "word ".repeat(1_400)).unwrap();
     let session = start(&url, dir.path(), LoopGuardConfig::off(), Some(0.85));
     let seen = record(&session, "read a.txt until you are done", |_| {}).await;
     check(&seen, COMPACTION);

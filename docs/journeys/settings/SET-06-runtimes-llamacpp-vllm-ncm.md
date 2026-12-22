@@ -18,6 +18,7 @@ Effects to confirm
 
 - `runtime.llamacpp.backend`/`custom_path`/`find_existing`/`auto_install`/`update_external`/`check_updates`/`prefer_user_build`: see MOD-03 for the card they drive; change here and re-check the card.
 - `runtime.llamacpp.context`, `initial_pool`, `parallel`, `cache_type`, `idle_unload_s`, `gpu_rebalance`, `ram_headroom_mb`, `extra_args`: change, restart the daemon, load a model (MOD-02 Test) and read the effective values in the model configuration dialog (MOD-04) and `imperium models config`.
+- `runtime.llamacpp.max_thinking_tokens`: set it to 200, restart the daemon and ask a local thinking model something hard. Expected: the reasoning stops, a notice names the effort, the limit used and what to raise, and the answer follows in the same turn. At Max effort the same question may think for 800 tokens. Set it to 0: the model thinks until its reply limit, at every effort.
 - `runtime.vllm.*`: `command`, `version`, `docker_image`, `wsl_distro`, `max_gpu_memory_utilization`, `extra_args` take effect at the next `imperium runtime vllm setup` or serve.
 - `runtime.ncm.*`: `custom_path` is set with `imperium runtime ncm use <path>`, `device`, `context`, `extra_args`.
 
@@ -38,6 +39,7 @@ Settings in this journey
 | `runtime.llamacpp.cache_type` | KV cache type | select | f16, q8_0, q4_0 | user only |
 | `runtime.llamacpp.idle_unload_s` | Idle unload (seconds) | number | Seconds an unused model stays loaded. | user only |
 | `runtime.llamacpp.gpu_rebalance` | Rebalance GPU offload | toggle | Re-plan how many layers of each running llama.cpp model sit on the GPU as VRAM frees up. A model that started with layers on the CPU restarts, once its calls have drained and its saved slots are restored, with more (or all) of them on the GPU. Never moves layers off the GPU; at most one upgrade per model per 5 minutes. | user only |
+| `runtime.llamacpp.max_thinking_tokens` | Thinking per call (tokens) | number | Most tokens a local model may think in one call at medium effort (4096 by default). The effort of the call scales it: a quarter at low, twice that at high, four times that at max. At the limit its thinking is ended and the call is sent once more with thinking off, carrying the last part of what it worked out. For a hard task choose a higher effort first, then raise this; 0 is no limit at any effort. The answer keeps its own room, it never limits how many calls an agent makes, and hosted models are not affected. | user only |
 | `runtime.llamacpp.ram_headroom_mb` | RAM headroom (MB) | number | System memory kept free when placing models. | user only |
 | `runtime.llamacpp.extra_args` | Extra llama-server arguments | list, one per line | Arguments added to every llama-server, such as --flash-attn on. | user only |
 | `runtime.vllm.command` | vLLM command | text | The vllm executable for Hugging Face model folders (Linux, and Windows through WSL2). Empty uses the managed environment (imperium runtime vllm setup) when there is one, else vllm on PATH; vllm forces the one on PATH. | user only |

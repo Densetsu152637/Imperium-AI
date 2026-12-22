@@ -1,14 +1,17 @@
 // One session row of the Projects panel: the session's title (renamed in place), its status, its age, and
-// its ⋯ menu. What the row says and offers is worked out by the pure helpers below; the panel
-// (NavigationPanels.tsx) owns which row is selected or being renamed.
+// its ⋯ menu. The rest (place, model and cost, worktrees) is in the row's tooltip, on hover and on
+// keyboard focus, and so is the age, which a narrow panel's row leaves out. What the row says and
+// offers is worked out by the pure helpers below; the panel (NavigationPanels.tsx) owns which row
+// is selected or being renamed.
 
-import { Archive, ArchiveRestore, Download, Pencil, Pin, PinOff, Trash } from "lucide-react";
-import type { CSSProperties, KeyboardEvent } from "react";
+import { Archive, ArchiveRestore, Download, FolderInput, Pencil, Pin, PinOff, Trash } from "lucide-react";
+import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 
 import type { EnvironmentInfo } from "@imperium/protocol";
 
 import { formatCost, sessionTitle, totals, type SessionState } from "@imperium/client";
 import { Menu, type MenuItem } from "../components/Menu";
+import { Tooltip } from "../components/Tooltip";
 import { projectName } from "../environments/projectIcons";
 import { modelAliases, modelName } from "../models/modelNames";
 import { agentOfSession, agentTitle, startedByNote } from "../sessions/agents";
@@ -22,6 +25,8 @@ export type SessionRowActions = {
   onSelect: (sessionId: string) => void;
   onSetPinned: (sessionId: string, pinned: boolean) => void;
   onSetArchived: (sessionId: string, archived: boolean) => void;
+  /** Asks which project to move the session to. */
+  onMove?: (sessionId: string) => void;
   onDelete?: (sessionId: string) => void;
   onRename: (sessionId: string, title: string) => void;
   onExport?: (sessionId: string, format: "markdown" | "json") => void;
@@ -37,8 +42,19 @@ const nameOf = (session: SessionState, env: EnvironmentInfo | null): Named => {
   return { place, persistent, title: persistent ? agentTitle(place, agentOfSession(env, session.summary.session_id)) : sessionTitle(session) };
 };
 
-/** Everything but the title and time, for the row's hover text. `titleOf` names the session a branch came from. */
-const hoverText = (session: SessionState, { title, place, persistent }: Named, titleOf: (sessionId: string) => string | null): string =>
+/** The row's time in words, for its tooltip: a narrow panel's row does not draw it. Null when `at` is not a time. */
+export const agoLine = (at: number | null | undefined, archived: boolean, now = Date.now()): string | null => {
+  const ago = formatAgo(at, now);
+  return ago ? `${archived ? "Archived" : "Last active"}: ${ago}` : null;
+};
+
+/** One fact to a line, for the row's tooltip: the title first, the time last. `titleOf` names the session a branch came from. */
+const hoverLines = (
+  session: SessionState,
+  { title, place, persistent }: Named,
+  at: number | null | undefined,
+  titleOf: (sessionId: string) => string | null,
+): string[] =>
   [
     title,
     statusText(session),
@@ -48,11 +64,18 @@ const hoverText = (session: SessionState, { title, place, persistent }: Named, t
     session.summary.started_by ? startedByNote(session.summary.started_by) : null,
     branchNote(session.summary, titleOf),
     ...(session.summary.worktrees ?? []).map((tree) => `Worktree ${tree.path} (${tree.branch})`),
-  ]
-    .filter(Boolean)
-    .join("\n");
+    agoLine(at, !!session.summary.archived),
+  ].filter((line): line is string => !!line);
 
-/** The pin and archive items: an archived session can only come back; an environment's agent cannot be archived. */
+/** The row's tooltip: each line on its own, long paths wrapping. */
+const hoverText = (lines: string[]): ReactNode =>
+  lines.map((line, index) => (
+    <span key={index} className="tooltip-line">
+      {line}
+    </span>
+  ));
+
+/** The pin, move and archive items: an archived session can only come back; an environment's agent stays where it is. */
 const filingItems = (session: SessionState, persistent: boolean, actions: SessionRowActions): MenuItem[] => {
   const id = session.summary.session_id;
   if (session.summary.archived) return [{ label: "Unarchive", icon: ArchiveRestore, onSelect: () => actions.onSetArchived(id, false) }];
@@ -60,6 +83,9 @@ const filingItems = (session: SessionState, persistent: boolean, actions: Sessio
     session.summary.pinned
       ? { label: "Unpin", icon: PinOff, onSelect: () => actions.onSetPinned(id, false) }
       : { label: "Pin", icon: Pin, onSelect: () => actions.onSetPinned(id, true) },
+    ...(actions.onMove
+      ? [{ label: "Move to project…", icon: FolderInput, onSelect: () => actions.onMove?.(id), disabled: persistent, reason: persistent ? "A project's agent stays" : undefined }]
+      : []),
     // An environment's agent runs while the daemon does.
     { label: "Archive", icon: Archive, onSelect: () => actions.onSetArchived(id, true), disabled: persistent },
   ];
@@ -145,18 +171,20 @@ export function SessionRow({
             onBlur={(event) => finishRename(event.currentTarget)}
           />
         ) : (
-          <button
-            className={`row-main nav-row-main session-row-main${selected ? " selected" : ""}`}
-            aria-current={selected ? "true" : undefined}
-            title={hoverText(session, named, titleOf)}
-            onClick={() => actions.onSelect(id)}
-            onDoubleClick={() => !persistent && onRenaming(true)}
-          >
-            <span className={`status-dot ${session.status}`} role="img" aria-label={statusText(session)} />
-            <span className="name">{title}</span>
-            {!!session.summary.pinned && <Pin className="pin-mark" aria-label="Pinned" />}
-            <span className="session-ago">{formatAgo(at)}</span>
-          </button>
+          <Tooltip text={hoverText(hoverLines(session, named, at, titleOf))}>
+            <button
+              className={`row-main nav-row-main session-row-main${selected ? " selected" : ""}`}
+              aria-current={selected ? "true" : undefined}
+              data-session-row={id}
+              onClick={() => actions.onSelect(id)}
+              onDoubleClick={() => !persistent && onRenaming(true)}
+            >
+              <span className={`status-dot ${session.status}`} role="img" aria-label={statusText(session)} />
+              <span className="name">{title}</span>
+              {!!session.summary.pinned && <Pin className="pin-mark" aria-label="Pinned" />}
+              <span className="session-ago">{formatAgo(at)}</span>
+            </button>
+          </Tooltip>
         )}
         <Menu label={`More for ${title}`} items={menuItems(session, named, actions, () => onRenaming(true))} />
       </div>

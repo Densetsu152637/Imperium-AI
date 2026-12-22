@@ -21,6 +21,7 @@ imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-limits = { version = "0.2.0", path = "../imperium-limits" }
 imperium-local = { version = "0.2.0", path = "../imperium-local" }
 imperium-memory = { version = "0.2.0", path = "../imperium-memory" }
+imperium-pets = { version = "0.2.0", path = "../imperium-pets" }
 imperium-phone-link = { version = "0.2.0", path = "../imperium-phone-link" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-protocol = { version = "0.2.0", path = "../imperium-protocol" }
@@ -37,12 +38,18 @@ sha2 = "0.11.1"
 tokio = { version = "1.54.1", features = ["rt", "macros", "net", "sync", "signal", "io-std", "io-util", "time"] }
 toml = "1.2.1"
 
+[features]
+# `imperium pool`, for a daemon built with its own `pool` feature. Off by default and in release
+# builds; this crate's tests turn it on.
+pool = ["imperium-protocol/pool"]
+
 [lints]
 workspace = true
 
 [dev-dependencies]
 # `ws` for the old daemon a test stands up (imperium-core turns it on in this build anyway).
 axum = { version = "0.8.9", features = ["ws"] }
+imperium-cli = { path = ".", features = ["pool"] }
 imperium-core = { path = "../imperium-core", features = ["testing"] }
 imperium-github = { path = "../imperium-github", features = ["test-host"] }
 imperium-github-fake = { path = "../imperium-github-fake" }

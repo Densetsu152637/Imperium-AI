@@ -9,11 +9,14 @@
 //!
 //! Paths are normalised to POSIX form first (`C:\Users\a` becomes `/c/Users/a`). A pattern
 //! without a `/` is a name that matches at any depth below the working directory. A pattern that
-//! names a folder also matches everything under it. A relative pattern with one folder before
-//! `/**` (`src/**`) matches only at the working directory in an allow rule and at any depth in a
-//! deny or ask rule; an explicit `./` anchors it in every kind of rule.
+//! names a folder also matches everything under it. What permits matches exactly: in an allow rule
+//! a name on its own or after `**/` is a whole file or folder name. What blocks matches widely: in
+//! a deny or ask rule it also covers names that end with it (`.env` covers `prod.env`), and case is
+//! ignored on macOS as on Windows ([`imperium_api::glob`]). A relative pattern with one folder
+//! before `/**` (`src/**`) matches only at the working directory in an allow rule and at any depth
+//! in a deny or ask rule; an explicit `./` anchors it in every kind of rule.
 
-use crate::permissions::glob;
+use crate::permissions::rule_glob;
 
 use super::RuleKind;
 use super::resolved::resolved_spelling;
@@ -100,10 +103,11 @@ impl PathPattern {
     }
 
     /// Whether the pattern matches `path` (normalised, absolute). `kind` decides the depth rule
-    /// for a one-folder relative pattern. Matching ignores case on Windows.
+    /// for a one-folder relative pattern, and whether the pattern matches exactly (allow) or
+    /// widely (deny and ask).
     #[must_use]
     pub fn matches(&self, path: &str, context: &PathContext, kind: RuleKind) -> bool {
-        let fold = cfg!(windows);
+        let blocks = kind != RuleKind::Allow;
         let path = path.trim_end_matches('/');
         let base = |dir: &str| dir.trim_end_matches('/').to_string();
         let candidates: Vec<String> = match self.anchor {
@@ -123,11 +127,11 @@ impl PathPattern {
             }
         };
         let covers = |pattern: &str| {
-            glob(pattern, path, fold)
-                || glob(&format!("{pattern}/**"), path, fold)
+            rule_glob(pattern, path, blocks)
+                || rule_glob(&format!("{pattern}/**"), path, blocks)
                 || pattern
                     .strip_suffix("/**")
-                    .is_some_and(|folder| glob(folder, path, fold))
+                    .is_some_and(|folder| rule_glob(folder, path, blocks))
         };
         candidates.iter().any(|pattern| {
             let pattern = if self.anchor == Anchor::Unc {
@@ -138,8 +142,7 @@ impl PathPattern {
             // A deny or ask rule also matches by the other spelling of its folder (a link, a
             // short name); an allow rule only as written.
             covers(&pattern)
-                || (kind != RuleKind::Allow
-                    && resolved_spelling(&pattern).is_some_and(|other| covers(&other)))
+                || (blocks && resolved_spelling(&pattern).is_some_and(|other| covers(&other)))
         })
     }
 
@@ -180,7 +183,10 @@ pub fn normalise_path_for(path: &str, windows: bool) -> String {
         for prefix in ["//?/", "//./"] {
             if let Some(rest) = text.strip_prefix(prefix) {
                 text = rest.to_string();
-                if text.len() >= 4 && text[..4].eq_ignore_ascii_case("unc/") {
+                if text
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("unc/"))
+                {
                     text = format!("//{}", &text[4..]);
                 } else if !(text.len() >= 2
                     && text.as_bytes()[0].is_ascii_alphabetic()

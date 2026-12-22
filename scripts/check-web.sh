@@ -4,11 +4,11 @@
 # browsers (`pnpm --filter @imperium/desktop exec playwright install --with-deps chromium webkit`,
 # which the `web-e2e` job runs) and is skipped with SKIP_E2E=1 where they are not installed.
 # `check-web.sh e2e` runs only the end-to-end checks (CI's `web-e2e` job; the `web` job runs the rest
-# with SKIP_E2E=1).
+# with SKIP_E2E=1). Arguments after `e2e` go to Playwright (CI's `--shard=<part>/<parts>`).
 set -euo pipefail
 
 if [ "${1:-}" = e2e ]; then
-  pnpm -r --if-present run e2e
+  pnpm -r --if-present run e2e "${@:2}"
   exit 0
 fi
 

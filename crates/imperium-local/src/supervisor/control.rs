@@ -146,6 +146,7 @@ impl Supervisor {
             priority: Priority::Interactive,
             prompt_tokens: Some(0),
             uncapped: false,
+            extra_reply: 0,
         };
         self.acquire_slot(model, holder, request, reason, true)
             .await
@@ -230,6 +231,10 @@ impl Supervisor {
     /// stale; the residency controller restarts them once nothing is using them (see
     /// `unload_stale_now`). This never waits.
     pub fn set_model_settings(&self, settings: BTreeMap<String, LocalModelSettings>) {
+        {
+            let previous = lock(&self.model_settings);
+            lock(&self.load_failures).retain(|id, _| previous.get(id) == settings.get(id));
+        }
         *lock(&self.model_settings) = settings;
         lock(&self.draft_failed).clear();
         self.mark_stale();
@@ -237,7 +242,7 @@ impl Supervisor {
 
     /// Marks the loaded models whose launch shape differs from the settings now. The residency
     /// controller restarts them once nothing is using them ([`Reason::Config`]).
-    fn mark_stale(&self) {
+    pub(super) fn mark_stale(&self) {
         {
             let mut state = lock(&self.state);
             let ids: Vec<String> = state.loaded.keys().cloned().collect();

@@ -619,6 +619,10 @@ impl Agent {
     /// named it, with the authority the subagent may never exceed ([`Self::delegation_scope`])
     /// and, when a harness frame starts it, its budget carved from what that frame has left.
     /// `Ok(None)` for the native loop.
+    ///
+    /// A run may choose for its subagents (`--subagent-harness`): then the package is its choice,
+    /// for every subagent that a harness can run (a single_call or knowledge one keeps the native
+    /// loop).
     fn subagent_harness(
         &self,
         called: Option<&str>,
@@ -627,6 +631,7 @@ impl Agent {
         knowledge: bool,
         budget: Option<&SpawnBudget>,
     ) -> Result<Option<SubHarness>, String> {
+        let asked = called;
         let called = called
             .map(str::trim)
             .filter(|name| !name.is_empty() && *name != "native");
@@ -637,13 +642,16 @@ impl Agent {
                 .filter(|harness| *harness != "native")
                 .map(|harness| (def, harness))
         });
-        let (name, by) = match (called, from_file) {
-            (None, None) if budget.is_some() => {
-                return Err(
-                    "budget is for a subagent that runs a Ratio harness; give harness too".into(),
-                );
+        match self.run_choice(asked, file)? {
+            crate::ratio::RunChoice::Harness(chosen) if !single_call && !knowledge => {
+                let name = chosen.harness.program.name.clone();
+                return self.sub_harness(&name, budget, || Ok(*chosen)).map(Some);
             }
-            (None, None) => return Ok(None),
+            crate::ratio::RunChoice::Native => return no_harness(budget),
+            crate::ratio::RunChoice::Harness(_) | crate::ratio::RunChoice::AsNamed => {}
+        }
+        let (name, by) = match (called, from_file) {
+            (None, None) => return no_harness(budget),
             (Some(_), Some((def, _))) => {
                 return Err(format!(
                     "harness cannot be given for the agent {}: its file names the harness it runs",
@@ -679,13 +687,41 @@ impl Agent {
                 "the harness {name} was refused: this session runs no Ratio harness for a subagent"
             ));
         };
+        self.sub_harness(name, budget, || registry.resolve(name, by))
+            .map(Some)
+    }
+
+    /// What the run chose for a new subagent; `asked` and `file` are the call's `harness` and the
+    /// subagent's agent file.
+    fn run_choice(
+        &self,
+        asked: Option<&str>,
+        file: Option<&imperium_extensions::AgentDef>,
+    ) -> Result<crate::ratio::RunChoice, String> {
+        let Some(registry) = &self.shared.subagent_harnesses else {
+            return Ok(crate::ratio::RunChoice::AsNamed);
+        };
+        let named = asked.is_some_and(|name| !name.trim().is_empty())
+            || file.is_some_and(|def| def.harness.is_some());
+        registry
+            .of_run(named)
+            .map_err(|message| format!("the run's subagent harness was refused: {message}"))
+    }
+
+    /// The harness `name`, as `resolve` gives it, as a new subagent's loop: within the authority
+    /// of whoever starts it, with its budget carved from what a harness frame has left.
+    fn sub_harness(
+        &self,
+        name: &str,
+        budget: Option<&SpawnBudget>,
+        resolve: impl FnOnce() -> Result<crate::ratio::SubagentHarness, String>,
+    ) -> Result<SubHarness, String> {
         let parent = self.delegation_scope();
         // Refused now, not at its first turn, when it could not open within the parent.
         crate::ratio::subagent_scope(&parent, &::ratio::frame::Scope::session())
             .map_err(|message| format!("the harness {name} was refused: {message}"))?;
-        let resolved = registry
-            .resolve(name, by)
-            .map_err(|message| format!("the harness {name} was refused: {message}"))?;
+        let resolved =
+            resolve().map_err(|message| format!("the harness {name} was refused: {message}"))?;
         // Its run is charged to the frame of this call; nothing is held until a turn runs.
         let frame = self
             .dispatch_ledger
@@ -696,17 +732,17 @@ impl Agent {
         carve
             .check(frame.as_ref())
             .map_err(|message| format!("the harness {name} was refused: {message}"))?;
-        Ok(Some(SubHarness {
+        Ok(SubHarness {
             resolved,
             parent,
             carve,
             frame,
-        }))
+        })
     }
 
     /// The authority a subagent this agent starts may not exceed: the scope of the harness
     /// frame whose call is starting it (Imperium's own record of that frame, never what the
-    /// program supplied), else this agent's own: its permission mode, its tools, whether anyone
+    /// program supplied), else this agent's own: its tools, whether anyone
     /// attends, and the caps of the session's harness when this is its root agent.
     fn delegation_scope(&self) -> ::ratio::frame::Scope {
         if let Some(scope) = &self.dispatch_scope {
@@ -720,7 +756,6 @@ impl Agent {
             });
         let tools = self.tool_universe().0;
         crate::ratio::authority(
-            self.workspace.permissions().mode(),
             Some(tools.iter().map(|tool| tool.name.as_str())),
             true,
             self.shared.attended,
@@ -768,7 +803,8 @@ impl Agent {
     ) {
         let spawned = json!({"task_id": task_id, "brief": brief, "model": agent.model.spec});
         // Each subagent is its own task, so subagents run in parallel across the runtime's threads.
-        let handle = tokio::spawn(run_escalating(agent, brief, spawned, retry));
+        let end = Abandonment::of(&agent);
+        let handle = tokio::spawn(end.or(run_escalating(agent, brief, spawned, retry)));
         self.tasks.insert(task_id.to_string(), handle);
         self.pausable_tasks.insert(task_id.to_string());
     }
@@ -805,14 +841,15 @@ impl Agent {
         agent.replay_key = Some(replay_key);
         agent.can_ask = false;
         agent.kind = AgentKind::Chunk;
-        let handle = tokio::spawn(async move {
+        let end = Abandonment::of(&agent);
+        let handle = tokio::spawn(end.or(async move {
             let _permit = match gate {
                 Some(gate) => gate.acquire_owned().await.ok(),
                 None => None,
             };
             let brief = brief.await;
             run_subagent(agent, brief, Some(spawned), false).await
-        });
+        }));
         (task_id, handle)
     }
 
@@ -1509,7 +1546,21 @@ pub(super) fn needs_escalation(report: &TaskReport) -> bool {
             .report
             .lines()
             .next()
-            .is_some_and(|line| line.trim() == "CONFIDENCE: LOW")
+            .is_some_and(|line| line.trim() == LOW_CONFIDENCE)
+}
+
+/// The first line of a report whose subagent is not confident in it.
+const LOW_CONFIDENCE: &str = "CONFIDENCE: LOW";
+
+/// `report` with the engine's fact at its head, after the line [`needs_escalation`] reads there.
+fn with_no_file_changed(report: &str) -> String {
+    match report.split_once('\n') {
+        Some((first, rest)) if first.trim() == LOW_CONFIDENCE => {
+            format!("{first}\n{NO_FILE_CHANGED_IN_TASK}\n\n{rest}")
+        }
+        None if report.trim() == LOW_CONFIDENCE => format!("{report}\n{NO_FILE_CHANGED_IN_TASK}"),
+        _ => format!("{NO_FILE_CHANGED_IN_TASK}\n\n{report}"),
+    }
 }
 
 /// Why a message to subagent `id` (on `model`, `None` when unknown) is refused: one written
@@ -1929,6 +1980,46 @@ pub(super) async fn run_escalating(
     report
 }
 
+/// The engine's fact at the head of a report whose task ran nothing that could write a file.
+const NO_FILE_CHANGED_IN_TASK: &str = "[engine: nothing that could write a file ran in this task]";
+
+/// Ends a subagent's task that waits for the resume of a stopped session that is over: nobody can
+/// resume it, and the wait would keep the session's state until the daemon stops.
+struct Abandonment {
+    shared: Arc<Shared>,
+    id: String,
+    model: String,
+}
+
+impl Abandonment {
+    fn of(agent: &Agent) -> Self {
+        Abandonment {
+            shared: Arc::clone(&agent.shared),
+            id: agent.id.clone(),
+            model: agent.model.spec.clone(),
+        }
+    }
+
+    /// Runs `work`, or drops it once the subagent is abandoned. Nothing is emitted then: the
+    /// journal shows the subagent as working, so it can be resumed when the session is.
+    async fn or(self, work: impl Future<Output = TaskReport>) -> TaskReport {
+        tokio::select! {
+            biased;
+            () = self.shared.controls.abandoned(&self.id) => TaskReport {
+                task_id: self.id.clone(),
+                model: self.model.clone(),
+                ok: false,
+                paused: true,
+                report: "The session ended while this subagent was stopped.".into(),
+                unfinished: false,
+                transcript: String::new(),
+                budget_stopped: false,
+            },
+            report = work => report,
+        }
+    }
+}
+
 pub(super) async fn run_subagent(
     mut agent: Agent,
     text: String,
@@ -1973,6 +2064,8 @@ pub(super) async fn run_subagent(
             budget_stopped: false,
         };
     }
+    // What had been written when the task began, to tell the parent when nothing was.
+    let noted = shared.activity.noted();
     // A harness subagent can be cancelled from now until it reports: before its first turn,
     // during any, and between its queued turns. The entry goes when the run does, however.
     let cancel = agent.ratio.is_some().then(::ratio::CancelToken::new);
@@ -2124,6 +2217,11 @@ pub(super) async fn run_subagent(
             outcome.text = format!("{note}\n\n{}", truncate(&outcome.text, room));
         }
     }
+    // A local model can report an edit it never made. Another agent reads this report, so it
+    // gets the engine's fact beside it (a helper with no tools has nothing to say it about).
+    if agent.model.local && !agent.single_call && shared.activity.noted() == noted {
+        outcome.text = with_no_file_changed(&outcome.text);
+    }
     // A finished subagent can no longer read or stop its background commands, so the ones still
     // running are stopped and all its entries leave the session's table.
     agent.workspace.processes().release_owner(&id);
@@ -2223,6 +2321,14 @@ impl SpawnBudget {
     }
 }
 
+/// A subagent on the native loop, which takes no harness budget.
+fn no_harness(budget: Option<&SpawnBudget>) -> Result<Option<SubHarness>, String> {
+    if budget.is_some() {
+        return Err("budget is for a subagent that runs a Ratio harness; give harness too".into());
+    }
+    Ok(None)
+}
+
 /// A new subagent's harness: the package, the authority it may not exceed, its budget and the
 /// frame its first run is charged to.
 struct SubHarness {
@@ -2233,7 +2339,8 @@ struct SubHarness {
 }
 
 /// Ends a paused (or otherwise finished) subagent without resuming it: it reports as cancelled
-/// and is no longer listed as paused. Its conversation stays, so it can still be resumed.
+/// and is no longer listed as paused. Its conversation stays, so it can still be resumed (by the
+/// rules of [`AgentStore::claim`](crate::agents::AgentStore::claim)).
 ///
 /// A harness subagent whose turn runs now is cancelled where it is: its evaluation stops (a
 /// tool call in flight finishes first), it takes no further turn, and it reports as cancelled
@@ -2288,7 +2395,9 @@ pub(crate) fn resume_subagent_as(
     if text.trim().is_empty() {
         return Err("the follow-up must not be empty".into());
     }
-    let before = shared.agents.claim(agent_id)?;
+    // One that worked under a review wake's permission limit is not continued without it.
+    let capped = shared.workspace.permissions().is_capped();
+    let before = shared.agents.claim(agent_id, capped)?;
     // A writer goes back to its worktrees (kept for the session, and recorded for a restart);
     // one whose worktrees are gone is not resumed in the delegator's folders instead.
     let mut tree = None;
@@ -2414,7 +2523,9 @@ pub(crate) fn resume_subagent_as(
         ),
         _ => text,
     };
-    Ok((tokio::spawn(run_subagent(agent, text, None, true)), spec))
+    let end = Abandonment::of(&agent);
+    let work = end.or(run_subagent(agent, text, None, true));
+    Ok((tokio::spawn(work), spec))
 }
 
 #[cfg(test)]

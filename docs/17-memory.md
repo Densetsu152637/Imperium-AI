@@ -90,7 +90,10 @@ or machines it uses, decisions made while working in it. The user can open and e
   something that looks like a secret) is refused before the user is asked to approve it, and so is one that would take
   `Memory.md` past its size limit (replacing an entry in a full file still fits). The
   file is found afresh for each read and write, so it follows the
-  working folders when they are moved, also for sessions that have no scratch folder.
+  working folders when they are moved, also for sessions that have no scratch folder. "Looks like a
+  secret" means any finding of the shared secret matcher: a known key or token shape, an Imperium key,
+  a JSON web token, a PEM private key, a password in a URL, or a long token-like string. A 40 or 64
+  character hex hash does not count.
 - **Which wins.** Environment memory only adds to global memory, and global memory never
   overrides it: where the two conflict, **environment memory takes precedence over global
   memory**, and the agent's instructions say so. It is still data, so it ranks below the system
@@ -428,6 +431,7 @@ max_pointer_tokens = 800       # budget for documentation pointers per manifest
   descriptions, not bodies), or `deny` (memory is offered only to local models).
 - Individual entries can be marked `share: local-only` to keep them away from cloud models
   regardless of the setting.
+- Mark a memory private with `private: true` in its front matter, or with `, private` after the type of a `Memory.md` section (`_The door (project, private)_`). A private memory is never put into a prompt unasked. An agent that asks for it by name or searches for it still gets it, unless it runs a Ratio profile with `ratio.secrets.enabled` on: there it is a secret value, which only `memory.read`, `memory.search` and `memory.recall` give, and which reaches no hosted model, command or network tool. The memory tools of the profile's scripts and subagents refuse it, refuse the whole of a `Memory.md` that has a private section (its other sections can be read by name), and leave it out of a search. Memory files read as files, by a file tool or a command, are not covered: list them in `ratio.secret_paths` to have commands that name them ask. An agent's edit keeps the mark.
 
 ## Interfaces
 

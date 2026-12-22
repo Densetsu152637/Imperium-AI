@@ -87,7 +87,7 @@ Keyboard only: every control reachable by Tab in reading order with a visible fo
 | [SES-04](sessions/SES-04-tool-approvals-and-questions.md) | Tool approvals, permission prompts and questions from the agent | developer supervising an agent that edits files and runs commands | answer every permission request deliberately (allow once, deny, always) and answer the agent's questions | Sessions and chat | partly walked | b0ff5314 (changed steps only: method C fake daemon, plain-browser mode for WT-02, Chromium 1440x900 and 560x800, light and dark; UX-REWORK/shell-1) |
 | [SES-05](sessions/SES-05-permission-mode-plan-mode-effort-model-switch.md) | Plan mode, permission modes, reasoning effort and switching model mid-session | developer who wants to plan first | use the footer controls to move between plan-only, ask, accept-edits, auto and full access, change reasoning effort, and hot-swap the model | Sessions and chat | written, not walked | - |
 | [SES-06](sessions/SES-06-stop-resume-and-usage-limits.md) | Stop, resume and when usage runs out | user who needs to interrupt a long turn | stop a running session, resume it (button and shortcut), survive an app/daemon restart, and set what happens when usage runs out | Sessions and chat | written, not walked | - |
-| [SES-07](sessions/SES-07-history-search-archive-pin-export.md) | Session history: list, sort, rename, pin, archive, search, export, delete | user with dozens of sessions across environments who needs to find | find an old session by what was said, organise the list, archive and restore, export a transcript, and delete one for good | Sessions and chat | written, not walked | - |
+| [SES-07](sessions/SES-07-history-search-archive-pin-export.md) | Session history: list, sort, rename, pin, move, archive, search, export, delete | user with dozens of sessions across environments who needs to find | find an old session by what was said, organise the list, move a session to another project, archive and restore, export a transcript, and delete one for good | Sessions and chat | written, not walked | - |
 | [SES-08](sessions/SES-08-branch-compare-merge.md) | Branch from a message, compare models side by side, and merge a branch back | developer trying two models or two approaches on the same prompt | branch a session from a past message, run the same message on several models, pick the winner, and merge its files back | Sessions and chat | written, not walked | - |
 | [SES-09](sessions/SES-09-review-checkpoints-commit-and-pull-request.md) | Review changes, rewind to a checkpoint, commit, and manage the pull request | developer reviewing what an agent changed before keeping it | read each diff, accept or reject hunks and files, rewind if needed, commit, open or bind a pull request, and enable auto-fix or auto-merge | Sessions and chat | written, not walked | - |
 | [SES-10](sessions/SES-10-subagents-context-and-outputs.md) | Subagents, the context drawer and knowledge agents | power user watching delegation and context use | follow subagents, open one, read the context window breakdown and totals, and keep a finished subagent as a knowledge agent | Sessions and chat | written, not walked | - |
@@ -120,6 +120,7 @@ Keyboard only: every control reachable by Tab in reading order with a visible fo
 | [SHL-10](shell/SHL-10-terminal-panel.md) | The Terminal panel: shells of the open session, links, paste and leaving by keyboard | developer running a command beside a session | open a terminal in the session's folder, run a command, keep it across a reload, open a link it printed and leave by keyboard | Terminal panel | written, not walked | - |
 | [WEB-01](web/WEB-01-web-and-search-providers.md) | Web tools, search providers and the browser tools (Settings -> Web and browser) | user giving agents web access on their terms | turn web tools on, choose and key a search provider (with fallbacks), set fetch, robots and cache rules, and set up the browser tools | Web and browser | written, not walked | - |
 | [WEB-02](web/WEB-02-browser-and-preview-panels.md) | The Browser panel (take over, hand back) and the Preview panel | user watching and sometimes driving the agent's browser | see pages the agent opens, take over to sign in, hand control back, use tabs; show a local dev server in Preview | Web and browser | written, not walked | - |
+| [WEB-03](web/WEB-03-local-search.md) | Local search on this computer (Settings -> Web and browser, Local search) | user who wants agents to search without an account or a search service | install and use local search | Web and browser | written, not walked | - |
 | [WT-01](worktrees/WT-01-worktree-settings-and-location.md) | Worktree settings: when sessions use worktrees, where they go, and cleanup | developer running parallel sessions on one repository | set the default worktree mode, location, branch naming, base, cleanup and limits, and migrate the older folder setting | Worktrees | written, not walked | - |
 | [WT-02](worktrees/WT-02-worktrees-panel-sync-merge-remove.md) | The Worktrees panel: see, open, sync, merge and remove worktrees | developer cleaning up after parallel sessions | see every worktree of the repositories the environments use, who made them, how far they are from their base, and safely sync, merge or remove them | Worktrees | partly walked | b0ff5314 (changed steps only: method C fake daemon, plain-browser mode for WT-02, Chromium 1440x900 and 560x800, light and dark; UX-REWORK/shell-1) |
 
@@ -127,9 +128,9 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ## Coverage
 
-### Daemon settings (registry): 243 keys, each mapped to one journey
+### Daemon settings (registry): 252 keys, each mapped to one journey
 
-Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
+Per journey: EXT-01: 5, POL-02: 10, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25, SET-03: 24, SET-04: 2, SET-05: 17, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 18, SHL-06: 1, SHL-07: 3, WEB-01: 24, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
 | Daemon setting key | Settings pane | Journey |
 | --- | --- | --- |
@@ -155,6 +156,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `models.default` | Models | SET-05 |
 | `models.folders` | Models | SET-05 |
 | `models.local.enabled` | Models | SET-05 |
+| `models.local.tuned_profiles` | Models | SET-05 |
 | `models.download_dir` | Models | SET-05 |
 | `models.effort` | Models | SET-05 |
 | `models.suggest_downloads` | Models | SET-05 |
@@ -193,6 +195,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `runtime.llamacpp.cache_type` | Models | SET-06 |
 | `runtime.llamacpp.idle_unload_s` | Models | SET-06 |
 | `runtime.llamacpp.gpu_rebalance` | Models | SET-06 |
+| `runtime.llamacpp.max_thinking_tokens` | Models | SET-06 |
 | `runtime.llamacpp.ram_headroom_mb` | Models | SET-06 |
 | `runtime.llamacpp.extra_args` | Models | SET-06 |
 | `runtime.vllm.command` | Models | SET-06 |
@@ -275,6 +278,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `permissions.check_redirect_targets` | Permissions | POL-02 |
 | `permissions.accept_edits_commands` | (hidden: nothing reads it yet) | POL-02 |
 | `permissions.auto.model` | Permissions | POL-02 |
+| `permissions.auto.flagged_model` | Permissions | POL-02 |
 | `permissions.auto.timeout_s` | Permissions | POL-02 |
 | `permissions.auto.max_fallbacks` | Permissions | POL-02 |
 | `permissions.auto.cooldown_s` | Permissions | POL-02 |
@@ -288,6 +292,10 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `web.searxng_url` | Web and browser | WEB-01 |
 | `web.api_key` | Web and browser | WEB-01 |
 | `web.search_fallback` | Web and browser | WEB-01 |
+| `web.local.engines` | Web and browser | WEB-01 |
+| `web.local.safe_search` | Web and browser | WEB-01 |
+| `web.local.timeout_s` | Web and browser | WEB-01 |
+| `web.local.idle_stop_s` | Web and browser | WEB-01 |
 | `web.brave_key` | Web and browser | WEB-01 |
 | `web.tavily_key` | Web and browser | WEB-01 |
 | `web.kagi_key` | Web and browser | WEB-01 |
@@ -323,6 +331,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `voice.local.extra_args` | Media and voice | SET-11 |
 | `phone.bind` | Phone | REM-02 |
 | `phone.allow_lan` | Phone | REM-02 |
+| `phone.public_url` | Phone | REM-02 |
 | `api.openai_compatible.enabled` | API | REM-03 |
 | `api.openai_compatible.port` | API | REM-03 |
 | `api.openai_compatible.bind` | API | REM-03 |
@@ -351,6 +360,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `harness.clarify_below` | Agents | SET-02 |
 | `harness.adaptive_effort` | Agents | SET-02 |
 | `harness.tool_loading` | Agents | SET-02 |
+| `harness.workflow_core` | Agents | SET-02 |
 | `harness.task_scope` | Agents | SET-02 |
 | `harness.task_scope_summary_tokens` | Agents | SET-02 |
 | `harness.task_scope_min_tokens` | Agents | SET-02 |
@@ -362,6 +372,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `harness.parallel_reads` | Agents | SET-02 |
 | `harness.clear_after_turns` | Agents | SET-02 |
 | `ratio.enabled` | Agents | SET-02 |
+| `harness.code_mode` | Agents | SET-02 |
 | `harness.select` | Agents | SET-02 |
 | `sessions.auto_archive_after_days` | Sessions | SET-15 |
 | `sessions.auto_archive_on_pr_close` | Sessions | SET-15 |
@@ -375,6 +386,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `attachments.describe_max_chars` | Sessions | SET-15 |
 | `terminal.enabled` | Sessions | SET-15 |
 | `terminal.shell` | Sessions | SET-15 |
+| `files.write_enabled` | Sessions | SET-15 |
 | `sessions.attachment_max_mib` | Sessions | SET-15 |
 
 ### App settings: 40 keys

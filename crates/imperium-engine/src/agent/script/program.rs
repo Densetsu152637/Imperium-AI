@@ -30,6 +30,14 @@ pub(in crate::agent) struct Program {
     saved: Saved,
 }
 
+impl Program {
+    /// The rewritten `run_script` call this program belongs to was cut short: ending the program
+    /// must not mark the calls after it as rewritten.
+    pub(in crate::agent) fn forget_rewrite(&mut self) {
+        self.saved.rewritten_from = None;
+    }
+}
+
 /// A program's time spent waiting for approvals, including a wait under way.
 #[derive(Debug, Default)]
 pub(super) struct WaitClock {

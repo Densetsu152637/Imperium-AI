@@ -70,6 +70,17 @@ pub struct EnvironmentAgent {
     /// sessions and subagents it starts.
     #[serde(default)]
     pub permissions: AgentPermissions,
+    /// The model the agent's session runs on: a model table id, an `<endpoint>:<model>` spec or
+    /// a model's alias. None (the default) means the default model. An agent whose model cannot
+    /// be used is not started, never run on another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    /// Why the agent is not running, when its last start failed; filled in by
+    /// `environments.list` and `environments.agent_list`, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start_error: Option<String>,
 }
 
 /// `environments.agent_list`: the environment's persistent agents.
@@ -137,9 +148,13 @@ pub struct EnvironmentAgentCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub permissions: Option<AgentPermissions>,
+    /// The agent's model (id, spec or alias); the default model when absent or empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
 }
 
-/// `environments.agent_update`: renames an agent, changes its role or its permission profile. A
+/// `environments.agent_update`: renames an agent, changes its role, model or permission profile. A
 /// changed role applies from the agent's next start, which happens at once; its conversation
 /// continues. A changed profile applies from the agent's next tool call, without a restart. The
 /// result is the agent and whether it is running, like `environments.agent_create`'s.
@@ -172,6 +187,11 @@ pub struct EnvironmentAgentUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub permissions: Option<AgentPermissions>,
+    /// A new model (id, spec or alias); an empty string goes back to the default model, absent
+    /// leaves it as it is. It applies from the agent's next turn and keeps its session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
 }
 
 /// `environments.agent_delete`: removes an agent. Its session stops and is archived, so its

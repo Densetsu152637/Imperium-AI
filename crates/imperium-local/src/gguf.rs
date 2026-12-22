@@ -72,7 +72,8 @@ pub struct GgufInfo {
     pub load_problem: Option<String>,
 }
 
-/// The descriptive `general.*` fields of a GGUF header.
+/// The descriptive `general.*` fields of a GGUF header, and what is known of the model's
+/// repository on the Hub.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct About {
     /// `general.basename`, such as `Qwen3-Coder`.
@@ -87,6 +88,25 @@ pub struct About {
     pub tags: Vec<String>,
     /// `general.languages`.
     pub languages: Vec<String>,
+    /// Where the model says it comes from, as (key, value): its own and its base models'
+    /// repositories, addresses and names ([`names_a_source`]).
+    pub sources: Vec<(String, String)>,
+    /// Why the model's repository on the Hub reads as one whose refusals were removed. Not in the
+    /// header: whoever scans the folders adds it from what was recorded at the download.
+    pub hub_mark: Option<String>,
+}
+
+/// Whether a header key says where the model comes from: `general.repo_url`,
+/// `general.source.url`, `general.source.huggingface.repository`,
+/// `general.base_model.0.name` and the like.
+fn names_a_source(key: &str) -> bool {
+    key.strip_prefix("general.").is_some_and(|key| {
+        let field = key.rsplit('.').next().unwrap_or(key);
+        field == "url"
+            || field == "repository"
+            || field.ends_with("_url")
+            || (key.starts_with("base_model.") && field == "name")
+    })
 }
 
 impl GgufInfo {
@@ -291,6 +311,7 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
                     "tokenizer.chat_template" => {
                         info.template_reasons = Some(imperium_api::template_reasons(&text));
                     }
+                    source if names_a_source(source) => about.sources.push((key.clone(), text)),
                     _ => {}
                 }
             }
@@ -476,7 +497,7 @@ enum Value {
 }
 
 /// Most strings of an array kept as [`Value::Texts`]; longer arrays (the vocabulary) are skipped.
-const MAX_TEXTS: u64 = 64;
+const MAX_TEXTS: u64 = 1024;
 /// Most per-layer flags of a sliding-window pattern read.
 const MAX_PATTERN: u64 = 4096;
 

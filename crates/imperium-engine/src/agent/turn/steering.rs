@@ -30,13 +30,14 @@ impl Agent {
             .collect();
         let status = self.stopped_status(&stopped);
         for (index, message) in steering.into_iter().enumerate() {
-            let mut text = steering_text(&message.text);
-            let mut listed = Vec::new();
-            if index == 0 && !stopped.is_empty() {
-                text.push_str(&status);
-                listed = paused.clone();
-            }
-            self.note_user_request(&message.text);
+            let text = steering_text(&message.text);
+            let with_status = index == 0 && !stopped.is_empty();
+            let listed = if with_status {
+                paused.clone()
+            } else {
+                Vec::new()
+            };
+            self.note_message(Some(&message.id), &message.text);
             let rendered = self.render_attachments(&message.attachments).await;
             self.emit(SessionEvent::Steered {
                 id: message.id,
@@ -49,6 +50,10 @@ impl Agent {
                 parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
             }
             parts.push((Category::User, self.defang_incoming(text)));
+            if with_status {
+                // The engine's words and the subagents' reports, not the user's.
+                parts.push((Category::Notice, self.defang_incoming(status.clone())));
+            }
             let (content, spans) = join_parts(parts);
             self.spans.insert(self.messages.len(), spans);
             self.messages.push(ChatMessage::User {
@@ -133,20 +138,14 @@ impl Agent {
         attached: &mut Option<LocalPresence>,
         holder: &str,
     ) {
-        let mut stop = self.shared.controls.stop_signal();
-        if !*stop.borrow_and_update() {
+        if !self.shared.controls.is_stopped() {
             return;
         }
         *attached = None;
-        // The root's turn is kept, to go on if the daemon restarts meanwhile. One under a
-        // skill's tool limit is not: the limit would not survive the restart.
+        // The root's turn is kept, to go on if the daemon restarts meanwhile.
         let keeps = self.id == ROOT_AGENT && self.fork.is_none();
         if keeps {
-            if self.shared.skill_limits.is_limited(&self.id) {
-                self.shared.drop_held_turn();
-            } else {
-                self.shared.keep_held_turn(&self.messages);
-            }
+            self.keep_turn(&self.messages);
         }
         let asleep = self
             .local_models()
@@ -156,7 +155,7 @@ impl Agent {
         if let Some(local) = self.local_models() {
             local.suspend(&self.model.model, holder).await;
         }
-        let _ = stop.wait_for(|stopped| !*stopped).await;
+        self.shared.controls.until_resumed(&self.id).await;
         if keeps {
             self.shared.drop_held_turn();
         }
@@ -166,6 +165,55 @@ impl Agent {
             .map(|local| local.attach(&self.model.model, holder));
         // Resumed: its context comes back before it goes on.
         self.ensure_resident().await;
+    }
+
+    /// Keeps the root's turn as `messages`, unless it runs under a limit that would not survive a
+    /// restart: a skill's tool limit, or a cap that holds for this turn only. A session capped for
+    /// its whole life is capped again when it comes back, so its turn is kept.
+    fn keep_turn(&self, messages: &[ChatMessage]) {
+        let permissions = self.workspace.permissions();
+        let capped_turn = permissions.is_capped() && !permissions.is_standing();
+        if capped_turn || self.shared.skill_limits.is_limited(&self.id) {
+            self.shared.drop_held_turn();
+        } else {
+            self.shared.keep_held_turn(messages);
+        }
+    }
+
+    /// [`Self::hold_while_stopped`] for a call the stop caught waiting for approval: waits for the
+    /// resume, asleep to the local runtime (which may swap the model out and save the slot). The
+    /// root's turn is kept here too. Its round has calls without a result, so the kept copy tells
+    /// the model they did not finish: after a restart nothing runs on an earlier approval request,
+    /// and a call the model makes again is asked again. Calls outside a native turn (a Ratio
+    /// turn's, the bridge's) leave no such round, and nothing is kept for them.
+    pub(in crate::agent) async fn hold_call_while_stopped(&self) {
+        self.hold_round(CALL_CUT_OFF).await;
+    }
+
+    /// Waits while the user has the session stopped, between the calls of one answer, as
+    /// [`Self::hold_call_while_stopped`] does: no call that has no result yet was started.
+    pub(in crate::agent) async fn wait_while_stopped(&self) {
+        if self.shared.controls.is_stopped() {
+            self.hold_round(CALL_NOT_REACHED).await;
+        }
+    }
+
+    /// Waits for the resume in the middle of a round, whose first call without a result is told
+    /// of with `first` in the copy of the turn that is kept.
+    async fn hold_round(&self, first: &str) {
+        let round = (self.id == ROOT_AGENT && self.fork.is_none())
+            .then(|| close_round(&self.messages, first))
+            .flatten();
+        if let Some(messages) = &round {
+            self.keep_turn(messages);
+        }
+        let _asleep = self
+            .local_models()
+            .map(|local| local.waiting(&self.model.model, &self.holder()));
+        self.shared.controls.until_resumed(&self.id).await;
+        if round.is_some() {
+            self.shared.drop_held_turn();
+        }
     }
 
     /// Ends a turn early for a pause: the conversation is saved as it stands (every tool call
@@ -227,4 +275,40 @@ impl Agent {
             .map(|local| local.attach(&self.model.model, holder));
         self.emit(SessionEvent::Resumed {});
     }
+}
+
+/// What the model is told of the call that waited for approval when the daemon went down.
+const CALL_CUT_OFF: &str = "This call did not finish: the session was stopped while it waited for \
+                            the user's approval, and the daemon was restarted. It was not \
+                            approved. If it ran a program, the steps the program had finished stay \
+                            done. Make the call again if it is still needed.";
+
+/// What the model is told of the calls after it.
+const CALL_NOT_REACHED: &str = "This call did not run: the daemon was restarted before its turn \
+                                came. Make it again if it is still needed.";
+
+/// `messages` with a result for every call of its last round that has none: `first` for the first
+/// of them, and that they never started for the others. `None` when the conversation does not end in
+/// such a round.
+fn close_round(messages: &[ChatMessage], first: &str) -> Option<Vec<ChatMessage>> {
+    let results = messages
+        .iter()
+        .rev()
+        .take_while(|message| matches!(message, ChatMessage::Tool { .. }))
+        .count();
+    let ChatMessage::Assistant { tool_calls, .. } =
+        messages.get(messages.len().checked_sub(results + 1)?)?
+    else {
+        return None;
+    };
+    let open = tool_calls.get(results..).filter(|open| !open.is_empty())?;
+    let texts = std::iter::once(first).chain(std::iter::repeat(CALL_NOT_REACHED));
+    let closed = open
+        .iter()
+        .zip(texts)
+        .map(|(call, text)| ChatMessage::Tool {
+            tool_call_id: call.id.clone(),
+            content: text.to_owned(),
+        });
+    Some(messages.iter().cloned().chain(closed).collect())
 }

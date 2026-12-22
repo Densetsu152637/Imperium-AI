@@ -11,8 +11,8 @@
 //!
 //! The results the model sees are those of a sequential run. A read whose output the run did not
 //! keep (its task panicked, or the session was stopped while the run was reading) is simply read
-//! again when its call's turn comes, exactly as without the setting. A stop therefore changes
-//! nothing but time: reads still running are dropped, but a `glob` or `grep` already walking the
+//! again when its call's turn comes, exactly as without the setting (after a stop, that is once the
+//! session is resumed). A stop therefore changes nothing but time: reads still running are dropped, but a `glob` or `grep` already walking the
 //! tree on the blocking pool cannot be aborted and finishes in the background, its result
 //! discarded.
 //!
@@ -34,8 +34,9 @@ use super::*;
 const MOST_PARALLEL_READS: usize = 8;
 
 /// A call's output as it came back (the error as the model is told it, after `error: `) and
-/// how long the read took.
-pub(super) type ReadOutput = (Result<String, String>, Duration);
+/// how long the read took. A provider's mark on its result is kept with it, already settled by
+/// [`authority::call`].
+pub(super) type ReadOutput = (Result<ToolOutput, String>, Duration);
 
 /// What a run ahead executes: a built-in file read, or a read-only provider tool's call.
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +167,20 @@ impl Agent {
         {
             return None;
         }
+        // A workflow pack file the file tools withhold, and a harness frame without the tool
+        // or with a rule, mode or folder against this path.
+        if self.withheld(&invocation).is_some() {
+            return None;
+        }
+        if let Some(frame) = &self.dispatch_scope
+            && !(frame.tools.allows(tool)
+                && matches!(
+                    self.frame_verdict(frame, tool, &arguments, None, false),
+                    imperium_policy::scope::ScopeVerdict::Within
+                ))
+        {
+            return None;
+        }
         let judged =
             self.workspace
                 .permissions()
@@ -174,6 +189,21 @@ impl Agent {
             ran: Ran::File(invocation),
             provider: None,
         })
+    }
+
+    /// Whether a `read_file` of `path` by this agent would run now with nobody asked: what a
+    /// write's result needs before it may show what the file holds. The answer is that of the
+    /// reads run ahead, so a check added for them holds here too.
+    pub(super) fn reads_unasked(&self, path: &str) -> bool {
+        self.concurrent_read(&ToolCall {
+            id: String::new(),
+            kind: "function".into(),
+            function: imperium_api::FunctionCall {
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": path }).to_string(),
+            },
+        })
+        .is_some()
     }
 
     /// Called when the loop reaches `calls[0]`: when it starts a run of two or more reads that
@@ -200,7 +230,7 @@ impl Agent {
             return covered;
         }
         let mut stop = self.shared.controls.stop_signal();
-        // A stopped session runs its calls as it always did.
+        // A stopped session reads nothing ahead: its calls wait for the resume.
         let stopped = *stop.borrow_and_update();
         if stopped || !self.shared.snapshot_ready().await {
             return covered;
@@ -222,6 +252,7 @@ impl Agent {
                         (Ran::File(invocation), _) => invocation
                             .execute_in(&workspace, window)
                             .await
+                            .map(ToolOutput::unmarked)
                             .map_err(|error| error.to_string()),
                         (Ran::Provider { name, arguments }, Some(provider)) => {
                             // No events and no sampling while it runs ahead: the call's own
@@ -232,7 +263,7 @@ impl Agent {
                                 emit: &emit,
                                 sampler: None,
                             };
-                            provider.call(&context, &name, &arguments).await
+                            authority::call(provider.as_ref(), &context, &name, &arguments).await
                         }
                         (Ran::Provider { .. }, None) => Err("no provider".into()),
                     };
@@ -287,9 +318,10 @@ impl Agent {
     ) -> (Result<String, String>, Instant) {
         let kept = lock(&self.prefetched).remove(&call.id);
         match kept {
-            Some((Ran::File(ran), (result, took))) if ran == *invocation => {
-                (result, started.checked_sub(took).unwrap_or(started))
-            }
+            Some((Ran::File(ran), (result, took))) if ran == *invocation => (
+                result.map(|output| output.text),
+                started.checked_sub(took).unwrap_or(started),
+            ),
             _ => (
                 invocation
                     .execute_in(&self.workspace, self.tool_window())
@@ -309,7 +341,7 @@ impl Agent {
         call: &ToolCall,
         name: &str,
         arguments: &str,
-    ) -> Option<(String, Duration)> {
+    ) -> Option<(ToolOutput, Duration)> {
         let kept = lock(&self.prefetched).remove(&call.id);
         match kept {
             Some((

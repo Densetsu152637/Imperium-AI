@@ -513,6 +513,8 @@ impl Environments {
                 session_id: None,
                 initiative: Initiative::Off,
                 permissions: AgentPermissions::default(),
+                model: None,
+                start_error: None,
             });
             Ok(())
         })?;
@@ -577,6 +579,24 @@ impl Environments {
             .into_iter()
             .find(|agent| agent.id == agent_id)
             .expect("checked above"))
+    }
+
+    /// Sets the model an agent runs on; `None` is the default model. The name is stored as
+    /// given (see [`checked_agent_model`]) and looked up when the agent starts.
+    pub fn set_agent_model(
+        &self,
+        id: &str,
+        agent_id: &str,
+        model: Option<String>,
+    ) -> Result<EnvironmentAgent, EnvironmentError> {
+        let env = self.change_one(id, |env| {
+            find_agent(env, agent_id)?.model = model;
+            Ok(())
+        })?;
+        env.agents
+            .into_iter()
+            .find(|agent| agent.id == agent_id)
+            .ok_or_else(|| EnvironmentError::NotFound(agent_id.to_string()))
     }
 
     /// Replaces an agent's permission profile (checked and normalised first).
@@ -1113,6 +1133,8 @@ fn default_agent(session_id: Option<String>) -> Result<EnvironmentAgent, getrand
         session_id,
         initiative: Initiative::Off,
         permissions: AgentPermissions::default(),
+        model: None,
+        start_error: None,
     })
 }
 
@@ -1285,6 +1307,18 @@ fn valid_role(role: &str) -> Result<String, EnvironmentError> {
     Ok(role.to_string())
 }
 
+/// An agent's model name as stored: trimmed, `None` for an empty one (the default model).
+pub(crate) fn checked_agent_model(name: &str) -> Result<Option<String>, EnvironmentError> {
+    let name = name.trim();
+    if name.chars().count() > 200 || name.chars().any(char::is_control) {
+        return Err(EnvironmentError::Invalid(
+            "an agent's model is a model name of at most 200 characters, without control characters"
+                .into(),
+        ));
+    }
+    Ok((!name.is_empty()).then(|| name.to_string()))
+}
+
 fn valid_name(name: &str) -> Result<String, EnvironmentError> {
     if name.chars().any(hidden_in_names) {
         return Err(EnvironmentError::Invalid(format!(
@@ -1359,6 +1393,40 @@ mod tests {
 
     fn store(dir: &Path) -> Environments {
         Environments::load(dir.join("environments.json"))
+    }
+
+    #[test]
+    fn an_agent_saved_before_it_had_a_model_loads_unchanged_and_keeps_a_chosen_one() {
+        let data = tempfile::tempdir().unwrap();
+        // As the daemon wrote it before an agent had a model.
+        let saved = r#"{"environments":[{"id":"e1","name":"Work","folders":["/srv/app"],
+            "agents":[{"id":"a1","name":"Planner","role":"Plan.","session_id":"s1",
+            "initiative":"suggest","permissions":{"mcp":"none","mcp_servers":[],
+            "plugins":"all","plugin_names":[],"local_files_only":false}}]}]}"#;
+        std::fs::write(data.path().join("environments.json"), saved).unwrap();
+        let environments = store(data.path());
+        let agent = environments.get("e1").unwrap().agents.remove(0);
+        assert_eq!(agent.model, None);
+        assert_eq!(
+            (
+                agent.name.as_str(),
+                agent.role.as_str(),
+                agent.session_id.as_deref()
+            ),
+            ("Planner", "Plan.", Some("s1"))
+        );
+        assert_eq!(agent.initiative, Initiative::Suggest);
+        assert_eq!(
+            agent.permissions.mcp,
+            imperium_protocol::agents::ToolAccess::None
+        );
+
+        environments
+            .set_agent_model("e1", "a1", Some("fake:other".into()))
+            .unwrap();
+        let reloaded = store(data.path()).get("e1").unwrap().agents.remove(0);
+        assert_eq!(reloaded.model.as_deref(), Some("fake:other"));
+        assert_eq!(reloaded.session_id.as_deref(), Some("s1"));
     }
 
     #[test]

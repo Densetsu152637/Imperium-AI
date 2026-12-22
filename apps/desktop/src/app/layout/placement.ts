@@ -14,7 +14,7 @@ export type PlacementInputs = {
   panels: PanelSet;
   layout: LayoutModel;
   /** How many approvals wait: the Approvals panel is on screen only while one does. */
-  approvalsWaiting: boolean;
+  approvalsListed: boolean;
   /** Whether the panel editor is on. */
   editingLayout: boolean;
 };
@@ -41,12 +41,12 @@ const defaultArrangement = ({ leftPanels, approvalsPanel, sessionPanel, rightPan
 ];
 
 /** Where things are now: the columns, what is on screen, and the modules drawn inside their hosts. */
-function placementView({ panels, layout, approvalsWaiting }: PlacementInputs) {
+function placementView({ panels, layout, approvalsListed }: PlacementInputs) {
   const { hidden, modules } = layout.shape;
   const layoutColumns = reconcile(layout.shape.arrangement, defaultArrangement(panels));
   /** Whether a panel is on screen in the main window: it exists, is not closed or in a window, and approvals have something to show. */
   const onScreen = (id: string) =>
-    panels.findPanel(id) !== undefined && !hidden.includes(id) && !layout.detached[id] && (id !== panels.approvalsPanel.id || approvalsWaiting);
+    panels.findPanel(id) !== undefined && !hidden.includes(id) && !layout.detached[id] && (id !== panels.approvalsPanel.id || approvalsListed);
   /** The modules drawn inside their hosts now: a module whose host is closed or in a window shows in its own column place instead. */
   const hostedNow = activeModules(
     modules,

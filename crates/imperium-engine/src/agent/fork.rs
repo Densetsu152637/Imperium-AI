@@ -136,6 +136,9 @@ pub(crate) async fn run_fork(shared: Arc<Shared>, request: ForkRequest) -> ForkR
         model,
         messages,
     );
+    // The fork is offered its source's frozen list, so it follows what was decided there.
+    let on_demand = tools.iter().any(|tool| tool.name == super::TOOL_SEARCH);
+    *super::lock(&agent.small_context) = Some((agent.model.spec.clone(), on_demand));
     agent.can_ask = false;
     agent.role = "knowledge".into();
     // The reasoning effort the agent's own last request carried.
@@ -187,7 +190,8 @@ impl Agent {
         }
     }
 
-    /// Waits while the session is stopped, at a safe point, unless the question is stopped first.
+    /// Waits while the session is stopped, at a safe point, unless the question is stopped first
+    /// (or already was).
     async fn hold_unless_cancelled(
         &self,
         attached: &mut Option<imperium_api::LocalPresence>,
@@ -195,8 +199,27 @@ impl Agent {
     ) -> Option<Stop> {
         let mut cancel = self.cancel_signal();
         tokio::select! {
-            () = self.hold_while_stopped(attached, holder) => None,
+            biased;
             why = stopped(&mut cancel) => Some(why),
+            () = self.hold_while_stopped(attached, holder) => None,
+        }
+    }
+
+    /// [`Agent::budget_stop`], given up when the question is stopped while the session is: an
+    /// approval it waited for was taken back by the stop, and is asked again only on resume.
+    async fn question_budget_stop(&self) -> Result<Option<String>, Stop> {
+        let mut cancel = self.cancel_signal();
+        let mut stop = self.shared.controls.stop_signal();
+        let given_up = async {
+            let why = stopped(&mut cancel).await;
+            let _ = stop.wait_for(|stopped| *stopped).await;
+            why
+        };
+        tokio::select! {
+            // First, so that the approval is taken back before the wait for it is given up.
+            biased;
+            message = self.budget_stop() => Ok(message),
+            why = given_up => Err(why),
         }
     }
 
@@ -230,13 +253,24 @@ impl Agent {
             let (result, started, queue_wait, ticket) = loop {
                 // Every call is checked against the budgets, charged to the knowledge agent's
                 // model.
-                if let Some(message) = self.budget_stop().await {
-                    return self.ended(ForkEnd::Failed(message), usage, calls);
+                match self.question_budget_stop().await {
+                    Ok(None) => {}
+                    Ok(Some(message)) => {
+                        return self.ended(ForkEnd::Failed(message), usage, calls);
+                    }
+                    Err(why) => return self.ended(ForkEnd::Stopped(why), usage, calls),
                 }
                 let prompt_tokens = self.prompt_estimate(&texts);
-                let ticket = match self.client(&holder, prompt_tokens, false).await {
-                    Ok(ticket) => ticket,
-                    Err(message) => return self.ended(ForkEnd::Failed(message), usage, calls),
+                let mut cancel = self.cancel_signal();
+                let opened = tokio::select! {
+                    biased;
+                    why = stopped(&mut cancel) => Err(why),
+                    opened = self.client(&holder, prompt_tokens, false, 0) => Ok(opened),
+                };
+                let ticket = match opened {
+                    Ok(Ok(ticket)) => ticket,
+                    Ok(Err(message)) => return self.ended(ForkEnd::Failed(message), usage, calls),
+                    Err(why) => return self.ended(ForkEnd::Stopped(why), usage, calls),
                 };
                 let queue_wait = ticket.queue_wait();
                 let request = ChatRequest {
@@ -334,6 +368,9 @@ impl Agent {
                 return self.ended(end, usage, calls);
             }
             for call in tool_calls {
+                if let Some(why) = self.hold_unless_cancelled(&mut attached, &holder).await {
+                    return self.ended(ForkEnd::Stopped(why), usage, calls);
+                }
                 self.last_tool_ok.store(false, Ordering::SeqCst);
                 let output = self.run_tool(&call).await;
                 self.messages.push(ChatMessage::Tool {
@@ -384,7 +421,18 @@ impl Agent {
         loop {
             // The time a stopped session spends stopped does not count.
             if *stop.borrow_and_update() {
-                let _ = stop.wait_for(|stopped| !*stopped).await;
+                let cancelled = tokio::select! {
+                    joined = &mut question.handle => return joined_answer(joined),
+                    () = maybe_signalled(steering.as_mut()) => true,
+                    () = maybe_signalled(self.pause.as_mut()) => true,
+                    () = self.shared.controls.until_resumed(&self.id) => false,
+                };
+                if cancelled {
+                    question.stop(Stop::Cancelled);
+                    return joined_answer((&mut question.handle).await);
+                }
+                // Read again: a stop that came after the resume holds the wait too.
+                continue;
             }
             let began = Instant::now();
             let why = tokio::select! {

@@ -1,15 +1,21 @@
 //! Approval requests from unattended work (an auto-fix push, for example). They wait here
-//! until a client answers with `approvals.respond`; every client is told when one arrives.
+//! until a client answers with `approvals.respond`; every client is told when one arrives, and
+//! when one is taken back unanswered. The requests end with the daemon, but their ids go on after
+//! a restart (`Ids`), so an answer never reaches another request than the one it was given for.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use chrono::Local;
-use imperium_protocol::methods::{APPROVAL_REQUESTED, ApprovalInfo};
+use imperium_protocol::methods::{
+    APPROVAL_REQUESTED, APPROVAL_WITHDRAWN, ApprovalInfo, ApprovalWithdrawnParams,
+};
 use tokio::sync::oneshot;
 
 use crate::DaemonState;
+use crate::pets::PetWait;
 
 /// The answer to a request whose text may be edited.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +37,8 @@ struct Pending {
     /// The session whose call the request stands for, when it is one (a bridged tool call).
     session_id: Option<String>,
     reply: Reply,
+    /// Keeps the pet waiting; dropped with the request, however it ends.
+    _pet: Option<PetWait>,
 }
 
 /// Why an answer was not taken.
@@ -38,15 +46,102 @@ struct Pending {
 pub enum RespondError {
     /// Text was sent for a request whose text cannot be edited.
     NoText,
+    /// The request was asked before the daemon last started, and ended with that run.
+    EarlierRun,
 }
 
-#[derive(Debug, Default)]
+/// The id before the first one of a data folder that has no saved id. Versions that saved none
+/// counted from 1 in every run: an answer to one of their requests is below every new id.
+const BEFORE_FIRST_ID: u64 = 10_000;
+
+/// The highest saved id that is taken as one; more is a damaged file. Clients written in
+/// JavaScript read ids exactly up to 2^53.
+const MAX_SAVED_ID: u64 = 1 << 52;
+
+/// Gives each request an id that no request of this data folder had before, also across restarts.
+/// The last id is saved before it is used. Ids count up by one, so they stay short enough to type;
+/// only when the last id cannot be read or saved do they go on from the time in seconds, which is
+/// above every id given before (requests come far less than once a second).
+#[derive(Debug)]
+struct Ids {
+    path: PathBuf,
+    last: Mutex<u64>,
+    /// The last id an earlier run may have given.
+    before: u64,
+}
+
+impl Ids {
+    fn load(path: PathBuf) -> Self {
+        let before = match std::fs::read_to_string(&path) {
+            Ok(text) => text
+                .trim()
+                .parse()
+                .ok()
+                .filter(|id| *id <= MAX_SAVED_ID)
+                .unwrap_or_else(|| {
+                    tracing::warn!(path = %path.display(), "the last approval id is not a number; ids go on from the time");
+                    imperium_api::time::unix_secs()
+                }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BEFORE_FIRST_ID,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "could not read the last approval id; ids go on from the time");
+                imperium_api::time::unix_secs()
+            }
+        };
+        Self {
+            path,
+            last: Mutex::new(before),
+            before,
+        }
+    }
+
+    fn next(&self) -> u64 {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        *last += 1;
+        if let Err(error) = save_id(&self.path, *last) {
+            tracing::warn!(path = %self.path.display(), %error, "could not save the last approval id; ids go on from the time");
+            *last = (*last).max(imperium_api::time::unix_secs());
+        }
+        *last
+    }
+}
+
+/// Saves `id` so that a crash leaves the old number or the new one.
+fn save_id(path: &Path, id: u64) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let temporary = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(id.to_string().as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path)?;
+    // The new name must outlast a power cut too; a file system that cannot promise it is only noted.
+    #[cfg(unix)]
+    if let Some(folder) = path.parent()
+        && let Err(error) = std::fs::File::open(folder).and_then(|folder| folder.sync_all())
+    {
+        tracing::debug!(%error, "the folder of the last approval id could not be flushed");
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
 pub struct Approvals {
-    next: AtomicU64,
+    ids: Ids,
     pending: Mutex<BTreeMap<u64, Pending>>,
 }
 
 impl Approvals {
+    /// An empty queue whose ids go on after the last one saved in `data_dir`.
+    pub fn load(data_dir: &Path) -> Self {
+        Self {
+            ids: Ids::load(data_dir.join("last-approval-id")),
+            pending: Mutex::default(),
+        }
+    }
+
     fn queue(
         &self,
         daemon: &DaemonState,
@@ -55,7 +150,7 @@ impl Approvals {
         (text, session_id): (Option<String>, Option<String>),
         reply: Reply,
     ) -> u64 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = self.ids.next();
         let info = ApprovalInfo {
             id,
             kind: kind.to_string(),
@@ -63,12 +158,17 @@ impl Approvals {
             requested_at: Local::now().to_rfc3339(),
             text,
         };
+        // The pet is told the request's id, or the session it stands for, and nothing it says.
+        let pet = daemon
+            .pets()
+            .map(|pets| pets.wait_for_approval(id, session_id.as_deref()));
         self.lock().insert(
             id,
             Pending {
                 info: info.clone(),
                 session_id,
                 reply,
+                _pet: pet,
             },
         );
         daemon.announce(APPROVAL_REQUESTED, info);
@@ -103,22 +203,39 @@ impl Approvals {
 
     /// Like [`Self::request`], for a request a session's call waits on: the card is tied to
     /// the session by its id, so [`Self::deny_session`] finds it whatever the summary says.
+    /// Also returns the card's id, for [`Self::withdraw`].
     pub fn request_for_session(
         &self,
         daemon: &DaemonState,
         kind: &str,
         session_id: &str,
         summary: String,
-    ) -> oneshot::Receiver<bool> {
+    ) -> (u64, oneshot::Receiver<bool>) {
         let (answer, receiver) = oneshot::channel();
-        self.queue(
+        let id = self.queue(
             daemon,
             kind,
             summary,
             (None, Some(session_id.to_string())),
             Reply::Plain(answer),
         );
-        receiver
+        (id, receiver)
+    }
+
+    /// Takes the request `id` back unanswered and tells every client why. Returns `false`, and
+    /// says nothing, when it was already answered. Nothing is ever approved this way.
+    pub fn withdraw(&self, daemon: &DaemonState, id: u64, reason: &str) -> bool {
+        if self.lock().remove(&id).is_none() {
+            return false;
+        }
+        daemon.announce(
+            APPROVAL_WITHDRAWN,
+            ApprovalWithdrawnParams {
+                id,
+                reason: reason.to_string(),
+            },
+        );
+        true
     }
 
     /// Queues a request for `text`, which the user may replace before approving it.
@@ -153,13 +270,17 @@ impl Approvals {
     }
 
     /// Answers a request, with the user's own text for one whose text may be edited. Text for
-    /// any other request is refused, and that request stays pending.
+    /// any other request is refused, and that request stays pending. So is an answer to a request
+    /// from before the daemon last started.
     pub fn respond_with(
         &self,
         id: u64,
         approve: bool,
         text: Option<String>,
     ) -> Result<bool, RespondError> {
+        if id <= self.ids.before {
+            return Err(RespondError::EarlierRun);
+        }
         let mut pending = self.lock();
         if text.is_some()
             && pending
@@ -200,6 +321,28 @@ impl Approvals {
         }
     }
 
+    /// Takes every request of `kind` that stands for `session_id` back unanswered and tells
+    /// every client why. Nothing is ever approved this way.
+    pub fn withdraw_session(&self, daemon: &DaemonState, session_id: &str, kind: &str) {
+        let ids: Vec<u64> = self
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.info.kind == kind && p.session_id.as_deref() == Some(session_id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if self.respond(id, false) {
+                daemon.announce(
+                    APPROVAL_WITHDRAWN,
+                    ApprovalWithdrawnParams {
+                        id,
+                        reason: "the session was archived".to_string(),
+                    },
+                );
+            }
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Pending>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -220,10 +363,10 @@ mod tests {
 
     #[test]
     fn a_session_card_is_matched_by_its_id_not_by_its_summary() {
-        let (_home, state) = daemon();
-        let approvals = Approvals::default();
-        let mut a = approvals.request_for_session(&state, "tool", "A", "run_command".into());
-        let mut b = approvals.request_for_session(
+        let (home, state) = daemon();
+        let approvals = Approvals::load(home.path());
+        let (_, mut a) = approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let (_, mut b) = approvals.request_for_session(
             &state,
             "tool",
             "B",
@@ -236,19 +379,41 @@ mod tests {
     }
 
     #[test]
-    fn text_is_taken_only_for_a_request_that_has_text() {
-        let (_home, state) = daemon();
-        let approvals = Approvals::default();
-        let _plain = approvals.request(&state, "push", "push it".into());
+    fn a_withdrawn_request_is_gone_and_every_client_is_told_why() {
+        let (home, state) = daemon();
+        let approvals = Approvals::load(home.path());
+        let (id, mut answer) =
+            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let mut notices = state.announcements();
+        assert!(approvals.withdraw(&state, id, "waited too long"));
+        assert!(approvals.list().is_empty());
+        assert!(answer.try_recv() != Ok(true), "nothing is approved");
+        let notice = notices.try_recv().unwrap();
+        assert_eq!(notice.method, APPROVAL_WITHDRAWN);
         assert_eq!(
-            approvals.respond_with(1, true, Some("x".into())),
+            notice.params,
+            serde_json::json!({"id": id, "reason": "waited too long"})
+        );
+        // Gone already: nothing more is said, and an answer finds nothing.
+        assert!(!approvals.withdraw(&state, id, "again"));
+        assert!(notices.try_recv().is_err());
+        assert_eq!(approvals.respond_with(id, true, None), Ok(false));
+    }
+
+    #[test]
+    fn text_is_taken_only_for_a_request_that_has_text() {
+        let (home, state) = daemon();
+        let approvals = Approvals::load(home.path());
+        let (plain, _answer) = approvals.request_with_id(&state, "push", "push it".into());
+        assert_eq!(
+            approvals.respond_with(plain, true, Some("x".into())),
             Err(RespondError::NoText)
         );
         assert_eq!(approvals.list().len(), 1);
         let mut reply = approvals.request_text(&state, "reply", "reply".into(), "draft".into());
         assert_eq!(approvals.list()[1].text.as_deref(), Some("draft"));
         assert_eq!(
-            approvals.respond_with(2, true, Some("mine".into())),
+            approvals.respond_with(plain + 1, true, Some("mine".into())),
             Ok(true)
         );
         assert_eq!(
@@ -258,5 +423,64 @@ mod tests {
                 text: Some("mine".into())
             })
         );
+    }
+
+    #[test]
+    fn a_damaged_or_unwritable_saved_id_never_gives_an_id_again() {
+        let (home, state) = daemon();
+        let now = imperium_api::time::unix_secs();
+        let ask = |approvals: &Approvals| approvals.request_with_id(&state, "push", "p".into()).0;
+        let saved = home.path().join("last-approval-id");
+        for damaged in ["", "12x", "-1", "99999999999999999999", "9007199254740993"] {
+            std::fs::write(&saved, damaged).unwrap();
+            assert!(ask(&Approvals::load(home.path())) > now, "{damaged:?}");
+        }
+
+        // A folder in the place of the temporary file: nothing can be saved.
+        std::fs::write(&saved, "10007").unwrap();
+        std::fs::create_dir(home.path().join("last-approval-id.tmp")).unwrap();
+        let approvals = Approvals::load(home.path());
+        let first = ask(&approvals);
+        assert!(first >= now, "{first}");
+        assert!(ask(&approvals) > first);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "10007");
+    }
+
+    #[test]
+    fn archiving_takes_back_and_announces_each_request() {
+        let (home, state) = daemon();
+        let approvals = Approvals::load(home.path());
+        // Queue two requests for session A and one for session B.
+        let (id_a1, mut a1) =
+            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let (id_a2, mut a2) =
+            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let (id_b, mut b) =
+            approvals.request_for_session(&state, "tool", "B", "run_command".into());
+        let mut notices = state.announcements();
+        // Withdraw session A.
+        approvals.withdraw_session(&state, "A", "tool");
+        // Both of session A's requests are gone.
+        assert_eq!(a1.try_recv(), Ok(false), "nothing is approved");
+        assert_eq!(a2.try_recv(), Ok(false), "nothing is approved");
+        // And exactly two notices were sent.
+        let notice1 = notices.try_recv().unwrap();
+        assert_eq!(notice1.method, APPROVAL_WITHDRAWN);
+        assert_eq!(
+            notice1.params,
+            serde_json::json!({"id": id_a1, "reason": "the session was archived"})
+        );
+        let notice2 = notices.try_recv().unwrap();
+        assert_eq!(notice2.method, APPROVAL_WITHDRAWN);
+        assert_eq!(
+            notice2.params,
+            serde_json::json!({"id": id_a2, "reason": "the session was archived"})
+        );
+        // Check that there is no third notice:
+        assert!(notices.try_recv().is_err(), "only two notices");
+        // Session B's request is still there.
+        assert!(b.try_recv().is_err(), "b was answered");
+        assert_eq!(approvals.list().len(), 1, "B's card is still present");
+        assert_eq!(approvals.list()[0].id, id_b);
     }
 }

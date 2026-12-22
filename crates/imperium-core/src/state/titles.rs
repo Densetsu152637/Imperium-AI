@@ -246,6 +246,7 @@ async fn generate(
                         priority: Priority::Background,
                         prompt_tokens: Some(512),
                         uncapped: false,
+                        extra_reply: 0,
                     },
                 )
                 .await;
@@ -280,10 +281,17 @@ async fn generate(
             tools: &[],
             slot: lease.as_ref().and_then(|lease| lease.slot),
             max_tokens: Some(max_tokens),
-            // A title needs no deliberation: no reasoning control is sent.
             effort: None,
         };
-        let completion = client.stream(request, &mut |_| {}).await;
+        // A title needs no deliberation: a local model writes it without thinking first.
+        let seam = imperium_models::RequestSeam {
+            thinking_off: model.local,
+            ..imperium_models::RequestSeam::default()
+        };
+        let completion = client
+            .stream_seam(request, &seam, &mut |_| {})
+            .await
+            .map(|sent| sent.completion);
         drop(lease);
         // A title on an Imperium Cloud model is a charged call: it is booked like the
         // session's own calls, and a used-up budget stops it before it is made (above).

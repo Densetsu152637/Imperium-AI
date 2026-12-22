@@ -8,6 +8,7 @@
 //! machines: the user's models, memory, skills, hooks, MCP servers, personality and project
 //! instructions.
 
+mod ratio;
 mod record;
 mod replay;
 mod throwaway;
@@ -22,7 +23,7 @@ use imperium_config::HarnessMode;
 use imperium_engine::ratio::lang::frame::{Card, Prices};
 use imperium_engine::ratio::lang::host::Structured;
 use imperium_engine::ratio::{
-    Harness, HarnessTape, HarnessTurn, HarnessWatch, Keys, MemoryJournal, StoreJournal,
+    Harness, HarnessTape, HarnessTurn, HarnessWatch, Keys, MemoryJournal, RunRecord, StoreJournal,
 };
 use imperium_engine::{
     ChatClient, ChatClients, Endpoint, ResolvedModel, Session, SubagentReplay, ToolWatch,
@@ -30,15 +31,17 @@ use imperium_engine::{
 use imperium_models::OpenAiCompatible;
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
-    EvalEnd, EvalHarness, EvalMetric, EvalOptions, EvalPermission, EvalQuestion, EvalResult,
-    EvalSandbox, EvalSandboxMode, EvalSandboxOptions, EvalTapeMode, EvalToolLoading, EvalVariant,
-    PromptPreview, SANDBOX_UNAVAILABLE, ToolEdits,
+    EvalEnd, EvalExpectation, EvalHarness, EvalMetric, EvalOptions, EvalPermission, EvalQuestion,
+    EvalResult, EvalSandbox, EvalSandboxMode, EvalSandboxOptions, EvalScore, EvalSubagentHarness,
+    EvalTapeMode, EvalTapeReport, EvalToolLoading, EvalTrustSite, EvalVariant, PromptPreview,
+    SANDBOX_UNAVAILABLE, ToolEdits,
 };
 use imperium_protocol::session::{AgentEvent, PermissionDecision, ROOT_AGENT, SessionEvent};
 use imperium_web::{SearchFuture, SearchProvider, Web, WebError, WebTools};
 use tokio::sync::broadcast::error::RecvError;
 
-use record::{Ceilings, Recorder, Shared, Watch};
+pub(crate) use ratio::{RunHarness, RunSubagents, RunTrust};
+use record::{Ceilings, Recorder, Secrets, Shared, Watch};
 use replay::Replay;
 use variant::{LoopFlags, Placeholders};
 
@@ -68,6 +71,10 @@ pub(crate) struct EvalRun {
     throwaway: Mutex<throwaway::State>,
     /// The run's Ratio harness, once resolved, and how its last turn ended.
     harness: Mutex<Option<HarnessRecord>>,
+    /// The harness the run chose for its subagents, once resolved.
+    subagent_harness: Mutex<Option<EvalSubagentHarness>>,
+    /// What the harness's requests carried that is labelled secret.
+    secrets: Mutex<Secrets>,
 }
 
 /// A run's Ratio harness and its last turn.
@@ -78,12 +85,12 @@ struct HarnessRecord {
     hash: String,
     closure_hash: String,
     source: String,
+    trust_sites: Vec<EvalTrustSite>,
     turn: Option<HarnessTurn>,
 }
 
 /// Where a run's commands can run, before the run is made: the backend this machine has (its
-/// probe runs the real thing once), or why there is none. Without one every command is refused:
-/// the session's workspace starts no process on this machine.
+/// probe runs the real thing once), or why there is none. Without one every command is refused.
 pub(crate) fn sandbox_status(mode: EvalSandboxMode, workspace: Option<&str>) -> EvalSandbox {
     if mode == EvalSandboxMode::None {
         return throwaway::status(mode, Err("")).0;
@@ -175,6 +182,9 @@ pub(crate) struct Prepared {
     card: Card,
     /// `--ratio-tape`: record the harness's turn, or replay it.
     tape: Option<HarnessTape>,
+    /// `--subagent-harness` and `--force-subagent-harness`.
+    pub subagent_harness: Option<String>,
+    pub force_subagent_harness: bool,
 }
 
 impl Prepared {
@@ -244,6 +254,8 @@ impl Prepared {
                     .into(),
             );
         }
+        let asked_mode = permission_mode;
+        let permission_mode = at_most_default(asked_mode);
         let plugin_dirs = options
             .plugin_dirs
             .iter()
@@ -297,6 +309,12 @@ impl Prepared {
             return Err("the model's base_url must be an http or https URL".into());
         }
         let record: Shared = Shared::default();
+        if permission_mode != asked_mode {
+            record::lock(&record).warnings.push(format!(
+                "the permission mode {asked_mode} was lowered to {permission_mode}: an evaluation \
+                 run never allows more, and a call that would ask is denied"
+            ));
+        }
         let variant = Arc::new(options.variant.clone());
         let placeholders = Placeholders {
             context_tokens: options.model.context_tokens,
@@ -332,6 +350,19 @@ impl Prepared {
                 "--mode chat runs the native loop: drop --harness, or use --mode code".into(),
             );
         }
+        if options.force_subagent_harness && options.subagent_harness.is_none() {
+            return Err("--force-subagent-harness needs --subagent-harness".into());
+        }
+        let runs_a_harness = options.harness.is_some()
+            || options.subagent_harness.is_some()
+            || options.mode == Some(imperium_protocol::methods::SessionMode::Code);
+        if !flags.ratio.is_empty() && !runs_a_harness {
+            return Err(
+                "a --flag ratio.<name> is for a Ratio harness: give --harness, --subagent-harness \
+                 or --mode code"
+                    .into(),
+            );
+        }
         let aliases = aliases(options)?;
         let tape = match &options.ratio_tape {
             None => None,
@@ -342,8 +373,10 @@ impl Prepared {
             }
             Some(tape) => Some(match (tape.mode, &tape.tape) {
                 (EvalTapeMode::Record, _) => HarnessTape::Record,
+                (EvalTapeMode::Full, _) => HarnessTape::RecordFull,
                 (EvalTapeMode::Replay, Some(text)) => HarnessTape::Replay(text.clone()),
-                (EvalTapeMode::Replay, None) => {
+                (EvalTapeMode::Lenient, Some(text)) => HarnessTape::Lenient(text.clone()),
+                (EvalTapeMode::Replay | EvalTapeMode::Lenient, None) => {
                     return Err("--ratio-tape replay needs the tape".into());
                 }
             }),
@@ -396,6 +429,8 @@ impl Prepared {
                 sandbox_options: options.sandbox_options.clone(),
                 throwaway: Mutex::new(throwaway::State::default()),
                 harness: Mutex::new(None),
+                subagent_harness: Mutex::new(None),
+                secrets: Mutex::default(),
             }),
             model,
             extra_body,
@@ -430,33 +465,58 @@ impl Prepared {
             token_cap: options.token_ceiling,
             card,
             tape,
+            subagent_harness: options.subagent_harness.clone().filter(|_| !preview),
+            force_subagent_harness: options.force_subagent_harness,
         })
     }
 
-    /// The engine's harness for a resolved package: the run's aliases, caps and model card,
-    /// `[harness.settings]` of the user's configuration, and this run as its watch.
+    /// `ratio.trust` for the packages of this run.
+    pub(crate) fn trust(&self, settings: &imperium_config::Settings) -> RunTrust {
+        RunTrust {
+            flags: self.flags.ratio.clone(),
+            set: settings.ratio.trust,
+        }
+    }
+
+    /// The interpreter's limits for the run: the configuration's, lowered by its flags.
+    fn limits(
+        &self,
+        settings: &imperium_config::Settings,
+    ) -> Result<imperium_engine::ratio::lang::Limits, String> {
+        let limits = self.flags.ratio.lowered(&settings.ratio.limits)?;
+        Ok(crate::harnesses::limits(&limits))
+    }
+
     /// What a run's subagent harnesses share: the run's model names, caps and card, headless.
+    ///
+    /// # Errors
+    ///
+    /// A `--flag ratio.<limit>` that raises a limit.
     pub(crate) fn subagent_base(
         &self,
         settings: &imperium_config::Settings,
-    ) -> crate::harnesses::HarnessBase {
-        crate::harnesses::HarnessBase {
+    ) -> Result<crate::harnesses::HarnessBase, String> {
+        Ok(crate::harnesses::HarnessBase {
             aliases: self.aliases.clone(),
             headless: true,
             cost_cap: self.cost_cap,
             token_cap: self.token_cap,
             card: self.card,
-            limits: crate::harnesses::limits(&settings.ratio.limits),
-        }
+            limits: self.limits(settings)?,
+        })
     }
 
+    /// The engine's harness for a resolved package: the run's aliases, caps and model card,
+    /// `[harness.settings]` of the user's configuration, and this run as its watch.
     pub(crate) fn harness_for(
         &self,
         resolved: crate::harnesses::Resolved,
+        trust_sites: Vec<EvalTrustSite>,
         settings: &imperium_config::Settings,
         harness_settings: BTreeMap<String, BTreeMap<String, String>>,
         user_tape_key: Option<&[u8; 32]>,
     ) -> Result<Harness, String> {
+        let limits = self.limits(settings)?;
         let program = resolved.program;
         *self
             .run
@@ -468,6 +528,7 @@ impl Prepared {
             hash: program.hash.clone(),
             closure_hash: program.closure_hash.clone(),
             source: resolved.source.clone(),
+            trust_sites,
             turn: None,
         });
         // A run never resumes: its key and its store's journal live as long as it does
@@ -478,6 +539,7 @@ impl Prepared {
             Some(user) => keys.with_user_tape(user),
             None => keys,
         };
+        self.run.secrets().key = Some(keys.redact());
         Ok(Harness {
             program,
             source: resolved.source,
@@ -492,8 +554,19 @@ impl Prepared {
             journal: Arc::new(MemoryJournal::default()) as Arc<dyn StoreJournal>,
             tape: self.tape.clone(),
             store: Arc::default(),
-            limits: crate::harnesses::limits(&settings.ratio.limits),
+            limits,
         })
+    }
+}
+
+/// The mode a run is held to: one that allows more than `default` becomes `default`, a stricter
+/// one stays. So a call that would ask is denied, whatever the request named.
+pub(crate) fn at_most_default(mode: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::Plan | PermissionMode::Ask | PermissionMode::Default => mode,
+        PermissionMode::Auto | PermissionMode::AcceptEdits | PermissionMode::Full => {
+            PermissionMode::Default
+        }
     }
 }
 
@@ -570,6 +643,18 @@ impl EvalRun {
         })
     }
 
+    fn secrets(&self) -> std::sync::MutexGuard<'_, Secrets> {
+        self.secrets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes the harness the run chose for its subagents, for its result.
+    pub(crate) fn set_subagent_harness(&self, chosen: EvalSubagentHarness) {
+        *self
+            .subagent_harness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(chosen);
+    }
+
     /// The run's harness and its last turn, for its result.
     fn harness_result(&self) -> Option<EvalHarness> {
         let record = self
@@ -577,22 +662,13 @@ impl EvalRun {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
-        let tape = record.turn.as_ref().and_then(|turn| turn.tape.clone());
-        let (reply, status, error, metrics, labels) = match record.turn {
-            Some(turn) => {
-                let (reply, status, error) = match turn.reply {
-                    Ok(reply) => (Some(reply.text), Some(reply.status), None),
-                    Err((kind, message)) => (None, None, Some(format!("{kind}: {message}"))),
-                };
-                let metrics = turn
-                    .record
-                    .metrics
-                    .into_iter()
-                    .map(|(name, value, tags)| EvalMetric { name, value, tags })
-                    .collect();
-                (reply, status, error, metrics, turn.record.labels)
-            }
-            None => (None, None, None, Vec::new(), BTreeMap::new()),
+        let (reply, status, error) = match &record.turn {
+            Some(turn) => self.ended(turn),
+            None => (None, None, None),
+        };
+        let (tape, tape_report, recorded) = match record.turn {
+            Some(turn) => (turn.tape, turn.tape_report, turn.record),
+            None => (None, None, RunRecord::default()),
         };
         Some(EvalHarness {
             name: record.name,
@@ -603,28 +679,84 @@ impl EvalRun {
             reply,
             status,
             error,
-            metrics,
-            labels,
+            metrics: recorded
+                .metrics
+                .into_iter()
+                .map(|(name, value, tags)| EvalMetric { name, value, tags })
+                .collect(),
+            labels: recorded.labels,
             tape,
             ratio_version: Some(imperium_engine::ratio::lang::VERSION.to_owned()),
             ir_version: Some(imperium_engine::ratio::lang::IR_VERSION),
             tape_version: Some(imperium_engine::ratio::lang::TAPE_VERSION),
+            scores: recorded
+                .scores
+                .into_iter()
+                .map(|(name, value, reason)| EvalScore {
+                    name,
+                    value,
+                    reason,
+                })
+                .collect(),
+            expectations: recorded
+                .expectations
+                .into_iter()
+                .map(|(name, passed)| EvalExpectation { name, passed })
+                .collect(),
+            trust_sites: record.trust_sites,
+            // `write_harness` is not here yet, so a run writes no package.
+            authored: Vec::new(),
+            tape_report: tape_report.map(|report| EvalTapeReport {
+                mode: report.mode.to_owned(),
+                entries: report.entries,
+                replayed: report.replayed,
+                diverged: report.diverged,
+                redacted: report.redacted,
+            }),
         })
+    }
+
+    /// The reply, status and error `turn` ended with; what is labelled secret is its digest.
+    fn ended(&self, turn: &HarnessTurn) -> (Option<String>, Option<String>, Option<String>) {
+        let shown = |text: &str, labels: imperium_engine::ratio::lang::Labels| {
+            if labels.is_empty() {
+                text.to_owned()
+            } else {
+                self.secrets().digest(text)
+            }
+        };
+        match &turn.reply {
+            Ok(reply) => (
+                Some(shown(&reply.text, reply.labels)),
+                Some(reply.status.clone()),
+                None,
+            ),
+            Err((kind, message)) => {
+                let message = shown(message, turn.labels);
+                (None, None, Some(format!("{kind}: {message}")))
+            }
+        }
     }
 
     /// What the session recorded, with the prompt's identity from its first request.
     pub(crate) fn result(&self, workspace_root: &str) -> EvalResult {
         // Before any other lock: it takes the progress lock itself, and may read the copy back.
         let sandbox = self.sandbox_result();
+        // And this one takes the secrets' lock.
+        let harness = self.harness_result();
         let record = record::lock(&self.record);
+        let secrets = self.secrets();
         let (prompt_hash, template) = match &record.first_root {
             Some(first) => {
-                let template = first
-                    .system_prompt
-                    .replace(workspace_root, WORKSPACE_PLACEHOLDER);
+                let template = |prompt: &str| prompt.replace(workspace_root, WORKSPACE_PLACEHOLDER);
+                let shown = secrets.request(first);
                 (
-                    Some(variant::prompt_hash(&template, &first.tools)),
-                    Some(template),
+                    // Of the prompt as it was sent, so equal prompts have equal hashes.
+                    Some(variant::prompt_hash(
+                        &template(&first.system_prompt),
+                        &first.tools,
+                    )),
+                    Some(template(&shown.system_prompt)),
                 )
             }
             None => (None, None),
@@ -635,9 +767,12 @@ impl EvalRun {
             variant_config_hash: variant::config_hash(&self.variant),
             prompt_hash,
             system_prompt_template: template,
-            first_request: record.first_root.clone(),
-            last_request: record.last_root.clone(),
-            last_reply: record.last_reply.clone(),
+            first_request: record.first_root.as_ref().map(|r| secrets.request(r)),
+            last_request: record.last_root.as_ref().map(|r| secrets.request(r)),
+            last_reply: record
+                .last_reply
+                .as_ref()
+                .map(|reply| secrets.reply(record.last_root.as_ref(), reply)),
             root: record.root,
             subagents: record.subagents,
             estimated_calls: record.estimated_calls,
@@ -657,7 +792,12 @@ impl EvalRun {
             plan: progress.plan.clone(),
             tool_loading: tool_loading(&record),
             sandbox: Some(sandbox),
-            harness: self.harness_result(),
+            harness,
+            subagent_harness: self
+                .subagent_harness
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         }
     }
 
@@ -693,9 +833,10 @@ impl EvalRun {
     }
 
     /// Makes the run's throwaway sandbox for a session over `workspace` (none: an empty copy),
-    /// and returns the tier its commands run under. `Ok(None)`: no sandbox (none asked, or no
-    /// backend), so the session's commands stay refused. An error refuses the run. A prompt
-    /// preview runs no command and makes none.
+    /// and returns the tier its commands run under (one that refuses them all where there is no
+    /// backend). `Ok(None)`: the run asked for no sandbox, so the session's commands stay refused
+    /// and the caller's folders are read-only to it.
+    /// An error refuses the run. A prompt preview runs no command and makes none.
     pub(crate) fn make_sandbox(
         &self,
         workspace: Option<&std::path::Path>,
@@ -965,6 +1106,9 @@ pub(crate) fn watch(session: &Arc<Session>, run: Arc<EvalRun>) {
     });
 }
 
+/// What the agent of an evaluation run is told with each denial.
+const NOBODY_APPROVES: &str = "nobody approves requests in an evaluation run";
+
 async fn answer(session: &Arc<Session>, run: &Arc<EvalRun>, event: AgentEvent) {
     // The root's turn is over: its commands stop and the copy is read back before the end is
     // recorded, so a client that sees the end also sees the changes.
@@ -980,7 +1124,9 @@ async fn answer(session: &Arc<Session>, run: &Arc<EvalRun>, event: AgentEvent) {
             summary,
             ..
         } => {
-            let _ = session.respond(request_id, PermissionDecision::Deny);
+            // With a comment, since a bare No would end the run's turn: the agent goes on.
+            let denied = PermissionDecision::deny_with(NOBODY_APPROVES);
+            let _ = session.respond(request_id, denied);
             asks.permissions.push(EvalPermission {
                 agent: event.agent_id,
                 tool,
@@ -1025,6 +1171,10 @@ impl HarnessWatch for EvalRun {
             record.turn = Some(turn.clone());
         }
     }
+
+    fn labelled(&self, text: &str) {
+        self.secrets().note(text);
+    }
 }
 
 #[cfg(test)]
@@ -1045,6 +1195,8 @@ mod tests {
             sandbox_options: EvalSandboxOptions::default(),
             throwaway: Mutex::default(),
             harness: Mutex::default(),
+            subagent_harness: Mutex::default(),
+            secrets: Mutex::default(),
         }
     }
 
@@ -1073,6 +1225,7 @@ mod tests {
                 usage: TokenUsage::default(),
                 cost_usd: None,
                 steps: 2,
+                no_file_changed: false,
             },
         ));
         run.observe(&event(
@@ -1108,6 +1261,58 @@ mod tests {
         assert_eq!(data["exit_reason"], "sandbox_unavailable");
         assert_eq!(data["sandbox"]["available"], false);
         assert_eq!(data["sandbox"]["mode"], "require");
+    }
+
+    /// With secrets on: what a harness's request carried that is labelled leaves the daemon only
+    /// as its `k_redact` digest, in the first request, the last one and the reply.
+    #[test]
+    fn labelled_values_are_shown_in_the_result_by_their_digest() {
+        let run = run();
+        let key = [5; 32];
+        run.secrets().key = Some(key);
+        let sent = |text: &str| imperium_protocol::methods::EvalRequest {
+            system_prompt: "You are Imperium, a coding agent".into(),
+            messages: vec![serde_json::json!({"role": "user", "content": text})],
+            tools: Vec::new(),
+        };
+        {
+            let mut record = record::lock(&run.record);
+            record.first_root = Some(sent("the first secret"));
+            record.last_root = Some(sent("the last secret"));
+            record.last_reply =
+                Some(serde_json::json!({"role": "assistant", "content": "I read it"}));
+        }
+        HarnessWatch::labelled(&run, "the first secret");
+        HarnessWatch::labelled(&run, "the last secret");
+        let result = run.result("/w");
+        let digest = |text: &str| imperium_engine::ratio::redacted(&key, text);
+        let first = result.first_request.unwrap();
+        assert_eq!(first.messages[0]["content"], digest("the first secret"));
+        let last = result.last_request.unwrap();
+        assert_eq!(last.messages[0]["content"], digest("the last secret"));
+        assert_eq!(result.last_reply.unwrap()["content"], digest("I read it"));
+    }
+
+    #[test]
+    fn an_evaluation_is_held_to_the_default_permission_mode() {
+        for (asked, held, lowered) in [
+            (None, PermissionMode::Default, false),
+            (Some("plan"), PermissionMode::Plan, false),
+            (Some("ask"), PermissionMode::Ask, false),
+            (Some("default"), PermissionMode::Default, false),
+            (Some("accept_edits"), PermissionMode::Default, true),
+            (Some("full"), PermissionMode::Default, true),
+        ] {
+            let options: EvalOptions = serde_json::from_value(serde_json::json!({
+                "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
+                "permission_mode": asked,
+            }))
+            .unwrap();
+            let prepared = Prepared::new(&options, false).unwrap();
+            assert_eq!(prepared.permission_mode, held, "{asked:?}");
+            let warnings = record::lock(&prepared.run.record).warnings.clone();
+            assert_eq!(!warnings.is_empty(), lowered, "{asked:?}: {warnings:?}");
+        }
     }
 
     #[test]

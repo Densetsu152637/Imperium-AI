@@ -165,7 +165,8 @@ impl From<&Effective> for Settings {
 fn rank(unit: &Candidate) -> Option<u8> {
     Some(match unit.class {
         Class::Model => return None,
-        Class::Internal | Class::Browser => 0,
+        // The local search server starts again at the next search.
+        Class::Internal | Class::Browser | Class::Search => 0,
         Class::Command if unit.lingering && !unit.background => 1,
         Class::Command if unit.background => 2,
         Class::Mcp | Class::Hook => 2,
@@ -554,6 +555,7 @@ fn unit_name(class: Class, label: &str) -> String {
             .strip_prefix("MCP server ")
             .map(|rest| rest.split_once(": ").map_or(rest, |(name, _)| name)),
         Class::Browser => Some("browser"),
+        Class::Search => Some("local search"),
         // A model registered by file has a path for an id: keep the last part only.
         Class::Model => label.rsplit(['/', '\\']).next(),
         _ => None,
@@ -1016,7 +1018,12 @@ mod tests {
             ("system_pressure", "stopped")
         );
         assert!(!report.message.contains("SECRET"), "{}", report.message);
-        assert!(report.message.contains("tool2"), "{}", report.message);
+        // A browser is named by what it is, not by its command line.
+        assert!(
+            report.message.contains("stopped browser (browser)"),
+            "{}",
+            report.message
+        );
     }
 
     #[test]
@@ -1224,6 +1231,7 @@ mod tests {
             (Class::Mcp, "MCP server my notes: TOKEN=abc run", "my notes"),
             (Class::Mcp, "MCP server a\u{7}b: run", "ab"),
             (Class::Browser, "the browser", "browser"),
+            (Class::Search, "local search", "local search"),
             (Class::Model, "org/model-GGUF", "model-GGUF"),
             (
                 Class::Model,

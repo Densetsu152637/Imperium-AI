@@ -15,7 +15,7 @@ reviews, are in [22, UI design principles](22-ui-design-principles.md).
   moves panels between columns and adds or removes columns.
 - Session panel: the title and status at the top, conversation with assistant replies rendered
   as Markdown (GitHub-flavoured, raw HTML disabled; an option shows the raw text), inline
-  permission prompts (allow, always this session, always allow by a rule, deny; see
+  permission prompts (allow, always, deny, deny with a comment; see
   [permissions](#permissions-implemented)), a floating composer, and under it a
   footer with the model selector and the context meter
   ([session footer](#environments-and-sessions-implemented)).
@@ -184,6 +184,10 @@ shows a cross when any failed, otherwise a check. Opening it lists the calls as 
 each still opening on its own. A lone call stays its own row. A subagent's log folds its calls the same way, and a session search hit on a folded call lands on its group's
 line (`packages/client/src/sessions/toolCalls.ts`, `packages/ui/src/components/ToolGroup.tsx`).
 
+**Program card.** A `run_script` call is one card: the program, a row for each call it makes (added as
+they start), what it printed and a line of counts. It is open while the program runs and closed after,
+until clicked. A resumed session draws the same card.
+
 ### Free scroll while streaming (implemented)
 
 The session transcript and a subagent's log follow the newest output as the agent writes, while
@@ -193,7 +197,7 @@ on new text, tool groups opening or closing, and Markdown re-rendering leave the
 alone (the browser's scroll anchoring keeps what is on screen still). A quiet **Jump to latest**
 pill with a down arrow floats over the bottom of the transcript while it is not at the end; it
 shows how many items arrived since following stopped, or a dot when only streamed text did.
-Choosing it, scrolling back to within 32 px of the bottom, sending a message, or opening another
+Choosing it, scrolling back down to within 32 px of the bottom, sending a message, or opening another
 session or subagent follows again. A session search hit stops following so the hit stays in view.
 The rules are pure functions in `packages/client/src/sessions/follow.ts` (tested in `packages/client/test/follow.test.ts`);
 `sessions/useFollowScroll.ts` wires them to the transcript for both views, and
@@ -461,6 +465,12 @@ is read again when the connection returns.
     share such as `\\wsl.localhost\...`) is refused by the Files panel and the preview, because
     Windows would read the name as another one; names made only of dots and spaces are refused
     everywhere.
+- **Presenting a Markdown file.** *Present* (or F5) in the Files panel shows the open Markdown file as
+  slides over the whole window. Slides are split at top-level `---`, `***` or `___`; a file with none is
+  split before each level 1 and 2 heading. Front matter and empty slides are left out. Right, Down, Page
+  Down, Space and Enter go forward; Left, Up, Page Up and Backspace go back; Home and End jump to the
+  ends; a number then Enter jumps to that slide; F toggles full screen in the desktop app; Esc returns
+  to the source at the slide's line. Links and images follow the preview's rules.
 - The panel is built in: mods cannot wrap or replace it, and it takes no modules.
 
 ## Shell
@@ -608,7 +618,20 @@ has no code that names `plugins.approve` or `plugins.approval_challenge` (a test
   `imperium-ipc`'s Windows module that already allows it), so a DLL planted in the current directory or on
   `PATH` is not loaded by name. A failure is printed and the app carries on.
 
-### Terminal relay (implemented, panel not built)
+### Terminal panel (implemented)
+
+**Terminal** (closed by default; Settings → Panels, the command palette, or Ctrl+Backquote). The open
+session's shells, one tab each, with *New terminal*, *Close terminal* and, for an exited shell, its
+exit code and *Restart*. Shells belong to Imperium Core: a reload re-attaches and replays their
+output, and they end about 10 seconds after the app closes unless Imperium Core is kept running.
+While a terminal has the keyboard every key goes to the shell except copy and paste (Ctrl+Shift+C and
+V; Cmd+C and V on macOS) and *Leave terminal* (F6, rebindable). Shell output cannot write the
+clipboard or show images, and no window report is typed back. Links open only after a confirmation
+that shows the whole address: `http`, `https`, or a `file:` inside the session's folders (opened in
+the Files panel). A paste is stripped of escape characters, and several lines into a shell without
+bracketed paste are confirmed first. Nothing from a terminal is written to the app's storage.
+
+### Terminal relay (implemented)
 
 The webview never holds a terminal connection. The daemon answers `terminal.*` only to the
 installed desktop app on its local socket, and the webview's own connection is the loopback
@@ -690,10 +713,9 @@ layout of panels, and every panel — including the built-in ones — is customi
 └────────────────────┴──────────────────────────────────────────────────────┘
 ```
 
-- **Environments panel** (top left): environments and their folders; planned: their location
-  (local, container, SSH host), project-agent status, and schedules.
-- **Sessions panel** (bottom left): sessions in the selected environment, one line each:
-  status dot, title, and time since activity, with the rest on hover.
+- **Projects panel** (left): one panel lists each environment as a collapsible project with its
+  sessions under it, one line each: status dot, title, and time since activity, with the rest on
+  hover. Sessions with no environment are under Unsorted.
 - **Main session panel** (middle, full height): the selected session, or the
   [new-session composer](#environments-and-sessions-implemented) when none is open. It is built
   from sections — title bar, conversation and plan, composer and its footer (model, cost,
@@ -1244,8 +1266,7 @@ a render test in `packages/ui/test/components.test.ts`.
   Approvals panel and the phone: who asks, what (the exact command or text in a code well), its
   scope, *Details*, then *Allow* and *Deny*, with the "always" choices one step away under
   *Always…*, each with its effect in words. An answered card names the decision (*Allowed once*,
-  *Always allowed*, *Denied*). The Approvals panel uses it today; the transcript's permission
-  prompt adopts it with the session column's restyle (UIX/4).
+  *Always allowed*, *Denied*). The Approvals panel and the transcript's permission prompt use it.
 - **Table** (`.table`, with a compact variant) and **Card** (`.card`, `.card.interactive`) are CSS
   classes. **Badge** has the tones neutral, accent, ok, warn and danger; **EmptyState**,
   **LoadingState** (a spinner shown after 300 ms, so fast loads do not flash) and **Notice**
@@ -1365,9 +1386,8 @@ click away, never removed.
   toggles (shown while set), a queued message's *Edit* and *Remove* (*Steer* stays visible), an
   environment folder's remove. Connector rows keep their on/off switch and put *Test
   connection*, *Configure*, and *Remove* in a ⋯ menu.
-- **Decisions:** a permission request shows *Allow* and *Deny*; *Always this session* (for a
-  command, *Always this command, this session*: that exact command line only) and
-  *Always allow <rule>* are in its ⋯ menu. A paused subagent's view shows *Resume* with *Cancel*
+- **Decisions:** a permission request shows *Allow*, *Deny*, *Deny with a comment…* and *Always…*
+  ([permissions](#permissions-implemented)). A paused subagent's view shows *Resume* with *Cancel*
   in a ⋯ menu. The environment window's delete is in its Danger zone section, and
   Settings → Notifications plays its three sounds from one *Play* menu.
 - **Tokens:** control heights (`--control-h`, `--control-h-sm`), paddings, icon sizes (`--icon`,
@@ -1429,7 +1449,7 @@ Settings → Keyboard is a table of the shortcuts: the action, its binding drawn
 key, and **Change** and **Reset** after a 24 px gap, followed by the fixed shortcuts. **Change** waits for the next key
 combination; **Reset** returns one to its default. The rebindable ones are the command palette
 (Ctrl+K), Settings (Ctrl+,), stop or resume the session (Ctrl+.), the next and previous session
-(Ctrl+PageDown, Ctrl+PageUp; the open sessions in the order the Sessions panel lists them, wrapping,
+(Ctrl+PageDown, Ctrl+PageUp; the open sessions in the order the Projects panel lists them, wrapping,
 archived ones skipped), and showing or hiding the Environments (Ctrl+Shift+E), Sessions
 (Ctrl+Shift+S), Review (Ctrl+Shift+D), Models (Ctrl+Shift+M), Usage (Ctrl+Shift+U) and Files (Ctrl+Shift+F) panels (a
 hidden or detached panel is brought forward, a docked one closed); the session and panel
@@ -1821,11 +1841,14 @@ reach running sessions at their next tool call; paths reach sessions started aft
 descriptions as the session footer's picker, from one list (`src/settings/permissionModes.ts`):
 Plan only, Ask every time, Ask by rules (the default), Auto, Accept edits, Full access.
 
-A permission prompt in a session offers **Always allow** beside *Always this session* when the
-daemon suggests a rule (the event's `suggested_rule`: the command and its subcommand, such as
-`cargo test`; the file's folder, such as `/home/me/project/src/**`; or the whole tool for other
-tools). It adds that allow rule to the session's environment (`permissions.add_rule` with the
-session id; global for a session without one) and allows the request.
+A permission prompt in the transcript is the shared `ApprovalCard`: *Allow*, *Deny*, *Deny with a
+comment…* and *Always…*, which opens the lasting choices with the effect of each in words. The card
+shows only what the request offers. An answer that saves rules or switches the mode is marked answered
+once Imperium Core has taken it. On an older Imperium Core the card falls back to its one suggested
+rule and the session allowance. A session in no project (Unsorted) is not offered a rule.
+
+**Withdrawn approvals.** When the daemon takes a request back unanswered, the transcript card and the
+Approvals panel card lose their buttons and show the reason; the panel card can be dismissed.
 
 ## Notifications (implemented)
 
@@ -1942,7 +1965,8 @@ was applied, and what was refused. The new-session panel has an *Only this subfo
 read-only session is marked `[read-only]` in `imperium session list`
 ([14](14-projects-and-automation.md#narrowed-sessions-implemented)).
 
-The Environments panel lists the daemon's
+One Projects panel lists each environment as a collapsible project with its sessions under it;
+sessions with no environment are under Unsorted. It lists the daemon's
 [environments](14-projects-and-automation.md#environments-implemented), one row each: the
 environment's icon and name, a pin mark when pinned, and a *⋯* menu that takes the pin mark's place on
 hover or focus, with *Edit*,
@@ -2032,7 +2056,7 @@ servers and for plugins) and delete (with a confirmation: the agent's history is
 limited agent's row shows what it is limited to. Each action applies at once; the list follows
 `environments.changed`.
 
-**New session (implemented):** *New session* (the *+* in the Sessions panel's header; disabled while
+**New session (implemented):** *New session* (the *+* in the Projects panel's header; disabled while
 disconnected) opens the new-session composer in the middle panel, which is also what the middle
 panel shows whenever no session is open. It is a message box for the first message with the
 session's options under it, in the same footer row an open session uses: the *Environment*
@@ -2079,7 +2103,7 @@ Settings → Agents edits the two settings: *Ratio profiles* (`ratio.enabled`) a
 at once. Code: `src/sessions/profiles.ts`, `src/sessions/createWithProfile.ts`,
 `src/panels/ProfileSelect.tsx`, `src/settings/DefaultProfileRow.tsx`.
 
-The Sessions panel lists every session across environments, one line each as in Claude's
+The Projects panel lists every session under its environment, one line each as in Claude's
 app: a status dot (working pulses, needs attention is red, paused or waiting for a model is a
 ring, watching and merged are green), the title cut short with an ellipsis, and how long ago it
 was active (`5m`, `3h`, `2d`) on the right, which gives way to the *⋯* menu on hover. Everything
@@ -2326,14 +2350,15 @@ in a terminal, and `imperium pr automerge status|off SESSION` shows or turns off
 
 ### Exporting transcripts (implemented)
 
-A session's ⋯ menu in the Sessions panel has **Export as Markdown** and **Export as JSON**,
+A session's ⋯ menu in the Projects panel has **Export as Markdown** and **Export as JSON**,
 for running and archived sessions alike. The app asks the daemon for `session.export`, which
 builds the transcript from the session's journal, and saves it through the native save dialog
 (a download in a browser build). In the app the shell opens the save dialog itself and
 writes only the file picked there (`save_export`; the page cannot name a path, only a `.md` or
 `.json` file name to suggest, and transcripts over 64 MiB are refused). Exports are verbatim,
 so they can hold anything an agent read or ran, secrets included: when one looks like it
-holds a credential (a known key prefix, a private key, a JWT; git hashes do not count) the
+holds a credential the warning names the kinds of secret the matcher is sure of and counts the other
+strings that only look like one (git hashes do not count). The
 shell asks before opening the save dialog (in a browser build the page asks in its own
 ConfirmDialog, *Save anyway*), and the CLI prints a warning. No warning does not
 mean no secrets: read an export before sharing it. The transcript holds every message, each tool call with its arguments and result, the
@@ -2345,7 +2370,7 @@ composer). The CLI does the same with `imperium session export <id> [--format md
 
 ### Session search (implemented)
 
-A search box sits at the top of the Sessions panel (*Search sessions*, or *Search this
+A search box sits at the top of the Projects panel (*Search sessions*, or *Search this
 environment's sessions* in an environment's view). Typing searches what was said and done in
 every session, running and archived, with `session.search` (after a short pause in typing; Escape
 clears it); while a query is entered its results replace the list. Each result is one session:

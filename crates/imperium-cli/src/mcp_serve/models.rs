@@ -160,6 +160,7 @@ async fn list_local_models(hub: &Hub) -> Result<Value, String> {
                             "loaded",
                             "enabled",
                             "problem",
+                            "refusals_removed",
                             "kv_bytes",
                             "kv_context",
                             "kv_estimate",

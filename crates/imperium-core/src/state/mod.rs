@@ -68,6 +68,8 @@ mod merge;
 mod meta;
 mod model_awareness;
 mod models;
+mod move_reach;
+mod move_session;
 mod protect;
 mod release;
 mod services;
@@ -176,6 +178,10 @@ pub struct SessionOptions {
     /// Home's session folder, made by [`DaemonState::create_in_environment`].
     #[doc(hidden)]
     pub home_dir: Option<String>,
+    /// The session is in no environment and works in its own scratch folder, as one moved out of
+    /// Home does. Recorded, so each start uses the scratch folder where it is then.
+    #[doc(hidden)]
+    pub own_folder: bool,
     /// The persistent agent of the session's environment whose permission profile binds it: the
     /// agent's own session, and the sessions it starts (which keep the binding after a restart).
     /// The profile only narrows the session.
@@ -317,6 +323,8 @@ pub struct DaemonState {
     pending_briefs: Mutex<Vec<PendingBrief>>,
     /// Archived sessions, which no longer run, as lists show them, by session id.
     archived: Mutex<HashMap<String, SessionSummary>>,
+    /// The sessions being moved to another project ([`move_session`]).
+    moving: Mutex<HashSet<String>>,
     /// Archived sessions whose worktrees are queued for removal or being removed, and the one
     /// worker that does it.
     worktree_cleanups: Mutex<archive::Cleanups>,
@@ -453,6 +461,7 @@ impl DaemonState {
         );
         let initiative =
             crate::initiative::InitiativeBook::load(paths.data_dir().join("initiative.json"));
+        let approvals = Approvals::load(paths.data_dir());
         let cloud =
             crate::cloud::Cloud::new(imperium_config::CloudSecrets::new(Arc::clone(&secrets)));
         let state = Arc::new_cyclic(|me| DaemonState {
@@ -486,7 +495,7 @@ impl DaemonState {
             gh: OnceLock::new(),
             announcements: broadcast::channel(256).0,
             scheduler: OnceLock::new(),
-            approvals: Approvals::default(),
+            approvals,
             trust_presence: RwLock::new(None),
             project_agents: ProjectAgents::default(),
             initiative,
@@ -501,6 +510,7 @@ impl DaemonState {
             load_override: OnceLock::new(),
             pending_briefs: Mutex::new(Vec::new()),
             archived: Mutex::new(HashMap::new()),
+            moving: Mutex::new(HashSet::new()),
             worktree_cleanups: Mutex::new(archive::Cleanups::default()),
             lifetime: crate::lifetime::Lifetime::new(),
             shutdown: tokio::sync::Notify::new(),

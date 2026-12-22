@@ -21,12 +21,13 @@ use imperium_config::Paths;
 use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
-    EVAL_HARNESS_PROTOCOL, EVAL_PLUGIN_DIRS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL,
-    EVAL_WORKFLOW_PACK_PROTOCOL, EvalModel, EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply,
-    EvalResult, EvalSandboxEnv, EvalSandboxMode, EvalSandboxOptions, EvalTapeMode, EvalVariant,
-    SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams, SessionEvalCreate,
-    SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams, SessionPromptPreview,
-    SessionSend, SessionSendParams,
+    EVAL_COMPLETE_PROTOCOL, EVAL_HARNESS_PROTOCOL, EVAL_PLUGIN_DIRS_PROTOCOL,
+    EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL, EVAL_WORKFLOW_PACK_PROTOCOL, EvalModel,
+    EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxEnv,
+    EvalSandboxMode, EvalSandboxOptions, EvalTapeMode, EvalVariant, SANDBOX_UNAVAILABLE,
+    SessionDelete, SessionDeleteParams, SessionEvalCreate, SessionEvalCreateParams,
+    SessionEvalResult, SessionEvalResultParams, SessionPromptPreview, SessionSend,
+    SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -89,6 +90,22 @@ pub const FLAGS: &[(&str, &str)] = &[
         "parallel_reads",
         "0 to 8: most read-only calls of one step run at once, results in call order (default 0)",
     ),
+    (
+        "ratio.steps",
+        "interpreter steps of one Ratio harness turn, no more than ratio.limits.steps",
+    ),
+    (
+        "ratio.heap_mb",
+        "heap of one Ratio harness turn in MiB, no more than ratio.limits.heap_mb",
+    ),
+    (
+        "ratio.call_depth",
+        "nested calls of a Ratio harness, no more than ratio.limits.call_depth",
+    ),
+    (
+        "ratio.trust",
+        "allow, ask or deny: a package's trust sites in this run; allow relaxes ask for your own packages only (default ratio.trust)",
+    ),
 ];
 
 /// `--sandbox`: whether the run needs the throwaway sandbox its commands run in.
@@ -99,7 +116,8 @@ pub enum SandboxMode {
     Auto,
     // Without a throwaway sandbox the run is refused before any model call (exit code 4).
     Require,
-    // No sandbox is made, and every command is refused (a plan-only run).
+    // No sandbox is made, every command is refused and the workspace is read-only (a plan-only
+    // run).
     None,
 }
 
@@ -116,8 +134,24 @@ impl From<SandboxMode> for EvalSandboxMode {
 /// `--ratio-tape-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TapeModeArg {
+    // Plain comments, as for `SandboxMode`: the flag's own help describes the values.
     Record,
     Replay,
+    // A replay that makes an effect live where its request differs from the tape's.
+    Lenient,
+    // A recording that also holds a digest of every output-only effect.
+    Full,
+}
+
+impl From<TapeModeArg> for EvalTapeMode {
+    fn from(mode: TapeModeArg) -> Self {
+        match mode {
+            TapeModeArg::Record => EvalTapeMode::Record,
+            TapeModeArg::Replay => EvalTapeMode::Replay,
+            TapeModeArg::Lenient => EvalTapeMode::Lenient,
+            TapeModeArg::Full => EvalTapeMode::Full,
+        }
+    }
 }
 
 /// The first line of a tape file: what it holds and the digest of the tape after it, so a file
@@ -243,7 +277,9 @@ pub struct RunArgs {
     pub prompt_overlay: Option<PathBuf>,
     /// A loop flag, `key=value`; repeatable. The flags are listed in docs/03-agent-engine.md:
     /// max_steps, effort, auto_compact, auto_compact_at, knowledge, attended, harness, tool_loading,
-    /// clear_stale_results, result_spill, parallel_reads.
+    /// clear_stale_results, result_spill, parallel_reads. For a Ratio harness, `ratio.steps`,
+    /// `ratio.heap_mb` and `ratio.call_depth` lower a limit of your `ratio.limits` (never raise
+    /// it), and `ratio.trust` sets what its trust sites do.
     #[arg(long = "flag", value_name = "KEY=VALUE")]
     pub flags: Vec<String>,
     /// Answer subagents from this recordings file instead of running them (no model calls for
@@ -275,7 +311,18 @@ pub struct RunArgs {
     /// tape whose contents changed since it was written is refused.
     #[arg(long, value_name = "FILE", requires = "harness")]
     pub ratio_tape: Option<PathBuf>,
-    /// What `--ratio-tape` does: record the turn, or replay it.
+    /// The harness every subagent of the run starts with, given as for `--harness` (`native` for
+    /// the native loop). A harness that `spawn_agent` or an agent file names still wins.
+    #[arg(long, value_name = "PROFILE|PACKAGE|FILE")]
+    pub subagent_harness: Option<String>,
+    /// Use `--subagent-harness` for every subagent, whatever harness is named for it.
+    #[arg(long, requires = "subagent_harness")]
+    pub force_subagent_harness: bool,
+    /// What `--ratio-tape` does: `record` the turn, or `replay` it. `full` records a digest of
+    /// every output too, which a replay checks. `lenient` replays, but makes an effect live when
+    /// its request differs from the tape's, and lists its key in the result's
+    /// `ratio.tape.diverged`. With `--subagent-replay`, a replay takes the subagents' reports
+    /// from those recordings before the tape.
     #[arg(long, value_enum, default_value_t = TapeModeArg::Record, requires = "ratio_tape")]
     pub ratio_tape_mode: TapeModeArg,
     /// Stop before the next model call once this much has been spent, in US dollars. Needs
@@ -293,17 +340,17 @@ pub struct RunArgs {
     #[arg(long, value_name = "USD")]
     pub price_out: Option<f64>,
     /// How the agent's tool calls are checked, on top of the user's permission rules and the
-    /// isolation tier. A call that would ask is always denied: nobody answers. `full` runs
-    /// everything the rules and the safety floor do not stop, except commands: a headless run
-    /// never starts a process on this machine (see `--sandbox`).
+    /// isolation tier. A call that would ask is always denied: nobody answers. `default` is the
+    /// most a run gets: `accept_edits` and `full` are lowered to it with a warning.
     #[arg(long, default_value_t = PermissionMode::Default)]
     pub permission_mode: PermissionMode,
     /// Where the agent's commands run. A headless run never runs a command on this machine, in
     /// any permission mode: `auto` runs them in a throwaway sandbox when there is one and
     /// refuses them otherwise; `require` refuses the run before any model call when there is
-    /// none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every
-    /// command. The sandbox works on a copy of `--workspace` (secret files left out) that is
-    /// deleted when the run ends; bubblewrap on Linux is the only backend so far.
+    /// none (exit code 4, `sandbox_unavailable`); `none` makes no copy, refuses every command
+    /// and leaves the folder read-only. The run works in a copy of `--workspace` (secret files
+    /// left out) that is deleted when the run ends; bubblewrap on Linux is the only backend for
+    /// commands so far.
     #[arg(long, value_enum, default_value_t = SandboxMode::Auto)]
     pub sandbox: SandboxMode,
     /// After the run, write the sandbox copy's changes back onto `--workspace` (never `.git/`,
@@ -360,11 +407,14 @@ pub struct Outcome {
 /// Runs the command in the daemon `client` is connected to: one task, or the prompt printout.
 pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> {
     let printing = args.print_prompt;
-    if args.permission_mode == PermissionMode::Full {
+    if matches!(
+        args.permission_mode,
+        PermissionMode::Full | PermissionMode::AcceptEdits
+    ) {
         eprintln!(
-            "warning: --permission-mode full runs everything your permission rules and the \
-             safety floor do not stop, except commands, which a headless run never starts on \
-             this machine"
+            "warning: --permission-mode {} is lowered to default: a headless run never allows \
+             more, and a call that would ask is denied",
+            args.permission_mode
         );
     }
     let setup = Setup::new(&args)?;
@@ -471,6 +521,21 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
             EVAL_TAPE_PROTOCOL.minor
         );
     }
+    // One older than the complete harness options drops the subagents' harness unread, and knows
+    // neither the later tape modes nor the `ratio.*` flags.
+    if needs_complete_harnesses(&setup.options)
+        && !imperium_protocol::methods::completes_eval_harnesses(protocol)
+    {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and does not know \
+             --subagent-harness, --ratio-tape-mode lenient or full, or --flag ratio.*: restart or \
+             upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            EVAL_COMPLETE_PROTOCOL.major,
+            EVAL_COMPLETE_PROTOCOL.minor
+        );
+    }
     // A daemon older than `plugin_dirs` drops them unread, and the task's `/<skill>` would reach
     // the model as plain text.
     if !setup.options.plugin_dirs.is_empty()
@@ -571,7 +636,9 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         );
     }
     // A recorded tape goes to its file, with its header.
-    if let (Some(path), TapeModeArg::Record) = (&args.ratio_tape, args.ratio_tape_mode) {
+    if let Some(path) = &args.ratio_tape
+        && EvalTapeMode::from(args.ratio_tape_mode).records()
+    {
         match result
             .harness
             .as_ref()
@@ -600,7 +667,15 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
                     "source": h.source,
                     "status": h.status,
                 }),
-                json!({ "metrics": h.metrics, "labels": h.labels }),
+                json!({
+                    "metrics": h.metrics,
+                    "scores": h.scores,
+                    "labels": h.labels,
+                    "expectations": h.expectations,
+                    "trust_sites": h.trust_sites,
+                    "authored": h.authored,
+                    "tape": h.tape_report,
+                }),
                 h.reply.as_ref().map_or(Value::Null, |reply| json!(reply)),
             )
         }
@@ -625,6 +700,7 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         "transcript": transcript(&result),
         "final_reply": final_reply,
         "harness": harness,
+        "subagent_harness": subagent_harness_json(&result),
         "ratio": ratio,
         "plan": result
             .plan
@@ -655,6 +731,32 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     });
     let code = if exit_reason == "completed" { 0 } else { 3 };
     Ok(Outcome { json, code })
+}
+
+/// Whether the run asks for something only a daemon with the complete harness evaluation options
+/// understands.
+fn needs_complete_harnesses(options: &EvalOptions) -> bool {
+    let later_mode = options
+        .ratio_tape
+        .as_ref()
+        .is_some_and(|tape| matches!(tape.mode, EvalTapeMode::Lenient | EvalTapeMode::Full));
+    later_mode
+        || options.subagent_harness.is_some()
+        || options
+            .variant
+            .flags
+            .keys()
+            .any(|key| key.starts_with("ratio."))
+}
+
+/// The harness the run chose for its subagents, `null` when it chose none.
+fn subagent_harness_json(result: &EvalResult) -> Value {
+    let Some(chosen) = &result.subagent_harness else {
+        return Value::Null;
+    };
+    let mut shown = json!(chosen.harness);
+    shown["forced"] = json!(chosen.forced);
+    shown
 }
 
 /// Why `--sandbox-*` options are refused on a daemon speaking `protocol`.
@@ -1161,17 +1263,19 @@ impl Setup {
                 harness: run_harness(args.mode, args.harness.as_deref())?,
                 mode: args.mode,
                 model_aliases: model_aliases(&args.model_aliases)?,
-                ratio_tape: match (&args.ratio_tape, args.ratio_tape_mode) {
-                    (None, _) => None,
-                    (Some(_), TapeModeArg::Record) => Some(EvalRatioTape {
-                        mode: EvalTapeMode::Record,
-                        tape: None,
-                    }),
-                    (Some(path), TapeModeArg::Replay) => Some(EvalRatioTape {
-                        mode: EvalTapeMode::Replay,
-                        tape: Some(read_tape(path)?),
-                    }),
+                ratio_tape: match &args.ratio_tape {
+                    None => None,
+                    Some(path) => {
+                        let mode = EvalTapeMode::from(args.ratio_tape_mode);
+                        let tape = (!mode.records()).then(|| read_tape(path)).transpose()?;
+                        Some(EvalRatioTape { mode, tape })
+                    }
                 },
+                subagent_harness: harness_spec(
+                    "--subagent-harness",
+                    args.subagent_harness.as_deref(),
+                )?,
+                force_subagent_harness: args.force_subagent_harness,
                 plugin_dirs: plugin_dirs(&args.plugin_dirs)?,
                 workflow_pack_dir: args
                     .workflow_pack_dir
@@ -1219,18 +1323,18 @@ fn run_harness(
         (Some(SessionMode::Chat), Some(_)) => {
             bail!("--mode chat runs the native loop: drop --harness, or use --mode code")
         }
-        _ => harness_spec(spec),
+        _ => harness_spec("--harness", spec),
     }
 }
 
-/// `--harness`: a package name as given, or a `.ratio` file as an absolute path (the daemon
-/// reads it, from its own working folder).
-fn harness_spec(spec: Option<&str>) -> anyhow::Result<Option<String>> {
+/// `--harness` or `--subagent-harness` (`flag`): a package name as given, or a `.ratio` file as an
+/// absolute path (the daemon reads it, from its own working folder).
+fn harness_spec(flag: &str, spec: Option<&str>) -> anyhow::Result<Option<String>> {
     let Some(spec) = spec.map(str::trim) else {
         return Ok(None);
     };
     if spec.is_empty() {
-        bail!("--harness is empty");
+        bail!("{flag} is empty");
     }
     if spec.ends_with(".ratio") {
         let path = std::path::absolute(spec).with_context(|| format!("the harness file {spec}"))?;
@@ -1469,6 +1573,24 @@ mod tests {
         ];
         argv.extend_from_slice(extra);
         <Cli as clap::Parser>::try_parse_from(argv).unwrap().run
+    }
+
+    #[test]
+    fn the_later_harness_options_ask_for_a_daemon_that_knows_them() {
+        let asks = |extra: &[&str]| {
+            let setup = Setup::new(&parsed(extra)).unwrap();
+            needs_complete_harnesses(&setup.options)
+        };
+        assert!(!asks(&[]));
+        assert!(!asks(&["--harness", "consul", "--flag", "max_steps=3"]));
+        assert!(asks(&["--subagent-harness", "native"]));
+        assert!(asks(&["--harness", "consul", "--flag", "ratio.steps=1000"]));
+        let tape = |mode| {
+            let on = ["--harness", "consul", "--ratio-tape", "t.jsonl"];
+            asks(&[&on[..], &["--ratio-tape-mode", mode][..]].concat())
+        };
+        assert!(!tape("record"));
+        assert!(tape("full"));
     }
 
     #[test]
