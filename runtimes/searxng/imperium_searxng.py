@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MIT-No-AI
 """Imperium's launcher for the managed, loopback-only SearXNG instance.
 
 Run by its absolute path, under the venv's Python in isolated mode:
