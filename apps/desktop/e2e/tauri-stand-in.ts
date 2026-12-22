@@ -92,7 +92,9 @@ export function installTauri(options: StandIn): void {
       default:
         if (command.startsWith("terminal_")) {
           const send = w.__fakeTerminal as (command: string, args: unknown) => Promise<unknown>;
-          return send(command, args);
+          // As Tauri sends them: a `Channel` writes itself as `__CHANNEL__:<id>` (its `toJSON`), which
+          // Playwright's own way of passing arguments does not ask for.
+          return send(command, JSON.parse(JSON.stringify(args)));
         }
         // A command a test answers itself (`native.on` in fixtures.ts): a picked folder, a deleted session.
         {
@@ -130,6 +132,7 @@ export function installTauri(options: StandIn): void {
   // The test pushes a message to a `Channel` the app passed (its argument arrives as `__CHANNEL__:<id>`).
   w.__deliver = (channel: string, message: unknown): void => {
     const id = Number(channel.replace("__CHANNEL__:", ""));
+    if (!callbacks.has(id)) throw new Error(`no channel ${channel}`);
     const index = channelIndex.get(id) ?? 0;
     channelIndex.set(id, index + 1);
     call(id, { message, index });

@@ -523,6 +523,10 @@ async fn attempt(
         }
     };
     let mut on_raw = |text: &str| on_text(text);
+    // The last look before the request goes out, at the first one and at every resend.
+    if req.entry.calls.over() {
+        return Ended::Cancelled;
+    }
     let client = Arc::clone(&ticket.client);
     let mut work = match &req.raw {
         Some(prompt) => client.stream_raw(
@@ -619,7 +623,7 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
                 let used = charged.charge_attempt(&ended);
                 // The call was taken back meanwhile (the user's No, a stop): nothing more is
                 // asked of the model.
-                if cx.cancel.is_cancelled() {
+                if cx.cancel.is_cancelled() || req.entry.calls.over() {
                     break StreamItem::End(StreamEnd {
                         usage: used,
                         finish: Finish::Cancelled,

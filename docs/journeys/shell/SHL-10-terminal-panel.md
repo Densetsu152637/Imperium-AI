@@ -31,3 +31,4 @@ Variants and failures
 What changed
 
 - Terminal panes stage 5: journey created; not yet walked.
+- 2026-12-23 train 0.2.546: `apps/desktop/e2e/terminal.spec.ts` now covers steps on typing, Backspace, one-line and several-line pastes and a prompt with wide characters that wraps, in Chromium and WebKit with a fake shell. Not walked in the app with a real shell.

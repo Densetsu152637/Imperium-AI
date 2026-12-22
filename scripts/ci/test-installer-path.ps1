@@ -1,24 +1,39 @@
 # Tests that a Windows installer puts `imperium` on the PATH once and that uninstall takes off only
 # that entry: test-installer-path.ps1 -Installer <path to -setup.exe or .msi>
 # The -setup.exe changes the user PATH, the .msi the machine PATH. This installs and uninstalls
-# Imperium and rewrites that PATH (restored at the end): run it, elevated for the .msi, on a throwaway
-# CI runner only.
+# Imperium and rewrites that PATH, which it puts back after each variant; the other PATH must not
+# change. Run it, elevated for the .msi, on a throwaway CI runner only.
 param([Parameter(Mandatory = $true)][string]$Installer)
 
 $ErrorActionPreference = 'Stop'
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
 $isMsi = [IO.Path]::GetExtension($Installer) -eq '.msi'
-$environment = if ($isMsi) {
-    [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-        'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
-}
-else { [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
+$machineEnvironment = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $isMsi)
+$userEnvironment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+# The PATH this installer changes, and the one it must leave alone.
+$environment, $otherEnvironment = if ($isMsi) { $machineEnvironment, $userEnvironment }
+else { $userEnvironment, $machineEnvironment }
 
-function Read-RawPath {
-    if ($environment.GetValueNames() -notcontains 'Path') { return @{ Kind = 'none'; Value = '' } }
+# TEMP may be a short name (C:\Users\RUNNER~1\...), while `where` answers with the long one.
+Add-Type -Namespace Imperium -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern uint GetLongPathNameW(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+function Get-LongPath($path) {
+    $long = [Text.StringBuilder]::new(32768)
+    if ([Imperium.Native]::GetLongPathNameW($path, $long, $long.Capacity) -eq 0) {
+        throw "no long name for '$path': error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    $long.ToString()
+}
+$temp = Get-LongPath $env:TEMP
+
+function Read-RawPath($key = $environment) {
+    if ($key.GetValueNames() -notcontains 'Path') { return @{ Kind = 'none'; Value = '' } }
     @{
-        Kind  = "$($environment.GetValueKind('Path'))"
-        Value = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        Kind  = "$($key.GetValueKind('Path'))"
+        Value = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
     }
 }
 
@@ -55,7 +70,9 @@ function Test-NewShell($dir) {
             [Environment]::GetEnvironmentVariable('Path', 'User')
         $env:IMPERIUM_HOME = Join-Path $env:TEMP "imperium-path-home-$PID"
         $found = @(cmd /d /c 'where imperium')
-        if ($found[0] -ne (Join-Path $dir 'imperium.exe')) { throw "a new shell resolves '$($found[0])'" }
+        if ($found[0] -ne (Join-Path $dir 'imperium.exe')) {
+            throw "a new shell resolves '$($found[0])', not the imperium.exe in '$dir'"
+        }
         cmd /d /c 'imperium --version'
         if ($LASTEXITCODE -ne 0) { throw 'imperium --version failed' }
 
@@ -86,20 +103,22 @@ function Test-SetupExe($base) {
     foreach ($case in $cases) {
         $kind = $case.Kind
         $before = $base + $case.Tail
-        $dir = Join-Path $env:TEMP "imperium-path-test-$PID-$kind"
+        $dir = Join-Path $temp "imperium-path-test-$PID-$kind"
         Write-RawPath @{ Kind = $kind; Value = $before }
+        try {
+            foreach ($round in 1..3) { Install-Imperium $dir }
+            $added = if ($case.Tail) { "$before$dir;" } else { "$before;$dir" }
+            Assert-RawPath $kind $added 'after three installs'
+            Test-NewShell $dir
 
-        foreach ($round in 1..3) { Install-Imperium $dir }
-        $added = if ($case.Tail) { "$before$dir;" } else { "$before;$dir" }
-        Assert-RawPath $kind $added 'after three installs'
-        Test-NewShell $dir
-
-        Uninstall-Imperium $dir
-        Assert-RawPath $kind $before 'after uninstall'
+            Uninstall-Imperium $dir
+            Assert-RawPath $kind $before 'after uninstall'
+        }
+        finally { Write-RawPath $original }
     }
 
     # An entry the user added for the same folder is neither doubled nor removed.
-    $dir = Join-Path $env:TEMP "imperium-path-test-$PID-own"
+    $dir = Join-Path $temp "imperium-path-test-$PID-own"
     $own = "$base;$dir"
     Write-RawPath @{ Kind = 'ExpandString'; Value = $own }
     Install-Imperium $dir
@@ -185,6 +204,7 @@ function Test-Msi($base) {
 }
 
 $original = Read-RawPath
+$other = Read-RawPath $otherEnvironment
 try {
     $base = 'C:\imperium-path-seed;%USERPROFILE%\imperium-path-seed'
     if ($original.Value) { $base = $original.Value.TrimEnd(';') + ';' + $base }
@@ -192,6 +212,11 @@ try {
     $base += ';C:\imperium-path-long\' + ('x' * 1500)
 
     if ($isMsi) { Test-Msi $base } else { Test-SetupExe $base }
+
+    $now = Read-RawPath $otherEnvironment
+    if ($now.Kind -ne $other.Kind -or $now.Value -cne $other.Value) {
+        throw "the other PATH changed: it was $($other.Kind) '$($other.Value)', now $($now.Kind) '$($now.Value)'"
+    }
 }
 finally {
     Write-RawPath $original

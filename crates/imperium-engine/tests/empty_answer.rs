@@ -520,9 +520,9 @@ impl BudgetGate for StopsWhileAsked {
         if !sent(&self.seen).is_empty()
             && let Some(session) = self.session.get()
         {
+            // The request that would follow has to see the stop where it is recorded: nothing
+            // here waits for it to reach the running call.
             session.stop();
-            // Time for the stop to reach the running call, as a user's No has.
-            std::thread::sleep(Duration::from_millis(500));
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -550,12 +550,24 @@ async fn a_stop_before_the_second_request_starts_no_model_request() {
     let session = Arc::new(start_with(&url, dir.path(), true, false, limits));
     held.set(Arc::clone(&session)).unwrap();
 
+    let mut events = session.subscribe();
     session.send("go".into()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "the budget is asked");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The turn's end is told after its last request, so none can follow it.
+    let failed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await.expect("the session's events").event {
+                SessionEvent::TurnFailed { message } => break message,
+                SessionEvent::TurnCompleted { .. } => panic!("the stopped turn went on"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the stopped turn ends");
+    assert!(failed.starts_with("Cancelled"), "{failed}");
+    assert!(
+        stopped.load(std::sync::atomic::Ordering::SeqCst),
+        "the budget was asked"
+    );
     assert_eq!(sent(&requests).len(), 1);
 }

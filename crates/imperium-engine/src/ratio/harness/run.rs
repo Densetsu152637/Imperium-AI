@@ -117,6 +117,7 @@ fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMa
                 Arc::clone(&side.emit),
             )
             .with_holders(turn)
+            .until(Arc::clone(&side.turn_over))
     };
     let mut models = vec![entry(ROOT_MODEL, &side.model, card)];
     let mut aliases = BTreeMap::new();

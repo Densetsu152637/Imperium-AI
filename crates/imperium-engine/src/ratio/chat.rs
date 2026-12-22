@@ -302,7 +302,7 @@ impl ChatCall {
 
     /// An error once the call was cancelled: nothing more is sent for it.
     fn still_wanted(&self) -> Result<(), HostError> {
-        if self.cx.cancel.is_cancelled() {
+        if self.cx.cancel.is_cancelled() || self.entry.calls.over() {
             return Err(self.cancelled());
         }
         Ok(())

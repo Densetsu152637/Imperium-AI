@@ -24,7 +24,9 @@ test.use({
         { id: "left", panels: ["projects", "sessions"] },
         { id: "main", panels: ["session", "terminal"] },
       ],
-      hidden: ["files"],
+      // The app puts every panel a layout does not name into the middle: left there, they squeeze the
+      // terminal out of view, where the emulator does not draw.
+      hidden: ["agents", "review", "models", "telemetry", "resources", "usage", "worktrees", "preview", "browser", "files"],
       introduced: ["files", "terminal"],
     },
   },
@@ -115,7 +117,10 @@ test("Terminal: echo, replay after a reload, nothing kept, escape sequences held
     // The emulator draws cells, which have no role: the first drawn row holds the link.
     const row = await screen.locator(".xterm-rows > div").first().boundingBox();
     await page.mouse.move(0, 0);
-    await page.mouse.move(row!.x + 30, row!.y + row!.height / 2);
+    // Along the line, as a hand moves it: the emulator looks for a link when the pointer reaches
+    // another cell, not when it appears again on the one it left.
+    await page.mouse.move(row!.x + 90, row!.y + row!.height / 2);
+    await page.mouse.move(row!.x + 30, row!.y + row!.height / 2, { steps: 6 });
     await expect(terminal.getByText(ADDRESS)).toBeVisible();
     await page.mouse.down();
     await page.mouse.up();
@@ -143,4 +148,60 @@ test("Terminal: echo, replay after a reload, nothing kept, escape sequences held
   await reduceTransparency(page);
   await expectReducedTransparency(page);
   await expectAccessible(page, "terminal");
+});
+
+test("Terminal: typing, correcting and pasting at a prompt wider than the terminal", async ({ page, terminals }) => {
+  await openApp(page);
+  const folder = `~/${"deep/".repeat(30)}`;
+  terminals.prompt = `開発者@ホスト 🚀 ${folder} $ `;
+  await panel(page, "Terminal").getByRole("button", { name: "New terminal" }).click();
+  const rows = screenOf(page).locator(".xterm-rows");
+  await expect(rows).toContainText("開発者@ホスト");
+  // A new terminal has the keyboard without a click.
+  await expect(input(page)).toBeFocused();
+
+  await page.keyboard.type("echo hellp");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.type("o");
+  await expect(rows).toContainText("$ echo hello");
+  expect(terminals.inputs.join("")).toBe("echo hellp\u007fo");
+
+  // The wide characters and the emoji take two cells each, and the prompt wraps: the cursor is where
+  // a shell that counts so expects it.
+  const listed = (await terminals.handle("terminal_list", { sessionId: "s1" })) as { terminals: { cols: number }[] };
+  const cells = 6 + 1 + 6 + 1 + 2 + 1 + folder.length + " $ echo hello".length;
+  const { cols } = listed.terminals[0]!;
+  expect(cells).toBeGreaterThan(cols);
+  await terminals.print("t1", "\u001b[6n");
+  await expect.poll(() => terminals.inputs.at(-1)).toBe(`\u001b[${Math.floor(cells / cols) + 1};${(cells % cols) + 1}R`);
+
+  const paste = (text: string) =>
+    input(page).evaluate((element, data) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", data);
+      element.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+    }, text);
+  await paste(" wörld \u001b[201~");
+  await expect(rows).toContainText("wörld");
+  // The escape character is taken out, so pasted text cannot pose as a sequence.
+  expect(terminals.inputs.at(-1)).toBe(" wörld [201~");
+
+  // Several lines are asked about while the shell would run each as it arrives.
+  const question = page.getByRole("alertdialog", { name: "Paste several lines?" });
+  const sent = terminals.inputs.length;
+  await paste("one\ntwo");
+  await question.getByRole("button", { name: "Cancel" }).click();
+  expect(terminals.inputs.length).toBe(sent);
+  await paste("one\ntwo");
+  await question.getByRole("button", { name: "Paste" }).click();
+  await expect.poll(() => terminals.inputs.at(-1)).toBe("one\rtwo");
+
+  // A shell with bracketed paste on gets the lines in one piece, without a question.
+  // The query behind it is answered once the emulator has read both, so the mode is on by then.
+  const before = terminals.inputs.length;
+  await terminals.print("t1", "\u001b[?2004h\u001b[6n");
+  await expect.poll(() => terminals.inputs.slice(before).join("")).toMatch(/\u001b\[\d+;\d+R/);
+  await paste("one\ntwo");
+  await expect.poll(() => terminals.inputs.at(-1)).toBe("\u001b[200~one\rtwo\u001b[201~");
+  await expect(question).toHaveCount(0);
 });
