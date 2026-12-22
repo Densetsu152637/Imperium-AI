@@ -131,7 +131,8 @@ pub harness turn(turn: Turn) -> Reply
 }
 "#;
 
-/// Two chats in a block that allows two model calls.
+/// Two chats in a block that allows two model calls. The block's own refusal is catchable only
+/// outside it.
 const TWO_CALLS: &str = r#"
 @turn
 pub harness turn(turn: Turn) -> Reply
@@ -139,12 +140,12 @@ pub harness turn(turn: Turn) -> Reply
 {
   let conv = context.main()
   context.append_turn(conv, turn)
-  let said = with { budget: { model_calls: 2 } } {
+  let said = result(|| with { budget: { model_calls: 2 } } {
     let reply = model.chat(conv)
-    let again = result(|| model.chat(conv))
+    let again = model.chat(conv)
     reply.text
-  }
-  { text: said, status: ReplyStatus.done }
+  })
+  { text: "done", status: ReplyStatus.done }
 }
 "#;
 
@@ -520,6 +521,8 @@ impl BudgetGate for StopsWhileAsked {
             && let Some(session) = self.session.get()
         {
             session.stop();
+            // Time for the stop to reach the running call, as a user's No has.
+            std::thread::sleep(Duration::from_millis(500));
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
