@@ -20,7 +20,7 @@
 //! brief is kept with the session, so a restart resumes the wait instead of losing it.
 
 use imperium_api::time::unix_ms;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -114,12 +114,46 @@ pub struct ProjectAgents {
     /// One lock per environment, held while its agents are synced, so two syncs never start the
     /// same agent twice.
     sync_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Why each environment agent that could not start did not, by agent id: its environment
+    /// and the reason. Replaced by every sync of the environment.
+    start_errors: Mutex<HashMap<String, (String, String)>>,
     /// Each environment agent's launcher, by agent id. It outlives the agent's restarts, so the
     /// limits on the sessions it starts and the reports of sessions already running carry over.
     launchers: Mutex<HashMap<String, Arc<Launcher>>>,
 }
 
 impl ProjectAgents {
+    fn lock_start_errors(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, String)>> {
+        self.start_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fills in why each of `agents` did not start, where it did not.
+    pub(crate) fn fill_start_errors(&self, agents: &mut [EnvironmentAgent]) {
+        let errors = self.lock_start_errors();
+        for agent in agents {
+            agent.start_error = errors.get(&agent.id).map(|(_, reason)| reason.clone());
+        }
+    }
+
+    /// The environments with an agent that could not start.
+    pub(crate) fn environments_with_start_errors(&self) -> BTreeSet<String> {
+        let errors = self.lock_start_errors();
+        errors.values().map(|(env, _)| env.clone()).collect()
+    }
+
+    fn record_start_errors(&self, environment_id: &str, failed: &[(String, String)]) {
+        let mut errors = self.lock_start_errors();
+        errors.retain(|_, (env, _)| env != environment_id);
+        for (agent_id, reason) in failed {
+            errors.insert(
+                agent_id.clone(),
+                (environment_id.to_string(), reason.clone()),
+            );
+        }
+    }
+
     fn lock_environments(&self) -> std::sync::MutexGuard<'_, HashMap<String, EnvironmentAgentRun>> {
         self.environments
             .lock()
@@ -418,7 +452,8 @@ pub(crate) fn start_environment_agents(daemon: &Arc<DaemonState>) {
 /// Starts an environment's persistent agents that are not running, and stops the running ones
 /// that were deleted (or whose environment is gone), archiving their sessions so their history
 /// stays listed with the other archived sessions. A start that fails (no folders yet, no model)
-/// is logged; the next change to the environment tries again.
+/// is logged and listed on the agent; the next change to the environment or to the model settings
+/// tries again.
 ///
 /// One sync of an environment runs at a time, so agents added or changed from several places at
 /// once are started exactly once.
@@ -477,7 +512,12 @@ fn sync_locked(daemon: &Arc<DaemonState>, environment_id: &str) -> Vec<(String, 
         }
         tracing::info!(environment = environment_id, agent = %agent_id, "environment agent stopped");
     }
-    let Some(env) = env else { return failed };
+    let Some(env) = env else {
+        daemon
+            .project_agents()
+            .record_start_errors(environment_id, &failed);
+        return failed;
+    };
     for agent in &env.agents {
         if daemon.project_agents().agent(&agent.id).is_some() {
             continue;
@@ -487,6 +527,9 @@ fn sync_locked(daemon: &Arc<DaemonState>, environment_id: &str) -> Vec<(String, 
             failed.push((agent.id.clone(), error));
         }
     }
+    daemon
+        .project_agents()
+        .record_start_errors(environment_id, &failed);
     failed
 }
 
@@ -627,11 +670,14 @@ fn start_environment_agent(
     crate::initiative::restore_review(daemon, &agent.id, &session);
     launcher.agent.set(&session);
     // A new agent is listed under its name until its first exchange is worth titling; so is an
-    // agent made from an older persistent session, whose title was its first message.
+    // agent made from an older persistent session, whose title was its first message. Otherwise
+    // a resumed session keeps the title it recorded; one with none recorded is given it.
     let migrated = daemon.environments().take_migrated(&agent.id);
-    if !resumed || migrated {
-        let _ = daemon.set_title(session.id(), &agent_title(&env.name, &agent.name), true);
-    }
+    let _ = daemon.set_title(
+        session.id(),
+        &agent_title(&env.name, &agent.name),
+        !resumed || migrated,
+    );
     if agent.session_id.as_deref() != Some(session.id()) {
         if let Err(error) = daemon.environments().set_agent_session(
             &env.id,
@@ -643,6 +689,11 @@ fn start_environment_agent(
             daemon.project_agents().launchers().remove(&agent.id);
             if !resumed || daemon.archive_retired_agent(session.id()).is_err() {
                 daemon.forget_session(session.id());
+                // Nothing will resume a new session of a deleted agent: drop its record.
+                if !resumed {
+                    let record = format!("{}.meta.json", session.id());
+                    let _ = std::fs::remove_file(daemon.data_dir().join("sessions").join(record));
+                }
             }
             return Err(error.to_string());
         }

@@ -73,6 +73,10 @@ impl DaemonState {
                 self.remember_archived(&id, meta, &journal);
                 continue;
             }
+            // A persistent agent's session is resumed by its agent, with its launcher.
+            if meta.as_ref().is_some_and(|meta| meta["persistent"] == true) {
+                continue;
+            }
             let (Some(meta), true) = (meta, recent) else {
                 continue;
             };
@@ -92,7 +96,8 @@ impl DaemonState {
         }
         let meta: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(self.meta_path(id)).ok()?).ok()?;
-        if meta["archived"] == true {
+        // A persistent agent's session runs only as its agent.
+        if meta["archived"] == true || meta["persistent"] == true {
             return None;
         }
         self.resume_from_meta(id, &meta, &self.journal_path(id), false)
