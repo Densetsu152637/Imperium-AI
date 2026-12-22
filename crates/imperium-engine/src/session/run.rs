@@ -32,6 +32,7 @@ pub(super) async fn run(
     mut commands: mpsc::UnboundedReceiver<Command>,
     started: Started,
     model: Arc<Mutex<Option<String>>>,
+    restart: Restart,
 ) {
     let loaded_skills = announce_start(&config, &started.emitter).await;
     let settings = LoopSettings {
@@ -58,7 +59,7 @@ pub(super) async fn run(
     };
     let messages_path = crate::journal::messages_path(&settings.journal_path);
     // A turn a stop halted before the restart goes on once the session is resumed.
-    let mut held = settings.resume && restore_root(&shared, &mut root, &messages_path);
+    let mut held = settings.resume && restore_root(&shared, &mut root, &messages_path, restart);
     let queue = shared.inboxes.open(ROOT_AGENT);
     let mut stop = shared.controls.stop_signal();
     let mut idle = Loop {
@@ -252,14 +253,15 @@ async fn open_root(
 
 /// Brings a resumed session's root agent back to where the restart cut it off. Returns whether
 /// a turn the user had stopped is held, to go on when the session is resumed.
-fn restore_root(shared: &Shared, root: &mut Agent, messages_path: &std::path::Path) -> bool {
-    let cut_off = shared.emitter.cut_off_turn();
-    let held = (cut_off == CutOff::Stopped)
-        .then(|| shared.held_turn())
-        .flatten();
+fn restore_root(
+    shared: &Shared,
+    root: &mut Agent,
+    messages_path: &std::path::Path,
+    restart: Restart,
+) -> bool {
+    let Restart { cut_off, held } = restart;
     let is_held = held.is_some();
     if let Some(held) = held {
-        shared.controls.set_turn_message(held.message_id);
         root.restore(held.messages);
     } else {
         shared.drop_held_turn();

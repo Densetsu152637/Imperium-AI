@@ -358,8 +358,11 @@ impl Emitter {
     /// What became of the root's last recorded turn.
     pub(super) fn cut_off_turn(&self) -> CutOff {
         let history = self.history.lock();
-        // The newest of `work_stopped` and `work_resumed` after the turn began, if any.
+        // The newest of `work_stopped` and `work_resumed`, if any. One from before the turn
+        // began counts too: a stop can arrive between a message being taken off the queue and
+        // its turn starting.
         let mut stopped = None;
+        let mut began = false;
         for event in history.iter().rev().filter(|e| e.agent_id == ROOT_AGENT) {
             match event.event {
                 SessionEvent::WorkStopped {} => {
@@ -368,22 +371,43 @@ impl Emitter {
                 SessionEvent::WorkResumed {} => {
                     stopped.get_or_insert(false);
                 }
-                SessionEvent::TurnStarted { .. } if stopped == Some(true) => {
-                    return CutOff::Stopped;
+                SessionEvent::TurnStarted { .. } => began = true,
+                SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } if !began => {
+                    break;
                 }
-                SessionEvent::TurnStarted { .. } => return CutOff::Running,
-                SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => break,
                 _ => {}
             }
+            if began && stopped.is_some() {
+                break;
+            }
         }
-        CutOff::No
+        match (began, stopped) {
+            (false, _) => CutOff::No,
+            (true, Some(true)) => CutOff::Stopped,
+            (true, _) => CutOff::Running,
+        }
+    }
+
+    /// What a restart found of the root's last turn. Read as the session starts, before anyone
+    /// can act on it (a resume would otherwise read as a turn that was running), and tells the
+    /// session which message a held turn answers, which the daemon holds to limits.
+    pub(super) fn restart(&self, scopes_dir: &Path) -> Restart {
+        let cut_off = self.cut_off_turn();
+        let held = (cut_off == CutOff::Stopped)
+            .then(|| read_held_turn(scopes_dir))
+            .flatten();
+        if let Some(held) = &held {
+            self.controls.set_turn_message(held.message_id.clone());
+        }
+        Restart { cut_off, held }
     }
 }
 
 /// Whether, and how, a restart cut off the root's last turn.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Default)]
 pub(super) enum CutOff {
     /// The turn finished, or there was none.
+    #[default]
     No,
     /// It was running.
     Running,
@@ -400,20 +424,33 @@ pub(super) struct HeldTurn {
     pub(super) messages: Vec<imperium_api::ChatMessage>,
 }
 
-impl Shared {
-    /// Beside the subagents' conversations, so it is deleted with the session. Not `.json`,
-    /// which is read as a subagent's record.
-    fn held_turn_path(&self) -> PathBuf {
-        agents_dir(&self.scopes_dir).join("root.held")
-    }
+/// The root's last turn as a restart left it. The default is a new session's: none.
+#[derive(Debug, Default)]
+pub(super) struct Restart {
+    pub(super) cut_off: CutOff,
+    /// The conversation of a stopped turn, when it was kept.
+    pub(super) held: Option<HeldTurn>,
+}
 
+/// Beside the subagents' conversations, so it is deleted with the session. Not `.json`, which
+/// is read as a subagent's record.
+fn held_turn_path(scopes_dir: &Path) -> PathBuf {
+    agents_dir(scopes_dir).join("root.held")
+}
+
+fn read_held_turn(scopes_dir: &Path) -> Option<HeldTurn> {
+    let bytes = std::fs::read(held_turn_path(scopes_dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+impl Shared {
     /// Keeps the running turn's conversation while the root waits out a stop.
     pub(crate) fn keep_held_turn(&self, messages: &[imperium_api::ChatMessage]) {
         let held = HeldTurn {
             message_id: self.controls.turn_message(),
             messages: messages.to_vec(),
         };
-        let path = self.held_turn_path();
+        let path = held_turn_path(&self.scopes_dir);
         let written = serde_json::to_vec(&held)
             .map_err(std::io::Error::from)
             .and_then(|bytes| {
@@ -429,13 +466,8 @@ impl Shared {
         }
     }
 
-    pub(super) fn held_turn(&self) -> Option<HeldTurn> {
-        let bytes = std::fs::read(self.held_turn_path()).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
     pub(crate) fn drop_held_turn(&self) {
-        let path = self.held_turn_path();
+        let path = held_turn_path(&self.scopes_dir);
         if let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
         {

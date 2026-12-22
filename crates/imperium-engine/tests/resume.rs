@@ -39,6 +39,15 @@ async fn model(seen: Arc<Mutex<Vec<usize>>>) -> String {
 }
 
 fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
+    start_with(url, dir, resume, Default::default())
+}
+
+fn start_with(
+    url: &str,
+    dir: &std::path::Path,
+    resume: bool,
+    extensions: imperium_extensions::Extensions,
+) -> Session {
     Session::spawn(SessionConfig {
         id: "s".into(),
         workspace: Workspace::new(dir).unwrap(),
@@ -61,7 +70,7 @@ fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
         local: None,
         tools: Vec::new(),
         notices: Vec::new(),
-        extensions: Default::default(),
+        extensions,
         memory: None,
         context: None,
         enforce: imperium_config::Enforce::Warn,
@@ -226,6 +235,16 @@ async fn called(seen: &Arc<Mutex<Vec<Value>>>) {
 
 #[tokio::test]
 async fn a_stopped_turn_goes_on_after_a_restart() {
+    stopped_turn_restart(Some(Duration::from_millis(300))).await;
+}
+
+/// The resume arrives before the session has finished starting.
+#[tokio::test]
+async fn a_stopped_turn_resumed_as_the_session_starts_goes_on() {
+    stopped_turn_restart(None).await;
+}
+
+async fn stopped_turn_restart(idle: Option<Duration>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let url = scripted(First::Hangs, Arc::clone(&seen)).await;
     let dir = tempfile::tempdir().unwrap();
@@ -245,12 +264,14 @@ async fn a_stopped_turn_goes_on_after_a_restart() {
 
     let resumed = start(&url, dir.path(), true);
     let mut events = resumed.subscribe();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        1,
-        "nothing is sent while stopped"
-    );
+    if let Some(idle) = idle {
+        tokio::time::sleep(idle).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "nothing is sent while stopped"
+        );
+    }
     resumed.resume_work();
     until(&mut events, |event| {
         matches!(event, SessionEvent::TurnCompleted { .. })
@@ -321,4 +342,105 @@ async fn a_resumed_session_with_a_queued_message_does_not_ask_for_attention() {
         )),
         "{before:?}"
     );
+}
+
+/// Whether a file of this name is anywhere under `dir`.
+fn holds_file(dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry.file_name() == name || (entry.path().is_dir() && holds_file(&entry.path(), name))
+        })
+}
+
+/// A stop that arrives after a message is taken and before its turn starts is recorded ahead of
+/// the turn; the turn is still a stopped one after a restart.
+#[tokio::test]
+async fn a_turn_stopped_before_it_started_goes_on_after_a_restart() {
+    let called = Arc::new(Mutex::new(false));
+    let hook = Router::new().route(
+        "/hook",
+        post({
+            let called = Arc::clone(&called);
+            move |_: axum::Json<Value>| {
+                let called = Arc::clone(&called);
+                async move {
+                    *called.lock().unwrap() = true;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    axum::Json(json!({}))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, hook).await });
+    let config = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let extensions = imperium_extensions::load(&imperium_extensions::Sources {
+        config_dir: config.path().to_path_buf(),
+        project_dir: dir.path().to_path_buf(),
+        plugin_dirs: Vec::new(),
+        user_plugin_dirs: Vec::new(),
+        disabled_plugins: Vec::new(),
+        hooks: vec![imperium_extensions::ConfiguredHook {
+            event: "prompt.submit".into(),
+            matcher: String::new(),
+            command: String::new(),
+            url: Some(hook_url),
+            headers: Default::default(),
+            timeout_s: Some(5),
+        }],
+        server_timeout: Duration::from_secs(5),
+        lazy: true,
+        eager: Vec::new(),
+        downloaded: Vec::new(),
+        allowed: None,
+        skill_gate: imperium_extensions::SkillGate::default(),
+    });
+    assert!(extensions.notices.is_empty(), "{:?}", extensions.notices);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let url = model(Arc::clone(&seen)).await;
+
+    let first = start_with(&url, dir.path(), false, extensions);
+    first.send("count the sheep".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !*called.lock().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        first.stop();
+        while !holds_file(dir.path(), "root.held") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stopped turn is kept within 10 s");
+    let (history, _) = first.subscribe_with_history();
+    let position = |wanted: fn(&SessionEvent) -> bool| {
+        history.iter().position(|event| wanted(&event.event))
+    };
+    assert!(
+        position(|event| matches!(event, SessionEvent::WorkStopped {}))
+            < position(|event| matches!(event, SessionEvent::TurnStarted { .. })),
+        "the stop came before the turn started"
+    );
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let resumed = start(&url, dir.path(), true);
+    let mut events = resumed.subscribe();
+    resumed.resume_work();
+    until(&mut events, |event| {
+        matches!(event, SessionEvent::TurnCompleted { .. })
+    })
+    .await;
+    let (history, _) = resumed.subscribe_with_history();
+    assert!(
+        !history
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::TurnFailed { .. }))
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1, "the turn was sent once");
 }
