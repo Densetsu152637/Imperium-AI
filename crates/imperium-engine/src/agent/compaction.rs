@@ -781,7 +781,7 @@ fn reported_after_trim(reported: Option<(usize, u64)>, freed: u64) -> Option<(us
 /// The most tokens a local model may write for one summary: the longest summary asked for
 /// ([`compact::MAX_SUMMARY_TOKENS`]) and as much again, for a model that thinks although it was
 /// asked not to.
-const MAX_LOCAL_SUMMARY_REPLY: u32 = 4_096;
+pub(crate) const MAX_LOCAL_SUMMARY_REPLY: u32 = 4_096;
 
 /// Share of the model's window, in percent, that required workflow context may take; the rest
 /// of what the workflow names is suggested.

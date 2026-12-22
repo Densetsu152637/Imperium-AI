@@ -49,6 +49,7 @@ mod approvals;
 mod call;
 mod chat;
 mod conv;
+mod fit;
 mod frames;
 mod gate;
 mod harness;
@@ -286,6 +287,7 @@ pub struct RatioHost {
     dropped: Mutex<std::collections::BTreeSet<&'static str>>,
     record: Mutex<RunRecord>,
     convs: Conversations,
+    fits: fit::Fits,
     system_default: (String, crate::breakdown::Spans),
     entry_package: String,
     entry_may_replace: bool,
@@ -455,6 +457,7 @@ impl RatioHost {
             dropped: Mutex::new(std::collections::BTreeSet::new()),
             record: Mutex::new(RunRecord::default()),
             convs,
+            fits: fit::Fits::default(),
             system_default: (config.system_default, config.system_default_spans),
             entry_package: config.entry_package,
             entry_may_replace: config.entry_may_replace,

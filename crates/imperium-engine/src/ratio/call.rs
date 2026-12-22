@@ -592,6 +592,9 @@ fn settle_reply(
         extras.tokens = sent.logprobs;
         extras.enforced = sent.enforced;
         extras.tool_calls.clone_from(&sent.completion.tool_calls);
+        extras.prompt = (sent.completion.usage)
+            .filter(|_| state.messages.is_none())
+            .map(|usage| usage.prompt_tokens);
     }
     let completion = sent.completion;
     // A client that does not stream gives the whole reply at the end. So does an attempt made
