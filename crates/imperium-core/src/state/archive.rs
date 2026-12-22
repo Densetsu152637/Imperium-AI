@@ -405,6 +405,10 @@ impl DaemonState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
         self.archived_map().insert(id.to_string(), summary.clone());
+        // The approval cards that stand for its calls go too, also those of a session the user
+        // had already stopped. After it is listed as archived: `bridge_permission` queues no
+        // card for it from then on, so none is left behind.
+        self.approvals().deny_session(id, "tool");
         // An archived session keeps its journal, not its scratch folder; unarchiving makes a
         // new, empty one.
         if let Some(environment) = environment {
