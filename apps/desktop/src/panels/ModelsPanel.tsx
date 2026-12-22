@@ -105,9 +105,11 @@ export function ModelsPanel({
   const summary = <LocalSummary local={local} on={localOn} onOpen={onOpenLocal} />;
 
   if (!table || table.models.length === 0) {
-    // The summary comes after the empty state, which leads the panel.
+    // The summary comes after the empty state, which leads the panel. The two share one element: a
+    // panel's child that holds an empty state shows each of its parts whole or leaves it out
+    // (shell/columns.css), so a stacked panel too low for the summary's card does not draw its top edge.
     return (
-      <>
+      <div className="models-empty">
         <EmptyState
           className="compact"
           title="No model table yet"
@@ -125,7 +127,7 @@ export function ModelsPanel({
           }
         />
         {summary}
-      </>
+      </div>
     );
   }
 
