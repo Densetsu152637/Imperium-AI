@@ -16,7 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use imperium_engine::Session;
 use imperium_protocol::methods::{SESSION_UPDATED, SessionSummary};
-use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent, SessionStatus};
+use imperium_protocol::session::{
+    AgentEvent, AgentStatus, ROOT_AGENT, SessionEvent, SessionStatus,
+};
 use serde_json::Value;
 
 use super::{CreateError, DaemonState, same_path, write_meta};
@@ -26,6 +28,8 @@ const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// The first look, a little after the daemon starts.
 const FIRST_IDLE_CHECK_AFTER: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long an archived session is kept to take back the permission request it waits on.
+const WITHDRAW_WITHIN: Duration = Duration::from_secs(2);
 
 /// The archived sessions whose worktrees are to be removed (`worktrees.cleanup = "on-archive"`),
 /// done one at a time by a single worker thread that runs only while there is work.
@@ -246,8 +250,9 @@ impl DaemonState {
         self.archived_map().contains_key(id)
     }
 
-    /// Archives a running session: records it, stops it, and tells every client. Archiving an
-    /// archived session changes nothing.
+    /// Archives a running session: records it, stops it, and tells every client. A turn that is
+    /// running, or waiting on a permission, is cancelled with every call it has open. Archiving
+    /// an archived session changes nothing.
     pub fn archive(&self, id: &str) -> Result<SessionSummary, ArchiveError> {
         self.archive_at(id, SystemTime::now(), false)
     }
@@ -367,10 +372,22 @@ impl DaemonState {
         meta["pull_request_url"] = summary.pull_request_url.clone().into();
         write_meta(&path, &meta.to_string())?;
         drop(meta_guard);
+        // Work that is still going on is stopped first: dropping the handle alone would let an
+        // open turn, or a subagent that outlived its turn, make its next calls. A session the
+        // user had already stopped stays recorded as stopped.
+        let working = !idle
+            || session
+                .agents()
+                .iter()
+                .any(|agent| agent.status == AgentStatus::Running);
+        if working && !session.is_stopped() {
+            session.stop();
+            record_stop_over(id, &self.journal_path(id));
+        }
         // Finished before the scratch folder is deleted below: a command still running in it
         // would keep the folder from being removed.
         run_blocking(|| session.stop_processes_now());
-        // Dropping the daemon's handle stops the session once its current step ends.
+        // Dropping the daemon's handle ends the session.
         self.sessions
             .lock()
             .expect("session map lock is never poisoned by a panic while held")
@@ -395,6 +412,7 @@ impl DaemonState {
         }
         tracing::info!(session = %id, "archived the session");
         self.announce(SESSION_UPDATED, &summary);
+        drop_once_withdrawn(session);
         Ok((summary, Some(idle)))
     }
 
@@ -737,6 +755,54 @@ impl DaemonState {
             .cloned()
             .unwrap_or_default()
     }
+}
+
+/// Records in the journal of a session that archiving stopped that the stop is over. Only what
+/// is read back (an unarchive, a branch) sees it: the archived session itself stays stopped
+/// until it is gone. Without it the session would come back stopped, as if by the user.
+fn record_stop_over(id: &str, journal: &Path) {
+    let event = AgentEvent {
+        agent_id: ROOT_AGENT.into(),
+        event: SessionEvent::WorkResumed {},
+    };
+    let recorded = serde_json::to_value(&event)
+        .map_err(std::io::Error::from)
+        .and_then(|mut line| {
+            line["at_ms"] = now_ms(SystemTime::now()).into();
+            let mut file = std::fs::OpenOptions::new().append(true).open(journal)?;
+            std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes())
+        });
+    if let Err(error) = recorded {
+        tracing::warn!(session = %id, %error, "the archived session will come back stopped");
+    }
+}
+
+/// Lets go of a stopped session, once the permission request it waits on (if any) is taken
+/// back: dropped at once, its turn could end first and leave the request open in the journal.
+fn drop_once_withdrawn(session: Arc<Session>) {
+    if !session.is_asking() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        let mut events = session.subscribe();
+        let withdrawn = async {
+            while session.is_asking() {
+                if matches!(events.recv().await, Err(RecvError::Closed)) {
+                    break;
+                }
+            }
+        };
+        if tokio::time::timeout(WITHDRAW_WITHIN, withdrawn)
+            .await
+            .is_err()
+        {
+            tracing::debug!(session = %session.id(), "archived with a request still open");
+        }
+    });
 }
 
 /// Runs `work`, which blocks for a while, without holding a runtime worker thread still (the
