@@ -272,7 +272,7 @@ impl RatioHost {
         entry.refuse_unavailable()?;
         let (view, spans) = self.convs.view_with_spans(&owner, id)?;
         self.refuse_pending(id)?;
-        let tools = self.offered_specs(frame, req.tools.as_ref());
+        let tools = self.offered_tools(frame, req)?;
         let labels = chat_labels(&view, req, &entry, &name)?;
         let opts = options_of(&req.options);
         let (seam, sampling_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;

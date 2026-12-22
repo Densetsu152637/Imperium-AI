@@ -202,6 +202,11 @@ pub struct HarnessesCheckParams {
     /// tool or file is touched). The user's own call.
     #[serde(default)]
     pub test: bool,
+    /// Look where this session looks: its folder's packages when the folder is trusted, and the
+    /// plugins switched on for it. The user's own call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -222,12 +227,30 @@ pub struct HarnessesCheckResult {
     /// The built-ins with effects it uses (imports included).
     #[serde(default)]
     pub effects: Vec<String>,
+    /// The harnesses it declares with `tool`, which its model can call (imports included).
+    #[serde(default)]
+    pub tools: Vec<HarnessTool>,
     /// Why it did not resolve or compile.
     #[serde(default)]
     pub diagnostics: Option<String>,
     /// Notices of the selection (a plugin profile's settings that were ignored).
     #[serde(default)]
     pub notices: Vec<String>,
+}
+
+/// A harness a package declares with `tool`, and what its closure (itself with everything it
+/// reaches) can do. It runs in a frame that never holds more than its caller's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessTool {
+    /// The name the model calls it by (`ratio__<package>__<tool>`).
+    pub name: String,
+    /// What the package says it does. The package author's words.
+    pub description: String,
+    /// The built-ins with effects its closure uses.
+    pub effects: Vec<String>,
+    /// The engine's tools its closure names. One it picks at run time is not among them.
+    pub named_tools: Vec<String>,
 }
 
 /// `harnesses.source`: the source files of a package version, for the live harness view.

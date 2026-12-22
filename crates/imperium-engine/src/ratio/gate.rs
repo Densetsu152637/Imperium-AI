@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+mod tool_decls;
+
 use ::ratio::frame::{Mode, Paths, Scope};
 use ::ratio::host::{
     CancelClass, CancelOutcome, DeniedBy, HostError, ToolCall, ToolClass, ToolResult,
@@ -737,6 +739,8 @@ pub(super) struct ModelCalls {
 
 /// One model call of a dispatch, after the host's own checks.
 enum Step {
+    /// A Ratio tool's call, which the interpreter ran: its result, kept as it is.
+    Answered(ToolResult),
     /// Refused here, before the agent saw it: its result.
     Refused(ToolResult),
     /// `turn.changes`, which the host answers itself for the frame's folders.
@@ -1048,7 +1052,8 @@ impl super::RatioHost {
     /// `Denied { attenuation }`, and a call with labelled arguments as `Denied { secrecy }`;
     /// only in a frame whose tool set is the session's own does a tool outside it go to the
     /// agent, which refuses it as the native loop refuses a model's call to it (a tool the
-    /// profile removed, an unknown name), so the twins are decided alike.
+    /// profile removed, an unknown name), so the twins are decided alike. A call the interpreter
+    /// routed to a Ratio tool comes with its result, and only that joins the conversation.
     fn begin_model_calls(
         &self,
         frame: &::ratio::frame::FrameCtx,
@@ -1068,6 +1073,7 @@ impl super::RatioHost {
                 message: format!("`{builtin}`: no tool call was given"),
             });
         }
+        let mut answered = tool_decls::answers(&calls, call.answered()?)?;
         let pending = self.convs.pending_calls(conv)?;
         let mut seen = std::collections::BTreeSet::new();
         for c in &calls {
@@ -1085,12 +1091,17 @@ impl super::RatioHost {
                 });
             }
         }
-        if self.dispatcher.is_none() {
-            return Err(super::no_tools(&calls[0].name));
+        if self.dispatcher.is_none()
+            && let Some(c) = calls.iter().find(|c| !answered.contains_key(&c.id))
+        {
+            return Err(super::no_tools(&c.name));
         }
         let steps = calls
             .into_iter()
             .map(|c| {
+                if let Some(result) = answered.remove(&c.id) {
+                    return Step::Answered(result);
+                }
                 let name = c.name.to_string();
                 // Only a frame with the session's own tool set hands an outside tool to the
                 // agent: a narrower frame never lets one through, whatever the agent would do.
@@ -1201,7 +1212,7 @@ impl super::RatioHost {
             let mut results = Vec::with_capacity(steps.len());
             for step in steps {
                 let result = match step {
-                    Step::Refused(result) => result,
+                    Step::Refused(result) | Step::Answered(result) => result,
                     Step::Changes(call, scope) => match host.changes_within(&scope).await {
                         Ok(outcome) => ToolResult::ok(
                             &call,
