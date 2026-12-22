@@ -27,6 +27,11 @@
 //! (`model.chat` offers the agent's tools and returns the model's calls; `tools.dispatch`,
 //! `tools.dispatch_all` and `tools.refuse` answer them, each result paired with its call).
 //!
+//! Stage 7 answers `memory.*` and `session.*` (`ops.rs`). What has authority there is decided by
+//! the agent under a tool's or pseudo-tool's name and run by the host ([`HostTool`]); a memory the
+//! user keeps private is a labelled value while `ratio.secrets` is on; and a headless session
+//! checkpoints, rewinds and branches only a throwaway copy of its files.
+//!
 //! Host API 8 keeps backend thinking caps advisory and declines Ratio-defined tools.
 //! Imperium's harnesses grant no commitment keys until the host has a commitment store.
 //!
@@ -63,9 +68,9 @@ use ::ratio::frame::{FrameCtx, FrameKind, FrameOrigin, Location, Mode, Scope};
 use ::ratio::host::{
     ApprovalKind, ApprovalRequest, ChatRequest as RatioChatRequest, ConvId, ConvSelector,
     CountMethod, Countable, DeniedBy, Digest, EffectCtx, FrameOutcome, Host, HostError, HostFuture,
-    Labelled, ModelCard, ModelRef, ModelRequest, ModelResponse, ModelStream, Operation, RatioEvent,
-    SinkRule, StreamItem, TokenCount, ToolClass, ToolInvocation, ToolOutcome, WallClock,
-    operation_rule,
+    Labelled, ModelCard, ModelRef, ModelRequest, ModelResponse, ModelStream, OpFamily, Operation,
+    RatioEvent, SinkRule, StreamItem, TokenCount, ToolClass, ToolInvocation, ToolOutcome,
+    WallClock, operation_rule,
 };
 use ::ratio::{Labels, Prepared, Value};
 
@@ -80,10 +85,10 @@ pub use ::ratio as lang;
 pub(crate) use accounting::ContextAccounting;
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
 pub use conv::{ConvCall, ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
-pub(crate) use gate::{AgentDispatch, DispatchJob};
+pub(crate) use gate::{AgentDispatch, DispatchJob, PSEUDO_TOOLS, Questions};
 pub use gate::{
     BROWSER_BOUND, CallGate, CallOutcome, ClassTable, DispatchCall, DispatchFuture, Dispatched,
-    Dispatcher, call_scope, check_secrecy, check_tools, is_sink,
+    Dispatcher, HostTool, HostToolKind, call_scope, check_secrecy, check_tools, is_sink,
 };
 pub(crate) use harness::{AgentSide, ROOT as HARNESS_ROOT, authority, run as run_harness_turn};
 pub(crate) use harness::{CancelEntry, HarnessRun, RunEntries, TurnCarve};
@@ -107,6 +112,9 @@ use models::{StreamRequest, Task, sleep_until};
 
 /// The most output-only events a host keeps for its session's notices and logs.
 const MAX_EVENTS: usize = 4096;
+
+/// The most bytes of data a `session.emit` carries, as JSON (Ratio chapter 06).
+const MAX_EVENT_BYTES: usize = 16 * 1024;
 
 /// How a session's `RatioHost` is built.
 pub struct HostConfig {
@@ -173,6 +181,16 @@ pub struct HostConfig {
     /// appends it (RATIO-CTX-GATE): the load manifest, recalled memories and attached files, as a
     /// native turn's message has them. Empty for a host no agent built.
     pub(crate) preamble: crate::turn_message::TurnPreamble,
+    /// The user's global memory and the environment's `Memory.md` (`memory.*`).
+    pub memory: Option<crate::SessionMemory>,
+    /// The user's secret paths while `ratio.secrets.enabled`; `None` labels nothing.
+    pub secrecy: Option<Arc<imperium_policy::permissions::Secrecy>>,
+    /// Checkpoints, rewinds and branches of the session (`session.checkpoint`, ...).
+    pub checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+    /// The harness aids' state as the turn starts, as JSON (`session.state`).
+    pub(crate) aid_state: String,
+    /// The messages waiting for later turns (`session.queued`).
+    pub(crate) queued: Option<Arc<crate::queue::Inbox>>,
 }
 
 /// What `session.info` answers about the session the harness runs in.
@@ -182,6 +200,8 @@ pub struct SessionFacts {
     pub title: String,
     pub environment: String,
     pub folders: Vec<String>,
+    /// The session's scratch folder, where it has one.
+    pub scratch: Option<String>,
     pub model: String,
     pub turn_index: i64,
     /// `agents.max_steps`: the model calls a turn may make.
@@ -219,6 +239,11 @@ impl HostConfig {
             info: SessionFacts::default(),
             plan: None,
             preamble: crate::turn_message::TurnPreamble::default(),
+            memory: None,
+            secrecy: None,
+            checkpoints: None,
+            aid_state: String::new(),
+            queued: None,
         }
     }
 }
@@ -267,6 +292,16 @@ pub struct RatioHost {
     info: SessionFacts,
     plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
     preamble: crate::turn_message::TurnPreamble,
+    memory: Option<crate::SessionMemory>,
+    secrecy: Option<Arc<imperium_policy::permissions::Secrecy>>,
+    checkpoints: Option<Arc<dyn crate::TurnCheckpoints>>,
+    aid_state: Mutex<serde_json::Value>,
+    queued: Option<Arc<crate::queue::Inbox>>,
+    approvals: approvals::TurnApprovals,
+    /// The names of the memories this turn read (`memory.used`).
+    memories_used: Mutex<Vec<String>>,
+    /// The turn's input, as its `@turn` entry was given it (`session.turn`).
+    turn_input: Mutex<Option<Value>>,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -413,6 +448,14 @@ impl RatioHost {
             info: config.info,
             plan: config.plan,
             preamble: config.preamble,
+            memory: config.memory,
+            secrecy: config.secrecy,
+            checkpoints: config.checkpoints,
+            aid_state: Mutex::new(serde_json::from_str(&config.aid_state).unwrap_or_default()),
+            queued: config.queued,
+            approvals: approvals::TurnApprovals::default(),
+            memories_used: Mutex::new(Vec::new()),
+            turn_input: Mutex::new(None),
         })
     }
 
@@ -470,7 +513,15 @@ impl RatioHost {
     pub fn new_turn(&self) {
         *lock(&self.seed) = fresh_seed();
         *lock(&self.turn_appended) = false;
+        lock(&self.memories_used).clear();
+        *lock(&self.turn_input) = None;
+        self.approvals.new_turn();
         self.convs.new_turn();
+    }
+
+    /// What the turn's `@turn` entry is started with, for `session.turn`.
+    fn note_turn_input(&self, turn: Value) {
+        *lock(&self.turn_input) = Some(turn);
     }
 
     /// The session's conversations.
@@ -538,6 +589,17 @@ impl RatioHost {
             && lock(&self.announced).insert(conv)
         {
             observer.conversation_labelled(conv, message, labels.bits());
+        }
+    }
+
+    /// The size of an event's `data`, as JSON.
+    fn event_bytes(&self, event: &RatioEvent) -> usize {
+        let Some((_, data)) = event.args.iter().find(|(n, _)| &**n == "data") else {
+            return 0;
+        };
+        match lock(&self.prepared).clone() {
+            Some(prepared) => ::ratio::interp::to_json_text(&prepared, data).len(),
+            None => value_text(data).len(),
         }
     }
 

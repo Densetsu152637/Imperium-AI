@@ -1149,8 +1149,15 @@ impl Agent {
                         floored,
                         // Installing or removing an extension is the user's call alone, and
                         // so is a command reaching the Imperium Cloud account.
+                        // Rewinding their files and declassifying a value are the user's too.
                         (check.command.is_none()
-                            && matches!(name, "install_extension" | "uninstall_extension"))
+                            && matches!(
+                                name,
+                                "install_extension"
+                                    | "uninstall_extension"
+                                    | "session_rewind_files"
+                                    | "declassify"
+                            ))
                             || (floored
                                 && imperium_policy::permissions::user_only_call(kind, &target)),
                     )
@@ -1290,10 +1297,16 @@ impl Agent {
             // Any other tool asks unless it only reads or plans, here.
             Err(_) => (
                 CallKind::Other {
-                    // With task scopes off their names are ordinary tools, which ask.
-                    asks: !HARNESS_READS.contains(&call.name.as_str())
-                        || (!self.scopes.enabled()
-                            && crate::scope_recall::SCOPE_TOOLS.contains(&call.name.as_str())),
+                    asks: match &call.host {
+                        Some(tool) => tool.reaches_out(),
+                        // With task scopes off their names are ordinary tools, which ask.
+                        None => {
+                            !HARNESS_READS.contains(&call.name.as_str())
+                                || (!self.scopes.enabled()
+                                    && crate::scope_recall::SCOPE_TOOLS
+                                        .contains(&call.name.as_str()))
+                        }
+                    },
                 },
                 Target::Other,
             ),
@@ -1391,7 +1404,14 @@ impl Agent {
                 tokio::select! {
                     biased;
                     () = reply.closed() => None,
-                    text = self.run_tool(&tool_call) => {
+                    text = async {
+                        match &call.host {
+                            Some(tool) => {
+                                self.run_host_tool(&tool_call, tool, call.scope.attended).await
+                            }
+                            None => self.run_tool(&tool_call).await,
+                        }
+                    } => {
                         let outcome = lock(&self.refused_by).take().unwrap_or(
                             if self.call_started.load(Ordering::SeqCst)
                                 && self.last_tool_ok.load(Ordering::SeqCst)
@@ -1421,6 +1441,117 @@ impl Agent {
         }
     }
 
+    /// Runs a harness built-in that the host runs itself ([`crate::ratio::HostTool`]), decided
+    /// under its tool's or pseudo-tool's name as a provider's tool is: the turn's and the agent's
+    /// own limits, the rules and the mode, `tool.before` hooks and approval. Where nobody attends,
+    /// what would ask is refused. The user's no to a program's question is the program's answer,
+    /// so it does not end the turn as their no to a tool call does.
+    async fn run_host_tool(
+        &self,
+        call: &ToolCall,
+        tool: &crate::ratio::HostTool,
+        attended: bool,
+    ) -> String {
+        let name = call.function.name.as_str();
+        let refuse = |by: DeniedBy, why: &str| {
+            let text = self.denied(by, format!("{name} was refused: {why}. It did not run."));
+            self.tool_finished(call, name, false, text, None)
+        };
+        self.end_program();
+        self.call_started.store(false, Ordering::SeqCst);
+        self.call_args_failed.store(false, Ordering::SeqCst);
+        if !self.shared.snapshot_ready().await {
+            return self.tool_finished(call, name, false, STOPPED_BEFORE_RUNNING.into(), None);
+        }
+        if let Some(why) = self.host_tool_refusal(name, tool) {
+            return refuse(DeniedBy::Profile, &why);
+        }
+        if let Some(questions) = tool.questions() {
+            return self.ask_for_host(call, questions).await;
+        }
+        let Judgement {
+            decision, floored, ..
+        } = self.workspace.permissions().judge(
+            self.caller(),
+            name,
+            &Target::Other,
+            CallKind::Other { asks: tool.asks() },
+            Some(tool.asks_every_time()),
+        );
+        if let Decision::Ask { sticky } = decision {
+            let settled = (!floored && self.shared.pre_approved.contains(name))
+                || (sticky && self.shared.allowed_for_session(name, &Target::Other));
+            if !settled && !(attended && self.shared.attended) {
+                return refuse(
+                    DeniedBy::Unattended,
+                    "it asks the user, and nobody attends this session",
+                );
+            }
+            if !settled && !tool.may_ask() {
+                return refuse(
+                    DeniedBy::User,
+                    "the harness has asked the user as often as one turn may",
+                );
+            }
+        }
+        *lock(&self.pending_rewrite) = None;
+        let declined = self.declined_turn.load(Ordering::SeqCst);
+        let output = self.run_provider(tool, call).await;
+        if tool.is_question() && !declined {
+            self.declined_turn.store(false, Ordering::SeqCst);
+        }
+        // What the host runs was fixed before the hook saw the call, so it cannot be rewritten.
+        if lock(&self.pending_rewrite).take().is_some() {
+            return refuse(
+                DeniedBy::Hook,
+                "a hook rewrote its arguments, which this call does not allow",
+            );
+        }
+        output
+    }
+
+    /// Asks a harness's questions as `ask_user` does. The answers go to the host alone: the
+    /// call's record only says that there were some.
+    async fn ask_for_host(&self, call: &ToolCall, questions: &crate::ratio::Questions) -> String {
+        let name = call.function.name.as_str();
+        let Some(started) = self.tool_started(call, name, "ask the user".to_string()) else {
+            return self.tool_finished(call, name, false, WITHDRAWN.into(), None);
+        };
+        let (ok, output) = match self.pause_for_answers(&questions.asked).await {
+            Ok((answers, timed_out)) => {
+                *lock(&questions.answers) = answers;
+                let said = if timed_out {
+                    "Nobody answered in time; the recommendations are used."
+                } else {
+                    "The user answered."
+                };
+                (true, said.to_string())
+            }
+            Err(error) => (false, format!("error: {error}")),
+        };
+        self.tool_finished(call, name, ok, output, Some(started))
+    }
+
+    /// Why the turn or the agent does not have the host's built-in `name` at all. A question to
+    /// the user is no tool of the agent's, so its tool list does not name it.
+    fn host_tool_refusal(&self, name: &str, tool: &crate::ratio::HostTool) -> Option<String> {
+        if self.fork.is_some()
+            && let Some(why) = fork::refusal(name)
+        {
+            return Some(why);
+        }
+        if let Some(launcher) = &self.shared.launcher
+            && let Some(why) = launcher.restricted(name)
+        {
+            return Some(why);
+        }
+        if tool.is_question() {
+            return None;
+        }
+        self.named_refusal(name)
+            .or_else(|| self.shared.skill_limits.refusal(&self.id, name))
+    }
+
     /// Notes what refused the running call before it ran (for a harness call's outcome), and
     /// passes the model's text through.
     pub(super) fn denied(&self, by: DeniedBy, text: String) -> String {
@@ -1434,6 +1565,7 @@ impl Agent {
             Refusal::Rule => DeniedBy::Rule,
             Refusal::Plan => DeniedBy::Mode,
             Refusal::Protected | Refusal::Configuration | Refusal::SubagentPush => DeniedBy::Floor,
+            Refusal::SecretPath => DeniedBy::Unattended,
         };
         self.denied(by, text)
     }
@@ -2280,6 +2412,11 @@ pub(super) fn refused(why: Refusal, summary: &str) -> String {
              worktree and report the commit to the agent that started you; it publishes. Do \
              not retry the push in another form. (The user can let subagents ask first with \
              `permissions.subagent_push = \"ask\"`.)"
+        ),
+        Refusal::SecretPath => format!(
+            "{summary} was refused: the command names, or may name, a path the user keeps secret \
+             (`ratio.secret_paths`), which asks the user every time, and nobody attends this \
+             session. Do the task without that file, and say in your report what it needs."
         ),
         Refusal::Plan => format!(
             "The session is in plan mode, which only reads: {summary} was not run. Read and \

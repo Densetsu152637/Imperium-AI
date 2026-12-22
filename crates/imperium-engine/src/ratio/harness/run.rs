@@ -327,6 +327,11 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.plan = side.plan.clone();
     config.preamble = side.preamble.clone();
     config.safe_points = side.safe_points.clone();
+    config.memory = side.memory.clone();
+    config.secrecy = side.secrecy.clone();
+    config.checkpoints = side.checkpoints.clone();
+    config.aid_state.clone_from(&side.aid_state);
+    config.queued = side.queued.clone();
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),
