@@ -13,7 +13,7 @@ import { COMMENT_TARGET } from "./CommentLayer";
 import { steeredLabel } from "../sessions/queue";
 import { ModelName } from "../components/ModelName";
 import { toolEffectsScope } from "../components/ToolEffectsNote";
-import type { ToolEffects } from "../sessions/toolEffects";
+import { agentEffects, type ToolEffects } from "../sessions/toolEffects";
 
 /** A batch of questions from the agent; each starts at its recommended answer. */
 function QuestionsView({
@@ -162,7 +162,7 @@ function PermissionView({
           Allow <strong>{entry.summary}</strong>?
         </>
       }
-      scope={entry.answered ? undefined : toolEffectsScope(toolEffects)}
+      scope={entry.answered ? undefined : toolEffectsScope(agentEffects(agentId, toolEffects))}
       always={alwaysChoices(entry, capped, onRespond, onAlwaysAllow)}
       answered={entry.answered ? cardOutcome(entry) : null}
       decisionText={entry.answered ? describeOutcome(entry) : undefined}
@@ -192,7 +192,7 @@ export function EntryView({
   rendered: boolean;
   /** The session is capped (review wake): an approval covers one call and cannot be kept for the session. */
   capped?: boolean;
-  /** What the own tools of the session's harness can do, said on its permission requests. */
+  /** What the own tools of the session's harness can do, said on the main agent's permission requests; a subagent's say it is not known. */
   toolEffects?: ToolEffects;
   onRespond: (requestId: number, decision: PermissionDecision) => void;
   onAlwaysAllow?: (requestId: number, rule: PermissionRule) => void;

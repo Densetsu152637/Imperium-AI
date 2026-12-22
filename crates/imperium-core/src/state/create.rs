@@ -422,7 +422,9 @@ impl DaemonState {
                         tool,
                         summary,
                         ..
-                    } => self.bridge_permission(session, request_id, &tool, summary),
+                    } => {
+                        self.bridge_permission(session, &event.agent_id, request_id, &tool, summary)
+                    }
                     SessionEvent::QuestionsAsked {
                         request_id,
                         questions,
@@ -461,13 +463,15 @@ impl DaemonState {
         }
     }
 
-    /// Answers a session's permission request through the approval queue. A request declined there
+    /// Answers a session's permission request, which its agent `agent_id` waits on, through the
+    /// approval queue. A request declined there
     /// is denied with a comment: nobody is watching the session to say what to do instead, so its
     /// turn goes on rather than stopping as it does on a bare No. A request of a session archived
     /// meanwhile is denied without asking, with a bare No: its turn is over.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
+        agent_id: &str,
         request_id: u64,
         tool: &str,
         summary: String,
@@ -492,6 +496,7 @@ impl DaemonState {
             self,
             "tool",
             session.id(),
+            agent_id,
             format!("{tool} in session {}: {summary}", session.id()),
         );
         drop(archived);

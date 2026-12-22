@@ -11,7 +11,7 @@ use axum::routing::post;
 use imperium_core::{DaemonState, SessionOptions};
 use imperium_engine::{LaunchFuture, SessionLauncher};
 use imperium_github::{FailingPr, GhFuture, GitHub, PrStatus};
-use imperium_protocol::session::{SessionEvent, SessionStatus};
+use imperium_protocol::session::{ROOT_AGENT, SessionEvent, SessionStatus};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -480,13 +480,16 @@ async fn a_request_that_arrives_after_the_archive_queues_no_card() {
     let dir = project.path().display().to_string();
     let (session, _) = state.create_session(&dir, None).unwrap();
     let (other, _) = state.create_session(&dir, None).unwrap();
-    state.bridge_permission(&other, 1, "write_file", "b.txt".into());
+    state.bridge_permission(&other, "task-1", 1, "write_file", "b.txt".into());
     state.archive(session.id()).unwrap();
-    state.bridge_permission(&session, 1, "write_file", "b.txt".into());
+    state.bridge_permission(&session, ROOT_AGENT, 1, "write_file", "b.txt".into());
     // Only the card of the session that still runs.
     let cards = state.approvals().list();
     assert_eq!(cards.len(), 1);
     assert!(cards[0].summary.contains(other.id()));
+    // It names the agent that asks, which may not be the session's main one.
+    assert_eq!(cards[0].session_id.as_deref(), Some(other.id()));
+    assert_eq!(cards[0].agent_id.as_deref(), Some("task-1"));
 }
 
 #[tokio::test]

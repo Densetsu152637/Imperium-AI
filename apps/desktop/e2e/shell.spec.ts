@@ -178,7 +178,7 @@ test.describe("a session whose harness has tools of its own", () => {
     const live = daemon.live("s1");
     await openApp(page);
 
-    daemon.notify("approval.requested", { id: 4, kind: "tool", summary: "write_file: notes.txt", requested_at: new Date().toISOString(), session_id: "s1" });
+    daemon.notify("approval.requested", { id: 4, kind: "tool", summary: "write_file: notes.txt", requested_at: new Date().toISOString(), session_id: "s1", agent_id: "root" });
     const approvals = page.getByRole("region", { name: /^Approvals/ });
     await expect(approvals.getByText(says)).toBeVisible();
 
@@ -197,8 +197,34 @@ test.describe("a session whose harness has tools of its own", () => {
     daemon.sessions = [{ ...fakeSession("s1", "Fix the parser"), harness, permission_mode: "ask" }];
     daemon.fail("harnesses.check", "no");
     await openApp(page);
-    daemon.notify("approval.requested", { id: 4, kind: "tool", summary: "write_file: notes.txt", requested_at: new Date().toISOString(), session_id: "s1" });
+    daemon.notify("approval.requested", { id: 4, kind: "tool", summary: "write_file: notes.txt", requested_at: new Date().toISOString(), session_id: "s1", agent_id: "root" });
     await expect(page.getByRole("region", { name: /^Approvals/ }).getByText("is not known: user:tooled could not be checked")).toBeVisible();
+  });
+
+  test("a subagent's request says its tools are not known, in a session on the native loop", async ({ page, daemon }) => {
+    daemon.sessions = [fakeSession("s1", "Fix the parser")];
+    const unknown = "is not known: a subagent can run a harness of its own";
+    const live = daemon.live("s1");
+    await openApp(page);
+    daemon.notify("approval.requested", { id: 4, kind: "tool", summary: "write_file: notes.txt", requested_at: new Date().toISOString(), session_id: "s1", agent_id: "t1" });
+    await expect(page.getByRole("region", { name: /^Approvals/ }).getByText(unknown)).toBeVisible();
+
+    const session = panel(page, "Session");
+    await messageBox(page).fill("Audit the lexer");
+    await session.getByRole("button", { name: "Send" }).click();
+    live.spawn("t1", "Check the lexer");
+    daemon.emit("s1", { type: "permission_requested", request_id: 1, tool: "write_file", summary: "write notes.txt" }, "t1");
+    live.ask(2, "write_file", "write plan.txt");
+    const requests = session.getByRole("group", { name: "Permission request" });
+    await expect(requests.filter({ hasText: "write notes.txt" }).getByText(unknown)).toBeVisible();
+    // The main agent runs the native loop, which has no tools of its own.
+    await expect(requests.filter({ hasText: "write plan.txt" })).toBeVisible();
+    await expect(requests.filter({ hasText: "write plan.txt" }).getByText("is not known")).toHaveCount(0);
+
+    // The subagent's own log says the same.
+    await panel(page, "Agents").getByRole("list", { name: "Subagents" }).getByRole("button", { name: /Check the lexer/ }).first().click();
+    await expect(session.getByRole("navigation", { name: "Breadcrumb" })).toBeVisible();
+    await expect(requests.filter({ hasText: "write notes.txt" }).getByText(unknown)).toBeVisible();
   });
 });
 

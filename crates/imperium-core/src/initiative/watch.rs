@@ -136,7 +136,7 @@ fn handle_event(daemon: &Arc<DaemonState>, agent_id: &str, event: AgentEvent) {
             ..
         } if initiative_turn(daemon, agent_id) => {
             if let Some(session) = daemon.project_agents().agent(agent_id) {
-                daemon.bridge_permission(&session, request_id, &tool, summary);
+                daemon.bridge_permission(&session, &event.agent_id, request_id, &tool, summary);
             }
         }
         SessionEvent::QuestionsAsked {

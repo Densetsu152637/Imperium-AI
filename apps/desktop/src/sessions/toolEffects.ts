@@ -4,7 +4,7 @@
 // imports) and the session's permission mode: when either changes, what was read before is not
 // shown. Run its tests with `pnpm test`.
 
-import type { SessionState } from "@imperium/client";
+import { ROOT, type SessionState } from "@imperium/client";
 import type { HarnessesCheckParams, HarnessesCheckResult, HarnessInfo, HarnessTool, SessionSummary } from "@imperium/protocol";
 
 import { waitingApprovals, type ApprovalItem } from "./approvals.ts";
@@ -56,7 +56,7 @@ export function effectsReader(check: (params: HarnessesCheckParams) => Promise<H
 }
 
 /**
- * What a card of `session` shows, from the effects read so far. Undefined for the native loop;
+ * What a card of the main agent of `session` shows, from the effects read so far. Undefined for the native loop;
  * a session or a harness nothing is known of yet is said to be unknown, never left out.
  */
 export function effectsFor(session: HarnessSession | undefined, held: ReadonlyMap<string, ToolEffects>): ToolEffects | undefined {
@@ -66,6 +66,18 @@ export function effectsFor(session: HarnessSession | undefined, held: ReadonlyMa
   const key = effectsKey(harness, authority);
   return held.get(key) ?? { key, authority, kind: "unknown", reason: `${harness.name} is still being checked` };
 }
+
+/**
+ * What a card of the agent `agentId` shows, where `main` is what one of its session's main agent
+ * does. A subagent can run a harness of its own, whose tools are not read: `main` says nothing of
+ * it, not even that it declares none. A request that does not name its agent may be a subagent's.
+ */
+export const agentEffects = (agentId: string | undefined, main: ToolEffects | undefined): ToolEffects | undefined =>
+  agentId === ROOT ? main : { key: "subagent", authority: undefined, kind: "unknown", reason: "a subagent can run a harness of its own" };
+
+/** What the card of `approval` shows, with `effectsOf` for a session's main agent; undefined for a request of no session. */
+export const approvalEffects = ({ session_id, agent_id }: ApprovalItem, effectsOf: (sessionId: string) => ToolEffects | undefined): ToolEffects | undefined =>
+  session_id === undefined ? undefined : agentEffects(agent_id, effectsOf(session_id));
 
 /**
  * The sessions whose cards may need effects: the open one, and each a waiting approval is of.

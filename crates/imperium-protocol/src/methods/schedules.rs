@@ -476,6 +476,11 @@ pub struct ApprovalInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub session_id: Option<String>,
+    /// The agent of `session_id` whose call it is, `root` for the session's main agent. A
+    /// subagent can run a harness of its own, so what the session's may do is not said of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<String>,
 }
 
 /// `approvals.list`: pending approval requests.

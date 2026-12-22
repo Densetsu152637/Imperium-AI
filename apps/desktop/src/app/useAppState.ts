@@ -49,7 +49,7 @@ export function useAppState() {
   const fold = useFoldState(settings.uiScale, overlays.editingLayout, overlays.setEditingLayout);
   const updates = useUpdates();
   const data = useDaemonData();
-  /** What the own tools of a session's harness can do, for its approval cards. */
+  /** What the own tools of a session's harness can do, for the approval cards of its main agent. */
   const toolEffectsOf = useToolEffects({ client, sessions: store.sessions, selected: store.selected, approvals: data.approvals });
   const modBus = useMemo(() => new ModBus(), []);
   const failures = useFailures();

@@ -7,6 +7,7 @@ import { localEnabled } from "../../models/localModels";
 import { AgentsPanel } from "../../panels/AgentsPanel";
 import { ApprovalsPanel } from "../../panels/ApprovalsPanel";
 import { waitingApprovals } from "../../sessions/approvals";
+import { approvalEffects } from "../../sessions/toolEffects";
 import { BrowserPanel } from "../../panels/BrowserPanel";
 import { FilesPanel } from "../../panels/FilesPanel";
 import { ModelsPanel } from "../../panels/ModelsPanel";
@@ -28,7 +29,7 @@ export const approvalsPanel = ({ state, workspace }: PanelCtx): PanelSpec => ({
       approvals={state.data.approvals}
       onRespond={workspace.respondToApproval}
       onDismiss={workspace.dismissApproval}
-      effectsOf={({ session_id }) => (session_id === undefined ? undefined : state.toolEffectsOf(session_id))}
+      effectsOf={(approval) => approvalEffects(approval, state.toolEffectsOf)}
     />
   ),
 });

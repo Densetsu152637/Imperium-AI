@@ -18,7 +18,7 @@ export function ApprovalsPanel({
   approvals: ApprovalItem[];
   onRespond: (id: number, approve: boolean) => void;
   onDismiss: (id: number) => void;
-  /** What the tools of the asking session's harness can do; undefined for a request of no such session. */
+  /** What the tools of the asking agent's harness can do; undefined for a request of no session, or when it runs none. */
   effectsOf?: (approval: ApprovalItem) => ToolEffects | undefined;
 }) {
   if (approvals.length === 0) {

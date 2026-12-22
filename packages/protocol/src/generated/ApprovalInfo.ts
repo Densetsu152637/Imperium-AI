@@ -14,4 +14,9 @@ text?: string,
  * The session whose call the request stands for, when it is one: a client can say what that
  * session's harness may do. Absent from daemons that predate it.
  */
-session_id?: string, };
+session_id?: string, 
+/**
+ * The agent of `session_id` whose call it is, `root` for the session's main agent. A
+ * subagent can run a harness of its own, so what the session's may do is not said of it.
+ */
+agent_id?: string, };

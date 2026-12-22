@@ -9,7 +9,7 @@ import type { HarnessesCheckParams, HarnessesCheckResult, HarnessInfo, HarnessTo
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { effectsFor, effectsKey, effectsReader, effectWords, toolEffects, toRead, type ToolEffects } from "../src/sessions/toolEffects.ts";
+import { agentEffects, approvalEffects, effectsFor, effectsKey, effectsReader, effectWords, toolEffects, toRead, type ToolEffects } from "../src/sessions/toolEffects.ts";
 
 // Node strips types but does not compile JSX: the shared components' own hook does.
 register("../../../packages/ui/test/tsx-hooks.mjs", import.meta.url);
@@ -111,6 +111,22 @@ test("a card finds its session's effects, and says when they are not known yet",
   assert.match(panel(effectsFor(undefined, held)), /is not known: its session is not listed in this window/);
   assert.equal(effectsFor({ ...session, harness: { name: "native" } }, held), undefined);
   assert.notEqual(effectsKey({ name: "user:a" }, "ask"), effectsKey({ name: "user:b" }, "ask"));
+});
+
+test("a subagent's card never shows its session's effects, only that its own are not known", () => {
+  const compute = toolEffects(harness, "ask", checked({ tools: [echo] }));
+  const says = /is not known: a subagent can run a harness of its own/;
+  // The session's own harness: the native loop, one that declares no tool, and one with a harmless tool.
+  for (const main of [undefined, toolEffects(harness, "ask", checked({ tools: [] })), compute]) {
+    const card = (agent_id?: string) => panel(approvalEffects({ ...approval, session_id: "s1", agent_id }, () => main));
+    assert.match(card("task-1"), says);
+    assert.doesNotMatch(card("task-1"), /only compute/);
+    assert.match(card(), says, "a request that does not name its agent");
+    assert.equal(card("root"), panel(main));
+    assert.equal(agentEffects("task-1", main)?.kind, "unknown");
+    assert.equal(agentEffects("root", main), main);
+  }
+  assert.equal(approvalEffects(approval, () => compute), undefined, "a request of no session");
 });
 
 test("the open session and those with a waiting approval are read, again for each new request", () => {

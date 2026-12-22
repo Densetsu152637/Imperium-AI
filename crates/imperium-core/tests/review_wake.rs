@@ -1634,6 +1634,7 @@ async fn a_timed_out_wake_leaves_another_sessions_card_alone() {
     let other = world.new_session();
     world.daemon.bridge_permission(
         &other,
+        imperium_protocol::session::ROOT_AGENT,
         4242,
         "run_command",
         format!("command `echo in session {}: hi`", session.id()),

@@ -62,7 +62,7 @@ pub(super) async fn follow(
                 ..
             } if *started => {
                 if let Some(state) = state {
-                    state.bridge_permission(session, request_id, &tool, summary);
+                    state.bridge_permission(session, &event.agent_id, request_id, &tool, summary);
                 }
             }
             SessionEvent::TurnStarted { text, .. } if root && !*started => {

@@ -762,9 +762,13 @@ async fn only_the_user_lets_a_model_without_refusals_classify() {
     refused(&respond(&mut other, id, 1, None));
     refused(&respond(&mut other, id, 1, Some(key)));
     let session = desktop.state.session(id).unwrap();
-    desktop
-        .state
-        .bridge_permission(&session, 1, TOOL, "let it".into());
+    desktop.state.bridge_permission(
+        &session,
+        imperium_protocol::session::ROOT_AGENT,
+        1,
+        TOOL,
+        "let it".into(),
+    );
     assert!(desktop.state.approvals().list().is_empty());
     assert_eq!(outcome(&respond(&mut user, id, 1, None)), Ok(json!({})));
 

@@ -69,7 +69,6 @@ const agentBody = ({ state, actions }: PanelCtx, session: SessionState, viewedTa
       client={client}
       runtimeInstall={runtimeInstall}
       residency={residency}
-      toolEffects={state.toolEffectsOf(session.summary.session_id)}
     />
   );
 };
