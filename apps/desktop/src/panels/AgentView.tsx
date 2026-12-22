@@ -41,6 +41,7 @@ import { useNow } from "./AgentsPanel";
 import { Composer } from "./Composer";
 import { KnowledgeSection } from "./KnowledgeSection";
 import { QueueView } from "./QueueView";
+import type { ToolEffects } from "../sessions/toolEffects";
 import { EntryView, PlanView } from "./SessionEntries";
 
 type Props = {
@@ -69,6 +70,8 @@ type Props = {
   runtimeInstall?: RuntimeInstallJob | null;
   /** The latest `model.residency` move made for each local model, which the status line words. */
   residency?: Residency;
+  /** What the own tools of the session's harness can do, said on its permission requests. */
+  toolEffects?: ToolEffects;
 };
 
 export function AgentView({
@@ -89,6 +92,7 @@ export function AgentView({
   client = null,
   runtimeInstall = null,
   residency = {},
+  toolEffects,
 }: Props) {
   const settings = useSettings();
   const aliases = useModelNames();
@@ -224,6 +228,7 @@ export function AgentView({
               onAlwaysAllow={onAlwaysAllow}
               onAnswer={onAnswer}
               agentName={name}
+              toolEffects={toolEffects}
             />
           ),
         )}
@@ -236,6 +241,7 @@ export function AgentView({
             onAlwaysAllow={onAlwaysAllow}
             onAnswer={onAnswer}
             agentName={name}
+            toolEffects={toolEffects}
           />
         ))}
         {wait ? (

@@ -157,6 +157,51 @@ test.describe("panel shortcuts", () => {
   });
 });
 
+test.describe("a session whose harness has tools of its own", () => {
+  test.use({ store: { layout: DEFAULT_LAYOUT } });
+
+  const harness = { name: "user:tooled", closure_hash: "aaa" };
+  const check = {
+    ok: true,
+    harness,
+    has_turn: true,
+    effects: ["model.loop"],
+    tools: [{ name: "ratio__tooled__helper", description: "Helps.", effects: ["context.current", "model.loop"], named_tools: [] }],
+    diagnostics: null,
+    notices: [],
+  };
+  const says = "ratio__tooled__helper can run any tool the session allows";
+
+  test("its approval and its permission request say what those can do, before the answer", async ({ page, daemon }) => {
+    daemon.sessions = [{ ...fakeSession("s1", "Fix the parser"), harness, permission_mode: "ask" }];
+    daemon.on("harnesses.check", () => check);
+    const live = daemon.live("s1");
+    await openApp(page);
+
+    daemon.notify("approval.requested", { id: 4, kind: "tool", summary: "write_file: notes.txt", requested_at: new Date().toISOString(), session_id: "s1" });
+    const approvals = page.getByRole("region", { name: /^Approvals/ });
+    await expect(approvals.getByText(says)).toBeVisible();
+
+    const session = panel(page, "Session");
+    await messageBox(page).fill("Keep a note");
+    await session.getByRole("button", { name: "Send" }).click();
+    live.ask(1, "write_file", "write notes.txt");
+    const request = session.getByRole("group", { name: "Permission request" }).filter({ hasText: "write notes.txt" });
+    await expect(request.getByText(says)).toBeVisible();
+    await request.getByRole("button", { name: "Deny", exact: true }).click();
+    await expect(request.getByText(says)).toHaveCount(0);
+    expect(daemon.called("harnesses.check")).toEqual([{ harness: "user:tooled", test: false, session_id: "s1" }]);
+  });
+
+  test("one that cannot be checked is said to be unknown", async ({ page, daemon }) => {
+    daemon.sessions = [{ ...fakeSession("s1", "Fix the parser"), harness, permission_mode: "ask" }];
+    daemon.fail("harnesses.check", "no");
+    await openApp(page);
+    daemon.notify("approval.requested", { id: 4, kind: "tool", summary: "write_file: notes.txt", requested_at: new Date().toISOString(), session_id: "s1" });
+    await expect(page.getByRole("region", { name: /^Approvals/ }).getByText("is not known: user:tooled could not be checked")).toBeVisible();
+  });
+});
+
 test.describe("the Sky accent", () => {
   const sky = { layout: DEFAULT_LAYOUT, settings: { ...SETTINGS, theme: "light", accent: "sky" } };
   test.use({ viewport: { width: 1440, height: 900 }, store: sky });

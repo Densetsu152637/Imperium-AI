@@ -2,10 +2,14 @@
 // one line per tool, and the authority they run with. Phrasing elements only: the card draws it in
 // a paragraph.
 
-import { Fragment } from "react";
+import { Fragment, type ReactNode } from "react";
 
 import { effectWords, type ToolEffects } from "../sessions/toolEffects.ts";
 import { PERMISSION_MODES } from "../settings/permissionModes.ts";
+
+/** A card's scope line for `effects`; none for a harness that declares no tool. */
+export const toolEffectsScope = (effects: ToolEffects | undefined): ReactNode =>
+  !effects || (effects.kind === "known" && effects.tools.length === 0) ? undefined : <ToolEffectsNote effects={effects} />;
 
 /** For a harness that declares a tool, or that could not be read. */
 export function ToolEffectsNote({ effects }: { effects: ToolEffects }) {

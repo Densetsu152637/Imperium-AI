@@ -5,7 +5,7 @@
 import { describeOutcome } from "@imperium/client";
 import { ApprovalCard, EmptyState } from "@imperium/ui";
 
-import { ToolEffectsNote } from "../components/ToolEffectsNote.tsx";
+import { toolEffectsScope } from "../components/ToolEffectsNote.tsx";
 import type { ApprovalItem } from "../sessions/approvals";
 import type { ToolEffects } from "../sessions/toolEffects";
 
@@ -24,11 +24,6 @@ export function ApprovalsPanel({
   if (approvals.length === 0) {
     return <EmptyState className="compact" title="Nothing to approve" body="Requests that need your yes or no appear here." />;
   }
-  const scopeOf = (approval: ApprovalItem) => {
-    const effects = effectsOf?.(approval);
-    if (!effects || (effects.kind === "known" && effects.tools.length === 0)) return undefined;
-    return <ToolEffectsNote key={effects.key} effects={effects} />;
-  };
   return (
     <ul className="approvals">
       {approvals.map((approval) =>
@@ -39,7 +34,7 @@ export function ApprovalsPanel({
             kind={approval.kind}
             summary={approval.summary}
             command={approval.text}
-            scope={scopeOf(approval)}
+            scope={toolEffectsScope(effectsOf?.(approval))}
             onAllow={() => onRespond(approval.id, true)}
             onDeny={() => onRespond(approval.id, false)}
           />

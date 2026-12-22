@@ -23,7 +23,14 @@ import type { PanelCtx } from "./context";
 export const approvalsPanel = ({ state, workspace }: PanelCtx): PanelSpec => ({
   id: "approvals",
   title: `Approvals (${waitingApprovals(state.data.approvals).length})`,
-  body: <ApprovalsPanel approvals={state.data.approvals} onRespond={workspace.respondToApproval} onDismiss={workspace.dismissApproval} />,
+  body: (
+    <ApprovalsPanel
+      approvals={state.data.approvals}
+      onRespond={workspace.respondToApproval}
+      onDismiss={workspace.dismissApproval}
+      effectsOf={({ session_id }) => (session_id === undefined ? undefined : state.toolEffectsOf(session_id))}
+    />
+  ),
 });
 
 /** The open session's subagents. */

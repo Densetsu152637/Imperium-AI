@@ -49,7 +49,8 @@
 //! - what else the daemon keeps for the user (the webview's `GATED_METHODS`): an environment's
 //!   folders, its deletion and its agents', plugins and marketplaces, downloading, testing,
 //!   benchmarking and unloading models, an agent's review, attaching a plain path, archiving,
-//!   rewinding files, rejecting a hunk and acknowledging a pull request's untrusted text;
+//!   rewinding files, rejecting a hunk, acknowledging a pull request's untrusted text, and
+//!   checking a session's harness as that session finds it (`harnesses.check`, which only reads);
 //! - `config.set` of every setting that is not one an agent may set ([`AGENT_SETTABLE`]): the
 //!   phone, API, terminal and runtime settings, the ones that widen what agents may do, where
 //!   files are kept, which model runs, and any setting added later, and of no other key.
@@ -64,7 +65,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 77] = [
+const METHODS: [&str; 78] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -142,6 +143,7 @@ const METHODS: [&str; 77] = [
     "session.rewind",
     "session.review_hunk",
     "pull_requests.set_monitor",
+    "harnesses.check",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);

@@ -4,7 +4,10 @@
 // imports) and the session's permission mode: when either changes, what was read before is not
 // shown. Run its tests with `pnpm test`.
 
+import type { SessionState } from "@imperium/client";
 import type { HarnessesCheckParams, HarnessesCheckResult, HarnessInfo, HarnessTool, SessionSummary } from "@imperium/protocol";
+
+import { waitingApprovals, type ApprovalItem } from "./approvals.ts";
 
 /** What the calls a harness makes may do without asking: the session's permission mode. */
 type Authority = SessionSummary["permission_mode"];
@@ -19,7 +22,7 @@ export type ToolEffects = { key: string; authority: Authority } & (
 type HarnessSession = Pick<SessionSummary, "session_id" | "harness" | "permission_mode">;
 
 /** The closure hash and the authority, as one key. */
-export const effectsKey = (harness: HarnessInfo, authority: Authority): string => `${harness.closure_hash ?? "no hash"}:${authority ?? "no mode"}`;
+export const effectsKey = (harness: HarnessInfo, authority: Authority): string => `${harness.closure_hash ?? `${harness.name} without a hash`}:${authority ?? "no mode"}`;
 
 /** What `result` says of the tools of `harness`, when it is about the very closure the session runs. */
 export function toolEffects(harness: HarnessInfo, authority: Authority, result: HarnessesCheckResult): ToolEffects {
@@ -52,8 +55,40 @@ export function effectsReader(check: (params: HarnessesCheckParams) => Promise<H
   };
 }
 
-/** The built-ins of `tools` that run a tool by name, which say nothing of which one. */
-const BY_NAME: ReadonlySet<string> = new Set(["call_tool", "mcp_call", "dispatch", "dispatch_all"]);
+/**
+ * What a card of `session` shows, from the effects read so far. Undefined for the native loop;
+ * a session or a harness nothing is known of yet is said to be unknown, never left out.
+ */
+export function effectsFor(session: HarnessSession | undefined, held: ReadonlyMap<string, ToolEffects>): ToolEffects | undefined {
+  if (!session) return { key: "no session", authority: undefined, kind: "unknown", reason: "its session is not listed in this window" };
+  const { harness, permission_mode: authority } = session;
+  if (!harness || harness.name === "native") return undefined;
+  const key = effectsKey(harness, authority);
+  return held.get(key) ?? { key, authority, kind: "unknown", reason: `${harness.name} is still being checked` };
+}
+
+/**
+ * The sessions whose cards may need effects: the open one, and each a waiting approval is of.
+ * `key` changes when one of them, its harness or authority, or the requests waiting change.
+ */
+export function toRead(
+  sessions: Readonly<Record<string, Pick<SessionState, "summary" | "entries">>>,
+  selected: string | null,
+  approvals: readonly ApprovalItem[],
+): { sessions: HarnessSession[]; key: string } {
+  const waiting = waitingApprovals(approvals).filter((approval) => approval.session_id !== undefined);
+  const ids = new Set([selected, ...waiting.map((approval) => approval.session_id)]);
+  const wanted = [...ids].flatMap((id) => (id && sessions[id] ? [sessions[id]] : []));
+  const parts = wanted.map(({ summary, entries }) => [
+    summary.session_id,
+    summary.harness ? effectsKey(summary.harness, summary.permission_mode) : null,
+    entries.flatMap((entry) => (entry.kind === "permission" && !entry.answered ? [entry.requestId] : [])),
+  ]);
+  return { sessions: wanted.map(({ summary }) => summary), key: JSON.stringify([parts, waiting.map(({ id }) => id)]) };
+}
+
+/** The effects that run a tool chosen at run time, which say nothing of which one: any of the frame's. */
+const ANY_TOOL: ReadonlySet<string> = new Set(["model.loop", "tools.call_tool", "tools.mcp_call", "tools.dispatch", "tools.dispatch_all"]);
 
 const AREAS: readonly (readonly [prefix: string, words: string])[] = [
   ["model.", "call models"],
@@ -66,10 +101,10 @@ const AREAS: readonly (readonly [prefix: string, words: string])[] = [
 
 /** What a tool can do, in words: the areas its effects are in, and the engine's tools it names. */
 export function effectWords({ effects, named_tools }: HarnessTool): string[] {
-  const typed = effects.filter((effect) => effect.startsWith("tools.")).map((effect) => effect.slice("tools.".length)).filter((tool) => tool !== "refuse");
-  const named = [...new Set([...named_tools, ...typed.filter((tool) => !BY_NAME.has(tool))])].sort();
+  const typed = effects.filter((effect) => effect.startsWith("tools.") && effect !== "tools.refuse" && !ANY_TOOL.has(effect)).map((effect) => effect.slice("tools.".length));
+  const named = [...new Set([...named_tools, ...typed])].sort();
   // A tool picked at run time is not named, so the list is never given as complete.
-  const open = typed.some((tool) => BY_NAME.has(tool));
+  const open = effects.some((effect) => ANY_TOOL.has(effect));
   const runs = named.length > 0 ? [`run ${named.join(", ")}${open ? " and any other tool the session allows" : ""}`] : open ? ["run any tool the session allows"] : [];
   const areas = AREAS.filter(([prefix]) => effects.some((effect) => effect.startsWith(prefix))).map(([, words]) => words);
   const known = ["tools.", ...AREAS.map(([prefix]) => prefix)];

@@ -83,6 +83,7 @@ import { type QueueChange } from "../sessions/queue";
 import { startedByNote } from "../sessions/agents";
 import { branchNote } from "../sessions/branches";
 import { activeProfile } from "../sessions/profiles";
+import type { ToolEffects } from "../sessions/toolEffects";
 import { QueueView } from "./QueueView";
 import { ResumeControls, describePolicy } from "./ResumeControls";
 import { EntryView, PlanView } from "./SessionEntries";
@@ -134,6 +135,8 @@ type Props = {
   runtimeInstall?: RuntimeInstallJob | null;
   /** The latest `model.residency` move made for each local model, which the status line words. */
   residency?: Residency;
+  /** What the own tools of the session's harness can do, said on its permission requests. */
+  toolEffects?: ToolEffects;
   /** Answers the status line's budget question: send the waiting message anyway, or drop it. */
   onBudget?: (confirm: boolean) => void;
   /** Opens a subagent's log in this panel (from its line in the transcript). */
@@ -185,6 +188,7 @@ export function SessionPanel({
   focusEvent = null,
   runtimeInstall = null,
   residency = {},
+  toolEffects,
   onBudget,
   onOpenAgent,
   onBranch,
@@ -386,6 +390,7 @@ export function SessionPanel({
               agentName={(id) => agentName(session, id)}
               onBranch={archived ? undefined : onBranch}
               capped={session.summary.capped === true}
+              toolEffects={toolEffects}
             />
           ),
         )}

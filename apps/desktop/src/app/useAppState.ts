@@ -11,6 +11,7 @@ import { useEnvironments } from "../environments/useEnvironments";
 import { getLayout } from "../layout/state";
 import { ModBus } from "../mods/ModFrame";
 import type { SessionSort } from "../panels/NavigationPanels";
+import { useToolEffects } from "../sessions/useToolEffects";
 import { cachedSessions } from "../shared/cache";
 import type { Status } from "../shared/ConnectionBanner";
 import { detachedPanelId } from "../shared/panelWindows";
@@ -48,6 +49,8 @@ export function useAppState() {
   const fold = useFoldState(settings.uiScale, overlays.editingLayout, overlays.setEditingLayout);
   const updates = useUpdates();
   const data = useDaemonData();
+  /** What the own tools of a session's harness can do, for its approval cards. */
+  const toolEffectsOf = useToolEffects({ client, sessions: store.sessions, selected: store.selected, approvals: data.approvals });
   const modBus = useMemo(() => new ModBus(), []);
   const failures = useFailures();
   // The app's own questions (spend past a budget, save a transcript with a warning): ConfirmDialog.
@@ -74,6 +77,7 @@ export function useAppState() {
     fold,
     updates,
     data,
+    toolEffectsOf,
     modBus,
     failures,
     confirmDialog,

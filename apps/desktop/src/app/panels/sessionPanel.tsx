@@ -69,6 +69,7 @@ const agentBody = ({ state, actions }: PanelCtx, session: SessionState, viewedTa
       client={client}
       runtimeInstall={runtimeInstall}
       residency={residency}
+      toolEffects={state.toolEffectsOf(session.summary.session_id)}
     />
   );
 };
@@ -108,6 +109,7 @@ const openSessionBody = ({ state, actions }: PanelCtx, session: SessionState): R
       focusEvent={searchFocus?.sessionId === session.summary.session_id ? searchFocus : null}
       runtimeInstall={runtimeInstall}
       residency={residency}
+      toolEffects={state.toolEffectsOf(session.summary.session_id)}
       onBudget={answerBudget}
       onOpenAgent={showAgent}
       onBranch={client ? branchFrom : undefined}

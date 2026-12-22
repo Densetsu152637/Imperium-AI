@@ -31,8 +31,6 @@ enum Reply {
 #[derive(Debug)]
 struct Pending {
     info: ApprovalInfo,
-    /// The session whose call the request stands for, when it is one (a bridged tool call).
-    session_id: Option<String>,
     reply: Reply,
 }
 
@@ -65,12 +63,12 @@ impl Approvals {
             summary,
             requested_at: Local::now().to_rfc3339(),
             text,
+            session_id,
         };
         self.lock().insert(
             id,
             Pending {
                 info: info.clone(),
-                session_id,
                 reply,
             },
         );
@@ -212,7 +210,9 @@ impl Approvals {
         let ids: Vec<u64> = self
             .lock()
             .iter()
-            .filter(|(_, p)| p.info.kind == kind && p.session_id.as_deref() == Some(session_id))
+            .filter(|(_, p)| {
+                p.info.kind == kind && p.info.session_id.as_deref() == Some(session_id)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -253,6 +253,23 @@ mod tests {
         assert_eq!(a.try_recv(), Ok(false));
         assert!(b.try_recv().is_err(), "B's card was answered");
         assert_eq!(approvals.list().len(), 1);
+    }
+
+    #[test]
+    fn a_request_names_its_session_to_every_client_and_one_without_names_none() {
+        let (_home, state) = daemon();
+        let approvals = Approvals::default();
+        let mut notices = state.announcements();
+        let _tool = approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let _push = approvals.request(&state, "push", "push it".into());
+        assert_eq!(notices.try_recv().unwrap().params["session_id"], "A");
+        assert_eq!(
+            notices.try_recv().unwrap().params.get("session_id"),
+            None,
+            "a request of no session"
+        );
+        let listed: Vec<_> = approvals.list().into_iter().map(|a| a.session_id).collect();
+        assert_eq!(listed, [Some("A".to_string()), None]);
     }
 
     #[test]

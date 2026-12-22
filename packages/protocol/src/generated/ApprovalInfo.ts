@@ -9,4 +9,9 @@ kind: string, summary: string, requested_at: string,
  * For a request whose text may be edited before it is used (a `reply` to a review
  * thread), the exact text that will be posted; `approvals.respond` may send an edited one.
  */
-text?: string, };
+text?: string, 
+/**
+ * The session whose call the request stands for, when it is one: a client can say what that
+ * session's harness may do. Absent from daemons that predate it.
+ */
+session_id?: string, };

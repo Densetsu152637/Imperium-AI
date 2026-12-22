@@ -9,7 +9,7 @@ import type { HarnessesCheckParams, HarnessesCheckResult, HarnessInfo, HarnessTo
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { effectsReader, effectWords, toolEffects, type ToolEffects } from "../src/sessions/toolEffects.ts";
+import { effectsFor, effectsKey, effectsReader, effectWords, toolEffects, toRead, type ToolEffects } from "../src/sessions/toolEffects.ts";
 
 // Node strips types but does not compile JSX: the shared components' own hook does.
 register("../../../packages/ui/test/tsx-hooks.mjs", import.meta.url);
@@ -89,4 +89,39 @@ test("effects are put in words, and one with no words is named", () => {
   const words = effectWords({ ...note, effects: ["model.chat", "tools.read_file", "tools.refuse", "weather.set"], named_tools: [] });
   assert.deepEqual(words, ["run read_file", "call models", "weather.set"]);
   assert.deepEqual(effectWords({ ...note, named_tools: [] }), ["run any tool the session allows"]);
+});
+
+test("a tool that hands the choice to a model or a name can run any tool of the session", () => {
+  const loop = { ...note, effects: ["context.current", "model.loop"] };
+  assert.deepEqual(effectWords({ ...loop, named_tools: [] }), ["run any tool the session allows", "call models", "read and change the conversation"]);
+  assert.equal(effectWords({ ...loop, named_tools: ["read_file"] })[0], "run read_file and any other tool the session allows");
+  for (const effect of ["model.loop", "tools.call_tool", "tools.mcp_call", "tools.dispatch", "tools.dispatch_all"]) {
+    assert.equal(effectWords({ ...note, effects: [effect], named_tools: [] })[0], "run any tool the session allows", effect);
+  }
+});
+
+test("a card finds its session's effects, and says when they are not known yet", () => {
+  const session = { session_id: "s1", harness, permission_mode: "ask" } as const;
+  const known = toolEffects(harness, "ask", checked());
+  const held = new Map([[known.key, known]]);
+  assert.equal(effectsFor(session, held), known);
+  // Read for another authority or closure: not shown for this one.
+  assert.equal(effectsFor({ ...session, permission_mode: "full" }, held)?.kind, "unknown");
+  assert.match(panel(effectsFor(session, new Map())), /is not known: user:tooled is still being checked/);
+  assert.match(panel(effectsFor(undefined, held)), /is not known: its session is not listed in this window/);
+  assert.equal(effectsFor({ ...session, harness: { name: "native" } }, held), undefined);
+  assert.notEqual(effectsKey({ name: "user:a" }, "ask"), effectsKey({ name: "user:b" }, "ask"));
+});
+
+test("the open session and those with a waiting approval are read, again for each new request", () => {
+  type Known = Parameters<typeof toRead>[0];
+  const state = (id: string, entries: unknown[] = []) => ({ summary: { session_id: id, harness, permission_mode: "ask" }, entries });
+  const sessions = { s1: state("s1"), s2: state("s2"), s3: state("s3") } as unknown as Known;
+  const waiting = { ...approval, session_id: "s2" };
+  const first = toRead(sessions, "s1", [waiting, { ...approval, id: 2, session_id: "s3", withdrawn: "late" }, { ...approval, id: 3, session_id: "gone" }]);
+  assert.deepEqual(first.sessions.map((session) => session.session_id), ["s1", "s2"]);
+  assert.equal(toRead(sessions, "s1", [waiting]).key, toRead(sessions, "s1", [waiting]).key);
+  assert.notEqual(toRead(sessions, "s1", [waiting]).key, toRead(sessions, "s1", [waiting, { ...waiting, id: 9 }]).key);
+  const asking = { ...sessions, s1: state("s1", [{ kind: "permission", requestId: 7, answered: false }]) } as unknown as Known;
+  assert.notEqual(toRead(asking, "s1", []).key, toRead(sessions, "s1", []).key);
 });

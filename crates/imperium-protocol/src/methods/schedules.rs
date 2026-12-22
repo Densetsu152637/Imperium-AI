@@ -471,6 +471,11 @@ pub struct ApprovalInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub text: Option<String>,
+    /// The session whose call the request stands for, when it is one: a client can say what that
+    /// session's harness may do. Absent from daemons that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
 }
 
 /// `approvals.list`: pending approval requests.

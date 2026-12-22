@@ -20,6 +20,7 @@ Steps
 | 8 | Capped session | Open a session started from untrusted review comments | The footer shows a warn badge "capped (review wake)"; its tooltip: "Every call that is not a read asks, whatever the mode or the rules say, and an approval covers one call only..."; the card offers Allow and Deny only |
 | 9 | Nothing pending | Open the Approvals panel when idle | Empty state "Nothing to approve - Requests that need your yes or no appear here." |
 | 10 | A request is taken back | With code mode on, leave a program's request unanswered past its approval wait (`harness.script_approval_wait_secs`) | The transcript card loses its buttons and reads "Withdrawn: <reason>". For unattended work, the Approvals panel card does the same and offers "Dismiss" and stays until dismissed; the title count, the titlebar attention mark and the palette count drop, the first-run tour is no longer held, and "Approvals" (Mod+Shift+A) says there is nothing to approve when no other request waits |
+| 11 | A profile with tools of its own | In a session on a Ratio profile that declares tools, leave a request waiting | Above the buttons the card (transcript and Approvals panel) names each declared tool and what it can do, with the permission mode; one that lets a model pick reads "can run any tool the session allows". While the profile is being checked, or if it cannot be, the card says what its tools can do is not known; the line goes once answered |
 
 Success criteria
 
@@ -62,3 +63,4 @@ What changed
 - 2026-12-22 PP/4/fix-r1: step 4: a web fetch and a media tool offer no session allowance either, and a web fetch no "Always allow"; not yet walked.
 - 2026-12-22 65/3b: step 10 added (withdrawn requests); not yet walked.
 - UX-PROJECTS-MOVE/fix-r1: a session moved to "Unsorted" is not offered "Always allow <pattern>"; edge branch added at step 5.
+- 2026-12-22 HL-AI/S1: step 11 added (what a profile's own tools can do, on the card); not yet walked.
