@@ -2,7 +2,7 @@
 // are scanned and which one downloads go to, which models can be removed from disk, and the daemon
 // calls of Remove and Unload, as pure functions over an injected `call` (test/localModelsDialog.test.ts).
 
-import type { LocalModelListResult, LocalModelRow, ModelRemoveResult } from "@imperium/protocol";
+import type { LocalModelListResult, LocalModelRow, ModelRemoveResult, RuntimeStatusResult } from "@imperium/protocol";
 
 /** Calls a daemon method; the app's `DaemonClient.call` (or `callAsUser`) fits. */
 export type Call = <T>(method: string, params?: unknown) => Promise<T>;
@@ -49,3 +49,29 @@ export const unloadModel = (call: Call, row: Pick<LocalModelRow, "id">): Promise
 /** Takes a folder out of `models.folders` (the user's own call); the files stay. */
 export const removeFolder = (call: Call, path: string): Promise<LocalModelListResult> =>
   call<LocalModelListResult>("models.remove_folder", { path });
+
+/**
+ * The build of Imperium's llama.cpp by the number the server reports (`--version`), never the
+ * pinned release's label.
+ */
+export const runtimeBuildName = (status: Pick<RuntimeStatusResult, "build">): string =>
+  status.build != null ? `b${status.build}` : "(build unknown)";
+
+/** Where an answer to the "make default" offer is remembered, so it is made only once. */
+export const DEFAULT_OFFER_KEY = "imperium.local.defaultOffer";
+
+export const defaultOfferAnswered = (store: Pick<Storage, "getItem">): boolean => store.getItem(DEFAULT_OFFER_KEY) !== null;
+
+export const answerDefaultOffer = (store: Pick<Storage, "setItem">): void => store.setItem(DEFAULT_OFFER_KEY, "answered");
+
+/**
+ * The model to offer as the default: the first one that can run, once a download or a scan found
+ * one, while no default is set, local models are on and the offer was not answered.
+ */
+export function defaultOffer(
+  listing: Pick<LocalModelListResult, "default_model" | "local_enabled" | "models">,
+  answered: boolean,
+): LocalModelRow | null {
+  if (answered || listing.default_model || !listing.local_enabled) return null;
+  return listing.models.find((row) => row.enabled && !row.problem && (row.loaded || row.placement !== "none")) ?? null;
+}

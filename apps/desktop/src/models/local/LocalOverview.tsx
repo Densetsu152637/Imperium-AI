@@ -27,7 +27,18 @@ import { LOCAL_OFF_NOTE, localEnabled, offReason, rowIsOff, runRescan, setLocalE
 import { arrangeModels, markOf, type ModelMark } from "../modelPrefs";
 import { HfDownload } from "./HfDownload";
 import { RuntimeCard } from "./RuntimeCard";
-import { canRemove, downloadFolders, removeFolder, removeModel, removeQuestion, removedText, unloadModel } from "./overview";
+import {
+  answerDefaultOffer,
+  canRemove,
+  defaultOffer,
+  defaultOfferAnswered,
+  downloadFolders,
+  removeFolder,
+  removeModel,
+  removeQuestion,
+  removedText,
+  unloadModel,
+} from "./overview";
 
 const GIB = 1024 ** 3;
 
@@ -54,7 +65,7 @@ function placement(row: LocalModelRow): string {
 
 /** A context length in words: 131072 → "128K". */
 function context(tokens: number | null): string {
-  if (!tokens) return "?";
+  if (!tokens) return "unknown";
   return tokens >= 1024 ? `${Math.round(tokens / 1024)}K` : String(tokens);
 }
 
@@ -326,6 +337,11 @@ function ModelTable({
     // `models.default` is the user's own setting: the app's own connection.
     callAsUser<ModelUseResult>(client, "models.use", { model: localSpec(row) }).then(onChanged, (failure) => setError(message(failure)));
   };
+  const offered = defaultOffer(listing, offerAnswered);
+  const answerOffer = () => {
+    answerDefaultOffer(localStorage);
+    setOfferAnswered(true);
+  };
   const test = async (row: LocalModelRow) => {
     if (!client) return;
     setTesting(row.path);
@@ -514,7 +530,7 @@ function ModelRows({
               </Badge>
             )}
             <span className="muted spec-inline">
-              {row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context > 0 && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
+              {row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context != null && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
             </span>
             <span className="muted fit-inline">{fit}</span>
           </span>
@@ -524,13 +540,13 @@ function ModelRows({
         <td
           role="cell"
           title={
-            row.context > 0
+            row.context != null
               ? `Trained for ${context(row.context_length)} tokens; one agent may use up to ${context(row.context)}${row.context_auto ? " (auto: what fits in memory)" : ""}. The KV cache reserves ${context(row.pool_tokens)} now and grows on demand.`
               : undefined
           }
         >
           {context(row.context_length)}
-          {row.context > 0 && row.context !== row.context_length && <span className="muted"> · {context(row.context)}/agent</span>}
+          {row.context != null && row.context !== row.context_length && <span className="muted"> · {context(row.context)}/agent</span>}
         </td>
         <td role="cell" className="model-fit">
           <Badge tone={row.loaded ? "ok" : "neutral"} title={row.problem ?? `needs ${gib(row.required_bytes)}`}>
