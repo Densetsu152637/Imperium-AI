@@ -1,9 +1,10 @@
 //! Background commands in a remote runtime: the command runs in the runtime behind a local
 //! client, its first line (the runtime's process id for it) is taken and never shown, and
 //! stopping it, or the session, is a second call to the runtime that stops its process group. A
-//! foreground command is ended the same way when the session's commands are ended for good.
+//! foreground command is ended the same way when the session's commands are ended for good, or its
+//! call is given up.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,8 +34,13 @@ struct Fake {
     survive: AtomicBool,
     /// How many times started commands' waiters waited for `finished`.
     finished: Arc<AtomicUsize>,
-    /// The foreground scripts that ran; none of them ends by itself.
+    /// The foreground scripts that ran; none of them ends by itself unless `ends_at_once`.
     held: Mutex<Vec<String>>,
+    ends_at_once: AtomicBool,
+    /// How many stop calls began.
+    stopping: AtomicUsize,
+    /// How long a stop call takes, in milliseconds.
+    stop_takes_ms: AtomicU64,
 }
 
 struct FakeChild {
@@ -149,8 +155,9 @@ impl Runner for Fake {
             self.held.lock().unwrap().push(script);
             Vec::new()
         };
+        let ends = probe || self.ends_at_once.load(Ordering::SeqCst);
         Box::pin(async move {
-            if !probe {
+            if !ends {
                 std::future::pending::<()>().await;
             }
             Ok(RunOutput {
@@ -181,6 +188,10 @@ impl Runner for Fake {
         // The stop call runs from `/`, not the workspace folder.
         assert_eq!(spec.args[..4], ["exec", "-i", "-w", "/"], "{spec}");
         let script = spec.args.last().unwrap().clone();
+        self.stopping.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(
+            self.stop_takes_ms.load(Ordering::SeqCst),
+        ));
         if self.unreachable.load(Ordering::SeqCst) {
             // The client ran and failed: no error to start it, only a code and a message.
             return Ok(RunOutput {
@@ -438,10 +449,11 @@ async fn remote_entries_count_toward_the_limit_and_a_session_stop_stops_each() {
     assert_eq!(processes.running(), 0);
 }
 
-/// Runs a long foreground command until the session's commands are ended for good; returns what
-/// the call says.
-async fn ended_in_the_foreground(fake: &Arc<Fake>) -> String {
-    let workspace = docker(fake);
+/// Starts a long foreground command and returns its call once the runtime has it.
+async fn in_the_foreground(
+    fake: &Fake,
+    workspace: &Workspace,
+) -> tokio::task::JoinHandle<Result<String, ToolError>> {
     let runs = workspace.clone();
     let running = tokio::spawn(async move {
         let arguments = r#"{"command":"sleep 600","timeout_s":600}"#;
@@ -449,10 +461,26 @@ async fn ended_in_the_foreground(fake: &Arc<Fake>) -> String {
     });
     for _ in 0..100 {
         if !fake.held.lock().unwrap().is_empty() {
-            break;
+            return running;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    panic!("the command never started");
+}
+
+/// The file the only foreground script keeps its command's process id in.
+fn pid_file(fake: &Fake) -> String {
+    let script = fake.held.lock().unwrap()[0].clone();
+    let file = script.split('"').nth(1).unwrap().to_string();
+    assert!(file.contains("imperium-pid-"), "{script}");
+    file
+}
+
+/// Runs a long foreground command until the session's commands are ended for good; returns what
+/// the call says.
+async fn ended_in_the_foreground(fake: &Arc<Fake>) -> String {
+    let workspace = docker(fake);
+    let running = in_the_foreground(fake, &workspace).await;
     let processes = workspace.processes().clone();
     tokio::task::spawn_blocking(move || processes.stop_all_now())
         .await
@@ -479,10 +507,68 @@ async fn ending_the_sessions_commands_ends_a_foreground_command_in_the_runtime()
     // One call to the runtime, which finds the command by the file its script made.
     let stops = fake.stops();
     assert_eq!(stops.len(), 1, "{stops:?}");
-    let script = fake.held.lock().unwrap()[0].clone();
-    let file = script.split('"').nth(1).unwrap();
-    assert!(file.contains("imperium-pid-"), "{script}");
-    assert!(stops[0].contains(file), "{} has not {file}", stops[0]);
+    let file = pid_file(&fake);
+    assert!(stops[0].contains(&file), "{} has not {file}", stops[0]);
+}
+
+/// A caller that drops the call ends the command in the runtime too, and ending the session's
+/// commands for good right after waits for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreground_call_that_is_dropped_ends_its_command_in_the_runtime() {
+    let fake = Fake::with_tools("");
+    fake.stop_takes_ms.store(500, Ordering::SeqCst);
+    let workspace = docker(&fake);
+    let running = in_the_foreground(&fake, &workspace).await;
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+
+    let processes = workspace.processes().clone();
+    tokio::task::spawn_blocking(move || processes.stop_all_now())
+        .await
+        .unwrap();
+    let stops = fake.stops();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    let file = pid_file(&fake);
+    assert!(stops[0].contains(&file), "{} has not {file}", stops[0]);
+}
+
+/// The call is dropped while the halt's own stop call is on its way: that call is still waited
+/// for, and no second one is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_dropped_during_its_stop_is_still_waited_for() {
+    let fake = Fake::with_tools("");
+    fake.stop_takes_ms.store(1_000, Ordering::SeqCst);
+    let workspace = docker(&fake);
+    let running = in_the_foreground(&fake, &workspace).await;
+    let processes = workspace.processes().clone();
+    let ending = tokio::task::spawn_blocking(move || processes.stop_all_now());
+    for _ in 0..500 {
+        if fake.stopping.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    ending.await.unwrap();
+    assert_eq!(fake.stops().len(), 1);
+    assert_eq!(fake.stopping.load(Ordering::SeqCst), 1);
+}
+
+/// A command that ended by itself is not stopped afterwards.
+#[tokio::test]
+async fn a_foreground_command_that_ended_is_not_stopped() {
+    let fake = Fake::with_tools("");
+    fake.ends_at_once.store(true, Ordering::SeqCst);
+    let workspace = docker(&fake);
+    call(&workspace, "run_command", r#"{"command":"ls"}"#)
+        .await
+        .unwrap();
+    let processes = workspace.processes().clone();
+    tokio::task::spawn_blocking(move || processes.stop_all_now())
+        .await
+        .unwrap();
+    assert_eq!(fake.stopping.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,8 +6,8 @@ use std::cmp::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use crate::processes::{STOP_CALL, remote_marker, session_over};
-use crate::runtime::{Remote, RunOutput, sh_quote, stop_reached};
+use crate::processes::{Foreground, STOP_CALL, remote_marker, session_over};
+use crate::runtime::{ProcessSpec, Remote, RunOutput, Runner, sh_quote, stop_reached};
 use crate::search::{GrepQuery, MAX_GREP_FILE, MAX_OUTPUT_CHARS, MAX_VISITED};
 use crate::workspace::RemoteFolders;
 use crate::{ToolError, Workspace};
@@ -141,9 +141,47 @@ pub(crate) async fn command(
     run(workspace, remote(workspace)?, line, None, timeout).await
 }
 
+/// The call that ends a foreground command in the runtime. The command stays counted until this is
+/// dropped, so [`crate::Processes::stop_all_now`] waits for a call that is being made.
+struct StopCall {
+    runner: Arc<dyn Runner>,
+    spec: ProcessSpec,
+    _counted: Arc<Foreground>,
+}
+
+impl StopCall {
+    /// Makes the call, on a thread that may block; whether the runtime confirmed the stop.
+    fn make(self) -> bool {
+        self.runner
+            .run_blocking(&self.spec, STOP_CALL)
+            .is_ok_and(|output| stop_reached(&output.stdout))
+    }
+}
+
+/// Makes its [`StopCall`] when it is dropped with it: the caller gave the command up (a bridged
+/// call whose session is stopped, a cancelled turn), which here ends only the client.
+struct StopOnDrop(Option<StopCall>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let Some(call) = self.0.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || call.make());
+            }
+            Err(_) => {
+                call.make();
+            }
+        }
+    }
+}
+
 /// Runs an agent's foreground command in the root folder inside the runtime. When the session's
-/// commands are ended for good ([`crate::Processes::stop_all_now`]) the command is ended in the
-/// runtime as well as its client here, and none starts after that.
+/// commands are ended for good ([`crate::Processes::stop_all_now`]), or the caller drops this
+/// before the command ended, the command is ended in the runtime as well as its client here. None
+/// starts once the session's commands are ended for good.
 pub(crate) async fn foreground(
     workspace: &Workspace,
     line: &str,
@@ -153,34 +191,34 @@ pub(crate) async fn foreground(
     let marker = remote_marker("fg");
     let script = Remote::foreground_script(line, &marker);
     // Counted until the command is gone, so whoever ends it can wait for that.
-    let counted = workspace.processes().foreground();
+    let counted = Arc::new(workspace.processes().foreground());
     // Registered before the command starts, so a halt sent meanwhile is not missed.
     let mut halted = std::pin::pin!(counted.halted());
     halted.as_mut().enable();
     if counted.closed() {
         return Err(session_over());
     }
+    let mut stop = StopOnDrop(Some(StopCall {
+        runner: Arc::clone(&remote.runner),
+        // Run from `/`: the workspace folder may be gone by now, and the stop needs none.
+        spec: remote
+            .target
+            .command("/", &Remote::stop_foreground_script(&marker)),
+        _counted: Arc::clone(&counted),
+    }));
     // Dropping the run, as a halt does here, ends the client.
     let finished = tokio::select! {
         biased;
         () = halted => None,
         output = run(workspace, remote, &script, None, timeout) => Some(output),
     };
+    let call = stop.0.take();
     if let Some(output) = finished {
         return output;
     }
-    let runner = Arc::clone(&remote.runner);
-    // Run from `/`: the workspace folder may be gone by now, and the stop needs none.
-    let stop = remote
-        .target
-        .command("/", &Remote::stop_foreground_script(&marker));
-    let reached = tokio::task::spawn_blocking(move || {
-        runner
-            .run_blocking(&stop, STOP_CALL)
-            .is_ok_and(|output| stop_reached(&output.stdout))
-    })
-    .await
-    .unwrap_or(false);
+    let reached = tokio::task::spawn_blocking(move || call.is_some_and(StopCall::make))
+        .await
+        .unwrap_or(false);
     if reached {
         return Err(session_over());
     }

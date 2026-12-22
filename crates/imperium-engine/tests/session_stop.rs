@@ -13,13 +13,16 @@ use imperium_api::{
     AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest, ToolCheck, ToolContext,
     ToolFuture, ToolProvider, ToolSpec,
 };
+use imperium_engine::bridge::BridgeWait;
 use imperium_engine::ratio::{Harness, Keys, MemoryJournal, compile};
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, PermissionDecision, SendMode, SessionEvent, SessionStatus,
 };
-use imperium_tools::runtime::{BoxFuture, RunFuture, SpawnEnd, Spawned, SpawnedChild};
+use imperium_tools::runtime::{
+    BoxFuture, RunFuture, STOP_SENTINEL, SpawnEnd, Spawned, SpawnedChild,
+};
 use imperium_tools::{ProcessSpec, Remote, RunOutput, Runner, ToolError, Workspace};
 use ratio::frame::Card;
 use ratio::{MemoryRegistry, PackageId, RelPath, Source};
@@ -1065,4 +1068,89 @@ async fn a_background_command_that_starts_after_the_stop_is_ended_at_once() {
     assert_eq!(session.workspace().processes().running(), 0);
     reaches(&runtime.ended, 1, "commands ended").await;
     assert!(session.is_stopped());
+}
+
+/// A runtime whose foreground commands never end by themselves; it records their scripts and the
+/// calls that stop them.
+#[derive(Debug, Default)]
+struct HeldRuntime {
+    entered: tokio::sync::Notify,
+    held: Mutex<Vec<String>>,
+    stops: Mutex<Vec<String>>,
+    stopped: AtomicUsize,
+}
+
+impl Runner for HeldRuntime {
+    fn run<'a>(
+        &'a self,
+        spec: &'a ProcessSpec,
+        _stdin: Option<&'a [u8]>,
+        _timeout: Duration,
+    ) -> RunFuture<'a> {
+        Box::pin(async move {
+            let script = spec.args.last().cloned().unwrap_or_default();
+            if script.contains("imperium-pid-") {
+                self.held.lock().unwrap().push(script);
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(RunOutput {
+                code: Some(0),
+                ..RunOutput::default()
+            })
+        })
+    }
+
+    fn run_blocking(&self, spec: &ProcessSpec, _timeout: Duration) -> Result<RunOutput, ToolError> {
+        let script = spec.args.last().cloned().unwrap_or_default();
+        self.stops.lock().unwrap().push(script);
+        self.stopped.fetch_add(1, Ordering::SeqCst);
+        Ok(RunOutput {
+            code: Some(0),
+            stdout: format!("{STOP_SENTINEL}\n").into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// A stop gives up a bridged call in flight; its foreground command is ended in the remote
+/// runtime as well, as a local one is.
+#[tokio::test]
+async fn a_stop_ends_a_bridged_foreground_command_in_the_runtime() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(HeldRuntime::default());
+    let mut config = config(&url, dir.path(), false);
+    config.workspace = Workspace::remote(
+        Remote::Docker {
+            container: "web".into(),
+        },
+        &["/app".into()],
+        Arc::clone(&runtime) as Arc<dyn Runner>,
+    )
+    .unwrap();
+    config.pre_approved = vec!["run_command".into()];
+    let session = Session::spawn(config).unwrap();
+    let id = session
+        .start_tool("run_command", json!({"command": "serve"}).to_string(), true)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), runtime.entered.notified())
+        .await
+        .expect("the command runs");
+
+    session.stop();
+    let result = session.tool_result(&id, Duration::from_secs(15)).await;
+    assert!(
+        matches!(&result, BridgeWait::Done(result) if !result.ok
+            && result.output.contains("the session was stopped")),
+        "the call was not given up"
+    );
+    reaches(&runtime.stopped, 1, "stop calls").await;
+    let held = runtime.held.lock().unwrap().clone();
+    let stops = runtime.stops.lock().unwrap().clone();
+    assert_eq!((held.len(), stops.len()), (1, 1), "{stops:?}");
+    let file = held[0].split('"').nth(1).unwrap();
+    assert!(file.contains("imperium-pid-"), "{}", held[0]);
+    assert!(stops[0].contains(file), "{} has not {file}", stops[0]);
 }
