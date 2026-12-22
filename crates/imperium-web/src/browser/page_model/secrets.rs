@@ -4,11 +4,11 @@
 //! screenshot, so a field the visibility rules misjudge is still blacked out.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::{Ax, Dom, MASK, Node, card_spans, credential_field, lookup};
+use super::{Ax, Dom, MASK, Node, card_spans, credential_field, lookup, split_cards};
 
 /// How far something is drawn past a box to the left, top, right and bottom, as parts of the
 /// width of the page's root element: the snapshot's unit of length depends on the screen.
@@ -162,47 +162,101 @@ fn layout_rows<'s>(dom: &'s Dom, snapshot: &'s Value) -> impl Iterator<Item = (u
 }
 
 /// The nodes (by index) whose drawn text holds a secret, on its own or with the pieces beside
-/// it in the same block (a number written in spans).
+/// it: in the same block (a number written in spans), or in the same flex box, grid or table
+/// row, whose children are blocks of their own drawn side by side.
 fn drawn_secrets(dom: &Dom, drawn: &[(usize, String)]) -> Vec<usize> {
-    let mut blocks: HashMap<usize, (Vec<char>, Vec<usize>)> = HashMap::new();
+    let mut blocks: HashMap<usize, Vec<(usize, &str)>> = HashMap::new();
+    let mut rows: HashMap<usize, Vec<(usize, &str)>> = HashMap::new();
     let mut found = Vec::new();
     for (index, text) in drawn {
-        // A key has no spaces, so it is whole in one piece.
         if holds_secret(text) {
             found.push(*index);
         }
-        let (chars, owners) = blocks.entry(dom.block_of(*index)).or_default();
-        // One space between pieces, as between the groups of a card number.
-        if !chars.is_empty() {
-            chars.push(' ');
-            owners.push(*index);
+        let piece = (*index, text.as_str());
+        blocks.entry(dom.block_of(*index)).or_default().push(piece);
+        let mut at = Some(*index);
+        while let Some(node) = at {
+            if side_by_side(dom, node) {
+                rows.entry(node).or_default().push(piece);
+            }
+            at = dom.up(node);
         }
-        chars.extend(text.chars());
-        owners.resize(chars.len(), *index);
     }
-    for (chars, owners) in blocks.values() {
-        for (from, to) in card_spans(chars) {
-            found.extend(&owners[from..to]);
-        }
+    for pieces in blocks.values() {
+        let (owners, texts): (Vec<usize>, Vec<&str>) = pieces.iter().copied().unzip();
+        let cards = split_cards(&texts).into_iter().flatten();
+        found.extend(cards.chain(split_keys(&texts)).map(|piece| owners[piece]));
+    }
+    for pieces in rows.values() {
+        let (owners, texts): (Vec<usize>, Vec<&str>) = pieces.iter().copied().unzip();
+        let cards = split_cards(&texts)
+            .into_iter()
+            .filter(|digits| !counts(digits));
+        found.extend(cards.flatten().map(|piece| owners[piece]));
     }
     found
 }
 
-/// The nodes (by index) the accessibility tree or a read names with a secret. A control's name
-/// is all the text in it, so this finds a number whose pieces are in blocks of their own (the
-/// children of a flex box). The document's name is its title, which is not on the page.
+/// Whether the node lays its children out beside each other, each a block of its own.
+fn side_by_side(dom: &Dom, index: usize) -> bool {
+    dom.layout[index].as_ref().is_some_and(|layout| {
+        layout.display.contains("flex")
+            || layout.display.contains("grid")
+            || layout.display == "table-row"
+    })
+}
+
+/// Whether digits (given by the piece each is in) are small numbers side by side, as the days of
+/// a calendar are: one or two digits a piece, and not one in each, as in boxes for a number's
+/// digits. One in ten runs of such numbers passes for a card number by chance.
+fn counts(digits: &[usize]) -> bool {
+    let lengths: Vec<usize> = digits.chunk_by(|a, b| a == b).map(<[usize]>::len).collect();
+    lengths.iter().all(|length| *length <= 2) && lengths.contains(&2)
+}
+
+/// Which of the `pieces` of a line hold part of an Imperium key written across them. A key has no
+/// spaces, so the pieces are read with nothing between.
+fn split_keys(pieces: &[&str]) -> Vec<usize> {
+    let joined = pieces.concat();
+    let Cow::Owned(masked) = imperium_api::mask_keys(&joined) else {
+        return Vec::new();
+    };
+    // What masking changed, from the first key to the last: it keeps a key's prefix, and the
+    // last characters of a whole one.
+    let same = |a: &mut dyn Iterator<Item = u8>, b: &mut dyn Iterator<Item = u8>| {
+        a.zip(b).take_while(|(a, b)| a == b).count()
+    };
+    let from = same(&mut joined.bytes(), &mut masked.bytes());
+    let to = joined.len() - same(&mut joined.bytes().rev(), &mut masked.bytes().rev());
+    let mut start = 0;
+    let mut found = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        let end = start + piece.len();
+        if start < to && end > from {
+            found.push(index);
+        }
+        start = end;
+    }
+    found
+}
+
+/// The nodes (by index) the accessibility tree or a read names with a secret, and the elements
+/// such a name is taken from (a `<label>`, `aria-labelledby`), which draw it. A control's name is
+/// all the text in it, so this finds a number whose pieces are in blocks of their own. The
+/// document's name is its title, which is not on the page.
 fn named_secrets(dom: &Dom, ax: &[Ax], nodes: &[Node]) -> Vec<usize> {
-    let document = |role: &str| matches!(role, "RootWebArea" | "WebArea");
-    let kept = nodes
+    let kept: HashSet<i64> = nodes
         .iter()
-        .filter(|node| !document(&node.role) && holds_secret(&node.name))
-        .filter_map(|node| dom.by_backend.get(&node.backend).copied());
+        .filter(|node| dom.by_backend.contains_key(&node.backend) && holds_secret(&node.name))
+        .map(|node| node.backend)
+        .collect();
     // The browser's own name is neither cut to a length nor limited to what looks visible.
-    let named = ax
-        .iter()
-        .filter(|node| !document(&node.role) && holds_secret(&node.name))
-        .filter_map(|node| dom.by_backend.get(&node.backend).copied());
-    kept.chain(named).collect()
+    ax.iter()
+        .filter(|node| !matches!(node.role.as_str(), "RootWebArea" | "WebArea"))
+        .filter(|node| holds_secret(&node.name) || kept.contains(&node.backend))
+        .flat_map(|node| std::iter::once(&node.backend).chain(node.related.iter().flatten()))
+        .filter_map(|backend| dom.by_backend.get(backend).copied())
+        .collect()
 }
 
 /// The nodes (by index) to hide for secret text the accessibility tree has but gives no DOM node
@@ -534,6 +588,120 @@ mod tests {
         ];
         let hidden = hidden_in(&rows, &tree);
         assert_eq!(hidden.secrets, BTreeSet::from([2, 4]));
+    }
+
+    /// The nodes hidden of `pieces`, each the text of a `<span>` laid out as `item` in a `<div>`
+    /// laid out as `container`: which pieces, counting from 0.
+    fn hidden_pieces(container: &str, item: &str, pieces: &[&str]) -> Vec<usize> {
+        let boxes = [(container, [0, 0, 400, 20], "")];
+        let spans = [(item, [0, 0, 40, 20], "")];
+        let texts: Vec<[Drawn<'_>; 1]> = pieces
+            .iter()
+            .map(|text| [("inline", [0, 0, 40, 20], *text)])
+            .collect();
+        let mut rows: Vec<Row<'_>> = vec![ROOT];
+        rows.push((0, 1, "DIV", "", &boxes));
+        for text in &texts {
+            let span = i32::try_from(rows.len()).unwrap();
+            rows.push((1, 1, "SPAN", "", &spans));
+            rows.push((span, 3, "#text", "", text));
+        }
+        let hidden = hidden_in(&rows, &[]);
+        assert!(hidden.generated.is_empty());
+        (0..pieces.len())
+            .filter(|piece| {
+                let text = i64::try_from(piece * 2 + 4).unwrap();
+                hidden.secrets.contains(&text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_number_split_at_its_separators_is_hidden() {
+        let ends = ["4111-", "1111-", "1111-", "1111"];
+        assert_eq!(hidden_pieces("block", "inline", &ends), [0, 1, 2, 3]);
+        assert_eq!(hidden_pieces("flex", "block", &ends), [0, 1, 2, 3]);
+        let starts = ["Card 4111", "-1111", "-1111-1111", "is saved"];
+        assert_eq!(hidden_pieces("block", "inline", &starts), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_number_split_over_blocks_side_by_side_is_hidden_without_a_name() {
+        let groups = ["Visa", "4111", "1111", "1111", "1111"];
+        for (container, item) in [
+            ("flex", "block"),
+            ("inline-flex", "block"),
+            ("grid", "block"),
+            ("table-row", "table-cell"),
+        ] {
+            let hidden = hidden_pieces(container, item, &groups);
+            assert_eq!(hidden, [1, 2, 3, 4], "{container}");
+        }
+        // Blocks below each other are lines of their own, in a read too.
+        assert!(hidden_pieces("block", "block", &groups).is_empty());
+        let digits: Vec<&str> = "4111111111111111"
+            .split("")
+            .filter(|d| !d.is_empty())
+            .collect();
+        assert_eq!(hidden_pieces("flex", "block", &digits).len(), 16);
+    }
+
+    #[test]
+    fn the_days_of_a_calendar_are_not_a_card_number() {
+        let days: Vec<String> = (1..=31).map(|day| day.to_string()).collect();
+        let days: Vec<&str> = days.iter().map(String::as_str).collect();
+        assert!(
+            !split_cards(&days).is_empty(),
+            "some of them pass the check"
+        );
+        assert!(hidden_pieces("grid", "block", &days).is_empty());
+    }
+
+    #[test]
+    fn a_key_split_over_spans_is_hidden() {
+        let pieces = [
+            "Key: ",
+            "imk_live_",
+            "abcdefghijkl",
+            "mnopqrstuvwx",
+            ". Keep it.",
+        ];
+        assert_eq!(hidden_pieces("block", "inline", &pieces), [2, 3]);
+    }
+
+    #[test]
+    fn the_label_a_secret_name_is_taken_from_is_hidden_with_the_control() {
+        let number = "4111 1111 1111 1111";
+        let rows: [Row<'_>; 7] = [
+            ROOT,
+            (0, 1, "LABEL", "", &[("block", [0, 0, 200, 40], "")]),
+            (1, 1, "INPUT", "", &[("inline-block", [0, 0, 20, 20], "")]),
+            (1, 1, "DIV", "", &[("block", [20, 0, 90, 20], "")]),
+            (
+                3,
+                3,
+                "#text",
+                "",
+                &[("block", [20, 0, 90, 20], "4111 1111")],
+            ),
+            (1, 1, "DIV", "", &[("block", [20, 20, 90, 20], "")]),
+            (
+                5,
+                3,
+                "#text",
+                "",
+                &[("block", [20, 20, 90, 20], "1111 1111")],
+            ),
+        ];
+        let mut radio = ax("2", "radio", number, Some(3), &[]);
+        radio["name"]["sources"] = json!([{
+            "type": "relatedElement",
+            "value": {"type": "computedString", "value": number},
+            "nativeSourceValue": {"relatedNodes": [{"backendDOMNodeId": 2}]}
+        }]);
+        let tree = [ax("1", "RootWebArea", "", Some(1), &["2"]), radio];
+        let hidden = hidden_in(&rows, &tree);
+        assert_eq!(hidden.secrets, BTreeSet::from([2, 3]));
     }
 
     #[test]

@@ -13,6 +13,13 @@
   #saved { left: 40px; top: 240px; }
   #split { left: 40px; top: 340px; }
   #pay { left: 40px; top: 440px; }
+  /* Only the digits are hidden here, not the space around them: on black, only digits that show
+     are bright. */
+  #saved, #split, #dashed, #choice { background: #000; color: #ffd; }
+  #dashed { left: 40px; top: 620px; }
+  /* A number in the pieces of a flex box that names another control. */
+  #choice { display: flex; gap: 8px; left: 40px; top: 540px; width: 420px; height: 70px; }
+  #choice input { width: 20px; height: 20px; }
   #name { left: 540px; top: 40px; }
   #target { right: 60px; bottom: 50px; width: 40px; height: 30px; border: 0; background: #f00; }
   /* A number in the pieces of a flex box: each is a block of its own. */
@@ -43,6 +50,8 @@
 <p id="saved">4111 1111 1111 1111</p>
 <p id="split"><span>4012</span> <span>8888</span> <span>8888</span> <span>1881</span></p>
 <iframe id="pay" title="Payment" srcdoc="<body style='background:#ffd'>4000 0000 0000 0002</body>"></iframe>
+<label id="choice"><input type="radio" name="pay-with"><span>5200</span><span>8282</span><span>8282</span><span>8210</span></label>
+<p id="dashed"><span>5555-</span><span>5555-</span><span>5555-</span><span>4444</span></p>
 <input id="name" value="Ada Lovelace">
 <button id="flex"><span>4111</span><span>1111</span><span>1111</span><span>1111</span></button>
 <div id="tip" data-full="5105 1051 0510 5100">Card 5100</div>
