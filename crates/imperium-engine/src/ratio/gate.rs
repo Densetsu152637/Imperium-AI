@@ -754,7 +754,12 @@ impl super::RatioHost {
                         if let Some(points) = &host.safe_points {
                             // Another made-up name each time is the same mistake.
                             let unknown = host.unknown_to_session(&result.name);
-                            points.refused(if unknown { "unknown tool" } else { &result.name });
+                            let tool: &str = if unknown {
+                                "unknown tool"
+                            } else {
+                                &result.name
+                            };
+                            points.refused(tool);
                         }
                         result
                     }
