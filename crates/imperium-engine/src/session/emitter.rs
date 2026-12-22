@@ -260,6 +260,11 @@ impl PermissionBroker {
         true
     }
 
+    /// Whether the request still waits for an answer.
+    pub(crate) fn is_pending(&self, id: u64) -> bool {
+        lock(&self.pending).contains_key(&id)
+    }
+
     /// Whether the request was taken back unanswered (among the latest [`WITHDRAWN_KEPT`]).
     pub(crate) fn expired(&self, id: u64) -> bool {
         lock(&self.withdrawn).contains(&id)

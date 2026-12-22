@@ -655,6 +655,22 @@ fn offered(
     }
 }
 
+/// An error unless permission request `request_id` still waits for its answer. An answer that saves
+/// something must be to such a request: [`offered`] reads the history, which keeps answered requests
+/// and goes with the session to another project, where an old card's rule was never offered.
+fn still_waiting(session: &Session, request_id: u64) -> Result<(), ErrorObject> {
+    if session.request_pending(request_id) {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        codes::INVALID_PARAMS,
+        format!(
+            "permission request {request_id} no longer waits for an answer: nothing was saved or \
+             switched"
+        ),
+    ))
+}
+
 /// Why `session.delete` refused a caller.
 const NOT_A_USER: &str = "deleting a session needs a process of your own on the local socket (not one an agent ran, not a mod's page, not over TCP or SSH): run `imperium session delete` from your own terminal, or delete it in the desktop app";
 
@@ -723,6 +739,7 @@ impl Connection {
             }
             PermissionDecision::AllowAndSwitchMode => {
                 offered(&session, request_id, PermissionOption::AllowAndSwitchMode)?;
+                still_waiting(&session, request_id)?;
                 self.state
                     .set_permission_mode(&session, imperium_api::PermissionMode::Auto);
                 PermissionDecision::AllowAndSwitchMode
@@ -758,6 +775,7 @@ impl Connection {
                  rule with permissions.add_rule",
             ));
         }
+        still_waiting(session, request_id)?;
         for rule in rules {
             crate::permissions::add_rule(
                 &self.state,

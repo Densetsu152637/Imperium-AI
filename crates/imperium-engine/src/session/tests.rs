@@ -159,7 +159,9 @@ fn a_withdrawn_request_refuses_a_late_answer_and_only_the_latest_are_remembered(
     let broker = PermissionBroker::default();
     // Withdrawn before the answer: the answer is late, the request expired.
     let (first, mut answer) = broker.request();
+    assert!(broker.is_pending(first));
     assert!(broker.cancel(first));
+    assert!(!broker.is_pending(first));
     assert!(broker.expired(first));
     assert_eq!(
         broker.resolve(first, PermissionDecision::Allow),
@@ -176,6 +178,7 @@ fn a_withdrawn_request_refuses_a_late_answer_and_only_the_latest_are_remembered(
         broker.resolve(second, PermissionDecision::Allow),
         Resolved::Answered
     );
+    assert!(!broker.is_pending(second));
     assert!(!broker.cancel(second));
     assert!(!broker.expired(second));
     assert_eq!(

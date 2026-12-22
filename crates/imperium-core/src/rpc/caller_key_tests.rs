@@ -272,7 +272,8 @@ fn answer(connection: &mut Connection, id: &str, request_id: u64, decision: &Val
 }
 
 /// `allow_always` saves the rules the request suggested, and only those, for the user alone; a
-/// request asked one time only saves nothing.
+/// request asked one time only saves nothing. Nor does a request that no longer waits, as here,
+/// where requests are only in the history: `tests/session_move.rs` answers waiting ones.
 #[tokio::test]
 async fn an_always_answer_saves_only_what_the_request_offered_and_only_for_the_user() {
     use imperium_policy::permissions::Target;
@@ -326,12 +327,12 @@ async fn an_always_answer_saves_only_what_the_request_offered_and_only_for_the_u
     assert!(!allowed("git status") && !allowed("curl x"));
 
     let both = always(vec![rule("git status"), rule("npm run")]);
-    assert_eq!(outcome(&answer(&mut user, &id, 1, &both)), Ok(json!({})));
-    assert!(allowed("git status") && allowed("npm run x"));
-    assert!(!allowed("curl x"));
+    let error = outcome(&answer(&mut user, &id, 1, &both)).unwrap_err();
+    assert!(error.message.contains("no longer waits"), "{error:?}");
+    assert!(!allowed("git status") && !allowed("npm run x"));
 }
 
-/// The mode switch is the user's, and only where the request offered it.
+/// The mode switch is only for a request that offered it and still waits (here none does).
 #[tokio::test]
 async fn an_answer_switches_the_mode_only_where_that_was_offered() {
     use imperium_api::PermissionMode;
@@ -346,10 +347,11 @@ async fn an_answer_switches_the_mode_only_where_that_was_offered() {
     ask_with_options(&user, &id, 1, true);
     ask_with_options(&user, &id, 2, false);
     let switch = json!("allow_and_switch_mode");
-    assert!(outcome(&answer(&mut user, &id, 1, &switch)).is_err());
-    assert_eq!(session.permission_mode(), PermissionMode::Default);
-    assert_eq!(outcome(&answer(&mut user, &id, 2, &switch)), Ok(json!({})));
-    assert_eq!(session.permission_mode(), PermissionMode::Auto);
+    for (request_id, why) in [(1, "does not offer"), (2, "no longer waits")] {
+        let error = outcome(&answer(&mut user, &id, request_id, &switch)).unwrap_err();
+        assert!(error.message.contains(why), "{error:?}");
+        assert_eq!(session.permission_mode(), PermissionMode::Default);
+    }
 }
 
 /// A bare No narrows, so anyone may give it; a comment speaks to the agent as the user, so only

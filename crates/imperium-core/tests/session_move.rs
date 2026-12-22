@@ -609,6 +609,141 @@ async fn an_always_allow_in_unsorted_is_refused_and_adds_no_global_rule() {
     assert_eq!(after["global"], before["global"]);
 }
 
+/// Sends a message and waits until its file write asks: the request's id and suggested rules.
+async fn asked(session: &Session) -> (u64, Vec<PermissionRule>) {
+    let mut events = session.subscribe();
+    session.send(ASK.into()).unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("a request within 20 s")
+            .unwrap()
+            .event;
+        if let SessionEvent::PermissionRequested {
+            request_id,
+            suggested_rules,
+            ..
+        } = event
+        {
+            assert!(!suggested_rules.is_empty(), "the write suggests a rule");
+            return (request_id, suggested_rules);
+        }
+    }
+}
+
+fn rules_of(state: &DaemonState, environment: &str) -> Vec<PermissionRule> {
+    let environment = state.environments().get(environment).unwrap();
+    environment.permissions.rules
+}
+
+/// Answers `request_id` in a way that lasts, and expects the refusal `why` for each such answer.
+async fn too_late(
+    connection: &mut Connection,
+    id: &str,
+    (request_id, rules): (u64, &[PermissionRule]),
+    why: &str,
+) {
+    for decision in [
+        json!({"allow_always": {"rules": rules}}),
+        json!("allow_and_switch_mode"),
+    ] {
+        let params = json!({"session_id": id, "request_id": request_id, "decision": decision});
+        let error = call(connection, "session.respond", params)
+            .await
+            .expect_err("the request no longer waits");
+        assert_eq!(error.code, codes::INVALID_PARAMS, "{}", error.message);
+        assert!(error.message.contains(why), "{}", error.message);
+    }
+}
+
+/// "Always" on a request that waits is saved to the session's project. The same answer on that old
+/// card again saves nothing, neither there nor, after a move, in the project the session is in now.
+#[tokio::test]
+async fn an_always_answer_to_an_answered_request_saves_nothing_also_after_a_move() {
+    let home = tempfile::tempdir().unwrap();
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let state = daemon(home.path(), &writing_model().await);
+    let from = project(&state, "one", one.path());
+    let to = project(&state, "two", two.path());
+    let id = session_in(&state, &from);
+    let session = state.session(&id).unwrap();
+    let mut connection = user(&state).await;
+
+    let (request_id, suggested) = asked(&session).await;
+    let always = json!({"session_id": id, "request_id": request_id,
+                        "decision": {"allow_always": {"rules": suggested}}});
+    call(&mut connection, "session.respond", always)
+        .await
+        .unwrap();
+    until(&session, SessionStatus::Idle).await;
+    assert_eq!(rules_of(&state, &from), suggested);
+    rules(&state, &from, &[]);
+
+    let mode = session.permission_mode();
+    let answered = (request_id, suggested.as_slice());
+    too_late(&mut connection, &id, answered, "no longer waits").await;
+    assert!(rules_of(&state, &from).is_empty());
+    assert_eq!(session.permission_mode(), mode);
+    drop(session);
+
+    agree(&mut connection, &id, Some(&to)).await;
+    too_late(&mut connection, &id, answered, "no longer waits").await;
+    assert!(rules_of(&state, &from).is_empty());
+    assert!(rules_of(&state, &to).is_empty());
+    let session = state.session(&id).unwrap();
+    assert_eq!(session.permission_mode(), PermissionMode::Default);
+}
+
+/// Stopping the session takes its request back: a lasting answer to it saves nothing.
+#[tokio::test]
+async fn an_always_answer_to_a_withdrawn_request_saves_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let one = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), &writing_model().await);
+    let from = project(&state, "one", one.path());
+    let id = session_in(&state, &from);
+    let session = state.session(&id).unwrap();
+    let mut connection = user(&state).await;
+
+    let (request_id, suggested) = asked(&session).await;
+    let mut events = session.subscribe();
+    let stop = json!({"session_id": id, "action": "stop"});
+    call(&mut connection, "session.control", stop)
+        .await
+        .unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("the request is taken back within 20 s")
+            .unwrap();
+        if matches!(event.event, SessionEvent::PermissionWithdrawn { .. }) {
+            break;
+        }
+    }
+    let withdrawn = (request_id, suggested.as_slice());
+    too_late(&mut connection, &id, withdrawn, "was withdrawn").await;
+    assert!(rules_of(&state, &from).is_empty());
+    assert_eq!(session.permission_mode(), PermissionMode::Default);
+}
+
+/// Switching the mode from a request that waits works; it is refused only once that is over.
+#[tokio::test]
+async fn a_waiting_request_may_switch_the_mode() {
+    let home = tempfile::tempdir().unwrap();
+    let one = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), &writing_model().await);
+    let from = project(&state, "one", one.path());
+    let id = session_in(&state, &from);
+    let session = state.session(&id).unwrap();
+    let (request_id, _) = asked(&session).await;
+    let switch = json!({"session_id": id, "request_id": request_id,
+                        "decision": "allow_and_switch_mode"});
+    call(&mut user(&state).await, "session.respond", switch)
+        .await
+        .unwrap();
+    assert_eq!(session.permission_mode(), PermissionMode::Auto);
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")

@@ -1349,7 +1349,9 @@ A permission request lists the answers it takes (`options`) and the rules *alway
   `poetry install`; `bundle install`; `docker` `ps`/`images`/`logs`. Any other command gets none and
   keeps asking, and neither does a line that substitutes commands, redirects to a file or cannot be
   read. A browser tool and `web_fetch` get none. A session in no project has no environment to save a
-  rule to, so the app does not offer *always* there and the daemon refuses it.
+  rule to, so the app does not offer *always* there and the daemon refuses it. An answer that saves a
+  rule or switches the mode is refused once its request no longer waits (answered, taken back, or left
+  behind by a move or a restart), so an old card saves nothing.
 - **For this session** covers every file edit in the working directory, or `set_model_card`. No other
   tool has a session allowance.
 - **Allow and switch to auto mode** is offered in `default` and `accept_edits`.
