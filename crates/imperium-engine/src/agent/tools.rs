@@ -1367,6 +1367,41 @@ impl Agent {
         Some(Instant::now())
     }
 
+    /// The answer to a call of `name` when this agent has no tool of that name, as
+    /// [`Self::run_tool_once`] words it, and how the call ended; `None` for any tool it has, or that
+    /// a rule took off its list. It only looks: nothing runs, whatever it answers.
+    fn missing_tool(
+        &self,
+        name: &str,
+        arguments: &str,
+    ) -> Option<(String, crate::ratio::CallOutcome)> {
+        let mapped = self.engine_name(name);
+        let name = mapped.as_deref().unwrap_or(name);
+        let Err(unknown @ ToolError::UnknownTool(_)) = Invocation::parse(name, arguments) else {
+            return None;
+        };
+        // These are answered in their own way, listed or not.
+        let special = [CALL_TOOL, TOOL_SEARCH, script::RUN_SCRIPT].contains(&name);
+        if special
+            || self.provider_for(name).is_some()
+            || self.workspace.permissions().removes_tool(name)
+            || self
+                .build_universe(true)
+                .0
+                .iter()
+                .any(|tool| tool.name == name)
+        {
+            return None;
+        }
+        Some(match self.early_refusal(name, false) {
+            Some(why) => (why, crate::ratio::CallOutcome::Denied(DeniedBy::Profile)),
+            None => (
+                format!("error: {unknown}"),
+                crate::ratio::CallOutcome::Failed,
+            ),
+        })
+    }
+
     /// The frame's verdict on a harness call (its `CallScope`), before every other check: the
     /// frame's mode, deny and ask rules and folders, on the call's kind and target as the
     /// native loop reads them. A tool outside the file tools and commands has no target a frame
@@ -1547,11 +1582,22 @@ impl Agent {
             return;
         }
         let verdict = self.scope_verdict(&call, &tool_call);
+        // A limited frame cannot check a tool that does not exist, but its refusal would hide the
+        // mistake from the model: it is told what the session tells it, and nothing runs.
+        let missing = if call.host.is_some() || matches!(verdict, ScopeVerdict::Within) {
+            None
+        } else {
+            self.missing_tool(&name, &call.arguments)
+        };
         *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
         // A subagent this call starts is never wider than the frame it was made in.
         self.dispatch_scope = Some(Arc::clone(&call.scope));
         self.dispatch_ledger = Some(call.ledger.clone());
         let done = match verdict {
+            _ if missing.is_some() => missing.map(|(text, outcome)| crate::ratio::Dispatched {
+                text: self.tool_finished(&tool_call, &name, false, text, None),
+                outcome,
+            }),
             ScopeVerdict::Refused(why) => {
                 let (by, what) = match why {
                     ScopeRefusal::Rule => (DeniedBy::Rule, "a deny rule of the harness's frame"),

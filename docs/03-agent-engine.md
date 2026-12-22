@@ -400,7 +400,10 @@ the client (`crates/imperium-engine/src/agent/call_repair.rs`), without a model 
   containing the other), or some offered tool names when none is close. Refusals by a profile,
   hook or permission keep their own messages. With `harness.tool_loading` on nothing is added,
   since other tools are reached through `call_tool`. The loop guard counts calls to tools that do
-  not exist as one entry, whatever the name.
+  not exist as one entry, whatever the name. A Ratio frame with limits of its own (a permission
+  mode, rules or folders) gives the same answer and count, and runs nothing. A frame with fewer
+  tools than the session says instead that the tool is not among the frame's, and adds the close
+  names from those when the session has no such tool either.
 - **Invalid arguments.** Arguments that do not parse as JSON get one repair attempt (a code
   fence removed, trailing commas before `}` or `]` removed outside strings, then backslashes that
   start no JSON escape read as themselves, as in an unescaped Windows path; not when a string
