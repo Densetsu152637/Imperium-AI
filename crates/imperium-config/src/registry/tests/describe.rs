@@ -196,3 +196,40 @@ default_method = \"rebase\"
         .is_err()
     );
 }
+
+#[test]
+fn code_mode_is_listed_set_and_read_back() {
+    let (_home, paths) = home();
+    let listed = entry(&paths, "harness.code_mode", &[]);
+    assert_eq!(
+        (listed.value, listed.def.kind, listed.def.options),
+        (
+            Json::from("off"),
+            SettingKind::Enum,
+            &["off", "on", "auto"][..]
+        )
+    );
+    assert!(!listed.def.restart);
+    for value in ["off", "on", "auto"] {
+        assert!(
+            listed.def.description.contains(&format!("{value}:")),
+            "{value}"
+        );
+    }
+
+    set_user_setting(&paths, "harness.code_mode", &Json::from("auto"), []).unwrap();
+    assert_eq!(
+        entry(&paths, "harness.code_mode", &[]).value,
+        Json::from("auto")
+    );
+    let saved = std::fs::read_to_string(paths.user_config_file()).unwrap();
+
+    let refused = set_user_setting(&paths, "harness.code_mode", &Json::from("always"), [])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("off, on, auto"), "{refused}");
+    assert_eq!(
+        std::fs::read_to_string(paths.user_config_file()).unwrap(),
+        saved
+    );
+}

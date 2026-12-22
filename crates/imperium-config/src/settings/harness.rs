@@ -92,7 +92,7 @@ pub struct HarnessSettings {
     /// Offer the agent `run_script`: a short Python program whose functions are the agent's
     /// own tools, so it counts, filters and computes in a sandbox and only what it prints
     /// comes back. `auto` is on for an agent whose own model runs on this machine; a hosted
-    /// model gets it only with `on`. Off by default, and not in the settings list yet.
+    /// model gets it only with `on`. Off by default; a change applies to sessions made after it.
     pub code_mode: HarnessMode,
     /// Most tool calls one program makes.
     pub script_calls: u32,
