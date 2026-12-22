@@ -6,7 +6,7 @@ import type { DaemonClient } from "@imperium/client";
 import type { EnvironmentAgent, EnvironmentAgentCreated, EnvironmentInfo, InitiativeState, Notification } from "@imperium/protocol";
 
 import { type PermissionDraft, agentDraftDirty, nameProblem, nameTaken, notStartedNotice, openSuggestions, permissionsChanged, permissionsOfDraft } from "../../sessions/agents";
-import { userCaller } from "../../daemon/userCall";
+import { userCaller, callGated } from "../../daemon/userCall";
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -152,7 +152,7 @@ export function useAgentActions(client: DaemonClient | null, environment: Enviro
 
   const remove = async (agent: EnvironmentAgent) => {
     const done = await run((c, environment_id) =>
-      c.call("environments.agent_delete", {
+      callGated(c, "environments.agent_delete", {
         environment_id,
         agent_id: agent.id,
       }),

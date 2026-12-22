@@ -575,6 +575,7 @@ mod tests {
 
     fn spec(ncm: &Ncm, gpu_layers: u32, cpu_only: bool) -> LaunchSpec {
         LaunchSpec {
+            estimate_bytes: 0,
             cpu_moe_layers: 0,
             backend: Arc::new(ncm.clone()),
             format: Format::NcmSafetensors,
@@ -601,6 +602,7 @@ mod tests {
     fn experts_kept_in_ram_are_passed_as_n_cpu_moe_unless_the_user_set_it() {
         let llama: Arc<dyn RuntimeBackend> = Arc::new(LlamaCpp::default());
         let mut launch = LaunchSpec {
+            estimate_bytes: 0,
             backend: Arc::clone(&llama),
             format: Format::Gguf,
             cpu_moe_layers: 24,

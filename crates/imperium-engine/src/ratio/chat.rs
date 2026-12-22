@@ -270,7 +270,7 @@ impl RatioHost {
         let name = self.chat_model_name(frame, req)?;
         let entry = self.model(&name)?.clone();
         entry.refuse_unavailable()?;
-        let view = self.convs.view(&owner, id)?;
+        let (view, spans) = self.convs.view_with_spans(&owner, id)?;
         self.refuse_pending(id)?;
         let tools = self.offered_specs(frame, req.tools.as_ref());
         let labels = chat_labels(&view, req, &entry, &name)?;
@@ -282,13 +282,17 @@ impl RatioHost {
         }
         // The safe point only once every check passed: a refused call takes nothing in. What
         // it takes in is unlabelled, so the labels checked above still hold.
-        let view = if main {
+        let (view, spans) = if main {
             self.take_safe_point();
-            self.convs.view(&owner, id)?
+            self.convs.view_with_spans(&owner, id)?
         } else {
-            view
+            (view, spans)
         };
         let (messages, input_estimate) = request_messages(&view, &tools);
+        let context = self
+            .context_accounting
+            .as_ref()
+            .map(|accounting| accounting.request(&messages, &tools, spans));
         let remote = entry.location != Location::Local;
         let prompt_tokens = entry.model.local.then(|| {
             crate::runtime::whole(crate::runtime::prompt_tokens(
@@ -322,6 +326,7 @@ impl RatioHost {
                 observe: None,
                 prompt_tokens,
                 route,
+                context,
             },
             main,
         );

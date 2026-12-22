@@ -7,6 +7,7 @@ import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import type { ResourceSnapshot } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 import { Badge, EmptyState, Notice } from "@imperium/ui";
+import { callGated } from "../daemon/userCall";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
 import { ModelName } from "../components/ModelName";
@@ -76,8 +77,7 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
   const unload = (model: string) => {
     if (!client) return;
     setUnloading(model);
-    client
-      .call("models.unload", { model })
+    callGated(client, "models.unload", { model })
       .catch((reason: unknown) => setError(message(reason)))
       .finally(() => setUnloading(null));
   };

@@ -821,9 +821,23 @@ impl Workspace {
             resolved = self.locate_checked(path)?;
         }
         let resolved = resolved.ok_or_else(|| ToolError::OutsideWorkspace(path.to_string()))?;
+        self.check_resolved(&resolved, path, write)?;
+        Ok(resolved)
+    }
+
+    /// The checks [`Workspace::resolve`] and [`Workspace::resolve_writable`] run on a resolved
+    /// path (`path` is what the model wrote, for the message): the browser profile, the refused
+    /// configuration folders, local files only, and the folders and grants. They only read the
+    /// path, so the file tools run them again on the place an open handle reached.
+    pub(crate) fn check_resolved(
+        &self,
+        resolved: &Path,
+        path: &str,
+        write: bool,
+    ) -> Result<(), ToolError> {
         // The signed-in browser profile is neither read nor written by a file tool, in any mode
         // and whatever a rule or an answer says (see `refuse_access_under`).
-        if self.refuses_access(&resolved) {
+        if self.refuses_access(resolved) {
             return Err(ToolError::Invalid(format!(
                 "{path}: {}",
                 imperium_policy::permissions::REFUSED_ACCESS_ADVICE
@@ -832,7 +846,7 @@ impl Workspace {
         // What the daemon loads as the user's own configuration is never written by a file tool,
         // in any mode and whatever a rule or an answer says: it would plant an extension no one
         // approved (see `refuse_writes_under`).
-        if write && refused_write(&plain(&resolved).replace('\\', "/")) {
+        if write && refused_write(&plain(resolved).replace('\\', "/")) {
             return Err(ToolError::Invalid(format!(
                 "{path}: {}",
                 imperium_policy::permissions::REFUSED_WRITE_ADVICE
@@ -840,18 +854,15 @@ impl Workspace {
         }
         // Local files only keeps to the folders and the scratch folder, however the path is
         // spelled and whatever grants or project worktrees would also open it.
-        if self.profile.local_files_only()
-            && (!self.in_local_scope(&resolved)
-                || (cfg!(windows) && has_stream_name(&resolved))
-                || self.in_protected_folder(&resolved)
-                || (write && self.is_configuration_file(&resolved)))
+        if self.withheld_by_local_scope(resolved)
+            || (self.profile.local_files_only() && write && self.is_configuration_file(resolved))
         {
             return Err(ToolError::OutsideWorkspace(path.to_string()));
         }
-        match self.writable(&resolved) {
+        match self.writable(resolved) {
             None => Err(ToolError::OutsideWorkspace(path.to_string())),
             Some(false) if write => Err(ToolError::ReadOnly(path.to_string())),
-            Some(_) => Ok(resolved),
+            Some(_) => Ok(()),
         }
     }
 
@@ -918,6 +929,24 @@ impl Workspace {
                 .protected
                 .iter()
                 .any(|folder| resolved.starts_with(folder))
+    }
+
+    /// Whether local files only keeps an agent from a canonical path: outside the folders and
+    /// the scratch folder, inside a protected folder of the daemon, or (on Windows) naming a
+    /// stream. `false` without that limit.
+    fn withheld_by_local_scope(&self, resolved: &Path) -> bool {
+        self.profile.local_files_only()
+            && (!self.in_local_scope(resolved)
+                || (cfg!(windows) && has_stream_name(resolved))
+                || self.in_protected_folder(resolved))
+    }
+
+    /// Whether a search or listing leaves out a path it walked to: one no file tool may read,
+    /// by the same rules [`Workspace::resolve`] refuses it with (the browser profile, and under
+    /// local files only the daemon's protected folders and anything outside the local scope).
+    /// Every entry is checked, since a walk from an allowed folder can reach a protected one.
+    pub(crate) fn withheld_from_walk(&self, resolved: &Path) -> bool {
+        self.refuses_access(resolved) || self.withheld_by_local_scope(resolved)
     }
 
     /// Whether `resolved` is under a folder no file tool may touch (the browser profile), so a
@@ -998,7 +1027,10 @@ impl Workspace {
         let candidate = self.root.join(path);
         let mut existing = candidate.as_path();
         let mut missing = Vec::new();
-        while !existing.exists() {
+        // `symlink_metadata`, not `exists`: a link whose target is missing is an existing part
+        // of the path, resolved (and refused when it cannot be) rather than taken for a name
+        // still to be created inside the folder.
+        while existing.symlink_metadata().is_err() {
             let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
                 return Ok(None);
             };

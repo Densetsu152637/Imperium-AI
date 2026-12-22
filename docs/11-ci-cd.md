@@ -18,6 +18,7 @@ updates.
 | `github-live.yml`   | Weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
 | `skill-corpus.yml`  | Weekly, manual run, same-repository pull requests that change the skill loader or its tests | Runs the skill loader over a fresh checkout of the public skills repository (needs the network; informational) |
 | `searxng-live.yml`  | Manual run, same-repository pull requests that change the SearXNG pin, launcher, install code or scripts | The managed local SearXNG on three operating systems: the spike against a fake engine, and the real install (informational) |
+| `phone.yml`         | Pull requests and pushes to `experimental` that change the phone app or what it reads, manual run | Builds the phone app's Android debug APK and an iOS simulator app and launches each on an emulator and a simulator (see [Mobile](#mobile)) |
 | `lookup-packs.yml`  | Weekly, manual run, same-repository pull requests that change the lock, the builders or the workflow | Builds the real lookup packs from their pinned upstream artifacts, twice, and checks they are identical and answer lookups (informational) |
 
 ### Checks (`ci.yml`)
@@ -130,22 +131,33 @@ stability markers still run on their existing events.
 
 ### Node PRs into a release train
 
-A PR targeting `release/<version>` uses `CI gate (release train)`. Ordinary nodes run change
+A PR targeting `release/<version>` uses `CI gate (release train)`. Every one runs the same light
+checks, whether or not it carries the `security` label or touches a sensitive path: change
 detection, Markdown and workflow checks, Rust format and clippy, web lint and typechecking, and
 the dependency-pin checks, as applicable. The Ratio rule still requires the released tag to agree
-with the workspace lock and harness pin. Build, test, bundle, and optional live suites run on the
-outgoing PR to the integration branch under its usual rules. Manual bundle runs remain available.
+with the workspace lock and harness pin. Build, test, bundle and optional live suites run on the
+train's own pull request. Manual bundle runs remain available.
 
-A node with the `security` label or touching a path in the base branch's `scripts/ci/detect-train.sh` runs the full
-applicable CI suite when ready for review, with Linux and Windows both required. Sensitive paths
-require the `security` label on the node and on a train PR into `experimental`. Maintainers merge
-security PRs by hand after the OS checks and critic review pass. Recheck the verdict after a
-label change, which reruns CI. The bundle check also runs for security-labelled nodes when its
-existing path filters match.
+The reason: nothing in a release train reaches `experimental` or `main` except through the train's
+own pull request, which runs and gates the full suites on the combined change. Running them on each
+node as well repeats that work without protecting either branch.
 
-A release train's own pull request (`release/*` into `experimental`) does not take the one-OS rule below:
-whatever paths changed and with or without the `security` label, `rust`, `script-worker` and `limits` need Linux
-and Windows green, and `deny`, `confine (ubuntu-24.04)`, `sandbox-noble` and `limits-dbus` gate.
+`scripts/ci/detect-train.sh` (the base branch's copy) still recognises paths that decide or enforce
+authority. It only tells people: when a pull request into a train, or a train's pull request into
+`experimental`, touches such a path (or its changes cannot be read) and has no `security` label, the
+gate raises a warning and the job summary says that it needs a security review and a merge by hand.
+The gate does not fail and no further suites start. Maintainers merge security PRs by hand after
+critic review.
+
+A release train's own pull request (`release/*` into `experimental` or `main`) runs the full suites
+whatever paths changed and with or without the `security` label, and does not take the one-OS rule
+below: `rust`, `script-worker` and `limits` need Linux and Windows green, `deny`,
+`confine (ubuntu-24.04)`, `sandbox-noble` and `limits-dbus` gate, and so does the Linux presence
+test when it applies. A missing, skipped or cancelled job does not pass. Into `main` every job
+gates, macOS included.
+
+A security change that goes straight to `experimental` or `main`, outside a train, keeps the full
+requirement described below.
 
 ### Merge rule on a pull request into `experimental`
 
@@ -182,6 +194,14 @@ green Linux leg (any `ubuntu` leg) **and** a green Windows leg of `rust`, `scrip
 `sandbox-noble`, `limits-dbus` and, when it applies, the Linux presence test. The script also reads the pull
 request's labels live (`pull-requests: read`) and fails closed when it cannot: a label added after the run started
 makes the gate fail until CI re-runs on it. `test-gate-any-os.sh` has the cases.
+
+**Base changes.** Changing a pull request's base, by hand or by GitHub when a merged train branch is
+deleted, re-runs CI and the bundle check (the `pull_request` types include `edited`), so a pull request
+that leaves a release train is checked for its new base. The head keeps the old base's check runs until
+the new ones appear, among them a skipped `CI gate (experimental)`, which is not a pass: merge into
+`experimental` only on a successful `CI gate (experimental)` from a run started after the change.
+`edited` also fires on title and body edits, which therefore restart the run, a train's full suites
+included. They are not filtered out, because a skipped `CI gate` would satisfy `main`'s protection.
 
 **Draft pull requests** run `detect`, `lint`, `docs`, `workflows` and `source branch`. Ordinary
 release nodes also run the web lint/typecheck and pin checks, as applicable. The gate passes a draft
@@ -709,10 +729,25 @@ Windows CUDA or macOS packs and was removed once the app switched to llama.cpp's
 
 vLLM is never packaged (see [04](04-models-and-routing.md#runtimes)).
 
-## Mobile (later)
+## Mobile
 
-When `apps/mobile` exists, `build.yml` gains Android (APK/AAB) and iOS (TestFlight) jobs.
-Signing material is stored as repository secrets.
+`phone.yml` builds `apps/phone` (Tauri 2 mobile) for every change under the paths it lists, so
+other pull requests do not pay for it. Four jobs, none signed:
+
+- `android-build` builds the debug APK for arm64 and x86_64 and uploads it
+  (`imperium-phone-debug-apk`).
+- `android-smoke` installs it on an API 34 x86_64 emulator and waits for `IMPERIUM_PHONE_READY` in
+  logcat, a line the page makes the native side write once it has rendered.
+- `ios-sim-build` generates the Xcode project (macOS only, so it is not committed yet) and builds
+  the simulator app.
+- `ios-sim-smoke` installs it on the newest iPhone simulator and waits for the same line in the
+  simulator's unified log (Tauri on iOS sends the app's stderr there).
+
+The Android project is committed under `apps/phone/src-tauri/gen/android`; its manifest turns
+backup off and excludes all app data from cloud backup and device transfer
+(`apps/phone/test/android-manifest.test.ts`). Release signing and the store builds come later:
+`build.yml` gains Android (APK/AAB) and iOS (TestFlight) jobs, with signing material stored as
+repository secrets.
 
 ## Secrets
 

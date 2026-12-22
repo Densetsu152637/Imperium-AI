@@ -25,6 +25,7 @@ import { ModelSetup } from "./ModelSetup";
 import { WORKTREE_LABELS } from "../environments/environmentSections";
 import { harnessToSend, shownProfile } from "../sessions/profiles";
 import { ProfileSelect, useProfileChoices } from "./ProfileSelect";
+import { useKept } from "../sessions/useKept";
 
 export type NewSessionOptions = {
   environmentId: string;
@@ -104,7 +105,7 @@ export function NewSessionPanel({
 }: Props) {
   const settings = useSettings();
   const changeSettings = useChangeSettings();
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useKept("new-session", "");
   // Undefined until the user picks: then the configured default applies.
   const [chosenModel, setChosenModel] = useState<string | undefined>(undefined);
   const [worktree, setWorktree] = useState(false);
@@ -186,7 +187,7 @@ export function NewSessionPanel({
       readOnly: narrowable && readOnly,
       profile: harnessToSend(profiles, pickedProfile, home),
       text,
-    }).catch((reason: unknown) => {
+    }).then(() => setDraft(""), (reason: unknown) => {
       setError(reason instanceof Error ? reason.message : String(reason));
       setCreating(false);
     });

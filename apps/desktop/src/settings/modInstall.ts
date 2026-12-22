@@ -54,6 +54,7 @@ export const TRUST_NOT_GRANTED = "trust was not granted";
 const PERMISSION_WORDS: Record<string, string> = {
   "telemetry:read": "read the model calls' tokens and cost",
   "sessions:read": "read your sessions and their events",
+  "sessions:select": "switch which session the app shows (and bring its window forward)",
   "pets:read": "read your installed pets",
   storage: "keep its own settings",
 };

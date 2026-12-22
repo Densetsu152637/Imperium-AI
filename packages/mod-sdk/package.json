@@ -2,7 +2,7 @@
   "name": "@imperium/mod-sdk",
   "version": "0.1.0",
   "description": "SDK for Imperium desktop UI mods: panels that run in sandboxed frames",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "exports": {

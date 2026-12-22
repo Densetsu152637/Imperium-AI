@@ -42,6 +42,7 @@ impl Supervisor {
         Arc::new_cyclic(|me| Supervisor {
             models: Mutex::new(models),
             model_settings: Mutex::new(settings.models.clone()),
+            refused_context: Mutex::new(BTreeMap::new()),
             settings,
             backends,
             launcher,

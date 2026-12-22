@@ -478,3 +478,86 @@ fn notices_come_in_the_order_pinned_check_then_listed_then_pinned_load() {
         ))
     );
 }
+
+/// A folder of `extensions.plugin_dirs` is guarded from commands in the OS and container tiers,
+/// not only from the file tools: the guard makes a missing folder so that it can be mounted
+/// read-only (and refuses commands while it is missing).
+#[test]
+fn plugin_folders_are_guarded_from_sandboxed_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let plugins = home.path().join("my-plugins");
+    let toml = format!(
+        "[extensions]\nplugin_dirs = [{:?}]\n",
+        plugins.display().to_string()
+    );
+    let _state = state_with(home.path(), &toml);
+    assert!(plugins.is_dir());
+    // Straight through the shared helper too (the environments' and a session's merged folders).
+    let merged = home.path().join("environment-plugins");
+    super::protect::guard_plugin_dir(&merged);
+    assert!(merged.is_dir());
+    imperium_tools::forget_daemon_paths([plugins, merged]);
+}
+
+/// A plugin folder that cannot be made is left unguarded (and logged) instead of refusing every
+/// command in the OS and container tiers daemon-wide.
+#[test]
+fn a_plugin_folder_that_cannot_be_made_does_not_block_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("not-a-folder");
+    std::fs::write(&file, "x").unwrap();
+    let broken = file.join("plugins");
+    super::protect::guard_plugin_dir(&broken);
+    // The registry is process-wide, so check this folder's own entry: a parallel test's dropped
+    // tempdir (its `config` folder) can legitimately make the command below refuse as missing.
+    let registered = imperium_tools::is_daemon_path_registered(&broken);
+    let sandbox = imperium_tools::Sandbox::Os { network: false };
+    let outcome = sandbox.command(&[home.path()], &[], "true");
+    imperium_tools::forget_daemon_paths([broken.clone()]);
+    assert!(
+        !registered,
+        "an unmade plugin folder was registered as guarded"
+    );
+    // Only a refusal naming this folder is a failure here.
+    if let Err(error) = outcome {
+        let message = error.to_string();
+        assert!(
+            !(message.contains("is missing") && message.contains(&broken.display().to_string())),
+            "{message}"
+        );
+    }
+}
+
+/// The TLS listeners' folders (their private keys) and the transcripts are hidden from commands;
+/// the transcripts' folders are made up front so one written while a command runs is hidden too.
+#[test]
+fn tls_keys_and_transcripts_are_hidden_from_sandboxed_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = imperium_config::Paths::under(home.path());
+    let _state = state_with(home.path(), "");
+    let private = super::protect::daemon_private_paths(&paths);
+    for name in [
+        "tls",
+        "phone-tls",
+        "sessions",
+        "index",
+        "attachments",
+        "logs",
+        "imperium-core.log",
+    ] {
+        assert!(private.contains(&paths.data_dir().join(name)), "{name}");
+    }
+    for name in ["sessions", "index", "attachments", "logs"] {
+        assert!(paths.data_dir().join(name).is_dir(), "{name}");
+    }
+    // A session's own folders in these stay readable to its commands.
+    let owned = super::protect::session_owned_parents(&paths);
+    for folder in &owned {
+        assert!(
+            imperium_tools::is_reopenable_registered(folder),
+            "{}",
+            folder.display()
+        );
+    }
+    imperium_tools::forget_daemon_paths(private.into_iter().chain(owned));
+}

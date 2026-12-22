@@ -33,6 +33,7 @@ fn last_args(launcher: &FakeLauncher) -> String {
 #[test]
 fn draft_flags_are_passed_only_when_a_draft_is_configured() {
     let spec = LaunchSpec {
+        estimate_bytes: 0,
         cpu_moe_layers: 0,
         backend: Arc::new(LlamaCpp::default()),
         format: Format::Gguf,
@@ -59,6 +60,7 @@ fn draft_flags_are_passed_only_when_a_draft_is_configured() {
         "{plain}"
     );
     let drafted = LaunchSpec {
+        estimate_bytes: 0,
         draft: Some(DraftSpec {
             path: PathBuf::from("d.gguf"),
             max: Some(8),
@@ -111,12 +113,14 @@ fn draft_flags_are_passed_only_when_a_draft_is_configured() {
             .any(|n| n == "LLAMA_ARG_HOST" || n == "LLAMA_ARG_SPEC_NGRAM")
     );
     let vllm = LaunchSpec {
+        estimate_bytes: 0,
         backend: Arc::new(Vllm::default()),
         ..spec.clone()
     };
     assert!(backend::scrubbed_env(&vllm).is_empty());
     // Unset parameters leave llama.cpp's own defaults.
     let bare = LaunchSpec {
+        estimate_bytes: 0,
         draft: Some(DraftSpec {
             path: PathBuf::from("d.gguf"),
             max: None,

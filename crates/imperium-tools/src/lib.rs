@@ -39,12 +39,12 @@ pub use mentions::{
 pub use os_probe::{OsTierUnavailable, probe_os_tier, probe_os_tier_at};
 pub use processes::{Finished, Processes};
 pub use runtime::{ProcessRunner, ProcessSpec, Remote, RunOutput, Runner};
-#[cfg(feature = "test-support")]
-pub use sandbox::forget_daemon_paths;
 pub use sandbox::{
-    Sandbox, Throwaway, guard_from_commands, hide_from_os_sandbox, hide_loopback_port,
-    leave_writable_in_guards, require_present,
+    Sandbox, Throwaway, guard_from_commands, guard_from_commands_if_made, hide_from_os_sandbox,
+    hide_loopback_port, leave_writable_in_guards, reopen_read_grants_under, require_present,
 };
+#[cfg(feature = "test-support")]
+pub use sandbox::{forget_daemon_paths, is_daemon_path_registered, is_reopenable_registered};
 pub use search::{GrepQuery, Scope};
 pub use workspace::{
     GrantedPath, NO_HOST_PROCESSES_REASON, Workspace, WorktreeGit, is_link,
