@@ -233,7 +233,15 @@ is later work; until then, put Markdown files in `<config>/personalities/` by ha
   rules still hold, deliverables (code, commits, pull requests, documentation, tool inputs)
   stay plain, and warnings come first. Subagents, chunk agents, titles, and
   compaction summaries never get it.
-- **When a change applies:** the daemon applies `policy.personality` at once (no restart), and
+- **Voice strength:** on by default. The pack's voice-strength rules (`personalities/voice.md` in
+  the first workflow pack that has the file, the bundled snapshot last) apply to every selected
+  personality: Imperium appends them inside the personality block, after the frame's
+  warnings-first and plain-deliverables rules, which still win. `policy.voice_strength = "off"`
+  turns it off; nothing is appended when the personality is `none` or when no pack has
+  `voice.md` (not an error), and subagents never get it. The file is not a personality and is
+  never listed. The bundled snapshot does not ship `voice.md` yet, so until it is re-synced the
+  rules apply only when a workflow pack you added provides the file.
+- **When a change applies:** the daemon applies `policy.personality` and `policy.voice_strength` at once (no restart), and
   each session reads it when it starts, so new sessions use the new choice. A running session
   keeps the personality it started with until it is resumed after a daemon restart, when it
   takes the current one; the conversation so far is kept, so the voice may shift mid-thread.

@@ -575,21 +575,26 @@ impl Agent {
         crate::skill_invocation::model_loads(&self.shared, &self.id, skill, &key)?;
         let file = args.file.as_deref().filter(|file| !file.is_empty());
         let context = self.shared.context.as_deref();
-        if file.is_some()
-            || context
-                .is_some_and(|index| index.pack_skill(&skill.full_name(), &skill.dir).is_some())
-        {
+        if file.is_some() {
             return crate::skill_invocation::load(context, &self.role, skill, file);
         }
         // Each skill's instructions enter a conversation once.
-        if skill.eager || lock(&self.shared.loaded_skills).contains(&key) {
-            return Ok(format!(
+        let already = || {
+            format!(
                 "The {} skill is already loaded: its instructions are earlier in this \
                  conversation. Follow them.",
                 skill.full_name()
-            ));
+            )
+        };
+        if lock(&self.shared.loaded_skills).contains(&key) {
+            return Ok(already());
         }
-        let text = imperium_extensions::skills::load(skill, None)?;
+        // A skill of a workflow pack is served under this role's rules, which may refuse it,
+        // eager or not.
+        let text = crate::skill_invocation::load(context, &self.role, skill, None)?;
+        if skill.eager {
+            return Ok(already());
+        }
         lock(&self.shared.loaded_skills).insert(key);
         self.emit(SessionEvent::ExtensionLoaded {
             kind: ExtensionKind::Skill,

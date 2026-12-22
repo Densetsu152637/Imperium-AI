@@ -750,7 +750,11 @@ impl DaemonState {
         } else {
             (
                 self.context(project_dir_path, &mut notices),
-                self.personality(&settings.policy.personality, &mut notices),
+                self.personality(
+                    &settings.policy.personality,
+                    settings.policy.voice_strength,
+                    &mut notices,
+                ),
             )
         };
         if let Some(index) = &context {
