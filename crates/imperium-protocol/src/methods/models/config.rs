@@ -73,7 +73,7 @@ pub struct LocalModelConfig {
     #[ts(type = "number")]
     pub kv_pool_bytes: u64,
     /// How it would load on this machine when nothing else is loaded.
-    #[ts(type = "\"gpu\" | \"partial\" | \"cpu\" | \"none\"")]
+    #[ts(type = "\"gpu\" | \"gpu (experts in RAM)\" | \"partial\" | \"cpu\" | \"none\"")]
     pub placement: String,
     pub loaded: bool,
     /// Loaded with other settings: the new ones apply once no session is using it.

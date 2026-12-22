@@ -266,6 +266,14 @@ pub(crate) async fn runtime_status(state: Arc<DaemonState>) -> RuntimeStatusResu
     }
     let server = resolved.server.clone();
     let (check, flags_ok) = checked(&resolved, &hardware, &suggested).await;
+    // With the models this build is too old for, and the update that runs them.
+    state.check_runtime_support().await;
+    let check = check.with_unsupported(
+        &state
+            .local_runtime()
+            .map(|local| local.supervisor.unsupported())
+            .unwrap_or_default(),
+    );
     let (kind, _, update) =
         crate::llama_runtime::offer(&state, &resolved, check.version.as_deref(), flags_ok);
     let device_ids: Vec<(String, bool)> = check

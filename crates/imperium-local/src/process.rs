@@ -13,6 +13,9 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+mod output;
+
+use self::output::{CommandLine, last_lines};
 use crate::backend::{LLAMA_CPP, NCM, VLLM};
 use crate::caps::{self, Process, Setup};
 use crate::supervisor::{
@@ -362,9 +365,12 @@ impl ProcessLauncher {
                 .env("VLLM_NO_USAGE_STATS", "1")
                 .env("DO_NOT_TRACK", "1");
         }
-        let mut child = setup
-            .spawn()
-            .map_err(|error| format!("could not start {}: {error}", program.display()))?;
+        let line = CommandLine::of(program, &args);
+        tracing::info!(model = %spec.model_id, argv = %line.shown, "starting the model server");
+        let mut child = setup.spawn().map_err(|error| {
+            tracing::error!(model = %spec.model_id, argv = %line.shown, %error, "the model server did not start");
+            format!("could not start {}: {error}", program.display())
+        })?;
         // In `warn` mode a container and the WSL2 VM hold their memory outside the unit: they
         // are polled instead, and a crossing is reported.
         if let Some((docker, name)) = &container {
@@ -421,7 +427,9 @@ impl ProcessLauncher {
                 http: self.http.clone(),
                 restored: Mutex::default(),
             })),
-            Ok(Err(message)) => {
+            Ok(Err(status)) => {
+                tracing::error!(model = %spec.model_id, argv = %line.shown, exit_code = %status, "the model server exited while loading");
+                let message = format!("the model server exited while loading ({status})");
                 if let Some(guard) = &wsl_guard {
                     guard.remove().await;
                 }
@@ -433,17 +441,23 @@ impl ProcessLauncher {
                 } else {
                     ""
                 };
-                let cause = log_cause(&log_path);
+                let log = line.log_end(&log_path);
+                let cause = load_failure_cause(&log);
                 let shown = cause
                     .as_ref()
                     .map(|cause| format!(": {cause}"))
                     .unwrap_or_default();
+                let last = match last_lines(&log) {
+                    lines if lines.is_empty() => lines,
+                    lines => format!("; its last output: {lines}"),
+                };
                 Err(LaunchError::exited(
-                    format!("{message}{shown}{hint}; see {}", log_path.display()),
+                    format!("{message}{shown}{hint}{last}; see {}", log_path.display()),
                     cause.unwrap_or(message),
                 ))
             }
             Err(_) => {
+                tracing::error!(model = %spec.model_id, argv = %line.shown, exit_code = "none, still running", "the model server did not load the model in time");
                 if let Some(guard) = &container {
                     guard.remove().await;
                 }
@@ -464,11 +478,12 @@ impl ProcessLauncher {
         }
     }
 
-    /// Polls `/health` until the server reports ready (it answers 503 while loading).
+    /// Polls `/health` until the server reports ready (it answers 503 while loading); the error
+    /// is how the process ended when it exits first.
     async fn wait_ready(&self, base: &str, child: &mut Process) -> Result<(), String> {
         loop {
             if let Some(status) = child.exit() {
-                return Err(format!("the model server exited while loading ({status})"));
+                return Err(status);
             }
             let health = self.http.get(format!("{base}/health")).send().await;
             if health.is_ok_and(|response| response.status().is_success()) {
@@ -489,30 +504,17 @@ impl Launcher for ProcessLauncher {
     }
 }
 
-/// How much of the end of a server's log is read for the cause of a failed load.
-const CAUSE_TAIL_BYTES: u64 = 64 * 1024;
 /// The longest cause line kept, in characters.
 const CAUSE_MAX_CHARS: usize = 300;
-
-/// The cause line of the server log at `path`, when it has one.
-fn log_cause(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(CAUSE_TAIL_BYTES)))
-        .ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    load_failure_cause(&String::from_utf8_lossy(&bytes))
-}
 
 /// The line of a model server's log that says why it could not load the model, without its
 /// timestamp and level. llama.cpp's own `error loading model` line wins, then the lines its
 /// loader is known to fail with, then the last line that mentions an error. The generic lines
 /// that only say loading failed are never the cause.
 pub fn load_failure_cause(log: &str) -> Option<String> {
-    const KNOWN: [&str; 4] = [
+    const KNOWN: [&str; 5] = [
         "check_tensor_dims",
+        "unknown pre-tokenizer type",
         "unknown model architecture",
         "wrong number of tensors",
         "failed to allocate",
@@ -1625,6 +1627,120 @@ mod tests {
         let cause = "llama_model_load: error loading model: bad tensor";
         assert_eq!(error.exit_cause.as_deref(), Some(cause), "{error}");
         assert!(error.message.contains(cause), "{error}");
+    }
+
+    /// Everything logged through `tracing`, one line of `name=value` fields per event.
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<String>>>);
+
+    #[cfg(unix)]
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_server_leaves_its_command_line_and_exit_code_in_the_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("llama-server");
+        // Prints its arguments, the key among them, and what llama.cpp prints for a Qwen4 file.
+        std::fs::write(
+            &server,
+            "#!/bin/sh\necho \"started with $*\"\n\
+             echo \"0.00.200.000 E llama_model_load: error loading model: error loading model \
+             vocabulary: unknown pre-tokenizer type: 'qwen4'\" >&2\n\
+             echo \"exiting due to model loading error\" >&2\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = ProcessLauncher::new(server, PathBuf::from("vllm"), dir.path().join("logs"));
+        let spec = LaunchSpec {
+            estimate_bytes: 0,
+            draft: None,
+            backend: Arc::new(LlamaCpp::default()),
+            format: Format::Gguf,
+            gpu_memory_utilization: 0.5,
+            model_id: "qwen4".into(),
+            model_path: dir.path().join("qwen4.gguf"),
+            mmproj: None,
+            context: 4096,
+            pool_tokens: 4096,
+            slots: 1,
+            gpu_layers: 0,
+            cpu_moe_layers: 0,
+            cpu_only: false,
+            cache_type_k: "f16".into(),
+            cache_type_v: "f16".into(),
+            flash_attn: "auto".into(),
+            cache_ram_mb: 0,
+            slot_save_path: None,
+            extra_args: vec!["--api-key".into(), "sk-very-private".into()],
+        };
+        let logged = Logged::default();
+        let guard = tracing::subscriber::set_default(logged.clone());
+        let error = launcher.start(&spec).await.err().unwrap();
+        drop(guard);
+
+        let lines = logged.0.lock().unwrap().clone();
+        let line = |message: &str| {
+            lines
+                .iter()
+                .find(|line| line.contains(message))
+                .unwrap_or_else(|| panic!("no {message:?} in {lines:?}"))
+        };
+        for line in [
+            line("starting the model server"),
+            line("the model server exited while loading"),
+        ] {
+            assert!(line.contains("argv="), "{line}");
+            assert!(line.contains("qwen4.gguf"), "{line}");
+            assert!(line.contains("--port"), "{line}");
+        }
+        let failed = line("the model server exited while loading");
+        assert!(failed.contains("exit_code="), "{failed}");
+        assert!(failed.contains("status: 3"), "{failed}");
+
+        // The error carries the last lines of stderr, and nothing carries the key.
+        assert!(
+            error
+                .message
+                .contains("unknown pre-tokenizer type: 'qwen4'")
+                && error.message.contains("exiting due to model loading error"),
+            "{error}"
+        );
+        let need = crate::preflight::need_in_failure(error.exit_cause.as_deref().unwrap());
+        assert_eq!(need.unwrap().name, "qwen4");
+        for text in lines.iter().chain([&error.message]) {
+            assert!(!text.contains("sk-very-private"), "{text}");
+        }
     }
 
     #[cfg(unix)]

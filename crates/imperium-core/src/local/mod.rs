@@ -1,6 +1,6 @@
 //! The daemon's local model runtime: scanned folders, the hardware probe, and the supervisor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -20,6 +20,11 @@ use imperium_protocol::methods::{
 };
 
 use crate::residency::{MachineProbe, MemoryProbe, ResidencyController};
+
+mod support;
+
+use self::support::Support;
+pub(crate) use self::support::refuse_unusable_default;
 
 /// vLLM runs natively on Linux (including inside WSL2). On Windows it runs inside a WSL2
 /// distribution when one is set up ([`imperium_local::wsl`]); elsewhere its models are listed but
@@ -44,6 +49,8 @@ pub struct LocalRuntime {
     /// The data folder, where an approved `ncm-server` is recorded
     /// ([`imperium_local::ncm_runtime`]); `None` in tests.
     ncm_data: Option<PathBuf>,
+    /// Which models the server in use is too old for.
+    support: Arc<Support>,
 }
 
 fn set_server(
@@ -118,6 +125,7 @@ impl LocalRuntime {
             launcher: None,
             vllm_available: VLLM_NATIVE,
             ncm_data: None,
+            support: Arc::default(),
         }
     }
 
@@ -189,8 +197,12 @@ impl LocalRuntime {
             launcher: Some(launcher),
             vllm_available,
             ncm_data: Some(paths.data_dir().to_path_buf()),
+            support: Arc::default(),
         };
         local.detect_if_missing(paths, settings);
+        if settings.models.local.enabled && tokio::runtime::Handle::try_current().is_ok() {
+            drop(local.read_support());
+        }
         Some(local)
     }
 
@@ -248,6 +260,9 @@ impl LocalRuntime {
     /// `detected`).
     pub fn set_server(&self, label: String, server: PathBuf) {
         set_server(&self.server, self.launcher.as_deref(), label, server);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(self.read_support());
+        }
     }
 
     /// When neither a custom `llama-server` nor an installed build is there, looks for a
@@ -262,6 +277,8 @@ impl LocalRuntime {
             return;
         }
         let slot = Arc::clone(&self.server);
+        let support = Arc::clone(&self.support);
+        let supervisor = Arc::clone(&self.supervisor);
         let launcher = self.launcher.clone();
         let hardware = self.hardware.clone();
         let llamacpp = settings.runtime.llamacpp.clone();
@@ -283,6 +300,7 @@ impl LocalRuntime {
                     resolved.label(),
                     resolved.server,
                 );
+                support.refresh(&slot, &supervisor).await;
             }
         });
     }
@@ -295,10 +313,12 @@ impl LocalRuntime {
         let found = scan_marked(paths, settings, &folders);
         tracing::info!(models = found.models.len(), "local models scanned again");
         self.supervisor.set_models(found.models);
+        self.support.mark(&self.supervisor);
         *self.scanned.lock().unwrap_or_else(PoisonError::into_inner) = (folders, found.skipped);
     }
 
-    /// `gpu`, `partial`, `cpu`, or `none`: how a model with `placement` would load.
+    /// `gpu`, `gpu (experts in RAM)`, `partial`, `cpu`, or `none`: how a model with `placement`
+    /// would load.
     pub fn placement_label(&self, placement: Option<&Placement>, cpu_lane: bool) -> &'static str {
         if cpu_lane && placement.is_some() {
             "cpu"
@@ -333,6 +353,13 @@ impl LocalRuntime {
             .map(|folder| folder.display().to_string())
             .collect();
         listing.default_model.clone_from(&settings.models.default);
+        listing.default_notice = self.support.default_notice(settings);
+        let unsupported: HashSet<String> = self
+            .supervisor
+            .unsupported()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
         for row in &mut listing.models {
             row.alias = settings
                 .runtime
@@ -341,9 +368,12 @@ impl LocalRuntime {
                 .get(&row.id)
                 .and_then(|own| own.alias.clone());
             let spec = format!("{}:{}", row.runtime, row.id);
-            // `enabled` is what may run: the model's own switch and the global one.
+            // `enabled` is what may run: the model's own switch, the global one, and a llama.cpp
+            // that knows the model.
             row.own_enabled = !settings.models.is_switched_off(&spec);
-            row.enabled = !settings.models.is_disabled(&spec);
+            let too_new =
+                row.runtime == imperium_config::LLAMACPP_ENDPOINT && unsupported.contains(&row.id);
+            row.enabled = !settings.models.is_disabled(&spec) && !too_new;
         }
         listing.local_enabled = settings.models.local.enabled;
         listing.enabled = !listing.configured_folders.is_empty() || !listing.models.is_empty();
@@ -397,6 +427,19 @@ impl LocalRuntime {
         };
         // A pool cut to fit beside the loaded models is all one agent could use.
         let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool).max(1);
+        // While loaded, what its server was started with; else what loading it now would give,
+        // or loading it with nothing else loaded when it does not fit now.
+        let cpu_moe_layers = status
+            .map(|s| s.cpu_moe_layers)
+            .or(estimate.map(|(placed, _)| placed.cpu_moe_layers))
+            .or(placement.map(|placed| placed.cpu_moe_layers))
+            // The CPU lane keeps every layer in RAM.
+            .filter(|_| !cpu_lane)
+            .unwrap_or(0);
+        let placement = placement.map(|placed| Placement {
+            cpu_moe_layers,
+            ..placed
+        });
         let context = crate::model_config::listed_context(
             status.map(|s| s.context),
             launch.context,
@@ -459,11 +502,7 @@ impl LocalRuntime {
             kv_window_bytes_per_token: None,
             kv_estimate: None,
             kv_reason: None,
-            // What the plan (or the load) keeps in RAM: a loaded server was started
-            // with the same plan.
-            cpu_moe_layers: estimate
-                .map(|(placed, _)| placed.cpu_moe_layers)
-                .filter(|layers| *layers > 0),
+            cpu_moe_layers: (cpu_moe_layers > 0).then_some(cpu_moe_layers),
             expert_bytes: (footprint.experts.layers > 0).then(|| footprint.experts.total_bytes()),
             expert_first_layer: (footprint.experts.layers > 0)
                 .then_some(footprint.experts.first_layer),
@@ -538,6 +577,7 @@ impl LocalRuntime {
                 .collect(),
             configured_folders: Vec::new(),
             default_model: None,
+            default_notice: None,
             models,
             skipped: skipped
                 .iter()
@@ -554,7 +594,7 @@ impl LocalRuntime {
 }
 
 /// The local models the settings keep from running.
-fn switched_off(supervisor: &Supervisor, settings: &Settings) -> std::collections::HashSet<String> {
+fn switched_off(supervisor: &Supervisor, settings: &Settings) -> HashSet<String> {
     supervisor
         .models()
         .into_iter()
@@ -611,6 +651,7 @@ fn launcher_for(paths: &Paths, settings: &Settings, server: &Path) -> (Arc<Proce
 fn placement_name(placement: Option<&Placement>, hardware: &Hardware) -> &'static str {
     match placement {
         None => "none",
+        Some(p) if p.cpu_moe_layers > 0 && p.gpu_layers > 0 => "gpu (experts in RAM)",
         Some(p) if p.all_layers_on_gpu => "gpu",
         Some(p) if p.gpu_layers > 0 => "partial",
         Some(_) if hardware.unified_memory => "gpu",
@@ -639,6 +680,7 @@ pub(crate) fn disabled() -> LocalModelListResult {
         folders: Vec::new(),
         configured_folders: Vec::new(),
         default_model: None,
+        default_notice: None,
         models: Vec::new(),
         skipped: Vec::new(),
         hardware: None,
