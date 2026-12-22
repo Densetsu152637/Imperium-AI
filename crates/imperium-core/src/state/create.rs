@@ -14,7 +14,10 @@ pub(super) struct EarlyHarness {
 }
 
 impl EarlyHarness {
-    pub fn new(spec: String, choice: Result<crate::harnesses::Choice, String>) -> EarlyHarness {
+    pub(super) fn new(
+        spec: String,
+        choice: Result<crate::harnesses::Choice, String>,
+    ) -> EarlyHarness {
         EarlyHarness {
             spec,
             pinned_hash: None,
