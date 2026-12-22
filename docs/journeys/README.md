@@ -352,6 +352,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25, 
 | `harness.clarify_below` | Agents | SET-02 |
 | `harness.adaptive_effort` | Agents | SET-02 |
 | `harness.tool_loading` | Agents | SET-02 |
+| `harness.workflow_core` | Agents | SET-02 |
 | `harness.task_scope` | Agents | SET-02 |
 | `harness.task_scope_summary_tokens` | Agents | SET-02 |
 | `harness.task_scope_min_tokens` | Agents | SET-02 |

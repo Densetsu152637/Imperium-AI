@@ -322,7 +322,16 @@ impl Agent {
         let Some(index) = self.shared.context.as_ref().filter(|_| !self.single_call) else {
             return Vec::new();
         };
-        let mut manifest = index.resolve(&self.role, text);
+        let mut manifest = if self.core_rules() {
+            let mut manifest = index.resolve_core(&self.role, text);
+            // Named once: a turn whose conversation still holds the list does not repeat it.
+            if !(matches!(serving, Serving::OnRequest) && self.holds_catalogue()) {
+                manifest.catalogue = index.catalogue(&self.role);
+            }
+            manifest
+        } else {
+            index.resolve(&self.role, text)
+        };
         self.fit_manifest(&mut manifest);
         if manifest.is_empty() {
             return Vec::new();
@@ -337,6 +346,14 @@ impl Agent {
         self.arm_gate(manifest.required());
         self.emit(manifest_event(&manifest));
         parts
+    }
+
+    /// Whether a manifest in the conversation lists the workflow's other rules by name.
+    fn holds_catalogue(&self) -> bool {
+        self.messages.iter().any(|message| {
+            matches!(message, ChatMessage::User { content, .. }
+                if content.contains(imperium_workflow::CATALOGUE_HEAD))
+        })
     }
 
     /// The state a turn's steps share, set up as the turn's first model call is about to be
