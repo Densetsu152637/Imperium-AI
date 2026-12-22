@@ -13,7 +13,7 @@ use ::ratio::host::{HostError, Operation, SinkRule, operation_rule};
 use ::ratio::{Labels, Value};
 use imperium_api::framing::ratio::frame_data;
 
-use super::{ConvMessage, MAIN_CONVERSATION, RatioHost};
+use super::{ConvMessage, MAIN_CONVERSATION, ModelEntry, RatioHost};
 
 /// The longest a `meta.setting` value may be (Ratio chapter 06): a longer one is refused when
 /// it is read.
@@ -322,6 +322,12 @@ impl RatioHost {
                     .and_then(|w| i64::try_from(w).ok())
                     .map_or_else(Value::none, Value::int))
             }
+            "model.resolve" => {
+                let named = arg(op, "m")
+                    .and_then(|v| self.model_name(v))
+                    .ok_or_else(|| invalid("`model.resolve`: no model named"))?;
+                model_card(self.model(&named)?)
+            }
             "meta.setting" => self.setting(op),
             other => Err(HostError::unsupported(format!(
                 "`{other}` is not answered by RatioHost yet"
@@ -543,6 +549,41 @@ fn turn_text(turn: &Value) -> String {
 }
 
 /// A model's name from a `ModelRef` value: its text, or the `id` of a `Named` reference.
+/// `model.resolve`'s answer: what the session knows of the model, without loading it. Ratio gives
+/// a host no way to build an enum value, so `location` is its name as text, and `tier` and
+/// `structured` are none, as is whether it reads images; `local` says whether it runs on this
+/// machine.
+fn model_card(entry: &ModelEntry) -> Result<Value, HostError> {
+    let window = (entry.card.window)
+        .and_then(|w| i64::try_from(w).ok())
+        .map_or_else(Value::none, Value::int);
+    let local = entry.model.local;
+    Value::record(vec![
+        ("id", Value::text(&entry.model_id)),
+        ("spec", Value::text(&entry.spec)),
+        (
+            "location",
+            Value::text(if local { "local" } else { "cloud" }),
+        ),
+        ("tier", Value::none()),
+        (
+            "tags",
+            Value::list(Vec::new())
+                .map_err(|fault| invalid(&format!("`model.resolve`: {fault:?}")))?,
+        ),
+        (
+            "reasoning",
+            Value::bool(entry.calls.runtime.reasons(&entry.model)),
+        ),
+        ("images", Value::none()),
+        ("window", window),
+        ("local", Value::bool(local)),
+        ("structured", Value::none()),
+        ("logprobs", Value::bool(entry.card.logprobs)),
+    ])
+    .map_err(|fault| invalid(&format!("`model.resolve`: {fault:?}")))
+}
+
 pub(super) fn model_name_of(json: &serde_json::Value) -> Option<String> {
     match json {
         serde_json::Value::String(s) => Some(s.clone()),

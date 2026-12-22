@@ -234,7 +234,7 @@ impl Agent {
                     return self.ended(ForkEnd::Failed(message), usage, calls);
                 }
                 let prompt_tokens = self.prompt_estimate(&texts);
-                let ticket = match self.client(&holder, prompt_tokens, false).await {
+                let ticket = match self.client(&holder, prompt_tokens, false, 0).await {
                     Ok(ticket) => ticket,
                     Err(message) => return self.ended(ForkEnd::Failed(message), usage, calls),
                 };

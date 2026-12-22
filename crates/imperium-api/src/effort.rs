@@ -25,6 +25,19 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// The most tokens a local model may think in one call at this effort, when it may think
+    /// `medium` tokens at [`Effort::Medium`]: a quarter at low, twice that at high, four times
+    /// that at max. Never 0, which would be no limit.
+    pub fn thinking_limit(self, medium: u32) -> u32 {
+        match self {
+            Effort::Low => medium / 4,
+            Effort::Medium => medium,
+            Effort::High => medium.saturating_mul(2),
+            Effort::Max => medium.saturating_mul(4),
+        }
+        .max(1)
+    }
+
     /// Every level, lowest first.
     pub const ALL: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Max];
 
@@ -163,6 +176,14 @@ pub fn template_reasons(template: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thinking_limit_follows_the_effort() {
+        let at = |medium: u32| Effort::ALL.map(|effort| effort.thinking_limit(medium));
+        assert_eq!(at(4_096), [1_024, 4_096, 8_192, 16_384]);
+        assert_eq!(at(1), [1, 1, 2, 4], "never 0, which is no limit");
+        assert_eq!(at(u32::MAX)[3], u32::MAX);
+    }
 
     #[test]
     fn levels_round_trip_through_text_and_json() {

@@ -157,6 +157,7 @@ fn settings(gpu_rebalance: bool, swap_cache_mb: u64) -> LlamaCppSettings {
         flash_attn: "auto".into(),
         max_output_tokens: 256,
         models: BTreeMap::new(),
+        max_thinking_tokens: 4096,
         ram_headroom_mb: 0,
         cache_ram_mb: 0,
         swap_cache_mb,

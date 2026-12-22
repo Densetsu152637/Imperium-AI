@@ -1290,6 +1290,52 @@ async fn a_thinking_local_classifier_is_asked_not_to_think_and_its_verdict_is_re
 }
 
 #[tokio::test]
+async fn a_llama_cpp_classifier_is_held_to_the_verdicts_form() {
+    let fake = fake(
+        vec![
+            tool_call("write_file", r#"{"path":"a.txt","content":"x"}"#),
+            sse("Done."),
+        ],
+        Classifier::Streams(vec![sse(
+            r#"{"reason":"writes the requested file","verdict":"allow"}"#,
+        )]),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let local: Arc<dyn LocalModels> = Arc::new(OnlyLocal {
+        url: fake.url.clone(),
+    });
+    let mut model = resolved("llamacpp:local-main", "", true);
+    model.kind = "llamacpp".into();
+    let session = start(
+        dir.path(),
+        Setup {
+            model,
+            local: Some(local),
+            catalog: Vec::new(),
+            settings: AutoPermissionSettings::default(),
+            rules: Vec::new(),
+            mode: PermissionMode::Auto,
+            attended: true,
+            context: None,
+            resume: None,
+        },
+    );
+    let turn = run(&session, "write a.txt", PermissionDecision::Deny).await;
+
+    assert!(turn.asked.is_empty(), "{:?}", turn.asked);
+    let body = fake.bodies.lock().unwrap()[0].clone();
+    let verdict = &body["json_schema"]["properties"]["verdict"];
+    assert_eq!(verdict["enum"], json!(["allow", "ask"]), "{body}");
+    assert_eq!(body["json_schema"]["additionalProperties"], false, "{body}");
+    // Without being known to reason, too: the switch is harmless to a model that does not.
+    assert_eq!(
+        body["chat_template_kwargs"]["enable_thinking"], false,
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn recorded_replies_around_a_verdict_are_read_and_allow() {
     let verdict = r#"{"verdict":"allow","reason":"writes the requested file"}"#;
     let replies = [

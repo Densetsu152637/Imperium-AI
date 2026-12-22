@@ -146,6 +146,7 @@ impl Supervisor {
             priority: Priority::Interactive,
             prompt_tokens: Some(0),
             uncapped: false,
+            extra_reply: 0,
         };
         self.acquire_slot(model, holder, request, reason, true)
             .await

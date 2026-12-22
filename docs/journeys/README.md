@@ -127,7 +127,7 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ## Coverage
 
-### Daemon settings (registry): 246 keys, each mapped to one journey
+### Daemon settings (registry): 247 keys, each mapped to one journey
 
 Per journey: EXT-01: 5, POL-02: 9, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 18, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
@@ -193,6 +193,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25, 
 | `runtime.llamacpp.cache_type` | Models | SET-06 |
 | `runtime.llamacpp.idle_unload_s` | Models | SET-06 |
 | `runtime.llamacpp.gpu_rebalance` | Models | SET-06 |
+| `runtime.llamacpp.max_thinking_tokens` | Models | SET-06 |
 | `runtime.llamacpp.ram_headroom_mb` | Models | SET-06 |
 | `runtime.llamacpp.extra_args` | Models | SET-06 |
 | `runtime.vllm.command` | Models | SET-06 |

@@ -182,7 +182,6 @@ fn method_of(system: &str) -> &'static str {
 }
 
 const EMPTY: &str = r#"{"findings": []}"#;
-const NO_CLAIMS: &str = r#"{"claims": []}"#;
 
 #[test]
 fn the_final_diff_gate_sends_a_revise_back_then_accepts_the_fix() {
@@ -199,8 +198,6 @@ fn the_final_diff_gate_sends_a_revise_back_then_accepts_the_fix() {
         &[
             ("in what concrete situation", planted),
             ("in what concrete situation", EMPTY),
-            ("Copy out each claim", NO_CLAIMS),
-            ("Copy out each claim", NO_CLAIMS),
             ("what defeats", EMPTY),
             ("what defeats", EMPTY),
             ("given your earlier critique", resolved),
@@ -220,4 +217,46 @@ fn the_final_diff_gate_sends_a_revise_back_then_accepts_the_fix() {
     assert_eq!(r["sent_back_again"], false, "the fixed change is accepted");
     assert_eq!(r["open"], false, "nothing is left open as a risk");
     assert_eq!(r["rounds"], 2);
+}
+
+#[test]
+fn a_change_is_small_by_its_files_and_changed_lines() {
+    let names = [
+        "one edit is small",
+        "three files and 150 lines are small",
+        "four files are not",
+        "151 changed lines are not",
+        "a file edited five times is one file",
+        "text inside a file cannot pass for a file line",
+        "a change cut to fit the review is not small",
+        "a file written in full is not",
+        "an edit whose arguments did not decode is not",
+        "an edit of every occurrence is not",
+        "no edit of a sensitive path is",
+        "a path that breaks the file line is not",
+        "one large part makes the whole change large",
+        "only a local model's review is narrowed",
+    ];
+    let ran = cases("small_cases", &names);
+    assert!(ran.systems.is_empty(), "the size is read without a model call");
+}
+
+#[test]
+fn a_review_narrowed_to_one_method_makes_one_call() {
+    let ran = run_when("one_method", &[("in what concrete situation", EMPTY)]);
+    let order: Vec<&str> = ran.systems.iter().map(|s| method_of(s)).collect();
+    assert_eq!(order, ["counter_model"]);
+    let c = ran.json();
+    assert_eq!(c["verdict"], "accept");
+    assert_eq!(c["failed"], serde_json::json!([]));
+    assert_eq!(c["methods"].as_array().unwrap().len(), 1, "the critique says what ran: {c}");
+}
+
+#[test]
+fn a_review_is_never_narrowed_to_no_method() {
+    let ran = run_when("no_such_method", &[("in what concrete situation", EMPTY), ("what defeats", EMPTY)]);
+    let mut order: Vec<&str> = ran.systems.iter().map(|s| method_of(s)).collect();
+    order.sort_unstable();
+    assert_eq!(order, ["counter_model", "defeaters"], "the change cites no URL, so grounding asks nothing");
+    assert_eq!(ran.json()["verdict"], "accept");
 }

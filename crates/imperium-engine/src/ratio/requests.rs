@@ -1,7 +1,9 @@
 //! A model request's way into a stream: the budget check, the seam, and the notices of what
 //! was dropped.
 
+use super::thinking::{Thinking, caps_itself};
 use super::*;
+use imperium_protocol::session::SessionEvent;
 
 impl RatioHost {
     /// The session's budgets, asked before a model call.
@@ -76,7 +78,12 @@ impl RatioHost {
             None
         };
         self.admit(frame, &entry)?;
-        self.notice_dropped(frame, req);
+        // A raw completion has no chat template, so nothing that thinks or not.
+        let thinking = if req.raw {
+            Thinking::default()
+        } else {
+            self.thinking_for(frame, &entry, opts.as_ref(), req.thinking_cap)
+        };
         for what in sampling_dropped {
             self.notice_unapplied(what, &entry);
         }
@@ -93,6 +100,7 @@ impl RatioHost {
             .model
             .local
             .then(|| local_prompt_tokens(&messages, raw.as_deref()));
+        let own_cap = caps_itself(opts.as_ref(), entry.card.max_output);
         Ok(self.start_stream(
             frame,
             cx,
@@ -101,6 +109,8 @@ impl RatioHost {
                 messages,
                 tools: Vec::new(),
                 max_tokens: req.max_tokens,
+                own_cap,
+                thinking,
                 input_estimate,
                 labels,
                 usage: self.usage.clone(),
@@ -125,6 +135,15 @@ impl RatioHost {
         mut request: StreamRequest,
         main: bool,
     ) -> models::HostStream {
+        if !main && self.answered.swap(false, Ordering::SeqCst) {
+            // The user has read an answer and the turn goes on: say why.
+            (request.entry.calls.emit)(SessionEvent::Notice {
+                message: format!(
+                    "checking the answer: {} reads it with {} before the turn ends",
+                    frame.harness, request.entry.name
+                ),
+            });
+        }
         if !main && let Some(observer) = &self.observer {
             request.observe = Some(models::Observe {
                 observer: Arc::clone(observer),
@@ -229,34 +248,6 @@ impl RatioHost {
             ));
         }
     }
-
-    /// A notice, once per session and kind, for what a program asked of a model call that
-    /// Imperium does not send yet: the reasoning effort and thinking.
-    pub(super) fn notice_dropped(&self, frame: &FrameCtx, req: &ModelRequest) {
-        let opts = options_of(&req.options);
-        // A field present with no value (`none`) asks for nothing.
-        let in_opts = |field: &str| {
-            opts.as_ref()
-                .and_then(|o| o.field(field))
-                .is_some_and(|v| !v.is_none())
-        };
-        let set = |value: &Option<Value>| value.as_ref().is_some_and(|v| !v.is_none());
-        let asked = [
-            ("effort", set(&frame.settings.effort) || in_opts("effort")),
-            (
-                "thinking",
-                set(&frame.settings.thinking) || in_opts("thinking"),
-            ),
-        ];
-        for (what, set) in asked {
-            if set && lock(&self.dropped).insert(what) {
-                self.notice(format!(
-                    "a Ratio program asked for {what} on a model call, which Imperium does not \
-                     send yet; the call went without it"
-                ));
-            }
-        }
-    }
 }
 
 /// Refuses a call that requires its reply schema when none was given or the one given is not
@@ -300,9 +291,11 @@ pub(super) fn options_of(options: &[(Arc<str>, Value)]) -> Option<Value> {
 
 /// A sampling field: the call's `opts.sampling`, else the frame's `sampling` setting.
 pub(super) fn sampling_value(frame: &FrameCtx, opts: Option<&Value>, name: &str) -> Option<Value> {
+    // A call that sets one field leaves the others to the frame: they are present with no value.
     opts.and_then(|o| o.field("sampling"))
         .filter(|s| !s.is_none())
         .and_then(|s| s.field(name))
+        .filter(|v| !v.is_none())
         .or_else(|| frame.settings.sampling.as_ref().and_then(|s| s.field(name)))
         .filter(|v| !v.is_none())
 }
