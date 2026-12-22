@@ -194,7 +194,7 @@ impl Tuning {
             .map_err(|error| error.to_string())?;
         let path = data.join(RECORDS_FILE);
         let bytes = serde_json::to_vec_pretty(&records).map_err(|error| error.to_string())?;
-        imperium_api::fs::replace_file(&path, &path.with_extension("json.tmp"), bytes)
+        imperium_api::fs::replace_file(&path, path.with_extension("json.tmp"), bytes)
             .map_err(|error| format!("{} cannot be written: {error}", path.display()))
     }
 

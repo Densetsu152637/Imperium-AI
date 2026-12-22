@@ -330,7 +330,7 @@ pub(crate) mod testing {
 
         /// The command's shell was started by an agent of another daemon that a person
         /// runs in the SSH session.
-        pub(crate) fn from_an_agent_in_the_session(mut self) -> Self {
+        pub(crate) fn started_by_an_agent_in_the_session(mut self) -> Self {
             self.add(SHELL, "bash", Some(ENGINE));
             self.add(ENGINE, "imperium", Some(SSHD_SESSION));
             self.marked_at(SHELL).marked()
@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn an_elevated_remote_login_counts_only_while_its_environment_can_be_read() {
         let person = || FakeMachine::over_ssh(REMOTE);
-        let agent = || person().from_an_agent_in_the_session();
+        let agent = || person().started_by_an_agent_in_the_session();
         for (what, machine, accepted) in [
             ("a person, to an elevated daemon", person(), true),
             ("a person, to an ordinary one", person().hidden(), false),
