@@ -10,6 +10,7 @@
 mod agent;
 mod agents;
 mod artefacts;
+mod board;
 mod branch;
 mod breakdown;
 pub mod bridge;

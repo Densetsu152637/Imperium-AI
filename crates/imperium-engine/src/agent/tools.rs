@@ -243,6 +243,13 @@ impl Agent {
                 tools.push(update_state_spec());
             }
         }
+        if self.can_delegate && self.shared.harness.peer_board > 0 {
+            tools.push(run_board_spec(self.shared.harness.peer_board));
+        }
+        // An agent of a board run, for as long as it lives.
+        if self.shared.agents.board(&self.id).is_some() {
+            tools.extend([board_read_spec(), board_post_spec()]);
+        }
         // Questions to knowledge agents. In the list the model is offered they are always
         // there while knowledge agents are on, so the list does not change when the first one
         // is kept; before there is one, they answer that there is none.
@@ -1903,6 +1910,15 @@ impl Agent {
                 AgentTool::ListKnowledgeAgents
             }
             "delegate_chunks" if self.can_delegate => AgentTool::DelegateChunks,
+            crate::board::RUN_BOARD if self.can_delegate && self.shared.harness.peer_board > 0 => {
+                AgentTool::RunBoard
+            }
+            crate::board::BOARD_READ if self.shared.agents.board(&self.id).is_some() => {
+                AgentTool::BoardRead
+            }
+            crate::board::BOARD_POST if self.shared.agents.board(&self.id).is_some() => {
+                AgentTool::BoardPost
+            }
             "ask_user" if self.can_delegate => AgentTool::AskUser,
             "request_clarification"
                 if self.can_delegate && self.harness_on(self.shared.harness.clarify) =>
@@ -1953,6 +1969,9 @@ impl Agent {
             AgentTool::AskAgent => "ask a knowledge agent",
             AgentTool::ListKnowledgeAgents => "list knowledge agents",
             AgentTool::DelegateChunks => "split an artefact across subagents",
+            AgentTool::RunBoard => "run agents on a shared board",
+            AgentTool::BoardRead => "read the shared board",
+            AgentTool::BoardPost => "post to the shared board",
             AgentTool::AskUser => "ask the user",
             AgentTool::RequestClarification => "ask the user to clarify",
             AgentTool::UpdateState => "update the session state",
@@ -2028,6 +2047,7 @@ impl Agent {
                     | AgentTool::KeepAsKnowledge
                     | AgentTool::AskAgent
                     | AgentTool::DelegateChunks
+                    | AgentTool::RunBoard
                     | AgentTool::ActivatePlugin
                     | AgentTool::StartSession
                     | AgentTool::MemoryRemember
@@ -2069,6 +2089,9 @@ impl Agent {
             AgentTool::AskAgent => self.ask_agent(arguments).await,
             AgentTool::ListKnowledgeAgents => self.list_knowledge_agents(arguments),
             AgentTool::DelegateChunks => self.delegate_chunks(arguments),
+            AgentTool::RunBoard => self.run_board(arguments).await,
+            AgentTool::BoardRead => self.board_read(arguments),
+            AgentTool::BoardPost => self.board_post(arguments),
             AgentTool::AskUser => self.ask_user(arguments).await,
             AgentTool::RequestClarification => self.request_clarification(arguments).await,
             AgentTool::UpdateState => self.update_state(arguments),
@@ -2309,6 +2332,9 @@ pub(super) enum AgentTool {
     SteerAgent,
     QueueAgent,
     DelegateChunks,
+    RunBoard,
+    BoardRead,
+    BoardPost,
     AskUser,
     RequestClarification,
     UpdateState,
@@ -2408,6 +2434,7 @@ const FAN_OUT: &[&str] = &[
     "queue_agent",
     "resume_agent",
     "delegate_chunks",
+    crate::board::RUN_BOARD,
     "ask_agent",
     "keep_as_knowledge",
     "start_session",

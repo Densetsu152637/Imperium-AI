@@ -4,7 +4,7 @@ use super::*;
 
 /// The tools offered directly while loading is on, in the order of the full list: the file and
 /// command tools, and the loop's own protocol tools when the agent has them.
-const CORE_TOOLS: [&str; 13] = [
+const CORE_TOOLS: [&str; 15] = [
     "read_file",
     "write_file",
     "edit_file",
@@ -18,6 +18,8 @@ const CORE_TOOLS: [&str; 13] = [
     ACTIVATE_PLUGIN,
     "request_clarification",
     "update_state",
+    crate::board::BOARD_READ,
+    crate::board::BOARD_POST,
 ];
 
 /// What the system prompt says about the two loader tools while loading is on.

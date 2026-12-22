@@ -10,7 +10,7 @@
 use imperium_api::time::unix_ms;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use imperium_api::ChatMessage;
 use imperium_protocol::session::{
@@ -155,6 +155,9 @@ struct State {
     /// What each agent's latest request began with (its system message and tools), kept in
     /// memory for promotion to a knowledge agent.
     prefixes: HashMap<String, Frozen>,
+    /// The shared board each peer agent of a `run_board` run has a place on. In memory only: the
+    /// journal keeps what was posted and read.
+    boards: HashMap<String, Arc<crate::board::Board>>,
 }
 
 /// Every agent's state in a session.
@@ -493,6 +496,16 @@ impl AgentStore {
             record.named = Some(named);
             self.write(record);
         }
+    }
+
+    /// Gives `id` its place on `board`, which it keeps when it is resumed.
+    pub(crate) fn set_board(&self, id: &str, board: Arc<crate::board::Board>) {
+        lock(&self.state).boards.insert(id.to_string(), board);
+    }
+
+    /// The board `id` shares with its peers, if it has one.
+    pub(crate) fn board(&self, id: &str) -> Option<Arc<crate::board::Board>> {
+        lock(&self.state).boards.get(id).cloned()
     }
 
     /// Records the Ratio harness package subagent `id` runs, for its summary.
