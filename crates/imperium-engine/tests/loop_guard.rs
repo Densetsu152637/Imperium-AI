@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_engine::{LoopGuardConfig, ResolvedModel, Session, SessionConfig};
+use imperium_config::{MemorySettings, MemoryWrite, WritePolicy};
+use imperium_engine::{LoopGuardConfig, ResolvedModel, Session, SessionConfig, SessionMemory};
+use imperium_memory::environment::EnvironmentMemory;
+use imperium_memory::{NewEntry, Scope, Store};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{PermissionDecision, SessionEvent};
 use imperium_tools::Workspace;
@@ -69,6 +72,18 @@ async fn run_answering(
     loop_guard: LoopGuardConfig,
     answer: Option<PermissionDecision>,
 ) -> (Vec<String>, Result<u32, String>) {
+    run_with_memory(endpoint, dir, max_steps, loop_guard, answer, None).await
+}
+
+/// [`run_answering`], with `memory` for the session's memory tools.
+async fn run_with_memory(
+    endpoint: Endpoint,
+    dir: &std::path::Path,
+    max_steps: u32,
+    loop_guard: LoopGuardConfig,
+    answer: Option<PermissionDecision>,
+    memory: Option<SessionMemory>,
+) -> (Vec<String>, Result<u32, String>) {
     let config = SessionConfig {
         id: "test".into(),
         workspace: Workspace::new(dir).unwrap(),
@@ -89,7 +104,7 @@ async fn run_answering(
         tools: Vec::new(),
         notices: Vec::new(),
         extensions: Default::default(),
-        memory: None,
+        memory,
         context: None,
         enforce: imperium_config::Enforce::Warn,
         pre_approved: Vec::new(),
@@ -252,6 +267,74 @@ async fn different_denied_calls_are_nudged_then_end_the_turn_blocked_on_approval
             .any(|notice| notice.starts_with("loop guard: blocked on approval")),
         "{notices:?}"
     );
+}
+
+/// Memory writes that are declined, or turned off by policy, are refused calls too.
+#[tokio::test]
+async fn different_refused_memory_writes_end_the_turn_blocked_on_approval() {
+    use WritePolicy::{Ask, Off};
+    for (tool, scope, policy) in [
+        ("memory_remember", "global", Ask),
+        ("memory_remember", "environment", Ask),
+        ("memory_forget", "global", Ask),
+        ("memory_remember", "global", Off),
+        ("memory_remember", "environment", Off),
+        ("memory_forget", "global", Off),
+    ] {
+        let (dir, _) = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path());
+        // Something to forget: a change to a memory that does not exist is never asked about.
+        for n in 0..20 {
+            store
+                .save(NewEntry {
+                    name: format!("note-{n}"),
+                    description: "a note".into(),
+                    kind: "feedback".into(),
+                    scope: Scope::Global,
+                    body: "text".into(),
+                    source: "test".into(),
+                })
+                .unwrap();
+        }
+        let memory = SessionMemory {
+            store,
+            settings: MemorySettings {
+                write: MemoryWrite {
+                    global: policy,
+                    environment: policy,
+                },
+                ..MemorySettings::default()
+            },
+            environment: Some(EnvironmentMemory::new(data.path().join("Memory.md"))),
+        };
+        let endpoint = endpoint(move |n| {
+            if n >= 20 {
+                return text_body("done");
+            }
+            let arguments = serde_json::json!({
+                "name": format!("note-{n}"), "description": "a note", "type": "feedback",
+                "scope": scope, "body": "text"});
+            sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":format!("call-{n}"),
+                "function":{"name":tool,"arguments":arguments.to_string()}}]}}]}))
+        })
+        .await;
+        let (notices, end) = run_with_memory(
+            endpoint,
+            dir.path(),
+            0,
+            LoopGuardConfig::default(),
+            Some(PermissionDecision::Deny),
+            Some(memory),
+        )
+        .await;
+        let case = format!("{tool} {scope} {policy:?}: {end:?} {notices:?}");
+        assert!(
+            matches!(&end, Err(message) if message.starts_with("stopped: blocked on approval")),
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test]
