@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import type { ReviewFile } from "@imperium/protocol";
 
-import { fileFailure } from "../src/files/caller.ts";
+import { fileCaller, fileFailure } from "../src/files/caller.ts";
 import type { FileCaller } from "../src/files/content.ts";
 import { onOpenRequest, openDiff, setOpenAtSession, takeDiffRequest } from "../src/files/openAt.ts";
 import { MAX_LINKS, changedFileAt, createLinkResolver, firstChangedLine, hrefTarget, linkPieces, parseReference } from "../src/sessions/links.ts";
@@ -123,6 +123,42 @@ test("the app's connection rejects with text: its code and words are read back",
   assert.equal((failure as { code?: unknown }).code, -32602);
   assert.equal(failure.message, '"/x" is not inside');
   assert.equal(fileFailure("attached to another imperium-core").message, "attached to another imperium-core");
+});
+
+/** A window inside the app: what goes over its own connection (`direct`) and the app's (`native`), which answers with `answer`. */
+function appWindow(answer: () => Promise<unknown>) {
+  const native: string[] = [];
+  const direct: string[] = [];
+  const client = {
+    call: async <Result,>(method: string) => {
+      direct.push(method);
+      return (method === "files.stat" ? { files: [{ exists: true }] } : { root: 0, path: "src/lib.rs" }) as Result;
+    },
+  };
+  const bridge = {
+    inside: true,
+    invoke: (_command: string, args: Record<string, unknown>) => {
+      native.push(String(args.method));
+      return answer();
+    },
+  };
+  return { native, direct, caller: fileCaller(client, bridge, "token") };
+}
+
+test("a window attached to another daemon places links over its own connection", async () => {
+  const { native, direct, caller } = appWindow(() => Promise.reject("this window is attached to another imperium-core than the one on this computer's local socket"));
+  const resolver = createLinkResolver(caller, "s1", () => Promise.resolve());
+  assert.deepEqual(await resolver.resolve("src/lib.rs"), { kind: "file", root: 0, path: "src/lib.rs" });
+  assert.deepEqual(native, ["files.locate", "files.stat"]);
+  assert.deepEqual(direct, ["files.locate", "files.stat"]);
+});
+
+test("the local daemon's answer to a files call stands: a refusal is not asked again elsewhere", async () => {
+  const taken = appWindow(() => Promise.resolve({ roots: [] }));
+  assert.deepEqual(await taken.caller.call("files.roots", { session_id: "s1" }), { roots: [] });
+  const refused = appWindow(() => Promise.reject("imperium-core returned error -32005: refused"));
+  await assert.rejects(refused.caller.call("files.list", {}), (failure: Error & { code?: unknown }) => failure.code === -32005);
+  assert.deepEqual([taken.direct, refused.direct], [[], []]);
 });
 
 test("a diff request opens the Review panel, waits to be taken once, and does not outlive the session", () => {

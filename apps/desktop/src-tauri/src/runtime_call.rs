@@ -34,8 +34,10 @@
 //!   already allow (`session.review_commit`, `session.review_pull_request` with `confirmed`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
 //! - moving a session to another project (`session.move`), whose folders and rules it then has;
-//! - the file pane's reads of session roots (`files.roots`, `files.read`; first use: the project
-//!   layout file), which the daemon answers only to the user's own process;
+//! - the file pane's reads (`files.roots`, `files.read`, `files.list`, and `files.locate` and
+//!   `files.stat`, which also place the links of a transcript), which the daemon answers only to
+//!   the user's own process, never to the window's loopback connection. Saving (`files.write`) is
+//!   not one of them;
 //! - the model dialog's other saved model settings (its Local models page included)
 //!   (`models.set_config`: hidden and switched-off models, a row's settings), and moving the
 //!   working folders (`workspaces.move`);
@@ -113,6 +115,9 @@ const METHODS: [&str; 77] = [
     "cloud.add_model",
     "files.roots",
     "files.read",
+    "files.list",
+    "files.locate",
+    "files.stat",
     "workspaces.move",
     "models.use",
     "models.add_folder",
@@ -514,6 +519,9 @@ mod tests {
             "mods.install",
             "files.roots",
             "files.read",
+            "files.list",
+            "files.locate",
+            "files.stat",
             "worktrees.list",
             "worktrees.remove",
             "worktrees.merge",
@@ -564,8 +572,8 @@ mod tests {
             "runtime.check_update",
             "mods.inspect",
             "mods.load_trusted",
-            "files.list",
-            "files.locate",
+            "files.write",
+            "files.baseline",
             "",
         ] {
             assert!(!allowed(method, &serde_json::json!({})), "{method}");

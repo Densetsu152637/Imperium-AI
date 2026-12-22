@@ -2,7 +2,7 @@
 
 The release daemon and the release desktop app, on a scratch home of their own: a terminal opened
 through the app's real relay takes keystrokes and shows what the shell answers, a file opens in the
-Files panel at a line, and a real mod frame and a real Preview page each try to open a terminal,
+Files panel at a line, a file a reply names is a link that opens there, and a real mod frame and a real Preview page each try to open a terminal,
 through Tauri's bridge and by a direct request to its IPC address, and get none. The browser checks
 (apps/desktop/e2e) replace the app's native side, so this is where the whole chain runs. Uses
 drive.py's daemon, driver and helpers. Standard library only.
@@ -165,6 +165,44 @@ class Page(BaseHTTPRequestHandler):
         """Requests are not logged to the job's output."""
 
 
+# ---- The model ----
+
+# One file of the session, by its line, and one outside its folders.
+REPLY = "See src/lib.rs:5 and /etc/passwd:1 for it."
+
+
+class Model(BaseHTTPRequestHandler):
+    """An OpenAI-compatible endpoint whose every answer is `REPLY`."""
+
+    def do_POST(self) -> None:
+        """The one reply, as a stream."""
+        self.rfile.read(int(self.headers["Content-Length"]))
+        chunks = [
+            {"choices": [{"delta": {"content": REPLY}}]},
+            {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 9}},
+        ]
+        body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Requests are not logged to the job's output."""
+
+
+def wait_for_reply(session: str) -> None:
+    """Waits until the session's journal holds the reply."""
+    journal = drive.HOME / "data/sessions" / f"{session}.jsonl"
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if journal.exists() and REPLY in journal.read_text():
+            return
+        time.sleep(0.5)
+    raise Failed("the session's reply never came: see daemon.log")
+
+
 # ---- Setting up ----
 
 
@@ -237,7 +275,13 @@ def main() -> None:
         shutil.rmtree(folder, ignore_errors=True)
     drive.LOGS.mkdir(parents=True, exist_ok=True)
     make_project()
-    daemon = drive.start_daemon()
+    model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    daemon = drive.start_daemon(
+        '[models]\ndefault = "fake:m"\n'
+        f'[endpoints.fake]\nbase_url = "http://127.0.0.1:{model.server_address[1]}/v1"\n'
+        "[workflow]\nenabled = false\n[memory]\nenabled = false\n"
+    )
     driver = None
     server = None
     try:
@@ -249,6 +293,8 @@ def main() -> None:
             {"name": "Panes", "folders": [str(PROJECT)], "project_worktrees": False},
         )["id"]
         session = user_call(driver, "session.create", {"environment_id": environment})["session_id"]
+        user_call(driver, "session.send", {"session_id": session, "text": "Where is it?"})
+        wait_for_reply(session)
         url = invoke(driver, "daemon_endpoint", {"autostart": False})["url"]
         driver.close()
         driver = None
@@ -284,6 +330,15 @@ def main() -> None:
             type_keys(driver, ENTER)
             driver.ui_wait('[data-panel="files"] .files-target-line', "the twelfth line")
 
+        def transcript_links() -> None:
+            """The tree lists the folder, a file a reply names opens at its line, and one outside
+            the session's folders is not a link: `files.list`, `files.locate` and `files.stat`
+            through the app's own connection."""
+            driver.ui_wait('[data-panel="files"] [role=treeitem]', "src")
+            driver.ui_wait('[data-panel="session"] .md-link-blocked', "/etc/passwd:1")
+            driver.ui_click('[data-panel="session"] button.file-link', "src/lib.rs:5")
+            driver.ui_wait('[data-panel="files"] .files-target-line', "// line 5")
+
         def refused(who: str, result: Dict[str, str]) -> None:
             """No attempt was accepted, and the relay lists no new terminal."""
             log(f"{who} tried: {json.dumps(result)}")
@@ -313,6 +368,7 @@ def main() -> None:
 
         scenario("panes: a terminal through the real relay", terminal)
         scenario("panes: a file at a line in the Files panel", file_at_line)
+        scenario("panes: a file a reply names", transcript_links)
         scenario("panes: a mod frame opens no terminal", mod_frame)
         scenario("panes: a Preview page opens no terminal", preview_page)
         log("all pane scenarios passed")
@@ -323,6 +379,7 @@ def main() -> None:
             driver.close()
         if server:
             server.shutdown()
+        model.shutdown()
         daemon.terminate()
         try:
             daemon.wait(timeout=30)

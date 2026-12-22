@@ -379,6 +379,10 @@ is read again when the connection returns.
   column. `openAt(root, path, line, column)` (`src/files/openAt.ts`) is the entry point the file
   tree, transcript links and Review rows call: it shows the panel if it is closed, then the
   panel takes the request. `root` is an index from `files.roots`.
+- **Connection.** The daemon answers `files.*` reads only to the user's own process, so the installed
+  app makes them on its own connection (`src/files/caller.ts`: `files.roots`, `files.read`,
+  `files.list`, `files.locate`, `files.stat`). A window attached to another daemon sends them on
+  its own connection, and that daemon decides.
 - **Tree.** The session's folders (`files.roots`) are a tree above the viewer, the first root
   open. A folder is listed with `files.list` when it is first expanded (folders first, then by
   name; at most 2,000 entries, and a cut listing says so and points to the search). Names (the roots' too) are text,

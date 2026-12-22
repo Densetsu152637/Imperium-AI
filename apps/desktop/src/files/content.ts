@@ -6,8 +6,13 @@
 
 import type { FileContent, FileRoot, FilesReadParams, SessionFile } from "@imperium/protocol";
 
-/** The calls a read makes: the daemon client's. */
-export type FileCaller = { call<Result>(method: string, params?: unknown): Promise<Result> };
+import type { GatedMethod } from "../daemon/userCall.ts";
+
+/** The `files.*` calls the window makes; the app must make each of them for it (`GATED_METHODS`). */
+export type FileMethod = Extract<GatedMethod, `files.${string}`>;
+
+/** The calls a read makes (caller.ts). */
+export type FileCaller = { call<Result>(method: FileMethod, params?: unknown): Promise<Result> };
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
