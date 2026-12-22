@@ -1,0 +1,16 @@
+{
+  "1": [
+    {"phase":"Claims","label":"claims","profile":"doctrine:explorer","tier":1,"isolation":null,"schema":"356aa4e4a410","promptHash":"3b30bf42f374b8f1"},
+    {"phase":"Resolve","label":"workflow:doctrine:fix-round","profile":null,"tier":1,"isolation":null,"schema":null,"promptHash":"df08a77820504677"}
+  ],
+  "2": [
+    {"phase":"Claims","label":"claims","profile":"doctrine:explorer","tier":2,"isolation":null,"schema":"356aa4e4a410","promptHash":"3b30bf42f374b8f1"},
+    {"phase":"Resolve","label":"workflow:doctrine:fix-round","profile":null,"tier":2,"isolation":null,"schema":null,"promptHash":"7e663989c259f646"},
+    {"phase":"Verify","label":"verify","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"19708c47f03c","promptHash":"4a864663e2c561bb"}
+  ],
+  "3": [
+    {"phase":"Claims","label":"claims","profile":"doctrine:explorer","tier":3,"isolation":null,"schema":"356aa4e4a410","promptHash":"3b30bf42f374b8f1"},
+    {"phase":"Resolve","label":"workflow:doctrine:fix-round","profile":null,"tier":3,"isolation":null,"schema":null,"promptHash":"450f8d8f27cfe968"},
+    {"phase":"Verify","label":"verify","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"19708c47f03c","promptHash":"4a864663e2c561bb"}
+  ]
+}

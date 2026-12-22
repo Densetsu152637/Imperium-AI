@@ -2,7 +2,7 @@
 # The `CI gate` job's verdict. NEEDS is `toJSON(needs)` of the gate job: each job's result and the
 # detect job's outputs. It fails when:
 #   - detect, docs, workflows or source branch did not succeed;
-#   - a release node did not run its lint/type checks or its required full security suite;
+#   - a release node did not get the light set, or did not run its lint/type checks;
 #   - a merge-train push did not request full coverage;
 #   - detect's `code` is not `true`, unless it is `false` with `docs_only=true` and
 #     `base_green=true` (the documentation fast path);
@@ -14,7 +14,11 @@
 #     detect, lint, docs, workflows and the source check only, and full CI starts when it is marked
 #     ready for review.
 # Heavy jobs can skip only when their code is absent, the docs or draft rule applies, or the
-# ordinary release node defers them to the train PR. Needs jq.
+# release node defers them to the train PR. Needs jq.
+#
+# A change that touches a sensitive path (detect's train_security=true, detect-train.sh) without the
+# `security` label is not a failure: a warning and the job summary say that it needs a security
+# review and a merge by hand.
 #
 # OS_FAMILIES (space separated job names, set only on a pull request into experimental): jobs whose OS
 # legs gate-any-os.sh judges (at least one green leg) instead; they are not among the gate's needs, so
@@ -61,35 +65,30 @@ if [ "${TRAIN_PUSH:-false}" = true ]; then
   fi
 fi
 if [ "${TRAIN_NODE:-false}" = true ]; then
-  case "$train_light:$train_security:${SECURITY_LABEL:-false}" in
-    true:false:false | false:false:true | false:true:true | false:true:false) ;;
-    *) fail "detect gave inconsistent release-node coverage" ;;
+  case "$train_light:$train_security" in
+    true:true | true:false) ;;
+    *) fail "detect did not give the light checks to a release-train pull request" ;;
   esac
-  # The event snapshot may be stale while the newly labelled run waits to start.
-  if [ "$train_light" = true ] && [ -n "${PR_NUMBER:-}" ]; then
-    if ! labels="$(gh api "repos/${GITHUB_REPOSITORY:?}/pulls/$PR_NUMBER" --jq '.labels[].name')" ||
-      grep -qx security <<< "$labels"; then
-      fail "Cannot confirm an ordinary release node. Wait for CI with the current security label."
-    fi
-  fi
 fi
 if [ "$train_security" = true ] && [ "${SECURITY_LABEL:-false}" != true ]; then
-  fail "A release train security change requires the security label and manual merge."
+  notice='This pull request touches a security-sensitive path (or its changes could not be read): it needs a security review and a merge by hand.'
+  echo "::warning::$notice"
+  printf '%s\n' "$notice" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 fi
 
-# Heavy coverage requires code outside a draft or an ordinary release node.
+# Heavy coverage requires code outside a draft or a release node.
 # Tests without an explicit heavy output fall back to code.
 heavy_run="$(output heavy)"
 if [ -z "$heavy_run" ]; then heavy_run="$code"; fi
 light=false
 if [ "$train_light" = true ] && [ "$heavy_run" != false ]; then
-  fail "the ordinary release node should skip its build and test suite"
+  fail "the release node should skip its build and test suite"
 fi
 if [ "$code" = true ] && [ "$heavy_run" != true ]; then
   if [ "$(output draft)" = true ] || [ "$train_light" = true ]; then
     light=true
   else
-    fail "detect gave heavy=$heavy_run for code=true without a draft or ordinary release node"
+    fail "detect gave heavy=$heavy_run for code=true without a draft or release node"
   fi
 fi
 

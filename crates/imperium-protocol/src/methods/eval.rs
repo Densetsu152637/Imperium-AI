@@ -154,6 +154,10 @@ pub struct EvalOptions {
     /// one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_dirs: Vec<String>,
+    /// Absolute path to one explicitly supplied, trusted local workflow pack for this evaluation.
+    /// Added in 0.117; the CLI refuses older daemons when the path is supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_pack_dir: Option<String>,
 }
 
 /// `--ratio-tape`: what the harness's turn does with a tape.
@@ -292,6 +296,18 @@ pub const EVAL_PLUGIN_DIRS_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVer
 pub fn reads_eval_plugin_dirs(protocol: crate::ProtocolVersion) -> bool {
     protocol.major == EVAL_PLUGIN_DIRS_PROTOCOL.major
         && protocol.minor >= EVAL_PLUGIN_DIRS_PROTOCOL.minor
+}
+
+/// The first protocol whose daemon reads `EvalOptions::workflow_pack_dir`.
+pub const EVAL_WORKFLOW_PACK_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 117,
+};
+
+/// Whether a daemon speaking `protocol` reads an evaluation's explicit workflow pack path.
+pub fn reads_eval_workflow_pack_dir(protocol: crate::ProtocolVersion) -> bool {
+    protocol.major == EVAL_WORKFLOW_PACK_PROTOCOL.major
+        && protocol.minor >= EVAL_WORKFLOW_PACK_PROTOCOL.minor
 }
 
 /// Whether a daemon speaking `protocol` runs an evaluation's Ratio harness.
@@ -601,6 +617,44 @@ pub struct EvalQuestion {
 mod tests {
     use super::*;
     use crate::{PROTOCOL_VERSION, ProtocolVersion};
+
+    #[test]
+    fn legacy_eval_options_keep_the_workflow_pack_absent() {
+        let options: EvalOptions = serde_json::from_value(serde_json::json!({
+            "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"}
+        }))
+        .unwrap();
+        assert_eq!(options.workflow_pack_dir, None);
+        let encoded = serde_json::to_value(options).unwrap();
+        assert!(encoded.get("workflow_pack_dir").is_none());
+    }
+
+    #[test]
+    fn eval_options_round_trip_the_explicit_workflow_pack() {
+        let path = "/fixtures/workflow-pack";
+        let options: EvalOptions = serde_json::from_value(serde_json::json!({
+            "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
+            "workflow_pack_dir": path,
+        }))
+        .unwrap();
+        assert_eq!(options.workflow_pack_dir.as_deref(), Some(path));
+        let encoded = serde_json::to_value(options).unwrap();
+        assert_eq!(encoded["workflow_pack_dir"], path);
+    }
+
+    #[test]
+    fn an_explicit_eval_workflow_pack_requires_a_compatible_daemon_since_0_117() {
+        assert!(reads_eval_workflow_pack_dir(PROTOCOL_VERSION));
+        assert!(reads_eval_workflow_pack_dir(EVAL_WORKFLOW_PACK_PROTOCOL));
+        assert!(!reads_eval_workflow_pack_dir(ProtocolVersion {
+            major: EVAL_WORKFLOW_PACK_PROTOCOL.major,
+            minor: EVAL_WORKFLOW_PACK_PROTOCOL.minor - 1,
+        }));
+        assert!(!reads_eval_workflow_pack_dir(ProtocolVersion {
+            major: EVAL_WORKFLOW_PACK_PROTOCOL.major + 1,
+            minor: EVAL_WORKFLOW_PACK_PROTOCOL.minor,
+        }));
+    }
 
     #[test]
     fn this_build_keeps_eval_commands_off_the_host_and_an_older_daemon_does_not() {

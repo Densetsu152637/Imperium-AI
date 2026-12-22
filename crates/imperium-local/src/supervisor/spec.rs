@@ -83,6 +83,9 @@ pub struct LaunchSpec {
     pub gpu_memory_utilization: f64,
     /// The draft model for speculative decoding (llama.cpp only).
     pub draft: Option<DraftSpec>,
+    /// The planner's memory estimate for the server (weights, KV cache, overhead, draft and the
+    /// prompt cache), from which its cap is sized ([`crate::caps`]); 0 when unknown.
+    pub estimate_bytes: u64,
     pub extra_args: Vec<String>,
 }
 
@@ -114,6 +117,7 @@ impl PartialEq for LaunchSpec {
             && self.slot_save_path == other.slot_save_path
             && self.gpu_memory_utilization == other.gpu_memory_utilization
             && self.draft == other.draft
+            && self.estimate_bytes == other.estimate_bytes
             && self.extra_args == other.extra_args
     }
 }
@@ -194,6 +198,17 @@ pub struct LaunchError {
 
 impl LaunchError {
     pub fn timed_out(message: String) -> Self {
+        LaunchError {
+            message,
+            timed_out: true,
+        }
+    }
+}
+
+impl LaunchError {
+    /// The caps refused the start (`limits.models.mode = "enforce"` with nothing to enforce
+    /// with): the same start is refused again, so it is not retried.
+    pub fn refused(message: String) -> Self {
         LaunchError {
             message,
             timed_out: true,

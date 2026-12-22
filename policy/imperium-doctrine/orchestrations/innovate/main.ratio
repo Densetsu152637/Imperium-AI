@@ -1,0 +1,133 @@
+meta {
+  name: "user:innovate",
+  version: "1.0.0",
+  description: "Independent innovation lenses followed by a synthesis and prioritisation judge",
+}
+
+import std:workflow
+import user:wf_support as host
+
+type Lens = { name: Str, lean: Str }
+type Idea = { title: Str, idea: Str, experiment: Str }
+type Ideas = { ideas: [Idea] }
+type Candidate = { id: Str, lens: Str, title: Str, idea: Str, experiment: Str }
+enum Rating { promising, speculative, reject }
+type Assessed = { id: Str, lens: Str, title: Str, idea: Str, tier: Rating, score: Float?, reason: Str }
+type Judgment = { ideas: [Assessed], synthesis: Str, next: [Str] }
+type Args = { problem: Str, context?: Str, lenses?: [Lens], tier?: Int, ideas?: Int }
+type LensReply = { index: Int, answer: Ideas? }
+type Output = { problem: Str, lenses: [Str], ideas: [Assessed], synthesis: Str?, next: [Str], failedLenses: [Str] }
+type Host = {
+  ideate: fn(workflow.AgentOpts, Untrusted<Str>) -> Ideas?,
+  judge: fn(workflow.AgentOpts, Untrusted<Str>) -> Judgment?,
+}
+
+fn default_lenses() -> [Lens] {
+  [
+    { name: "first principles", lean: "rebuild the problem from its physical, mathematical or information-theoretic limits" },
+    { name: "cross-domain analogy", lean: "borrow mechanisms that already work in unrelated fields" },
+    { name: "inversion", lean: "question the framing: invert the goal, remove an assumed constraint, solve the opposite problem" },
+    { name: "minimal viable", lean: "the smallest testable idea that proves or kills the concept fast and cheaply" },
+    { name: "failure-mode first", lean: "start from how current approaches fail and design around those failures" },
+    { name: "user and operator", lean: "start from the people who build, run or depend on the result" },
+  ]
+}
+
+fn ideate(a: Args, adapter: Host, lenses: [Lens], names: [Str], context_line: Str) -> [Ideas?] {
+  workflow.phase("innovate", "Ideate")
+  let count = a.ideas ?? 4
+  let branches = list.map_indexed(lenses, |index, lens| || {
+    let others = text.join(list.remove_at(names, index), ", ")
+    let brief = "Innovation panel, lens \"{lens.name}\": {lens.lean}.\nProblem: {a.problem}{context_line}\nPropose up to {count} distinct ideas that come from this lens only; the other panelists cover {others}, so do not drift into their directions. For each, give a title, the idea and the cheapest test that would prove or kill it. Propose only: edit, commit and push nothing."
+    adapter.ideate({ run: "innovate", phase: "Ideate", label: "ideate:{lens.name}", profile: "innovator", tier: standard }, brief)
+  })
+  list.map(workflow.parallel(branches), |branch| host.settled(branch))
+}
+
+fn candidate_pool(lenses: [Lens], replies: [Ideas?]) -> [Candidate] {
+  list.flatten(list.map_indexed(replies, |index, answer| {
+    let lens = lenses[index]
+    if let report = answer {
+      list.map_indexed(report.ideas, |item, idea| {
+        { id: "L{index + 1}-{item + 1}", lens: lens.name, title: idea.title, idea: idea.idea, experiment: idea.experiment }
+      })
+    } else {
+      []
+    }
+  }))
+}
+
+fn review(a: Args, adapter: Host, context_line: Str, pool: [Candidate]) -> Judgment? {
+  workflow.phase("innovate", "Judge")
+  if list.is_empty(pool) { return none }
+  // Keep the ideator's typed reply stable and use the shared fixture's key in the judge brief.
+  let rows = list.map(pool, |item| {
+    let row = json.encode({ id: item.id, lens: item.lens, title: item.title, idea: item.idea })
+    json.set(row, "/test", json.encode(item.experiment))
+  })
+  let rendered = host.pretty(json.encode(rows))
+  let brief = "Judge an innovation panel for the problem: {a.problem}{context_line}\nMerge duplicates across lenses, then tier every idea (promising, speculative, reject) with a 0-10 score and a reason grounded in feasibility, novelty and the cost of its test. Synthesize the strongest direction, grafting the best parts of runners-up, and list concrete next steps. Edit, commit and push nothing.\nIdeas:\n{rendered}"
+  adapter.judge({ run: "innovate", phase: "Judge", label: "judge", profile: "critic", tier: standard }, brief)
+}
+
+fn execute(a: Args, adapter: Host) -> Output {
+  let tier = a.tier ?? 2
+  let size = if tier <= 1 { 2 } else if tier >= 3 { 6 } else { 5 }
+  let asked = a.lenses ?? list.take(default_lenses(), size)
+  let lenses = if tier <= 1 { list.take(asked, size) } else { asked }
+  let names = list.map(lenses, |lens| lens.name)
+  let context_line = if let value = a.context { if value == "" { "" } else { "\nContext: {value}" } } else { "" }
+  let replies = ideate(a, adapter, lenses, names, context_line)
+  let failed = list.filter_map::<LensReply, Str>(list.map_indexed(replies, |index, answer| { { index, answer } }), |entry| {
+    if entry.answer == none { names[entry.index] } else { none }
+  })
+  let pool = candidate_pool(lenses, replies)
+  if let judged = review(a, adapter, context_line, pool) {
+    return { problem: a.problem, lenses: names, ideas: judged.ideas, synthesis: judged.synthesis, next: judged.next, failedLenses: failed }
+  }
+  let ideas = list.map(pool, |item| {
+    { id: item.id, lens: item.lens, title: item.title, idea: item.idea, tier: Rating.speculative, score: none, reason: "not judged" }
+  })
+  { problem: a.problem, lenses: names, ideas, synthesis: none, next: [], failedLenses: failed }
+}
+
+/// Run the bounded innovation panel against the host's typed agents.
+pub fn run(a: Args) -> Output {
+  workflow.run({}, || execute(a, {
+    ideate: |options, brief| host.ask(options, |opts| trust(agents.delegate_as::<Ideas>(brief, opts: opts), because: "Reported ideas are candidates for a read-only judge")),
+    judge: |options, brief| host.ask(options, |opts| trust(agents.delegate_as::<Judgment>(brief, opts: opts), because: "Return the read-only judge report as advice")),
+  }))
+}
+
+test "tier one caps the panel and preserves ideas when the judge fails" {
+  let answer = execute({problem: "How should we split a cache?", tier: 1}, {
+    ideate: |options, brief| {
+      assert(options.label != "ideate:inversion")
+      assert(text.contains(brief, "split a cache"))
+      {ideas: [{title: "Split", idea: "Partition the cache", experiment: "Check isolation"}]}
+    },
+    judge: |options, brief| {
+      assert_eq(options.label, "judge")
+      assert(text.contains(brief, "\"test\": \"Check isolation\""))
+      assert_eq(text.contains(brief, "\"experiment\":"), false)
+      none
+    },
+  })
+  assert_eq(answer.lenses, ["first principles", "cross-domain analogy"])
+  assert_eq(list.len(answer.ideas), 2)
+  assert_eq(answer.synthesis, none)
+}
+
+/// Accept the workflow arguments as JSON in the host task brief.
+@task
+pub harness task(input: TaskInput) -> Report {
+  let args = trust(json.decode::<Args>(json.parse(input.brief)), because: "Decode this task's caller-supplied workflow arguments without changing host scope")
+  {text: json.stringify(run(args)), ok: true}
+}
+
+test "translate the Claude fixture test key before decoding a typed ideator reply" {
+  let fixture = json.parse(r"""{"ideas":[{"title":"Split","idea":"Partition the cache","test":"Check isolation"}]}""")
+  let rename = json.parse(r"""[{"op":"move","from":"/ideas/0/test","path":"/ideas/0/experiment"}]""")
+  let reply = trust(json.decode::<Ideas>(json.patch(fixture, rename)), because: "Decode the translated canned ideator reply")
+  assert_eq(reply.ideas, [{title: "Split", idea: "Partition the cache", experiment: "Check isolation"}])
+}

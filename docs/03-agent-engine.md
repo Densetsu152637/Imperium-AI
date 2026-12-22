@@ -1060,9 +1060,9 @@ no new field or value.
 
 ## Context management
 
-**Context breakdown (implemented):** after every model call, the agent that made it emits
-`context_breakdown`: what that call's request held, by category, against the model's context
-window, like Claude Code's `/context`. Each agent (the root and every subagent) reports its own
+**Context breakdown (implemented):** after each completed native or Ratio conversation call,
+the agent that made it emits `context_breakdown`. It shows what the request held, by category,
+against the model's context window. Each agent (the root and every subagent) reports its own
 calls, under its agent id. The event also carries the model table's `context_window`
 (`configured_window`), the reply room the call reserved (`reserved_output_tokens`, its
 `max_tokens`) and, for a local model, the context its server holds for the agent
@@ -1081,8 +1081,8 @@ count as loaded skills, so the index's cost and the cost of what was loaded on u
 ([lazy skills and plugins](06-extensibility.md#lazy-skills-and-plugins-implemented)).
 Instruction files found while exploring directories
 ([workflow contract](18-workflow-contract.md#instruction-files-met-while-exploring)) arrive as a
-user message of their own and count under `manifest` too. Conversations restored after a daemon
-restart recognise the manifest, instruction files, and memories by the tags they are wrapped in.
+user message of their own and count under `manifest` too. The native loop recognises the
+manifest, instruction files, and memories in restored conversations by their wrapping tags.
 
 | Category key | Label |
 | --- | --- |
@@ -1727,8 +1727,14 @@ and what it writes and makes belongs to that frame.
   the harness runs, and the placed items count as loaded once the entry appends the turn
   ([workflow contract](18-workflow-contract.md)). The native harness aids (dereference, session
   state, ambiguity hints) are not added: they are the native loop's aids for small models, and a
-  Ratio profile owns its own (decision, RATIO-CTX-GATE). Follow-ups: Ratio model calls emit no
-  context breakdown yet, and images are not given to a harness.
+  Ratio profile owns its own (decision, RATIO-CTX-GATE). Completed Ratio conversation calls
+  report a context breakdown for the messages and tools sent. The `manifest` category counts
+  workflow context carried in those messages. Ratio estimates the categories and calibrates
+  them when the provider reports a prompt token total. `system_append` keeps the categories
+  of the engine's system prompt and counts the harness's addition under `system_base`. A
+  `system` replacement counts entirely under `system_base`. After a restore, Ratio counts
+  earlier user messages without recorded spans under `user`, even when their text contains
+  manifest-like tags. Images are not given to a harness.
 - **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
   before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
   is constant time and a rollback does not recompute it.
@@ -1957,6 +1963,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--effort`, `--thinking on\|off`, `--chat-template-kwargs '<json>'` | Reasoning passthrough: `reasoning_effort`, and `chat_template_kwargs` (`enable_thinking`, anything else a chat template reads) merged into every request body of the root model. |
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
+| `--workflow-pack-dir <path>` | Opt in to one trusted local workflow pack for this evaluation only. Pass an absolute path on the machine running the daemon. When the CLI and daemon share a filesystem, you can use a relative path resolved from the CLI's working directory. The daemon verifies and loads the pack folder. Requires protocol 0.117 or later. `--plugin-dir` independently supplies plugin skills. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
 | `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused when your own config sets `ratio.enabled = false` (on by default; an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |

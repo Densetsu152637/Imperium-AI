@@ -1,0 +1,131 @@
+{
+  "args": {
+    "repo": "C:/example/checkout",
+    "repoKey": "example/example-project",
+    "branch": "fix/lock-release",
+    "pr": "#123",
+    "check": {
+      "name": "unit",
+      "os": "ubuntu-latest",
+      "log": "not ok 14 - lock is released after a crash\n  AssertionError: lock still held after 30000ms"
+    },
+    "base": "origin/main",
+    "head": "9f1c2ab"
+  },
+  "agents": {
+    "classify:unit": {
+      "class": "real",
+      "confidence": "high",
+      "cause": "The lock is not released after the thrown error.",
+      "signature": "AssertionError: lock still held",
+      "excerpt": "AssertionError: lock still held after 30000ms"
+    },
+    "fix:r1": {
+      "worktree": "C:/example/worktrees/fix-lock-release",
+      "branch": "fix/lock-release",
+      "commit": "4d7e0a1",
+      "summary": "Release the lock in a finally block and add a test that throws inside the locked section.",
+      "intent": "Release the lock on every exit path, so a thrown error cannot leave it held."
+    },
+    "critic:r1": {
+      "findings": []
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "classify-failed": {
+      "tier": 2,
+      "agents": { "classify:unit": null },
+      "expect": { "labels": ["classify:unit"], "return": { "status": "failed", "class": null } }
+    },
+    "flake-rerun": {
+      "tier": 2,
+      "agents": {
+        "classify:unit": {
+          "class": "flake",
+          "confidence": "medium",
+          "cause": "The test waits on a shared lock that another run holds for a while.",
+          "signature": "lock still held after 30000ms",
+          "excerpt": "waiting for lock: timed out"
+        },
+        "refute:unit": {
+          "agree": true,
+          "class": "flake",
+          "reason": "The log shows a timeout on a shared resource and no assertion on the changed code."
+        }
+      },
+      "expect": {
+        "labels": ["classify:unit", "refute:unit"],
+        "return": { "status": "rerun-recommended", "class": "flake", "rerun": ["unit"] }
+      }
+    },
+    "refute-disputed": {
+      "tier": 2,
+      "agents": {
+        "classify:unit": {
+          "class": "flake",
+          "confidence": "low",
+          "cause": "A timeout that may be intermittent.",
+          "signature": "lock still held after 30000ms",
+          "excerpt": "waiting for lock: timed out"
+        },
+        "refute:unit": {
+          "agree": false,
+          "class": "real",
+          "reason": "The same assertion fails on every run of the job."
+        }
+      },
+      "expect": {
+        "labels": ["classify:unit", "refute:unit"],
+        "return": { "status": "failed", "class": "unknown" }
+      }
+    },
+    "fix-failed": {
+      "tier": 2,
+      "agents": { "fix:r1": null },
+      "expect": {
+        "labels": ["classify:unit", "fix:r1"],
+        "return": { "status": "failed", "commit": null }
+      }
+    },
+    "critic-failed": {
+      "tier": 2,
+      "agents": { "critic:r1": null },
+      "expect": {
+        "labels": ["classify:unit", "fix:r1", "critic:r1"],
+        "return": { "status": "unconverged", "commit": "4d7e0a1" }
+      }
+    },
+    "second-round": {
+      "tier": 2,
+      "args": { "maxRounds": 2 },
+      "agents": {
+        "critic:r1": {
+          "findings": [
+            {
+              "id": "f1",
+              "severity": "medium",
+              "title": "The test asserts only the first release",
+              "location": "test/lock.test.js",
+              "evidence": "One assertion after the first acquire.",
+              "fix": "Assert that a second acquire succeeds too."
+            }
+          ]
+        },
+        "fix:r2": {
+          "worktree": "C:/example/worktrees/fix-lock-release",
+          "branch": "fix/lock-release",
+          "commit": "7b8c9d0",
+          "summary": "Extend the test to acquire the lock again after the throw."
+        },
+        "critic:r2": {
+          "findings": []
+        }
+      },
+      "expect": {
+        "labels": ["classify:unit", "fix:r1", "critic:r1", "fix:r2", "critic:r2"],
+        "return": { "status": "fixed", "commit": "7b8c9d0" }
+      }
+    }
+  }
+}

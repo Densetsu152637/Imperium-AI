@@ -474,6 +474,7 @@ impl Supervisor {
             flash_attn: launch.flash_attn.clone(),
             cache_ram_mb,
             slot_save_path: files.map(|files| lock(files).dir().to_path_buf()),
+            estimate_bytes: placement.required_bytes + cache_ram_mb * MIB,
             extra_args,
         }
     }

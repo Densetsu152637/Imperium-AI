@@ -1,0 +1,97 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Doctrine host descriptor",
+  "description": "One agent host that Doctrine can run on. Values that are not confirmed against the real host carry status unverified.",
+  "type": "object",
+  "required": ["id", "name", "doc", "lane", "status", "entry", "laneLabel", "tokens", "skills", "agents", "hooks", "guards", "package", "tiers", "persona"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "name": { "type": "string" },
+    "doc": { "type": "string", "description": "Path of the human adapter doc, or empty when the host has none." },
+    "lane": { "enum": ["claude", "codex", "antigravity", "core"] },
+    "status": { "enum": ["verified live", "offline only", "unverified"] },
+    "entry": {
+      "type": "object",
+      "description": "The file the host loads as its instructions.",
+      "required": ["file", "mode"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "mode": { "enum": ["plugin", "agents-md", "rules-file"] }
+      }
+    },
+    "laneLabel": { "type": "string", "description": "The word in a heading suffix such as (Claude lane); empty when the host has no lane label." },
+    "tokens": {
+      "type": "array",
+      "description": "Host-specific literal tokens that must not appear in core files.",
+      "items": {
+        "type": "object",
+        "required": ["text"],
+        "additionalProperties": false,
+        "properties": { "text": { "type": "string" }, "ignoreCase": { "type": "boolean" } }
+      }
+    },
+    "skills": {
+      "type": "object",
+      "required": ["roots", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "roots": { "type": "array", "items": { "type": "string" } },
+        "status": { "enum": ["verified live", "offline only", "unverified"] }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "required": ["format", "dir", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "format": { "enum": ["markdown-frontmatter", "toml", "none"] },
+        "dir": { "type": "string" },
+        "status": { "enum": ["verified live", "offline only", "unverified"] }
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "required": ["mode", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "enum": ["native", "none"] },
+        "matcher": { "enum": ["^Bash$", "^run_command$"] },
+        "status": { "enum": ["verified live", "offline only", "unverified"] }
+      }
+    },
+    "guards": {
+      "type": "object",
+      "description": "How each Doctrine guard is delivered on this host.",
+      "additionalProperties": { "enum": ["hook", "command", "text"] }
+    },
+    "package": {
+      "type": "object",
+      "required": ["manifest", "include", "exclude", "installerPlaced"],
+      "additionalProperties": false,
+      "properties": {
+        "manifest": { "type": "string" },
+        "include": { "type": "array", "items": { "type": "string" } },
+        "exclude": { "type": "array", "items": { "type": "string" }, "description": "Paths removed from the package after the lane filter (F32)." },
+        "installerPlaced": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "tiers": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "enum": ["claude-map", "inherit"] },
+        "map": { "type": "object", "additionalProperties": { "type": "string" } },
+        "overrideFile": { "type": "string" }
+      }
+    },
+    "persona": {
+      "type": "object",
+      "required": ["optIn"],
+      "additionalProperties": false,
+      "properties": { "optIn": { "type": "boolean" } }
+    }
+  }
+}
