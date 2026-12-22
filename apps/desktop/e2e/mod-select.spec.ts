@@ -37,6 +37,12 @@ export default defineMod({ activate(ctx) {
 
 const PANEL = "mod:picker:main";
 
+// The frame page the desktop app serves (mod_frames.rs), also keeping the document it was sent.
+const rust = readFileSync(resolve(import.meta.dirname, "../src-tauri/src/mod_frames.rs"), "utf8");
+const framePage = /const PAGE: &str = r#"([\s\S]*?)"#;/.exec(rust)![1]!.replace("document.open();", "window.__html = message.data.html; document.open();");
+const serveFramePage = (page: Page) =>
+  page.route("**/frame.html", (route) => route.fulfill({ contentType: "text/html", body: framePage }));
+
 test.use({
   tauri: false,
   store: {
@@ -102,12 +108,8 @@ test("Allow ignores a click made just after a mod's switch", async ({ page, daem
 test.describe("desktop frame handshake", () => {
   test.use({ tauri: true });
 
-  // The frame page the desktop app serves (mod_frames.rs), also keeping the document it was sent.
-  const rust = readFileSync(resolve(import.meta.dirname, "../src-tauri/src/mod_frames.rs"), "utf8");
-  const framePage = /const PAGE: &str = r#"([\s\S]*?)"#;/.exec(rust)![1]!.replace("document.open();", "window.__html = message.data.html; document.open();");
-
   test.beforeEach(async ({ page }) => {
-    await page.route("**/frame.html", (route) => route.fulfill({ contentType: "text/html", body: framePage }));
+    await serveFramePage(page);
     await openApp(page);
     await expect(page.frameLocator('iframe[title="Picker: main"]').getByText("unasked false")).toBeVisible();
   });
@@ -154,3 +156,26 @@ test.describe("desktop frame handshake", () => {
     await expect(mod.getByText("answers true false")).toBeVisible();
   });
 });
+
+// A frame starts on its own: it can say it is ready and offer its port before React gets to the work
+// it puts off. Here that work is always late once the frame is in the page, whatever the engine.
+for (const tauri of [true, false]) {
+  test.describe(`a frame that starts at once (${tauri ? "desktop app" : "browser preview"})`, () => {
+    test.use({ tauri });
+
+    test("is heard", async ({ page }) => {
+      await page.addInitScript(() => {
+        const post = MessagePort.prototype.postMessage;
+        // React's scheduler wakes itself with a `null` message on a port of its own.
+        MessagePort.prototype.postMessage = function (this: MessagePort, ...sent: unknown[]) {
+          const send = () => post.apply(this, sent as Parameters<typeof post>);
+          if (sent[0] === null && document.querySelector("iframe")) setTimeout(send, 500);
+          else send();
+        };
+      });
+      await serveFramePage(page);
+      await openApp(page);
+      await expect(page.frameLocator('iframe[title="Picker: main"]').getByText("unasked false")).toBeVisible();
+    });
+  });
+}
