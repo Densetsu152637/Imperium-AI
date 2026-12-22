@@ -1714,8 +1714,15 @@ async fn writes(files: &[&str]) -> Fake {
 
 #[tokio::test]
 async fn a_classifier_without_refusals_gives_way_to_the_next_eligible_model_or_the_user() {
-    // What is configured, the table's rows, the session's model, and who may classify.
-    let cases: [(&str, Option<&str>, &[&str], &str, Option<&str>); 7] = [
+    /// A name, what is configured, the table's rows, the session's model, and who may classify.
+    type Case<'a> = (
+        &'a str,
+        Option<&'a str>,
+        &'a [&'a str],
+        &'a str,
+        Option<&'a str>,
+    );
+    let cases: [Case<'_>; 7] = [
         (
             "flagged first, configured",
             Some("row0"),
