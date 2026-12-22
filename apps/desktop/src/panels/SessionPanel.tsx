@@ -74,6 +74,7 @@ import {
   type PermissionMode,
 } from "./ModelSelect";
 import { StatusBadge } from "./StatusBadge";
+import { ToolFailureCounter } from "./ToolFailureCounter";
 import { formatShortcut } from "../commands/registry";
 import { useSettings } from "../settings/settings";
 import { bindingFor, isCapturing, triggers } from "../settings/shortcuts";
@@ -292,6 +293,7 @@ export function SessionPanel({
             {sessionTitle(session)}
           </h3>
           <StatusBadge session={session} />
+          <ToolFailureCounter session={session} />
           {stoppable && (
             <button
               className="stop-session ghost danger"
