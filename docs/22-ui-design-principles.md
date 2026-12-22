@@ -50,7 +50,7 @@ lists where today's interface does not yet match a rule.
 | Client | Where | Notes |
 | --- | --- | --- |
 | Desktop | `apps/desktop` (Tauri 2 and React) | the reference client; every rule applies |
-| Phone | `apps/phone`, the Tauri 2 mobile app of [15](15-mobile-and-remote.md#technology); a shell today, its views come later | same tokens and `@imperium/ui` components, touch sizing |
+| Phone | `apps/phone`, the Tauri 2 mobile app of [15](15-mobile-and-remote.md#technology); the views of [15](15-mobile-and-remote.md) | same tokens and `@imperium/ui` components, one column, opaque surfaces until UIX/7 |
 | Web | whatever a browser loads: the desktop interface in a plain browser, and the phone page the daemon serves (`crates/imperium-core/src/phone.html`) | a standalone page cannot import the token file, so it copies the values (see [consistency between clients](#consistency-between-clients)) |
 
 ## Principles, ranked
@@ -722,7 +722,7 @@ stage; new work follows the rule above, not today's behaviour.
 | Selected rows | the dialog navigation (Settings, the model and environment windows) draws wash, bar and weight with the selected layers; the rails' selected rows are the wash alone and keep it when hovered (`sidebar.css`) | wash, bar and weight; the selected layers replace the wash | UIX/3 (rails) |
 | Tokens defined but unused | `--glass-shine` and `--radius-xl` are defined and read by no stylesheet; `--code-bg` is read only by the approval card's command well, and code blocks still paint `--surface-sunken` | each used as the rules above say | UIX/2 to UIX/4 |
 | Blur cost coverage | measured on one discrete GPU in headless Edge ([07](07-desktop-ui.md#theming), Blur cost); not on an integrated GPU, and not on WebKitGTK, where it is also unverified that `backdrop-filter` renders | the budget holds on every supported web view | UIX/8, or the first Linux check |
-| Phone app | `apps/phone/src/app.css` uses `system-ui` and raw `rem`, and imports neither the token file nor `@imperium/ui` | shared tokens and components | UIX/7 |
+| Phone app | the shared tokens and components are used, but `apps/phone/src/styles/` has its own rules for the shared components' classes, because `@imperium/ui` ships no component styles | component styles from the shared package | UIX/7 |
 | Phone page palette | the served `phone.html` has its own amber palette | the shared values | UIX/7 |
 | Scale screenshots | the matrix covers three sizes, not UI scale; J17 is not automated | 200 % compact and 75 % spacious checked | UIX/8 |
 | axe and WCAG 2.2 | `a11y.ts` runs the 2.0 and 2.1 tags | 2.2 AA; adding `wcag22aa` is a follow-up to UIX/0 | follow-up |

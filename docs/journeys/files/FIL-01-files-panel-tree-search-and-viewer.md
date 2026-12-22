@@ -27,6 +27,7 @@ Steps
 Success criteria
 
 - Every file kind is shown or explained; keyboard-only flow tree -> viewer -> tree works; the open file and expanded folders survive a panel move or reload of the window (record what is restored).
+- A file the session changed says "Changed in this session" beside its name; *Show diff* opens the Review panel with that file's row unfolded and focused.
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
@@ -55,3 +56,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (the critic found the Files panel had none).
+- 2026-12-23 LAND-547: links between the Review and Files panels. Not walked.

@@ -560,6 +560,9 @@ they run in the daemon and never go through these calls.
   or apply, its private-network checks accordingly). The proxy does not rely on Private Network
   Access for any refusal above; how Chrome classifies proxied pages is still to be checked in a
   real browser.
+- **Scope stores and signing keys are closed to agents.** `<data>/sessions/*.scopes` and
+  `<data>/keys` are refused to file tools, asked about in commands and hidden from the OS and
+  container tiers ([task scopes](03-agent-engine.md)).
 - **The profile is a secret path.** `<data>/browser` holds the user's sign-ins and cookies. The
   file tools refuse it, for reading as for writing, in every mode and whatever a rule or an answer
   says (`imperium_policy::permissions::refuse_access_under`, checked on the resolved path), and
@@ -1859,7 +1862,7 @@ the class nor that list.
   gates of the permissions, isolation, phone, API and terminal settings answer first with
   `-32005` (`FORBIDDEN`). On a server the callers cannot be told apart (see
   [server mode](02-architecture.md#server-mode-implemented)).
-- **Other calls that are the user's own (`-32005`):** plugin enable, update and uninstall and marketplace add and remove; model downloads and tests; rewinds and review actions; `environments.add_folder`, `remove_folder` and `delete`; archiving a session the caller did not create or claim. `plugins.install` and a marketplace refresh stay open: a plugin with code waits for the app's approval, a code-free one from a marketplace the user added loads without it. The desktop app makes these through its own connection (`GATED_METHODS` in `userCall.ts`, each listed in `runtime_call.rs`, which a test checks), along with attaching a plain path; a window attached to another daemon sends them on the webview's connection, for that daemon to decide.
+- **Other calls that are the user's own (`-32005`):** plugin enable, update and uninstall and marketplace add and remove; model downloads and tests; rewinds and review actions; `environments.add_folder`, `remove_folder` and `delete`; archiving a session the caller did not create or claim. `plugins.install` and a marketplace refresh stay open: a plugin with code waits for the app's approval, a code-free one from a marketplace the user added loads without it. The desktop app makes these through its own connection (`GATED_METHODS` in `userCall.ts`, each listed in `runtime_call.rs`, which a test checks), along with attaching a plain path; a window attached to another daemon sends them on the webview's connection, for that daemon to decide. The Files panel's reads (`files.roots`, `files.read`, `files.list`, `files.locate`, `files.stat`; never `files.write`) go the same way.
 - **The same settings by other names:** `workspaces.move` (which is `config.set` of
   `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
   models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,
@@ -2663,6 +2666,12 @@ worktree reads whatever they name.
 `isolation.network` keeps its default (`true`). With `isolation.os_backend = "landlock"` the same
 probe decides the default; the backend then runs commands as described above.
 
+With `isolation.os_backend = "landlock"` the probe is instead `true` run under the Landlock ruleset a
+command gets, `isolation.network` and the user's session sockets included; where it fails the reason
+is `Landlock unavailable: <reason>`. A probe that takes longer than ten seconds has failed. The probe
+runs once, so after changing `isolation.os_backend` restart the daemon for an unset tier to be
+decided again.
+
 Not yet: policy
 forcing tiers per model or agent, GPU flags for containers, Windows AppContainer, and a default
 dev image.
@@ -2830,8 +2839,8 @@ folder and a minimal environment (`PATH` with the environment's own `bin` folder
 `TMPDIR`). They get no workspace, no network, no home folder, no `<config>` or `<data>` beyond the
 environment folder and none of the launcher's environment.
 
-- **Linux.** `bwrap` is found by absolute path only (`/usr/bin/bwrap`, then `/bin/bwrap`, never
-  `PATH`). It runs with `--unshare-all` (network, PID, IPC, UTS, cgroup and, where allowed, user),
+- **Linux.** `bwrap` is the root-owned program the OS tier uses (`/usr/bin/bwrap`, `/bin/bwrap` or
+  `/usr/local/bin/bwrap`, never `PATH`). It runs with `--unshare-all` (network, PID, IPC, UTS, cgroup and, where allowed, user),
   `--die-with-parent`, `--new-session` and `--clearenv`, with the minimal variables set after
   that. The environment folder is bound read-only at its own absolute path, `/usr`, `/lib`,
   `/lib64` and `/lib32` are bound as they exist (or recreated as the links of a merged `/usr`),
@@ -3097,9 +3106,9 @@ sweep.
 
 **Linux (bubblewrap, implemented).** `bwrap --unshare-all --die-with-parent --new-session
 --cap-drop ALL`, with the allow-list binds above; bubblewrap 0.8 and later also get
-`--unshare-user --disable-userns`. bubblewrap is taken from `/usr/bin/bwrap` or
-`/usr/local/bin/bwrap` before `PATH` (`IMPERIUM_SANDBOX_BWRAP` names it outright), and `status`
-says which. A bubblewrap inside the workspace, the current folder or the run root, or one that
+`--unshare-user --disable-userns`. bubblewrap is the root-owned program at
+`/usr/bin/bwrap`, `/bin/bwrap` or `/usr/local/bin/bwrap`, never one on `PATH`
+(`IMPERIUM_SANDBOX_BWRAP` names it outright), and `status` says which. A bubblewrap inside the workspace, the current folder or the run root, or one that
 its group or others can change, is refused and never run, and the probe proves confinement (a
 file in the run folder must not be visible inside) rather than that something started. On x86_64
 and aarch64, every version runs the command under a seccomp program that fails `clone` and

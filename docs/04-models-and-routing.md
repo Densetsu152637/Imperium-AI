@@ -329,6 +329,20 @@ desktop shows a card ([07](07-desktop-ui.md)); `imperium chat` prints the sugges
 
 ## Runtimes
 
+Before a GGUF model loads, Imperium compares its pre-tokenizer (`tokenizer.ggml.pre`) and
+architecture with the installed llama.cpp build. A model that needs a newer build is listed with
+that build and `imperium runtime update`, is off, and cannot be the default; if it was the default,
+`models.default` is cleared and the model list says why. The tables are in
+`crates/imperium-local/src/preflight.rs`: add a row when llama.cpp learns a type after the pinned
+release. A type that is not listed is tried, and a refusal by the server gives the model the same
+problem until the runtime changes. `imperium runtime status` lists the models the build is too old
+for.
+
+The command line and exit code of every model server are in the daemon log, without API keys or
+tokens. A failed load returns the last lines the server printed. The placement
+`gpu (experts in RAM)` means that a mixture-of-experts model runs on the GPU with the experts of its
+first `cpu_moe_layers` layers in RAM.
+
 **Agents cannot install, update or switch a runtime on their own.** Run by an agent, `imperium
 runtime install|update|remove|use` (also `runtime vllm setup|remove`) and `imperium config
 set|unset` of the `runtime.*` keys that name a binary, a path, extra arguments, a version, an

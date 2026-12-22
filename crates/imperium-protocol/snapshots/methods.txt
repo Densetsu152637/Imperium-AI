@@ -148,6 +148,8 @@ method schedules.enable
 method schedules.list
 method schedules.run
 method schedules.update
+method scope.pin
+method scope.unpin
 method session.agent_ask
 method session.agent_cancel
 method session.agent_knowledge

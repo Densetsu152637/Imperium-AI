@@ -21,6 +21,7 @@ Steps
 Success criteria
 
 - Working tree matches the accept/reject choices; commit exists in the chosen repo; PR card reflects status; after reload the card and review state persist.
+- A row's *Open file* (hover or focus) opens the file in the Files panel at its first changed line; a deleted file has none.
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
@@ -50,3 +51,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-22 UIX/5: step 1: with no checkpoints the header reads "Since the session's start" as text, not a disabled select. Step 2: a file's row is one button that folds its changes (the full path in its tooltip), with "Accept this file" and "Reject this file" always shown beside it, not inside it; a change's header wraps. While the session works, or an action runs, a line above the files says why Accept and Reject are off, and a line under Commit and "Open pull request" says why they are ("Enter a commit message first."). Both lines keep their height while empty, so the file rows and the buttons do not move when an Accept or Reject starts and ends; the pull-request card's line under its switches does the same. Step 9: "Got it" reads "Working…" while it works; with Imperium Core away the card says the switches cannot be changed. Not yet walked.
 - 2026-12-22 UIX/5/walk-fix-r1: step 2: a file's Accept and Reject are drawn at rest (the rule that showed them lost to the one that hides row tools, so they were invisible until hovered). The reason line holds two lines, so the rows do not move when the session's turn starts and ends (its reason wrapped to two and moved them by a line). The commit message is drawn as a field. Walked in chromium at 1440 px.
+- 2026-12-23 LAND-547: links between the Review and Files panels. Not walked.

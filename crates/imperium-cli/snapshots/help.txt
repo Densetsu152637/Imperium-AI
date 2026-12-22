@@ -2516,7 +2516,7 @@ The throwaway sandbox: run one command in a disposable copy of a folder
 Usage: imperium sandbox [OPTIONS] <COMMAND>
 
 Commands:
-  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
   status  Which sandbox backend this machine has, and why not when it has none
   help    Print this message or the help of the given subcommand(s)
 
@@ -2528,7 +2528,7 @@ Options:
           Print help
 
 ===== imperium sandbox exec =====
-Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
 
 Usage: imperium sandbox exec [OPTIONS] -- <COMMAND>...
 
@@ -2615,12 +2615,12 @@ Print this message or the help of the given subcommand(s)
 Usage: imperium sandbox help [COMMAND]
 
 Commands:
-  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
   status  Which sandbox backend this machine has, and why not when it has none
   help    Print this message or the help of the given subcommand(s)
 
 ===== imperium sandbox help exec =====
-Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
 
 Usage: imperium sandbox help exec
 
@@ -5706,11 +5706,11 @@ The throwaway sandbox: run one command in a disposable copy of a folder
 Usage: imperium help sandbox [COMMAND]
 
 Commands:
-  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
   status  Which sandbox backend this machine has, and why not when it has none
 
 ===== imperium help sandbox exec =====
-Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
 
 Usage: imperium help sandbox exec
 
