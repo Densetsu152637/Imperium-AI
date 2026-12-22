@@ -10,6 +10,7 @@ export const J9: Journey = {
   title: "review: since, accept a hunk, reject a file, commit, pull request",
   async run({ page, daemon }) {
     const done = fakeReview(daemon, "s1");
+    const live = daemon.live("s1");
     await openApp(page);
     const review = panel(page, "Review");
     const files = review.getByRole("list", { name: "Changed files" });
@@ -28,6 +29,11 @@ export const J9: Journey = {
     await expect(fold).toHaveAttribute("aria-expanded", "true");
     await expect(fold.getByRole("button")).toHaveCount(0);
     await expect(parser.getByRole("button", { name: "Accept this file" })).toBeVisible();
+    // Drawn at rest, with the pointer away from the row: `toBeVisible` also passes at opacity 0.
+    await page.mouse.move(0, 0);
+    for (const name of ["Accept this file", "Reject this file"]) {
+      await expect.poll(() => parser.getByRole("button", { name }).evaluate((button) => getComputedStyle(button).opacity)).toBe("1");
+    }
     await fold.click();
     await expect(fold).toHaveAttribute("aria-expanded", "false");
     await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(0);
@@ -47,6 +53,17 @@ export const J9: Journey = {
     await expect(reason).toHaveText("");
     expect(await rowOffset()).toBe(before);
     await expect(parser.getByText("let last = tokens.len();")).toHaveCount(0);
+
+    // The session's own turn: its reason is the longest and wraps in a side column. The line holds
+    // its lines, so the rows stay where they were when the turn starts and when it ends.
+    live.begin("Keep going");
+    await expect(reason).toHaveText(/^The session is working/);
+    await expect(parser.getByRole("button", { name: "Accept this file" })).toBeDisabled();
+    expect(await rowOffset()).toBe(before);
+    live.end();
+    await expect(reason).toHaveText("");
+    await expect(parser.getByRole("button", { name: "Accept this file" })).toBeEnabled();
+    expect(await rowOffset()).toBe(before);
 
     // Reject the second file whole.
     await files.getByRole("listitem").filter({ hasText: "notes/scratch.md" }).getByRole("button", { name: "Reject this file" }).click();

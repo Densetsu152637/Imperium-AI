@@ -6,7 +6,7 @@
 // the app's own connection (`callAsUser`).
 
 import { GitBranch, GitMerge, FolderOpen, RefreshCw, RefreshCcw, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import type {
   WorktreeInfo,
   WorktreesListResult,
@@ -157,57 +157,66 @@ export function WorktreesPanel({
               {group.rows.map((row) => {
                 const actions = actionsFor(row);
                 const reasons = blockedLines(actions);
+                const state = row.dirty ? <Badge tone="warn">Uncommitted</Badge> : <Badge tone="ok">Clean</Badge>;
+                const size = row.main ? "" : formatBytes(row.bytes, row.bytes_capped);
                 return (
-                  <tr key={row.path}>
-                    <td>
-                      <DetailTip details={[row.path]}>{row.main ? row.branch ?? "main checkout" : (row.branch ?? folderName(row.path))}</DetailTip>
-                      {/* Why an action of this row cannot run, in words in the row (docs/22: not only in a tooltip). */}
-                      {reasons.map((line) => (
-                        <span key={line} className="worktree-reason">
-                          {line}
+                  <Fragment key={row.path}>
+                    <tr>
+                      <td>
+                        <DetailTip details={[row.path]}>{row.main ? row.branch ?? "main checkout" : (row.branch ?? folderName(row.path))}</DetailTip>
+                        {/* In a side column the four middle columns give way; what they say is this line. */}
+                        <span className="cell-sub worktree-sub">
+                          {state} {[ownerLabel(row), distance(row), size].filter(Boolean).join(" · ")}
                         </span>
-                      ))}
-                    </td>
-                    <td>{ownerLabel(row)}</td>
-                    <td>{distance(row)}</td>
-                    <td>
-                      {row.dirty ? (
-                        <Badge tone="warn">Uncommitted</Badge>
-                      ) : (
-                        <Badge tone="ok">Clean</Badge>
-                      )}
-                    </td>
-                    <td>{row.main ? "" : formatBytes(row.bytes, row.bytes_capped)}</td>
-                    {/* An action that cannot run stays focusable (aria-disabled): its reason is the row's words above and its tooltip. */}
-                    <td className="worktree-actions">
-                      <IconButton icon={FolderOpen} size="sm" label="Open" tooltip="Open: start a session on this worktree" onClick={() => onOpen(row)} />
-                      <IconButton
-                        icon={RefreshCcw}
-                        size="sm"
-                        label="Sync…"
-                        tooltip={actions.sync.enabled ? "Sync: bring the base line's new commits into this worktree" : actions.sync.reason}
-                        aria-disabled={!actions.sync.enabled}
-                        onClick={() => actions.sync.enabled && askSync(row)}
-                      />
-                      <IconButton
-                        icon={GitMerge}
-                        size="sm"
-                        label="Merge…"
-                        tooltip={actions.merge.enabled ? "Merge: apply this worktree's changes where its owner works" : actions.merge.reason}
-                        aria-disabled={!actions.merge.enabled}
-                        onClick={() => actions.merge.enabled && askMerge(row)}
-                      />
-                      <IconButton
-                        icon={Trash2}
-                        size="sm"
-                        variant="danger"
-                        label="Remove…"
-                        tooltip={actions.remove.enabled ? "Remove the worktree (its branch stays)" : actions.remove.reason}
-                        aria-disabled={!actions.remove.enabled}
-                        onClick={() => actions.remove.enabled && askRemove(row)}
-                      />
-                    </td>
-                  </tr>
+                      </td>
+                      <td>{ownerLabel(row)}</td>
+                      <td>{distance(row)}</td>
+                      <td>{state}</td>
+                      <td>{size}</td>
+                      {/* An action that cannot run stays focusable (aria-disabled): its reason is the words under the row and its tooltip. */}
+                      <td className="worktree-actions">
+                        <IconButton icon={FolderOpen} size="sm" label="Open" tooltip="Open: start a session on this worktree" onClick={() => onOpen(row)} />
+                        <IconButton
+                          icon={RefreshCcw}
+                          size="sm"
+                          label="Sync…"
+                          tooltip={actions.sync.enabled ? "Sync: bring the base line's new commits into this worktree" : actions.sync.reason}
+                          aria-disabled={!actions.sync.enabled}
+                          onClick={() => actions.sync.enabled && askSync(row)}
+                        />
+                        <IconButton
+                          icon={GitMerge}
+                          size="sm"
+                          label="Merge…"
+                          tooltip={actions.merge.enabled ? "Merge: apply this worktree's changes where its owner works" : actions.merge.reason}
+                          aria-disabled={!actions.merge.enabled}
+                          onClick={() => actions.merge.enabled && askMerge(row)}
+                        />
+                        <IconButton
+                          icon={Trash2}
+                          size="sm"
+                          variant="danger"
+                          label="Remove…"
+                          tooltip={actions.remove.enabled ? "Remove the worktree (its branch stays)" : actions.remove.reason}
+                          aria-disabled={!actions.remove.enabled}
+                          onClick={() => actions.remove.enabled && askRemove(row)}
+                        />
+                      </td>
+                    </tr>
+                    {/* Why an action of this row cannot run, in words (docs/22: not only in a tooltip), on a
+                        row of its own as wide as the table: in the name's column each line wrapped to a word or two. */}
+                    {reasons.length > 0 && (
+                      <tr className="worktree-reasons">
+                        <td colSpan={6}>
+                          {reasons.map((line) => (
+                            <span key={line} className="worktree-reason">
+                              {line}
+                            </span>
+                          ))}
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
                 );
               })}
             </tbody>

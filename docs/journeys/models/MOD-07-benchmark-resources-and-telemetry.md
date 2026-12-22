@@ -44,3 +44,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-22 UIX/5: Resources and Telemetry keep nothing in a native title. The CPU and RAM labels, a loaded model's name, a program's name, an endpoint's model and a Telemetry row's model take keyboard focus and show their details (each core, swap, the process, what ctx and pool mean, the sessions, the endpoint and its last error, the full name) in a tooltip on hover, focus or a tap. While a model unloads, its Unload button stays where it is (off, still holding keyboard focus) with "Unloading…" beside it. Not yet walked.
+- 2026-12-22 UIX/5/walk-fix-r1: while a model unloads its row's state reads "Unloading…" and Unload stays exactly where it was pressed (the words beside the button moved it by 37 px). Walked in chromium at 1440 px.

@@ -216,6 +216,7 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
             </span>
             <form className="browser-address" onSubmit={go}>
               <input
+                className="field"
                 key={view?.url ?? ""}
                 name="address"
                 type="text"
@@ -224,14 +225,14 @@ export function BrowserPanel({ session, client }: { session: SessionState | null
                 spellCheck={false}
               />
             </form>
-            <button className="ghost browser-give" onClick={() => void control(false)} disabled={working}>
+            <button className="ghost small browser-give" onClick={() => void control(false)} disabled={working}>
               {working ? "Giving back…" : "Give back to agent"}
             </button>
           </>
         ) : (
           <>
             <span className="muted browser-who">{view ? "The agent drives." : "No page yet."}</span>
-            <button className="ghost" onClick={() => void control(true)} disabled={working}>
+            <button className="ghost small" onClick={() => void control(true)} disabled={working}>
               {working ? "Taking over…" : "Take over"}
             </button>
           </>

@@ -27,7 +27,8 @@
 }
 
 /* Browser and preview: a toolbar that wraps, then the page. The panel is the container; under
-   22 rem the address field takes a row of its own. */
+   22 rem the address field takes a row of its own. Their text is a panel's (--fs-sm), as in
+   Review and Resources, and their address is the shared field (`.field`, icons.css). */
 .browser,
 .preview {
   display: flex;
@@ -35,6 +36,7 @@
   gap: var(--sp-2);
   min-width: 0;
   min-height: 0;
+  font-size: var(--fs-sm);
 }
 
 .browser-bar,
@@ -64,10 +66,14 @@
   min-width: 0;
 }
 
+/* The field is as tall as the small controls beside it. */
 .browser-address input,
 .preview-bar input {
   flex: 1 1 10rem;
+  width: auto;
   min-width: 0;
+  min-height: var(--control-h-sm);
+  padding-block: 0;
 }
 
 .browser-give {

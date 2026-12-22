@@ -151,8 +151,8 @@
   gap: var(--sp-1);
 }
 
-/* A file's Accept and Reject are its main actions: always shown. A change's show with its header. */
-.review-file-head button.row-tool,
+/* A file's Accept and Reject are its main actions: always shown (`row-tool-shown`, icons.css).
+   A change's show with its header. */
 .review-hunk-header:hover button.row-tool,
 .review-hunk-header:focus-within button.row-tool {
   opacity: 1;
@@ -237,10 +237,11 @@
   }
 }
 
-/* Why the pane's actions cannot run now, in words beside them. The line keeps one line's height
-   while it is empty, so the rows and buttons around it do not move when it fills and empties. */
+/* Why the pane's actions cannot run now, in words beside them. The line keeps its height while
+   it is empty, so the rows and buttons around it do not move when it fills and empties. It holds
+   two lines: the longest reason (the session's own turn) wraps to two in a side column. */
 .review-reason {
-  min-height: calc(1em * var(--lh-ui));
+  min-height: calc(2em * var(--lh-ui));
   margin: 0;
   font-size: var(--fs-xs);
   line-height: var(--lh-ui);

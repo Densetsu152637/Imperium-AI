@@ -52,7 +52,7 @@ export function ReviewFileView({
             )}
           </button>
         </Tooltip>
-        <HunkTools disabled={disabled} what="this file" onAct={(action) => onAct(`file:${file.id}`, action)} />
+        <HunkTools shown disabled={disabled} what="this file" onAct={(action) => onAct(`file:${file.id}`, action)} />
       </div>
       <div id={bodyId} className="review-file-body" hidden={!open}>
         {file.binary ? (
@@ -87,13 +87,15 @@ function HunkView({ hunk, disabled, onAct }: { hunk: ReviewHunk; disabled: boole
   );
 }
 
-function HunkTools({ disabled, what, onAct }: { disabled: boolean; what: string; onAct: (action: HunkAction) => void }) {
+/** Accept and Reject of a file or a change. `shown`: always drawn (a file's); else they show with their row. */
+function HunkTools({ shown, disabled, what, onAct }: { shown?: boolean; disabled: boolean; what: string; onAct: (action: HunkAction) => void }) {
+  const tool = shown ? "row-tool row-tool-shown" : "row-tool";
   return (
     <span className="review-tools">
       <IconButton
         icon={Check}
         size="sm"
-        className="row-tool"
+        className={tool}
         disabled={disabled}
         onClick={() => onAct("accept")}
         label={`Accept ${what}`}
@@ -103,7 +105,7 @@ function HunkTools({ disabled, what, onAct }: { disabled: boolean; what: string;
         icon={Undo2}
         size="sm"
         variant="danger"
-        className="row-tool"
+        className={tool}
         disabled={disabled}
         onClick={() => onAct("reject")}
         label={`Reject ${what}`}

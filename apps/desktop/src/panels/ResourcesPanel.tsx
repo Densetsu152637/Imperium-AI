@@ -166,8 +166,14 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
               {snapshot.local_models.map((model) => {
                 const process = model.pid === null ? undefined : snapshot.processes.find((p) => p.pid === model.pid);
                 const placement = model.cpu_pinned ? "CPU lane" : model.placement === "partial" ? `partial · ${model.gpu_layers} layers` : model.placement;
+                // While it unloads the row's state says so, in the place the state has: no words arrive
+                // beside the button, so the button stays where it was pressed.
                 const state =
-                  model.slots_in_use > 0 ? (
+                  unloading === model.model ? (
+                    <span role="status">
+                      <Badge tone="accent">Unloading…</Badge>
+                    </span>
+                  ) : model.slots_in_use > 0 ? (
                     <Badge tone="accent">
                       {model.slots_in_use}/{model.slots} busy{model.queued > 0 ? ` · ${model.queued} queued` : ""}
                     </Badge>
@@ -214,25 +220,18 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
                     </td>
                     <td>{state}</td>
                     <td>{model.sessions.length}</td>
-                    <td>
+                    <td className="resource-actions">
                       {/* While it unloads the button stays (aria-disabled, presses ignored), so keyboard focus
-                          keeps its place, and the words beside it say what it is doing. */}
+                          keeps its place; the row's state says what it is doing. */}
                       {model.can_unload && (
-                        <span className="unload-action">
-                          <IconButton
-                            icon={PowerOff}
-                            size="sm"
-                            label={`Unload ${model.model}`}
-                            tooltip={`Unload ${model.model} now`}
-                            aria-disabled={unloading === model.model}
-                            onClick={() => unloading !== model.model && unload(model.model)}
-                          />
-                          {unloading === model.model && (
-                            <span className="muted" role="status">
-                              Unloading…
-                            </span>
-                          )}
-                        </span>
+                        <IconButton
+                          icon={PowerOff}
+                          size="sm"
+                          label={`Unload ${model.model}`}
+                          tooltip={unloading === model.model ? `Unloading ${model.model}…` : `Unload ${model.model} now`}
+                          aria-disabled={unloading === model.model}
+                          onClick={() => unloading !== model.model && unload(model.model)}
+                        />
                       )}
                     </td>
                   </tr>

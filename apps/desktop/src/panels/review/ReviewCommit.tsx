@@ -52,6 +52,7 @@ export function ReviewCommit({
         />
       )}
       <textarea
+        className="field"
         value={commitMessage}
         onChange={(event) => onMessage(event.target.value)}
         rows={3}

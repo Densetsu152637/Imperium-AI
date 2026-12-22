@@ -110,8 +110,7 @@
   line-height: var(--lh-ui);
 }
 
-/* ---- Words beside a control that is working or cannot run (Resources' Unload, Worktrees' Refresh) ---- */
-.unload-action,
+/* ---- Words beside a control that is working (Worktrees' Refresh) ---- */
 .worktrees-refresh {
   display: inline-flex;
   flex-wrap: wrap;
@@ -120,13 +119,61 @@
   font-size: var(--fs-xs);
 }
 
-/* Why a worktree's Sync, Merge or Remove cannot run: muted lines under its name, one per action. */
+/* ---- A table's actions keep their place (Resources' Unload, a worktree's four) ----
+   The column is as wide as its buttons and no wider, at the row's top: what the other cells say
+   can change length or wrap without moving a button under the pointer. */
+.resources .table td.resource-actions,
+.resources .table td.worktree-actions {
+  width: 1%;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+/* ---- Worktrees in a side column ----
+   Under 30 rem the table is the worktree and its actions: who made it, its base line, state and
+   size become one muted line under the name, which takes the width the buttons leave. */
+.worktree-sub .badge {
+  margin-inline-end: var(--sp-1);
+}
+
+@container (max-width: 30rem) {
+  .worktree-sub {
+    display: block;
+  }
+
+  .resources .worktree-table th:nth-child(n + 2):nth-child(-n + 5),
+  .resources .worktree-table td:nth-child(n + 2):nth-child(-n + 5) {
+    display: none;
+  }
+
+  .resources .worktree-table td:first-child {
+    width: 100%;
+    max-width: 0;
+  }
+}
+
+/* Why a worktree's Sync, Merge or Remove cannot run: muted lines on a row of their own under the
+   worktree's, as wide as the table, one per action. The two rows read as one: no rule between. */
+.resources .worktree-table tr:has(+ .worktree-reasons) > td {
+  border-bottom: 0;
+}
+
+.resources .worktree-table .worktree-reasons > td:first-child {
+  width: auto;
+  max-width: none;
+  padding-top: 0;
+  overflow: visible;
+  white-space: normal;
+}
+
 .worktree-reason {
   display: block;
-  margin-top: var(--sp-1);
   overflow-wrap: anywhere;
   color: var(--text-muted);
   font-size: var(--fs-xs);
   line-height: var(--lh-ui);
-  white-space: normal;
+}
+
+.worktree-reason + .worktree-reason {
+  margin-top: var(--sp-1);
 }

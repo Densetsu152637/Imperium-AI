@@ -48,6 +48,7 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
     <div className="preview">
       <form className="preview-bar" onSubmit={submit}>
         <input
+          className="field"
           type="text"
           value={text}
           placeholder="http://localhost:5173"
@@ -55,7 +56,7 @@ export function PreviewPanel({ session }: { session: SessionState | null }) {
           spellCheck={false}
           onChange={(event) => setDraft({ for: sessionId, text: event.target.value })}
         />
-        <button type="submit" className="ghost">
+        <button type="submit" className="ghost small">
           Show
         </button>
         {/* Reload is there once a page is shown: with nothing to reload it is absent, not disabled. */}

@@ -493,6 +493,7 @@ function BindForm({
       <label htmlFor={inputId}>Pull request address</label>
       <div className="pr-bind-row">
         <input
+          className="field"
           id={inputId}
           type="url"
           autoFocus
