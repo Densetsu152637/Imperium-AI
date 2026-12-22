@@ -147,13 +147,29 @@ pub fn test_model(model: String, prompt: Option<String>) -> anyhow::Result<()> {
     })
 }
 
+/// The build of Imperium's llama.cpp by the number the server reports, never the pinned
+/// release's label; the latter only names what an install would fetch.
+fn pack_label(installed: bool, build: Option<u64>, pinned_ref: &str, pack: &str) -> String {
+    let build = match build {
+        Some(build) => format!("b{build}"),
+        None if installed => "unknown".to_string(),
+        None => pinned_ref.to_string(),
+    };
+    format!("{build} build {pack}")
+}
+
 fn print_runtime(status: &RuntimeStatusResult) {
     let source = match status.source.as_str() {
         "custom" => "your llama-server".to_string(),
         "detected" => {
             "llama-server found on this machine, used until a runtime is installed".into()
         }
-        _ => format!("{} build {}", status.llama_cpp_ref, status.pack),
+        _ => pack_label(
+            status.installed,
+            status.build,
+            &status.llama_cpp_ref,
+            &status.pack,
+        ),
     };
     println!("llama.cpp ({source}): {}", status.server_path);
     if let Some(version) = &status.version {
@@ -389,9 +405,15 @@ pub fn list() -> anyhow::Result<()> {
         }
         print_hardware(listing.hardware.as_ref());
         if let Some(runtime) = &listing.runtime {
+            // The listing does not read the server's version, so an installed one gets no
+            // build label here (`runtime status` names it).
+            let release = if runtime.installed {
+                String::new()
+            } else {
+                format!(" {}", runtime.llama_cpp_ref)
+            };
             println!(
-                "llama.cpp {} ({}): {}",
-                runtime.llama_cpp_ref,
+                "llama.cpp{release} ({}): {}",
                 runtime.pack,
                 if runtime.installed {
                     runtime.server_path.clone()
@@ -839,6 +861,19 @@ mod tests {
         assert_eq!(
             where_it_goes("b100", &none, Some("b200"), true),
             "It is installed for you only (per-user Imperium)"
+        );
+    }
+
+    #[test]
+    fn the_status_line_names_the_reported_build_not_the_recorded_label() {
+        let reported = imperium_local::runtime::build_number(Some("version: 13368 (0000000)"));
+        assert_eq!(
+            pack_label(true, reported, "b12180", "windows-x64-cuda13"),
+            "b13368 build windows-x64-cuda13"
+        );
+        assert_eq!(
+            pack_label(true, None, "b12180", "windows-x64-cuda13"),
+            "unknown build windows-x64-cuda13"
         );
     }
 

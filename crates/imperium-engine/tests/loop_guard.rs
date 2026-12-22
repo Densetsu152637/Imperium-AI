@@ -7,9 +7,12 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_engine::{LoopGuardConfig, ResolvedModel, Session, SessionConfig};
+use imperium_config::{MemorySettings, MemoryWrite, WritePolicy};
+use imperium_engine::{LoopGuardConfig, ResolvedModel, Session, SessionConfig, SessionMemory};
+use imperium_memory::environment::EnvironmentMemory;
+use imperium_memory::{NewEntry, Scope, Store};
 use imperium_models::Endpoint;
-use imperium_protocol::session::SessionEvent;
+use imperium_protocol::session::{PermissionDecision, SessionEvent};
 use imperium_tools::Workspace;
 
 fn sse(chunk: serde_json::Value) -> String {
@@ -51,11 +54,35 @@ async fn endpoint(script: impl Fn(usize) -> String + Send + Sync + 'static) -> E
 }
 
 /// Runs one turn and returns its notices and how it ended (`Ok(steps)` or `Err(message)`).
+/// Nothing in it may ask for approval.
 async fn run(
     endpoint: Endpoint,
     dir: &std::path::Path,
     max_steps: u32,
     loop_guard: LoopGuardConfig,
+) -> (Vec<String>, Result<u32, String>) {
+    run_answering(endpoint, dir, max_steps, loop_guard, None).await
+}
+
+/// [`run`], giving `answer` to every approval request (`None`: a request fails the test).
+async fn run_answering(
+    endpoint: Endpoint,
+    dir: &std::path::Path,
+    max_steps: u32,
+    loop_guard: LoopGuardConfig,
+    answer: Option<PermissionDecision>,
+) -> (Vec<String>, Result<u32, String>) {
+    run_with_memory(endpoint, dir, max_steps, loop_guard, answer, None).await
+}
+
+/// [`run_answering`], with `memory` for the session's memory tools.
+async fn run_with_memory(
+    endpoint: Endpoint,
+    dir: &std::path::Path,
+    max_steps: u32,
+    loop_guard: LoopGuardConfig,
+    answer: Option<PermissionDecision>,
+    memory: Option<SessionMemory>,
 ) -> (Vec<String>, Result<u32, String>) {
     let config = SessionConfig {
         id: "test".into(),
@@ -77,7 +104,7 @@ async fn run(
         tools: Vec::new(),
         notices: Vec::new(),
         extensions: Default::default(),
-        memory: None,
+        memory,
         context: None,
         enforce: imperium_config::Enforce::Warn,
         pre_approved: Vec::new(),
@@ -116,7 +143,12 @@ async fn run(
             SessionEvent::Notice { message } => notices.push(message),
             SessionEvent::TurnCompleted { steps, .. } => return (notices, Ok(steps)),
             SessionEvent::TurnFailed { message } => return (notices, Err(message)),
-            SessionEvent::PermissionRequested { tool, .. } => panic!("asked to run {tool}"),
+            SessionEvent::PermissionRequested {
+                request_id, tool, ..
+            } => match answer {
+                Some(answer) => session.respond(request_id, answer).unwrap(),
+                None => panic!("asked to run {tool}"),
+            },
             _ => {}
         }
     }
@@ -203,4 +235,142 @@ async fn detection_can_be_switched_off() {
     .await;
     let (notices, end) = run(endpoint, dir.path(), 0, LoopGuardConfig::off()).await;
     assert_eq!(end, Ok(21), "{notices:?}");
+}
+
+/// A persistent agent's turn whose writes are all turned down, each a different call.
+#[tokio::test]
+async fn different_denied_calls_are_nudged_then_end_the_turn_blocked_on_approval() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| {
+        sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":format!("call-{n}"),
+            "function":{"name":"write_file",
+                "arguments":format!(r#"{{"path":"out-{n}.txt","content":"x"}}"#)}}]}}]}))
+    })
+    .await;
+    let (notices, end) = run_answering(
+        endpoint,
+        dir.path(),
+        0,
+        LoopGuardConfig::default(),
+        Some(PermissionDecision::Deny),
+    )
+    .await;
+    let message = end.unwrap_err();
+    assert!(
+        message.starts_with("stopped: blocked on approval"),
+        "{message}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.starts_with("loop guard: blocked on approval")),
+        "{notices:?}"
+    );
+}
+
+/// Memory writes that are declined, or turned off by policy, are refused calls too.
+#[tokio::test]
+async fn different_refused_memory_writes_end_the_turn_blocked_on_approval() {
+    use WritePolicy::{Ask, Off};
+    for (tool, scope, policy) in [
+        ("memory_remember", "global", Ask),
+        ("memory_remember", "environment", Ask),
+        ("memory_forget", "global", Ask),
+        ("memory_remember", "global", Off),
+        ("memory_remember", "environment", Off),
+        ("memory_forget", "global", Off),
+    ] {
+        let (dir, _) = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path());
+        // Something to forget: a change to a memory that does not exist is never asked about.
+        for n in 0..20 {
+            store
+                .save(NewEntry {
+                    name: format!("note-{n}"),
+                    description: "a note".into(),
+                    kind: "feedback".into(),
+                    scope: Scope::Global,
+                    body: "text".into(),
+                    source: "test".into(),
+                })
+                .unwrap();
+        }
+        let memory = SessionMemory {
+            store,
+            settings: MemorySettings {
+                write: MemoryWrite {
+                    global: policy,
+                    environment: policy,
+                },
+                ..MemorySettings::default()
+            },
+            environment: Some(EnvironmentMemory::new(data.path().join("Memory.md"))),
+        };
+        let endpoint = endpoint(move |n| {
+            if n >= 20 {
+                return text_body("done");
+            }
+            let arguments = serde_json::json!({
+                "name": format!("note-{n}"), "description": "a note", "type": "feedback",
+                "scope": scope, "body": "text"});
+            sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":format!("call-{n}"),
+                "function":{"name":tool,"arguments":arguments.to_string()}}]}}]}))
+        })
+        .await;
+        let (notices, end) = run_with_memory(
+            endpoint,
+            dir.path(),
+            0,
+            LoopGuardConfig::default(),
+            Some(PermissionDecision::Deny),
+            Some(memory),
+        )
+        .await;
+        let case = format!("{tool} {scope} {policy:?}: {end:?} {notices:?}");
+        assert!(
+            matches!(&end, Err(message) if message.starts_with("stopped: blocked on approval")),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn edit_test_rounds_with_failing_tests_are_never_a_loop() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| {
+        if n >= 20 {
+            return text_body("done");
+        }
+        let (name, arguments) = if n % 2 == 0 {
+            (
+                "write_file",
+                format!(r#"{{"path":"a.txt","content":"edit {n}"}}"#),
+            )
+        } else {
+            // The failing test.
+            ("read_file", r#"{"path":"missing-test.txt"}"#.to_string())
+        };
+        sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":format!("call-{n}"),
+            "function":{"name":name,"arguments":arguments}}]}}]}))
+    })
+    .await;
+    let (notices, end) = run_answering(
+        endpoint,
+        dir.path(),
+        0,
+        LoopGuardConfig::default(),
+        Some(PermissionDecision::Allow),
+    )
+    .await;
+    assert_eq!(end, Ok(21), "{notices:?}");
+    assert!(
+        notices
+            .iter()
+            .all(|notice| !notice.starts_with("loop guard")),
+        "{notices:?}"
+    );
 }

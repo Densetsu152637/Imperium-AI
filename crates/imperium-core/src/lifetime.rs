@@ -17,6 +17,7 @@
 //! its lease before the daemon decides, or is told `DAEMON_STOPPING` and starts a new daemon.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,63 @@ pub(crate) fn process_alive(pid: u32) -> bool {
             sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
         )
     })
+}
+
+/// The record that a daemon is running, `<data>/daemon.running`: written by the daemon that holds
+/// the single-instance lock and removed when it stops cleanly, so one found at start means the
+/// last run crashed or was killed.
+#[derive(Debug)]
+pub struct RunMarker(PathBuf);
+
+impl RunMarker {
+    /// Logs a warning if the last run left its record, then writes this run's. Call it only with
+    /// the single-instance lock held.
+    pub fn begin(data_dir: &Path) -> std::io::Result<Self> {
+        let path = data_dir.join("daemon.running");
+        match std::fs::read_to_string(&path) {
+            Ok(previous) => tracing::warn!(
+                previous_pid = %previous.trim(),
+                "previous run did not stop cleanly"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "previous run did not stop cleanly"),
+        }
+        std::fs::write(&path, std::process::id().to_string())?;
+        Ok(RunMarker(path))
+    }
+
+    /// The clean stop. Dropping the marker leaves the record in place.
+    pub fn finish(self) -> std::io::Result<()> {
+        std::fs::remove_file(self.0)
+    }
+}
+
+/// Logs every panic, with its location, through the daemon's log (and so its key masking) in
+/// place of the default report on stderr.
+pub fn log_panics() {
+    std::panic::set_hook(Box::new(|panic| {
+        let location = panic
+            .location()
+            .map_or_else(|| "unknown".to_string(), ToString::to_string);
+        let payload = panic.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        let thread = std::thread::current();
+        // Empty unless `RUST_BACKTRACE` asks for one, as with the default report.
+        let backtrace = std::backtrace::Backtrace::capture();
+        let backtrace = match backtrace.status() {
+            std::backtrace::BacktraceStatus::Captured => format!("\n{backtrace}"),
+            _ => String::new(),
+        };
+        tracing::error!(
+            %location,
+            thread = thread.name().unwrap_or("unnamed"),
+            "panic: {message}{backtrace}"
+        );
+    }));
 }
 
 type Probe = Arc<dyn Fn(u32) -> bool + Send + Sync>;
@@ -534,5 +592,40 @@ mod tests {
         child.wait().expect("reap the child");
         std::thread::sleep(Duration::from_millis(200));
         assert!(!process_alive(pid));
+    }
+
+    /// A log kept in memory.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_panic_is_logged_with_its_location() {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let before = std::panic::take_hook();
+            log_panics();
+            let caught = std::panic::catch_unwind(|| panic!("the {} broke", "thing"));
+            std::panic::set_hook(before);
+            assert!(caught.is_err());
+        });
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("panic: the thing broke"), "{text}");
+        assert!(text.contains("lifetime.rs:"), "{text}");
     }
 }

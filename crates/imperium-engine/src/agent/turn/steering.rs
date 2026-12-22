@@ -138,6 +138,16 @@ impl Agent {
             return;
         }
         *attached = None;
+        // The root's turn is kept, to go on if the daemon restarts meanwhile. One under a
+        // skill's tool limit is not: the limit would not survive the restart.
+        let keeps = self.id == ROOT_AGENT && self.fork.is_none();
+        if keeps {
+            if self.shared.skill_limits.is_limited(&self.id) {
+                self.shared.drop_held_turn();
+            } else {
+                self.shared.keep_held_turn(&self.messages);
+            }
+        }
         let asleep = self
             .local_models()
             .map(|local| local.waiting(&self.model.model, holder));
@@ -147,6 +157,9 @@ impl Agent {
             local.suspend(&self.model.model, holder).await;
         }
         let _ = stop.wait_for(|stopped| !*stopped).await;
+        if keeps {
+            self.shared.drop_held_turn();
+        }
         drop(asleep);
         *attached = self
             .local_models()

@@ -13,6 +13,7 @@ import { Tooltip } from "../../components/Tooltip";
 import { pickFile } from "../../daemon/connection";
 import { userCaller } from "../../daemon/userCall";
 import { downloadSummary, offersOf, sizeText, updateAvailable } from "../localModels";
+import { runtimeBuildName } from "./overview";
 
 const MIB = 1024 ** 2;
 
@@ -48,7 +49,7 @@ function runtimeSource(status: RuntimeStatusResult): string {
     case "detected":
       return status.install_kind === "other" ? "Found on this computer" : `Found on this computer (${KIND_NAMES[status.install_kind]})`;
     default:
-      return status.installed ? `Imperium's build: llama.cpp ${status.llama_cpp_ref} (${status.pack})` : "Not installed yet";
+      return status.installed ? `Imperium's build: llama.cpp ${runtimeBuildName(status)} (${status.pack})` : "Not installed yet";
   }
 }
 

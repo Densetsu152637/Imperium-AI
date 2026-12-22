@@ -45,6 +45,8 @@ export function CommandPalette({ detached }: { detached: boolean }) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // A terminal's keys are its shell's (Ctrl+K edits a command line there).
+      if (event.target instanceof Element && event.target.closest("[data-terminal-host]")) return;
       if (!isCapturing() && triggers(event, shortcuts, "palette.toggle")) {
         event.preventDefault();
         event.stopPropagation();

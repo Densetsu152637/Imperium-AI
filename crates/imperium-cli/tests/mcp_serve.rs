@@ -3010,6 +3010,74 @@ async fn a_disconnect_leaves_a_session_that_needs_attention_alone() {
     );
 }
 
+/// Ending a session whose turn waits on a permission request cancels both (#626).
+#[tokio::test]
+async fn ending_a_session_that_waits_on_a_permission_archives_it() {
+    let url = scripted_model(vec![(
+        "write the report",
+        "write_file",
+        json!({"path": "report.txt", "content": "written by the agent"}),
+    )])
+    .await;
+    let (endpoint, _data) = daemon_that_releases(&url).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let project = folder_with_a_file();
+    let (session_id, request_id, _) = asking_to_write(&mut harness, project.path()).await;
+
+    let ended = harness
+        .ok("end_session", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(ended["ended"], true, "{ended}");
+    assert_eq!(ended["environment_removed"], true, "{ended}");
+    let row = session_row(&mut harness, &json!(session_id)).await;
+    assert_eq!(row["archived"], true, "{row}");
+
+    // Nothing is left to allow: whatever a late answer gets, the call does not run.
+    harness
+        .tool(
+            "respond_permission",
+            json!({"session_id": session_id, "request_id": request_id, "decision": "allow"}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let row = session_row(&mut harness, &json!(session_id)).await;
+    assert_eq!(row["archived"], true, "{row}");
+    folder_untouched(&project);
+}
+
+/// Ending a session while its turn runs cancels the turn and archives it at once (#626).
+#[tokio::test]
+async fn ending_a_session_with_a_running_turn_archives_it() {
+    let url = scripted_model(Vec::new()).await;
+    let project = folder_with_a_file();
+    let (endpoint, _data) = daemon_that_releases(&url).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(), "prompt": "work slowly"}),
+        )
+        .await;
+    let mut working = false;
+    for _ in 0..50 {
+        if session_row(&mut harness, &started["session_id"]).await["status"] == "working" {
+            working = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(working, "the turn is running");
+
+    let ended = harness
+        .ok("end_session", json!({"session_id": started["session_id"]}))
+        .await;
+    assert_eq!(ended["ended"], true, "{ended}");
+    assert_eq!(ended["environment_removed"], true, "{ended}");
+    let row = session_row(&mut harness, &started["session_id"]).await;
+    assert_eq!(row["archived"], true, "{row}");
+    folder_untouched(&project);
+}
+
 // Preconfigured environments and requests to widen them ---------------------------------------
 
 /// The user's own environment with `folders`, made as the app would.

@@ -59,6 +59,7 @@ impl Supervisor {
             slot_files,
             cpu_pinned: Mutex::default(),
             grown: Mutex::default(),
+            memory: Mutex::default(),
             rebalance: Mutex::default(),
             draft_failed: Mutex::default(),
             waits: Mutex::default(),

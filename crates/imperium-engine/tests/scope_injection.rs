@@ -424,7 +424,8 @@ async fn a_summariser_that_calls_a_tool_writes_no_summary_and_the_scope_stays_wh
     // Nothing was replaced: the results are whole, and nothing claims to be a summary.
     assert!(result_of(after, "read-a").contains("alpha-line 100"));
     assert!(result_of(after, "read-b").contains("beta-line 100"));
-    assert!(!after.to_string().contains("<scope-summary"));
+    // (The messages only: the description of `recall_scope`, in `tools`, names the tag.)
+    assert!(!after["messages"].to_string().contains("<scope-summary"));
     // The user is told, and the summariser's call was never run.
     assert!(
         events.iter().any(|event| matches!(
