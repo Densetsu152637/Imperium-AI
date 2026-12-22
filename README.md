@@ -162,4 +162,4 @@ The Emperor, Consul and worker harnesses (Ratio packages over the one local mode
 
 ## Licence
 
-[MIT](LICENSE)
+MIT + No AI License. The full text is in [LICENSE](LICENSE).
