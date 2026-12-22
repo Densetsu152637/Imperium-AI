@@ -26,7 +26,7 @@ Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 1 | Nothing running | Stop absent (button shows only while stoppable) |
 | 1 | Session archived | No Stop/Resume; archived note instead |
-| 3 | Daemon restarted while stopped | Session shows stopped after restart; Resume works |
+| 3 | Daemon restarted while stopped | Session shows stopped after restart; Resume works. If a call was waiting for approval, its card is gone and the turn goes on; the call is asked again if the model repeats it |
 | 5 | Waiting forever | "Give up after" ends the wait; session shows Idle with failure notice |
 | 6 | Invalid time/number | Save disabled or inline error |
 | 6 | Another client changed the policy | `Revert` restores the saved value |

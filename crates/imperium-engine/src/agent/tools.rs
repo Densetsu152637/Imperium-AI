@@ -912,13 +912,8 @@ impl Agent {
             {
                 break outcome;
             }
-            // Stopped while it waited: the call waits for the resume, asleep to the local
-            // runtime (which may swap the model out and save the slot), as a stopped agent does.
-            let _asleep = self
-                .local_models()
-                .map(|local| local.waiting(&self.model.model, &self.holder()));
-            let mut stop = self.shared.controls.stop_signal();
-            let _ = stop.wait_for(|stopped| !*stopped).await;
+            // Stopped while it waited: the call waits for the resume, as a stopped agent does.
+            self.hold_call_while_stopped().await;
         };
         match decision {
             // The rules of `allow_always` and the mode of `allow_and_switch_mode` are the daemon's to

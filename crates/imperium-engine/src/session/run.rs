@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// How a turn that was running when the daemon stopped is failed.
+const CUT_OFF_RUNNING: &str = "the daemon stopped during this turn";
+
+/// How a stopped turn that was not kept is failed.
+const CUT_OFF_STOPPED: &str =
+    "this stopped turn could not be kept across the restart; send the message again";
+
+/// Whether a turn's failure `message` says that a restart cut the turn off, rather than that the
+/// turn ran and failed.
+pub fn cut_off_by_restart(message: &str) -> bool {
+    [CUT_OFF_RUNNING, CUT_OFF_STOPPED].contains(&message)
+}
+
 /// What a session's task starts with besides its configuration.
 pub(super) struct Started {
     pub(super) bridge: Arc<BridgeResults>,
@@ -288,10 +301,8 @@ fn restore_root(
     // A turn the restart cut off never finished; say so, so clients stop waiting for it. A
     // stopped turn whose conversation was kept has not ended: it goes on.
     let failure = match cut_off {
-        CutOff::Running => Some("the daemon stopped during this turn"),
-        CutOff::Stopped if !is_held => {
-            Some("this stopped turn could not be kept across the restart; send the message again")
-        }
+        CutOff::Running => Some(CUT_OFF_RUNNING),
+        CutOff::Stopped if !is_held => Some(CUT_OFF_STOPPED),
         CutOff::Stopped | CutOff::No => None,
     };
     if let Some(message) = failure {

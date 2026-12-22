@@ -1485,7 +1485,9 @@ outside the session's folders or one a permission rule guards is reported and no
   nothing.
 - **Restarts:** the stop is journalled, so a resumed session starts stopped and does not
   resume on its own; its queue waits for `resume`. Resuming continues the turn that was running
-  when the session was stopped, also after the daemon restarts. If the turn could not be kept (for
+  when the session was stopped, also after the daemon restarts. A turn stopped while a call waited
+  for approval goes on too: the request does not outlive the restart, the model is told that the
+  call did not finish, and a call it makes again is asked again. If the turn could not be kept (for
   example a tool was still running when the daemon stopped), the session says so and you send the
   message again. A turn a restart cut off without a stop is reported failed, and subagents that were
   working are marked interrupted
