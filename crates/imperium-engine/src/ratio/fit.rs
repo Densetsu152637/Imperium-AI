@@ -184,7 +184,13 @@ fn measure(messages: &[ChatMessage], tools: &[ToolSpec]) -> Measured {
     let messages = messages
         .iter()
         .map(|message| {
-            estimate_tokens(&serde_json::to_string(message).unwrap_or_default()) + MESSAGE_TOKENS
+            // An image counts as an image, not as the base64 text of its `data:` URL.
+            let (texts, image_tokens) = super::chat::countable(std::slice::from_ref(message));
+            let text = texts
+                .first()
+                .and_then(|message| serde_json::to_string(message).ok())
+                .unwrap_or_default();
+            estimate_tokens(&text) + image_tokens + MESSAGE_TOKENS
         })
         .collect();
     let tools: u64 = tools

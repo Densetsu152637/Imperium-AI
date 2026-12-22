@@ -193,7 +193,11 @@ impl RatioHost {
                 self.once_per_turn(op)?;
                 let (message, data) = turn_parts(turn);
                 let (text, spans) = self.preamble.message_with_data(message, &data);
-                self.convs.append_turn_message(text, turn.scan(), spans)?;
+                self.convs.append_turn_message(
+                    ConvMessage::new("user", text, turn.scan())
+                        .with_images(self.preamble.images.clone()),
+                    spans,
+                )?;
                 self.note_labelled(id);
                 debug_assert_eq!(id, MAIN_CONVERSATION);
                 Ok(Value::unit())
@@ -209,7 +213,11 @@ impl RatioHost {
                 let (text, spans) = self
                     .preamble
                     .message(imperium_api::framing::ratio::frame_task(&brief));
-                self.convs.append_turn_message(text, task.scan(), spans)?;
+                self.convs.append_turn_message(
+                    ConvMessage::new("user", text, task.scan())
+                        .with_images(self.preamble.images.clone()),
+                    spans,
+                )?;
                 self.note_labelled(id);
                 Ok(Value::unit())
             }

@@ -11,11 +11,14 @@ pub(crate) const NO_ANSWER_NOTICE: &str =
 
 /// What goes before a turn's text in its user message, in order: the harness aids (native turns
 /// only), the load manifest, recalled memories and attached files' text, each already made safe.
+/// `images` are a Ratio turn's attached images (`data:` URLs), kept beside the text; the native
+/// loop puts its own in the message itself.
 /// `defang` says whether the text itself is defanged when it joins them (task scopes are on), and
 /// `from_app` that the app or another agent wrote the text, not the user.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TurnPreamble {
     pub(crate) parts: Vec<(Category, String)>,
+    pub(crate) images: Vec<String>,
     pub(crate) defang: bool,
     pub(crate) from_app: bool,
 }
@@ -70,8 +73,7 @@ mod tests {
                 (Category::Manifest, "manifest".into()),
                 (Category::Memories, "memory".into()),
             ],
-            defang: false,
-            from_app: false,
+            ..TurnPreamble::default()
         };
         let (content, spans) = preamble.message("hello".into());
         assert_eq!(content, "manifest\n\nmemory\n\nhello");

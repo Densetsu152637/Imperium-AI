@@ -28,8 +28,9 @@ impl Agent {
     /// authority of whoever started it, and can be cancelled while it runs.
     ///
     /// The turn's message is built as a native turn's is (RATIO-CTX-GATE): the load manifest,
-    /// recalled memories (`context`) and attached files go before it, and the manifest arms the
-    /// context gate before the harness runs, whether or not its entry appends the turn.
+    /// recalled memories (`context`) and attached files go before it, attached images go beside it
+    /// as image parts, and the manifest arms the context gate before the harness runs, whether or
+    /// not its entry appends the turn.
     pub(super) async fn run_ratio_turn(
         &mut self,
         harness: &crate::ratio::Harness,
@@ -71,10 +72,7 @@ impl Agent {
         if shared.controls.is_stopped() {
             cancel.cancel();
         }
-        if let ControlFlow::Break(outcome) = self
-            .ratio_preflight(harness, &cancel, !rendered.images.is_empty())
-            .await
-        {
+        if let ControlFlow::Break(outcome) = self.ratio_preflight(harness, &cancel).await {
             return outcome;
         }
         // Before anything of the harness runs: the gate is armed here, not by its entry, against
@@ -87,7 +85,10 @@ impl Agent {
             history: &prior_text,
         };
         let parts = self.turn_parts(&text, context, rendered.text, serving);
-        let preamble = self.preamble(parts);
+        let preamble = crate::turn_message::TurnPreamble {
+            images: rendered.images,
+            ..self.preamble(parts)
+        };
         let model = self.model.clone();
         let index = self
             .messages
@@ -134,24 +135,20 @@ impl Agent {
         // A turn the loop guard ended says so, and was not cancelled by anyone.
         let stopped = watch.stopped();
         let cancelled = cancel.is_cancelled();
-        self.settle_ratio(
-            harness,
-            sub,
-            preamble.message(text),
-            run,
-            cancelled,
-            stopped,
-        )
+        let (content, spans) = preamble.message(text);
+        let message = ChatMessage::User {
+            content,
+            images: preamble.images,
+        };
+        self.settle_ratio(harness, sub, (message, spans), run, cancelled, stopped)
     }
 
     /// The checks before a harness turn runs, each ending it as a failed turn: a cancellation
-    /// that came first, a used-up budget. Notes what the harness is not given yet: images, which
-    /// its conversations do not carry (their descriptions and every file's text are given).
+    /// that came first, a used-up budget.
     async fn ratio_preflight(
         &mut self,
         harness: &crate::ratio::Harness,
         cancel: &::ratio::CancelToken,
-        images: bool,
     ) -> ControlFlow<TurnOutcome> {
         if cancel.is_cancelled() {
             self.cancelled = true;
@@ -159,13 +156,6 @@ impl Agent {
                 format!("Cancelled before the harness {} ran.", harness.program.name),
                 Usage::default(),
             ));
-        }
-        if images {
-            self.emit(SessionEvent::Notice {
-                message: "images attached to the message are not given to a Ratio harness yet; \
-                          it read the message's text and the other attached files"
-                    .into(),
-            });
         }
         if let Some(message) = self.budget_stop().await {
             return ControlFlow::Break(self.fail_turn(message, Usage::default()));
@@ -189,23 +179,23 @@ impl Agent {
         let mut spans = HashMap::new();
         let no_text = String::new();
         for (index, message) in self.messages.iter().enumerate() {
-            let (role, content) = match message {
-                ChatMessage::User { content, .. } => ("user", content),
+            let (role, content, images) = match message {
+                ChatMessage::User { content, images } => ("user", content, images.clone()),
                 // An empty answer keeps its place, so that the roles still alternate.
                 ChatMessage::Assistant {
                     content,
                     tool_calls,
-                } if tool_calls.is_empty() => ("assistant", content.as_ref().unwrap_or(&no_text)),
+                } if tool_calls.is_empty() => {
+                    ("assistant", content.as_ref().unwrap_or(&no_text), Vec::new())
+                }
                 _ => continue,
             };
             if let Some(parts) = self.spans.get(&index) {
                 spans.insert(messages.len(), parts.clone());
             }
-            messages.push(crate::ratio::ConvMessage::new(
-                role,
-                content.clone(),
-                labels,
-            ));
+            messages.push(
+                crate::ratio::ConvMessage::new(role, content.clone(), labels).with_images(images),
+            );
         }
         RatioHistory {
             system,
@@ -381,7 +371,7 @@ impl Agent {
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
-        message: (String, crate::breakdown::Spans),
+        message: (ChatMessage, crate::breakdown::Spans),
         run: crate::ratio::HarnessRun,
         cancelled: bool,
         stopped: Option<String>,
@@ -399,9 +389,9 @@ impl Agent {
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
-        let (content, spans) = message;
+        let (message, spans) = message;
         self.spans.insert(self.messages.len(), spans);
-        self.messages.push(ChatMessage::user(content));
+        self.messages.push(message);
         let labelled = !turn.labels.is_empty();
         if labelled {
             self.labelled |= turn.labels.bits();

@@ -16,7 +16,8 @@ use imperium_engine::ratio::{
     Harness, HarnessNamer, Keys, MemoryJournal, Program, SubagentHarness, SubagentHarnesses,
     compile,
 };
-use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
+use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionMemory, SessionOptions};
+use imperium_memory::{NewEntry, Scope, Store};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
     AgentEvent, Attachment, AttachmentKind, ContextCategory, PermissionDecision, ROOT_AGENT,
@@ -230,6 +231,7 @@ struct Setup {
     instructions: Option<String>,
     extensions: imperium_extensions::Extensions,
     report_inbox: Option<Arc<dyn imperium_engine::ReportInbox>>,
+    memory: Option<SessionMemory>,
 }
 
 impl Setup {
@@ -245,6 +247,7 @@ impl Setup {
             instructions: None,
             extensions: Default::default(),
             report_inbox: None,
+            memory: None,
         }
     }
 
@@ -294,7 +297,7 @@ impl Setup {
             tools: Vec::new(),
             notices: Vec::new(),
             extensions: self.extensions.clone(),
-            memory: None,
+            memory: self.memory.clone(),
             context: Some(Arc::new(context)),
             enforce: Enforce::RequiredBeforeAction,
             pre_approved: Vec::new(),
@@ -478,6 +481,91 @@ async fn append_turn_matches_native() {
         "{:?}",
         seen.notices
     );
+}
+
+/// `path`, a PNG, attached for a model that reads images.
+fn image_attachment(path: &Path) -> Attachment {
+    Attachment {
+        id: "a-shot".into(),
+        kind: AttachmentKind::Image,
+        mime: "image/png".into(),
+        vision: true,
+        ..attachment(path)
+    }
+}
+
+/// A turn with a file, an image and a recalled memory carries all three to the model, the image
+/// as an image part beside the message's text; the next turn's request still holds it.
+#[tokio::test]
+async fn a_ratio_turn_carries_attached_files_images_and_recalled_memories() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::new(data.path());
+    store
+        .save(NewEntry {
+            name: "launch-notes".into(),
+            description: "How launch notes are summarised".into(),
+            kind: "project".into(),
+            scope: Scope::Global,
+            body: "Summaries of launch notes are one line long.".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+    let setup = Setup {
+        memory: Some(SessionMemory {
+            store,
+            settings: Default::default(),
+            environment: None,
+        }),
+        ..Setup::new()
+    };
+    let notes = setup.root().join("notes.txt");
+    std::fs::write(&notes, "the launch code is 4242").unwrap();
+    let shot = setup.root().join("shot.png");
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\nfake").unwrap();
+    let (url, bodies) = serve(|_| text("done")).await;
+    let session = setup.session(&url, Some(harness(model_loop())));
+    let mut events = session.subscribe();
+    session
+        .send_with_attachments(
+            "summarise the launch notes".into(),
+            vec![attachment(&notes), image_attachment(&shot)],
+            SendMode::Queue,
+            None,
+            true,
+        )
+        .unwrap();
+    let seen = turn(&session, &mut events).await;
+    session.send("and again".into()).unwrap();
+    turn(&session, &mut events).await;
+    session.stop();
+
+    assert!(
+        !seen
+            .notices
+            .iter()
+            .any(|n| n.contains("not given to a Ratio harness")),
+        "{:?}",
+        seen.notices
+    );
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 2);
+    for body in bodies.iter() {
+        let messages = body["messages"].as_array().unwrap();
+        let first = messages.iter().find(|m| m["role"] == "user").unwrap();
+        let parts = first["content"].as_array().expect("content parts");
+        assert_eq!(parts.len(), 2, "{first}");
+        let sent = parts[0]["text"].as_str().unwrap();
+        for part in [
+            "the launch code is 4242",
+            "Summaries of launch notes are one line long.",
+            "summarise the launch notes",
+        ] {
+            assert!(sent.contains(part), "the message lacks {part:?}: {sent}");
+        }
+        assert_eq!(parts[1]["type"], "image_url");
+        let url = parts[1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/png;base64,"), "{url}");
+    }
 }
 
 #[tokio::test]
