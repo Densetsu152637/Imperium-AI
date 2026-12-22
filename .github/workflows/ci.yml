@@ -4,7 +4,10 @@ on:
   pull_request:
     # ready_for_review starts the full run of a draft (a draft runs detect, lint and docs only); a
     # label change re-runs it, so the `security` label (Windows and Linux both required) takes effect.
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    # edited re-runs it on a base change, so a pull request moved out of a release train is gated for
+    # its new base. Title and body edits re-run it too: a job-level `if` that skipped them would post
+    # skipped gate checks, and GitHub counts a skipped required check as passed.
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
   push:
     branches: [main, experimental, 'train/**']
   merge_group:
@@ -37,13 +40,13 @@ jobs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
       base_green: ${{ steps.detect.outputs.base_green }}
       full_train: ${{ steps.train.outputs.full }}
-      code: ${{ steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true' }}
+      code: ${{ steps.train.outputs.full == 'true' || steps.detect.outputs.code == 'true' }}
       train_push: ${{ github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/') }}
       train_light: ${{ steps.train.outputs.light }}
       train_security: ${{ steps.train.outputs.security }}
-      windows: ${{ steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || steps.detect.outputs.windows == 'true' }}
+      windows: ${{ steps.train.outputs.full == 'true' || steps.detect.outputs.windows == 'true' }}
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
-      heavy: ${{ github.event.pull_request.draft != true && steps.train.outputs.light != 'true' && (steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true') }}
+      heavy: ${{ github.event.pull_request.draft != true && steps.train.outputs.light != 'true' && (steps.train.outputs.full == 'true' || steps.detect.outputs.code == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,20 +79,18 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
-          SECURITY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
-        # The base commit decides whether the change requires security coverage. The train's own
-        # pull request gets the full suites whatever that says.
+        # Coverage follows the branches alone: a pull request into a release train gets the light
+        # checks, and the train's own pull request the full suites. The base commit's sensitive-path
+        # detector only tells the gate whether to say that the change needs a security review.
         run: |
-          if [[ ( "$BASE_REF" == experimental || "$BASE_REF" == main ) && "$HEAD_REF" == release/* ]]; then
-            printf 'full=true\n' >> "$GITHUB_OUTPUT"
-          fi
+          bash scripts/ci/detect-train.sh coverage >> "$GITHUB_OUTPUT"
           policy="$(mktemp)"
           trap 'rm -f "$policy"' EXIT
+          classified='security=true'
           if git show "$DIFF_BASE:scripts/ci/detect-train.sh" > "$policy"; then
-            bash "$policy" >> "$GITHUB_OUTPUT"
-          else
-            printf 'light=false\nsecurity=true\n' >> "$GITHUB_OUTPUT"
+            classified="$(bash "$policy")"
           fi
+          grep '^security=' <<< "$classified" >> "$GITHUB_OUTPUT"
 
   docs:
     runs-on: ubuntu-latest
@@ -131,7 +132,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -165,7 +166,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -194,7 +195,7 @@ jobs:
           IMPERIUM_REQUIRE_BROWSER: '1'
         run: bash scripts/check-rust.sh
 
-  # Ordinary release nodes run lint and typechecking only.
+  # A pull request into a release train runs lint and typechecking only.
   web:
     needs: detect
     if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true' && (needs.detect.outputs.heavy == 'true' || needs.detect.outputs.train_light == 'true')
@@ -275,7 +276,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: bash scripts/check-python.sh
 
   # The CAS sidecar's limits and sandbox are per OS, so its checks run on all three.
@@ -293,7 +294,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - shell: bash
         run: bash scripts/check-python.sh cas
 
@@ -324,7 +325,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       # The compose rules, their fixtures and prepare-volumes (in a throwaway root container).
       - name: Compose checks and tests
         env:
@@ -337,7 +338,7 @@ jobs:
         run: |
           docker run --rm -i hadolint/hadolint@sha256:30a8fd2e785ab6176eed53f74769e04f125afb2f74a6c52aef7d463583b6d45e < deploy/server/Dockerfile
           shellcheck deploy/server/entrypoint.sh deploy/server/prepare-volumes
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           targets: ${{ matrix.rust_target }}
@@ -404,7 +405,7 @@ jobs:
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/check-pins.sh
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
 
@@ -420,7 +421,7 @@ jobs:
         with:
           persist-credentials: false
       # libFuzzer's sanitizer flags need nightly; the workspace's own toolchain stays stable.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -463,7 +464,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           components: clippy
@@ -496,7 +497,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - if: runner.os == 'Linux'
@@ -554,7 +555,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -580,7 +581,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - run: bash scripts/ci/install-linux-deps.sh
@@ -622,7 +623,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - run: bash scripts/ci/install-linux-deps.sh
@@ -662,7 +663,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -693,7 +694,7 @@ jobs:
             exit 1
           fi
       # Advisories, licences and sources of the driver's dependencies (its own Cargo workspace).
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           # cargo-deny finds harnesses/driver/deny.toml next to the manifest.
           manifest-path: harnesses/driver/Cargo.toml
@@ -709,9 +710,6 @@ jobs:
     needs: [detect, docs, workflows, lint, rust, deny, remote-proto-fuzz, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, web-e2e, python, python-cas, presence-e2e, harnesses, server, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -722,8 +720,6 @@ jobs:
           TRAIN_PUSH: ${{ needs.detect.outputs.train_push }}
           TRAIN_NODE: ${{ startsWith(github.base_ref, 'release/') }}
           SECURITY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: bash scripts/ci/gate.sh
       - name: Dependency pins for the release node
         if: needs.detect.outputs.train_light == 'true'
@@ -762,10 +758,12 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           # The `security` label: Windows and Linux both required (also read live by the script).
-          SECURITY: ${{ needs.detect.outputs.train_security == 'true' || contains(github.event.pull_request.labels.*.name, 'security') }}
+          SECURITY: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
           BOTH_OS_FAMILIES: rust;script-worker;limits;python-cas
-          # A release train's pull request: Rust, deny, limits and sandbox jobs all gate.
+          # A release train's pull request: Rust, deny, limits and sandbox jobs all gate, and the
+          # presence test when it applies.
           FULL_TRAIN: ${{ needs.detect.outputs.full_train == 'true' && needs.detect.outputs.draft != 'true' }}
+          PRESENCE: ${{ needs.detect.outputs.presence }}
           # The families whose code exists and that detect did not skip (the documentation fast path,
           # a draft); limits only for a security pull request.
           FAMILIES: ${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && 'rust;script-worker;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.python_cas == 'true' && 'python-cas;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'limits;' || '' }}

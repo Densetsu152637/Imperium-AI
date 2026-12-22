@@ -106,7 +106,7 @@ Keyboard only: every control reachable by Tab in reading order with a visible fo
 | [SET-11](settings/SET-11-media-image-and-voice.md) | Media (image generation) and voice (transcription) | user generating images and dictating prompts | choose the image backend (OpenAI-style or ComfyUI) and its model/endpoint/workflow, and set push-to-talk transcription (hosted or local whisper) wi... | Daemon settings panes | written, not walked | - |
 | [SET-12](settings/SET-12-isolation.md) | Command isolation: tier, OS backend, container and network | security-minded user choosing how commands are sandboxed | choose the isolation tier (policy, os, container), the OS backend, container runtime/image and sandbox network | Daemon settings panes | written, not walked | - |
 | [SET-13](settings/SET-13-github-autofix-and-automerge.md) | GitHub: auto-fix, auto-merge and gh login | developer letting an agent fix failing CI on a pull request | enable auto-fix with its limits, set push and comment policy, allow auto-merge with a preferred method, and control which environments keep the use... | Daemon settings panes | written, not walked | - |
-| [SET-14](settings/SET-14-pets.md) | Pets (the Nursery) | user enjoying the Nursery pets | turn pets on, choose a pet, add pet folders, and tune sleep and fidget behaviour | Daemon settings panes | written, not walked | - |
+| [SET-14](settings/SET-14-pets.md) | Pets (the Nursery) | user enjoying the Nursery pets | turn pets on, choose a pet, add pet folders, tune sleep and fidget behaviour, and open a pet's session | Daemon settings panes | written, not walked | - |
 | [SET-15](settings/SET-15-sessions-resume-attachments-terminals.md) | Sessions: archiving, checkpoints, usage-limit resume, attachments and terminals | user tuning session housekeeping | set auto-archive, agent state keep, checkpoints, the default usage-limit behaviour, attachment limits and image description, and terminals | Daemon settings panes | written, not walked | - |
 | [SHL-01](shell/SHL-01-appearance-and-themes.md) | Appearance: themes, palettes, accent, transparency, scale, density and fonts | user personalising the look | change every Appearance setting, see each applied live, keep readable contrast, and make the window solid when needed | Shell: themes, notifications, keys, layout, daemon, updates | partly walked | b0ff5314 (changed steps only: method C fake daemon, plain-browser mode for WT-02, Chromium 1440x900 and 560x800, light and dark; UX-REWORK/shell-1) |
 | [SHL-02](shell/SHL-02-notifications-and-sounds.md) | Notifications, sounds and the window-title mark | user running long sessions in the background | be told about approvals, finished turns, failures, budgets, downloads, updates and agent suggestions the way they prefer | Shell: themes, notifications, keys, layout, daemon, updates | written, not walked | - |
@@ -128,7 +128,7 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ### Daemon settings (registry): 243 keys, each mapped to one journey
 
-Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 24, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
+Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
 | Daemon setting key | Settings pane | Journey |
 | --- | --- | --- |
@@ -251,7 +251,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `memory.session_search_scope` | Memory | SET-09 |
 | `memory.embedding_model` | Memory | SET-09 |
 | `policy.personality` | Personality | SET-04 |
-| `policy.voice_strength` | Voice strength | SET-04 |
+| `policy.voice_strength` | Personality | SET-04 |
 | `workflow.enabled` | Workflow | SET-10 |
 | `workflow.packs` | Workflow | SET-10 |
 | `workflow.default_pack` | Workflow | SET-10 |

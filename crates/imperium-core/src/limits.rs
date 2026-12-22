@@ -21,6 +21,7 @@ use imperium_limits::{
     Caps, Class, Config, Launcher, Limits, Mechanism,
     delegation::{Outcome, Via},
 };
+use imperium_local::caps::{ModelNotice, ModelPlan};
 use imperium_protocol::jsonrpc::Notification;
 use imperium_protocol::limits::{RESOURCE_LIMITED, ResourceAction, ResourceLimited};
 use imperium_tools::{CapScope, LimitNotice, Plan};
@@ -498,6 +499,11 @@ pub fn install(state: Arc<LimitsState>) {
     if STATE.set(Arc::clone(&state)).is_err() {
         return;
     }
+    // Model servers follow `limits.models`. Installed with no units too: `enforce` then refuses
+    // to start one.
+    imperium_local::caps::install(
+        Arc::clone(&state) as Arc<dyn imperium_local::caps::ModelCapSource>
+    );
     // Commands start in cap units once the daemon has them.
     if state.limits.is_some() {
         imperium_tools::install_cap_source(Arc::clone(&state) as Arc<dyn imperium_tools::CapSource>);
@@ -635,6 +641,47 @@ impl imperium_tools::CapSource for LimitsState {
     }
 }
 
+impl imperium_local::caps::ModelCapSource for LimitsState {
+    fn plan(&self) -> ModelPlan {
+        let (effective, ram_bytes) = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            (inner.effective.clone(), inner.ram_bytes)
+        };
+        // The machine's memory less the watchdog's reserve; 0 (no ceiling) only when the
+        // memory is unknown.
+        let ceiling_bytes = match ram_bytes {
+            0 => 0,
+            ram => ram.saturating_sub(effective.reserve_bytes).max(1),
+        };
+        ModelPlan {
+            mode: effective.models_mode,
+            limits: self.limits.clone(),
+            margin_bytes: effective.models_margin_mb.saturating_mul(1 << 20),
+            ceiling_bytes,
+        }
+    }
+
+    fn notice(&self, notice: ModelNotice) {
+        // The same `resource.limited` path as every other class; a model server belongs to no
+        // one session.
+        imperium_tools::CapSource::notice(
+            self,
+            LimitNotice {
+                session_id: None,
+                agent_id: None,
+                class: Class::Model.as_str(),
+                unit: notice.unit,
+                limit: notice.limit,
+                value: notice.value,
+                peak: notice.peak,
+                action: notice.action,
+                setting: notice.setting,
+                message: notice.message,
+            },
+        );
+    }
+}
+
 /// The daemon's caps, once it has started them.
 #[must_use]
 pub fn state() -> Option<&'static Arc<LimitsState>> {
@@ -719,6 +766,17 @@ mod tests {
                 state.outcome.reasons
             );
         }
+    }
+
+    #[test]
+    fn model_servers_are_planned_from_limits_models() {
+        use imperium_local::caps::ModelCapSource;
+        let state = start(bootstrap(false));
+        let plan = ModelCapSource::plan(state.as_ref());
+        assert_eq!(plan.mode, LimitMode::Warn, "the default for models");
+        assert!(plan.limits.is_some());
+        assert_eq!(plan.margin_bytes, 2048 << 20);
+        assert!(plan.ceiling_bytes > 0);
     }
 
     #[test]

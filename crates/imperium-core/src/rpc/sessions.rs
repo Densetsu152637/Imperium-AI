@@ -53,7 +53,11 @@ impl Connection {
                 |params: SessionEvalCreateParams| {
                     let state = Arc::clone(&self.state);
                     let owner = Arc::clone(&self.eval_sessions);
-                    let forbidden = self.eval_forbidden().err();
+                    let forbidden = self
+                        .eval_forbidden()
+                        .and_then(|()| self.eval_gate(&params))
+                        .err();
+                    let guarded = !self.is_the_user();
                     async move {
                         if let Some(error) = forbidden {
                             return Err(error);
@@ -66,6 +70,7 @@ impl Connection {
                                 params.project_dir.as_deref(),
                                 Arc::new(prepared),
                                 &owner,
+                                guarded,
                             )
                             .await
                             .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))
@@ -82,6 +87,19 @@ impl Connection {
                         }
                         "set_harness" => self.user_only("change a session's harness"),
                         "set_mode" => self.user_only("change a session's mode"),
+                        // Archiving stops the session and takes it off the list: the user's own
+                        // call, except for a session this connection created (a harness ending
+                        // the work it started).
+                        // A session this connection claimed for a task, in a temporary
+                        // environment, is the same (a harness that reconnected and claimed
+                        // its sessions back).
+                        "archive"
+                            if self.created_sessions.contains(&params.session_id)
+                                || self.state.is_task_of(&params.session_id, self.release_id) =>
+                        {
+                            Ok(())
+                        }
+                        "archive" => self.user_only_widening(false, "archive a session"),
                         // Resuming starts the session's turns again, as a message would.
                         "resume" | "resume_now" | "unarchive" => {
                             self.steering_gate(&params.session_id, "resume this session")
@@ -152,7 +170,15 @@ impl Connection {
                 call::<SessionSend>(c.params.take(), |params| self.send_message(params))
             }
             SessionAttach::NAME => {
-                call_later::<SessionAttach, _>(c.params.take(), c.later, |params| {
+                call_later::<SessionAttach, _>(c.params.take(), c.later, |mut params| {
+                    // A plain path copies any file the daemon can read into the session's
+                    // store, where its tools may read it: that is the user's own call. Anyone
+                    // else's path is taken as a mention, held to what the file tools allow
+                    // (inside the session's folders or grants, no rule asking or denying).
+                    if params.path.is_some() && params.mention != Some(true) && !self.is_the_user()
+                    {
+                        params.mention = Some(true);
+                    }
                     let state = Arc::clone(&self.state);
                     let session = self.session(&params.session_id);
                     async move {
@@ -237,8 +263,20 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionRewindParams| {
+                    // Rewinding files overwrites and deletes files in the session's folders:
+                    // the user's own call. Rewinding only the conversation stays open.
+                    let admitted = match params.mode {
+                        imperium_protocol::methods::RewindMode::Conversation => Ok(()),
+                        imperium_protocol::methods::RewindMode::Both
+                        | imperium_protocol::methods::RewindMode::Files => {
+                            self.user_only_widening(false, "rewind a session's files")
+                        }
+                    };
                     let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::checkpoints::rewind(&state, &params)).await }
+                    async move {
+                        admitted?;
+                        blocking(move || crate::checkpoints::rewind(&state, &params)).await
+                    }
                 },
             ),
             SessionBranch::NAME => call_later::<SessionBranch, _>(
@@ -307,8 +345,18 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionReviewHunkParams| {
+                    // Rejecting reverts the change in the working tree: the user's own call.
+                    let admitted = match params.action {
+                        imperium_protocol::methods::ReviewAction::Accept => Ok(()),
+                        imperium_protocol::methods::ReviewAction::Reject => {
+                            self.user_only_widening(false, "reject a change in review")
+                        }
+                    };
                     let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::review::act_on_hunk(&state, &params)).await }
+                    async move {
+                        admitted?;
+                        blocking(move || crate::review::act_on_hunk(&state, &params)).await
+                    }
                 },
             ),
             SessionReviewCommit::NAME => call_later::<SessionReviewCommit, _>(
@@ -647,12 +695,70 @@ impl Connection {
         }
     }
 
+    /// What an evaluation session may be given by a caller that is not the user, the same as
+    /// `session.create` and `set_permission_mode`: no folder the protected list holds (also
+    /// judged by the store as it saves the environment), no mode that runs edits or everything
+    /// unasked, no harness, agent profile or plugin folder of its own choosing, and no
+    /// environment whose own permissions allow more.
+    fn eval_gate(&self, params: &SessionEvalCreateParams) -> Result<(), ErrorObject> {
+        if self.is_the_user() {
+            return Ok(());
+        }
+        if params.environment_id.is_none()
+            && let Some(dir) = &params.project_dir
+            && let Some(reason) =
+                crate::environment_access::protected_folder_refusal(&self.state, dir)
+        {
+            return Err(forbidden(reason));
+        }
+        let options = &params.options;
+        let widening_mode = options.permission_mode.as_deref().is_some_and(|mode| {
+            !matches!(
+                mode.parse::<imperium_api::PermissionMode>(),
+                Ok(imperium_api::PermissionMode::Default
+                    | imperium_api::PermissionMode::Plan
+                    | imperium_api::PermissionMode::Ask)
+            )
+        });
+        if widening_mode
+            || options.harness.is_some()
+            || options.agent.is_some()
+            || !options.plugin_dirs.is_empty()
+        {
+            self.user_only_widening(
+                false,
+                "start an evaluation session with its own mode, harness, agent or plugins",
+            )?;
+        }
+        let target = match (&params.environment_id, &params.project_dir) {
+            (Some(env), _) => self.state.environments().get(env),
+            (None, Some(dir)) => self
+                .state
+                .environments()
+                .existing_for_folder(dir)
+                .ok()
+                .flatten(),
+            (None, None) => None,
+        };
+        if target
+            .as_ref()
+            .is_some_and(|env| widening_permissions(&env.permissions))
+        {
+            self.user_only_widening(
+                false,
+                "start a session in an environment whose own permissions allow more",
+            )?;
+        }
+        Ok(())
+    }
+
     /// `session.eval_create`: a session with the options of an evaluation run.
     pub(super) fn create_eval_session(
         &self,
         params: SessionEvalCreateParams,
     ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
         self.eval_forbidden()?;
+        self.eval_gate(&params)?;
         // `--sandbox require` with no throwaway sandbox: refused before a session (and so a
         // model call) exists.
         if let Some(refusal) =
@@ -668,11 +774,15 @@ impl Connection {
                 params.environment_id.as_deref(),
                 params.project_dir.as_deref(),
                 Arc::new(prepared),
+                !self.is_the_user(),
             )
             .map_err(|error| {
                 let code = match &error {
                     CreateError::UnavailableOnServer(feature) => {
                         return errors::unavailable_on_server(feature);
+                    }
+                    CreateError::Environment(crate::environments::EnvironmentError::Refused(_)) => {
+                        codes::FORBIDDEN
                     }
                     CreateError::Project(..)
                     | CreateError::Environment(_)
@@ -685,6 +795,23 @@ impl Connection {
                 ErrorObject::new(code, error.to_string())
             })?;
         let summary = self.state.summary(&session);
+        // The environment the store handed the run is the one judged for widening
+        // permissions, not the one `eval_gate` saw before: one that allows more is the user's.
+        if let Some(env) = summary
+            .environment_id
+            .as_deref()
+            .and_then(|id| self.state.environments().get(id))
+            && widening_permissions(&env.permissions)
+            && let Err(error) = self.user_only_widening(
+                false,
+                "start a session in an environment whose own permissions allow more",
+            )
+        {
+            let id = session.id().to_string();
+            drop(session);
+            let _ = self.state.delete_session(&id, false);
+            return Err(error);
+        }
         Ok((
             SessionCreateResult {
                 session_id: session.id().to_string(),
@@ -723,6 +850,8 @@ impl Connection {
     ) -> impl Future<Output = Result<SessionControlResult, ErrorObject>> + Send + 'static {
         let state = Arc::clone(&self.state);
         let release_id = self.release_id;
+        let created_here = self.created_sessions.contains(&params.session_id);
+        let is_user = self.is_the_user();
         async move {
             // Archiving works on archived sessions too (which are not running).
             match params.action.as_str() {
@@ -731,6 +860,14 @@ impl Connection {
                         return Err(ErrorObject::new(
                             codes::INVALID_PARAMS,
                             format!("no running session {}", params.session_id),
+                        ));
+                    }
+                    // Only the user, the session's creator, or anyone once its owner is gone
+                    // (a harness that reconnected) claims it: a live connection's task cannot
+                    // be taken over and archived by another.
+                    if !created_here && !is_user && !state.release_orphaned(&params.session_id) {
+                        return Err(forbidden(
+                            "another connection holds this session; it can be claimed once                              that connection has ended",
                         ));
                     }
                     state.claim_release(&params.session_id, release_id);

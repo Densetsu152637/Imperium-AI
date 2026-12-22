@@ -48,7 +48,9 @@ impl Connection {
             InitiativeDismiss::NAME => call::<InitiativeDismiss>(c.params.take(), |params| {
                 crate::initiative::dismiss(&self.state, params).map(|()| Accepted {})
             }),
+            // A review now runs the agent (and spends its model) outside its schedule.
             InitiativeReview::NAME => call::<InitiativeReview>(c.params.take(), |params| {
+                self.user_only_widening(false, "start an agent's review")?;
                 crate::initiative::review_now(&self.state, params).map(|()| Accepted {})
             }),
             ProjectList::NAME => call::<ProjectList>(c.params.take(), |_: ProjectListParams| {

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 pub enum OsTierUnavailable {
     /// Windows has no OS tier yet.
     Windows,
-    /// Linux: no `bwrap` at `/usr/bin/bwrap` or `/bin/bwrap`.
+    /// Linux: no root-owned `bwrap` at `/usr/bin/bwrap`, `/bin/bwrap` or `/usr/local/bin/bwrap`.
     BubblewrapMissing,
     /// Linux: bubblewrap could not create its namespaces (unprivileged user namespaces refused,
     /// by a sysctl or an AppArmor rule).
@@ -49,21 +49,22 @@ impl fmt::Display for OsTierUnavailable {
     }
 }
 
-/// The OS sandbox program by its fixed absolute path, where it exists: on Linux the first of
-/// `/usr/bin/bwrap` and `/bin/bwrap`, on macOS `/usr/bin/sandbox-exec`. Never looked up through
-/// `PATH`: a writable folder early in it would replace the sandbox with a program that confines
-/// nothing. The probe and the commands of the OS tier both use it.
+/// The OS sandbox program, where it is installed as a root-owned program at a fixed absolute
+/// path: on Linux the first of `/usr/bin/bwrap`, `/bin/bwrap` and `/usr/local/bin/bwrap`, on
+/// macOS `/usr/bin/sandbox-exec`. Never looked up through `PATH`: a writable folder early in it
+/// would replace the sandbox with a program that confines nothing. The probe and the commands of
+/// the OS tier both use it, so the program that was probed is the program that runs.
 pub(crate) fn sandbox_program() -> Option<PathBuf> {
-    sandbox_program_with(|path| path.is_file())
-}
-
-/// [`sandbox_program`] with the file check replaceable (tests).
-fn sandbox_program_with(is_file: impl Fn(&std::path::Path) -> bool) -> Option<PathBuf> {
-    if cfg!(target_os = "linux") {
-        crate::confine::locate_bwrap(is_file)
-    } else if cfg!(target_os = "macos") {
-        Some(PathBuf::from(crate::confine::SANDBOX_EXEC)).filter(|path| is_file(path))
-    } else {
+    #[cfg(target_os = "linux")]
+    {
+        crate::sandbox::trusted_program(&crate::sandbox::BWRAP_PATHS)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::sandbox::trusted_program(&crate::sandbox::SANDBOX_EXEC_PATHS)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
         None
     }
 }
@@ -194,29 +195,6 @@ mod tests {
     #[test]
     fn windows_has_no_os_tier() {
         assert_eq!(probe_os_tier(), Err(OsTierUnavailable::Windows));
-    }
-
-    /// The sandbox program is found only at its fixed absolute paths: a `bwrap` or
-    /// `sandbox-exec` anywhere else (an early, user-writable `PATH` folder) is never taken.
-    #[test]
-    fn the_sandbox_program_is_never_looked_up_through_path() {
-        let folder = tempfile::tempdir().unwrap();
-        let stubs = [
-            folder.path().join("bwrap"),
-            folder.path().join("sandbox-exec"),
-        ];
-        assert_eq!(
-            sandbox_program_with(|path| stubs.iter().any(|stub| stub == path)),
-            None
-        );
-        let found = sandbox_program_with(|_| true);
-        if cfg!(target_os = "linux") {
-            assert_eq!(found, Some(PathBuf::from("/usr/bin/bwrap")));
-        } else if cfg!(target_os = "macos") {
-            assert_eq!(found, Some(PathBuf::from("/usr/bin/sandbox-exec")));
-        } else {
-            assert_eq!(found, None);
-        }
     }
 
     #[cfg(target_os = "linux")]

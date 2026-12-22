@@ -2,7 +2,7 @@
   "name": "@imperium/nursery",
   "version": "0.1.0",
   "description": "Imperium Nursery: many pets live in session, global, and personal nurseries",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "scripts": {

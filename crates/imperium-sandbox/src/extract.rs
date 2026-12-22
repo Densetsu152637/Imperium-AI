@@ -56,7 +56,8 @@ pub enum RefusalReason {
     Special,
     /// Under `.git/` (hooks and config would run on the host).
     GitInternal,
-    /// A path the safety floor protects: `.imperium/`, `.claude/settings*.json`, secret names.
+    /// A path the safety floor protects: secret names and what the daemon loads as the project's
+    /// own configuration (`.imperium/`, `.claude/`, `.mcp.json`, plugin manifests and hooks).
     FloorPath,
     /// A name the host cannot hold (a reserved Windows name, `..`).
     InvalidName,
@@ -155,8 +156,7 @@ pub fn refuse_reason(rel: &str, rules: HostRules) -> Option<RefusalReason> {
     if let Some(reason) = components_problem(rel, rules) {
         return Some(reason);
     }
-    let lower = folded(rel, rules);
-    if lower == ".claude/settings.json" || lower == ".claude/settings.local.json" {
+    if daemon_loaded_project_path(rel) {
         return Some(RefusalReason::FloorPath);
     }
     let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -164,6 +164,41 @@ pub fn refuse_reason(rel: &str, rules: HostRules) -> Option<RefusalReason> {
         return Some(RefusalReason::FloorPath);
     }
     None
+}
+
+/// One part of a copy path as a host that folds names would see it: lowercased, without a
+/// `:stream` and without trailing dots or spaces. Applied on every host, so a spelling that one
+/// filesystem treats as the same folder cannot slip past the check on another.
+fn host_folded(part: &str) -> String {
+    let name = part.split(':').next().unwrap_or_default();
+    name.trim_end_matches(['.', ' ']).to_lowercase()
+}
+
+/// Whether `rel` is something the daemon loads, unconfined, as a project's own configuration or
+/// extensions: anything under `.imperium/` or `.claude/` (settings with hooks, skills, commands,
+/// agents, hook scripts), `.mcp.json`, a plugin's `.claude-plugin/` manifest and its
+/// `hooks/hooks.json`, at any depth. Such a change is never written back to the host, whatever
+/// the host's case rules and whichever separator the name uses; the user makes it themselves.
+/// The safety floor's own list ([`imperium_policy::permissions::project_extension_file`]) is
+/// consulted too, so the two cannot drift apart.
+fn daemon_loaded_project_path(rel: &str) -> bool {
+    let normal = rel.replace('\\', "/");
+    if imperium_policy::permissions::project_extension_file(&normal) {
+        return true;
+    }
+    let parts: Vec<String> = normal
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(host_folded)
+        .collect();
+    let folders = &parts[..parts.len().saturating_sub(1)];
+    folders
+        .iter()
+        .any(|part| part == ".imperium" || part == ".claude" || part == ".claude-plugin")
+        || parts.last().is_some_and(|name| name == ".mcp.json")
+        || parts
+            .windows(2)
+            .any(|pair| pair[0] == "hooks" && pair[1] == "hooks.json")
 }
 
 // ---- The walk of the copy -----------------------------------------------------------------

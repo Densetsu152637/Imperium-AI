@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use imperium_protocol::methods::{EnvironmentInfo, SessionPrepareEnvelopeResult};
 
 use super::*;
+use crate::environments::FolderGuard;
 
 impl Connection {
     /// Records a reviewed approval for a process that passed the local user check.
@@ -28,7 +29,7 @@ impl Connection {
 
     /// Creates the session before subscribing the caller to its events.
     pub(super) fn dispatch_create_session(
-        &self,
+        &mut self,
         c: &mut Dispatch<'_>,
     ) -> Result<Value, ErrorObject> {
         let has_reference = c
@@ -45,6 +46,7 @@ impl Connection {
             }
         })?;
         let (result, events) = self.create_session(params)?;
+        self.created_sessions.insert(result.session_id.clone());
         *c.subscription = Some(Subscription {
             session_id: result.session_id.clone(),
             events,
@@ -92,9 +94,7 @@ impl Connection {
             permission_envelope_root: envelope_root,
             ..SessionOptions::default()
         };
-        let (session, events) = self
-            .launch_session(&params, options)
-            .map_err(create_error)?;
+        let (session, events) = self.launch_session(&params, options)?;
         let permission_envelope_id = session
             .has_permission_envelope()
             .then(|| format!("{}:envelope", session.id()));
@@ -184,6 +184,17 @@ impl Connection {
         &self,
         params: &SessionCreateParams,
     ) -> Result<Option<EnvironmentInfo>, ErrorObject> {
+        // A bare folder becomes (or finds) an environment for it: a caller that is not the user
+        // may name only a folder the daemon would hand out to `environments.request_folder`,
+        // never a protected one (the home folder, a credential store, the daemon's own data).
+        if params.environment_id.is_none()
+            && let Some(dir) = &params.project_dir
+            && !self.is_the_user()
+            && let Some(reason) =
+                crate::environment_access::protected_folder_refusal(&self.state, dir)
+        {
+            return Err(forbidden(reason));
+        }
         // A session's mode is the user's own choice, like its harness: it has the rule
         // `set_mode` has.
         if params.mode.is_some() {
@@ -235,32 +246,52 @@ impl Connection {
         &self,
         params: &SessionCreateParams,
         options: SessionOptions,
-    ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+    ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), ErrorObject> {
         let model = params.model.as_deref();
+        // The store judges a bare folder again as it saves its environment, so a link swapped
+        // after the check in `session_create_target` is refused too.
+        let guard = (!self.is_the_user())
+            .then(|| crate::environment_access::protected_folder_guard(&self.state));
         match (&params.environment_id, &params.project_dir) {
-            (Some(env), _) => self.state.create_in_environment(env, model, options),
-            // A bare folder: the environment it is the working directory of, made if needed.
-            (None, Some(dir)) => match self
+            (Some(env), _) => self
                 .state
-                .environments()
-                .for_folder_marked(dir, params.temporary_environment == Some(true))
-            {
+                .create_in_environment(env, model, options)
+                .map_err(create_error),
+            // A bare folder: the environment it is the working directory of, made if needed.
+            (None, Some(dir)) => match self.state.environments().for_folder_marked(
+                dir,
+                params.temporary_environment == Some(true),
+                guard.as_ref().map(|guard| guard as FolderGuard<'_>),
+            ) {
                 Ok((env, made)) => {
+                    // The environment the store returned is the one judged, not the one the
+                    // early lookup saw: a link flipped in between changes nothing here.
+                    if widening_permissions(&env.permissions)
+                        && let Err(error) = self.user_only_widening(
+                            false,
+                            "start a session in an environment whose own permissions allow more",
+                        )
+                    {
+                        if made {
+                            self.state.sweep_temporary_environment(&env.id);
+                        }
+                        return Err(error);
+                    }
                     let created = self.state.create_in_environment(&env.id, model, options);
                     // A temporary environment made for a session that did not start is not left.
                     if made && created.is_err() {
                         self.state.sweep_temporary_environment(&env.id);
                     }
                     self.state.announce_environments();
-                    created
+                    created.map_err(create_error)
                 }
-                Err(error) => Err(error.into()),
+                Err(error) => Err(create_error(error.into())),
             },
             // No environment or project chosen: the built-in Home environment.
-            (None, None) => {
-                self.state
-                    .create_in_environment(crate::environments::HOME_ID, model, options)
-            }
+            (None, None) => self
+                .state
+                .create_in_environment(crate::environments::HOME_ID, model, options)
+                .map_err(create_error),
         }
     }
 
@@ -306,6 +337,9 @@ fn create_error(error: CreateError) -> ErrorObject {
     let code = match &error {
         CreateError::UnavailableOnServer(feature) => {
             return errors::unavailable_on_server(feature);
+        }
+        CreateError::Environment(crate::environments::EnvironmentError::Refused(_)) => {
+            codes::FORBIDDEN
         }
         CreateError::Project(..)
         | CreateError::Environment(_)

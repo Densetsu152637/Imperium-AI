@@ -60,12 +60,6 @@ impl Default for CallLimits {
     }
 }
 
-/// The fixed absolute paths the OS sandbox programs are looked for at, never `PATH`: the commands'
-/// OS tier ([`crate::Sandbox`]) and its probe ([`crate::probe_os_tier`]) use them too, so the
-/// program that was probed is the program that runs.
-pub(crate) use linux::locate as locate_bwrap;
-pub(crate) use macos::SANDBOX_EXEC;
-
 /// What a confined process may see: the environment root (read and execute), a private temporary
 /// folder and a minimal environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
