@@ -80,7 +80,7 @@ pub use ::ratio as lang;
 pub(crate) use accounting::ContextAccounting;
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
 pub use conv::{ConvCall, ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
-pub(crate) use gate::{AgentDispatch, DispatchJob};
+pub(crate) use gate::{AgentDispatch, DispatchJob, holds_less};
 pub use gate::{
     BROWSER_BOUND, CallGate, CallOutcome, ClassTable, DispatchCall, DispatchFuture, Dispatched,
     Dispatcher, call_scope, check_secrecy, check_tools, is_sink,
