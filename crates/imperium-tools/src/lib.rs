@@ -38,7 +38,7 @@ pub use mentions::{
 pub use processes::{Finished, Processes};
 pub use runtime::{ProcessRunner, ProcessSpec, Remote, RunOutput, Runner};
 pub use sandbox::{
-    Sandbox, guard_from_commands, guard_from_commands_if_made, hide_from_os_sandbox,
+    Sandbox, Throwaway, guard_from_commands, guard_from_commands_if_made, hide_from_os_sandbox,
     hide_loopback_port, leave_writable_in_guards, reopen_read_grants_under, require_present,
 };
 #[cfg(feature = "test-support")]

@@ -29,7 +29,7 @@ use ts_rs::TS;
 /// The protocol version this build speaks.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: 0,
-    minor: 117,
+    minor: 119,
 };
 
 /// Protocol version exchanged in the handshake. Peers are compatible when majors match.
@@ -63,6 +63,27 @@ mod tests {
         let c = ProtocolVersion { major: 2, minor: 0 };
         assert!(a.is_compatible_with(b));
         assert!(!a.is_compatible_with(c));
+    }
+
+    /// 0.117 is the evaluation's workflow pack directory and 0.118 the `scope_ejected` session
+    /// event: a merge that gives both one number would make the older daemon look up to date.
+    #[test]
+    fn scope_ejected_does_not_share_the_workflow_pack_version() {
+        assert_eq!(
+            crate::methods::EVAL_WORKFLOW_PACK_PROTOCOL,
+            ProtocolVersion {
+                major: 0,
+                minor: 117
+            }
+        );
+        assert_eq!(
+            crate::session::SCOPE_EJECTED_PROTOCOL,
+            ProtocolVersion {
+                major: 0,
+                minor: 118
+            }
+        );
+        assert!(PROTOCOL_VERSION.minor >= crate::session::SCOPE_EJECTED_PROTOCOL.minor);
     }
 
     /// Reads `source` for the method names (`const NAME: &'static str = "..."` in a `Method`

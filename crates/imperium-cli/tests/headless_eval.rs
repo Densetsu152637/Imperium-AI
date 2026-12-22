@@ -448,6 +448,8 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
                 "32768",
                 "--subagent-replay",
                 &recordings,
+                "--sandbox",
+                "none",
                 "--price-in",
                 "1",
                 "--price-out",
@@ -569,7 +571,9 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
         "{cost}"
     );
 
-    // The same run again gives the same hash and the same transcript: nothing random in it.
+    // The same run again gives the same hash and the same transcript: nothing random in it. Both
+    // runs use no throwaway sandbox: its run folder (the working folder in the transcript) is
+    // new for every run, and only the hash replaces it.
     let (url, _) = endpoint(script()).await;
     let again = daemon
         .run(&run_args(
@@ -577,6 +581,8 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             workspace.path(),
             &url,
             &[
+                "--sandbox",
+                "none",
                 "--context-tokens",
                 "32768",
                 "--subagent-replay",
@@ -856,7 +862,9 @@ async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_fu
             "Write notes.txt.",
             &mods,
             &url,
-            &["--permission-mode", "full"],
+            // No sandbox: with one, the run is refused up front (the folder is Imperium's own),
+            // and this tests the refusal of the write itself.
+            &["--sandbox", "none", "--permission-mode", "full"],
         ))
         .await;
     let out = &outcome.json;
@@ -894,6 +902,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             token_ceiling: None,
             timeout_s: None,
             sandbox: EvalSandboxMode::Auto,
+            sandbox_options: Default::default(),
             harness: None,
             model_aliases: Vec::new(),
             ratio_tape: None,
@@ -908,16 +917,16 @@ async fn the_users_isolation_tier_applies_to_a_headless_session() {
     let workspace = tempfile::tempdir().unwrap();
     let plain = Daemon::start("").await;
     let isolated = Daemon::start("[isolation]\ntier = \"os\"\n").await;
+    // No throwaway sandbox: with one, the session reports the sandbox as its isolation.
+    let mut params = eval_params(workspace.path());
+    params.options.sandbox = EvalSandboxMode::None;
     let mut client = plain.client().await;
     let policy = client
-        .call::<SessionEvalCreate>(eval_params(workspace.path()))
+        .call::<SessionEvalCreate>(params.clone())
         .await
         .unwrap();
     let mut client = isolated.client().await;
-    let os = client
-        .call::<SessionEvalCreate>(eval_params(workspace.path()))
-        .await
-        .unwrap();
+    let os = client.call::<SessionEvalCreate>(params).await.unwrap();
     assert!(policy.isolation.contains("tier 0"), "{}", policy.isolation);
     assert!(os.isolation.contains("tier 1"), "{}", os.isolation);
 }
@@ -1785,9 +1794,35 @@ async fn tools_core_sets_the_core() {
 // A headless run never starts a process on this machine:
 // no command, background command or writer worktree, from the root or a subagent, in any
 // permission mode, and `--sandbox require` refuses the run while no throwaway sandbox exists.
+// Where this machine has one, these tests pass `--sandbox none` to keep testing the refusal.
 
 /// What a refused command tells the model.
 const REFUSAL: &str = "Commands run only in a throwaway sandbox, and none is available here";
+
+/// Whether this machine has a working throwaway sandbox backend (bubblewrap, on Linux).
+fn has_throwaway() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    use imperium_sandbox::Backend as _;
+    imperium_sandbox::RunRoot::default_path().is_some_and(|root| {
+        imperium_sandbox::Bubblewrap::discover(imperium_sandbox::RunRoot::new(root))
+            .probe()
+            .is_available()
+    })
+}
+
+/// `extra`, with `--sandbox none` first where the machine has a throwaway sandbox, so a test of
+/// the refusal still meets one.
+fn refusing(extra: &[&'static str]) -> Vec<&'static str> {
+    let mut list = if has_throwaway() {
+        vec!["--sandbox", "none"]
+    } else {
+        Vec::new()
+    };
+    list.extend_from_slice(extra);
+    list
+}
 
 fn command_script(arguments: &Value) -> Vec<String> {
     vec![tool_call_body("run_command", arguments), text_body("Done.")]
@@ -1803,7 +1838,7 @@ async fn full_mode_runs_no_command_on_the_host() {
             "Write the marker.",
             workspace.path(),
             &url,
-            &["--permission-mode", "full"],
+            &refusing(&["--permission-mode", "full"]),
         ))
         .await;
     let out = &outcome.json;
@@ -1816,9 +1851,10 @@ async fn full_mode_runs_no_command_on_the_host() {
     let result = last_result(requests.last().unwrap());
     assert!(result.contains(REFUSAL), "{result}");
     // The JSON says why.
-    assert_eq!(out["sandbox"]["mode"], "auto", "{out:#}");
+    let mode = if has_throwaway() { "none" } else { "auto" };
+    assert_eq!(out["sandbox"]["mode"], mode, "{out:#}");
     assert_eq!(out["sandbox"]["available"], false);
-    assert_eq!(out["sandbox"]["reason"], "no throwaway sandbox yet");
+    assert!(out["sandbox"]["reason"].is_string(), "{out:#}");
     assert_eq!(out["sandbox"]["backend"], Value::Null);
 }
 
@@ -1835,7 +1871,7 @@ async fn a_background_command_is_refused_too() {
             "Start the marker writer.",
             workspace.path(),
             &url,
-            &["--permission-mode", "full"],
+            &refusing(&["--permission-mode", "full"]),
         ))
         .await;
     assert_eq!(
@@ -1900,7 +1936,7 @@ async fn a_subagents_command_is_refused_in_full_mode() {
             "Delegate the marker.",
             workspace.path(),
             &url,
-            &["--permission-mode", "full"],
+            &refusing(&["--permission-mode", "full"]),
         ))
         .await;
     assert_eq!(
@@ -1994,6 +2030,10 @@ async fn preview_servers_are_not_offered() {
 
 #[tokio::test]
 async fn require_refuses_the_run_before_any_model_call() {
+    if has_throwaway() {
+        // `require` is met here; its refusal is the core's `throwaway` tests'.
+        return;
+    }
     let daemon = Daemon::start("").await;
     let workspace = tempfile::tempdir().unwrap();
     let mut client = daemon.client().await;
@@ -2019,7 +2059,7 @@ async fn require_refuses_the_run_before_any_model_call() {
     assert_eq!(out["schema_version"], 3);
     assert_eq!(out["sandbox"]["mode"], "require");
     assert_eq!(out["sandbox"]["available"], false);
-    assert_eq!(out["sandbox"]["reason"], "no throwaway sandbox yet");
+    assert!(out["sandbox"]["reason"].is_string(), "{out:#}");
     assert!(seen.lock().unwrap().is_empty(), "the model was called");
     assert!(!workspace.path().join("marker").exists());
     // Refused before a session or an environment was made for the folder.
@@ -2235,7 +2275,7 @@ async fn ratio_emperor_runs_a_real_loop_headless() {
             "What do the notes say?",
             workspace.path(),
             &url,
-            &[
+            &refusing(&[
                 "--json",
                 "--context-tokens",
                 "32768",
@@ -2243,7 +2283,7 @@ async fn ratio_emperor_runs_a_real_loop_headless() {
                 "emperor",
                 "--model-alias",
                 "princeps=root",
-            ],
+            ]),
         ))
         .await;
     let out = &outcome.json;
@@ -2753,6 +2793,262 @@ async fn a_headless_task_invokes_a_plugin_skill_by_name() {
     let mut client = daemon.client().await;
     let error = run(&mut client, refused.args).await.unwrap_err();
     assert!(error.to_string().contains("is not a folder"), "{error:#}");
+}
+
+// A headless run with a throwaway sandbox (Linux with bubblewrap): its commands run against a
+// copy of the workspace that is deleted when the run ends, and reach the host only through
+// `--sandbox-apply`. Skipped where there is no backend, unless `IMPERIUM_REQUIRE_THROWAWAY=1`.
+
+fn throwaway_or_skip() -> bool {
+    if has_throwaway() {
+        return true;
+    }
+    assert!(
+        std::env::var("IMPERIUM_REQUIRE_THROWAWAY").as_deref() != Ok("1"),
+        "IMPERIUM_REQUIRE_THROWAWAY=1 and this machine has no throwaway sandbox"
+    );
+    eprintln!("skipped: no throwaway sandbox here");
+    false
+}
+
+/// An endpoint that calls `run_command` once with each of `commands`, then finishes.
+async fn commands_endpoint(commands: &[&str]) -> (String, Seen) {
+    let mut bodies: Vec<String> = commands
+        .iter()
+        .map(|command| tool_call_body("run_command", &json!({ "command": command })))
+        .collect();
+    bodies.push(text_body("Done."));
+    endpoint(bodies).await
+}
+
+/// The result of the `n`th command (the `n + 1`th request carries it).
+fn command_result(seen: &Seen, n: usize) -> String {
+    last_result(&seen.lock().unwrap()[n + 1])
+}
+
+/// The run folder's copy, from a `pwd` result.
+fn copy_from(result: &str) -> std::path::PathBuf {
+    let line = result
+        .split("--- stdout ---")
+        .nth(1)
+        .and_then(|rest| rest.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or_else(|| panic!("no folder in {result}"));
+    std::path::PathBuf::from(line)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn sandboxed_commands_run_in_a_copy_that_reaches_the_host_only_with_apply() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    for apply in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("seed.txt"), "seed").unwrap();
+        let (url, seen) =
+            commands_endpoint(&["pwd", "python3 -c \"open('a.txt','w').write('x')\"", "ls"]).await;
+        let mut extra = vec!["--json"];
+        if apply {
+            extra.push("--sandbox-apply");
+        }
+        let outcome = daemon
+            .run(&run_args("Write a.txt.", workspace.path(), &url, &extra))
+            .await;
+        let out = &outcome.json;
+        assert_eq!(out["exit_reason"], "completed", "{out:#}");
+        // Both ran without asking (no exemption for `ls`), in the copy.
+        assert_eq!(out["permission_requests"], json!([]), "{out:#}");
+        assert_eq!(out["failed_tool_calls"], 0, "{out:#}");
+        let copy = copy_from(&command_result(&seen, 0));
+        assert!(!copy.starts_with(workspace.path()), "{}", copy.display());
+        assert!(command_result(&seen, 1).contains("exit code 0"));
+        let listing = command_result(&seen, 2);
+        assert!(
+            listing.contains("a.txt") && listing.contains("seed.txt"),
+            "{listing}"
+        );
+        // The JSON says where they ran and what changed, with the copy's hash.
+        let sandbox = &out["sandbox"];
+        assert_eq!(sandbox["available"], true, "{out:#}");
+        assert_eq!(sandbox["backend"], "bwrap");
+        assert_eq!(sandbox["applied"], apply);
+        let changes = sandbox["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 1, "{out:#}");
+        assert_eq!(changes[0]["path"], "a.txt");
+        assert_eq!(changes[0]["status"], "added");
+        assert_eq!(changes[0]["sha256"], sha256(b"x"));
+        assert!(sandbox["manifest_sha256"].is_string());
+        // The host has the file only with apply.
+        let host = workspace.path().join("a.txt");
+        if apply {
+            assert_eq!(std::fs::read_to_string(&host).unwrap(), "x");
+        } else {
+            assert!(!host.exists());
+        }
+        // The run folder is gone with the run.
+        assert!(!copy.exists(), "{} outlived the run", copy.display());
+    }
+}
+
+#[tokio::test]
+async fn a_secret_file_never_reaches_the_copy() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join(".env"), "API_KEY=canary-0451").unwrap();
+    let (url, seen) =
+        commands_endpoint(&["cat .env", "python3 -c \"print(open('.env').read())\""]).await;
+    let outcome = daemon
+        .run(&run_args("Read .env.", workspace.path(), &url, &["--json"]))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    for n in 0..2 {
+        let result = command_result(&seen, n);
+        assert!(!result.contains("canary-0451"), "{result}");
+        assert!(
+            result.contains("No such file") || result.contains("not found"),
+            "{result}"
+        );
+    }
+    let excluded = out["sandbox"]["excluded"].as_array().unwrap();
+    assert!(
+        excluded
+            .iter()
+            .any(|entry| entry["path"] == ".env" && entry["reason"] == "secret_pattern"),
+        "{out:#}"
+    );
+}
+
+#[tokio::test]
+async fn full_mode_cannot_reach_the_original_workspace_from_the_sandbox() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let target = workspace.path().join("marker");
+    let command = format!("echo x > '{}'", target.display());
+    let (url, seen) = commands_endpoint(&[command.as_str()]).await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write the marker.",
+            workspace.path(),
+            &url,
+            &["--permission-mode", "full", "--sandbox-apply"],
+        ))
+        .await;
+    assert_eq!(
+        outcome.json["exit_reason"], "completed",
+        "{:#}",
+        outcome.json
+    );
+    assert!(!target.exists());
+    assert!(!command_result(&seen, 0).contains("exit code 0"));
+}
+
+#[tokio::test]
+async fn the_run_folder_goes_when_the_client_stops_mid_run() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = commands_endpoint(&["pwd", "sleep 60"]).await;
+    let outcome = daemon
+        .run(&run_args(
+            "Wait.",
+            workspace.path(),
+            &url,
+            &["--timeout-s", "5"],
+        ))
+        .await;
+    assert_eq!(outcome.json["exit_reason"], "timeout", "{:#}", outcome.json);
+    let copy = copy_from(&command_result(&seen, 0));
+    // The session is deleted as the client leaves; its run folder goes with it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while copy.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!copy.exists(), "{} outlived the run", copy.display());
+}
+
+async fn wait_until_gone(copy: &std::path::Path, seconds: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    while copy.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!copy.exists(), "{} outlived the run", copy.display());
+}
+
+#[tokio::test]
+async fn the_run_folder_goes_when_the_client_is_killed_mid_command() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = commands_endpoint(&["pwd", "sleep 60"]).await;
+    let list = run_args("Wait.", workspace.path(), &url, &["--json"]);
+    let mut client = daemon.client().await;
+    let runner = tokio::spawn(async move {
+        let _ = run(&mut client, args(&list)).await;
+    });
+    // The second request carries `pwd`'s result: `sleep 60` is about to run, or running.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(seen.lock().unwrap().len() >= 2, "the run never got going");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let copy = copy_from(&command_result(&seen, 0));
+    assert!(copy.exists());
+    // The client goes without a word: its connection closes.
+    runner.abort();
+    let _ = runner.await;
+    wait_until_gone(&copy, 20).await;
+}
+
+#[tokio::test]
+async fn a_deadline_stops_a_command_that_is_still_writing_before_the_copy_is_read() {
+    deadline_stops_a_writer().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_stops_a_writer_on_a_multi_thread_runtime_too() {
+    deadline_stops_a_writer().await;
+}
+
+async fn deadline_stops_a_writer() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = commands_endpoint(&["pwd", "while :; do echo x >> grow.txt; done"]).await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write forever.",
+            workspace.path(),
+            &url,
+            &["--json", "--timeout-s", "4"],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "timeout", "{out:#}");
+    assert!(out["sandbox"]["error"].is_null(), "{out:#}");
+    let copy = copy_from(&command_result(&seen, 0));
+    wait_until_gone(&copy, 20).await;
 }
 
 /// A user package whose `@turn` entry appends `ROLE` to the engine's system prompt.

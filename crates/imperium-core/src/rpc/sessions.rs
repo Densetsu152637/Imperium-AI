@@ -31,7 +31,8 @@ impl Connection {
                 Ok(result)
             }),
             SessionEvalResult::NAME => {
-                call::<SessionEvalResult>(c.params.take(), |params: SessionEvalResultParams| {
+                // Refusals answer at once; only the read-back below waits.
+                let found = decode::<SessionEvalResult>(c.params.take()).and_then(|params| {
                     self.eval_forbidden()?;
                     let run = self.state.eval_run(&params.session_id).ok_or_else(|| {
                         ErrorObject::new(
@@ -39,8 +40,16 @@ impl Connection {
                             format!("{} is not an evaluation session", params.session_id),
                         )
                     })?;
-                    let session = self.session(&params.session_id)?;
-                    Ok(run.result(session.project_dir()))
+                    Ok((run, self.session(&params.session_id)?))
+                });
+                found.map(|(run, session)| {
+                    // The client may know the root's turn is over before the event pump has read
+                    // the copy back: end the sandbox first, so the result has its changes.
+                    *c.later = Some(Box::pin(async move {
+                        run.end_sandbox_if_over(&session).await;
+                        Ok(to_value(&run.result(session.project_dir())))
+                    }));
+                    Value::Null
                 })
             }
             SessionPromptPreview::NAME => call_later::<SessionPromptPreview, _>(
@@ -756,7 +765,9 @@ impl Connection {
         self.eval_gate(&params)?;
         // `--sandbox require` with no throwaway sandbox: refused before a session (and so a
         // model call) exists.
-        if let Some(refusal) = crate::eval::sandbox_refusal(&params.options) {
+        if let Some(refusal) =
+            crate::eval::sandbox_refusal(&params.options, params.project_dir.as_deref())
+        {
             return Err(refusal);
         }
         let prepared = crate::eval::Prepared::new(&params.options, false)

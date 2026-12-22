@@ -27,6 +27,12 @@ pub struct AgentEvent {
     pub event: SessionEvent,
 }
 
+/// The first protocol whose daemon sends `SessionEvent::ScopeEjected`.
+pub const SCOPE_EJECTED_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 118,
+};
+
 /// Something that happened in a session, in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -291,6 +297,11 @@ pub enum SessionEvent {
         #[ts(type = "number")]
         labels: u32,
     },
+    /// One of the agent's task scopes was ejected: its tool results left the conversation for
+    /// the scope store (`harness.task_scope`). `scope` names it as its summary block does (`7`,
+    /// or `t1/7` for a subagent's) and `fingerprint` is the stored copy's. A resumed session reads
+    /// these back, so an id given to two scopes is known after compaction drops the older block.
+    ScopeEjected { scope: String, fingerprint: String },
     /// Memories recalled into the agent's context for this turn.
     MemoryUsed { names: Vec<String> },
     /// The agent saved a memory.
