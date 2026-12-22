@@ -135,3 +135,8 @@ test("a mixture-of-experts model's estimate says which layers keep their experts
   assert.equal(dense.kind === "local" && dense.expertLayers, null);
   assert.equal(estimateValue(dense, "experts"), "none (a dense model)");
 });
+
+test("the placement that names experts in RAM reads like the gpu one", () => {
+  const moe = localEstimate(model({ placement: "gpu (experts in RAM)", expert_layers: 48, cpu_moe_layers: 12 }));
+  assert.equal(placementText(moe as never), "All 36 layers on the GPU, with the experts of the first 12 layers in RAM");
+});

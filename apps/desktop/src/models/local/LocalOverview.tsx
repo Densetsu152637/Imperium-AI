@@ -1,15 +1,15 @@
 // The Local models page of the model configuration dialog (ModelConfigDialog.tsx), shown when it
 // opens on its local tab with no model chosen: the global switch, the folders scanned (and the
-// download folder) with Rescan, the models found with Use / Test / Unload / Remove / Settings and
+// download folder) with Rescan, the models found with Make default / Test / Unload / Remove / Settings and
 // their own switches, downloads from Hugging Face with their progress, and the llama.cpp runtime
 // and whether it sees the GPU. With nothing set up it shows the first-run choices. Local models
 // are off by default (`models.local.enabled`): until the switch is on everything stays listed,
 // shown as off, and nothing downloads, installs or starts (models/localModels.ts). It replaced the
 // Local models panel; the model browser (models/browser) is where models are found.
 
-import { Check, FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelTuneCancelResult, ModelTuneStatusResult, ModelUseResult, TuneRun } from "@imperium/protocol";
+import { FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelTuneCancelResult, ModelTuneStatusResult, TuneRun } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
 import { Badge, EmptyState, Notice } from "@imperium/ui";
@@ -26,16 +26,20 @@ import { HOUSE_MODELS, approxSize } from "../houseModels";
 import { LOCAL_OFF_NOTE, localEnabled, offReason, rowIsOff, runRescan, setLocalEnabled, setModelEnabled, type Call, type RescanState } from "../localModels";
 import { arrangeModels, markOf, type ModelMark } from "../modelPrefs";
 import { HfDownload } from "./HfDownload";
+import { DefaultBlockedRow, MakeDefault } from "./MakeDefault";
 import { RuntimeCard } from "./RuntimeCard";
 import { TuneState } from "./TuneState";
 import {
   answerDefaultOffer,
   canRemove,
+  defaultBlocked,
   defaultOffer,
   defaultOfferAnswered,
   downloadFolders,
   expertsNote,
   mergeTuneRun,
+  flaggedClassifier,
+  makeDefault,
   refusalsRemovedTitle,
   removeFolder,
   removeModel,
@@ -43,6 +47,7 @@ import {
   removedText,
   tuningOf,
   unloadModel,
+  type FlaggedClassifier,
 } from "./overview";
 
 const GIB = 1024 ** 3;
@@ -332,7 +337,7 @@ function useTuning(client: DaemonClient | null, onError: (error: string | null) 
 }
 
 /**
- * The models found, each with Use (make it the default), Test (load it and send a prompt), Unload
+ * The models found, each with Make default, Test (load it and send a prompt), Unload
  * while loaded, Remove for a download, Settings, and the favourite and hide toggles: favourites
  * first, hidden models last in a collapsed group.
  */
@@ -361,6 +366,17 @@ function ModelTable({
   const { marks, toggle } = useModelMarks();
   const [offerAnswered, setOfferAnswered] = useState(() => defaultOfferAnswered(localStorage));
   const tuning = useTuning(client, setError);
+  const [classifier, setClassifier] = useState<FlaggedClassifier>({ kind: "pending" });
+  // Only a model without refusals needs the classifier setting; it is read again with each listing.
+  const anyFlagged = listing.models.some((row) => row.refusals_removed);
+  useEffect(() => {
+    if (!client || !anyFlagged) return;
+    let current = true;
+    void flaggedClassifier(callOf(client)).then((next) => current && setClassifier(next));
+    return () => {
+      current = false;
+    };
+  }, [client, listing, anyFlagged]);
 
   if (listing.models.length === 0) {
     return (
@@ -374,9 +390,13 @@ function ModelTable({
     setError(null);
     if (!client) return;
     // `models.default` is the user's own setting: the app's own connection.
-    callAsUser<ModelUseResult>(client, "models.use", { model: localSpec(row) }).then(onChanged, (failure) => setError(message(failure)));
+    void makeDefault({ call: callOf(client), asUser: asUser(client) }, row, localSpec(row)).then((failure) =>
+      failure === null ? onChanged() : setError(failure),
+    );
   };
-  const offered = defaultOffer(listing, offerAnswered);
+  const blocked = (row: LocalModelRow) => defaultBlocked(row, localSpec(row), offReason(listing, row), classifier);
+  const candidate = defaultOffer(listing, offerAnswered);
+  const offered = candidate && blocked(candidate) === null ? candidate : null;
   const answerOffer = () => {
     answerDefaultOffer(localStorage);
     setOfferAnswered(true);
@@ -427,6 +447,7 @@ function ModelTable({
         key={row.path}
         row={row}
         isDefault={listing.default_model === spec}
+        blocked={blocked(row)}
         unusable={row.problem != null || rowIsOff(listing, row) || (row.placement === "none" && !row.loaded)}
         offReason={offReason(listing, row)}
         globalOff={!localEnabled(listing)}
@@ -535,6 +556,7 @@ function ModelTable({
 function ModelRows({
   row,
   isDefault,
+  blocked,
   unusable,
   offReason,
   globalOff,
@@ -558,6 +580,8 @@ function ModelRows({
 }: {
   row: LocalModelRow;
   isDefault: boolean;
+  /** Why it cannot be made the default, or null. */
+  blocked: string | null;
   unusable: boolean;
   /** Why the model is off, or null when it is on. */
   offReason: string | null;
@@ -588,6 +612,9 @@ function ModelRows({
 }) {
   const fit = `${placement(row)}${row.tokens_per_s != null ? ` · ${row.tokens_per_s.toFixed(1)} tok/s` : ""}`;
   const name = row.alias ?? row.id;
+  const reasonId = useId();
+  // A problem and a flag say why in a row of their own; an off model already carries its badge.
+  const blockedRow = row.problem ?? (!isDefault && offReason === null ? blocked : null);
   return (
     <>
       <tr role="row" className={[unusable ? "unusable" : null, hidden ? "model-hidden" : null].filter(Boolean).join(" ") || undefined} title={row.path}>
@@ -639,15 +666,9 @@ function ModelRows({
         </td>
         <td role="cell" className="model-actions">
           <div className="model-actions-row">
-          {isDefault ? (
-            <span className="muted default-mark">
-              <Check aria-hidden="true" /> Default
-            </span>
-          ) : (
-            <button className="small" onClick={onUse} disabled={row.problem != null || offReason !== null} title={offReason === null ? `Use for new sessions: ${localDescription(row)}` : `Off: ${offReason}`}>
-              Use
-            </button>
-          )}
+          <span title={!isDefault && blocked === null ? `Use for new sessions: ${localDescription(row)}` : undefined}>
+            <MakeDefault isDefault={isDefault} name={name} reason={blocked} reasonId={reasonId} ownReason={blockedRow === null} onMake={onUse} />
+          </span>
           <Switch checked={row.own_enabled} onChange={onSwitch} label={`Enabled: ${name}`} />
           {row.loaded ? (
             <button className="small" onClick={onUnload} disabled={busy} title="Stop its server and free the memory it holds">
@@ -687,13 +708,7 @@ function ModelRows({
           </td>
         </tr>
       )}
-      {row.problem && (
-        <tr role="row" className="model-note">
-          <td role="cell" colSpan={6} className="muted">
-            {row.problem}
-          </td>
-        </tr>
-      )}
+      {blockedRow !== null && <DefaultBlockedRow id={reasonId} reason={blockedRow} />}
       {testing && (
         <tr role="row" className="model-note">
           <td colSpan={6} className="muted" role="status">
