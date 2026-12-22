@@ -479,21 +479,36 @@ impl DaemonState {
             let _ = session.respond(request_id, PermissionDecision::Deny);
             return;
         }
-        let answer = self.approvals.request_for_session(
+        let (card, answer) = self.approvals.request_for_session(
             self,
             "tool",
             session.id(),
             format!("{tool} in session {}: {summary}", session.id()),
         );
         drop(archived);
+        // Subscribed before the task starts, so a withdrawal from here on is not missed; the task
+        // looks for an earlier one itself.
+        let mut events = session.subscribe();
         let session = Arc::clone(session);
+        let daemon = Arc::clone(self);
         tokio::spawn(async move {
-            let decision = if answer.await.unwrap_or(false) {
-                PermissionDecision::Allow
-            } else {
-                PermissionDecision::deny_with("declined in the approvals list, or not answered")
-            };
-            let _ = session.respond(request_id, decision);
+            tokio::select! {
+                reason = request_withdrawn(&session, &mut events, request_id) => {
+                    // The session no longer waits (a program's time for approvals ran out,
+                    // say): the card goes, and nothing is answered.
+                    daemon.approvals.withdraw(&daemon, card, &reason);
+                }
+                answer = answer => {
+                    let decision = if answer.unwrap_or(false) {
+                        PermissionDecision::Allow
+                    } else {
+                        PermissionDecision::deny_with(
+                            "declined in the approvals list, or not answered",
+                        )
+                    };
+                    let _ = session.respond(request_id, decision);
+                }
+            }
         });
     }
 
@@ -1680,6 +1695,39 @@ impl DaemonState {
             self.remove_session_scratch(&env.id, &id);
         }
         created
+    }
+}
+
+/// Resolves with the reason once `session` takes the permission request `request_id` back
+/// unanswered; never otherwise.
+async fn request_withdrawn(
+    session: &Session,
+    events: &mut broadcast::Receiver<AgentEvent>,
+    request_id: u64,
+) -> String {
+    // For a withdrawal whose event was sent before the subscription, or lost to lag.
+    const TAKEN_BACK: &str = "the request was taken back before it was answered";
+    if session.request_expired(request_id) {
+        return TAKEN_BACK.to_string();
+    }
+    loop {
+        match events.recv().await {
+            Ok(AgentEvent {
+                event:
+                    SessionEvent::PermissionWithdrawn {
+                        request_id: withdrawn,
+                        reason,
+                    },
+                ..
+            }) if withdrawn == request_id => return reason,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if session.request_expired(request_id) {
+                    return TAKEN_BACK.to_string();
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+        }
     }
 }
 

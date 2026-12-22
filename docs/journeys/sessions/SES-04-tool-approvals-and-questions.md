@@ -19,6 +19,7 @@ Steps
 | 7 | Approve from notification | With the window in the background | A system notification "needs approval" (if enabled); activating it focuses the window on the request; title gets a dot prefix if "Mark the window title" is on |
 | 8 | Capped session | Open a session started from untrusted review comments | The footer shows a warn badge "capped (review wake)"; its tooltip: "Every call that is not a read asks, whatever the mode or the rules say, and an approval covers one call only..."; the card offers Allow and Deny only |
 | 9 | Nothing pending | Open the Approvals panel when idle | Empty state "Nothing to approve - Requests that need your yes or no appear here." |
+| 10 | A request is taken back | With code mode on, leave a program's request unanswered past its approval wait (`harness.script_approval_wait_secs`) | The transcript card loses its buttons and reads "Withdrawn: <reason>". For unattended work, the Approvals panel card does the same and offers "Dismiss" and stays until dismissed; the title count, the titlebar attention mark and the palette count drop, the first-run tour is no longer held, and "Approvals" (Mod+Shift+A) says there is nothing to approve when no other request waits |
 
 Success criteria
 
@@ -36,6 +37,7 @@ Edge and error branches
 | 6 | Free text empty and no recommended answer | "Send answers" still sends the empty answer (check) or is blocked with a hint |
 | 6 | Turn stopped meanwhile | Questions remain, answers queue |
 | 7 | OS do-not-disturb or "Only when Imperium is in the background" on and window focused | No system notification, in-app indication only |
+| 10 | The request was answered as it was taken back | The call stays denied; a notice says so when the answer came too late |
 | any | Mode "Full access" | No prompts except deny/safety-floor items |
 
 Accessibility per step
@@ -57,3 +59,4 @@ What changed
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: success criterion after reload: decisions come back from the history (deny from the denied tool result, allow from the tool start); once-or-session is not recorded, so it reads "Allowed" (S-17).
 - 2026-12-22 PP/4: the prompt is the shared approval card with the answers Imperium Core offers: saved rules per command, the session allowance for edits only, the switch to auto mode, a denial with a comment; a bare Deny stops the main agent's turn; one-time requests offer Allow and Deny only. Steps 1, 3, 4, 5 and 8 changed, 3a and 5a added; not yet walked.
 - 2026-12-22 PP/4/fix-r1: step 4: a web fetch and a media tool offer no session allowance either, and a web fetch no "Always allow"; not yet walked.
+- 2026-12-22 65/3b: step 10 added (withdrawn requests); not yet walked.

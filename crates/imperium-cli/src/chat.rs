@@ -1,6 +1,6 @@
 //! `imperium chat`: an interactive session in the terminal.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
@@ -266,6 +266,21 @@ enum Flow {
     Switch(String),
 }
 
+/// The line for a started tool call; a call a program made indents under the program's own.
+fn started_line(tag: &str, summary: &str, nested: bool) -> String {
+    let indent = " ".repeat(if nested { 4 } else { 0 });
+    format!("{indent}{tag}· {summary}")
+}
+
+/// The line for a failed tool call: the first line of its reason, indented as its start was.
+fn failed_line(tag: &str, output: &str, nested: bool) -> String {
+    let indent = " ".repeat(if nested { 6 } else { 2 });
+    format!(
+        "{indent}{tag}✗ {}",
+        output.lines().next().unwrap_or_default()
+    )
+}
+
 /// The terminal side of a chat: whether a turn runs, the permission questions waiting for an
 /// answer, and the root agent's latest context breakdown.
 #[derive(Default)]
@@ -275,6 +290,8 @@ struct Chat {
     show_thinking: bool,
     /// A `thinking…` line is open: its text (`--show-thinking`) or its summary is still to come.
     thinking_open: bool,
+    /// Ids of the calls a `run_script` program made, so their results indent under it.
+    program_calls: HashSet<String>,
     /// Standard output is a terminal, so a line can be finished in place.
     tty: bool,
     busy: bool,
@@ -914,6 +931,21 @@ impl Chat {
         Ok(())
     }
 
+    /// The line for a started call; a call a program made is remembered, so its failure indents too.
+    fn started(&mut self, tag: &str, call_id: String, summary: &str, nested: bool) -> String {
+        if nested {
+            self.program_calls.insert(call_id);
+        }
+        started_line(tag, summary, nested)
+    }
+
+    /// The line for a finished call: only a failure prints. A finish with no start is not known to
+    /// be a program's (the event carries no parent), so it prints at the top level.
+    fn finished(&mut self, tag: &str, call_id: &str, ok: bool, output: &str) -> Option<String> {
+        let nested = self.program_calls.remove(call_id);
+        (!ok).then(|| failed_line(tag, output, nested))
+    }
+
     /// Prints one event. Subagent lines are prefixed with their task id.
     fn on_event(&mut self, AgentEvent { agent_id, event }: AgentEvent) {
         let root = agent_id == ROOT_AGENT;
@@ -977,7 +1009,15 @@ impl Chat {
                 }
             }
             SessionEvent::ThinkingDelta { .. } | SessionEvent::ThinkingFinished { .. } => {}
-            SessionEvent::ToolStarted { summary, .. } => println!("\n{tag}· {summary}"),
+            SessionEvent::ToolStarted {
+                call_id,
+                summary,
+                parent_call_id,
+                ..
+            } => println!(
+                "\n{}",
+                self.started(&tag, call_id, &summary, parent_call_id.is_some())
+            ),
             SessionEvent::PermissionRequested {
                 request_id,
                 summary,
@@ -1039,9 +1079,14 @@ impl Chat {
                     self.prompt();
                 }
             }
-            SessionEvent::ToolFinished { ok, output, .. } => {
-                if !ok {
-                    println!("  {tag}✗ {}", output.lines().next().unwrap_or_default());
+            SessionEvent::ToolFinished {
+                call_id,
+                ok,
+                output,
+                ..
+            } => {
+                if let Some(line) = self.finished(&tag, &call_id, ok, &output) {
+                    println!("{line}");
                 }
             }
             SessionEvent::PlanUpdated { plan } => {
@@ -2241,6 +2286,50 @@ mod tests {
         assert_eq!(isolation_warning(&created(None)), None);
     }
     use imperium_protocol::methods::{ReviewFile, ReviewHunk};
+
+    #[test]
+    fn a_programs_calls_indent_under_its_own() {
+        assert_eq!(started_line("", "run_script", false), "· run_script");
+        assert_eq!(
+            started_line("[t1] ", "read a.txt", true),
+            "    [t1] · read a.txt"
+        );
+        assert_eq!(
+            failed_line("", "no such file\nmore", false),
+            "  ✗ no such file"
+        );
+        assert_eq!(
+            failed_line("", "no such file\nmore", true),
+            format!("{}✗ no such file", " ".repeat(6))
+        );
+    }
+
+    #[test]
+    fn a_failed_call_of_a_program_indents_through_the_event_path() {
+        let mut chat = Chat::default();
+        assert_eq!(
+            chat.started("", "c1".into(), "run a program", false),
+            "· run a program"
+        );
+        assert_eq!(
+            chat.started("", "c1:1".into(), "read a.txt", true),
+            "    · read a.txt"
+        );
+        assert_eq!(chat.finished("", "c1:1", true, "ok"), None);
+        assert_eq!(
+            chat.started("", "c1:2".into(), "grep x", true),
+            "    · grep x"
+        );
+        assert_eq!(
+            chat.finished("", "c1:2", false, "no match"),
+            Some(format!("{}✗ no match", " ".repeat(6)))
+        );
+        assert_eq!(
+            chat.finished("", "c1", false, "boom"),
+            Some("  ✗ boom".to_string())
+        );
+        assert!(chat.program_calls.is_empty());
+    }
 
     #[test]
     fn residency_moves_print_what_moved_and_why() {

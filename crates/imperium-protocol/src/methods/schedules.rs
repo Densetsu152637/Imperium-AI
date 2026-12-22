@@ -86,6 +86,19 @@ pub struct ScheduleEventParams {
 /// Notification sent to every client when unattended work needs a yes or no.
 pub const APPROVAL_REQUESTED: &str = "approval.requested";
 
+/// Notification sent to every client when such a request is taken back unanswered: it is no
+/// longer pending, and an answer to it finds nothing.
+pub const APPROVAL_WITHDRAWN: &str = "approval.withdrawn";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApprovalWithdrawnParams {
+    #[ts(type = "number")]
+    pub id: u64,
+    /// Why the request was taken back, in words for the user.
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ApprovalInfo {
