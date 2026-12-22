@@ -100,22 +100,30 @@ fn splits_a_windows_path(command: &str) -> bool {
 }
 
 /// Whether a drive path runs to the end of `line`: `D:`, `D:\Git`, `--out="D:\My Files`. As `sh`
-/// reads it, a space ends the path unless it is quoted or follows a backslash. A quote opened on
-/// an earlier line is not known here.
+/// reads it, a space ends the path unless it is quoted or follows a backslash. The quote that
+/// closes the path belongs to it (`"D:\Git"\new`), and so does the rest of its last word. A quote
+/// opened on an earlier line is not known here.
 fn ends_in_a_drive_path(line: &[char]) -> bool {
     let mut quote: Option<char> = None;
     // Whether a path is being read, and the quote that ends it (none: an unquoted path).
     let mut open = false;
     let mut end: Option<char> = None;
+    // The last character was the quote that closed a path.
+    let mut closed = false;
+    // The word being read, up to any space, holds a drive.
+    let mut in_word = false;
     for (at, &c) in line.iter().enumerate() {
         let before = at.checked_sub(1).map(|i| line[i]);
         let escaped = before == Some('\\');
+        let was_open = open;
         if open {
             open = match end {
                 Some(q) => c != q || (q == '"' && escaped),
                 None => escaped || !(c.is_whitespace() || "\"'`;|&<>()".contains(c)),
             };
         }
+        closed = was_open && !open && matches!(c, '"' | '\'');
+        in_word = in_word && !c.is_whitespace();
         match quote {
             Some(q) if c == q && !(q == '"' && escaped) => quote = None,
             // Not the apostrophe of a word (`it's`).
@@ -132,6 +140,7 @@ fn ends_in_a_drive_path(line: &[char]) -> bool {
             && before.is_some_and(|letter| letter.is_ascii_alphabetic())
             && !two_before.is_some_and(char::is_alphanumeric)
             && line.get(at + 1).is_none_or(|next| *next == '\\');
+        in_word = in_word || drive;
         if drive && !open {
             open = true;
             end = match two_before {
@@ -140,7 +149,7 @@ fn ends_in_a_drive_path(line: &[char]) -> bool {
             };
         }
     }
-    open
+    open || closed || in_word
 }
 
 fn refusal(what: &str, text: &str, advice: &str) -> ToolError {
@@ -234,11 +243,59 @@ mod tests {
         }
         for command in [
             "echo \"one two\"\necho 'three four'\necho it's\necho five",
-            "ls \"D:\\My Files\"\nls 'D:\\My Files'\nls D:\\My\\ Files; ls\necho done",
+            "ls \"D:\\My Files\" | sort\nls 'D:\\My Files' .\nls D:\\My\\ Files; ls\necho done",
             "echo D:\\Git and more\necho done",
             "echo \"\n  D:\\Git\n  \"\necho done",
         ] {
             assert_eq!(check_for(Shell::Posix, command), Ok(()), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_character_after_the_closing_quote_is_refused() {
+        for c in CONTROLS {
+            for start in [
+                "echo \"D:\\Git\"",
+                "echo 'D:\\Git'",
+                "echo \"D:\\My Files\"",
+                "echo 'D:\\My Files'",
+            ] {
+                let command = format!("{start}{c}ew");
+                assert!(check_for(Shell::Posix, &command).is_err(), "{command:?}");
+            }
+        }
+    }
+
+    /// The plain rule: the last word, up to any space, holds a drive.
+    fn last_word_holds_a_drive(line: &str) -> bool {
+        let word: Vec<char> = line
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        word.windows(2).enumerate().any(|(at, pair)| {
+            pair[0].is_ascii_alphabetic()
+                && pair[1] == ':'
+                && (at == 0 || !word[at - 1].is_alphanumeric())
+                && word.get(at + 2).is_none_or(|c| *c == '\\')
+        })
+    }
+
+    #[test]
+    fn reading_quotes_never_lets_through_what_the_plain_rule_refuses() {
+        const PARTS: [&str; 8] = ["\"", "'", "\\", " ", "D:", "\\Git", "x", ";"];
+        const LENGTH: u32 = 5;
+        for number in 0..PARTS.len().pow(LENGTH) {
+            let line: String = (0..LENGTH)
+                .map(|place| PARTS[number / PARTS.len().pow(place) % PARTS.len()])
+                .collect();
+            if last_word_holds_a_drive(&line) {
+                for c in CONTROLS {
+                    let command = format!("echo {line}{c}ew");
+                    assert!(splits_a_windows_path(&command), "{command:?}");
+                }
+            }
         }
     }
 
