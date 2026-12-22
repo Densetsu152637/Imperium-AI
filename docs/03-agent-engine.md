@@ -1744,7 +1744,15 @@ harness), and is pinned when chosen:
   uncapped before anything is sent (once per call). Without a cap of its own it is sent with the
   reservation, and a reply the reservation cuts is `max_tokens` with a notice. A call that fails
   with a full context before any delta is sent once more on an uncapped lease; after deltas the
-  program gets the failure and nothing is resent, so a program never sees a delta twice. Token
+  program gets the failure and nothing is resent, so a program never sees a delta twice.
+  The model's card gives its reply limit (`max_output_tokens`) as `max_output`, so Ratio asks for
+  that much when a program sets no cap, and calls made side by side fit the pool together. What
+  that limit cuts, and no cap of the program's, is made good (`ratio/resend.rs`): thinking that
+  used up its room is sent again [with thinking
+  off](04-models-and-routing.md#thinking-allowance-of-local-models), an answer in plain text goes
+  on in up to three more calls of the same size (a reply with a schema does not), and a tool call
+  cut in its arguments is made once more with the whole context. The first harness agent's call
+  after the main conversation's answer is announced: "checking the answer". Token
   counts of a local model are the native loop's estimate, as no tokenizer is asked without a
   slot. The slot is pinned on chat and raw requests (`id_slot`). The saved slots of the pool
   holders are dropped when the session ends (a subagent can be resumed until then).

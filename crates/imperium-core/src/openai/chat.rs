@@ -335,6 +335,7 @@ async fn take_slot(
         priority: Priority::Interactive,
         prompt_tokens: Some(prompt_estimate),
         uncapped: false,
+        extra_reply: 0,
     };
     local
         .supervisor

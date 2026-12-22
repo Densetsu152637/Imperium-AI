@@ -76,11 +76,12 @@ impl Agent {
         }
         let holder = self.holder();
         let ticket = self.client_for(&self.model, &holder, None, false).await?;
-        let mut ignore = |_: &str| {};
+        let mut ignore = |_: StreamDelta<'_>| {};
+        let seam = crate::thinking::side_call(self.model.local);
         let started = Instant::now();
         let completion = ticket
             .client
-            .stream(
+            .stream_seam(
                 ChatRequest {
                     model: &self.model.model,
                     messages: &messages,
@@ -93,9 +94,11 @@ impl Agent {
                     ),
                     effort: None,
                 },
+                &seam,
                 &mut ignore,
             )
-            .await;
+            .await
+            .map(|sent| sent.completion);
         drop(ticket);
         if let Err(error) = &completion {
             self.book_failed_call(error, &self.model.spec);

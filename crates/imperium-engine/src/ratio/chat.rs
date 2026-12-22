@@ -1,6 +1,7 @@
 //! A `model.chat`: the conversation's request, its stream collected into a reply.
 
 use super::requests::options_of;
+use super::thinking::caps_itself;
 use super::*;
 
 /// A conversation's message as the chat request sends it: an assistant message with its calls,
@@ -195,6 +196,10 @@ impl ChatCall {
             }));
         }
         got.read_text_calls(self.local, &self.offered);
+        if self.main {
+            let answer = got.tool_calls.is_empty() && !got.text.trim().is_empty();
+            self.host.answered.store(answer, Ordering::SeqCst);
+        }
         Ok(got)
     }
 }
@@ -295,6 +300,8 @@ impl RatioHost {
         let opts = options_of(&req.options);
         let (seam, sampling_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
         self.admit(frame, &entry)?;
+        let thinking = self.thinking_for(frame, &entry, opts.as_ref(), req.thinking_cap);
+        let own_cap = caps_itself(opts.as_ref(), entry.card.max_output);
         for what in sampling_dropped {
             self.notice_unapplied(what, &entry);
         }
@@ -337,6 +344,8 @@ impl RatioHost {
                 messages,
                 tools,
                 max_tokens: req.max_tokens,
+                own_cap,
+                thinking,
                 input_estimate,
                 labels,
                 usage: self.usage.clone(),

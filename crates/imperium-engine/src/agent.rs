@@ -62,6 +62,7 @@ mod tools;
 mod turn;
 
 use crate::runtime::{DEFAULT_WINDOW_TOKENS, currency_of, millis, token_usage};
+use crate::thinking::ThinkingAllowance;
 pub(crate) use auto::AutoGuard;
 use auto::{AutoGate, builtin_input, provider_input};
 use catalog::*;
@@ -768,6 +769,22 @@ impl Agent {
             session,
             after_ok,
         ))
+    }
+
+    /// What a call at `effort` may think: the agent's or the session's effort counts when the
+    /// call carries none (a model not known to reason that thinks all the same). `None` for a
+    /// hosted model and when the user set no limit.
+    fn thinking_allowance(&self, effort: Option<Effort>) -> Option<ThinkingAllowance> {
+        let runtime = &self.shared.runtime;
+        self.model.local.then_some(())?;
+        ThinkingAllowance::new(
+            effort
+                .or(self.effort)
+                .unwrap_or_else(|| self.shared.effort.get()),
+            runtime.thinking_allowance(&self.model),
+            None,
+            runtime.reply_cap(&self.model),
+        )
     }
 
     /// The model this agent calls.

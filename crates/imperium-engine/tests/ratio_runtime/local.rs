@@ -10,6 +10,7 @@ use imperium_api::{
     AcquireFuture, Availability, LocalLease, LocalModels, LocalPresence, LocalRequest,
 };
 use imperium_models::ChatRequest as Request;
+use imperium_models::{RequestSeam, SeamCompletion, SeamFuture, StreamDelta};
 use ratio::host::Finish;
 
 use super::*;
@@ -25,6 +26,19 @@ enum Step {
     ThenOverflow(&'static str),
     /// Never answers.
     Hang,
+    /// Thinks the fragment this many times, then streams the reply and its finish; with none it
+    /// would think on for good.
+    Think(&'static str, usize, Option<(&'static str, &'static str)>),
+    /// Streams `text`, then calls a tool with these arguments and ends with `finish`.
+    Call(&'static str, &'static str, &'static str),
+}
+
+/// What one request asked beyond its limits.
+#[derive(Debug, Clone)]
+struct Asked {
+    thinking_off: bool,
+    effort: Option<imperium_api::Effort>,
+    messages: String,
 }
 
 /// One request as the client saw it.
@@ -39,9 +53,72 @@ struct Seen {
 struct Local {
     script: Mutex<VecDeque<Step>>,
     seen: Mutex<Vec<Seen>>,
+    asked: Mutex<Vec<Asked>>,
 }
 
 impl ChatClient for Local {
+    fn stream_seam<'a>(
+        &'a self,
+        request: Request<'a>,
+        seam: &'a RequestSeam,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> SeamFuture<'a> {
+        self.asked.lock().unwrap().push(Asked {
+            thinking_off: seam.thinking_off,
+            effort: request.effort,
+            messages: serde_json::to_string(request.messages).unwrap(),
+        });
+        let special = {
+            let mut script = self.script.lock().unwrap();
+            match script.front() {
+                Some(Step::Think(..) | Step::Call(..)) => script.pop_front(),
+                _ => None,
+            }
+        };
+        if special.is_some() {
+            self.seen.lock().unwrap().push(Seen {
+                max_tokens: request.max_tokens,
+                slot: request.slot,
+            });
+        }
+        Box::pin(async move {
+            let completion = match special {
+                Some(Step::Think(fragment, times, then)) => {
+                    for _ in 0..times {
+                        on_delta(StreamDelta::Thinking(fragment));
+                        tokio::task::yield_now().await;
+                    }
+                    let Some((text, finish)) = then else {
+                        return std::future::pending().await;
+                    };
+                    if !text.is_empty() {
+                        on_delta(StreamDelta::Text(text));
+                    }
+                    done(text, finish)
+                }
+                Some(Step::Call(text, arguments, finish)) => {
+                    on_delta(StreamDelta::Text(text));
+                    Completion {
+                        tool_calls: vec![imperium_api::ToolCall {
+                            id: "c1".into(),
+                            kind: "function".into(),
+                            function: imperium_api::FunctionCall {
+                                name: "write_file".into(),
+                                arguments: arguments.into(),
+                            },
+                        }],
+                        ..done(text, finish)
+                    }
+                }
+                _ => self.stream_deltas(request, on_delta).await?,
+            };
+            Ok(SeamCompletion {
+                completion,
+                ..SeamCompletion::default()
+            })
+        })
+    }
+
     fn stream<'a>(
         &'a self,
         request: Request<'a>,
@@ -69,6 +146,9 @@ impl ChatClient for Local {
                     Err(overflow())
                 }
                 Some(Step::Hang) => std::future::pending().await,
+                Some(Step::Think(..) | Step::Call(..)) => {
+                    unreachable!("taken by stream_seam")
+                }
             }
         })
     }
@@ -119,6 +199,8 @@ struct Runtime {
     sleeping: Arc<AtomicUsize>,
     /// A token the next `acquire_with` cancels, then forgets.
     cancel_on_acquire: Mutex<Option<CancelToken>>,
+    /// The most tokens a call may think.
+    allowance: Mutex<Option<u32>>,
 }
 
 impl Runtime {
@@ -133,7 +215,13 @@ impl Runtime {
             attachments: Mutex::default(),
             sleeping: Arc::default(),
             cancel_on_acquire: Mutex::default(),
+            allowance: Mutex::default(),
         })
+    }
+
+    /// Whether any lease was asked for uncapped.
+    fn any_uncapped(&self) -> bool {
+        self.acquired.lock().unwrap().iter().any(|a| a.1.uncapped)
     }
 
     fn holders(&self) -> Vec<String> {
@@ -161,6 +249,10 @@ impl LocalModels for Runtime {
 
     fn planned_context(&self, _model: &str) -> Option<u64> {
         Some(8_192)
+    }
+
+    fn thinking_allowance(&self, _model: &str) -> Option<u32> {
+        *self.allowance.lock().unwrap()
     }
 
     fn attach(&self, model: &str, holder: &str) -> LocalPresence {
@@ -667,4 +759,249 @@ fn a_local_alias_keeps_the_roots_claim_and_gets_holders_of_its_own() {
             .any(|(model, holder)| model == "big" && holder == "s/root"),
         "{attached:?}"
     );
+}
+
+/// What the session was told in notices.
+fn notices(events: &Events) -> Vec<String> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::Notice { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A request as Ratio admits one whose program set no cap: with the card's own reply limit.
+fn admitted() -> ModelRequest {
+    let mut req = request("m");
+    req.max_tokens = card(true).max_output;
+    req
+}
+
+/// A host whose local model may think `allowance` tokens and answers with `script`.
+fn thinking_host(
+    rt: &tokio::runtime::Runtime,
+    allowance: Option<u32>,
+    script: impl IntoIterator<Item = Step>,
+) -> (
+    Arc<Runtime>,
+    Arc<Local>,
+    Arc<RatioHost>,
+    Arc<LastUsage>,
+    Events,
+) {
+    let (runtime_, client) = (Runtime::new(2, Some(4_000)), Arc::new(Local::default()));
+    *runtime_.allowance.lock().unwrap() = allowance;
+    client.script.lock().unwrap().extend(script);
+    let (host, usage, events) = local_host(rt, &runtime_, &client, "root");
+    (runtime_, client, host, usage, events)
+}
+
+#[test]
+fn thinking_past_the_allowance_is_ended_and_the_call_goes_on_once_without_thinking() {
+    let rt = runtime();
+    let (runtime_, client, host, usage, events) =
+        thinking_host(&rt, Some(5), [Step::Think("so x is 3. ", 50, None)]);
+    let (deltas, end) = drain(&mut call(&host, admitted()));
+    assert_eq!(deltas, ["ok"]);
+    let StreamItem::End(end) = end else {
+        panic!("{end:?}");
+    };
+    let asked = client.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert!(!asked[0].thinking_off && asked[1].thinking_off);
+    assert_eq!(asked[1].effort, Some(imperium_api::Effort::Low));
+    assert!(!asked[0].messages.contains("earlier-reasoning"));
+    assert!(
+        asked[1].messages.contains("earlier-reasoning") && asked[1].messages.contains("so x is 3."),
+        "it goes on from its work: {}",
+        asked[1].messages
+    );
+    assert!(!runtime_.any_uncapped(), "never uncapped for thinking");
+    assert_eq!(runtime_.held.load(Ordering::SeqCst), 0);
+    // The reasoning is paid for: the sink per attempt, the program's budget for both.
+    assert_eq!(usage.charges().len(), 2);
+    assert!(end.usage.output_tokens > 2 + 5, "{:?}", end.usage);
+    assert_eq!(completed(&events).len(), 2);
+    let told = notices(&events);
+    assert!(
+        told.len() == 1 && told[0].contains("runtime.llamacpp.max_thinking_tokens"),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_model_that_thinks_on_with_thinking_off_fails_after_one_resend() {
+    let rt = runtime();
+    let (runtime_, client, host, _, _) = thinking_host(
+        &rt,
+        Some(5),
+        [
+            Step::Think("hm ", 50, None),
+            Step::Think("hm ", 50, None),
+            Step::Think("hm ", 50, None),
+        ],
+    );
+    let (deltas, end) = drain(&mut call(&host, admitted()));
+    assert!(deltas.is_empty());
+    assert!(
+        matches!(
+            end,
+            StreamItem::Failed(HostError::ModelFailed { .. }, Some(_))
+        ),
+        "{end:?}"
+    );
+    assert_eq!(client.asked.lock().unwrap().len(), 2, "no third request");
+    assert!(!runtime_.any_uncapped());
+}
+
+#[test]
+fn reasoning_that_repeats_itself_is_ended_with_no_allowance_set() {
+    let rt = runtime();
+    let (_, client, host, _, _) = thinking_host(
+        &rt,
+        None,
+        [Step::Think(
+            "But wait, the retry may run twice. ",
+            500,
+            None,
+        )],
+    );
+    let (deltas, _) = drain(&mut call(&host, admitted()));
+    assert_eq!(deltas, ["ok"]);
+    let asked = client.asked.lock().unwrap();
+    assert!(asked[1].thinking_off);
+    assert!(
+        !asked[1].messages.contains("But wait"),
+        "a loop is not carried on"
+    );
+}
+
+#[test]
+fn thinking_within_the_allowance_and_its_answer_are_left_alone() {
+    let rt = runtime();
+    let (_, client, host, _, events) = thinking_host(
+        &rt,
+        Some(50),
+        [Step::Think("hm ", 5, Some(("yes", "stop")))],
+    );
+    let (deltas, end) = drain(&mut call(&host, admitted()));
+    assert_eq!(deltas, ["yes"]);
+    assert!(matches!(end, StreamItem::End(ref e) if e.finish == Finish::Done));
+    assert_eq!(client.asked.lock().unwrap().len(), 1);
+    assert!(notices(&events).is_empty());
+}
+
+#[test]
+fn an_answer_longer_than_one_reply_goes_on_in_another_call() {
+    let rt = runtime();
+    let (runtime_, client, host, _, _) = thinking_host(
+        &rt,
+        Some(50),
+        [
+            Step::Reply("part one, ", "length"),
+            Step::Reply("part two", "stop"),
+        ],
+    );
+    let (deltas, end) = drain(&mut call(&host, admitted()));
+    assert_eq!(deltas, ["part one, ", "part two"]);
+    assert!(
+        matches!(end, StreamItem::End(ref e) if e.finish == Finish::Done),
+        "{end:?}"
+    );
+    let asked = client.asked.lock().unwrap();
+    assert!(asked[1].messages.contains("part one, "), "{asked:?}");
+    assert!(
+        !runtime_.any_uncapped(),
+        "each part holds its own reservation, not the whole pool"
+    );
+}
+
+#[test]
+fn a_continuation_that_fails_leaves_the_answer_so_far() {
+    let rt = runtime();
+    let (_, client, host, _, _) = thinking_host(
+        &rt,
+        Some(50),
+        [Step::Reply("part one", "length"), Step::Overflow],
+    );
+    let (deltas, end) = drain(&mut call(&host, admitted()));
+    assert_eq!(deltas, ["part one"]);
+    assert!(
+        matches!(end, StreamItem::End(ref e) if e.finish == Finish::MaxTokens),
+        "{end:?}"
+    );
+    assert_eq!(client.asked.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_tool_call_cut_in_its_arguments_is_made_again_with_the_whole_context() {
+    let rt = runtime();
+    let (runtime_, client, host, _, _) = thinking_host(
+        &rt,
+        Some(50),
+        [
+            Step::Call("Writing it.", r#"{"path":"a.txt","content":"ab"#, "length"),
+            Step::Call(
+                "Writing it.",
+                r#"{"path":"a.txt","content":"abc"}"#,
+                "tool_calls",
+            ),
+        ],
+    );
+    let (deltas, end) = drain(&mut call(&host, admitted()));
+    assert_eq!(deltas, ["Writing it."], "the text is not repeated");
+    assert!(
+        matches!(end, StreamItem::End(ref e) if e.finish == Finish::ToolCalls),
+        "{end:?}"
+    );
+    let caps: Vec<_> = client
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.max_tokens)
+        .collect();
+    assert_eq!(caps, [Some(4_000), None]);
+    assert!(runtime_.acquired.lock().unwrap()[1].1.uncapped);
+}
+
+#[test]
+fn a_resend_after_a_cut_tool_call_has_a_cap_again() {
+    let rt = runtime();
+    let (runtime_, client, host, _, _) = thinking_host(
+        &rt,
+        Some(5),
+        [
+            Step::Call("Writing it.", r#"{"path":"a.txt","content":"ab"#, "length"),
+            Step::Think("hm ", 50, None),
+        ],
+    );
+    let (deltas, end) = drain(&mut call(&host, admitted()));
+    assert_eq!(deltas, ["Writing it.", "ok"], "the program gets the rest");
+    assert!(matches!(end, StreamItem::End(_)), "{end:?}");
+    let seen = client.seen.lock().unwrap();
+    let caps: Vec<_> = seen.iter().map(|s| s.max_tokens).collect();
+    assert_eq!(caps, [Some(4_000), None, Some(4_000)]);
+    let acquired = runtime_.acquired.lock().unwrap();
+    let uncapped: Vec<_> = acquired.iter().map(|a| a.1.uncapped).collect();
+    assert_eq!(uncapped, [false, true, false]);
+}
+
+#[test]
+fn a_tool_call_cut_before_its_arguments_is_made_again() {
+    let rt = runtime();
+    let (_, client, host, _, _) = thinking_host(
+        &rt,
+        Some(50),
+        [
+            Step::Call("Writing it.", "", "length"),
+            Step::Call("Writing it.", r#"{"path":"a.txt"}"#, "tool_calls"),
+        ],
+    );
+    drain(&mut call(&host, admitted()));
+    assert_eq!(client.asked.lock().unwrap().len(), 2);
 }
