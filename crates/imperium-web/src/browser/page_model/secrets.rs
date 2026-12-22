@@ -351,7 +351,7 @@ fn reach(dom: &Dom, snapshot: &Value, index: usize) -> Option<Reach> {
     }
     let bounds = &snapshot["documents"][0]["layout"]["bounds"];
     let mut own: Option<[f64; 4]> = None;
-    let mut past = [0.0; 4];
+    let mut past: Reach = [0.0; 4];
     for (slot, _) in layout_rows(dom, snapshot).filter(|(_, node)| *node == index) {
         let number = |at: usize| bounds[slot][at].as_f64();
         let (x, y, w, h) = (number(0)?, number(1)?, number(2)?, number(3)?);
