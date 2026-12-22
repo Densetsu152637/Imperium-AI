@@ -2,7 +2,7 @@
 // hosted endpoints sessions use. The daemon samples only while a client subscribes, so this panel
 // subscribes while it is mounted and the window is visible.
 
-import { Cpu, Globe, Gpu, MemoryStick, PowerOff, Server } from "lucide-react";
+import { Boxes, Cpu, Globe, Gpu, MemoryStick, PowerOff, Server } from "lucide-react";
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import type { ResourceSnapshot } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
@@ -14,6 +14,8 @@ import { ModelName } from "../components/ModelName";
 
 /** Samples kept for the sparklines: two minutes at one every two seconds. */
 const HISTORY = 60;
+/** The watchdog's latest events shown above the meters. */
+const EVENTS_SHOWN = 3;
 const GIB = 1024 ** 3;
 
 const gib = (bytes: number): string => `${(bytes / GIB).toFixed(1)} GiB`;
@@ -89,6 +91,11 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
   return (
     <div className="resources">
       {error && <Notice tone="warn">{error}</Notice>}
+      {(snapshot.watchdog_events ?? []).slice(-EVENTS_SHOWN).map((event) => (
+        <Notice key={event.id} tone="warn">
+          <time dateTime={new Date(event.at_ms).toISOString()}>{new Date(event.at_ms).toLocaleTimeString()}</time> {event.message}
+        </Notice>
+      ))}
       <section className="meters" aria-label="Machine usage">
         <Meter
           icon={Cpu}
@@ -212,6 +219,38 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
           </table>
         )}
       </Section>
+
+      {(snapshot.units ?? []).length > 0 && (
+        <Section icon={Boxes} title="Processes Imperium started">
+          <table className="table compact resource-table">
+            <thead>
+              <tr>
+                <th>Program</th>
+                <th>Kind</th>
+                <th>Memory / cap</th>
+                <th>Processes</th>
+              </tr>
+            </thead>
+            <tbody>
+              {snapshot.units.map((unit, i) => {
+                const kind = `${unit.class}${unit.lingering ? " · lingering" : unit.background ? " · background" : ""}`;
+                const memory = unit.memory_cap_bytes === null ? gib(unit.memory_bytes) : `${gib(unit.memory_bytes)} / ${gib(unit.memory_cap_bytes)}`;
+                return (
+                  <tr key={i} title={unit.session_id ?? undefined}>
+                    <td>
+                      {unit.name}
+                      <span className="cell-sub cell-sub-narrow">{kind}</span>
+                    </td>
+                    <td>{kind}</td>
+                    <td>{memory}</td>
+                    <td>{unit.processes}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </Section>
+      )}
 
       <Section icon={Globe} title="Endpoints · last 15 min">
         {snapshot.endpoints.length === 0 ? (

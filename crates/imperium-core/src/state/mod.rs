@@ -547,6 +547,8 @@ impl DaemonState {
         // a session in each has loaded.
         state.guard_environment_plugin_folders();
         if let Some(local) = state.local.get() {
+            // The watchdog asks it to unload idle models when memory runs low.
+            crate::watchdog::connect_models(&local.supervisor);
             local.set_runtime_hooks(crate::llama_runtime::Hooks::new(state));
             if tokio::runtime::Handle::try_current().is_ok() {
                 state.announce_swaps(local);

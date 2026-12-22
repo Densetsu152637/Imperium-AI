@@ -140,6 +140,44 @@ pub struct ResourceSnapshot {
     pub local_models: Vec<ActiveLocalModel>,
     /// Hosted endpoints that live sessions use, with their last 15 minutes of calls.
     pub endpoints: Vec<ActiveEndpoint>,
+    /// The process trees Imperium started that still run, each against its cap.
+    #[serde(default)]
+    pub units: Vec<UnitUsage>,
+    /// What the low-memory watchdog did lately, oldest first.
+    #[serde(default)]
+    pub watchdog_events: Vec<WatchdogEvent>,
+}
+
+/// One process tree Imperium started. It carries the program's name only, never its command
+/// line: a paired phone may receive a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UnitUsage {
+    /// `command`, `mcp`, `hook`, `browser`, `internal`, `model` or `terminal`.
+    pub class: String,
+    pub name: String,
+    pub session_id: Option<String>,
+    #[ts(type = "number")]
+    pub memory_bytes: u64,
+    /// Absent when the unit has no memory cap of its own.
+    #[ts(type = "number | null")]
+    pub memory_cap_bytes: Option<u64>,
+    pub processes: u32,
+    pub background: bool,
+    /// Its main process ended and processes it started still run.
+    pub lingering: bool,
+}
+
+/// One act or warning of the low-memory watchdog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WatchdogEvent {
+    /// Counts up from the daemon's start.
+    #[ts(type = "number")]
+    pub id: u64,
+    #[ts(type = "number")]
+    pub at_ms: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

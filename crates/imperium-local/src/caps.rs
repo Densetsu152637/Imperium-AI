@@ -268,7 +268,7 @@ impl Report {
 
 enum Kind {
     Plain(Command),
-    Unit(UnitCommand),
+    Unit(Box<UnitCommand>),
 }
 
 /// A server's command, about to start: plain, or in its unit.
@@ -328,7 +328,7 @@ impl Setup {
                 };
                 match limits.command(spec, program) {
                     Ok(command) => Ok(Self {
-                        kind: Kind::Unit(command),
+                        kind: Kind::Unit(Box::new(command)),
                         cap: Some(cap),
                         enforce: false,
                         unenforced: false,
@@ -354,7 +354,7 @@ impl Setup {
                 };
                 match limits.command(spec, program) {
                     Ok(command) => Ok(Self {
-                        kind: Kind::Unit(command),
+                        kind: Kind::Unit(Box::new(command)),
                         cap: Some(cap),
                         enforce: true,
                         unenforced: false,

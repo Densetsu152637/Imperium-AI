@@ -502,6 +502,8 @@ export class FakeDaemon {
         processes: [],
         local_models: [],
         endpoints: [],
+        units: [],
+        watchdog_events: [],
       }),
     );
     this.on("system.resources_subscribe", () => null);

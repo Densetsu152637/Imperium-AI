@@ -35,6 +35,7 @@ pub mod launcher;
 mod linux;
 #[cfg(target_os = "linux")]
 mod notify;
+mod registry;
 #[cfg(target_os = "linux")]
 use linux as backend;
 #[cfg(target_os = "macos")]
@@ -60,6 +61,7 @@ use std::{
 };
 
 pub use adopted::{Adopted, AdoptedHandle};
+pub use registry::LiveUnit;
 
 use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
@@ -271,6 +273,8 @@ pub struct Limits {
     /// The adopted units (terminals), which no session job or cgroup holds: the daemon counts
     /// them itself ([`Limits::adopted_session_memory`]).
     adopted: Mutex<Vec<std::sync::Weak<adopted::Inner>>>,
+    /// Every unit started here that may still run ([`Limits::live_units`]).
+    registry: Arc<registry::Registry>,
 }
 
 impl fmt::Debug for Limits {
@@ -295,6 +299,7 @@ impl Limits {
                 total,
             )])),
             adopted: Mutex::new(Vec::new()),
+            registry: Arc::default(),
         })
     }
 
@@ -360,11 +365,16 @@ impl Limits {
         spec: UnitSpec,
         program: impl AsRef<OsStr>,
     ) -> Result<UnitCommand, LimitError> {
+        let tracked = self.track(&spec);
         #[cfg(target_os = "linux")]
         let (command, prepared) = self.inner.command(spec, program.as_ref(), None)?;
         #[cfg(not(target_os = "linux"))]
         let (command, prepared) = self.inner.command(spec, program.as_ref())?;
-        Ok(UnitCommand { command, prepared })
+        Ok(UnitCommand {
+            command,
+            prepared,
+            tracked,
+        })
     }
 
     /// Sets the total's caps again (`limits.mode` changed, or the settings did). Running units
@@ -480,6 +490,7 @@ impl Limits {
         command: Command,
         confinement: Option<&confine::Confinement>,
     ) -> Result<UnitCommand, LimitError> {
+        let tracked = self.track(&spec);
         #[cfg(target_os = "linux")]
         {
             let std = command.as_std();
@@ -497,6 +508,7 @@ impl Limits {
             Ok(UnitCommand {
                 command: unit,
                 prepared,
+                tracked,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -508,7 +520,11 @@ impl Limits {
                 ));
             }
             let (_, prepared) = self.inner.command(spec, command.as_std().get_program())?;
-            Ok(UnitCommand { command, prepared })
+            Ok(UnitCommand {
+                command,
+                prepared,
+                tracked,
+            })
         }
     }
 }
@@ -517,6 +533,7 @@ impl Limits {
 pub struct UnitCommand {
     command: Command,
     prepared: backend::Prepared,
+    tracked: registry::Pending,
 }
 
 impl fmt::Debug for UnitCommand {
@@ -549,6 +566,7 @@ impl UnitCommand {
         let Self {
             mut command,
             prepared,
+            tracked,
         } = self;
         #[cfg(unix)]
         command.process_group(0);
@@ -569,9 +587,11 @@ impl UnitCommand {
             ended_tx,
             finished_tx,
         ));
+        let background = tracked.register(&os, &stop_tx, &ended_rx, &finished_rx);
         Ok(Unit {
             pid,
             os,
+            background,
             stop_tx,
             ended: ended_rx,
             finished: finished_rx,
@@ -586,6 +606,7 @@ impl UnitCommand {
 pub struct Unit {
     pid: u32,
     os: Arc<backend::UnitOs>,
+    background: Arc<AtomicBool>,
     stop_tx: mpsc::UnboundedSender<()>,
     ended: watch::Receiver<Option<Ending>>,
     finished: watch::Receiver<Option<Ending>>,
@@ -634,6 +655,7 @@ impl Unit {
     pub fn handle(&self) -> UnitHandle {
         UnitHandle {
             os: Arc::clone(&self.os),
+            background: Arc::clone(&self.background),
             stop_tx: self.stop_tx.clone(),
             finished: self.finished.clone(),
         }
@@ -676,6 +698,7 @@ impl Unit {
 #[derive(Clone)]
 pub struct UnitHandle {
     os: Arc<backend::UnitOs>,
+    background: Arc<AtomicBool>,
     stop_tx: mpsc::UnboundedSender<()>,
     finished: watch::Receiver<Option<Ending>>,
 }
@@ -687,6 +710,12 @@ impl fmt::Debug for UnitHandle {
 }
 
 impl UnitHandle {
+    /// Says the unit is a background command's, which the watchdog stops before a command the
+    /// agent is waiting on ([`LiveUnit::background`]).
+    pub fn mark_background(&self) {
+        self.background.store(true, Ordering::SeqCst);
+    }
+
     /// Stops the whole tree (see [`Unit::stop`]).
     pub fn stop(&self) {
         let _ = self.stop_tx.send(());
