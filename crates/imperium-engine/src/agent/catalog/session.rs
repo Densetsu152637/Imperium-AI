@@ -38,6 +38,16 @@ impl Agent {
             }
     }
 
+    /// Whether this agent is required to load only the short core of the workflow's rules
+    /// (`harness.workflow_core`), which the setting and the model decide as they do tool loading.
+    pub(in crate::agent) fn core_rules(&self) -> bool {
+        match self.shared.harness.workflow_core {
+            HarnessMode::On => true,
+            HarnessMode::Off => false,
+            HarnessMode::Auto => self.model.local && self.small_context(),
+        }
+    }
+
     /// Whether the agent's model has a small context ([`is_small_context`]). Decided once for
     /// each model the agent has, so a window the runtime plans anew, or a server's refusal that
     /// reports a smaller one, does not change the tool list in the middle of a session.

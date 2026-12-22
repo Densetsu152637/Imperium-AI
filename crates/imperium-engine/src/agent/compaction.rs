@@ -177,7 +177,7 @@ impl Agent {
     /// was demoted to suggested or skipped.
     pub(super) fn fit_manifest(&self, manifest: &mut imperium_workflow::LoadManifest) {
         let window = self.tool_window().unwrap_or(DEFAULT_WINDOW_TOKENS);
-        manifest.fit(context_budget(window));
+        manifest.fit(required_budget(window, manifest.core_tokens));
         if !manifest.skipped.is_empty() || !manifest.demoted.is_empty() {
             self.emit(SessionEvent::Notice {
                 message: manifest_notice(manifest, window),
@@ -793,6 +793,13 @@ fn context_budget(window: u64) -> u32 {
     u32::try_from(window * CONTEXT_SHARE_PERCENT / 100).unwrap_or(u32::MAX)
 }
 
+/// [`context_budget`], raised to the short core of rules (`core` tokens, 0 without one) where
+/// that share is smaller, so the safety rules are never what a small window gives up. (A window
+/// the core would take more than half of starts no turn.)
+fn required_budget(window: u64, core: u32) -> u32 {
+    context_budget(window).max(core)
+}
+
 /// The notice for a manifest that was cut to fit, or had stale entries left out.
 fn manifest_notice(manifest: &imperium_workflow::LoadManifest, window: u64) -> String {
     let mut parts = Vec::new();
@@ -823,6 +830,14 @@ mod trim_tests {
         );
         assert_eq!(reported_after_trim(Some((12, 1_000)), 2_500), Some((12, 0)));
         assert_eq!(reported_after_trim(None, 2_500), None);
+    }
+
+    #[test]
+    fn a_small_window_still_requires_the_whole_core() {
+        assert_eq!(super::required_budget(43_008, 4_000), 10_752);
+        assert_eq!(super::required_budget(12_000, 4_000), 4_000);
+        // Without a core nothing changes.
+        assert_eq!(super::required_budget(12_000, 0), 3_000);
     }
 
     #[test]

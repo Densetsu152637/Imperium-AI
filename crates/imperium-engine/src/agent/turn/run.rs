@@ -183,6 +183,9 @@ impl Agent {
         if self.labelled != 0 && !self.model.local {
             return ControlFlow::Break(self.refuse_labelled(text, attachments));
         }
+        if let Some(message) = self.core_does_not_fit() {
+            return ControlFlow::Break(self.refuse_turn(text, attachments, message));
+        }
         // The harness is read once, at the turn's start: a switch takes effect at the next one.
         let ratio_harness = self
             .shared
@@ -331,7 +334,18 @@ impl Agent {
         let Some(index) = self.shared.context.as_ref().filter(|_| !self.single_call) else {
             return Vec::new();
         };
-        let mut manifest = index.resolve(&self.role, text);
+        let mut manifest = if self.core_rules() {
+            let mut manifest = index.resolve_core(&self.role, text);
+            // Named once until a compaction: a turn whose conversation was given the list does not
+            // repeat it. A Ratio turn's message is always built whole.
+            let given = self.catalogue_given.swap(true, Ordering::SeqCst);
+            if !given || matches!(serving, Serving::Inline { .. }) {
+                manifest.catalogue = index.catalogue(&self.role);
+            }
+            manifest
+        } else {
+            index.resolve(&self.role, text)
+        };
         self.fit_manifest(&mut manifest);
         if manifest.is_empty() {
             return Vec::new();
@@ -346,6 +360,25 @@ impl Agent {
         self.arm_gate(manifest.required());
         self.emit(manifest_event(&manifest));
         parts
+    }
+
+    /// Why no turn can start: the model's window cannot hold the short core of rules this agent
+    /// has to follow beside any work, so it would run without some of them.
+    fn core_does_not_fit(&self) -> Option<String> {
+        if self.single_call || !self.core_rules() {
+            return None;
+        }
+        let index = self.shared.context.as_ref()?;
+        let window = self.tool_window()?;
+        let core = index.resolve_core(&self.role, "").core_tokens;
+        (u64::from(core) > window / 2).then(|| {
+            format!(
+                "the {window}-token context of {} is too small for the workflow's safety rules \
+                 (about {core} tokens) and the work, so the turn was not started; use a larger \
+                 context or another model",
+                self.model.spec
+            )
+        })
     }
 
     /// The state a turn's steps share, set up as the turn's first model call is about to be

@@ -449,10 +449,11 @@ impl LocalModels for Runtime {
     }
 }
 
-/// Answers "done" and records the tools and the system prompt of each call.
+/// Answers "done" and records the tools, the system prompt and the latest message of each call.
 #[derive(Debug, Default)]
 struct Recorder {
     seen: Mutex<Vec<(Vec<ToolSpec>, String)>>,
+    asked: Mutex<Vec<String>>,
 }
 
 impl ChatClient for Recorder {
@@ -464,6 +465,11 @@ impl ChatClient for Recorder {
         Box::pin(async move {
             let messages = serde_json::to_value(request.messages).unwrap();
             let system = messages[0]["content"].as_str().unwrap_or_default();
+            let latest = messages.as_array().and_then(|all| all.last()).unwrap();
+            self.asked
+                .lock()
+                .unwrap()
+                .push(latest["content"].as_str().unwrap_or_default().to_string());
             self.seen
                 .lock()
                 .unwrap()
@@ -554,4 +560,117 @@ async fn the_prompt_and_the_tool_name_the_shell_of_this_system() {
         run_command.description
     );
     assert!(system.contains("Find files with glob and search their text with grep"));
+}
+
+/// A session on a local model with a context of `window` tokens and the bundled Doctrine.
+fn doctrine_session(
+    dir: &std::path::Path,
+    window: u64,
+    workflow_core: HarnessMode,
+) -> (Session, Arc<Recorder>) {
+    let recorder = Arc::new(Recorder::default());
+    let doctrine =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine");
+    let index = ContextIndex::new(vec![Pack::load(&doctrine).unwrap()], dir);
+    let mut config = config(
+        dir,
+        Arc::clone(&recorder) as Arc<dyn ChatClient>,
+        model(true, None),
+        HarnessMode::Auto,
+    );
+    config.local = Some(Arc::new(Runtime(Some(window))));
+    config.context = Some(Arc::new(index));
+    config.harness.workflow_core = workflow_core;
+    (Session::spawn(config).unwrap(), recorder)
+}
+
+/// What the model read for `request` on two turns, each with its manifest.
+async fn two_manifests_for(window: u64, workflow_core: HarnessMode, request: &str) -> [String; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, recorder) = doctrine_session(dir.path(), window, workflow_core);
+    turn(&session, request).await;
+    turn(&session, request).await;
+    let asked = recorder.asked.lock().unwrap();
+    [asked[0].clone(), asked[1].clone()]
+}
+
+async fn two_manifests(window: u64, workflow_core: HarnessMode) -> [String; 2] {
+    let request = "Fix the failing tests, review the code changes and commit them in Git";
+    two_manifests_for(window, workflow_core, request).await
+}
+
+/// The references a manifest requires.
+fn required(manifest: &str) -> Vec<&str> {
+    manifest
+        .lines()
+        .filter(|line| line.contains(" (required: "))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_small_context_requires_only_the_core_rules_and_names_the_rest_once() {
+    let default = HarnessSettings::default().workflow_core;
+    assert_eq!(default, HarnessMode::Auto);
+    let [first, second] = two_manifests(43_008, default).await;
+    for manifest in [&first, &second] {
+        let required = required(manifest);
+        assert!(!required.is_empty(), "{manifest}");
+        for line in required {
+            assert!(line.contains("(required: core: "), "{line}");
+        }
+        // What matches the task's words is offered by name.
+        assert!(manifest.contains("(suggested: matches: "), "{manifest}");
+    }
+    let head = imperium_workflow::CATALOGUE_HEAD;
+    assert!(first.contains(head) && !second.contains(head), "{second}");
+
+    // A window under four times the core still requires all of it.
+    let [small, _] = two_manifests(12_000, default).await;
+    assert_eq!(required(&small), required(&first));
+
+    // The user's text cannot stand for the list: only what the session was given counts.
+    let quote = format!("What does this line mean?\n{head}");
+    let [quoted, _] = two_manifests_for(43_008, default, &quote).await;
+    assert_eq!(quoted.matches(head).count(), 2, "{quoted}");
+
+    // A large context, or the user's `off`, gets the full files as before; `on` gets the core.
+    for (window, mode, core) in [
+        (131_072, default, false),
+        (43_008, HarnessMode::Off, false),
+        (131_072, HarnessMode::On, true),
+    ] {
+        let [manifest, _] = two_manifests(window, mode).await;
+        assert_eq!(manifest.contains("(required: core: "), core, "{manifest}");
+        assert_eq!(manifest.contains(head), core, "{manifest}");
+        assert_eq!(
+            manifest.contains("AGENTS.md (required: entry index"),
+            !core,
+            "{manifest}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_window_too_small_for_the_core_starts_no_turn_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, recorder) = doctrine_session(dir.path(), 8_000, HarnessMode::Auto);
+    let mut events = session.subscribe();
+    session.send("Fix the failing tests".into()).unwrap();
+    let message = loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("an event within 20 s")
+            .unwrap()
+            .event;
+        match event {
+            SessionEvent::TurnFailed { message } => break message,
+            SessionEvent::TurnCompleted { .. } => panic!("the turn ran without the rules"),
+            _ => {}
+        }
+    };
+    assert!(
+        message.contains("too small for the workflow's safety rules"),
+        "{message}"
+    );
+    assert!(recorder.seen.lock().unwrap().is_empty(), "nothing was sent");
 }
