@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use imperium_github::{AutoMerge, GitHub, HttpGitHub, MergeMethod, StaticToken};
 
-const REPO: &str = "Densetsu152637/Imperium-AI";
+const REPO: &str = "Densetsu152637/Imperium-App";
 const OWNER: &str = "Densetsu152637";
 /// A merged pull request, pinned.
 const MERGED_PR: u64 = 266;
