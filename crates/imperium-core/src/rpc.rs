@@ -1893,6 +1893,58 @@ mod tests {
         ]
     }
 
+    /// The methods of `names` that share, join, accept or sync the user's data, by the start of
+    /// their name, and are missing from [`user_only_calls`].
+    fn ungated_sharing_methods<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        const SHARING_METHODS: &[&str] = &[
+            "share.",
+            "sharing.",
+            "signing.",
+            "sync.",
+            "team.",
+            "config.accept",
+            "config.decline",
+            "config.import",
+            "session.import",
+        ];
+        let gated = user_only_calls();
+        names
+            .into_iter()
+            .filter(|name| SHARING_METHODS.iter().any(|start| name.starts_with(start)))
+            .filter(|name| !gated.iter().any(|(method, _)| method == name))
+            .collect()
+    }
+
+    /// Every method that shares or syncs the user's data must be the user's own call: listed in
+    /// [`user_only_calls`], whose members
+    /// [`access_calls_are_answered_only_to_the_users_own_process`] sends as an agent's command
+    /// and expects refused. This gate, not the policy crate's reading of command text, is what
+    /// keeps agents from sharing, so a new method in these groups fails here until it calls
+    /// [`Connection::user_only`] and is listed. There is none yet.
+    #[test]
+    fn every_sharing_method_is_a_user_only_call() {
+        let names = include_str!("../../imperium-protocol/snapshots/methods.txt");
+        let methods: Vec<&str> = names
+            .lines()
+            .filter_map(|line| line.strip_prefix("method "))
+            .collect();
+        assert!(methods.len() > 100, "{} methods", methods.len());
+        assert_eq!(ungated_sharing_methods(methods), Vec::<&str>::new());
+
+        // Made-up methods without the gate are caught; other groups are not.
+        let made_up = [
+            "team.push",
+            "share.create",
+            "sync.start",
+            "signing.pin",
+            "config.import",
+            "session.import",
+        ];
+        assert_eq!(ungated_sharing_methods(made_up), made_up);
+        let others = [WorktreesSync::NAME, ConfigSet::NAME, "session.list"];
+        assert_eq!(ungated_sharing_methods(others), Vec::<&str>::new());
+    }
+
     /// Asserts every user-only call is refused with `-32005` on `connection` and changed nothing.
     async fn refuses_every_user_only_call(connection: &mut Connection, who: &str) {
         let file = connection.state.paths().user_config_file();

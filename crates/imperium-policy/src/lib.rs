@@ -17,6 +17,5 @@ pub mod read_only;
 pub mod rules;
 pub mod scope;
 pub mod settings;
-mod shell_text;
 
 pub use profile::{AgentProfile, Allowlist, ProfileRules, SHELL_TOOLS, ToolSource};
