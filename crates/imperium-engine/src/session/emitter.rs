@@ -355,18 +355,91 @@ impl Emitter {
             .unwrap_or(false)
     }
 
-    /// Whether the root's last recorded turn started without finishing.
-    pub(super) fn turn_was_running(&self) -> bool {
-        self.history
-            .lock()
-            .iter()
-            .rev()
-            .filter(|event| event.agent_id == ROOT_AGENT)
-            .find_map(|event| match event.event {
-                SessionEvent::TurnStarted { .. } => Some(true),
-                SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false)
+    /// What became of the root's last recorded turn.
+    pub(super) fn cut_off_turn(&self) -> CutOff {
+        let history = self.history.lock();
+        // The newest of `work_stopped` and `work_resumed` after the turn began, if any.
+        let mut stopped = None;
+        for event in history.iter().rev().filter(|e| e.agent_id == ROOT_AGENT) {
+            match event.event {
+                SessionEvent::WorkStopped {} => {
+                    stopped.get_or_insert(true);
+                }
+                SessionEvent::WorkResumed {} => {
+                    stopped.get_or_insert(false);
+                }
+                SessionEvent::TurnStarted { .. } if stopped == Some(true) => {
+                    return CutOff::Stopped;
+                }
+                SessionEvent::TurnStarted { .. } => return CutOff::Running,
+                SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => break,
+                _ => {}
+            }
+        }
+        CutOff::No
+    }
+}
+
+/// Whether, and how, a restart cut off the root's last turn.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CutOff {
+    /// The turn finished, or there was none.
+    No,
+    /// It was running.
+    Running,
+    /// The user had it stopped.
+    Stopped,
+}
+
+/// The root's conversation as a stop halted it in the middle of a turn, kept so the turn can go
+/// on after a daemon restart.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct HeldTurn {
+    /// The message the turn answers: the daemon holds some messages' turns to limits.
+    pub(super) message_id: Option<String>,
+    pub(super) messages: Vec<imperium_api::ChatMessage>,
+}
+
+impl Shared {
+    /// Beside the subagents' conversations, so it is deleted with the session. Not `.json`,
+    /// which is read as a subagent's record.
+    fn held_turn_path(&self) -> PathBuf {
+        agents_dir(&self.scopes_dir).join("root.held")
+    }
+
+    /// Keeps the running turn's conversation while the root waits out a stop.
+    pub(crate) fn keep_held_turn(&self, messages: &[imperium_api::ChatMessage]) {
+        let held = HeldTurn {
+            message_id: self.controls.turn_message(),
+            messages: messages.to_vec(),
+        };
+        let path = self.held_turn_path();
+        let written = serde_json::to_vec(&held)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| {
+                std::fs::create_dir_all(agents_dir(&self.scopes_dir))?;
+                let partial = path.with_extension("held.tmp");
+                std::fs::write(&partial, bytes)?;
+                std::fs::rename(&partial, &path)
+            });
+        if let Err(error) = written {
+            tracing::warn!(path = %path.display(), %error, "could not keep the stopped turn");
+            // An older copy would repeat work already done.
+            self.drop_held_turn();
+        }
+    }
+
+    pub(super) fn held_turn(&self) -> Option<HeldTurn> {
+        let bytes = std::fs::read(self.held_turn_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub(crate) fn drop_held_turn(&self) {
+        let path = self.held_turn_path();
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "could not remove the stopped turn");
+        }
     }
 }
