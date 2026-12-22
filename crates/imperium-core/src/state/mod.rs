@@ -100,6 +100,10 @@ pub struct SessionOptions {
     /// The harness the root agent runs (`session.create`'s `harness`): a profile, a package or
     /// a `.ratio` file; `None`: what a resumed session recorded, else `harness.select`.
     pub harness: Option<String>,
+    /// The session's mode (`session.create`'s `mode`, roadmap node MODE): chat runs the native
+    /// loop, code the user's code harness. `None`: what a resumed session recorded, else the
+    /// default of its environment ([`DaemonState::default_mode`]).
+    pub mode: Option<imperium_protocol::methods::SessionMode>,
     /// Tools that run without asking.
     pub pre_approved: Vec<String>,
     pub launcher: Option<Arc<dyn imperium_engine::SessionLauncher>>,

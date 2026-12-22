@@ -450,6 +450,11 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness: Option<super::HarnessInfo>,
+    /// The session's mode: `chat` (the native loop) or `code` (a Ratio harness). Absent from
+    /// daemons before 0.120; a client then derives it from `harness`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<super::SessionMode>,
 }
 
 /// Where a branched session came from.

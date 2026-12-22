@@ -141,6 +141,13 @@ pub struct EvalOptions {
     /// older daemon ignores it.
     #[serde(default)]
     pub harness: Option<String>,
+    /// The run's mode (`imperium run --mode`): `chat` runs the native loop, `code` the harness
+    /// `harness` names, else the user's code harness (`harness.select`, else `std:default`).
+    /// Unset, the environment's default decides (chat in Home and when no environment is sent,
+    /// code in a custom one while `ratio.enabled` allows; a default that cannot run falls back
+    /// to chat), unless `harness` names one. With `harness` the two must agree. Added in 0.120; an older daemon ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<super::SessionMode>,
     /// Model names a harness uses, each resolved to the run's own endpoint
     /// (`imperium run --model-alias <name>=<target>`): `root` (the run's model) or
     /// `<base url>#<model id>` with the run's own base URL (another model there). Anything else is

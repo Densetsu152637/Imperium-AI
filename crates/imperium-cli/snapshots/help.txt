@@ -94,6 +94,9 @@ Options:
       --show-thinking
           Print a thinking model's reasoning as it streams. Without it a run of thinking is one line, `thinking… (10 seconds)`
 
+      --mode <MODE>
+          The session's mode: `chat` runs the native loop; `code` runs your Ratio code harness (`harness.select`, else `std:default`; needs `ratio.enabled`). Without it: chat in Home, code in any other environment when `ratio.enabled` is on, else chat. Switch later with `/mode chat` or `/mode code`
+
   -h, --help
           Print help
 
@@ -4494,6 +4497,9 @@ Options:
 
       --harness <PROFILE|PACKAGE|FILE>
           Run this Ratio harness as the root agent's loop instead of the native one: a harness profile (`consul`, or one of your agents/ files with `harness: ratio:...`), a package (`user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled` (on by default) in your own configuration. A file under `<config>/harnesses/` has your trust, any other file a project's. With `--print-prompt`, prints the prompt as the harness's entry sees it, its pinned hashes and texts, without calling a model. `--profile` is the same flag
+
+      --mode <MODE>
+          The run's mode, stated explicitly so a scored baseline cannot change with a default: `chat` is the native loop (no `--harness`), `code` runs the Ratio harness `--harness` names, else your code harness (`harness.select`, else `std:default`). Without it the run is a Home run, in chat, unless `--harness` is given. The result's `harness` says which ran: `native` is chat
 
       --model-alias <NAME=TARGET>
           A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the root model) or `<name>=<base url>#<model id>` (another model at the same endpoint); repeatable. Never a model of your catalogue or another endpoint

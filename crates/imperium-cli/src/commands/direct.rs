@@ -38,6 +38,7 @@ pub(crate) fn chat(
     subfolder: Option<String>,
     read_only: bool,
     show_thinking: bool,
+    mode: Option<imperium_protocol::methods::SessionMode>,
 ) -> anyhow::Result<()> {
     crate::chat::run(
         env,
@@ -48,6 +49,7 @@ pub(crate) fn chat(
         subfolder,
         read_only,
         show_thinking,
+        mode,
     )
 }
 

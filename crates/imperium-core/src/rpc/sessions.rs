@@ -91,6 +91,7 @@ impl Connection {
                             self.user_only_widening(false, "change a session's permission mode")
                         }
                         "set_harness" => self.user_only("change a session's harness"),
+                        "set_mode" => self.user_only("change a session's mode"),
                         // Archiving stops the session and takes it off the list: the user's own
                         // call, except for a session this connection created (a harness ending
                         // the work it started).
@@ -839,10 +840,13 @@ impl Connection {
         // answer in it is the user's own, so anyone may start one. A session in an environment
         // whose own permissions allow more (path grants, allow rules) is the user's own call: an
         // agent's command starting one would run under rules wider than its own. The request
-        // itself names no mode or profile (unknown fields are ignored).
+        // itself names no permission mode or profile (unknown fields are ignored).
         // A harness other than the native loop is the user's own choice (RatioHost D8): an
         // agent's command, a mod's page, a paired phone or the MCP bridge cannot pick the loop
-        // a session runs.
+        // a session runs. Its mode is the same choice, so it has the rule `set_mode` has.
+        if params.mode.is_some() {
+            self.user_only("select a session's mode")?;
+        }
         if params
             .harness
             .as_deref()
@@ -907,6 +911,7 @@ impl Connection {
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),
             harness: params.harness.clone(),
+            mode: params.mode,
             ..SessionOptions::default()
         };
         // The store judges a bare folder again as it saves its environment, so a link swapped
@@ -1157,6 +1162,24 @@ impl Connection {
                         .await
                         .map_err(|(code, message)| ErrorObject::new(code, message))?;
                     return Ok(SessionControlResult {
+                        mode: Some(harness.mode()),
+                        previous_mode: Some(previous.mode()),
+                        harness: Some(harness),
+                        previous_harness: Some(previous),
+                        ..SessionControlResult::default()
+                    });
+                }
+                "set_mode" => {
+                    let mode = params.mode.ok_or_else(|| {
+                        ErrorObject::new(codes::INVALID_PARAMS, "set_mode needs mode")
+                    })?;
+                    let (harness, previous, _notices) = state
+                        .set_mode(&session, mode)
+                        .await
+                        .map_err(|(code, message)| ErrorObject::new(code, message))?;
+                    return Ok(SessionControlResult {
+                        mode: Some(harness.mode()),
+                        previous_mode: Some(previous.mode()),
                         harness: Some(harness),
                         previous_harness: Some(previous),
                         ..SessionControlResult::default()

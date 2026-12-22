@@ -163,6 +163,8 @@ pub(crate) struct Prepared {
     pub preview: bool,
     /// The Ratio harness the root agent runs (`--harness`), resolved when the session is made.
     pub harness: Option<String>,
+    /// `--mode`: the run's mode, when it named one; unset, the environment's default decides.
+    pub mode: Option<imperium_protocol::methods::SessionMode>,
     /// `--print-prompt --harness`: the harness whose entry the preview shows.
     pub preview_harness: Option<String>,
     /// `--model-alias`: each name to the run's own model (`None`) or another model id at its
@@ -323,6 +325,13 @@ impl Prepared {
             cost_usd: options.cost_ceiling_usd,
             tokens: options.token_ceiling,
         });
+        if options.mode == Some(imperium_protocol::methods::SessionMode::Chat)
+            && options.harness.is_some()
+        {
+            return Err(
+                "--mode chat runs the native loop: drop --harness, or use --mode code".into(),
+            );
+        }
         let aliases = aliases(options)?;
         let tape = match &options.ratio_tape {
             None => None,
@@ -410,6 +419,7 @@ impl Prepared {
             } else {
                 options.harness.clone()
             },
+            mode: options.mode,
             preview_harness: if preview {
                 options.harness.clone()
             } else {

@@ -3,6 +3,7 @@ import type { BranchOrigin } from "./BranchOrigin";
 import type { HarnessInfo } from "./HarnessInfo";
 import type { ResumePolicy } from "./ResumePolicy";
 import type { SessionHold } from "./SessionHold";
+import type { SessionMode } from "./SessionMode";
 import type { SessionStatus } from "./SessionStatus";
 import type { SessionWorktree } from "./SessionWorktree";
 import type { StartedBy } from "./StartedBy";
@@ -134,4 +135,9 @@ reaches_further: boolean,
  * What the root agent runs: `{ name: "native" }` or the pinned package. Absent from
  * daemons before 0.103.
  */
-harness?: HarnessInfo, };
+harness?: HarnessInfo, 
+/**
+ * The session's mode: `chat` (the native loop) or `code` (a Ratio harness). Absent from
+ * daemons before 0.120; a client then derives it from `harness`.
+ */
+mode?: SessionMode, };

@@ -904,6 +904,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             sandbox: EvalSandboxMode::Auto,
             sandbox_options: Default::default(),
             harness: None,
+            mode: None,
             model_aliases: Vec::new(),
             ratio_tape: None,
             plugin_dirs: Vec::new(),
@@ -2090,16 +2091,21 @@ async fn none_makes_no_sandbox_and_still_refuses_commands() {
 /// A daemon that answers the handshake as protocol 0.76 (before the sandbox) and records every
 /// other method it is asked, answering each with an error.
 async fn old_daemon() -> (DaemonEndpoint, Arc<Mutex<Vec<String>>>) {
+    old_daemon_at(76).await
+}
+
+/// As [`old_daemon`], speaking protocol 0.`minor`.
+async fn old_daemon_at(minor: u32) -> (DaemonEndpoint, Arc<Mutex<Vec<String>>>) {
     use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 
-    async fn answer(mut socket: WebSocket, asked: Arc<Mutex<Vec<String>>>) {
+    async fn answer(mut socket: WebSocket, asked: Arc<Mutex<Vec<String>>>, minor: u32) {
         while let Some(Ok(Message::Text(text))) = socket.recv().await {
             let request: Value = serde_json::from_str(text.as_str()).unwrap();
             let method = request["method"].as_str().unwrap_or_default().to_string();
             let reply = if method == "system.handshake" {
                 json!({"jsonrpc": "2.0", "id": request["id"], "result": {
                     "daemon": {"name": "imperium-core", "version": "old"},
-                    "protocol": {"major": 0, "minor": 76},
+                    "protocol": {"major": 0, "minor": minor},
                     "server": false,
                 }})
             } else {
@@ -2123,7 +2129,7 @@ async fn old_daemon() -> (DaemonEndpoint, Arc<Mutex<Vec<String>>>) {
         "/rpc",
         axum::routing::get(move |upgrade: WebSocketUpgrade| {
             let recorded = Arc::clone(&recorded);
-            async move { upgrade.on_upgrade(move |socket| answer(socket, recorded)) }
+            async move { upgrade.on_upgrade(move |socket| answer(socket, recorded, minor)) }
         }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2132,10 +2138,7 @@ async fn old_daemon() -> (DaemonEndpoint, Arc<Mutex<Vec<String>>>) {
         token: "token".into(),
         pid: std::process::id(),
         socket: None,
-        protocol: imperium_protocol::ProtocolVersion {
-            major: 0,
-            minor: 76,
-        },
+        protocol: imperium_protocol::ProtocolVersion { major: 0, minor },
     };
     tokio::spawn(async move { axum::serve(listener, app).await });
     (endpoint, asked)
@@ -2170,6 +2173,33 @@ async fn a_daemon_older_than_the_sandbox_is_refused_before_any_call() {
     assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
     assert!(seen.lock().unwrap().is_empty());
     assert!(!workspace.path().join("marker").exists());
+}
+
+/// A daemon that predates session modes would drop `--mode` unread and run the default loop.
+#[tokio::test]
+async fn a_daemon_older_than_session_modes_refuses_mode_before_any_call() {
+    let minor = imperium_protocol::methods::SESSION_MODE_PROTOCOL.minor - 1;
+    let (old, asked) = old_daemon_at(minor).await;
+    let mut client = Client::connect(&old, command_peer()).await.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = endpoint(command_script(&json!({"command": "echo x"}))).await;
+    let error = run(
+        &mut client,
+        args(&run_args(
+            "Say hello.",
+            workspace.path(),
+            &url,
+            &["--mode", "code"],
+        )),
+    )
+    .await
+    .expect_err("refused");
+    let error = error.to_string();
+    assert!(error.contains("would ignore --mode"), "{error}");
+    assert!(error.contains("restart or upgrade the daemon"), "{error}");
+    assert!(!error.contains("  "), "{error}");
+    assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

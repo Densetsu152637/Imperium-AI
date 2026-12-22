@@ -173,6 +173,11 @@ impl DaemonState {
             // starter count too, so the client unarchives it on the user's own connection
             // whenever the daemon might ask for that.
             harness: None,
+            // What the session's record says it ran: a Ratio harness is code, else chat.
+            mode: Some(match meta["harness"]["name"].as_str() {
+                Some(name) if name != "native" => imperium_protocol::methods::SessionMode::Code,
+                _ => imperium_protocol::methods::SessionMode::Chat,
+            }),
             reaches_further: self.session_reaches_further(id)
                 || meta["started_by"].is_object()
                 || meta["environment_id"]
