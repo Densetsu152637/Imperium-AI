@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 type Prompts = Arc<Mutex<Vec<String>>>;
 
-/// Root: `delegate` spawns a subagent and awaits it. Every system prompt is recorded.
+/// Root: `delegate`, after the pack's manifest if there is one, spawns a subagent and awaits it. Every system prompt is recorded.
 async fn serve(prompts: Prompts) -> String {
     let app = Router::new().route(
         "/v1/chat/completions",
@@ -33,7 +33,7 @@ async fn serve(prompts: Prompts) -> String {
                     json!({"tool_calls": [{"index": 0, "id": id,
                         "function": {"name": name, "arguments": arguments.to_string()}}]})
                 };
-                let delta = if !subagent && said == "delegate" {
+                let delta = if !subagent && said.ends_with("delegate") {
                     tool("spawn", "spawn_agent", json!({"brief": "look around"}))
                 } else if !subagent && said.starts_with("started ") {
                     tool("await", "await_tasks", json!({}))
@@ -105,12 +105,11 @@ fn root_and_subagent(prompts: &[String]) -> [&String; 2] {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_root_and_its_subagents_are_told_about_the_bundled_tools() {
-    let scripts = std::path::absolute(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../policy/imperium-doctrine/scripts"),
-    )
-    .unwrap();
-    let quoted = format!("\"{}\"", scripts.display());
+    // The pack beside the program, where a build of the app put one, or the source tree's.
+    let folder = std::path::Path::new("policy")
+        .join("imperium-doctrine")
+        .join("scripts");
+    let quoted = format!("{}\"", folder.display());
     let prompts = prompts_of_a_turn("default_pack = true").await;
     for prompt in root_and_subagent(&prompts) {
         // Whichever it is depends on whether this machine has Node.

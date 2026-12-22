@@ -77,8 +77,28 @@ const LOADERS: [&str; 2] = ["tool_search", "call_tool"];
 const FLIP: &str = "mcp__srv__flip";
 const SEND: &str = "mcp__srv__send";
 
-fn own_tools() -> impl Iterator<Item = &'static str> {
-    READS.into_iter().chain(CHANGES)
+/// Of the agent's own tools, those offered only where a person reads the turns. A session that can
+/// start sessions counts as one nobody reads, so none offers these and `start_session`.
+const ATTENDED: [&str; 2] = ["update_state", "request_clarification"];
+
+/// The native loop and a Ratio program, each in a session that can start sessions and in one that
+/// cannot (`Case::ratio`, `Case::launches`).
+const RUNS: [(Option<Option<&str>>, bool); 4] = [
+    (None, true),
+    (None, false),
+    (Some(None), true),
+    (Some(None), false),
+];
+
+/// The agent's own tools in a session that can start sessions (`launches`), or in one that cannot.
+fn own_tools(launches: bool) -> impl Iterator<Item = &'static str> {
+    READS
+        .into_iter()
+        .chain(CHANGES)
+        .filter(move |tool| match *tool {
+            "start_session" => launches,
+            tool => !(launches && ATTENDED.contains(&tool)),
+        })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -228,11 +248,14 @@ struct Case {
     loading: bool,
     memory: WritePolicy,
     answer: PermissionDecision,
+    /// Whether the session can start sessions.
+    launches: bool,
 }
 
 impl Case {
     fn new(mode: PermissionMode, calls: Vec<(&'static str, Value)>) -> Case {
         Case {
+            launches: true,
             mode,
             rules: Vec::new(),
             change: no_change(),
@@ -484,7 +507,9 @@ async fn run_with(case: Case, program: Option<Program>) -> Seen {
             ))),
             enforce: imperium_config::Enforce::Warn,
             pre_approved: Vec::new(),
-            launcher: Some(Arc::new(Launcher)),
+            launcher: case
+                .launches
+                .then(|| Arc::new(Launcher) as Arc<dyn SessionLauncher>),
             resume: false,
             resume_policy: imperium_engine::default_resume_policy(),
             instructions: None,
@@ -576,9 +601,9 @@ fn arguments() -> Value {
 }
 
 /// A call of each of the agent's own tools, after the server's change.
-fn flip_then_each() -> Vec<(&'static str, Value)> {
+fn flip_then_each(launches: bool) -> Vec<(&'static str, Value)> {
     std::iter::once((FLIP, json!({"to": "x"})))
-        .chain(own_tools().map(|tool| (tool, arguments())))
+        .chain(own_tools(launches).map(|tool| (tool, arguments())))
         .collect()
 }
 
@@ -587,18 +612,22 @@ fn flip_then_each() -> Vec<(&'static str, Value)> {
 /// its calls.
 #[tokio::test]
 async fn every_tool_of_the_agents_own_is_listed_here() {
-    let seen = run(Case::new(PermissionMode::Default, Vec::new())).await;
-    let mut own = seen.offered;
-    for spec in imperium_tools::specs() {
-        own.remove(&spec.name);
-    }
-    own.remove(FLIP);
-    own.remove(SEND);
-    let expected: BTreeSet<String> = own_tools().map(str::to_owned).collect();
-    assert_eq!(own, expected);
+    for launches in [true, false] {
+        let mut case = Case::new(PermissionMode::Default, Vec::new());
+        case.launches = launches;
+        let seen = run(case).await;
+        let mut own = seen.offered;
+        for spec in imperium_tools::specs() {
+            own.remove(&spec.name);
+        }
+        own.remove(FLIP);
+        own.remove(SEND);
+        let expected: BTreeSet<String> = own_tools(launches).map(str::to_owned).collect();
+        assert_eq!(own, expected);
 
-    // Also one behind a setting this session does not turn on: every spec the engine defines.
-    let listed: BTreeSet<&str> = own_tools().chain(LOADERS).collect();
+        // Also one behind a setting this session does not turn on: every spec the engine defines.
+    }
+    let listed: BTreeSet<&str> = READS.into_iter().chain(CHANGES).chain(LOADERS).collect();
     let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agent")];
     let mut defined = 0;
     while let Some(folder) = folders.pop() {
@@ -635,14 +664,15 @@ async fn every_tool_of_the_agents_own_is_listed_here() {
 /// model on the native loop and for a Ratio program.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_added_during_a_turn_refuses_the_next_call() {
-    for ratio in [None, Some(None)] {
-        let mut case = Case::new(PermissionMode::Full, flip_then_each());
-        case.change = to_rules(RuleAction::Deny, own_tools().collect());
+    for (ratio, launches) in RUNS {
+        let mut case = Case::new(PermissionMode::Full, flip_then_each(launches));
+        case.launches = launches;
+        case.change = to_rules(RuleAction::Deny, own_tools(launches).collect());
         case.ratio = ratio;
         let seen = run(case).await;
         assert!(seen.asked.is_empty(), "{ratio:?}: {seen:?}");
         assert_eq!(seen.started, [FLIP], "{ratio:?}");
-        for tool in own_tools() {
+        for tool in own_tools(launches) {
             let (_, ok, output) = seen.of(tool);
             assert!(!ok, "{ratio:?}: {tool} ran");
             assert!(
@@ -666,13 +696,14 @@ async fn an_ask_rule_asks_before_each_call_in_every_mode() {
         PermissionMode::Full,
         PermissionMode::Plan,
     ] {
-        for ratio in [None, Some(None)] {
-            let mut case = Case::new(mode, flip_then_each());
-            case.change = to_rules(RuleAction::Ask, own_tools().collect());
+        for (ratio, launches) in RUNS {
+            let mut case = Case::new(mode, flip_then_each(launches));
+            case.launches = launches;
+            case.change = to_rules(RuleAction::Ask, own_tools(launches).collect());
             case.ratio = ratio;
             let seen = run(case).await;
             assert_eq!(seen.started, [FLIP], "{mode:?}, {ratio:?}");
-            for tool in own_tools() {
+            for tool in own_tools(launches) {
                 let what = format!("{mode:?}, {ratio:?}, {tool}");
                 let questions = seen.questions(tool);
                 let (_, ok, output) = seen.of(tool);
