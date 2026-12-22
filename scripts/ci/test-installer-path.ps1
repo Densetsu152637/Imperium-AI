@@ -110,3 +110,6 @@ finally {
     Write-UserPath $original
 }
 Write-Output 'installer PATH test passed'
+
+# The last native command (an unknown key) exits 1, and a CI pwsh step ends with that status.
+exit 0
