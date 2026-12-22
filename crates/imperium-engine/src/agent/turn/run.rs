@@ -24,6 +24,8 @@ pub(super) struct TurnRun {
     pub(super) total: Usage,
     /// The latest reply text the model gave.
     pub(super) reply: String,
+    /// Whether an empty answer was asked for again already: it is done once per turn.
+    pub(super) asked_again: bool,
     pub(super) guard: crate::loop_guard::LoopGuard,
 }
 
@@ -325,6 +327,7 @@ impl Agent {
             tool_texts,
             total: Usage::default(),
             reply: String::new(),
+            asked_again: false,
             guard,
         }
     }
@@ -336,9 +339,21 @@ impl Agent {
         let (called, result) = self.call_model(run, step).await?;
         let completion = self.completed_or_failed(result, &mut run.total)?;
         let offered: Vec<String> = run.tools.iter().map(|tool| tool.name.clone()).collect();
+        // An answer with neither text nor a tool call is asked for once more, and left out of
+        // the conversation so that the same request is sent. One cut at its length limit has
+        // its own resend.
+        let unanswered = completion.text.trim().is_empty() && completion.tool_calls.is_empty();
+        let ask_again = unanswered
+            && !run.asked_again
+            && completion.finish_reason.as_deref() != Some("length")
+            && (self.shared.max_steps == 0 || step < self.shared.max_steps);
         let Recorded { calls, text } = self
-            .record_completion(run, &called, completion, &offered)
+            .record_completion(run, &called, completion, &offered, !ask_again)
             .await;
+        if ask_again {
+            run.asked_again = true;
+            return ControlFlow::Continue(());
+        }
         if self.single_call && run.reply.trim().is_empty() {
             return ControlFlow::Break(self.fail_turn(
                 "the model returned no reply to a single-call task".to_string(),
@@ -349,6 +364,11 @@ impl Agent {
         // task makes exactly one call, so it does not).
         if !self.single_call && calls.is_empty() && self.inbox.has_steering() {
             return ControlFlow::Continue(());
+        }
+        if unanswered {
+            self.emit(SessionEvent::Notice {
+                message: crate::turn_message::NO_ANSWER_NOTICE.to_string(),
+            });
         }
         if calls.is_empty() || self.single_call {
             return ControlFlow::Break(self.finish_turn(run, step).await);
@@ -423,6 +443,7 @@ impl Agent {
         called: &Called,
         mut completion: Completion,
         offered: &[String],
+        keep: bool,
     ) -> Recorded {
         // The model's names for a variant's renamed tools become the engine's again before
         // anything is stored.
@@ -461,10 +482,12 @@ impl Agent {
             completion.tool_calls.clone()
         };
         let text = completion.text.clone();
-        self.messages.push(ChatMessage::Assistant {
-            content: Some(completion.text).filter(|text| !text.is_empty()),
-            tool_calls,
-        });
+        if keep {
+            self.messages.push(ChatMessage::Assistant {
+                content: Some(completion.text).filter(|text| !text.is_empty()),
+                tool_calls,
+            });
+        }
         if self.model.local && completion.usage.is_some() {
             self.last_call = Some((
                 usage.prompt_tokens + usage.completion_tokens,
