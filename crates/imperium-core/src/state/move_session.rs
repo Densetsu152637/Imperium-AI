@@ -288,7 +288,10 @@ impl DaemonState {
             None => placement.environment_id.is_some() && current.is_none(),
         };
         if already {
-            return Err(format!("it is already in {}", project_name(target.as_ref())));
+            return Err(format!(
+                "it is already in {}",
+                project_name(target.as_ref())
+            ));
         }
         let plan = self.plan_move(&session, &placement, target)?;
         let widens = {
@@ -525,7 +528,10 @@ impl DaemonState {
                 session.notify(SessionEvent::Notice {
                     message: format!("The move failed, and this session is still in {from}."),
                 });
-                return Err(format!("it could not be started in {}: {error}", plan.name()));
+                return Err(format!(
+                    "it could not be started in {}: {error}",
+                    plan.name()
+                ));
             }
         };
         // The old session ends here; its clients follow the new one.
