@@ -1,11 +1,12 @@
 // The review pane's wording and counting (src/review/review.ts). Run with `pnpm test`.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { ReviewFile, SessionCheckpoint } from "@imperium/protocol";
 
-import { checkpointLabel, filesIn, lineCounts, lineKind, repoName } from "../src/review/review.ts";
+import { checkpointLabel, filesIn, lineCounts, lineKind, repoName, reviewBlocked } from "../src/review/review.ts";
 
 const turn: SessionCheckpoint = {
   number: 1,
@@ -46,4 +47,78 @@ test("repositories are named by their folder", () => {
   assert.equal(repoName("/home/me/app/"), "app");
   assert.deepEqual(filesIn([file], "C:\\work\\app"), [file]);
   assert.deepEqual(filesIn([file], "/other"), []);
+});
+
+test("the pane says in words why its actions cannot run, the session's turn first", () => {
+  assert.equal(reviewBlocked(false, false), null);
+  assert.equal(reviewBlocked(false, true), "Working…");
+  assert.match(reviewBlocked(true, false) ?? "", /^The session is working/);
+  assert.equal(reviewBlocked(true, true), reviewBlocked(true, false));
+});
+
+const source = (path: string) => readFileSync(new URL(`../src/panels/${path}`, import.meta.url), "utf8");
+
+test("a file's row keeps its Accept and Reject beside the control that folds it, not inside it", () => {
+  const files = source("review/ReviewFiles.tsx");
+  // A <summary> is a control: buttons inside it are axe's nested-interactive (J9's old known violation).
+  assert.doesNotMatch(files, /<summary\b|<details\b/);
+  const fold = files.slice(files.indexOf('className="review-fold"'));
+  const tools = fold.indexOf("<HunkTools");
+  assert.ok(tools > fold.indexOf("</button>"), "the file's tools come after the fold button closes");
+  assert.match(files, /aria-expanded=\{open\} aria-controls=\{bodyId\}/);
+});
+
+test("the review pane has no disabled control without its reason in words", () => {
+  // No checkpoints: the words, not a disabled select.
+  assert.doesNotMatch(source("ReviewPanel.tsx"), /disabled=\{checkpoints\.length === 0\}/);
+  assert.match(source("ReviewPanel.tsx"), /\{blocked\}/);
+  const commit = source("review/ReviewCommit.tsx");
+  assert.equal(commit.match(/disabled=\{blocked !== null\} aria-describedby=\{blocked \? reasonId : undefined\}/g)?.length, 2);
+  assert.match(commit, /id=\{reasonId\}/);
+});
+
+test("the reason lines keep their place, so a press does not move the rows or buttons around them", () => {
+  // Drawn only while blocked, the line above the files moved every row down and back on each Accept
+  // or Reject (`working` is set for the length of the call). It is always drawn and holds two
+  // lines: the session's own reason wraps to two in a side column, and one line's height let the
+  // rows jump by a line when a turn started and ended.
+  const pane = source("ReviewPanel.tsx");
+  assert.doesNotMatch(pane, /blocked && \(\s*<p/);
+  assert.match(pane, /\{files\.length > 0 && \(\s*<p className="muted review-reason" role="status">\s*\{blocked\}/);
+  assert.doesNotMatch(source("review/ReviewCommit.tsx"), /\{blocked && \(/);
+  assert.doesNotMatch(source("PullRequestCard.tsx"), /\{\(busy \|\| !client\) && \(/);
+  const css = (path: string) => readFileSync(new URL(`../src/styles/${path}`, import.meta.url), "utf8");
+  assert.match(css("panels/review.css"), /\.review-reason \{\s*min-height: calc\(2em \* var\(--lh-ui\)\);/);
+  assert.match(css("pull-request.css"), /\.pr-reason \{\s*min-height: calc\(1em \* var\(--lh-ui\)\);/);
+});
+
+test("a control that is working stays in the page, so keyboard focus keeps its place", () => {
+  // Resources' Unload was swapped for the words "Unloading…": the pressed button left the page and
+  // focus fell to the document. It stays (aria-disabled, presses ignored), and the words are the
+  // row's state, not text beside the button: text there widened the column and moved the button.
+  const resources = source("ResourcesPanel.tsx");
+  assert.doesNotMatch(resources, /unloading === model\.model \? \(\s*<span className="muted"/);
+  assert.match(resources, /aria-disabled=\{unloading === model\.model\}/);
+  assert.match(resources, /onClick=\{\(\) => unloading !== model\.model && unload\(model\.model\)\}/);
+  assert.match(resources, /unloading === model\.model \? \(\s*<span role="status">\s*<Badge tone="accent">Unloading…<\/Badge>/);
+  assert.doesNotMatch(resources, /unload-action/);
+  // Worktrees' Refresh: the same, and its words are text beside it, not a tooltip on a disabled button.
+  const worktrees = source("WorktreesPanel.tsx");
+  assert.doesNotMatch(worktrees, /tooltip=\{loading \?/);
+  assert.match(worktrees, /label="Refresh" aria-disabled=\{loading\} onClick=\{\(\) => !loading && load\(\)\}/);
+  assert.match(worktrees, /loading && \(\s*<span className="muted" role="status">\s*Refreshing…/);
+});
+
+test("a file's Accept and Reject are drawn at rest, by a rule that outweighs the one that hides row tools", () => {
+  // `.review-file-head button.row-tool { opacity: 1 }` weighed the same as the primitive's
+  // `button.icon-only.row-tool { opacity: 0 }`, which loads later and won: the two were invisible.
+  const css = (path: string) => readFileSync(new URL(`../src/styles/${path}`, import.meta.url), "utf8");
+  const icons = css("primitives/icons.css");
+  const hides = icons.indexOf("button.icon-only.row-tool {");
+  const shows = icons.indexOf("button.icon-only.row-tool.row-tool-shown {");
+  assert.ok(hides >= 0 && shows > hides, "the modifier comes after the rule it overrides");
+  assert.match(icons.slice(shows), /^button\.icon-only\.row-tool\.row-tool-shown \{\s*opacity: 1;/);
+  const files = source("review/ReviewFiles.tsx");
+  assert.match(files, /<HunkTools shown disabled=\{disabled\} what="this file"/);
+  assert.match(files, /<HunkTools disabled=\{disabled\} what="this change"/);
 });

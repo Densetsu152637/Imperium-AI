@@ -109,3 +109,16 @@ export function actionsFor(row: WorktreeInfo): RowActions {
     : { enabled: true, risky: holdsWork(row) };
   return { open: true, sync, merge, remove };
 }
+
+/**
+ * Why a row's actions cannot run, one line per action that is off, each led by the action's name.
+ * The row shows these as text, so a reason is never only in a tooltip.
+ */
+export function blockedLines(actions: RowActions): string[] {
+  const named = [
+    ["Sync", actions.sync],
+    ["Merge", actions.merge],
+    ["Remove", actions.remove],
+  ] as const;
+  return named.flatMap(([name, action]) => (action.enabled ? [] : [`${name}: ${action.reason ?? "Not available."}`]));
+}

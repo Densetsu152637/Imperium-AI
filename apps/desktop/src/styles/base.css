@@ -124,6 +124,14 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
+/* The window's focus home (the session pane) takes focus from script when a dialog closes and what
+   opened it is gone (@imperium/ui focusHome.ts). It shows the same ring, inside its edge: its
+   column clips what is drawn outside. */
+[data-focus-home]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
 /* Inside an input the ring sits on its edge, which also takes the focus colour. */
 input:focus-visible,
 select:focus-visible,

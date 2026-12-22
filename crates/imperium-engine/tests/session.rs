@@ -1362,3 +1362,54 @@ async fn a_foreground_command_gets_no_notice() {
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| notices(request).is_empty()));
 }
+
+/// A daemon that stops while a request waits, then a new request in the rebuilt session: the ids
+/// differ, and an answer to the old one runs nothing.
+#[tokio::test]
+async fn a_request_after_a_restart_is_not_answered_by_an_old_card() {
+    let write = tool_call_body("write_file", r#"{"path":"out.txt","content":"x"}"#);
+    let endpoint = scripted_endpoint(vec![write.clone(), write, text_body("Done.")]).await;
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let asked = |mut events: broadcast::Receiver<AgentEvent>| async move {
+        loop {
+            if let SessionEvent::PermissionRequested { request_id, .. } = next(&mut events).await {
+                return (request_id, events);
+            }
+        }
+    };
+    let first = start(endpoint.clone(), before.path());
+    let events = first.subscribe();
+    first.send("write it".into()).unwrap();
+    let (old, _) = asked(events).await;
+
+    // The journal as a daemon killed now leaves it.
+    let mut settings = config(
+        endpoint,
+        after.path(),
+        Workspace::new(after.path()).unwrap(),
+    );
+    settings.resume = true;
+    std::fs::create_dir_all(settings.journal_path.parent().unwrap()).unwrap();
+    std::fs::copy(
+        before.path().join(".journal/test.jsonl"),
+        &settings.journal_path,
+    )
+    .unwrap();
+    let rebuilt = Session::spawn(settings).unwrap();
+    let events = rebuilt.subscribe();
+    rebuilt.send("write it again".into()).unwrap();
+    let (new, mut events) = asked(events).await;
+    assert!(new > old, "{new} after {old}");
+    assert!(rebuilt.asked_before_start(old) && !rebuilt.asked_before_start(new));
+
+    // Answers are taken in order: the old one would have run the call before the denial.
+    rebuilt.respond(old, PermissionDecision::Allow).unwrap();
+    rebuilt.respond(new, PermissionDecision::Deny).unwrap();
+    loop {
+        if let SessionEvent::ToolFinished { ok, .. } = next(&mut events).await {
+            assert!(!ok, "the call was denied");
+            break;
+        }
+    }
+    assert!(!after.path().join("out.txt").exists());
+}

@@ -249,12 +249,19 @@ fn exclude_globs_leave_out_build_output() {
         ("target/debug/big", "xxxx"),
         ("web/node_modules/x/index.js", "1"),
         ("a.pyc", "c"),
+        ("web/my-cache/x", "1"),
         ("keep.txt", "k"),
     ]);
     let prepared = world.prepare(
         &ws,
         CopyOptions {
-            exclude: vec!["target/".into(), "node_modules".into(), "*.pyc".into()],
+            exclude: vec![
+                "target/".into(),
+                "node_modules".into(),
+                "*.pyc".into(),
+                // As in a deny rule, a name after `**/` also covers names that end with it.
+                "**/cache".into(),
+            ],
             ..CopyOptions::default()
         },
     );
@@ -264,7 +271,8 @@ fn exclude_globs_leave_out_build_output() {
     assert!(!copy.join("target").exists());
     assert!(!copy.join("web/node_modules").exists());
     assert!(!copy.join("a.pyc").exists());
-    assert_eq!(prepared.copy.excluded.len(), 3);
+    assert!(!copy.join("web/my-cache").exists());
+    assert_eq!(prepared.copy.excluded.len(), 4);
     assert!(
         prepared
             .copy

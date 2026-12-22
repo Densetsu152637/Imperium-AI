@@ -1,11 +1,12 @@
 /* ---- Panel editor (the layout toggle beside Settings): quiet handles, drop lines, Done. ---- */
+/* The bar's accent wash lies on an opaque ground: its words never sit on the backdrop (glass.css). */
 .layout-editor-bar {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-4);
   font-size: var(--fs-sm);
-  background: var(--accent-soft);
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--surface);
   border-bottom: 1px solid var(--border);
   animation: fade-in var(--dur-fast) var(--ease-standard);
 }
@@ -174,14 +175,20 @@
   height: auto;
 }
 
+/* The Windows strip is a sheet like the editor's bar above it: the panes' gutter from the window's
+   edge, a pane's corners and edge, and an opaque fill, so its words never sit on the backdrop
+   (glass.css). The gutter under it is the columns' own (columns.css). */
 .layout-window-strip {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-2);
+  margin: var(--pane-gap) var(--pane-gap) 0;
   padding: var(--sp-2) var(--sp-4);
   font-size: var(--fs-sm);
-  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-lg);
 }
 
 .layout-window-zone {

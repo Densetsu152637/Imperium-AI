@@ -31,6 +31,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use imperium_api::glob::{exact, wide};
 use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 
 use crate::migrate::{Scope, convert_rules};
@@ -1683,8 +1684,8 @@ pub fn safety_floor(kind: CallKind, target: &Target) -> bool {
                 || project_extension_file(absolute)
                 || in_protected_dir(absolute)
                 || FLOOR_PATHS.iter().any(|pattern| {
-                    path_matches(pattern, absolute, None)
-                        || (fold && path_matches(pattern, &absolute.to_lowercase(), None))
+                    path_matches(pattern, absolute, None, true)
+                        || (fold && path_matches(pattern, &absolute.to_lowercase(), None, true))
                 })
         }
         _ => false,
@@ -1745,7 +1746,7 @@ fn patternless(rule: &PermissionRule) -> bool {
 
 fn tool_matches(rule: &PermissionRule, tool: &str) -> bool {
     let wanted = rule.tool.trim();
-    wanted == "*" || glob(wanted, tool, false)
+    wanted == "*" || action_glob(rule.action)(wanted, tool, false)
 }
 
 fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
@@ -1759,7 +1760,7 @@ fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
         Target::Path { absolute, relative } => {
             aliases::rule_path_matches(rule, absolute, relative.as_deref())
         }
-        Target::Command(line) => prefix_matches(&rule.pattern, &command_words(line)),
+        Target::Command(line) => prefix_matches(rule, &command_words(line)),
         Target::Other => false,
     }
 }
@@ -1795,7 +1796,7 @@ fn evaluate_command(
             if risky && rule.action == RuleAction::Allow {
                 return false;
             }
-            prefix_matches(&rule.pattern, &words)
+            prefix_matches(rule, &words)
         }));
     }
     if decisions.contains(&Some(RuleAction::Deny)) {
@@ -1910,10 +1911,11 @@ fn program_name(word: &str) -> String {
     }
 }
 
-/// Whether `pattern`'s words start `words`. A pattern word may use `*` and `?`; a final `*`
-/// word matches the rest of the line, including nothing.
-fn prefix_matches(pattern: &str, words: &[String]) -> bool {
-    let wanted = command_words(pattern);
+/// Whether the words of `rule`'s pattern start `words`. A pattern word may use `*` and `?`; a
+/// final `*` word matches the rest of the line, including nothing. A deny or ask rule's words
+/// match widely, an allow rule's exactly.
+fn prefix_matches(rule: &PermissionRule, words: &[String]) -> bool {
+    let wanted = command_words(&rule.pattern);
     let wanted = match wanted.split_last() {
         Some((last, rest)) if last == "*" => rest,
         _ => wanted.as_slice(),
@@ -1921,10 +1923,11 @@ fn prefix_matches(pattern: &str, words: &[String]) -> bool {
     if wanted.len() > words.len() {
         return false;
     }
+    let matches = action_glob(rule.action);
     wanted
         .iter()
         .zip(words)
-        .all(|(want, word)| glob(want, word, false))
+        .all(|(want, word)| matches(want, word, false))
 }
 
 /// The home folder, for `~` in grants and patterns: `HOME`, else `USERPROFILE`, as text; a value
@@ -1960,17 +1963,17 @@ fn is_absolute_pattern(pattern: &str) -> bool {
 /// at any depth (`.env`, `*.pem`); an absolute pattern (or one starting with `~`) matches the
 /// absolute path; any other pattern matches the path relative to the working directory. `*` and
 /// `?` stay within one path segment, `**` crosses segments, and `dir/**` also matches `dir`.
-/// Matching ignores case on Windows. The pattern is compared as written; a rule's pattern goes
-/// through [`aliases::rule_path_matches`], which also compares its resolved spelling.
-fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
+/// `blocks` says whether the pattern blocks (matches widely) or permits (matches exactly), see
+/// [`rule_glob`]. The pattern is compared as written; a rule's pattern goes through
+/// [`aliases::rule_path_matches`], which also compares its resolved spelling.
+fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>, blocks: bool) -> bool {
     let pattern = expand_home(pattern).replace('\\', "/");
     let pattern = pattern.trim().trim_start_matches("./");
-    let fold = cfg!(windows);
     let try_match = |text: &str| {
-        glob(pattern, text, fold)
+        rule_glob(pattern, text, blocks)
             || pattern
                 .strip_suffix("/**")
-                .is_some_and(|dir| glob(dir, text, fold))
+                .is_some_and(|dir| rule_glob(dir, text, blocks))
     };
     if !pattern.contains('/') {
         let name = absolute.rsplit('/').next().unwrap_or(absolute);
@@ -1982,50 +1985,25 @@ fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
     relative.is_some_and(try_match)
 }
 
-/// Glob matching: `**` matches anything, `*` anything but `/`, `?` one character but `/`.
-pub fn glob(pattern: &str, text: &str, fold: bool) -> bool {
-    let normalize = |s: &str| -> Vec<char> {
-        if fold {
-            s.chars().flat_map(char::to_lowercase).collect()
-        } else {
-            s.chars().collect()
-        }
-    };
-    let pattern = normalize(pattern);
-    let text = normalize(text);
-    // matches[i][j]: pattern[i..] matches text[j..].
-    let (p, t) = (pattern.len(), text.len());
-    let mut matches = vec![vec![false; t + 1]; p + 1];
-    matches[p][t] = true;
-    for i in (0..p).rev() {
-        let double = pattern[i] == '*' && pattern.get(i + 1) == Some(&'*');
-        for j in (0..=t).rev() {
-            matches[i][j] = match pattern[i] {
-                '*' if double => {
-                    // `**` (and a following `/`, so `a/**/b` matches `a/b`) matches any run.
-                    let next = if pattern.get(i + 2) == Some(&'/') {
-                        i + 3
-                    } else {
-                        i + 2
-                    };
-                    matches[i + 2][j]
-                        || (next != i + 2 && matches[next][j])
-                        || (j < t && matches[i][j + 1])
-                }
-                '*' => {
-                    // The second star of a `**` is handled by the first.
-                    if i > 0 && pattern[i - 1] == '*' {
-                        matches[i + 1][j]
-                    } else {
-                        matches[i + 1][j] || (j < t && text[j] != '/' && matches[i][j + 1])
-                    }
-                }
-                '?' => j < t && text[j] != '/' && matches[i + 1][j + 1],
-                c => j < t && text[j] == c && matches[i + 1][j + 1],
-            };
-        }
+/// How the tool names and command words of a rule with `action` match: exactly in one that
+/// permits, widely in one that blocks. See [`imperium_api::glob`].
+pub(crate) fn action_glob(action: RuleAction) -> fn(&str, &str, bool) -> bool {
+    if action == RuleAction::Allow {
+        exact
+    } else {
+        wide
     }
-    matches[0][0]
+}
+
+/// One comparison of a path rule. A rule that blocks (deny, ask) matches widely and ignores case
+/// on Windows and macOS, whose disks usually do; one that permits (allow) matches exactly and
+/// ignores case on Windows only. See [`imperium_api::glob`].
+pub(crate) fn rule_glob(pattern: &str, text: &str, blocks: bool) -> bool {
+    if blocks {
+        wide(pattern, text, cfg!(any(windows, target_os = "macos")))
+    } else {
+        exact(pattern, text, cfg!(windows))
+    }
 }
 
 /// Most rules one approval may save (Claude Code's limit).
@@ -2318,7 +2296,7 @@ pub fn over_broad_command(pattern: &str) -> Option<String> {
     let matches = |name: &str| {
         names.iter().any(|first| {
             if first.contains(['*', '?']) {
-                glob(first, name, true)
+                exact(first, name, true)
             } else {
                 first == name
             }
@@ -2343,7 +2321,7 @@ pub fn over_broad_command(pattern: &str) -> Option<String> {
         let runs = match second.as_deref() {
             None => subcommands.first(),
             Some(second) => subcommands.iter().find(|sub| {
-                second == **sub || (second.contains(['*', '?']) && glob(second, sub, true))
+                second == **sub || (second.contains(['*', '?']) && exact(second, sub, true))
             }),
         };
         if let Some(sub) = runs {
@@ -2898,17 +2876,39 @@ mod tests {
 
     #[test]
     fn globs_keep_single_stars_within_a_segment() {
-        assert!(glob("*.rs", "main.rs", false));
-        assert!(!glob("*.rs", "src/main.rs", false));
-        assert!(glob("src/**", "src/a/b.rs", false));
-        assert!(glob("src/**/*.rs", "src/main.rs", false));
-        assert!(glob("src/**/*.rs", "src/a/b/main.rs", false));
-        assert!(!glob("src/**/*.rs", "lib/main.rs", false));
-        assert!(glob("a?c", "abc", false));
-        assert!(!glob("a?c", "a/c", false));
-        assert!(glob("mcp__github__*", "mcp__github__get_issue", false));
-        assert!(glob("SRC/*.RS", "src/a.rs", true));
-        assert!(!glob("SRC/*.RS", "src/a.rs", false));
+        assert!(exact("*.rs", "main.rs", false));
+        assert!(!exact("*.rs", "src/main.rs", false));
+        assert!(exact("src/**", "src/a/b.rs", false));
+        assert!(exact("src/**/*.rs", "src/main.rs", false));
+        assert!(exact("src/**/*.rs", "src/a/b/main.rs", false));
+        assert!(!exact("src/**/*.rs", "lib/main.rs", false));
+        assert!(exact("a?c", "abc", false));
+        assert!(!exact("a?c", "a/c", false));
+        assert!(exact("mcp__github__*", "mcp__github__get_issue", false));
+        assert!(exact("SRC/*.RS", "src/a.rs", true));
+        assert!(!exact("SRC/*.RS", "src/a.rs", false));
+    }
+
+    #[test]
+    fn the_shipped_secret_patterns_cover_the_same_files_at_any_depth() {
+        let floored = |absolute: String| {
+            let target = Target::Path {
+                absolute,
+                relative: None,
+            };
+            safety_floor(CallKind::Edit, &target)
+        };
+        for pattern in FLOOR_PATHS {
+            // Names only: matched against the file name, so `**/` has no part in them.
+            assert!(!pattern.contains('/') && !pattern.contains("**"));
+            let name = pattern.replace('*', "x");
+            for folder in ["", "/work", "/work/a/b", "C:/work/a"] {
+                assert!(floored(format!("{folder}/{name}")), "{folder}/{name}");
+            }
+        }
+        for name in ["prod.env", "my.npmrc", "my-secrets.enc", "old-id_rsa"] {
+            assert!(!floored(format!("/work/a/{name}")), "{name}");
+        }
     }
 
     #[test]

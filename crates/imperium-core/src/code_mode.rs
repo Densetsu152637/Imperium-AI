@@ -201,28 +201,45 @@ pub fn follow_move(paths: &Paths, workspaces_root: &Path, labelling: Labelling) 
 /// done; does nothing elsewhere.
 fn label_folders(paths: &Paths, workspaces_root: &Path, labelling: Labelling) {
     #[cfg(windows)]
-    {
-        let targets = label_targets(paths, workspaces_root);
-        // Taken before the thread starts (by the caller), so no worker starts while the folders
-        // are being labelled.
-        let pending = labelling;
-        let spawned = std::thread::Builder::new()
+    label_in_background(label_targets(paths, workspaces_root), labelling, |work| {
+        std::thread::Builder::new()
             .name("code-mode-labels".to_owned())
-            .spawn(move || {
-                match imperium_script::windows::labels::apply(&targets) {
-                    Ok(done) => {
-                        tracing::debug!(?done, "code mode: the daemon's folders are labelled")
-                    }
-                    Err(reason) => tracing::warn!(%reason, "code mode is unavailable"),
-                }
-                drop(pending);
-            });
-        if let Err(error) = spawned {
-            tracing::warn!(%error, "code mode: could not start labelling the daemon's folders");
-        }
-    }
+            .spawn(work)
+            .map(drop)
+    });
     #[cfg(not(windows))]
     let _ = (paths, workspaces_root, labelling);
+}
+
+/// Labels `targets` on the thread `start` makes, holding `labelling` until done. When `start`
+/// fails, that is recorded as a labelling failure: code mode is unavailable until the daemon
+/// restarts, even if an earlier call labelled other folders.
+#[cfg(windows)]
+fn label_in_background(
+    targets: Vec<PathBuf>,
+    labelling: Labelling,
+    start: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    use imperium_script::windows::labels;
+
+    // A failed start drops `labelling` with the work, so this one is held until the failure is
+    // recorded: no worker starts in between.
+    let recording = Labelling::start();
+    // `labelling` was taken before the thread starts (by the caller), so no worker starts while
+    // the folders are being labelled.
+    let started = start(Box::new(move || {
+        match labels::apply(&targets) {
+            Ok(done) => tracing::debug!(?done, "code mode: the daemon's folders are labelled"),
+            Err(reason) => tracing::warn!(%reason, "code mode is unavailable"),
+        }
+        drop(labelling);
+    }));
+    if let Err(error) = started {
+        let reason = format!("could not start labelling the daemon's folders: {error}");
+        tracing::warn!(%reason, "code mode is unavailable");
+        labels::record_failure(reason);
+    }
+    drop(recording);
 }
 
 #[cfg(test)]
@@ -271,6 +288,25 @@ mod tests {
         assert!(!enabled());
         #[cfg(windows)]
         assert!(imperium_script::windows::labels::status().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn labelling_that_cannot_start_after_a_move_undoes_an_earlier_success() {
+        use imperium_script::windows::labels;
+
+        // The status is the process's: held here so that no other test sees the success.
+        let others = Labelling::start();
+        let root = tempfile::tempdir().unwrap();
+        labels::apply(&[root.path().join("before")]).unwrap();
+
+        label_in_background(vec![root.path().join("after")], move_starting(), |_work| {
+            Err(std::io::Error::other("no more threads"))
+        });
+
+        drop(others);
+        let reason = labels::status().unwrap_err();
+        assert!(reason.contains("no more threads"), "{reason}");
     }
 
     #[test]

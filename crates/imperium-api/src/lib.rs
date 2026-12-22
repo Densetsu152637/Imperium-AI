@@ -12,6 +12,7 @@ mod effort;
 pub mod encoding;
 pub mod framing;
 pub mod fs;
+pub mod glob;
 mod load;
 mod local;
 pub mod markdown;

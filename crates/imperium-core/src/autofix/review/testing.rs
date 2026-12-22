@@ -1,9 +1,9 @@
-//! Hooks for the daemon's tests: hold a wake at the moment it re-checks the session, shorten
-//! the time a wake turn may take, and run one pass of Fix CI over the watched repositories.
+//! Hooks for the daemon's tests: hold a wake at the moment it re-checks the session, end the
+//! time a turn may take at a chosen moment, and run one pass of Fix CI over the watched
+//! repositories.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
 
 use imperium_github::GitHub;
 use tokio::sync::Notify;
@@ -17,11 +17,6 @@ fn pauses() -> &'static Pauses {
     PAUSES.get_or_init(Pauses::default)
 }
 
-fn timeouts() -> &'static Mutex<HashMap<String, Duration>> {
-    static TIMEOUTS: OnceLock<Mutex<HashMap<String, Duration>>> = OnceLock::new();
-    TIMEOUTS.get_or_init(Mutex::default)
-}
-
 /// The next wake of `session` stops after it applied its cap and before it checks the
 /// session again: it notifies the first handle and goes on when the second is notified.
 pub fn pause_wake(session: &str) -> (Arc<Notify>, Arc<Notify>) {
@@ -33,12 +28,13 @@ pub fn pause_wake(session: &str) -> (Arc<Notify>, Arc<Notify>) {
     pair
 }
 
-/// How long a wake turn of `session` may take.
-pub fn set_wake_timeout(session: &str, timeout: Duration) {
-    timeouts()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(session.to_string(), timeout);
+/// What ends the time of the turn the daemon waits for in `session` when it is notified, so a
+/// test decides what has happened by then instead of racing the clock.
+pub fn turn_expiry(session: &str) -> Arc<Notify> {
+    static EXPIRIES: OnceLock<Mutex<HashMap<String, Arc<Notify>>>> = OnceLock::new();
+    let expiries = EXPIRIES.get_or_init(Mutex::default);
+    let mut expiries = expiries.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(expiries.entry(session.to_string()).or_default())
 }
 
 /// One pass of Fix CI over `[[github.watch]]`, as the poll loop makes every `poll_s`: the
@@ -79,15 +75,6 @@ pub fn review_prompt(
         })
         .collect();
     super::prompt::review_prompt(number, branch, &items)
-}
-
-/// The wake timeout set for `session`, if any.
-pub(super) fn timeout_for(session: &str) -> Option<Duration> {
-    timeouts()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(session)
-        .copied()
 }
 
 /// Holds the wake of `session` here when a test asked for it.

@@ -43,13 +43,6 @@ export const KNOWN_VIOLATIONS: KnownViolation[] = [
     stage: "UIX/4",
     what: "Jump to latest shows a count of new items that its accessible name words differently",
   },
-  {
-    rule: "nested-interactive",
-    targets: [/^summary$/],
-    where: ["J9"],
-    stage: "UIX/5",
-    what: "a changed file's row in the Review panel puts its Accept and Reject buttons inside the <summary> that folds it",
-  },
 ];
 
 /**

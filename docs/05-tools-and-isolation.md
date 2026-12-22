@@ -623,7 +623,9 @@ Both are read-only, so they never ask (an ask rule still asks, a deny rule still
   search cannot ask per file), and the output says how many; so `deny * **/.env` or
   `ask read_file .env` keeps secrets out of searches too, and `read_file` still asks for one.
 - A pattern without `/` matches the file name at any depth (`*.rs`); one with `/` matches the
-  path relative to the searched folder (`src/**/*.ts`); `{a,b}` gives alternatives. `grep`'s
+  path relative to the searched folder (`src/**/*.ts`); `{a,b}` gives alternatives. A name after
+  `**/` is a whole file or folder name: `**/test.mjs` finds `test.mjs` in any folder, and
+  `**/*test.mjs` also finds `check.test.mjs`. `grep`'s
   `glob` filters the files searched the same way.
 - `grep` prints `path:line:text` per matching line and `path-line-text` for up to 10 `context`
   lines around each, with `--` between groups; it skips binary files (a NUL byte in the first
@@ -657,6 +659,23 @@ from the work tree is still listed by git, and `rg` searches an explicitly named
 it looks binary. Every command sent to the runtime is one quoted `sh -c` string; the pattern
 follows `-e` and the file names follow `--` or arrive on standard input, never inside the
 script.
+
+### Control characters in commands and paths
+
+Commands and paths with control characters are refused, in both loops, before the permission
+rules, the hooks and any approval, and nothing runs. The model is told to write each backslash
+twice in JSON and is shown the text it sent, with the control characters named.
+
+- **Paths:** the path of a file tool (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`,
+  `grep`) holds none, on every system.
+- **Commands on Windows** (`cmd /C`: `run_command`, also in the background, and the preview's
+  server) hold none, except line ends at the end. Several commands are joined with `&&`.
+- **Commands in `sh`** (Linux, macOS, a container, WSL, SSH) may be scripts of several lines.
+  Only a control character directly after a drive (`D:`) or a segment of a drive path is refused;
+  quoted and backslash-escaped spaces and the closing quote belong to the path.
+
+A scheduled command is checked in the same way when it runs. Hook commands, which come from the
+configuration and not from a model, are not checked.
 
 ### Background commands (implemented)
 
@@ -1287,7 +1306,13 @@ Claude Code:
   folder for environment and repository rules, the configuration folder for the user's), and
   `path` or `./path` from the working directory. A bare name matches at any depth. **A `Read` deny
   also refuses an `Edit` of the same path.**
-  Matching ignores case on Windows. The path a call names is resolved (links, junctions and
+  What permits matches exactly, and what blocks matches widely. In an allow rule a bare name, a
+  name after `**/` and `folder/**` stand for whole names: `.env` and `**/.env` allow `.env`. In a
+  deny or ask rule they also cover names that end the same way: `.env` and `**/.env` cover
+  `prod.env` too, and `src/**` covers `my-src/`. An explicit folder pins a deny or ask rule to one
+  place: `./src/**`. Deny and ask rules ignore case on Windows and macOS, allow rules on Windows
+  only.
+  The path a call names is resolved (links, junctions and
   Windows short names followed) before matching. For a deny or ask rule, the folder an absolute
   pattern starts with (the part before its first glob character) is resolved too, so another
   spelling of the same folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches:
@@ -1603,7 +1628,10 @@ The session's rules and approvals are untouched, and the session's own mode come
 the turn **and its subagents** are over. Subagents share the session's permissions, so the cap
 is held until none is working (a paused one is cancelled). If the turn does not end in time the
 session is stopped and stays capped until the turn really ends, so resuming it later does not
-run it uncapped. If a turn of the user's own got the session first, the wake message is taken
+run it uncapped. The cap lives in the daemon's memory, so what would need it later does not run
+without it: a wake message still waiting in the queue when the daemon stops is not restored (a
+notice says so), and a subagent that worked in a capped turn is
+[not continued](03-agent-engine.md#agent-state) once the cap is over. If a turn of the user's own got the session first, the wake message is taken
 back out of the queue and the comments are looked at again later. The user's later messages are
 **not** capped, with the comment text still in the history; the card says so until it is
 acknowledged.
@@ -2439,8 +2467,8 @@ refuse anything outside all of them (after resolving `..` and symbolic links), a
 system prompt lists the further folders. A folder path may hold spaces (`D:\Git
 Repositories\Imperium-AI`), and the file tools read the looser spellings models write: a path in
 quotes or with surrounding whitespace, a `file://` URL, a JSON argument whose Windows backslashes
-are left unescaped (a `read_file` or `list_dir` path that would decode to a newline or tab, as
-`D:\new\tools` does, is read with literal backslashes), and on Windows a Git Bash (`/d/...`),
+are left unescaped (unless a string would then hold a
+[control character](#control-characters-in-commands-and-paths)), and on Windows a Git Bash (`/d/...`),
 WSL (`/mnt/d/...`), or `/D:/...` spelling of a drive path, or a drive path with stray
 separators or colons after the drive (`D:\://x`, `D://x`). The drive-path tidy applies to every
 tool that resolves a path (`read_file`, `write_file`, `edit_file`, `list_dir`, `glob`, `grep`).
@@ -2841,8 +2869,9 @@ environment folder and none of the launcher's environment.
   sets `DIE_ON_UNHANDLED_EXCEPTION` and the launcher sets `SEM_NOGPFAULTERRORBOX`, so a worker
   that dies of an unhandled exception leaves no Windows Error Reporting dump of its memory (which
   holds the request). The front and every worker are created with a process and primary-thread
-  access list of the launcher's user and the system only, and while each is still suspended the
-  launcher sets its token's default access list to the same two entries, so the threads it starts
+  access list of the launcher's user and the system only, with an `OWNER RIGHTS` entry that leaves
+  their shared owner no more than reading that list, and while each is still suspended the
+  launcher sets its token's default access list to the same entries, so the threads it starts
   later (the front's reply reader and run watchers) and the other objects it creates without a
   descriptor of their own get that list too. No AppContainer, the shared one included, can then
   open the front's process or any of its threads: a worker cannot take the front's handles (the
@@ -2927,7 +2956,8 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     label or still lets the worker's container in makes code mode unavailable, and the reason names
     the file. A folder already labelled and closed is only read, itself, so an entry added later
     to a file inside it is not noticed until the folder is set again. While the folders are being
-    labelled (after a move of the working folders, say), no worker starts.
+    labelled (after a move of the working folders, say), no worker starts. When the labelling
+    cannot start at all, code mode is unavailable until the daemon restarts.
   - **Residual: a file moved in keeps its old descriptor.** A file *moved* (renamed) into a
     labelled folder from elsewhere on the same volume keeps the security descriptor it had: no
     label, and the access list of where it came from. The worker can read it only if that old
@@ -2940,9 +2970,15 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     folder (`%LOCALAPPDATA%\Packages\imperium.scriptworker\AC`, where the folder variables point)
     is writable by it and outlives each run, so an escaped program can leave files there for a
     later program to read. It holds only what escaped programs wrote.
+  - **Residual: the workers share one container identity.** All workers of a user run as the one
+    AppContainer, so programs that have escaped the interpreter in different sessions can exchange
+    or leave data through that container's folder, registry area and named objects, and use disk
+    space there. This gives no access to a worker that has not been escaped: a worker's process
+    and threads are open to the daemon's user and the system only, and their access lists hold an
+    `OWNER RIGHTS` entry, so another worker, which has the same owner, cannot change them.
   What remains after an escape from the interpreter on Windows (reading a file an access list
-  opens to every container, the shared container folder, CPU and memory up to the job's limits)
-  is an accepted risk.
+  opens to every container, the shared container folder, registry area and named objects, CPU and
+  memory up to the job's limits) is an accepted risk.
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
   dispatch). It starts one worker per program, accepts only the events of its allowlist
