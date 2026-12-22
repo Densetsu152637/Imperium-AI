@@ -166,6 +166,20 @@ impl Agent {
         {
             return None;
         }
+        // A workflow pack file the file tools withhold, and a harness frame without the tool
+        // or with a rule, mode or folder against this path.
+        if self.withheld(&invocation).is_some() {
+            return None;
+        }
+        if let Some(frame) = &self.dispatch_scope
+            && !(frame.tools.allows(tool)
+                && matches!(
+                    self.frame_verdict(frame, tool, &arguments),
+                    imperium_policy::scope::ScopeVerdict::Within
+                ))
+        {
+            return None;
+        }
         let judged =
             self.workspace
                 .permissions()
@@ -174,6 +188,21 @@ impl Agent {
             ran: Ran::File(invocation),
             provider: None,
         })
+    }
+
+    /// Whether a `read_file` of `path` by this agent would run now with nobody asked: what a
+    /// write's result needs before it may show what the file holds. The answer is that of the
+    /// reads run ahead, so a check added for them holds here too.
+    pub(super) fn reads_unasked(&self, path: &str) -> bool {
+        self.concurrent_read(&ToolCall {
+            id: String::new(),
+            kind: "function".into(),
+            function: imperium_api::FunctionCall {
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": path }).to_string(),
+            },
+        })
+        .is_some()
     }
 
     /// Called when the loop reaches `calls[0]`: when it starts a run of two or more reads that

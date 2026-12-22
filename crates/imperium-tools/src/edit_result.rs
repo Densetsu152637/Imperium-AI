@@ -10,7 +10,7 @@ const MAX_LINES: usize = 20;
 /// Most characters shown of one line, which bounds a result at about 1,000 tokens.
 const MAX_LINE_CHARS: usize = 180;
 /// Largest file, in bytes, whose changed lines are counted for `write_file`.
-const MAX_DIFF_BYTES: usize = 1 << 20;
+pub(crate) const MAX_DIFF_BYTES: usize = 1 << 20;
 
 /// The regions of `text` around `places` (the byte ranges of the replacements, in order), as
 /// numbered lines. At most [`MAX_LINES`] lines: a longer region loses its middle, and places

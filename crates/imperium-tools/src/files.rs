@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
 use crate::edit_match::replace_matches;
-use crate::edit_result::{changed_lines, changed_regions};
+use crate::edit_result::{MAX_DIFF_BYTES, changed_lines, changed_regions};
 use crate::file_locks::{self, FileGuard, hooks};
 use crate::{ToolError, Workspace, remote_files};
 
@@ -378,7 +378,12 @@ pub(crate) async fn write_file(
     }
     let mut file = open_checked(workspace, path, &full, true).await?;
     let mut changed = None;
-    if existed {
+    // The size first: a large old file is not read only to be found too large to compare.
+    let comparable = file
+        .metadata()
+        .await
+        .is_ok_and(|meta| meta.len() <= MAX_DIFF_BYTES as u64);
+    if existed && comparable {
         let mut old = Vec::new();
         file.read_to_end(&mut old)
             .await
