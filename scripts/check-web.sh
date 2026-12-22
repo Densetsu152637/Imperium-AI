@@ -16,7 +16,10 @@ fi
 # workspace root, so it runs once here and not per package.
 pnpm run lint
 
-for task in typecheck test build; do
+pnpm -r --if-present run typecheck
+if [ "${1:-}" = lint ]; then exit 0; fi
+
+for task in test build; do
   pnpm -r --if-present run "$task"
 done
 
