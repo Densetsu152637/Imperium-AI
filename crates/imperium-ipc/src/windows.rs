@@ -12,6 +12,7 @@ mod elevate;
 mod hello;
 mod links;
 mod process;
+pub mod replace;
 mod reveal;
 
 pub use admin_only::{Guard, other_writer, restrict_folder_to_administrators};

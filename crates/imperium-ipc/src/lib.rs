@@ -9,6 +9,8 @@
 
 #![warn(unreachable_pub)]
 
+#[cfg(target_os = "macos")]
+mod copy_metadata;
 mod inherited_fds;
 #[cfg(target_os = "linux")]
 mod landlock_exec;
@@ -23,6 +25,8 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "macos")]
+pub use copy_metadata::{copy_access_list, copy_flags};
 pub use inherited_fds::close_inherited_on_exec;
 #[cfg(target_os = "linux")]
 pub use landlock_exec::{LANDLOCK_NOT_ENFORCED, confine_before_exec};
@@ -36,6 +40,8 @@ pub use presence::Presence;
 pub use unix::{Listener, Stream, connect, is_busy, peer_pid};
 #[cfg(windows)]
 pub use windows::confine;
+#[cfg(windows)]
+pub use windows::replace;
 #[cfg(windows)]
 pub use windows::{
     ClientProcess, Elevated, Guard, Listener, Stream, client_process, connect, current_user_sid,
