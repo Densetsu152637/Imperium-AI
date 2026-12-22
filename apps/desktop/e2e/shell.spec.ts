@@ -1,7 +1,11 @@
 // The shell's own states outside Settings (UX-REWORK/shell-1): panel bodies the keyboard can
 // scroll, the Local models list on a light theme, the window while Imperium Core is away, and a
 // plain browser preview, where the calls the daemon keeps for the desktop app say so in words.
+// And the shell's look (UIX/3): every column a sheet with the gutter round it, and the rail's rows.
 
+import type { Locator, Page } from "@playwright/test";
+
+import { COLUMN_MIN } from "../src/layout/fold.ts";
 import { expectAccessible } from "./a11y.ts";
 import { FORBIDDEN, RpcFailure, fakeSession } from "./fake-daemon.ts";
 import { MODEL_TABLE, fakeLocalModels, localModel } from "./fake-data.ts";
@@ -19,12 +23,15 @@ test.describe("panel bodies", () => {
   test.use({ store: { layout: DEFAULT_LAYOUT } });
 
   test("a stacked panel that clips its content is a named Tab stop the keyboard scrolls", async ({ page }) => {
-    // Short enough that the side column's stacked panels cannot show all they hold.
+    // Short enough that the side column's stacked panels cannot show all they hold. Resources has
+    // content (its meters), so its body scrolls. An empty panel is no longer the example: an empty
+    // state leaves out what does not fit whole and has nothing to scroll to (panel-fit.spec.ts).
     await page.setViewportSize({ width: 1440, height: 640 });
     await openApp(page);
-    const body = page.locator("#panel-body-agents");
+    const body = page.locator("#panel-body-resources");
     await expect(body).toHaveAttribute("tabindex", "0");
-    await expect(page.getByRole("group", { name: "Agents", exact: true })).toBeVisible();
+    await expect(page.getByRole("group", { name: "Resources", exact: true })).toBeVisible();
+    await expect(page.locator("#panel-body-agents")).not.toHaveAttribute("tabindex", /.*/);
     await body.focus();
     await page.keyboard.press("End");
     await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
@@ -261,6 +268,7 @@ test.describe("panel empty states at 1440x900", () => {
       ["Models", "Add one in Settings → Models"],
       ["Usage", "No budgets yet. Add them in Settings → Budgets."],
       ["Worktrees", "Git worktrees of your environments appear here."],
+      ["Review", "the harness has no repository."],
     ];
     for (const [name, hint] of hints) {
       const text = panel(page, name).getByText(hint);
@@ -272,6 +280,18 @@ test.describe("panel empty states at 1440x900", () => {
       });
       expect(inside, `${name}: "${hint}" is clipped`).toBe(true);
     }
+  });
+
+  test("a compact empty state adds no side padding to its panel's, so its line has the body's whole width to wrap in", async ({ page }) => {
+    await openApp(page);
+    const widths = await panel(page, "Agents")
+      .getByText("Subagents appear here when the agent delegates work.")
+      .evaluate((element) => {
+        const body = element.closest(".panel-body")!;
+        const style = getComputedStyle(body);
+        return { line: element.closest(".empty-state")!.getBoundingClientRect().width, body: body.clientWidth - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight) };
+      });
+    expect(Math.abs(widths.line - widths.body)).toBeLessThanOrEqual(1);
   });
 });
 
@@ -308,5 +328,271 @@ test.describe("light Sky on checked controls", () => {
       )
       .toEqual(["rgb(2, 119, 181)", "rgb(255, 255, 255)"]);
     await expectAccessible(page, "shell-sky-switch");
+  });
+});
+
+/** What `property` computes to when it is set to `var(token)`: a token's value as the engine writes it. */
+const tokenValue = (page: Page, token: string, property: "width" | "background-color" | "opacity"): Promise<string> =>
+  page.evaluate(
+    ([token, property]) => {
+      const probe = document.createElement("div");
+      probe.style.setProperty(property, `var(${token})`);
+      document.body.append(probe);
+      const value = getComputedStyle(probe).getPropertyValue(property);
+      probe.remove();
+      return value;
+    },
+    [token, property] as const,
+  );
+
+/** Where an element is drawn, with its far edges. */
+async function edges(locator: Locator): Promise<{ left: number; top: number; right: number; bottom: number; width: number }> {
+  const box = await locator.boundingBox();
+  if (!box) throw new Error("the element is not drawn");
+  return { left: box.x, top: box.y, right: box.x + box.width, bottom: box.y + box.height, width: box.width };
+}
+
+/** The sheets of the default window, left to right: the sidebar's rail, the session, the side rail. */
+const sheets = (page: Page): Locator[] => [
+  page.locator('[data-column="left"] .rail'),
+  page.locator('[data-column="main"] > .panel[data-panel="session"]'),
+  page.locator('[data-column="right"] .rail'),
+];
+
+test.describe("panes and their gutter (UIX/3)", () => {
+  test.use({ store: { layout: DEFAULT_LAYOUT } });
+
+  test("the title bar and every column are sheets with --pane-gap between them and round the window's edge", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openApp(page);
+    const gap = Number.parseFloat(await tokenValue(page, "--pane-gap", "width"));
+    expect(gap).toBeGreaterThan(0);
+    const near = (actual: number, expected: number, what: string) => expect(Math.abs(actual - expected), `${what}: ${actual}, expected ${expected}`).toBeLessThanOrEqual(1);
+
+    const bar = await edges(page.getByRole("banner"));
+    near(bar.left, gap, "the title bar's left edge");
+    near(bar.top, gap, "the title bar's top edge");
+    near(bar.right, 1440 - gap, "the title bar's right edge");
+
+    const [sidebar, session, side] = await Promise.all(sheets(page).map(edges));
+    near(sidebar.left, gap, "the sidebar's left edge");
+    near(session.left - sidebar.right, gap, "the gutter between the sidebar and the session");
+    near(side.left - session.right, gap, "the gutter between the session and the side column");
+    near(side.right, 1440 - gap, "the side column's right edge");
+    for (const [name, sheet] of [["sidebar", sidebar], ["session", session], ["side column", side]] as const) {
+      near(sheet.top - bar.bottom, gap, `the gutter between the title bar and the ${name}`);
+      near(sheet.bottom, 900 - gap, `the ${name}'s bottom edge`);
+    }
+    // Each sheet has a pane's corners and an edge.
+    for (const sheet of [page.getByRole("banner"), ...sheets(page)]) {
+      const drawn = await sheet.evaluate((element) => {
+        const style = getComputedStyle(element);
+        return { radius: Number.parseFloat(style.borderTopLeftRadius), edge: Number.parseFloat(style.borderTopWidth) };
+      });
+      expect(drawn.radius).toBeGreaterThan(0);
+      expect(drawn.edge).toBeGreaterThan(0);
+    }
+  });
+
+  test("the gutter comes out of the panes: a window that exactly fits the column minimums still shows every column, none wider than the window", async ({ page }) => {
+    const all = COLUMN_MIN.sidebar + COLUMN_MIN.session + COLUMN_MIN.side;
+    await page.setViewportSize({ width: all, height: 900 });
+    await openApp(page);
+    const gap = Number.parseFloat(await tokenValue(page, "--pane-gap", "width"));
+    const cells = page.locator(".split-row > .split-cell:not(.away)");
+    await expect(cells).toHaveCount(3);
+    const kinds = ["sidebar", "session", "side"] as const;
+    for (const [index, kind] of kinds.entries()) {
+      const cell = cells.nth(index);
+      await expect(cell).toHaveAttribute("data-kind", kind);
+      // The column keeps its minimum, gutter included; its sheet is narrower by the gutter.
+      expect((await edges(cell)).width).toBeGreaterThanOrEqual(COLUMN_MIN[kind] - 0.5);
+      const sheet = await edges(sheets(page)[index]!);
+      expect(sheet.width).toBeLessThanOrEqual(COLUMN_MIN[kind] - gap + 0.5);
+    }
+    // Nothing is pushed past the window's edge.
+    expect((await edges(sheets(page)[2]!)).right).toBeLessThanOrEqual(all - gap + 1);
+  });
+
+  test("the layout editor's bar and its Windows strip are sheets with an opaque fill, so their words never sit on the backdrop", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openApp(page);
+    const gap = Number.parseFloat(await tokenValue(page, "--pane-gap", "width"));
+    const near = (actual: number, expected: number, what: string) => expect(Math.abs(actual - expected), `${what}: ${actual}, expected ${expected}`).toBeLessThanOrEqual(1);
+    await page.getByRole("banner").getByRole("button", { name: "Edit layout" }).click();
+    const bar = page.getByRole("region", { name: "Layout editor" });
+    const strip = page.getByRole("group", { name: "Windows" });
+    await expect(strip).toBeVisible();
+
+    const [barBox, stripBox] = [await edges(bar), await edges(strip)];
+    near(stripBox.left, gap, "the strip's left edge");
+    near(stripBox.right, 1440 - gap, "the strip's right edge");
+    near(stripBox.top - barBox.bottom, gap, "the gutter between the editor's bar and the strip");
+    for (const sheet of [bar, strip]) {
+      const drawn = await sheet.evaluate((element) => {
+        const style = getComputedStyle(element);
+        return { fill: style.backgroundColor, radius: Number.parseFloat(style.borderTopLeftRadius), edge: Number.parseFloat(style.borderTopWidth), under: Number.parseFloat(style.borderBottomWidth) };
+      });
+      // An opaque colour is written without an alpha; the glass tints and the washes have one.
+      expect(drawn.fill).toMatch(/^rgb\(/);
+      expect(drawn.radius).toBeGreaterThan(0);
+      // A pane's edge all round, not a rule under a full-width bar.
+      expect(drawn.edge).toBeGreaterThan(0);
+      expect(drawn.under).toBe(drawn.edge);
+    }
+  });
+
+  test("below 600 px the session alone is a sheet with the gutter on every side", async ({ page }) => {
+    await page.setViewportSize({ width: 560, height: 800 });
+    await openApp(page);
+    const gap = Number.parseFloat(await tokenValue(page, "--pane-gap", "width"));
+    const session = await edges(sheets(page)[1]!);
+    expect(Math.abs(session.left - gap)).toBeLessThanOrEqual(1);
+    expect(Math.abs(session.right - (560 - gap))).toBeLessThanOrEqual(1);
+    expect(Math.abs(session.bottom - (800 - gap))).toBeLessThanOrEqual(1);
+  });
+});
+
+test.describe("the rail's rows (UIX/3)", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, store: { layout: DEFAULT_LAYOUT } });
+
+  test("the selected session carries the wash, a bar and its weight, and the selected layer replaces the wash under the pointer", async ({ page, daemon }) => {
+    daemon.sessions = [fakeSession("s1", "Fix the parser"), fakeSession("s2", "Write the changelog")];
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    const selected = projects.locator('button.session-row-main[aria-current="true"]');
+    const other = projects.locator("button.session-row-main:not([aria-current])");
+    await expect(selected).toContainText("Fix the parser");
+    await expect(other).toContainText("Write the changelog");
+    // Away from every row, so none is hovered.
+    await page.mouse.move(700, 450);
+    const paint = (row: Locator) =>
+      row.evaluate((element) => ({
+        fill: getComputedStyle(element).backgroundColor,
+        bar: getComputedStyle(element).boxShadow,
+        weight: getComputedStyle(element.querySelector(".name")!).fontWeight,
+      }));
+    await expect.poll(async () => (await paint(selected)).fill).toBe(await tokenValue(page, "--accent-soft", "background-color"));
+    const [here, there] = [await paint(selected), await paint(other)];
+    // Never colour alone: a bar and a heavier name as well as the wash.
+    expect(here.bar).toContain("inset");
+    expect(there.bar).toBe("none");
+    expect(Number(here.weight)).toBeGreaterThan(Number(there.weight));
+
+    await selected.hover();
+    await expect.poll(async () => (await paint(selected)).fill).toBe(await tokenValue(page, "--selected-hover", "background-color"));
+    expect((await paint(selected)).bar).toContain("inset");
+  });
+
+  test("a row's ⋯ menu rests where it can be seen, beside the row's time and never over it", async ({ page }) => {
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    const row = projects.locator(".session-row").filter({ hasText: "Fix the parser" });
+    const more = row.getByRole("button", { name: "More for Fix the parser" });
+    await page.mouse.move(700, 450);
+    await expect.poll(() => more.evaluate((button) => getComputedStyle(button).opacity)).toBe(await tokenValue(page, "--opacity-rest", "opacity"));
+    expect((await edges(row.locator(".session-ago"))).right).toBeLessThanOrEqual((await edges(more)).left + 0.5);
+    // Full under the pointer.
+    await row.hover();
+    await expect.poll(() => more.evaluate((button) => getComputedStyle(button).opacity)).toBe("1");
+
+    // A project's count sits beside its ⋯ menu too.
+    const project = projects.locator(".project-row").filter({ hasText: "demo" });
+    await page.mouse.move(700, 450);
+    expect((await edges(project.locator(".session-group-count"))).right).toBeLessThanOrEqual((await edges(project.getByRole("button", { name: "More for demo" }))).left + 0.5);
+  });
+
+  test("a project's row says its folders in a tooltip, not a native title", async ({ page }) => {
+    await openApp(page);
+    const project = panel(page, "Projects").getByRole("button", { name: "demo", exact: true });
+    await expect(project).not.toHaveAttribute("title", /.*/);
+    await project.hover();
+    await expect(page.getByRole("tooltip")).toContainText("/work/demo");
+  });
+
+  test("a session's row says its place and model in a tooltip, not a native title, and keyboard focus shows it too", async ({ page }) => {
+    await openApp(page);
+    const row = panel(page, "Projects").locator("button.session-row-main").filter({ hasText: "Fix the parser" });
+    await expect(row).not.toHaveAttribute("title", /.*/);
+    await row.hover();
+    // One fact to a line: the title first, then the status, the place and the rest.
+    const lines = page.getByRole("tooltip").locator(".tooltip-line");
+    await expect(lines.first()).toHaveText("Fix the parser");
+    expect(await lines.count()).toBeGreaterThan(2);
+
+    // Away, then back by keyboard: the row's ⋯ button takes focus, and Shift+Tab steps onto the row.
+    await page.mouse.move(700, 450);
+    await expect(lines).toHaveCount(0);
+    await panel(page, "Projects").getByRole("button", { name: "More for Fix the parser" }).focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(row).toBeFocused();
+    await expect(lines.first()).toHaveText("Fix the parser");
+  });
+
+  test("in a narrow rail a session's row gives the time's place to its title, and the tooltip says the time", async ({ page, daemon }) => {
+    daemon.sessions = [fakeSession("s1", "Fix the parser"), fakeSession("s2", "Write the changelog")];
+    await page.setViewportSize({ width: 860, height: 900 });
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    const row = projects.locator("button.session-row-main").filter({ hasText: "Fix the parser" });
+    await expect(row.locator(".session-ago")).toBeHidden();
+    // The title is whole, not three letters and an ellipsis.
+    const name = await row.locator(".name").evaluate((element) => ({ shown: element.clientWidth, needed: element.scrollWidth }));
+    expect(name.needed, "the title is cut").toBeLessThanOrEqual(name.shown);
+    // The ⋯ menu still sits beside the title, never over it.
+    const more = projects.getByRole("button", { name: "More for Fix the parser" });
+    expect((await edges(row.locator(".name"))).right).toBeLessThanOrEqual((await edges(more)).left + 0.5);
+    await row.hover();
+    await expect(page.getByRole("tooltip").locator(".tooltip-line").last()).toHaveText(/^Last active: \S/);
+
+    // Wide again, the row draws the time.
+    await page.mouse.move(700, 450);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(row.locator(".session-ago")).toBeVisible();
+  });
+});
+
+test.describe("the session panel's hidden header (UIX/3)", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, store: { layout: DEFAULT_LAYOUT } });
+
+  test("Tab from the focus home lands on the panel's ⋯ menu, which shows while it holds focus or is open", async ({ page }) => {
+    await openApp(page);
+    const session = panel(page, "Session");
+    const header = session.locator("> .panel-header");
+    const more = session.getByRole("button", { name: "Session options", exact: true }).first();
+    /** Whether the button is drawn where a user can see it: a control's size, unclipped, and on top at its centre. */
+    const seen = () =>
+      more.evaluate((button) => {
+        const box = button.getBoundingClientRect();
+        const clip = getComputedStyle(button.closest(".panel-header")!).clipPath;
+        const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return box.width >= 24 && box.height >= 24 && clip === "none" && !!top && button.contains(top);
+      });
+    expect(await seen(), "at rest the header is hidden").toBe(false);
+
+    // Settings opened from the page and closed again: focus is on the focus home, the session pane.
+    await page.keyboard.press("Control+,");
+    await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("[data-focus-home]")).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(more).toBeFocused();
+    // Polled: while the closing dialog still fades out, its picture is what lies on top.
+    await expect.poll(seen, "the focused ⋯ menu is not drawn").toBe(true);
+    // The bar lies inside the session's pane.
+    const [bar, pane] = [await edges(header), await edges(session)];
+    expect(bar.left).toBeGreaterThanOrEqual(pane.left);
+    expect(bar.right).toBeLessThanOrEqual(pane.right);
+    expect(bar.top).toBeGreaterThanOrEqual(pane.top);
+
+    // Open, focus is in the menu and the bar stays; closed and left, it hides again.
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await expect.poll(seen).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(more).not.toBeFocused();
+    await expect.poll(seen).toBe(false);
   });
 });

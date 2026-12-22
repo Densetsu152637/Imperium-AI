@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Open | Settings -> "Updates" | Row "Installed version" (`v<version> - <channel> channel`) with buttons "Check for updates" (title "Look for a newer build now; it downloads and waits for a restart...") and "Check and install" (title "Check now, and install and restart if there is a newer build..."; shows "Updating..." while busy); status line (Up to date, Checking..., Last checked <time>, or "Development build: checks only when asked."); badge "experimental" on that channel |
+| 1 | Open | Settings -> "Updates" | Row "Installed version" (`v<version> - <channel> channel`) with buttons "Check for updates" (tooltip "Look for a newer build now; it downloads and waits for a restart...") and "Check and install" (tooltip "Check now, and install and restart if there is a newer build..."; shows "Updating..." while busy); the tooltips show on hover and on keyboard focus; status line (Up to date, Checking..., Last checked <time>, or "Development build: checks only when asked."); badge "experimental" on that channel |
 | 2 | Check | "Check for updates" | Status "Checking..." then "Up to date" or the available version ready to install on restart; a notification when ready (SHL-02) |
 | 3 | Install | "Check and install" | Downloads, installs, restarts; the app comes back on the new version |
 | 4 | Channel | Select "Update channel": "Main - Stable releases" / "Experimental - Every build of the experimental branch; may be unstable" | Switching asks "Switch to the <channel> channel?" before offering the other channel's build; it only installs after you confirm |
@@ -44,3 +44,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 UIX/3/fix-r1: step 1: the two check buttons, and the version button in the title bar ("Updates"), explain themselves in the shared tooltip (hover and keyboard focus), not a native title.

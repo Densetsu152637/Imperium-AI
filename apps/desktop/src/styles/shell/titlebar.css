@@ -11,17 +11,31 @@
   outline: none;
 }
 
-/* Title bar: a flat strip, the wordmark on the left and the window's tools on the right. */
+/* Title bar: a sheet of its own (tier 1 in glass.css), --pane-gap from the window's edge, as tall as
+   a panel header, with a pane's corners and edge; the wordmark on the left and the window's tools on
+   the right. The gutter under it is the columns' own (columns.css). */
 .titlebar {
   position: relative;
   z-index: var(--z-raised);
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  min-height: calc(var(--control-h) + var(--sp-3));
-  padding: var(--sp-1) var(--sp-3) var(--sp-1) var(--sp-4);
-  border-bottom: 1px solid var(--border);
+  min-height: var(--panel-header-h);
+  margin: var(--pane-gap) var(--pane-gap) 0;
+  padding: 0 var(--sp-2) 0 var(--sp-4);
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-lg);
   background: var(--surface);
+}
+
+/* What the main window puts between the title bar and the columns (the connection banner, the
+   panel editor's bar) is a sheet like them, with the same gutter; a detached panel's window keeps
+   its banner against its edge. */
+.app:not(.app-panel) > .connection-banner,
+.app:not(.app-panel) > .layout-editor-bar {
+  margin: var(--pane-gap) var(--pane-gap) 0;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-lg);
 }
 
 /* The one place the chrome gradient is kept. */

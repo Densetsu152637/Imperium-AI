@@ -158,4 +158,4 @@ const sessionBody = (ctx: PanelCtx): ReactNode => {
 };
 
 /** The Session panel: the canvas of the workspace. */
-export const sessionPanel = (ctx: PanelCtx): PanelSpec => ({ id: "session", title: "Session", body: sessionBody(ctx) });
+export const sessionPanel = (ctx: PanelCtx): PanelSpec => ({ id: "session", title: "Session", focusHome: true, body: sessionBody(ctx) });
