@@ -13,6 +13,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 limit="${KANI_HARNESS_SECONDS:-300}"
+# Four fifths of the machine, in KiB.
+memory="$(awk '/^MemTotal:/ { print int($2 * 4 / 5) }' /proc/meminfo)"
 sources=crates/imperium-policy/src/auto_scope
 module=auto_scope::forms::proofs
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
@@ -49,10 +51,14 @@ fail() {
 }
 
 # Verifies harness $1, with Kani's report in $scratch/log. Kani's exit code is not used: the report
-# says which of proved, refuted, timed out and not compiled it was.
+# says which of proved, refuted, timed out and not compiled it was. Memory is capped, so that a proof
+# that outgrows the runner fails by itself instead of ending the run without the other results.
 verify() {
-  cargo kani -p imperium-policy --harness "$module::$1" --exact -Z stubbing -Z unstable-options \
-    --harness-timeout "${limit}s" >"$scratch/log" 2>&1 || true
+  (
+    ulimit -v "$memory"
+    cargo kani -p imperium-policy --harness "$module::$1" --exact -Z stubbing -Z unstable-options \
+      --harness-timeout "${limit}s"
+  ) >"$scratch/log" 2>&1 || true
 }
 
 # The seconds Kani reports for the last run.

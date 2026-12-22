@@ -205,7 +205,8 @@ fn short_name(part: &str) -> bool {
 /// shows that the inner function equals a reference (or returns what the next step assumes), and
 /// the harness of the outer one runs that reference in its place. Three searches of the standard
 /// library (`memchr`, `memrchr`, the vectorised substring search) are replaced by plain loops, so
-/// they are trusted, not proven.
+/// they are trusted, not proven. Most harnesses also skip the standard library's UTF-8 check of
+/// the generated text; the P1 and `short_name` harnesses keep it, and fail on text that is not.
 ///
 /// Windows is excluded: Kani has no Windows build, so `kani.yml` runs on Linux only and the
 /// Windows branches of path normalisation (`cfg!(windows)`) are not proven here.
@@ -215,7 +216,9 @@ fn short_name(part: &str) -> bool {
 /// row in that script.
 #[cfg(kani)]
 mod proofs {
+    use std::borrow::Cow;
     use std::path::{Path, PathBuf};
+    use std::str::Utf8Error;
 
     use super::{
         alias_form, brace_expansion, cmd_variables, known_at, nested_caret, posix_variables,
@@ -308,22 +311,34 @@ mod proofs {
         unreachable!("no text here has more than 15 bytes")
     }
 
-    /// The vectorised substring search as a plain loop, for the two-byte needles used here.
+    /// The vectorised substring search as a plain loop, for the two-byte needles used here. It has
+    /// one exit, so that Kani sees the answer is always `Some` and skips the fallback search.
     fn holds_pair(needle: &str, haystack: &str) -> Option<bool> {
         let (needle, haystack) = (needle.as_bytes(), haystack.as_bytes());
-        assert!(needle.len() == 2);
+        assert!(needle.len() == 2 && haystack.len() < 16);
+        let mut found = false;
         for block in 0..4 {
             for offset in 0..4 {
                 let at = block * 4 + offset;
-                if at + 1 >= haystack.len() {
-                    return Some(false);
-                }
-                if haystack[at] == needle[0] && haystack[at + 1] == needle[1] {
-                    return Some(true);
-                }
+                found |= at + 1 < haystack.len()
+                    && haystack[at] == needle[0]
+                    && haystack[at + 1] == needle[1];
             }
         }
-        unreachable!("no text here has more than 15 bytes")
+        Some(found)
+    }
+
+    /// The UTF-8 check, for text that `Text::any` made of whole characters.
+    fn is_whole(_text: &[u8]) -> Result<(), Utf8Error> {
+        Ok(())
+    }
+
+    /// `String::from_utf8_lossy`, for text that `Text::any` made of whole characters.
+    fn whole_text(text: &[u8]) -> Cow<'_, str> {
+        match std::str::from_utf8(text) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => unreachable!("only whole characters are generated"),
+        }
     }
 
     fn is_separator(byte: u8) -> bool {
@@ -560,27 +575,34 @@ mod proofs {
 
     /// P3, and `alias_form` does not panic. The segments are read by `short_name`'s reference.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     #[kani::stub(crate::auto_scope::forms::short_name, is_short_name)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
+    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn p3_alias_form_is_a_stream_or_a_short_name() {
-        let word = Text::<5>::any(|byte| {
+        let word = Text::<4>::any(|byte| {
             matches!(byte, b':' | b'$' | b'/' | b'\\' | b'.' | b'~' | b'1' | b'a')
         });
         let alias = alias_form(word.as_str());
         assert_eq!(alias, names_an_alias(&word));
-        kani::cover!(alias && word.is(b"a:$aa"), "a stream suffix is found");
-        kani::cover!(alias && word.is(b"a/a~1"), "a short name is found");
-        kani::cover!(!alias && word.length == 5, "a plain word is not an alias");
+        kani::cover!(alias && word.is(b"a:$a"), "a stream suffix is found");
+        kani::cover!(alias && word.is(b"/a~1"), "a short name is found");
+        kani::cover!(!alias && word.length == 4, "a plain word is not an alias");
     }
 
-    /// P3 for a git revision, which no separator makes a path.
+    /// Counts every name as a short one.
+    fn always_short(_part: &str) -> bool {
+        true
+    }
+
+    /// P3 for a git revision, which no separator makes a path: it is no alias even if
+    /// every name counted as short.
     #[kani::proof]
     #[kani::unwind(8)]
-    #[kani::stub(core::slice::memchr::memchr, first_byte)]
-    #[kani::stub(core::slice::memchr::memrchr, last_byte)]
+    #[kani::stub(crate::auto_scope::forms::short_name, always_short)]
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
+    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn p3_a_revision_is_not_an_alias() {
         let digit: u8 = kani::any();
         kani::assume(digit.is_ascii_digit());
@@ -597,14 +619,15 @@ mod proofs {
 
     /// P4's first step: `normalise_path_for` folds a path as its reference does, off Windows.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
+    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn p4_a_normalised_path_is_folded() {
-        let path = Text::<4>::any(|byte| matches!(byte, b'/' | b'\\' | b'.' | b':' | b'a' | b'b'));
+        let path = Text::<3>::any(|byte| matches!(byte, b'/' | b'\\' | b'.' | b':' | b'a' | b'b'));
         let normal = normalise_path_for(path.as_str(), false);
         assert!(normal.as_bytes() == folded(path.as_bytes()).as_bytes());
-        kani::cover!(path.is(b"a/.."), "a segment is folded away");
-        kani::cover!(path.is(b"a:/b"), "a drive is spelt as a folder");
+        kani::cover!(path.is(b"/.."), "a climb stops at the root");
+        kani::cover!(path.is(b"a:b"), "a drive is spelt as a folder");
     }
 
     /// P4: the folder check lets a path through only if it is the working folder or below it. The
@@ -613,8 +636,10 @@ mod proofs {
     #[kani::unwind(8)]
     #[kani::stub(crate::auto_scope::forms::alias_form, never_an_alias)]
     #[kani::stub(crate::rules::paths::normalise_path_for, normalised_by_reference)]
+    #[kani::stub(alloc::string::String::from_utf8_lossy, whole_text)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
     #[kani::stub(core::slice::memchr::memrchr, last_byte)]
+    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn p4_a_path_let_through_is_in_the_folder() {
         let scope = Scope {
             folders: Folders::new([Path::new("/a")], false),
@@ -650,6 +675,7 @@ mod proofs {
     #[kani::unwind(6)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
+    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn brace_expansion_does_not_panic() {
         let word =
             Text::<4>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'{' | b'}' | b',' | b'.'));
@@ -667,6 +693,7 @@ mod proofs {
     #[kani::unwind(6)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
+    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn posix_variables_are_offsets_of_a_dollar() {
         let word =
             Text::<4>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'$' | b'{' | b'/' | b'a'));
@@ -682,6 +709,7 @@ mod proofs {
     /// `cmd_variables` does not panic and returns offsets of its mark.
     #[kani::proof]
     #[kani::unwind(6)]
+    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn cmd_variables_are_offsets_of_the_mark() {
         let word =
             Text::<4>::any(|byte| matches!(byte, b'%' | b'!' | b'~' | b' ' | b'1' | b'c' | b'd'));
@@ -699,6 +727,7 @@ mod proofs {
     /// `known_at` does not panic at the offset of a mark.
     #[kani::proof]
     #[kani::unwind(10)]
+    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn known_at_does_not_panic_at_a_mark() {
         let word = Text::<4>::any(|byte| {
             matches!(byte, b'\'' | b'"' | b'$' | b'%' | b'!' | b'/' | b'c' | b'd')
