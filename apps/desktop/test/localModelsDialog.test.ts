@@ -148,7 +148,7 @@ test("the Local models page shows the offer with Make default and Not now", () =
   assert.match(page, /label="Not now" onClick=\{answerOffer\}/);
 });
 
-test("the runtime row names the reported build, never the pinned release", () => {
+test("the runtime row names the reported build, not the pinned release", () => {
   assert.equal(runtimeBuildName({ build: 13368, llama_cpp_ref: "b12180" } as Parameters<typeof runtimeBuildName>[0]), "b13368");
   assert.equal(runtimeBuildName({ build: null }), "(build unknown)");
   assert.match(src("models/local/RuntimeCard.tsx"), /llama\.cpp \$\{runtimeBuildName\(status\)\}/);
