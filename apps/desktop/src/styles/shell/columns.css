@@ -300,6 +300,55 @@ button.icon-only.panel-tool .lucide {
   outline-offset: calc(-2 * var(--px));
 }
 
+/* Whole things or none (docs/22: nothing is clipped). An empty state, and a bar or card beside
+   one, are not content to scroll to: in a stacked panel too low for them, a line cut through its
+   letters or half a button says nothing. So an empty state that is a body's child, and a body's
+   child that holds one, is a wrapping column as tall as the body: what does not fit whole (a
+   title, a hint with all its lines, a bar, an action) moves to a second column, outside the clip,
+   in order, so what comes first shows first. The empty ::before is the first item, so the real
+   first one can go too. The column is tight (no padding of its own, 2 px between items): a
+   default window's stacked panel then holds a title and a one-line hint. A body with content (a list, a table, a diff) is not touched: it scrolls.
+   While something inside holds focus the body scrolls as usual, so focus is never on a hidden
+   control. */
+.panel-body > .empty-state.compact,
+.panel-body > :has(> .empty-state.compact) {
+  display: flex;
+  flex-flow: column wrap;
+  align-content: flex-start;
+  gap: calc(2 * var(--px)) 0;
+  max-height: 100%;
+  padding-block: 0;
+  overflow: hidden;
+}
+
+.panel-body > .empty-state.compact::before,
+.panel-body > :has(> .empty-state.compact)::before {
+  content: "";
+  width: 100%;
+  height: 0;
+  margin-bottom: calc(-2 * var(--px));
+}
+
+/* Beside a bar or card the empty state gives its own parts to that column, each whole or absent. */
+.panel-body > :has(> .empty-state.compact) > .empty-state.compact {
+  display: contents;
+}
+
+.panel-body > .empty-state.compact > :not(.lucide),
+.panel-body > :has(> .empty-state.compact) > :not(.lucide),
+.panel-body > :has(> .empty-state.compact) > .empty-state.compact > :not(.lucide) {
+  flex: none;
+  width: 100%;
+  max-width: 100%;
+}
+
+.panel-body > .empty-state.compact:focus-within,
+.panel-body > :has(> .empty-state.compact):focus-within {
+  flex-wrap: nowrap;
+  max-height: none;
+  overflow: visible;
+}
+
 /* The session is the canvas: no header bar. Its title stays for screen readers. */
 .panel[data-panel="session"] {
   background: var(--bg);

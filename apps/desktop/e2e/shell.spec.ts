@@ -23,12 +23,15 @@ test.describe("panel bodies", () => {
   test.use({ store: { layout: DEFAULT_LAYOUT } });
 
   test("a stacked panel that clips its content is a named Tab stop the keyboard scrolls", async ({ page }) => {
-    // Short enough that the side column's stacked panels cannot show all they hold.
+    // Short enough that the side column's stacked panels cannot show all they hold. Resources has
+    // content (its meters), so its body scrolls. An empty panel is no longer the example: an empty
+    // state leaves out what does not fit whole and has nothing to scroll to (panel-fit.spec.ts).
     await page.setViewportSize({ width: 1440, height: 640 });
     await openApp(page);
-    const body = page.locator("#panel-body-agents");
+    const body = page.locator("#panel-body-resources");
     await expect(body).toHaveAttribute("tabindex", "0");
-    await expect(page.getByRole("group", { name: "Agents", exact: true })).toBeVisible();
+    await expect(page.getByRole("group", { name: "Resources", exact: true })).toBeVisible();
+    await expect(page.locator("#panel-body-agents")).not.toHaveAttribute("tabindex", /.*/);
     await body.focus();
     await page.keyboard.press("End");
     await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
