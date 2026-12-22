@@ -292,9 +292,11 @@ impl ChatClient for Gated {
             }
             *calls += 1;
             let load = ("context_load", json!({"references": [self.rules]}));
+            // The stubborn one's file is long: it and the rules never fit beside each other.
+            let words = if self.stubborn { 4_200 } else { 285 };
             let write = (
                 "write_file",
-                json!({"path": "out.txt", "content": "ported ".repeat(285)}),
+                json!({"path": "out.txt", "content": "ported ".repeat(words)}),
             );
             let call = match (*calls, *summarised) {
                 (1, _) => load,
@@ -374,7 +376,7 @@ fn gated_session(
 #[tokio::test]
 async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_loaded_again() {
     let dir = tempfile::tempdir().unwrap();
-    let (session, rules, _pack) = gated_session(dir.path(), 21_000, 0.75, 390, false);
+    let (session, rules, _pack) = gated_session(dir.path(), 17_500, 0.75, 320, false);
 
     let events = turn(&session, TASK).await;
 

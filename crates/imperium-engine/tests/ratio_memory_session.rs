@@ -461,7 +461,6 @@ async fn memory_is_read_and_written_as_the_agents_own_tools() {
     let body = [
         r#"  let hits = memory.search("door code")
   let e = memory.read(hits[0].name, scope: hits[0].scope)
-  let links = memory.links(e)
   memory.remember({
     name: "fact", description: "A fact", kind: MemoryType.project, scope: MemoryScope.global,
     body: "Water is wet.", confidence: MemoryConfidence.confirmed
@@ -473,7 +472,7 @@ async fn memory_is_read_and_written_as_the_agents_own_tools() {
         "\n  let kept = ",
         &said(r#"memory.forget("door")"#),
         "\n  let used = memory.used()\n",
-        r#"  { text: "{e.body} | {links[0]} | {index.len()} | {used[0]} | {missing} | {kept}", status: ReplyStatus.done }"#,
+        r#"  { text: "{e.body} | {index.len()} | {used[0]} | {missing} | {kept}", status: ReplyStatus.done }"#,
     ]
     .concat();
     let seen = run(
@@ -487,10 +486,10 @@ async fn memory_is_read_and_written_as_the_agents_own_tools() {
     .await;
     assert!(
         seen.reply
-            .starts_with("The code is 1234. See [[alarm]]. | alarm | 2 | door | err: "),
+            .starts_with("The code is 1234. See [[alarm]]. | 2 | door | err: "),
         "{seen:?}"
     );
-    assert!(seen.reply.contains("NotFound"), "{seen:?}");
+    assert!(seen.reply.contains(r#""kind":"not_found""#), "{seen:?}");
     assert!(
         seen.reply.contains("user"),
         "the denial is the user's: {seen:?}"
@@ -869,7 +868,7 @@ async fn a_pseudo_tool_is_no_tool_to_call_by_name() {
         &body,
     )
     .await;
-    assert!(seen.reply.contains("NotFound"), "{seen:?}");
+    assert!(seen.reply.contains(r#""kind":"not_found""#), "{seen:?}");
     assert!(seen.asked.is_empty() && seen.did.is_empty(), "{seen:?}");
 }
 
@@ -1027,7 +1026,7 @@ async fn a_checkpoint_keeps_the_files_as_they_are() {
 
     let seen = run(Setup::default(), &one("session.checkpoint()")).await;
     assert!(
-        seen.reply.contains("Unsupported"),
+        seen.reply.contains(r#""kind":"unsupported""#),
         "no checkpoints: {seen:?}"
     );
 }

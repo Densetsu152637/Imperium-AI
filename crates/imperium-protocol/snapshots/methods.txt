@@ -47,6 +47,7 @@ method files.stat
 method files.write
 method harnesses.check
 method harnesses.list
+method harnesses.replay
 method harnesses.source
 method initiative.dismiss
 method initiative.get
