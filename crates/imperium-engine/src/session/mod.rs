@@ -199,6 +199,9 @@ enum Command {
         model: Box<ResolvedModel>,
         reply: FitReply,
     },
+    /// Wakes an idle session to take the model waiting in its controls; a busy one takes it
+    /// at the turn boundary.
+    ApplyNextModel,
     /// Compact the root agent's conversation now.
     Compact { reply: FitReply },
     /// Run the root agent's next turns as this Ratio harness (`None`: the native loop).

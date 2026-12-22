@@ -382,6 +382,8 @@ pub(super) fn serve_busy(
         }) => shared.questions.resolve(request_id, answers),
         // Busy: the message waits, or (steering) joins the turn at its next safe point.
         Some(Command::Message(message)) => shared.inboxes.queue_for_root(message),
+        // The model waits in the controls for the turn boundary.
+        Some(Command::ApplyNextModel) => {}
         // Never while busy: the conversation is in use. Answered at once, so a picker never
         // waits on a turn (or the model call before it) that is stuck.
         Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
@@ -491,6 +493,7 @@ pub(super) async fn run_bridged_calls(
                         Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
                             let _ = reply.send(Err(SwitchError::Busy));
                         }
+                        Some(Command::ApplyNextModel) => {}
                         Some(Command::SetHarness { reply, .. }) => {
                             let _ = reply.send(Err(SwitchError::Busy));
                         }
@@ -535,6 +538,27 @@ pub(super) fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
 /// The longest observer-only hooks (see [`Shared::observe_in`]) may run in all.
 pub(super) const OBSERVER_CAP: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The root agent of a session that had no model, on the one it is given. Nothing is loaded
+/// now: the first turn loads the model and fits the conversation to it.
+fn first_model(
+    shared: &Arc<Shared>,
+    model: &Mutex<Option<String>>,
+    target: ResolvedModel,
+) -> (Agent, ContextFit) {
+    let spec = target.spec.clone();
+    *lock(&shared.root_model) = Some(target.clone());
+    let mut root = Agent::new(
+        ROOT_AGENT.into(),
+        Arc::clone(shared),
+        target,
+        true,
+        "root".into(),
+    );
+    let fit = root.adopt_first_model();
+    *lock(model) = Some(spec);
+    (root, fit)
+}
+
 /// Holds a session that has no model until one is set: messages wait in the root's queue and
 /// the status says a model is needed. Returns the root agent on the model it was given, or
 /// `None` when every handle is gone.
@@ -575,22 +599,18 @@ pub(super) async fn wait_for_model(
                 model: target,
                 reply,
             } => {
-                // Nothing is loaded now: the first turn loads the model and fits the
-                // conversation to it.
-                let spec = target.spec.clone();
-                *lock(&shared.root_model) = Some((*target).clone());
-                let mut root = Agent::new(
-                    ROOT_AGENT.into(),
-                    Arc::clone(shared),
-                    *target,
-                    true,
-                    "root".into(),
-                );
-                let fit = root.adopt_first_model();
-                *lock(model) = Some(spec);
+                let (root, fit) = first_model(shared, model, *target);
                 needs_model(false);
                 let _ = reply.send(Ok(fit));
                 return Some(root);
+            }
+            Command::ApplyNextModel => {
+                if let Some((target, applied)) = shared.controls.take_next_model() {
+                    let (root, _) = first_model(shared, model, target);
+                    needs_model(false);
+                    let _ = applied.send(());
+                    return Some(root);
+                }
             }
             Command::Compact { reply } => {
                 let _ = reply.send(Err(SwitchError::NoModel));

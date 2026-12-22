@@ -1,6 +1,6 @@
 // The persistent agents of an environment, in its window's Agents section: a compact list (name,
 // role, limits), and an edit view for one agent (add, rename, change the role or permissions, set
-// its initiative) that replaces the list until saved or cancelled. A new environment has none. An
+// its initiative, model) that replaces the list until saved or cancelled. A new environment has none. An
 // agent's permissions only narrow what the environment allows: MCP servers and plugins (all, none
 // or named) and a local-files-only lock. Each action is its own daemon call and applies at once;
 // the daemon announces the changed environment (`environments.changed`), which redraws the list.
@@ -14,7 +14,8 @@ import { Row } from "../components/SettingsRow";
 import type { DaemonClient } from "@imperium/client";
 import { AgentForm } from "./agents/AgentForm";
 import { AgentList } from "./agents/AgentList";
-import { useAgentActions, useAgentState, useAgentSuggestions } from "./agents/agentHooks";
+import { useAgentActions, useAgentModels, useAgentState, useAgentSuggestions } from "./agents/agentHooks";
+import { useSettings } from "../settings/settings";
 
 type Props = {
   /** The environment to manage the agents of; null while it is being created. */
@@ -35,6 +36,8 @@ export type EnvironmentAgentsHandle = { save: () => void };
 export function EnvironmentAgents({ environment, client, disabled, onOpenSession, ref, onDraftChange }: Props) {
   const s = useAgentState(environment, onDraftChange);
   const suggestions = useAgentSuggestions(client, environment, s.agents);
+  const { choices, failed } = useAgentModels(client, s.agents);
+  const { modelMarks } = useSettings();
   const { save, remove, open } = useAgentActions(client, environment, s);
   useImperativeHandle(ref, () => ({ save: () => void save() }));
   const { draft, agents, busy, error, notice, deleting } = s;
@@ -58,7 +61,9 @@ export function EnvironmentAgents({ environment, client, disabled, onOpenSession
         onDraft={s.setDraft}
         editing={draft.id === null ? null : (agents.find((agent) => agent.id === draft.id) ?? null)}
         busy={busy}
-        error={error}
+        error={error ?? failed}
+        models={choices}
+        modelMarks={modelMarks}
         environmentId={environment.id}
         client={client}
         disabled={disabled}
@@ -70,11 +75,12 @@ export function EnvironmentAgents({ environment, client, disabled, onOpenSession
   return (
     <AgentList
       agents={agents}
+      models={choices}
       suggestions={suggestions}
       deleting={deleting}
       busy={busy}
       disabled={disabled}
-      error={error}
+      error={error ?? failed}
       notice={notice}
       onDeleting={s.setDeleting}
       onRemove={(agent) => void remove(agent)}

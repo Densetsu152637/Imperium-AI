@@ -1371,3 +1371,190 @@ async fn moving_the_working_folders_restarts_an_idle_agent_as_its_agent() {
     state.start_project_agents();
     check(&state);
 }
+
+/// The model the fake endpoint was asked for when an agent's session was told `text`.
+fn model_asked(log: &Log, text: &str) -> Option<String> {
+    log.lock().unwrap().iter().rev().find_map(|body| {
+        let messages = body["messages"].as_array()?;
+        let system = messages.first()?["content"].as_str()?;
+        // The last user message only: a later turn repeats this one in its history.
+        let last = messages.iter().rfind(|m| m["role"] == "user")?;
+        let said = last["content"].as_str() == Some(text);
+        (system.contains("persistent agents") && said)
+            .then(|| body["model"].as_str().map(str::to_string))?
+    })
+}
+
+/// Waits for a session to be on `model` (a switch is made by the session's own task).
+async fn on_model(state: &Arc<DaemonState>, session_id: &str, model: &str) {
+    let session = state.session(session_id).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while session.model().as_deref() != Some(model) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("on {:?}, not {model}", session.model()));
+}
+
+#[tokio::test]
+async fn an_agent_runs_on_its_chosen_model_and_a_change_applies_from_the_next_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let gate: Gate = Arc::new(tokio::sync::watch::channel(false).0);
+    let url = fake_model_gated(Arc::clone(&log), Arc::clone(&gate)).await;
+    let state = daemon(home.path(), &url);
+    let mut connection = connect(&state);
+    let id = new_environment(&mut connection, folder.path());
+    let agent = call(
+        &mut connection,
+        "environments.agent_create",
+        json!({"environment_id": id, "name": "Planner", "model": "fake:other"}),
+    );
+    assert_eq!(agent["model"], "fake:other", "{agent}");
+    assert_eq!(agent["started"], true, "{agent}");
+    let session_id = agent["session_id"].as_str().unwrap().to_string();
+    say(&state, &session_id, "first").await;
+    assert_eq!(model_asked(&log, "first").as_deref(), Some("other"));
+
+    // Changed while a turn runs: that turn keeps its model, the next one takes the new one,
+    // also when its message was already waiting.
+    let session = state.session(&session_id).unwrap();
+    let mut events = session.subscribe();
+    session.send("slow job".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while model_asked(&log, "slow job").is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the turn reaches the model");
+    session.send("queued behind".into()).unwrap();
+    let update =
+        |model: &str| json!({"environment_id": id, "agent_id": agent["id"], "model": model});
+    let updated = call(
+        &mut connection,
+        "environments.agent_update",
+        update("fake:third"),
+    );
+    assert_eq!(updated["session_id"], session_id.as_str());
+    assert_eq!(updated["started"], true, "{updated}");
+    assert_eq!(session.model().as_deref(), Some("fake:other"));
+    gate.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut ended = 0;
+        while ended < 2 {
+            if matches!(
+                events.recv().await.unwrap().event,
+                SessionEvent::TurnCompleted { .. }
+            ) {
+                ended += 1;
+            }
+        }
+    })
+    .await
+    .expect("the held turn and the waiting one end");
+    assert_eq!(model_asked(&log, "slow job").as_deref(), Some("other"));
+    assert_eq!(model_asked(&log, "queued behind").as_deref(), Some("third"));
+    on_model(&state, &session_id, "fake:third").await;
+    say(&state, &session_id, "second").await;
+    assert_eq!(model_asked(&log, "second").as_deref(), Some("third"));
+    assert!(
+        Arc::ptr_eq(&state.session(&session_id).unwrap(), &session),
+        "the session is kept"
+    );
+
+    // Back to the default, again in the same session.
+    let cleared = call(&mut connection, "environments.agent_update", update(""));
+    assert!(cleared.get("model").is_none(), "{cleared}");
+    assert_eq!(cleared["session_id"], session_id.as_str());
+    on_model(&state, &session_id, "fake:m").await;
+    say(&state, &session_id, "third").await;
+    assert_eq!(model_asked(&log, "third").as_deref(), Some("m"));
+
+    // The choice is saved: a restarted daemon runs the agent on it.
+    call(
+        &mut connection,
+        "environments.agent_update",
+        update("fake:other"),
+    );
+    on_model(&state, &session_id, "fake:other").await;
+    drop((session, events, connection, state));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let state = daemon(home.path(), &url);
+    state.resume_sessions();
+    state.start_project_agents();
+    say(&state, &session_id, "after the restart").await;
+    assert_eq!(
+        model_asked(&log, "after the restart").as_deref(),
+        Some("other")
+    );
+}
+
+#[tokio::test]
+async fn an_agent_with_an_unavailable_model_does_not_start_and_says_which() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let state = daemon(home.path(), &fake_model(Arc::clone(&log)).await);
+    let mut connection = connect(&state);
+    let id = new_environment(&mut connection, folder.path());
+    // A local model that is not there, though a default model is configured.
+    let agent = call(
+        &mut connection,
+        "environments.agent_create",
+        json!({"environment_id": id, "name": "Planner", "model": "llamacpp:gone"}),
+    );
+    assert_eq!(agent["started"], false, "{agent}");
+    assert!(
+        agent["reason"].as_str().unwrap().contains("llamacpp:gone"),
+        "{agent}"
+    );
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    assert!(state.project_agents().agent(&agent_id).is_none());
+    assert!(state.sessions().is_empty(), "nothing ran on the default");
+    let update = |model: &str| json!({"environment_id": id, "agent_id": agent_id, "model": model});
+
+    // An endpoint that was removed.
+    let updated = call(
+        &mut connection,
+        "environments.agent_update",
+        update("removed:m"),
+    );
+    assert_eq!(updated["started"], false, "{updated}");
+    assert!(updated["reason"].as_str().unwrap().contains("removed:m"));
+    let listed = call(
+        &mut connection,
+        "environments.agent_list",
+        json!({"environment_id": id}),
+    );
+    assert!(
+        listed["agents"][0]["start_error"]
+            .as_str()
+            .unwrap()
+            .contains("removed:m"),
+        "{listed}"
+    );
+
+    // A usable one starts it; choosing an unusable one again stops it, keeping its session.
+    let started = call(
+        &mut connection,
+        "environments.agent_update",
+        update("fake:other"),
+    );
+    assert_eq!(started["started"], true, "{started}");
+    let session_id = started["session_id"].as_str().unwrap().to_string();
+    say(&state, &session_id, "remember this").await;
+    let stopped = call(
+        &mut connection,
+        "environments.agent_update",
+        update("removed:m"),
+    );
+    assert_eq!(stopped["started"], false, "{stopped}");
+    assert!(state.project_agents().agent(&agent_id).is_none());
+    let again = call(&mut connection, "environments.agent_update", update(""));
+    assert_eq!(again["started"], true, "{again}");
+    assert_eq!(again["session_id"], session_id.as_str());
+    on_model(&state, &session_id, "fake:m").await;
+}

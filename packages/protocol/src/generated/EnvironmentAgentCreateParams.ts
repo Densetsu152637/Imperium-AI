@@ -10,4 +10,8 @@ initiative?: Initiative,
 /**
  * The agent's permission profile; unrestricted when absent.
  */
-permissions?: AgentPermissions, };
+permissions?: AgentPermissions, 
+/**
+ * The agent's model (id, spec or alias); the default model when absent or empty.
+ */
+model?: string, };

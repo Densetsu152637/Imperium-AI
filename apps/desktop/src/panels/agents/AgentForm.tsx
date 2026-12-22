@@ -1,4 +1,4 @@
-// The Agents section's form: name, role and permissions of one agent, and its initiative once saved.
+// The Agents section's form: name, role, model and permissions of one agent, and its initiative once saved.
 
 import { ChevronLeft } from "lucide-react";
 import type { DaemonClient } from "@imperium/client";
@@ -10,6 +10,8 @@ import { Select } from "../../components/Select";
 import { Row } from "../../components/SettingsRow";
 import { Switch } from "../../components/Switch";
 import { AgentInitiative } from "../AgentInitiative";
+import type { ModelMarks } from "../../models/modelPrefs";
+import { type AgentModels, AgentModelField } from "./AgentModel";
 import type { Draft } from "./agentHooks";
 
 /** What the form shows and does. */
@@ -20,6 +22,9 @@ interface AgentFormProps {
   editing: EnvironmentAgent | null;
   busy: boolean;
   error: string | null;
+  /** The composer's models, and the user's marks on them. */
+  models: AgentModels;
+  modelMarks?: ModelMarks;
   environmentId: string;
   client: DaemonClient | null;
   disabled?: boolean;
@@ -28,12 +33,12 @@ interface AgentFormProps {
 }
 
 /** The form of one agent: add, or edit with its initiative. */
-export function AgentForm({ draft, onDraft, editing, busy, error, environmentId, client, disabled, onSave, onOpenSession }: AgentFormProps) {
+export function AgentForm({ draft, onDraft, editing, busy, error, models, modelMarks, environmentId, client, disabled, onSave, onOpenSession }: AgentFormProps) {
   return (
     <>
       <Row
         label={draft.id === null ? "New agent" : `Edit ${editing?.name ?? draft.name}`}
-        description="Name, role and permissions apply when you save the agent (Ctrl+S), not with the environment's Save. The Initiative select below applies as soon as you change it."
+        description="Name, role, model and permissions apply when you save the agent (Ctrl+S), not with the environment's Save. The Initiative select below applies as soon as you change it."
       >
         <button type="button" onClick={() => onDraft(null)} disabled={busy}>
           <ChevronLeft aria-hidden="true" /> Back to agents
@@ -59,6 +64,12 @@ export function AgentForm({ draft, onDraft, editing, busy, error, environmentId,
           onChange={(event) => onDraft({ ...draft, role: event.target.value })}
         />
       </Field>
+      <AgentModelField
+        value={draft.model}
+        choices={models}
+        marks={modelMarks}
+        onChange={(model) => onDraft({ ...draft, model })}
+      />
       <p className="muted environment-hint">
         Permissions only narrow what this environment already allows; its permission mode and safety checks still
         apply. They also bind the sessions this agent starts.
