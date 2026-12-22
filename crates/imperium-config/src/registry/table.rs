@@ -4,6 +4,7 @@ use SettingKind::{Bool, Integer, Number, Path as PathKind, PathList, SecretRef, 
 const STRING: SettingKind = SettingKind::String;
 const WRITE_POLICY: &[&str] = &["auto", "ask", "off"];
 const SESSION_SEARCH_SCOPE: &[&str] = &["environment", "all"];
+const MEMORY_CLOUD: &[&str] = &["allow", "index-only", "deny"];
 const LIST_MODELS: &[&str] = &["root", "all", "off"];
 const HARNESS_MODE: &[&str] = &["auto", "on", "off"];
 
@@ -133,6 +134,7 @@ pub static SETTINGS: &[SettingDef] = &[
     def("memory.session_search", "Session search", Bool, "Index sessions in the background so they can be searched, and let agents search earlier sessions."),
     choice("memory.session_search_scope", "Agents search sessions in", SESSION_SEARCH_SCOPE, "Environment: agents search only their own environment's sessions. All: every environment's."),
     def("memory.embedding_model", "Embedding model", STRING, "Model table id or <endpoint>:<model> of an embedding model for search by meaning; empty searches by keyword only."),
+    choice("memory.cloud", "Memories in hosted services", MEMORY_CLOUD, "Whether Imperium may send a saved memory to a hosted service that works on memories, such as a hosted embedding model: allow (all but entries marked share: local-only), index-only (names and descriptions, never the text), or deny. It does not change what a cloud chat model is shown in its prompt."),
     live(def("policy.personality", "Personality", STRING, "The voice the main agent uses with you: a personality from your personalities folder (which wins) or from a workflow pack. None turns it off; one that is not found falls back to the default. Applies to new sessions; subagents never get one.")),
     live(choice("policy.voice_strength", "Voice strength", &["on", "off"], "on applies the workflow pack's voice-strength rules to the selected personality, so its voice comes through; off leaves the personality's own text alone. Nothing is added when no pack has the rules, or when the personality is none. Applies to new sessions; subagents never get it.")),
     def("workflow.enabled", "Workflow packs", Bool, "Serve workflow packs and project instruction files to agents."),

@@ -1,4 +1,5 @@
 use ::ratio::host::DeniedBy;
+use imperium_memory::Confidence;
 use imperium_protocol::session::PermissionOption;
 use imperium_protocol::subagent_result::ResultLesson;
 
@@ -198,7 +199,7 @@ impl Agent {
             }
             return Ok(done);
         }
-        match memory.policy(scope) {
+        let confidence = match memory.policy(scope) {
             WritePolicy::Off => {
                 let text = format!("saving {} memories is turned off", scope.as_str());
                 return Err(self.denied(DeniedBy::Rule, text));
@@ -209,23 +210,26 @@ impl Agent {
                     scope.as_str(),
                     args.name,
                     args.description,
-                    truncate(&args.body, 600)
+                    preview(&args.body)
                 );
-                self.approve("memory_remember", &summary, DECLINED_SAVE)
+                let read = self
+                    .approve("memory_remember", &summary, DECLINED_SAVE)
                     .await?;
+                confidence(read && shown_whole(&args.body))
             }
-            WritePolicy::Auto => {}
-        }
+            WritePolicy::Auto => Confidence::Inferred,
+        };
+        let new = NewEntry {
+            name: args.name,
+            description: args.description,
+            kind: args.kind,
+            scope,
+            body: args.body,
+            source: format!("session {}", self.shared.session_id),
+        };
         let entry = memory
             .store
-            .save(NewEntry {
-                name: args.name,
-                description: args.description,
-                kind: args.kind,
-                scope,
-                body: args.body,
-                source: format!("session {}", self.shared.session_id),
-            })
+            .save_as(new, confidence)
             .map_err(|error| error.to_string())?;
         self.emit(SessionEvent::MemorySaved {
             name: entry.name.clone(),
@@ -262,15 +266,18 @@ impl Agent {
             "edit {} memory {}\n- {}\n+ {}",
             scope.as_str(),
             args.name,
-            edit_preview(&args.old_string),
-            edit_preview(&args.new_string)
+            preview(&args.old_string),
+            preview(&args.new_string)
         );
-        self.memory_write_gate(memory, scope, "memory_edit", &summary, "edit")
+        let read = self
+            .memory_write_gate(memory, scope, "memory_edit", &summary, "edit")
             .await?;
+        let confidence =
+            confidence(read && shown_whole(&args.old_string) && shown_whole(&args.new_string));
         let mut done = match (scope, &memory.environment) {
             (Scope::Environment, Some(environment)) => {
                 environment
-                    .edit(&args.name, &args.old_string, &args.new_string)
+                    .edit_as(&args.name, &args.old_string, &args.new_string, confidence)
                     .map_err(|error| error.to_string())?;
                 format!(
                     "edited {} in this environment's Memory.md (sessions started from now on read it)",
@@ -280,11 +287,12 @@ impl Agent {
             _ => {
                 memory
                     .store
-                    .edit(
+                    .edit_as(
                         &args.name,
                         &args.old_string,
                         &args.new_string,
                         &format!("session {}", self.shared.session_id),
+                        confidence,
                     )
                     .map_err(|error| error.to_string())?;
                 format!("edited {} (global)", args.name)
@@ -401,7 +409,8 @@ impl Agent {
     }
 
     /// The scope's write policy for a change to an existing memory: `off` refuses, `ask` shows
-    /// `summary` to the user, `auto` goes ahead.
+    /// `summary` to the user, `auto` goes ahead. The result is whether the user read `summary`
+    /// and said yes.
     async fn memory_write_gate(
         &self,
         memory: &SessionMemory,
@@ -409,7 +418,7 @@ impl Agent {
         tool: &str,
         summary: &str,
         verb: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let policy = if scope == Scope::Environment {
             memory.environment_policy()
         } else {
@@ -425,7 +434,7 @@ impl Agent {
                 let declined = format!("The user declined to {verb} this memory.");
                 self.approve(tool, summary, &declined).await
             }
-            WritePolicy::Auto => Ok(()),
+            WritePolicy::Auto => Ok(false),
         }
     }
 
@@ -443,7 +452,7 @@ impl Agent {
         environment
             .check_fits(&args.name, &args.description, &args.kind, &args.body)
             .map_err(|error| error.to_string())?;
-        match memory.environment_policy() {
+        let confidence = match memory.environment_policy() {
             WritePolicy::Off => {
                 let text = "saving environment memories is turned off".into();
                 return Err(self.denied(DeniedBy::Rule, text));
@@ -454,13 +463,21 @@ impl Agent {
                     "save environment memory {}: {}\n{}",
                     args.name, args.description, args.body
                 );
-                self.approve("memory_remember", &summary, DECLINED_SAVE)
+                let read = self
+                    .approve("memory_remember", &summary, DECLINED_SAVE)
                     .await?;
+                confidence(read)
             }
-            WritePolicy::Auto => {}
-        }
+            WritePolicy::Auto => Confidence::Inferred,
+        };
         let replaced = environment
-            .remember(&args.name, &args.description, &args.kind, &args.body)
+            .remember_as(
+                &args.name,
+                &args.description,
+                &args.kind,
+                &args.body,
+                confidence,
+            )
             .map_err(|error| error.to_string())?;
         self.emit(SessionEvent::MemorySaved {
             name: args.name.clone(),
@@ -585,17 +602,32 @@ pub(super) fn memory_instructions(memory: &SessionMemory, can_write: bool) -> St
     text
 }
 
-/// Most characters of an edit's old or new string shown in an approval prompt.
-const EDIT_PREVIEW_CHARS: usize = 2_000;
+/// Who stands behind a write: the user when they `read` all of it and said yes, else nobody.
+fn confidence(read: bool) -> Confidence {
+    if read {
+        Confidence::Confirmed
+    } else {
+        Confidence::Inferred
+    }
+}
 
-/// `text` whole, or its first [`EDIT_PREVIEW_CHARS`] characters marked as truncated, so an
-/// approval never silently shows less than what would be written.
-fn edit_preview(text: &str) -> String {
-    let count = text.chars().count();
-    if count <= EDIT_PREVIEW_CHARS {
+/// Most characters of a global memory's body, or of an edit's old or new string, shown in an
+/// approval prompt.
+const PREVIEW_CHARS: usize = 2_000;
+
+/// Whether [`preview`] shows all of `text`.
+fn shown_whole(text: &str) -> bool {
+    text.chars().count() <= PREVIEW_CHARS
+}
+
+/// `text` whole, or its first [`PREVIEW_CHARS`] characters marked as truncated, so an approval
+/// never silently shows less than what would be written.
+fn preview(text: &str) -> String {
+    if shown_whole(text) {
         return text.to_string();
     }
-    let kept: String = text.chars().take(EDIT_PREVIEW_CHARS).collect();
+    let count = text.chars().count();
+    let kept: String = text.chars().take(PREVIEW_CHARS).collect();
     format!("{kept}… (truncated, {count} characters in all)")
 }
 

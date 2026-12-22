@@ -744,6 +744,19 @@ impl Session {
             .map_err(|_| SessionClosed)
     }
 
+    /// [`Session::respond`] for the program that started the session, which answers in the user's
+    /// place: an allowed call runs all the same, but it is no approval of its text by the user.
+    pub fn respond_for_program(
+        &self,
+        request_id: u64,
+        decision: PermissionDecision,
+    ) -> Result<(), SessionClosed> {
+        if let Some(shared) = self.shared.0.get() {
+            shared.broker.note_program(request_id);
+        }
+        self.respond(request_id, decision)
+    }
+
     /// Whether the permission request still waits for an answer. Its events stay in the history
     /// after it was answered or taken back, and through a move or a restart, so the history alone
     /// does not say.

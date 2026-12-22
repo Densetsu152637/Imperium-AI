@@ -20,6 +20,8 @@ pub struct MemorySettings {
     /// A model table id (or `<endpoint>:<model>`) of an embedding model on an OpenAI-compatible
     /// endpoint; empty means keyword search only.
     pub embedding_model: String,
+    /// Which memories may be sent to a hosted service.
+    pub cloud: MemoryCloud,
 }
 
 impl Default for MemorySettings {
@@ -33,6 +35,7 @@ impl Default for MemorySettings {
             session_search: true,
             session_search_scope: SessionSearchScope::Environment,
             embedding_model: String::new(),
+            cloud: MemoryCloud::Allow,
         }
     }
 }
@@ -72,4 +75,49 @@ pub enum WritePolicy {
     Auto,
     Ask,
     Off,
+}
+
+/// Which memories may be sent to a hosted service (see docs/17-memory.md). The guard that reads
+/// it is `may_send_off_machine` in `imperium-memory`, which takes [`MemoryCloud::as_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryCloud {
+    /// All but the entries marked `share: local-only`.
+    Allow,
+    /// Names and descriptions, not bodies.
+    IndexOnly,
+    /// None.
+    Deny,
+}
+
+impl MemoryCloud {
+    /// The value as the settings file spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryCloud::Allow => "allow",
+            MemoryCloud::IndexOnly => "index-only",
+            MemoryCloud::Deny => "deny",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_is_read_as_it_is_spelled_and_allows_by_default() {
+        let read = |text: &str| toml::from_str::<MemorySettings>(text);
+        assert_eq!(read("").unwrap(), MemorySettings::default());
+        assert_eq!(read("").unwrap().cloud, MemoryCloud::Allow);
+        for cloud in [
+            MemoryCloud::Allow,
+            MemoryCloud::IndexOnly,
+            MemoryCloud::Deny,
+        ] {
+            let text = format!("cloud = \"{}\"", cloud.as_str());
+            assert_eq!(read(&text).unwrap().cloud, cloud, "{text}");
+        }
+        assert!(read("cloud = \"sometimes\"").is_err());
+    }
 }

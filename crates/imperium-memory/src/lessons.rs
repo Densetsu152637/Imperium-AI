@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use imperium_protocol::subagent_result::ResultLesson;
 
 use crate::environment::{self, EnvironmentMemory};
-use crate::{MemoryError, NewEntry, Scope, Store, looks_secret};
+use crate::{Confidence, MemoryError, NewEntry, Scope, Store, looks_secret};
 
 /// The entry type a proposed lesson is saved as.
 pub const KIND: &str = "lesson";
@@ -99,7 +99,8 @@ impl Proposal {
         }
     }
 
-    /// Saves the entry. Call it only after the user approved this proposal.
+    /// Saves the entry. Call it only after the user approved this proposal: it is marked
+    /// [`Confidence::Confirmed`].
     pub fn save(
         &self,
         scope: Scope,
@@ -107,21 +108,23 @@ impl Proposal {
         environment: Option<&EnvironmentMemory>,
         source: &str,
     ) -> Result<(), MemoryError> {
+        let confidence = Confidence::Confirmed;
         match (scope, environment) {
             (Scope::Environment, Some(environment)) => environment
-                .remember(&self.name, &self.trigger, KIND, &self.body)
+                .remember_as(&self.name, &self.trigger, KIND, &self.body, confidence)
                 .map(|_| ()),
             (Scope::Environment, None) => Err(MemoryError::NoScope("environment")),
-            (Scope::Global, _) => store
-                .save(NewEntry {
+            (Scope::Global, _) => {
+                let new = NewEntry {
                     name: self.name.clone(),
                     description: self.trigger.clone(),
                     kind: KIND.into(),
                     scope: Scope::Global,
                     body: self.body.clone(),
                     source: source.into(),
-                })
-                .map(|_| ()),
+                };
+                store.save_as(new, confidence).map(|_| ())
+            }
         }
     }
 }
@@ -323,6 +326,7 @@ mod tests {
             (KIND, "When A")
         );
         assert_eq!(saved.source, "session s1");
+        assert_eq!(saved.confidence, Confidence::Confirmed);
         plan[1]
             .check(Scope::Environment, Some(&environment))
             .unwrap();

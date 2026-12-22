@@ -880,7 +880,8 @@ impl Agent {
         {
             None => return Err(Failure::Stopped),
             Some(Approval::Allowed) => true,
-            Some(Approval::Declined(_)) => false,
+            // Only the user's own yes counts.
+            Some(Approval::AllowedUnread | Approval::Declined(_)) => false,
             // Nobody answered, so nothing is remembered.
             Some(Approval::TimedOut) => return Ok(false),
         };

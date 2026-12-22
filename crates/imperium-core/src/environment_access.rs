@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use imperium_api::{PermissionRule, RuleAction};
 use imperium_config::WritePolicy;
+use imperium_memory::Confidence;
 use imperium_memory::environment::EnvironmentMemory;
 use imperium_policy::permissions::{Target, evaluate};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
@@ -337,7 +338,13 @@ pub(crate) async fn request_memory(
         )
         .map_err(invalid)?;
     if policy == WritePolicy::Auto {
-        return write_memory(state, &env.id, &request, "memory.write.environment = auto");
+        return write_memory(
+            state,
+            &env.id,
+            &request,
+            Confidence::Inferred,
+            "memory.write.environment = auto",
+        );
     }
     let summary = format!(
         "Write the memory entry {} to the environment {} ({})'s Memory.md, requested over MCP. \
@@ -346,7 +353,13 @@ pub(crate) async fn request_memory(
     );
     let (id, wait) = (env.id.clone(), request.wait_s);
     ask(state, summary, wait, move |state| {
-        write_memory(&state, &id, &request, "the user's approval")
+        write_memory(
+            &state,
+            &id,
+            &request,
+            Confidence::Confirmed,
+            "the user's approval",
+        )
     })
     .await
 }
@@ -364,15 +377,17 @@ fn write_memory(
     state: &Arc<DaemonState>,
     id: &str,
     request: &EnvironmentMemoryRequest,
+    confidence: Confidence,
     by: &str,
 ) -> Outcome {
     let env = state.environments().get(id);
     let replaced = memory_of(state, id)?
-        .remember(
+        .remember_as(
             &request.name,
             &request.description,
             &request.kind,
             &request.body,
+            confidence,
         )
         .map_err(invalid)?;
     tracing::info!(environment = %id, entry = %request.name, replaced, by, "an environment memory entry was written over MCP");

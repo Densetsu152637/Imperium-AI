@@ -5,13 +5,25 @@ use crate::session::Reply;
 /// How a request for approval ended without the call being allowed, or that it was allowed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Approval {
+    /// The user answered this request with a yes, so they read what it showed.
     Allowed,
+    /// The call may run, but the user did not read this request: the tool was pre-approved or
+    /// allowed for the session, or the program that started the session answered.
+    AllowedUnread,
     /// A person declined, with the comment they left for the agent, if any.
     Declined(Option<String>),
     /// No person answered: a program's time for approvals ran out, or the session stopped or lost
     /// its clients.
     TimedOut,
 }
+
+impl Approval {
+    /// Whether the call may run.
+    fn allows(&self) -> bool {
+        matches!(self, Approval::Allowed | Approval::AllowedUnread)
+    }
+}
+
 use ::ratio::frame::Mode;
 use ::ratio::host::DeniedBy;
 use imperium_policy::permissions::session_allowance;
@@ -790,7 +802,7 @@ impl Agent {
                 false,
             )
             .await;
-        (approval != Approval::Allowed).then(|| self.denied_approval(call, name, &approval))
+        (!approval.allows()).then(|| self.denied_approval(call, name, &approval))
     }
 
     /// The rules on a loader tool's call (`tool_search`, `call_tool`), and an ask rule's
@@ -813,16 +825,20 @@ impl Agent {
     }
 
     /// Asks the user to approve a call to `tool`, unless an ask rule already had them approve this
-    /// call, or they allowed it for the session (and the session is not in ask-every-time mode). `declined` is what the agent is told when it
-    /// was not approved, followed by the user's comment, if they left one.
+    /// call, or they allowed it for the session (and the session is not in ask-every-time mode).
+    /// `declined` is what the agent is told when it was not approved, followed by the user's
+    /// comment, if they left one. When it was, the result is whether the user read this request
+    /// and said yes, rather than an ask rule's question, a pre-approval, an earlier allowance or a
+    /// program letting it run.
     pub(super) async fn approve(
         &self,
         tool: &str,
         summary: &str,
         declined: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        // The user answered the ask rule's question, not this request, so they did not read it.
         if self.rule_approved.load(Ordering::SeqCst) {
-            return Ok(());
+            return Ok(false);
         }
         let sticky = self.workspace.permissions().mode() != PermissionMode::Ask;
         let approval = self
@@ -837,7 +853,8 @@ impl Agent {
             )
             .await;
         let text = match approval {
-            Approval::Allowed => return Ok(()),
+            Approval::Allowed => return Ok(true),
+            Approval::AllowedUnread => return Ok(false),
             Approval::Declined(comment) => with_comment(declined, comment.as_deref()),
             Approval::TimedOut => declined.to_owned(),
         };
@@ -867,7 +884,7 @@ impl Agent {
             false,
         )
         .await
-            == Approval::Allowed
+        .allows()
     }
 
     /// Whether the user answered one of this root agent's requests in the running turn with a bare
@@ -957,7 +974,7 @@ impl Agent {
         if (!floored && self.shared.pre_approved.contains(tool))
             || (sticky && self.shared.allowed_for_session(tool, target))
         {
-            return Approval::Allowed;
+            return Approval::AllowedUnread;
         }
         // A program that has used up its time for waiting on approvals asks nothing more.
         if self
@@ -1002,16 +1019,21 @@ impl Agent {
         };
         let summary = summary.as_str();
         // Asked again when a stop took the request back while it waited.
-        let (decision, capped_when_asked) = loop {
+        let (request_id, (decision, capped_when_asked)) = loop {
             let (request_id, answer) = self.shared.broker.request();
             if let Some(outcome) = self
                 .ask_once(request_id, answer, tool, summary, offer.clone())
                 .await
             {
-                break outcome;
+                break (request_id, outcome);
             }
             // Stopped while it waited: the call waits for the resume, as a stopped agent does.
             self.hold_call_while_stopped().await;
+        };
+        let allowed = if self.shared.broker.take_by_program(request_id) {
+            Approval::AllowedUnread
+        } else {
+            Approval::Allowed
         };
         match decision {
             // The rules of `allow_always` and the mode of `allow_and_switch_mode` are the daemon's to
@@ -1020,7 +1042,7 @@ impl Agent {
                 PermissionDecision::Allow
                 | PermissionDecision::AllowAlways { .. }
                 | PermissionDecision::AllowAndSwitchMode,
-            ) => Approval::Allowed,
+            ) => allowed,
             Reply::Decided(PermissionDecision::AllowForSession) => {
                 // Remembered only where it was offered: an older client may send it for any call.
                 // An approval made in a capped turn covers this call only: remembered, it
@@ -1030,7 +1052,7 @@ impl Agent {
                 {
                     self.shared.allow_for_session(tool, target);
                 }
-                Approval::Allowed
+                allowed
             }
             Reply::Unanswered => Approval::TimedOut,
             Reply::Decided(PermissionDecision::Deny) => {
@@ -1275,7 +1297,7 @@ impl Agent {
                                 && imperium_policy::permissions::user_only_call(kind, &target)),
                     )
                     .await
-                && approval != Approval::Allowed
+                && !approval.allows()
             {
                 return self.denied_approval(call, name, &approval);
             }
@@ -1655,7 +1677,7 @@ impl Agent {
                         false,
                     ) => approval,
                 };
-                (approval != Approval::Allowed).then(|| {
+                (!approval.allows()).then(|| {
                     let text = self.denial_text(&approval);
                     denied(
                         DeniedBy::User,
@@ -1873,7 +1895,7 @@ impl Agent {
             Approval::TimedOut => rejections::UNANSWERED.into(),
             _ if self.shared.headless => rejections::DENIED_HEADLESS.into(),
             Approval::Declined(comment) => with_comment(rejections::DENIED, comment.as_deref()),
-            Approval::Allowed => rejections::DENIED.into(),
+            Approval::Allowed | Approval::AllowedUnread => rejections::DENIED.into(),
         }
     }
 
@@ -2540,7 +2562,7 @@ impl Agent {
                                 || imperium_policy::permissions::user_only_call(kind, &target)),
                     )
                     .await
-                && approval != Approval::Allowed
+                && !approval.allows()
             {
                 return self.denied_approval(call, &call.function.name, &approval);
             }

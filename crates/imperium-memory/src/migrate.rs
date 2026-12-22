@@ -28,8 +28,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::environment::{
-    EnvironmentMemory, Section, read_existing, section_text, sections, upsert_section, within_cap,
-    write_atomic,
+    EnvironmentMemory, Section, marks, read_existing, section_text, sections, upsert_section,
+    within_cap, write_atomic,
 };
 use crate::{Entry, KINDS, MemoryError, Scope, io, project_id, read_entry, today};
 
@@ -301,7 +301,8 @@ fn place(text: &mut String, entry: &Entry) -> Placed {
     if let Err(error) = EnvironmentMemory::check(&name, description, kind, body) {
         return Placed::Overflow(error.to_string());
     }
-    let section = section_text(&name, description, kind, body);
+    let marks = marks(entry.share, entry.confidence);
+    let section = section_text(&name, description, kind, &marks, body);
     let (updated, _) = upsert_section(text, &name, &section);
     if let Err(error) = within_cap(&updated) {
         return Placed::Overflow(error.to_string());
@@ -356,6 +357,7 @@ fn append_overflow(
             &entry.name,
             entry.description.trim(),
             &entry.kind,
+            &marks(entry.share, entry.confidence),
             entry.body.trim(),
         );
         if archived.contains(&section) {
@@ -438,6 +440,25 @@ mod tests {
 
     fn run(setup: &Setup, source: &Source) -> Option<Migrated> {
         migrate(setup.data.path(), "env", &setup.memory, source).unwrap()
+    }
+
+    #[test]
+    fn an_entrys_share_and_confidence_go_with_it() {
+        let setup = setup();
+        let source = private(&setup);
+        write_entry(&source.dir, "build", "How", "project", "Run make.");
+        let path = source.dir.join("build.md");
+        let marked = std::fs::read_to_string(&path).unwrap().replacen(
+            "source: test\n",
+            "source: test\nshare: local-only\nconfidence: inferred\n",
+            1,
+        );
+        std::fs::write(&path, marked).unwrap();
+        run(&setup, &source).expect("migrated");
+        let found = sections(&setup.memory.read());
+        assert_eq!(found[0].share, crate::Share::LocalOnly);
+        assert_eq!(found[0].confidence, crate::Confidence::Inferred);
+        assert_eq!(found[0].body, "Run make.");
     }
 
     #[test]
