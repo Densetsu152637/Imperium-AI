@@ -108,6 +108,13 @@ for package in imperium-core imperium-cli imperium-desktop; do
     exit 1
   fi
 done
+# The tree does not list the features of the package it is asked about, so the daemon's own are
+# read here (`default = ["testing"]` would pass above).
+features="$(cargo tree --locked -p imperium-core --edges normal --depth 0 --format '{p} [{f}]')"
+if grep -E '\[(.*,)?testing(,.*)?\]' <<<"$features"; then
+  echo "imperium-core enables its own testing feature in a normal build." >&2
+  exit 1
+fi
 # Positive controls: with dev edges the features are listed, so the greps above match the real
 # format.
 tree="$(cargo tree --locked -p imperium-github --edges all,features)"
