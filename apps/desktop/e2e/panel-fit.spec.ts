@@ -129,6 +129,25 @@ test("a control left out for want of room is shown again when the keyboard reach
   await expect(address).toBeInViewport({ ratio: 1 });
 });
 
+test("an error beside an empty state is never left out: the body scrolls to it", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openApp(page);
+  const preview = page.locator('.rail .panel[data-panel="preview"]');
+  const address = preview.getByRole("textbox", { name: "Preview address" });
+  await address.fill("https://example.com");
+  await address.press("Enter");
+  const alert = preview.getByRole("alert");
+  await expect(alert).toBeAttached();
+  // Focus elsewhere: the notice is the only copy of the error, so it is not moved outside the clip.
+  await page.getByRole("banner").getByRole("button", { name: "Settings" }).focus();
+  const body = page.locator("#panel-body-preview");
+  await expect(body).toHaveAttribute("tabindex", "0");
+  await alert.scrollIntoViewIfNeeded();
+  // Most of it at once: the notice can be a little taller than a stacked panel's body, which then scrolls over it.
+  await expect(alert).toBeInViewport({ ratio: 0.8 });
+  expect(await body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+});
+
 test("panels with content cut nothing but at the edge of a body that scrolls, at every window size", async ({ page, daemon }) => {
   fakeReview(daemon, "s1");
   daemon.models = MODEL_TABLE;

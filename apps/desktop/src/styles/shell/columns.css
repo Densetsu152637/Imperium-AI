@@ -342,8 +342,11 @@ button.icon-only.panel-tool .lucide {
   max-width: 100%;
 }
 
+/* So does a body that holds a notice or a command beside its empty state: the only copy of an
+   error or a command is never left out (docs/22), it is scrolled to. */
 .panel-body > .empty-state.compact:focus-within,
-.panel-body > :has(> .empty-state.compact):focus-within {
+.panel-body > :has(> .empty-state.compact):focus-within,
+.panel-body > :has(> .empty-state.compact):has(> .notice-box, > .review-command) {
   flex-wrap: nowrap;
   max-height: none;
   overflow: visible;
