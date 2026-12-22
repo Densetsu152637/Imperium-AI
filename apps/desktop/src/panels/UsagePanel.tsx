@@ -76,11 +76,15 @@ export function UsagePanel({ client }: { client: DaemonClient | null }) {
     <div className="resources usage">
       {error && <Notice tone="warn">{error}</Notice>}
       <section className="resource-section" aria-label="Budgets">
-        <h3>
-          <Gauge aria-hidden={true} /> Budgets
-        </h3>
+        {/* With no budgets the empty state's title names the section: a heading over it would leave
+            a stacked panel no room for the hint. */}
+        {statuses.length > 0 && (
+          <h3>
+            <Gauge aria-hidden={true} /> Budgets
+          </h3>
+        )}
         {statuses.length === 0 ? (
-          <p className="muted usage-empty">No budgets yet. Add them in Settings → Budgets.</p>
+          <EmptyState className="compact" title="No budgets yet" body="Add them in Settings → Budgets." />
         ) : (
           <ul className="budget-list">
             {statuses.map((status) => (

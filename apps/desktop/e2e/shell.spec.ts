@@ -266,7 +266,7 @@ test.describe("panel empty states at 1440x900", () => {
     const hints: [string, string][] = [
       ["Agents", "Subagents appear here when the agent delegates work."],
       ["Models", "Add one in Settings → Models"],
-      ["Usage", "No budgets yet. Add them in Settings → Budgets."],
+      ["Usage", "Add them in Settings → Budgets."],
       ["Worktrees", "Git worktrees of your environments appear here."],
       ["Review", "the harness has no repository."],
     ];

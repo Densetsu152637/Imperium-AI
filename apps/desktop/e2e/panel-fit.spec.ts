@@ -120,13 +120,32 @@ test("what comes first shows first: at 1440x900 every empty panel shows its titl
 });
 
 test("a control left out for want of room is shown again when the keyboard reaches it", async ({ page }) => {
-  // At 860 px Preview's bar is two rows, more than its stacked panel holds.
-  await page.setViewportSize({ width: 860, height: 900 });
+  // At 700 px high a stacked panel's body is lower than one control, so Preview's bar is left out.
+  await page.setViewportSize({ width: 860, height: 700 });
   await openApp(page);
   const address = page.locator('.rail .panel[data-panel="preview"]').getByRole("textbox", { name: "Preview address" });
   await expect(address).not.toBeInViewport();
   await address.focus();
+  // Nearly whole: the body, lower than the field with its ring, scrolls to it.
+  await expect(address).toBeInViewport({ ratio: 0.9 });
+});
+
+test("Preview's address bar is one row and Usage's empty line a title and a hint, whole at 860 px", async ({ page }) => {
+  await page.setViewportSize({ width: 860, height: 900 });
+  await openApp(page);
+  const preview = page.locator('.rail .panel[data-panel="preview"]');
+  const address = preview.getByRole("textbox", { name: "Preview address" });
+  const show = preview.getByRole("button", { name: "Show", exact: true });
   await expect(address).toBeInViewport({ ratio: 1 });
+  await expect(show).toBeInViewport({ ratio: 1 });
+  const [field, button] = [(await address.boundingBox())!, (await show.boundingBox())!];
+  expect(button.y).toBeLessThan(field.y + field.height);
+  expect(button.x).toBeGreaterThanOrEqual(field.x + field.width);
+  const usage = page.locator('.rail .panel[data-panel="usage"]');
+  await expect(usage.getByText("No budgets yet", { exact: true })).toBeInViewport({ ratio: 0.95 });
+  // One line: the hint no longer ends at "Settings →".
+  const hint = usage.getByText("Add them in Settings → Budgets.", { exact: true });
+  expect(await hint.evaluate((element) => element.getClientRects().length === 1 && element.getBoundingClientRect().height < 2 * Number.parseFloat(getComputedStyle(element).lineHeight))).toBe(true);
 });
 
 test("an error beside an empty state is never left out: the body scrolls to it", async ({ page }) => {
