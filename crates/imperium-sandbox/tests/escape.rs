@@ -2169,6 +2169,65 @@ while not os.path.exists('stop'):
         let swept = sweep(&lab.root).unwrap();
         assert!(swept.removed.contains(&folder), "{swept:?}");
         assert!(!has_profile(&id), "the sweep left the profile");
+        assert!(!folder.with_extension("profile").exists());
+
+        // The last command removed the whole run folder as its run was killed.
+        let run = Run::create(&lab.root).unwrap();
+        let id = run.id().to_owned();
+        let folder = run.keep().unwrap();
+        fs::remove_file(folder.with_extension("keep")).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(has_profile(&id));
+        sweep(&lab.root).unwrap();
+        assert!(!has_profile(&id), "a run without a folder left its profile");
+        assert!(!folder.with_extension("profile").exists());
+    }
+
+    const CLOSE_A_FOLDER: &str = r"
+import ctypes, os, sys
+api, kernel = ctypes.WinDLL('advapi32'), ctypes.WinDLL('kernel32')
+class Attributes(ctypes.Structure):
+    _fields_ = [('size', ctypes.c_ulong), ('descriptor', ctypes.c_void_p), ('inherit', ctypes.c_int)]
+def descriptor(text):
+    made = ctypes.c_void_p()
+    assert api.ConvertStringSecurityDescriptorToSecurityDescriptorW(text, 1, ctypes.byref(made), None)
+    return made
+mine = Attributes(ctypes.sizeof(Attributes), descriptor(sys.argv[1]), 0)
+assert kernel.CreateDirectoryW('shut', ctypes.byref(mine))
+open(os.path.join('shut', 'f'), 'w').write('x')
+assert api.SetFileSecurityW('shut', ctypes.c_ulong(0x80000004), descriptor('D:P(A;OICI;FA;;;SY)'))
+";
+
+    /// Line 8, with a folder the command made and closed to the user: the run folder goes when the run
+    /// ends, and with the sweep after a crash.
+    #[tokio::test]
+    async fn a_folder_the_command_closed_does_not_keep_the_run_folder() {
+        let (_serial, lab) = lab!();
+        let python = python!(lab);
+        let ws = lab.project(&[("a", "a")]);
+        for crashed in [false, true] {
+            let prepared = lab.prepare(&ws);
+            let access = format!(
+                "D:P(A;OICI;FA;;;{})(A;OICI;FA;;;{})",
+                current_user_sid().unwrap(),
+                capability_of(&prepared.run)
+            );
+            let done = lab
+                .run(&prepared, &python, &["-c", CLOSE_A_FOLDER, &access])
+                .await;
+            assert_eq!(done.outcome, Outcome::Exited(0), "{}", all_text(&done));
+            let folder = prepared.run.paths().folder.clone();
+            assert!(fs::read_dir(prepared.run.paths().workspace.join("shut")).is_err());
+            if crashed {
+                prepared.run.keep().unwrap();
+                fs::remove_file(folder.with_extension("keep")).unwrap();
+                let swept = sweep(&lab.root).unwrap();
+                assert!(swept.removed.contains(&folder), "{swept:?}");
+            } else {
+                prepared.run.discard().unwrap();
+            }
+            assert!(!folder.exists());
+        }
     }
 
     /// Whoever changed it, a run folder open to anything else starts nothing.

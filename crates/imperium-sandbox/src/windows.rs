@@ -16,7 +16,7 @@
 //!
 //! Where a process outside a package cannot carry such a capability, each run gets an AppContainer
 //! profile of its own instead ([`RunRoot::use_own_profiles`]), and its package SID takes the
-//! capability's place. A marker in the run folder says so, and the profile is deleted with the
+//! capability's place. A marker beside the run folder says so, and the profile is deleted with the
 //! folder, by the run or by the sweep.
 //!
 //! What a [`Backend::command`] returns is a launcher: this program again, which ends in
@@ -29,7 +29,9 @@
 //! no UI restrictions (Windows refuses them in a job nested in the unit's), so what keeps the
 //! desktop and the clipboard away is the container. Runs share the container's registry keys and
 //! named objects, so two hostile runs could signal each other. With the network on, the host's
-//! loopback stays closed: only an administrator can open it to an AppContainer.
+//! loopback stays closed: only an administrator can open it to an AppContainer. A command can make a
+//! folder whose access list denies even its owner (`OWNER RIGHTS`); its run folder then stays until an
+//! administrator removes it.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -58,12 +60,13 @@ use crate::{
     paths::{canonical, key, within},
 };
 
+mod cleanup;
+
+pub(crate) use cleanup::{forget_orphan, forget_profile, open_up};
+
 /// The container every run shares; a run's capability (or its own profile) is this name with a dot
 /// and the run's id.
 const CONTAINER: &str = "Imperium.Sandbox";
-
-/// Marks a run folder whose run has an AppContainer profile of its own.
-const PROFILE_FILE: &str = "profile";
 
 /// The label of a run folder: Low, inherited, so that Low processes may write there.
 const LOW_LABEL: &str = "S:(ML;OICI;NW;;;LW)";
@@ -131,17 +134,25 @@ fn folder_access(user: &str, own: &str) -> String {
     format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})(A;OICI;{MODIFY};;;{own})")
 }
 
-/// Whether `actual` (read back from Windows) is the list [`folder_access`] makes, and nothing more.
-fn is_folder_access(actual: &str, user: &str, own: &str) -> bool {
-    // Windows writes some users by a two-letter alias.
-    let user = if user == "S-1-5-18" {
+/// The access list of a folder closed to everyone but the system and the user, as SDDL.
+fn user_only(user: &str) -> String {
+    format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})")
+}
+
+/// How Windows writes the SID `user` in an access list: some users have a two-letter alias.
+fn listed_as(user: &str) -> &str {
+    if user == "S-1-5-18" {
         "SY"
     } else if user.starts_with("S-1-5-21-") && user.ends_with("-500") {
         "LA"
     } else {
         user
-    };
-    let expected = folder_access(user, own);
+    }
+}
+
+/// Whether `actual` (read back from Windows) is the list [`folder_access`] makes, and nothing more.
+fn is_folder_access(actual: &str, user: &str, own: &str) -> bool {
+    let expected = folder_access(listed_as(user), own);
     let entries = |sddl: &str| {
         sddl.find('(')
             .map_or_else(String::new, |at| sddl[at..].to_ascii_lowercase())
@@ -159,7 +170,7 @@ pub(crate) fn secure(folder: &Path, id: &str, own_profile: bool) -> io::Result<(
     labels::set_label(folder, LOW_LABEL)?;
     if own_profile {
         // The marker first: a crash in between leaves a marker without a profile, which is harmless.
-        fs::write(folder.join(PROFILE_FILE), b"")?;
+        fs::write(cleanup::profile_marker(folder), b"")?;
         make_profile(&identity.container)?;
     }
     Ok(())
@@ -188,34 +199,18 @@ pub(crate) fn pin(paths: &RunPaths, id: &str, own_profile: bool) -> io::Result<V
                 .open(folder)?,
         );
     }
-    if own_profile {
-        held.push(open_held(&paths.folder.join(PROFILE_FILE), false)?);
-    }
     Ok(held)
 }
 
-/// Opens (or makes) a file of Imperium's own in the run folder so that it can be neither renamed nor
-/// deleted while it is open.
-pub(crate) fn open_held(path: &Path, create: bool) -> io::Result<File> {
+/// Makes a file of Imperium's own in the run folder, which can be neither renamed nor deleted while it
+/// is open.
+pub(crate) fn create_held(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
-        .create_new(create)
+        .create_new(true)
         .share_mode(FILE_SHARE_READ_WRITE)
         .open(path)
-}
-
-/// Deletes the AppContainer profile of the run whose folder is `folder`, if it had one of its own.
-/// The folder must stay until this succeeds, so the next sweep can retry.
-pub(crate) fn forget_profile(folder: &Path) -> io::Result<()> {
-    let marker = folder.join(PROFILE_FILE);
-    if fs::symlink_metadata(&marker).is_err() {
-        return Ok(());
-    }
-    match folder.file_name().and_then(OsStr::to_str) {
-        Some(id) if is_run_id(id) => appcontainer::delete_profile(&scoped_name(id)),
-        _ => Ok(()),
-    }
 }
 
 /// Whether `id` has the form of a run's id, so no other name ever reaches a profile call.
@@ -228,7 +223,7 @@ fn is_run_id(id: &str) -> bool {
 fn make_profile(name: &str) -> io::Result<Sid> {
     let package = appcontainer::make_profile(name, "Imperium throwaway sandbox")?;
     let package_text = package.to_text()?;
-    let closed = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{})", current_user_sid()?);
+    let closed = user_only(&current_user_sid()?);
     let mut pending = vec![appcontainer::profile_folder(&package)?];
     while let Some(folder) = pending.pop() {
         if labels::access_of(&folder)?.contains(&package_text) {

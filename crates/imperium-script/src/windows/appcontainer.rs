@@ -44,7 +44,7 @@ use windows_sys::Win32::{
             DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
         },
         NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetFileSecurityW,
     },
     Storage::FileSystem::{FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_DATA},
     System::Com::CoTaskMemFree,
@@ -517,6 +517,26 @@ pub fn set_protected(path: &Path, closed: &str) -> Result<(), String> {
             path.display(),
             io::Error::from_raw_os_error(status as i32)
         ));
+    }
+    Ok(())
+}
+
+/// Sets the access list of `path` alone to `closed`, a protected one (`D:P...`). Unlike
+/// [`set_protected`] it changes nothing `path` holds, so it is safe where that may be a link.
+pub fn set_protected_alone(path: &Path, closed: &str) -> io::Result<()> {
+    let descriptor = Descriptor::from_sddl(closed)?;
+    let name = wide(path);
+    // SAFETY: `name` is NUL-terminated; the descriptor is valid for the call; only its access list
+    // is read.
+    let set = unsafe {
+        SetFileSecurityW(
+            name.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor.as_ptr(),
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
