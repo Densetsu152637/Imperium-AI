@@ -102,9 +102,13 @@ impl Agent {
 
     /// Answers a call when the task's structured report decides it: `submit_report` itself, and
     /// any call once the report has failed for good. `None` for every other call.
-    pub(in crate::agent) fn answer_report_call(&self, call: &ToolCall) -> Option<String> {
+    pub(in crate::agent) fn answer_report_call(
+        &self,
+        call: &ToolCall,
+        name: &str,
+        arguments: &str,
+    ) -> Option<String> {
         let task = self.shared.agents.report(&self.id)?;
-        let name = call.function.name.as_str();
         if task.exhausted() {
             let refused = format!(
                 "error: {}. The task has failed and no more tools run; stop here.",
@@ -118,7 +122,7 @@ impl Agent {
         let Some(started) = self.tool_started(call, name, "submit the report".into()) else {
             return Some(self.tool_finished(call, name, false, WITHDRAWN.into(), None));
         };
-        let (ok, output) = match self.submit_report(task, &call.function.arguments) {
+        let (ok, output) = match self.submit_report(task, arguments) {
             Ok(output) => (true, output),
             Err(error) => (false, format!("error: {error}")),
         };
