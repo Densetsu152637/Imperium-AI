@@ -4,6 +4,9 @@
 import { expect, test } from "./fixtures.ts";
 import { messageBox, openApp, panel } from "./journeys/journey.ts";
 
+// The app's own default arrangement in a full-size window, so the transcript has room to scroll.
+test.use({ viewport: { width: 1440, height: 900 }, store: { layout: { environment: "env-demo", session: "s1" } } });
+
 test("small scroll steps up leave the end of the transcript, and scrolling down follows again", async ({ page, daemon }) => {
   const live = daemon.live("s1");
   await openApp(page);
