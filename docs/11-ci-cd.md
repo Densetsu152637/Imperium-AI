@@ -18,7 +18,7 @@ updates.
 | `github-live.yml`   | Weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
 | `skill-corpus.yml`  | Weekly, manual run, same-repository pull requests that change the skill loader or its tests | Runs the skill loader over a fresh checkout of the public skills repository (needs the network; informational) |
 | `searxng-live.yml`  | Manual run, same-repository pull requests that change the SearXNG pin, launcher, install code or scripts | The managed local SearXNG on three operating systems: the spike against a fake engine, and the real install (informational) |
-| `phone.yml`         | Pull requests and pushes to `experimental` that change the phone app or what it reads, manual run | Builds the phone app's Android debug APK and an iOS simulator app and launches each on an emulator and a simulator (see [Mobile](#mobile)) |
+| `phone.yml`         | Pull requests (not into `release/<version>`) and pushes to `experimental` that change the phone app or what it reads, manual run | Builds the phone app's Android debug APK and an iOS simulator app and launches each on an emulator and a simulator (see [Mobile](#mobile)) |
 | `lookup-packs.yml`  | Weekly, manual run, same-repository pull requests that change the lock, the builders or the workflow | Builds the real lookup packs from their pinned upstream artifacts, twice, and checks they are identical and answer lookups (informational) |
 
 ### Checks (`ci.yml`)
@@ -746,7 +746,8 @@ vLLM is never packaged (see [04](04-models-and-routing.md#runtimes)).
 ## Mobile
 
 `phone.yml` builds `apps/phone` (Tauri 2 mobile) for every change under the paths it lists, so
-other pull requests do not pay for it. Four jobs, none signed:
+other pull requests do not pay for it. Pull requests into `release/<version>` skip these jobs; the
+train's own pull request runs them. Four jobs, none signed:
 
 - `android-build` builds the debug APK for arm64 and x86_64 and uploads it
   (`imperium-phone-debug-apk`).
