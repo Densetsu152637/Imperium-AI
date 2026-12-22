@@ -340,7 +340,7 @@ impl RatioHost {
                 (score > 0).then_some((score, spec))
             })
             .collect();
-        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         found.truncate(names.len() + MAX_FOUND);
         let schemas: Result<Vec<Value>, HostError> =
             found.into_iter().map(|(_, spec)| schema_of(spec)).collect();
