@@ -1583,7 +1583,10 @@ The session's rules and approvals are untouched, and the session's own mode come
 the turn **and its subagents** are over. Subagents share the session's permissions, so the cap
 is held until none is working (a paused one is cancelled). If the turn does not end in time the
 session is stopped and stays capped until the turn really ends, so resuming it later does not
-run it uncapped. If a turn of the user's own got the session first, the wake message is taken
+run it uncapped. The cap lives in the daemon's memory, so what would need it later does not run
+without it: a wake message still waiting in the queue when the daemon stops is not restored (a
+notice says so), and a subagent that worked in a capped turn is
+[not continued](03-agent-engine.md#agent-state) once the cap is over. If a turn of the user's own got the session first, the wake message is taken
 back out of the queue and the comments are looked at again later. The user's later messages are
 **not** capped, with the comment text still in the history; the card says so until it is
 acknowledged.
