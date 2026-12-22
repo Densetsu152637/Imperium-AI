@@ -30,6 +30,11 @@ pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
         "harness.select" => apply_saved(state, |next, fresh| {
             next.harness.select.clone_from(&fresh.harness.select);
         }),
+        // Read when a session is created, so new sessions use it at once; a running session
+        // keeps what it started with.
+        "harness.code_mode" => apply_saved(state, |next, fresh| {
+            next.harness.code_mode = fresh.harness.code_mode;
+        }),
         "runtime.llamacpp.custom_path" => apply_saved(state, |next, fresh| {
             next.runtime
                 .llamacpp

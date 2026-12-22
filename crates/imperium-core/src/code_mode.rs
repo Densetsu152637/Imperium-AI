@@ -64,15 +64,7 @@ pub fn runner(
     }
     let launcher = RUNNER
         .get_or_init(|| {
-            let worker = std::env::var_os("IMPERIUM_SCRIPT_WORKER")
-                .map(PathBuf::from)
-                .filter(|worker| worker.is_file())
-                .or_else(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|exe| imperium_script::worker_beside(&exe))
-                });
-            let Some(worker) = worker else {
+            let Some(worker) = locate_worker() else {
                 tracing::warn!(
                     "code mode is unavailable: the worker (imperium-script) is not installed \
                      beside the daemon"
@@ -85,6 +77,74 @@ pub fn runner(
         })
         .clone()?;
     Some(launcher)
+}
+
+/// The worker this daemon would start: `named` (`IMPERIUM_SCRIPT_WORKER`) when it is a file, else
+/// the one installed beside `daemon`.
+fn find_worker(named: Option<PathBuf>, daemon: Option<PathBuf>) -> Option<PathBuf> {
+    named
+        .filter(|worker| worker.is_file())
+        .or_else(|| daemon.and_then(|exe| imperium_script::worker_beside(&exe)))
+}
+
+fn locate_worker() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(worker) = testing::worker() {
+        return Some(worker).filter(|worker| worker.is_file());
+    }
+    find_worker(
+        std::env::var_os("IMPERIUM_SCRIPT_WORKER").map(PathBuf::from),
+        std::env::current_exe().ok(),
+    )
+}
+
+/// Why sessions get no `run_script` although `mode` asks for it; `None` when code mode is off or
+/// the worker is there. The settings show this with `harness.code_mode`.
+#[must_use]
+pub fn unavailable(mode: imperium_config::HarnessMode) -> Option<&'static str> {
+    if mode == imperium_config::HarnessMode::Off {
+        return None;
+    }
+    let started = RUNNER.get().map(Option::is_some);
+    reason(started, || locate_worker().is_some())
+}
+
+/// `started` is what [`RUNNER`] holds (`None` until the first code-mode session); once set, it
+/// decides, and `installed` is not asked.
+fn reason(started: Option<bool>, installed: impl FnOnce() -> bool) -> Option<&'static str> {
+    match started {
+        Some(true) => None,
+        Some(false) => Some(
+            "Not available until the daemon restarts: the worker (imperium-script) was not \
+             installed when code mode was first used.",
+        ),
+        None => (!installed()).then_some(
+            "Not available: the worker (imperium-script) is not installed beside the daemon.",
+        ),
+    }
+}
+
+/// The integration tests' hook: the worker file to use instead of looking for one.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    use std::{
+        path::PathBuf,
+        sync::{Mutex, PoisonError},
+    };
+
+    static WORKER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    /// From now on only `path` is looked at; a path that is no file means "not installed".
+    pub fn set_worker(path: PathBuf) {
+        *WORKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
+    }
+
+    pub(super) fn worker() -> Option<PathBuf> {
+        WORKER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// Whether code mode was enabled in this daemon, so its labels must follow the working folders.
@@ -211,5 +271,30 @@ mod tests {
         assert!(!enabled());
         #[cfg(windows)]
         assert!(imperium_script::windows::labels::status().is_err());
+    }
+
+    #[test]
+    fn a_named_worker_that_is_no_file_falls_back_to_the_one_beside_the_daemon() {
+        let folder = tempfile::tempdir().unwrap();
+        let daemon = folder.path().join("imperium-core");
+        let nothing = folder.path().join("nothing");
+        assert_eq!(
+            find_worker(Some(nothing.clone()), Some(daemon.clone())),
+            None
+        );
+        let beside = folder
+            .path()
+            .join(format!("imperium-script{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&beside, "").unwrap();
+        assert_eq!(find_worker(Some(nothing), Some(daemon)), Some(beside));
+    }
+
+    #[test]
+    fn a_missing_worker_is_explained_until_a_restart_once_looked_for() {
+        assert!(unavailable(imperium_config::HarnessMode::Off).is_none());
+        assert!(reason(None, || true).is_none());
+        assert!(reason(None, || false).unwrap().contains("not installed"));
+        assert!(reason(Some(true), || false).is_none());
+        assert!(reason(Some(false), || true).unwrap().contains("restarts"));
     }
 }

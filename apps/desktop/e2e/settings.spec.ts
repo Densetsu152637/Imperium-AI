@@ -371,3 +371,25 @@ test.describe("light theme", () => {
     });
   }
 });
+
+test("Code mode is a choice on the Agents pane: a change is saved and a missing worker is explained", async ({ page, daemon }) => {
+  const reason = "Not available: the worker (imperium-script) is not installed beside the daemon.";
+  let row = entry("harness.code_mode", "Code mode", "enum", "off", "off", { options: ["off", "on", "auto"], description: "Offer the agent run_script." });
+  const saved: unknown[] = [];
+  daemon.config = [row];
+  daemon.on("config.set", (params) => {
+    const { value } = params as { value: string };
+    saved.push(params);
+    row = { ...row, value, source: "user", description: value === "off" ? row.description : `Offer the agent run_script. ${reason}` };
+    daemon.config = [row];
+    return { entry: row, restart: false, overridden: false };
+  });
+  const settings = await openSettings(page);
+  await pane(settings, "Agents").click();
+  await expect(settings.getByText(reason)).toHaveCount(0);
+
+  await choose(page, settings, "Code mode", /^On/);
+  await expect.poll(() => saved).toEqual([{ key: "harness.code_mode", value: "on" }]);
+  await expect(settings.getByRole("combobox", { name: "Code mode", exact: true })).toContainText("On");
+  await expect(settings.getByText(reason)).toBeVisible();
+});
