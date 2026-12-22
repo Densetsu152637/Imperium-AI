@@ -27,7 +27,9 @@
 //! (`model.chat` offers the agent's tools and returns the model's calls; `tools.dispatch`,
 //! `tools.dispatch_all` and `tools.refuse` answer them, each result paired with its call).
 //!
-//! Host API 8 keeps backend thinking caps advisory and declines Ratio-defined tools.
+//! A program's `effort` and `thinking` reach the model (`thinking.rs`); a local model's thinking
+//! is counted and ended at its cap (`resend.rs` says what follows), so the cap is enforced there
+//! and advisory on a hosted model. Host API 8 declines Ratio-defined tools.
 //! Imperium's harnesses grant no commitment keys until the host has a commitment store.
 //!
 //! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
@@ -51,7 +53,9 @@ mod observe;
 mod ops;
 mod program;
 mod requests;
+mod resend;
 mod store;
+mod thinking;
 mod turn;
 
 use std::collections::{BTreeMap, HashMap};
@@ -248,6 +252,9 @@ pub struct RatioHost {
     entry_may_replace: bool,
     /// Whether this turn's message was appended to the main conversation.
     turn_appended: Mutex<bool>,
+    /// The main conversation's latest reply was an answer, with no tool call: a harness agent's
+    /// call from here on checks it, which the session is told once.
+    answered: AtomicBool,
     text: Option<Arc<dyn TextSink>>,
     observer: Option<Arc<dyn Observer>>,
     safe_points: Option<Arc<dyn SafePoints>>,
@@ -397,6 +404,7 @@ impl RatioHost {
             entry_package: config.entry_package,
             entry_may_replace: config.entry_may_replace,
             turn_appended: Mutex::new(false),
+            answered: AtomicBool::new(false),
             text: config.text,
             observer: config.observer,
             safe_points: config.safe_points,
@@ -470,6 +478,7 @@ impl RatioHost {
     pub fn new_turn(&self) {
         *lock(&self.seed) = fresh_seed();
         *lock(&self.turn_appended) = false;
+        self.answered.store(false, Ordering::SeqCst);
         self.convs.new_turn();
     }
 

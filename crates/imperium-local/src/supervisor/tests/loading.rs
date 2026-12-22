@@ -306,3 +306,26 @@ async fn a_model_reports_its_slots_before_and_after_loading() {
     drop(supervisor.acquire("a", "s/root").await.unwrap());
     assert_eq!(supervisor.slots("a"), Some(2));
 }
+
+#[test]
+fn a_model_says_its_reply_cap_and_thinking_allowance_unless_they_are_off() {
+    let supervisor = supervisor(Arc::new(FakeLauncher::default()));
+    assert_eq!(supervisor.reply_cap("a"), Some(8192));
+    assert_eq!(supervisor.reply_cap("not installed"), None);
+    assert_eq!(supervisor.thinking_allowance("a"), Some(4096));
+
+    let off = Supervisor::start(
+        vec![model("a", 6)],
+        LlamaCppSettings {
+            max_output_tokens: 0,
+            max_thinking_tokens: 0,
+            ..settings()
+        },
+        Runtimes::default(),
+        &hardware(),
+        Arc::new(FakeLauncher::default()),
+    );
+    assert_eq!(off.reply_cap("a"), None);
+    assert_eq!(off.reply_reserve("a"), Some(8192), "still planned for");
+    assert_eq!(off.thinking_allowance("a"), None);
+}

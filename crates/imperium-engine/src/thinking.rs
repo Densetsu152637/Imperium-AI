@@ -131,7 +131,9 @@ impl ThinkingWatch {
         let tokens = self.tokens();
         let why = match self.stopped {
             Some(ThinkingStop::Repeating) => {
-                format!("the local model {model} repeated itself while thinking (about {tokens} tokens)")
+                format!(
+                    "the local model {model} repeated itself while thinking (about {tokens} tokens)"
+                )
             }
             _ => format!(
                 "the local model {model} thought for about {tokens} tokens without answering, the most one call may (runtime.llamacpp.max_thinking_tokens)"

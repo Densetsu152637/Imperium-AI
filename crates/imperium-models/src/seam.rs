@@ -288,11 +288,18 @@ mod tests {
         };
         let mut body = json!({});
         seam.apply(&mut body, switch, "m", false);
-        assert_eq!(body, json!({ "chat_template_kwargs": { "enable_thinking": false } }));
+        assert_eq!(
+            body,
+            json!({ "chat_template_kwargs": { "enable_thinking": false } })
+        );
 
         let mut other = json!({});
         seam.apply(&mut other, SeamSupport::default(), "m", false);
-        assert_eq!(other, json!({}), "an endpoint that may refuse the field is not sent it");
+        assert_eq!(
+            other,
+            json!({}),
+            "an endpoint that may refuse the field is not sent it"
+        );
         let mut unset = json!({});
         RequestSeam::default().apply(&mut unset, switch, "m", false);
         assert_eq!(unset, json!({}));

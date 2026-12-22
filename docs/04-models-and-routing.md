@@ -721,7 +721,8 @@ reuses the same `llama-server`. What changed is how long a slot is held:
   `finish_reason = "length"` (or fails with "Context size has been exceeded.") is retried once,
   without a cap and with the whole context reserved, after a `Notice`; only the retry's reply is
   kept in the conversation. A call that was sent uncapped is not retried, since the retry would be
-  the same request. A prompt larger than its estimate is logged as a warning, so how often the
+  the same request. A reply that is only [thinking](#thinking-allowance-of-local-models) is
+  never retried without a cap: it is sent again with thinking off. A prompt larger than its estimate is logged as a warning, so how often the
   pool is overcommitted is visible. vLLM manages its own paged KV cache, so a vLLM lease reserves no
   tokens and carries no `max_tokens`.
 - **A queue.** Calls that find every slot busy, or too few tokens left in the pool, wait for at
@@ -1968,12 +1969,46 @@ its host (every endpoint speaks Chat Completions):
 | Backend | What is sent |
 |---|---|
 | OpenAI and other OpenAI-compatible services | `reasoning_effort`: `low`, `medium`, `high` (`max` is sent as `high`, the highest level every server accepts) |
-| llama.cpp, vLLM, Ollama (local servers) | the same `reasoning_effort`; llama.cpp hands it to the chat template, so templates without levels only see that reasoning is on. llama.cpp has no per-request thinking budget (only the server's `--reasoning-budget`), so none is sent. A call on a llama.cpp slot at `low` effort also sends `chat_template_kwargs: {"enable_thinking": false}`, which switches thinking off in templates that have the switch (others ignore it); every other effort sends no such field, so those requests are unchanged and the template's own default applies. An evaluation's explicit `--chat-template-kwargs` is merged over it (its keys win), and `--thinking` sets `enable_thinking` itself |
+| llama.cpp, vLLM, Ollama (local servers) | the same `reasoning_effort`; llama.cpp hands it to the chat template, so templates without levels only see that reasoning is on. llama.cpp has no per-request thinking budget (only the server's `--reasoning-budget`), so none is sent; Imperium [ends the thinking itself](#thinking-allowance-of-local-models). A call on a llama.cpp slot at `low` effort also sends `chat_template_kwargs: {"enable_thinking": false}`, which switches thinking off in templates that have the switch (others ignore it); every other effort sends no such field, so those requests are unchanged and the template's own default applies. An evaluation's explicit `--chat-template-kwargs` is merged over it (its keys win), and `--thinking` sets `enable_thinking` itself |
 | OpenRouter (`openrouter.ai`) | `reasoning: {"effort": ...}`, `max` included |
 | Anthropic (`api.anthropic.com`, its OpenAI-compatible endpoint, which ignores `reasoning_effort`) | `thinking: {"type": "enabled", "budget_tokens": N}` with 1024, 4096, 12288 or 24000 tokens; `max_tokens` is set to the budget plus 8000 when the call sets none, and a smaller cap shrinks the budget (no thinking below 1024). Claude 5 models think adaptively whatever the budget |
 | DeepSeek (`deepseek.com`), Mistral (`mistral.ai`) | nothing: no effort control is known |
 
-Summaries for compaction and session titles are sent no effort.
+A Ratio profile's calls carry what its program asks: `opts.thinking` and `opts.effort` of the call,
+else the frame's `thinking` and `effort`. `thinking: { off: true }`, a `budget_tokens` of 0 and
+`effort: low` turn a local model's thinking off. A program that asks for nothing sends nothing (the
+session's effort is not used), and one that asks for what the endpoint does not take gets a notice
+once a session: Anthropic's form is a thinking budget, which refuses the temperature most programs
+set, so none is sent there.
+
+Side calls with no tools (the summary of a compaction or of a finished task, the session title, the
+auto-mode classifier, the rewrite of a message, an image's description, an MCP server's sampling
+request) need no deliberation: a llama.cpp model is asked to answer without thinking
+(`enable_thinking: false`), each with its own `max_tokens`. A local summary may take 4,096 tokens.
+
+#### Thinking allowance of local models
+
+**Implemented.** A local model may think for `runtime.llamacpp.max_thinking_tokens` tokens in one
+call (default 4,096; 0 is no limit). It bounds one call, never how many calls an agent makes, and
+hosted models are not affected. Imperium counts the reasoning as it streams, in the native loop and
+in a Ratio profile's calls alike. A token is counted per streamed fragment, or per four characters
+when that is more.
+
+- **At the allowance**, or when the reasoning repeats one block at least four times in a row, the
+  request is ended and the call is sent once more with thinking off, after a notice. The resend
+  carries the last 8,000 bytes of the reasoning (about 2,000 tokens) with the instruction to use
+  what it settled, so the model goes on from its work. Reasoning that repeated itself is not
+  carried. It joins only that request, never the conversation.
+- **A hard task** is therefore answered from the reasoning done so far, not refused. When the answers
+  suffer, raise the allowance; keep `max_output_tokens` above it, since the reply limit counts the
+  thinking and the answer together.
+- **A model that thinks on** although thinking is off (its template has no switch) fails the call
+  with a message that names the settings. There is no third request.
+- **A program's own cap** (`thinking.budget_tokens`) counts too: the lower of the two applies.
+- Only reasoning the server reports as such (`reasoning_content`) is counted. Thinking that a
+  server leaves in the reply text is bounded by the reply limit. A vLLM model is sent
+  `reasoning_effort: low` on the resend, which its template may ignore.
+- A knowledge agent's answers are bounded by the reply limit only.
 
 #### Per-call effort
 

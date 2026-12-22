@@ -618,33 +618,31 @@ impl Agent {
         let seam = crate::thinking::side_call(model.local);
         // The summary's length is asked for in its prompt; an endpoint's reply is not capped.
         let max_tokens = if model.local {
-            Some(
-                ticket
-                    .max_tokens()
-                    .map_or(MAX_LOCAL_SUMMARY_REPLY, |room| {
-                        room.min(MAX_LOCAL_SUMMARY_REPLY)
-                    }),
-            )
+            Some(ticket.max_tokens().map_or(MAX_LOCAL_SUMMARY_REPLY, |room| {
+                room.min(MAX_LOCAL_SUMMARY_REPLY)
+            }))
         } else {
             ticket.max_tokens()
         };
         let started = Instant::now();
         let completion = self
-            .until_stopped(ticket.client.stream_seam(
-                ChatRequest {
-                    model: &model.model,
-                    messages: request,
-                    tools: &[],
-                    slot: ticket.slot(),
-                    max_tokens,
-                    // A summary needs no deliberation: a local model that can reason is asked
-                    // for the least, which also reaches one with no switch for its thinking.
-                    effort: (model.local && model.reasons(self.shared.local.as_deref()))
-                        .then_some(Effort::Low),
-                },
-                &seam,
-                &mut ignore,
-            ))
+            .until_stopped(
+                ticket.client.stream_seam(
+                    ChatRequest {
+                        model: &model.model,
+                        messages: request,
+                        tools: &[],
+                        slot: ticket.slot(),
+                        max_tokens,
+                        // A summary needs no deliberation: a local model that can reason is asked
+                        // for the least, which also reaches one with no switch for its thinking.
+                        effort: (model.local && model.reasons(self.shared.local.as_deref()))
+                            .then_some(Effort::Low),
+                    },
+                    &seam,
+                    &mut ignore,
+                ),
+            )
             .await;
         drop(ticket);
         let completion = completion?.map(|sent| sent.completion);

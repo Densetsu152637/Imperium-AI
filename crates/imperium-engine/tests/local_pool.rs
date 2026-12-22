@@ -3,14 +3,14 @@
 //! overflow) once without a cap. The local runtime and the model are scripted fakes.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest, LocalWait};
-use imperium_api::{FunctionCall, ToolCall, Usage};
+use imperium_api::{Effort, FunctionCall, ToolCall, Usage};
 use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
-use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, ModelError};
+use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, ModelError, StreamDelta};
 use imperium_protocol::session::{LocalWaitReason, SessionEvent};
 use imperium_tools::Workspace;
 
@@ -23,11 +23,17 @@ struct Pool {
     requests: Mutex<Vec<LocalRequest>>,
     /// Leases carry no cap, as for a model with no output cap or a prompt that fills the context.
     never_cap: bool,
+    /// The most tokens a call may think.
+    allowance: Option<u32>,
 }
 
 impl LocalModels for Pool {
     fn availability(&self, _model: &str) -> Availability {
         Availability::Loaded
+    }
+
+    fn thinking_allowance(&self, _model: &str) -> Option<u32> {
+        self.allowance
     }
 
     fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
@@ -56,9 +62,41 @@ struct Script {
     seen: Mutex<Vec<(Option<u32>, String)>>,
     /// How long the de-reference rewrite call stalls before it answers.
     rewrite_stall: Duration,
+    /// How many of the next calls think without end before they would answer.
+    thinkers: AtomicUsize,
+    /// The effort of each request.
+    efforts: Mutex<Vec<Option<Effort>>>,
 }
 
 impl ChatClient for Script {
+    fn stream_deltas<'a>(
+        &'a self,
+        request: ChatRequest<'a>,
+        on_delta: &'a mut (dyn FnMut(StreamDelta<'_>) + Send),
+    ) -> ChatFuture<'a> {
+        self.efforts.lock().unwrap().push(request.effort);
+        let thinks = self
+            .thinkers
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        Box::pin(async move {
+            if thinks {
+                self.seen.lock().unwrap().push((
+                    request.max_tokens,
+                    serde_json::to_string(request.messages).unwrap(),
+                ));
+                loop {
+                    on_delta(StreamDelta::Thinking("so x is 3. "));
+                    tokio::task::yield_now().await;
+                }
+            }
+            let mut on_text = |text: &str| on_delta(StreamDelta::Text(text));
+            self.stream(request, &mut on_text).await
+        })
+    }
+
     fn stream<'a>(
         &'a self,
         request: ChatRequest<'a>,
@@ -318,6 +356,84 @@ async fn a_local_reply_cut_by_its_reservation_is_retried_once_uncapped() {
         last.contains("full answer") && !last.contains("\"cut\""),
         "{last}"
     );
+}
+
+#[tokio::test]
+async fn thinking_past_the_allowance_is_sent_once_more_without_thinking_and_never_uncapped() {
+    let pool = Arc::new(Pool {
+        allowance: Some(5),
+        ..Pool::default()
+    });
+    let script = Arc::new(Script {
+        thinkers: AtomicUsize::new(1),
+        ..Script::default()
+    });
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .extend([reply("the answer", "stop"), reply("ok", "stop")]);
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&pool, &script, dir.path());
+    let mut events = session.subscribe();
+    let seen = turn(&session, &mut events, "a hard one").await;
+    assert!(
+        matches!(seen.last(), Some(SessionEvent::TurnCompleted { .. })),
+        "{seen:?}"
+    );
+    let told: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Notice { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        told.len() == 1 && told[0].contains("runtime.llamacpp.max_thinking_tokens"),
+        "{told:?}"
+    );
+    assert!(pool.requests.lock().unwrap().iter().all(|r| !r.uncapped));
+    {
+        let sent = script.seen.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|s| s.0 == Some(CAP)), "{sent:?}");
+        assert!(
+            sent[1].1.contains("earlier-reasoning") && sent[1].1.contains("so x is 3."),
+            "it goes on from its work: {}",
+            sent[1].1
+        );
+    }
+    assert_eq!(script.efforts.lock().unwrap()[1], Some(Effort::Low));
+
+    // The reasoning helped that one resend and is no part of the conversation.
+    turn(&session, &mut events, "again").await;
+    let last = script.seen.lock().unwrap().last().unwrap().1.clone();
+    assert!(
+        last.contains("the answer") && !last.contains("so x is 3."),
+        "{last}"
+    );
+}
+
+#[tokio::test]
+async fn a_model_that_thinks_on_with_thinking_off_fails_the_turn_and_says_why() {
+    let pool = Arc::new(Pool {
+        allowance: Some(5),
+        ..Pool::default()
+    });
+    let script = Arc::new(Script {
+        thinkers: AtomicUsize::new(3),
+        ..Script::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&pool, &script, dir.path());
+    let mut events = session.subscribe();
+    let seen = turn(&session, &mut events, "a hard one").await;
+    assert!(
+        matches!(seen.last(), Some(SessionEvent::TurnFailed { message })
+            if message.contains("runtime.llamacpp.max_thinking_tokens")),
+        "{seen:?}"
+    );
+    assert_eq!(script.seen.lock().unwrap().len(), 2, "one resend");
 }
 
 #[tokio::test]
