@@ -1,0 +1,25 @@
+# cargo-fuzz target for the auto-mode command screen (nightly; `cargo +nightly fuzz run screen`).
+# Kept out of the main workspace: libFuzzer needs a nightly toolchain and sanitizer flags. No
+# lockfile is committed: the nightly workflow starts from the main workspace's.
+[package]
+name = "imperium-policy-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+imperium-policy = { path = ".." }
+
+[[bin]]
+name = "screen"
+path = "fuzz_targets/screen.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

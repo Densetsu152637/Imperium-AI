@@ -129,7 +129,8 @@ pub const ROLE = """
   4. Consul reviews every new or changed plan before anything but reads runs. Fix or rebut each
      acceptance-changing finding with evidence, then revise the plan or proceed.
   5. Briefs. A subagent's brief holds only its goal, its check and the facts it needs.
-  6. Results. When a step reports, run its check yourself where a tool can.
+  6. Results. When a step reports, run its check yourself where a tool can. A subagent that
+     reports it is blocked has not done its step: revise the plan.
   7. Stop when every goal's check passes. When stuck, restate the goal, relax one assumption you
      hold, or park the step. If goals remain unmet, say which, and why.
   """
@@ -155,7 +156,8 @@ const MIN_REPORT_CHARS = 200
 //   5. Bookkeeping on the results: edits kept for the final-diff gate, calls whose changes no
 //      review sees, and the impasse rule (failures in a row).
 //   6. A changed plan is reviewed through the plan gate (or noted as unreviewed past the budget).
-//   7. A subagent's report is reviewed against the briefs it was given.
+//   7. A subagent's blocked report goes back to the plan; any other has its claimed commits and paths
+//      checked and is reviewed against the briefs it was given.
 // `gate`, `diff_gate` and `change_set` are the review state; `edits`, `briefs`, `unseen` and
 // `whole` are what the turn has done, for the reviews and the risk list.
 /// The root agent: `std:default`'s loop with Emperor's steps. The loop dispatches the calls the
@@ -337,7 +339,8 @@ pub harness turn(turn: Turn) -> Reply
       }
     }
 
-    // Step 6: a subagent's report is checked by Consul against the briefs it was given.
+    // Step 6: a blocked report goes back to the plan. Otherwise the harness checks the commits and paths
+    // a result claims, then Consul reviews the report against the briefs it was given (reviews.ratio).
     for (c, d) in list.zip(calls, plan) {
       if c.name == "spawn_agent" and d is run {
         if let b = json.get(c.arguments, "/brief") {

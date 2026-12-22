@@ -108,14 +108,18 @@ use models::{StreamRequest, Task, sleep_until};
 /// The most output-only events a host keeps for its session's notices and logs.
 const MAX_EVENTS: usize = 4096;
 
+/// Reads the session's permission mode, which the user may change during a turn.
+pub(crate) type ModeNow = Arc<dyn Fn() -> imperium_api::PermissionMode + Send + Sync>;
+
 /// How a session's `RatioHost` is built.
 pub struct HostConfig {
     /// Imperium's runtime: every asynchronous call runs as a task on it.
     pub runtime: tokio::runtime::Handle,
     /// The root of the session's frame paths (`turn` for a `@turn` entry).
     pub root: String,
-    /// The session's scope: the agent's effective authority (its tools, mode, rules, paths,
-    /// location, budgets and whether anyone attends).
+    /// The session's scope: the agent's effective authority (its tools, rules, paths, location,
+    /// budgets and whether anyone attends). A mode in it limits the whole run; an agent's turn
+    /// has none there (`mode` below).
     pub scope: Scope,
     /// The models a program may name.
     pub models: Vec<ModelEntry>,
@@ -167,6 +171,8 @@ pub struct HostConfig {
     pub tool_specs: Vec<imperium_api::ToolSpec>,
     /// What `session.info` answers.
     pub info: SessionFacts,
+    /// The session's permission mode now, for `session.info`; `None` for a host no agent built.
+    pub(crate) mode: Option<ModeNow>,
     /// The agent's latest plan (`session.plan`).
     pub plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
     /// What goes before the turn's message when `context.append_turn` or `context.append_task`
@@ -217,6 +223,7 @@ impl HostConfig {
             redact_key: None,
             tool_specs: Vec::new(),
             info: SessionFacts::default(),
+            mode: None,
             plan: None,
             preamble: crate::turn_message::TurnPreamble::default(),
         }
@@ -265,6 +272,7 @@ pub struct RatioHost {
     tool_specs: Vec<imperium_api::ToolSpec>,
     context_accounting: Option<ContextAccounting>,
     info: SessionFacts,
+    mode: Option<ModeNow>,
     plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
     preamble: crate::turn_message::TurnPreamble,
 }
@@ -411,6 +419,7 @@ impl RatioHost {
             tool_specs: config.tool_specs,
             context_accounting: config.context_accounting,
             info: config.info,
+            mode: config.mode,
             plan: config.plan,
             preamble: config.preamble,
         })

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ::ratio::frame::FrameCtx;
+use ::ratio::frame::{FrameCtx, Mode};
 use ::ratio::host::{HostError, Operation, SinkRule, operation_rule};
 use ::ratio::{Labels, Value};
 use imperium_api::framing::ratio::frame_data;
@@ -415,6 +415,11 @@ impl RatioHost {
             .frames
             .scope_of(&frame.path)
             .map_or(self.scope.mode, |s| s.mode);
+        // What holds for the frame's next call: the session's mode now, within the frame's own
+        // limit. An unknown mode name falls to the strictest.
+        let mode = self.mode.as_ref().map_or(mode, |now| {
+            Mode::named(now().as_str()).unwrap_or(Mode::Plan).meet(mode)
+        });
         Value::record(vec![
             ("id", Value::text(&info.id)),
             ("title", Value::text(&info.title)),

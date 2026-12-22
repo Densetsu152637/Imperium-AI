@@ -101,7 +101,7 @@ pub(crate) async fn run_command(
                     .into(),
             ));
         }
-        let output = crate::remote_files::command(workspace, command, timeout).await?;
+        let output = crate::remote_files::foreground(workspace, command, timeout).await?;
         let status = match output.code {
             Some(code) => format!("exit code {code}"),
             None => "terminated by a signal".into(),

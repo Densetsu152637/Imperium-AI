@@ -706,7 +706,7 @@ impl Agent {
 
     /// The authority a subagent this agent starts may not exceed: the scope of the harness
     /// frame whose call is starting it (Imperium's own record of that frame, never what the
-    /// program supplied), else this agent's own: its permission mode, its tools, whether anyone
+    /// program supplied), else this agent's own: its tools, whether anyone
     /// attends, and the caps of the session's harness when this is its root agent.
     fn delegation_scope(&self) -> ::ratio::frame::Scope {
         if let Some(scope) = &self.dispatch_scope {
@@ -720,7 +720,6 @@ impl Agent {
             });
         let tools = self.tool_universe().0;
         crate::ratio::authority(
-            self.workspace.permissions().mode(),
             Some(tools.iter().map(|tool| tool.name.as_str())),
             true,
             self.shared.attended,
@@ -768,7 +767,8 @@ impl Agent {
     ) {
         let spawned = json!({"task_id": task_id, "brief": brief, "model": agent.model.spec});
         // Each subagent is its own task, so subagents run in parallel across the runtime's threads.
-        let handle = tokio::spawn(run_escalating(agent, brief, spawned, retry));
+        let end = Abandonment::of(&agent);
+        let handle = tokio::spawn(end.or(run_escalating(agent, brief, spawned, retry)));
         self.tasks.insert(task_id.to_string(), handle);
         self.pausable_tasks.insert(task_id.to_string());
     }
@@ -805,14 +805,15 @@ impl Agent {
         agent.replay_key = Some(replay_key);
         agent.can_ask = false;
         agent.kind = AgentKind::Chunk;
-        let handle = tokio::spawn(async move {
+        let end = Abandonment::of(&agent);
+        let handle = tokio::spawn(end.or(async move {
             let _permit = match gate {
                 Some(gate) => gate.acquire_owned().await.ok(),
                 None => None,
             };
             let brief = brief.await;
             run_subagent(agent, brief, Some(spawned), false).await
-        });
+        }));
         (task_id, handle)
     }
 
@@ -1929,6 +1930,43 @@ pub(super) async fn run_escalating(
     report
 }
 
+/// Ends a subagent's task that waits for the resume of a stopped session that is over: nobody can
+/// resume it, and the wait would keep the session's state until the daemon stops.
+struct Abandonment {
+    shared: Arc<Shared>,
+    id: String,
+    model: String,
+}
+
+impl Abandonment {
+    fn of(agent: &Agent) -> Self {
+        Abandonment {
+            shared: Arc::clone(&agent.shared),
+            id: agent.id.clone(),
+            model: agent.model.spec.clone(),
+        }
+    }
+
+    /// Runs `work`, or drops it once the subagent is abandoned. Nothing is emitted then: the
+    /// journal shows the subagent as working, so it can be resumed when the session is.
+    async fn or(self, work: impl Future<Output = TaskReport>) -> TaskReport {
+        tokio::select! {
+            biased;
+            () = self.shared.controls.abandoned(&self.id) => TaskReport {
+                task_id: self.id.clone(),
+                model: self.model.clone(),
+                ok: false,
+                paused: true,
+                report: "The session ended while this subagent was stopped.".into(),
+                unfinished: false,
+                transcript: String::new(),
+                budget_stopped: false,
+            },
+            report = work => report,
+        }
+    }
+}
+
 pub(super) async fn run_subagent(
     mut agent: Agent,
     text: String,
@@ -2417,7 +2455,9 @@ pub(crate) fn resume_subagent_as(
         ),
         _ => text,
     };
-    Ok((tokio::spawn(run_subagent(agent, text, None, true)), spec))
+    let end = Abandonment::of(&agent);
+    let work = end.or(run_subagent(agent, text, None, true));
+    Ok((tokio::spawn(work), spec))
 }
 
 #[cfg(test)]

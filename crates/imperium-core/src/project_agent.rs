@@ -402,15 +402,20 @@ fn start_one(
         .project_agents()
         .lock()
         .insert(key, Arc::clone(&session));
-    tokio::spawn(answer_permissions(Arc::downgrade(daemon), session, events));
+    tokio::spawn(answer_permissions(
+        Arc::downgrade(daemon),
+        Arc::downgrade(&session),
+        events,
+    ));
     tracing::info!(project = %path, "project agent started");
     Ok(launcher)
 }
 
-/// The agent's own permission requests go to the approval queue: nobody may be watching.
+/// The agent's own permission requests go to the approval queue: nobody may be watching. The
+/// session is not kept by this: its events end when it does.
 async fn answer_permissions(
     daemon: Weak<DaemonState>,
-    session: Arc<Session>,
+    session: Weak<Session>,
     mut events: broadcast::Receiver<imperium_protocol::session::AgentEvent>,
 ) {
     loop {
@@ -426,7 +431,7 @@ async fn answer_permissions(
             ..
         } = event.event
         {
-            let Some(daemon) = daemon.upgrade() else {
+            let (Some(daemon), Some(session)) = (daemon.upgrade(), session.upgrade()) else {
                 return;
             };
             daemon.bridge_permission(&session, request_id, &tool, summary);
@@ -435,6 +440,9 @@ async fn answer_permissions(
             questions,
         } = event.event
         {
+            let Some(session) = session.upgrade() else {
+                return;
+            };
             crate::state::answer_with_recommendations(&session, request_id, &questions);
         }
     }
@@ -964,12 +972,20 @@ fn dispatch(
         if waiting {
             // After `max_defer`, or when a person runs it now, it runs whatever the load, and
             // does not give way again.
-            if wait_for_quiet(&*view, session.run_now(), Some(max_defer)).await != Waited::Quiet {
+            let waited = tokio::select! {
+                waited = wait_for_quiet(&*view, session.run_now(), Some(max_defer)) => Some(waited),
+                _ = daemon.until_gone(&session) => None,
+            };
+            if waited.is_some_and(|waited| waited != Waited::Quiet) {
                 daemon.release_run_now(&session);
             }
             session.undefer();
         }
-        let result = if let Err(stop) = crate::budgets::check(&daemon, &id, false) {
+        let result = if !daemon.is_live(&session) {
+            // Its brief is not sent any more, nor kept for a later run of it.
+            daemon.set_deferred_brief(&id, None);
+            Err(daemon.until_gone(&session).await)
+        } else if let Err(stop) = crate::budgets::check(&daemon, &id, false) {
             Err(stop.message)
         } else if session.send(brief).is_ok() {
             daemon.set_deferred_brief(&id, None);
