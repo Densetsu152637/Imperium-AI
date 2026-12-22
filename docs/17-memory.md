@@ -431,6 +431,7 @@ max_pointer_tokens = 800       # budget for documentation pointers per manifest
   descriptions, not bodies), or `deny` (memory is offered only to local models).
 - Individual entries can be marked `share: local-only` to keep them away from cloud models
   regardless of the setting.
+- Mark a memory private with `private: true` in its front matter, or with `, private` after the type of a `Memory.md` section (`_The door (project, private)_`). A private memory is never put into a prompt unasked. An agent that asks for it by name or searches for it still gets it, unless it runs a Ratio profile with `ratio.secrets.enabled` on: there it is a secret value, which only `memory.read`, `memory.search` and `memory.recall` give, and which reaches no hosted model, command or network tool. The memory tools of the profile's scripts and subagents refuse it, refuse the whole of a `Memory.md` that has a private section (its other sections can be read by name), and leave it out of a search. Memory files read as files, by a file tool or a command, are not covered: list them in `ratio.secret_paths` to have commands that name them ask. An agent's edit keeps the mark.
 
 ## Interfaces
 

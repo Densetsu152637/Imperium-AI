@@ -1553,6 +1553,8 @@ Merge conflicts and the `github.pr.review` hook event are described under
 Not yet: triage and workflow-failure responders, the other `github.*` hook events, webhooks, and
 labelled or all pull requests.
 
+Approval numbers count on across restarts of the daemon (the last one is kept in `last-approval-id` in the data folder), so a number never names two requests. Requests end with the daemon; an answer to one from an earlier run is refused and names the reason. The phone page only drops requests that no longer wait.
+
 **What a session's commands see of `gh`.** The daemon does not need a session's `gh`: it reads the
 login itself. Sessions' commands, MCP servers and hooks drop `GH_TOKEN`, `GITHUB_TOKEN` and
 `GH_CONFIG_DIR`, and the OS sandbox hides `gh`'s config folder, unless the environment's id is
