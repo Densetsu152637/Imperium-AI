@@ -24,6 +24,20 @@
 //! forwarded over SSH, whose peer is `sshd` itself, stays refused: its process is not known. What
 //! the address cannot show is a login that hops through another machine and back.
 //!
+//! **An administrator's SSH session on Windows** is elevated, so a daemon that is not cannot read
+//! its environment, and it stays refused (#687). Being elevated below a remote `sshd` does not show
+//! that no agent started the process:
+//!
+//! * A person may run a second, elevated daemon in such a session. The commands of its agents are
+//!   elevated and below the same `sshd`, and the mark they carry is what cannot be read.
+//! * Admitting only a chain of known shells up to `sshd` would leave that daemon's commands out
+//!   only while every process between them runs. The id of one that has exited may since be that
+//!   of a shell of the session, and only the times at which both started tell such a parent from
+//!   the real one. `sysinfo` has no start time (0) for a process the daemon may not open, such as
+//!   the `sshd` service.
+//!
+//! Accepting one therefore needs start times that do not depend on opening the process.
+//!
 //! The walk follows each parent until the table shows none. On Windows a parent that has exited
 //! is no longer linked, so the chain can end early; the mark in the peer's own environment,
 //! which survives the parent exiting, is what covers that case.
@@ -255,6 +269,8 @@ pub(crate) mod testing {
     const SHELL: u32 = 4_000_000_009;
     const SSHD_SESSION: u32 = 4_000_000_008;
     const SSHD: u32 = 4_000_000_007;
+    /// Another daemon, in the SSH session.
+    const ENGINE: u32 = 4_000_000_006;
 
     #[derive(Debug, Clone)]
     pub(crate) struct FakeMachine {
@@ -309,6 +325,23 @@ pub(crate) mod testing {
         /// the daemon is not (an administrator's SSH session on Windows).
         pub(crate) fn unreadable(mut self) -> Self {
             self.processes.get_mut(&COMMAND).unwrap().environment_known = false;
+            self
+        }
+
+        /// The command's shell was started by an agent of another daemon that a person
+        /// runs in the SSH session.
+        pub(crate) fn from_an_agent_in_the_session(mut self) -> Self {
+            self.add(SHELL, "bash", Some(ENGINE));
+            self.add(ENGINE, "imperium", Some(SSHD_SESSION));
+            self.marked_at(SHELL).marked()
+        }
+
+        /// The daemon can read no process's environment, so it sees no mark either.
+        pub(crate) fn hidden(mut self) -> Self {
+            for process in self.processes.values_mut() {
+                process.environment_known = false;
+                process.marked = false;
+            }
             self
         }
 
@@ -564,6 +597,22 @@ mod tests {
             assert_eq!(verdict(machine, false), (false, false), "{what}");
         }
         assert_eq!(verdict(remote(), true), (false, false), "server mode");
+    }
+
+    /// The mark is what tells an agent's command in such a session from a person's, so where the
+    /// environment cannot be read both are refused.
+    #[test]
+    fn an_elevated_remote_login_counts_only_while_its_environment_can_be_read() {
+        let person = || FakeMachine::over_ssh(REMOTE);
+        let agent = || person().from_an_agent_in_the_session();
+        for (what, machine, accepted) in [
+            ("a person, to an elevated daemon", person(), true),
+            ("a person, to an ordinary one", person().hidden(), false),
+            ("an agent, to an elevated daemon", agent(), false),
+            ("an agent, to an ordinary one", agent().hidden(), false),
+        ] {
+            assert_eq!(verdict(machine, false), (false, accepted), "{what}");
+        }
     }
 
     #[test]
