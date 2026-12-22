@@ -19,10 +19,15 @@ use std::{
     thread::JoinHandle,
 };
 
-use crate::{Caps, Class, Limit, LimitError, Usage, backend};
+use crate::{Caps, Class, Limit, LimitError, LiveUnit, Usage, backend};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Adopted units are numbered apart from spawned ones, by their process id.
+fn adopted_id(pid: u32) -> u64 {
+    (1 << 63) | u64::from(pid)
 }
 
 pub(crate) struct Inner {
@@ -70,6 +75,33 @@ impl Inner {
 
     pub(crate) fn is_capped(&self) -> bool {
         self.capped.load(Ordering::SeqCst)
+    }
+
+    /// The watchdog's view of this unit, when it has caps and was not stopped.
+    pub(crate) fn live(&self) -> Option<LiveUnit> {
+        if !self.is_capped() || self.os.shared.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        let usage = self.os.usage();
+        Some(LiveUnit {
+            id: adopted_id(self.pid),
+            class: self.class,
+            session: self.session.clone(),
+            label: self.label.clone(),
+            usage,
+            memory_cap_bytes: None,
+            // An agent's terminal outlives the call that made it.
+            background: true,
+            lingering: false,
+        })
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        adopted_id(self.pid)
+    }
+
+    pub(crate) fn stop_unit(&self) {
+        self.stop();
     }
 
     fn start_poll(&self) {

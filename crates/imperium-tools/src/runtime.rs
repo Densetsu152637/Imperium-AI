@@ -353,6 +353,10 @@ impl Runner for ProcessRunner {
                 ToolError::Io(message) => ToolError::Io(format!("{}: {message}", spec.program)),
                 other => other,
             })?;
+        // Only a background command's client starts here (`run_blocking` is the call's).
+        if let Some(handle) = capped.handle() {
+            handle.mark_background();
+        }
         let stdout = capped
             .stdout
             .take()

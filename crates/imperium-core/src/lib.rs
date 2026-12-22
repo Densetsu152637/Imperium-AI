@@ -75,6 +75,7 @@ pub mod terminal;
 pub mod tls_listener;
 mod token;
 mod voice;
+mod watchdog;
 mod workspaces;
 mod worktrees;
 mod writers;

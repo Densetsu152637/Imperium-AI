@@ -417,6 +417,25 @@ impl LimitsState {
         Some(state)
     }
 
+    /// The units that still run, with their use (none when the daemon has no units).
+    #[must_use]
+    pub(crate) fn live_units(&self) -> Vec<imperium_limits::LiveUnit> {
+        self.limits
+            .as_ref()
+            .map_or_else(Vec::new, |limits| limits.live_units())
+    }
+
+    /// Stops the unit [`LimitsState::live_units`] listed as `id`.
+    pub(crate) fn stop_unit(&self, id: u64) {
+        if let Some(limits) = &self.limits {
+            limits.stop_unit(id);
+        }
+    }
+
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.paths.data_dir().to_path_buf()
+    }
+
     /// The caps in force now.
     #[must_use]
     pub fn effective(&self) -> Effective {
@@ -508,6 +527,8 @@ pub fn install(state: Arc<LimitsState>) {
     if state.limits.is_some() {
         imperium_tools::install_cap_source(Arc::clone(&state) as Arc<dyn imperium_tools::CapSource>);
     }
+    // The low-memory watchdog, which `limits.watchdog` alone switches off.
+    crate::watchdog::start(Arc::clone(&state));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(WATCH);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
