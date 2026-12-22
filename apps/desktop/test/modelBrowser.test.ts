@@ -420,6 +420,7 @@ test("result cards: two compact lines, the name, then owner · parameters · dow
     updated: "3 days ago",
     updatedShort: "3 d",
     gated: false,
+    refusalsRemoved: null,
     recommended: true,
   });
   assert.deepEqual(cardFacts(card), { owner: "unsloth", parameters: "8.2B", downloads: "123.5K", likes: "789", updated: "3 d" });
