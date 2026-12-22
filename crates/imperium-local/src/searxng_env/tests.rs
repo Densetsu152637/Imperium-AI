@@ -1,7 +1,7 @@
 #![cfg_attr(not(unix), allow(unused_imports))]
 use super::activate::{remove, status, use_commit};
 use super::env::{ENV_ALLOW, dropped_variables, install_env};
-use super::fetch::{Fetch, GITHUB_API, download_host_ok, sha256_text};
+use super::fetch::{Fetch, GITHUB_API, HttpFetch, download_host_ok, sha256_text};
 use super::install::{Tools, install, refresh_launcher, text};
 use super::layout::{
     Active, Managed, Serve, installed, launcher_path, managed, read_active, root, run_dir, src_dir,
@@ -149,17 +149,9 @@ fn plan_for(commit: &str, archive: &[u8]) -> Plan {
     plan
 }
 
-/// Serves a uv release listing and its asset, as GitHub does.
-fn add_uv(fetch: &mut FakeFetch, version: &str, published: &str, bytes: &[u8]) {
-    let asset_url = format!("{GITHUB_API}/repos/astral-sh/uv/releases/assets/77");
-    let release = serde_json::json!({
-        "assets": [{ "name": "uv-test.tar.gz", "url": asset_url, "digest": format!("sha256:{published}") }]
-    });
-    fetch.files.insert(
-        format!("{GITHUB_API}/repos/astral-sh/uv/releases/tags/{version}"),
-        release.to_string().into_bytes(),
-    );
-    fetch.files.insert(asset_url, bytes.to_vec());
+/// The fixed address of the test uv's release file.
+fn uv_url(version: &str) -> String {
+    format!("https://github.com/astral-sh/uv/releases/download/{version}/uv-test.tar.gz")
 }
 
 fn source_url(commit: &str) -> String {
@@ -169,13 +161,8 @@ fn source_url(commit: &str) -> String {
 fn fetch_with_source(commit: &str, archive: &[u8]) -> FakeFetch {
     let mut fetch = FakeFetch::default();
     fetch.files.insert(source_url(commit), archive.to_vec());
-    let uv = uv_archive();
-    add_uv(
-        &mut fetch,
-        &Plan::new(None).unwrap().uv_version,
-        &sha(&uv),
-        &uv,
-    );
+    let version = Plan::new(None).unwrap().uv_version;
+    fetch.files.insert(uv_url(&version), uv_archive());
     fetch
 }
 
@@ -532,8 +519,8 @@ fn an_interrupted_install_leaves_no_record() {
     assert!(managed(data.path()).is_none());
 }
 
-/// A uv release the fake serves, and the plan that expects it.
-fn uv_fixture(pinned: &str, published: &str, bytes: &[u8]) -> (Plan, FakeFetch) {
+/// A uv release file the fake serves, and the plan that pins it to `pinned`.
+fn uv_fixture(pinned: &str, bytes: &[u8]) -> (Plan, FakeFetch) {
     let archive = source_tarball();
     let mut plan = plan_for(COMMIT_A, &archive);
     plan.uv_asset = Some(UvAsset {
@@ -541,7 +528,7 @@ fn uv_fixture(pinned: &str, published: &str, bytes: &[u8]) -> (Plan, FakeFetch) 
         sha256: pinned.to_string(),
     });
     let mut fetch = fetch_with_source(COMMIT_A, &archive);
-    add_uv(&mut fetch, &plan.uv_version, published, bytes);
+    fetch.files.insert(uv_url(&plan.uv_version), bytes.to_vec());
     (plan, fetch)
 }
 
@@ -553,8 +540,7 @@ fn uv_archive() -> Vec<u8> {
 fn a_uv_on_path_is_never_used_and_the_pinned_release_is_downloaded() {
     let data = tempfile::tempdir().unwrap();
     let bytes = uv_archive();
-    let digest = sha(&bytes);
-    let (plan, fetch) = uv_fixture(&digest, &digest, &bytes);
+    let (plan, fetch) = uv_fixture(&sha(&bytes), &bytes);
     let runner = FakeRunner::default();
     let record = run_install(data.path(), &plan, &runner, &fetch, &FakeSmoke::ok()).unwrap();
     assert_eq!(record.uv_source, "downloaded");
@@ -566,50 +552,70 @@ fn a_uv_on_path_is_never_used_and_the_pinned_release_is_downloaded() {
             .iter()
             .all(|call| Path::new(&call.0).starts_with(&downloaded))
     );
-    assert!(fetch.asked.borrow().iter().all(|url| download_host_ok(url)));
+    // The version and digest are pinned, so uv needs its fixed address and nothing of the API.
+    assert_eq!(
+        fetch.asked.borrow().as_slice(),
+        [uv_url(&plan.uv_version), source_url(COMMIT_A)]
+    );
 }
 
 #[test]
-fn a_uv_asset_matching_github_but_not_the_pin_is_refused() {
+fn a_uv_download_that_is_not_the_pinned_one_is_refused() {
     let data = tempfile::tempdir().unwrap();
-    let bytes = uv_archive();
-    let (plan, fetch) = uv_fixture(&"1".repeat(64), &sha(&bytes), &bytes);
+    let (plan, fetch) = uv_fixture(&sha(&uv_archive()), b"tampered");
     let runner = FakeRunner::default();
     let error = run_install(data.path(), &plan, &runner, &fetch, &FakeSmoke::ok()).unwrap_err();
     assert!(error.contains("not the pinned"), "{error}");
     assert!(runner.calls.borrow().is_empty());
+    assert!(!uv_dir(data.path(), &plan).exists());
     assert!(!version_dir(data.path(), COMMIT_A).exists());
 }
 
-#[test]
-fn a_uv_asset_matching_the_pin_but_not_github_is_refused() {
-    let data = tempfile::tempdir().unwrap();
-    let bytes = uv_archive();
-    let (plan, fetch) = uv_fixture(&sha(&bytes), &"2".repeat(64), &bytes);
-    let runner = FakeRunner::default();
-    let error = run_install(data.path(), &plan, &runner, &fetch, &FakeSmoke::ok()).unwrap_err();
-    assert!(error.contains("on GitHub, not the pinned"), "{error}");
-    assert!(runner.calls.borrow().is_empty());
+/// Fetches `<server><path>` with the real [`HttpFetch`]; returns what was saved.
+async fn http_fetch(app: axum::Router, path: &str) -> Result<Vec<u8>, String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}{path}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("download");
+        let result = HttpFetch::new(handle)?.get(&url, "application/octet-stream", &file);
+        assert_eq!(result.is_ok(), file.exists());
+        result.map(|()| std::fs::read(&file).unwrap())
+    })
+    .await
+    .unwrap()
 }
 
-#[test]
-fn a_uv_download_that_is_not_what_both_digests_name_is_refused() {
-    let data = tempfile::tempdir().unwrap();
-    let bytes = uv_archive();
-    let digest = sha(&bytes);
-    // Both sources agree on the digest, but the bytes served are different.
-    let (plan, fetch) = uv_fixture(&digest, &digest, b"tampered");
-    let runner = FakeRunner::default();
-    let error = run_install(data.path(), &plan, &runner, &fetch, &FakeSmoke::ok()).unwrap_err();
-    assert!(error.contains("the downloaded"), "{error}");
-    assert!(
-        !data
-            .path()
-            .join("runtimes")
-            .join("uv")
-            .join(&plan.uv_version)
-            .exists()
-    );
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_api_call_tells_the_user_what_to_do() {
+    use axum::http::StatusCode;
+    let app = axum::Router::new()
+        .route("/ok", axum::routing::get(|| async { "source" }))
+        .route(
+            "/refused",
+            axum::routing::get(|| async {
+                (StatusCode::FORBIDDEN, [("retry-after", "600")], "limit")
+            }),
+        );
+    assert_eq!(http_fetch(app.clone(), "/ok").await.unwrap(), b"source");
+    let error = http_fetch(app, "/refused").await.unwrap_err();
+    assert!(error.contains("403 Forbidden"), "{error}");
+    assert!(error.contains("Try again in about 10 minutes"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_to_another_host_is_not_followed() {
+    // The test server's own address is not one of the download hosts.
+    let app = axum::Router::new()
+        .route("/elsewhere", axum::routing::get(|| async { "tampered" }))
+        .route(
+            "/file",
+            axum::routing::get(|| async { axum::response::Redirect::temporary("/elsewhere") }),
+        );
+    let error = http_fetch(app, "/file").await.unwrap_err();
+    assert!(error.contains("redirect"), "{error}");
 }
 
 #[test]
@@ -816,6 +822,7 @@ fn downloads_are_only_from_the_hosts_the_install_uses() {
     for ok in [
         "https://api.github.com/repos/searxng/searxng/tarball/abc",
         "https://codeload.github.com/searxng/searxng/legacy.tar.gz/abc",
+        "https://github.com/astral-sh/uv/releases/download/1.2.3/uv.zip",
         "https://release-assets.githubusercontent.com/x",
     ] {
         assert!(download_host_ok(ok), "{ok}");
