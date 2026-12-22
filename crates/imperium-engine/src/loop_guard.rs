@@ -123,7 +123,10 @@ impl LoopGuard {
 
     /// Notes a finished tool call: its name, its arguments as sent, and what it returned.
     pub(crate) fn record_call(&mut self, name: &str, arguments: &str, result: &str) {
-        if !self.config.enabled || WAITING.contains(&name) {
+        // A call whose arguments could not be read ran nothing: it neither waits nor changes
+        // anything, whatever its tool.
+        let ran = !crate::agent::call_repair::unreadable(arguments);
+        if !self.config.enabled || (ran && WAITING.contains(&name)) {
             return;
         }
         let canonical = canonical_arguments(arguments);
@@ -134,7 +137,7 @@ impl LoopGuard {
         };
         let repeats_last = self.calls.back() == Some(&call);
         let novel = !self.calls.contains(&call);
-        if !observing(name) && !repeats_last && novel {
+        if ran && !observing(name) && !repeats_last && novel {
             // A call that changes things, and did not just happen with the same result, is
             // progress: what came before it no longer counts. One that did (a failing edit
             // or test tried again) keeps the history, so a cycle through it is seen.
@@ -341,6 +344,22 @@ mod tests {
     fn round(guard: &mut LoopGuard, name: &str, args: &str, result: &str) -> Option<Detection> {
         guard.record_call(name, args, result);
         guard.end_round("")
+    }
+
+    #[test]
+    fn calls_that_could_not_be_read_are_counted_whatever_their_tool() {
+        // A waiting tool, and two that change things in turn: none of these calls ran.
+        for names in [&["command_output"][..], &["write_file", "run_command"][..]] {
+            let mut guard = guard();
+            let mut found = Vec::new();
+            for turn in 0..names.len() * 6 {
+                found.extend(round(&mut guard, names[turn % names.len()], "{x", "error"));
+            }
+            assert!(
+                matches!(found[..], [Detection::Nudge(_), Detection::Stop(_)]),
+                "{names:?}: {found:?}"
+            );
+        }
     }
 
     #[test]

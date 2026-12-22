@@ -227,7 +227,7 @@ fn parse<T: for<'de> Deserialize<'de>>(arguments: &str) -> Result<T, ToolError> 
     serde_json::from_str(arguments).or_else(|error| {
         // Models often leave a Windows path's backslashes unescaped (`"D:\Git Repositories"`),
         // which is not JSON; read such a backslash as itself.
-        serde_json::from_str(&escape_backslashes(arguments, true))
+        serde_json::from_str(&with_literal_backslashes(arguments))
             .map_err(|_| ToolError::Invalid(error.to_string()))
     })
 }
@@ -253,6 +253,12 @@ fn parse_path_args(arguments: &str) -> Result<PathArgs, ToolError> {
         Ok(literal) if !literal.path.chars().any(char::is_control) => Ok(literal),
         _ => Ok(args),
     }
+}
+
+/// `arguments` with every backslash that starts no JSON escape read as itself, as models write
+/// Windows paths (`"D:\Git Repositories"`): what makes such arguments JSON.
+pub fn with_literal_backslashes(arguments: &str) -> String {
+    escape_backslashes(arguments, true)
 }
 
 /// `text` with each backslash that does not already start an escaped backslash or quote

@@ -84,8 +84,7 @@ async fn the_first_folder_of_an_environment_is_listable_and_readable_however_it_
     every_spelling_reaches_the_first_folder(false).await;
 }
 
-/// The same under the default Ratio profile, except for arguments that are not JSON: there such a
-/// call fails the model's reply (docs/03, "Tools offered") before any tool reads it.
+/// The same under the default Ratio profile.
 #[tokio::test]
 async fn a_ratio_profile_reaches_the_first_folder_however_it_is_spelled() {
     every_spelling_reaches_the_first_folder(true).await;
@@ -125,10 +124,8 @@ async fn every_spelling_reaches_the_first_folder(ratio: bool) {
         ("read_file", path_args(&format!("{forward}/docs/notes.md"))),
     ];
     if cfg!(windows) {
-        if !ratio {
-            // A JSON string with the backslashes left unescaped, as small models write it.
-            calls.push(("list_dir", format!("{{\"path\": \"{written}\"}}")));
-        }
+        // A JSON string with the backslashes left unescaped, as small models write it.
+        calls.push(("list_dir", format!("{{\"path\": \"{written}\"}}")));
         // Unescaped, `\notes\todo.md` reads as a newline and a tab: valid JSON, wrong path.
         calls.push((
             "read_file",

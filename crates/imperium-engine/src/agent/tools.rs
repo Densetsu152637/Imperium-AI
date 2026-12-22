@@ -1227,6 +1227,18 @@ impl Agent {
         if call.turn_appended {
             self.note_turn_appended();
         }
+        // Arguments no repair could read: nothing runs, and the model is told. The loop watch
+        // still counts the call, so a model that keeps sending it is stopped.
+        if call_repair::unreadable(&call.arguments) {
+            let text = call_repair::unreadable_error(&name);
+            let text = self.tool_finished(&tool_call, &name, false, text, None);
+            watch.record(&name, &call.arguments, &text);
+            let _ = reply.send(crate::ratio::Dispatched {
+                text,
+                outcome: crate::ratio::CallOutcome::Failed,
+            });
+            return;
+        }
         let verdict = self.scope_verdict(&call);
         *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
         // A subagent this call starts is never wider than the frame it was made in.

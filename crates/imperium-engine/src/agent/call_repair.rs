@@ -7,7 +7,9 @@
 //! 2. [`with_close_names`]: the result of a call to a tool that does not exist names the closest
 //!    valid tools.
 //! 3. [`vet`]: arguments that are not valid JSON get one repair attempt (code fences and
-//!    trailing commas removed); what stays unparseable is left to the tool's own reader.
+//!    trailing commas removed, unescaped backslashes read as themselves); what stays unparseable
+//!    is left to the tool's own reader. A Ratio turn uses [`vet_as_json`], which wraps those,
+//!    since Ratio takes only JSON arguments.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -125,7 +127,8 @@ fn strip_fences(text: &str) -> &str {
     body.trim_end().strip_suffix("```").unwrap_or(body).trim()
 }
 
-/// `arguments` as valid JSON after one repair: fences stripped, trailing commas removed.
+/// `arguments` as valid JSON after one repair: fences stripped, trailing commas removed and, when
+/// that is not enough, backslashes that start no escape read as themselves (a Windows path).
 /// `None` when it still does not parse. Valid input is returned as it is.
 pub(crate) fn repair_arguments(arguments: &str) -> Option<String> {
     if serde_json::from_str::<Value>(arguments).is_ok() {
@@ -133,9 +136,52 @@ pub(crate) fn repair_arguments(arguments: &str) -> Option<String> {
     }
     let stripped = strip_fences(arguments);
     let fixed = remove_trailing_commas(stripped);
-    serde_json::from_str::<Value>(&fixed)
-        .ok()
-        .map(|value| value.to_string())
+    if let Ok(value) = serde_json::from_str::<Value>(&fixed) {
+        return Some(value.to_string());
+    }
+    // Kept as written, not written anew: a tool that takes only a path reads its escapes again.
+    let literal = imperium_tools::with_literal_backslashes(&fixed);
+    serde_json::from_str::<Value>(&literal)
+        .is_ok()
+        .then_some(literal)
+}
+
+/// The one key of the object that stands for arguments no repair made JSON.
+const UNREADABLE: &str = "unreadable_arguments";
+
+/// [`vet`] for a Ratio turn, whose contract takes JSON arguments only: empty ones are `{}`, and
+/// ones that stay unparseable become an object that holds their text ([`unreadable`] knows it),
+/// so the reply joins the conversation and the call is answered with an error.
+pub(crate) fn vet_as_json(call: ToolCall) -> ToolCall {
+    let mut call = vet(call);
+    let arguments = &mut call.function.arguments;
+    if arguments.trim().is_empty() {
+        *arguments = "{}".to_owned();
+    } else if unreadable(arguments) {
+        *arguments = serde_json::json!({ UNREADABLE: arguments.as_str() }).to_string();
+    }
+    call
+}
+
+/// Whether a vetted call's `arguments` could not be read: they are no JSON, or [`vet_as_json`]
+/// wrapped them. Such a call ran nothing.
+pub(crate) fn unreadable(arguments: &str) -> bool {
+    if arguments.trim().is_empty() {
+        return false;
+    }
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(map)) => map.len() == 1 && map.contains_key(UNREADABLE),
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// What the model is told of a call to `name` whose arguments [`unreadable`] finds.
+pub(crate) fn unreadable_error(name: &str) -> String {
+    format!(
+        "error: the arguments of this call to {name} are not valid JSON, so it did not run. Call \
+         it again with one JSON object, and write each backslash in a string as \\\\."
+    )
 }
 
 /// `text` without a comma that is followed (past whitespace) by `}` or `]`, outside strings.
@@ -169,8 +215,9 @@ fn remove_trailing_commas(text: &str) -> String {
     out
 }
 
-/// The call with its arguments repaired once when they are not JSON (a code fence and trailing
-/// commas removed). Arguments that stay unparseable are left as they are: each tool reads
+/// The call with its arguments repaired once when they are not JSON (see [`repair_arguments`]).
+/// Both loops take a model's calls through here before anything else reads them, so the
+/// conversation, the permission checks, the hooks and the tool see the same text. Arguments that stay unparseable are left as they are: each tool reads
 /// them as leniently as it can and answers with its own error when it cannot.
 pub(crate) fn vet(mut call: ToolCall) -> ToolCall {
     let arguments = call.function.arguments.as_str();
@@ -416,6 +463,35 @@ and that is all it said."
         let value: Value = serde_json::from_str(&fixed.function.arguments).unwrap();
         assert_eq!(value["a"], serde_json::json!([1, 2]));
         assert_eq!(value["b"], "x,}");
+    }
+
+    #[test]
+    fn unescaped_backslashes_are_read_as_themselves() {
+        let path = r#"{"path": "D:\Git Repositories\a.rs"}"#;
+        let fixed = vet(call("read_file", path)).function.arguments;
+        let value: Value = serde_json::from_str(&fixed).unwrap();
+        assert_eq!(value["path"], r"D:\Git Repositories\a.rs");
+        // Together with a fence and a trailing comma.
+        let all = "```json\n{\"path\": \"D:\\Git\", }\n```";
+        let fixed = vet(call("read_file", all)).function.arguments;
+        let value: Value = serde_json::from_str(&fixed).unwrap();
+        assert_eq!(value["path"], r"D:\Git");
+    }
+
+    #[test]
+    fn arguments_no_repair_reads_are_wrapped_for_ratio_and_known_again() {
+        let raw = "{path: a.rs";
+        let wrapped = vet_as_json(call("read_file", raw)).function.arguments;
+        let value: Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(value[UNREADABLE], raw);
+        assert!(unreadable(&wrapped) && unreadable(raw));
+        for readable in ["", "{}", r#"{"path": "a"}"#, "[1]"] {
+            assert!(!unreadable(readable), "{readable}");
+        }
+        assert_eq!(vet_as_json(call("list_dir", " ")).function.arguments, "{}");
+        // Repaired arguments are not wrapped.
+        let fixed = vet_as_json(call("read_file", r#"{"path": "a",}"#));
+        assert_eq!(fixed.function.arguments, r#"{"path":"a"}"#);
     }
 
     #[test]

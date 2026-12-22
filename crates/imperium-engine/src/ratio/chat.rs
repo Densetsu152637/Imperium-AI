@@ -134,17 +134,13 @@ pub(super) async fn collect(
                     end,
                     tokens: extras.tokens.clone(),
                     enforced: extras.enforced,
-                    // A call with no arguments is sent as `{}`, as the native loop reads it.
+                    // Repaired as the native loop repairs them, before the conversation, the
+                    // program or a dispatch reads them.
                     tool_calls: extras
                         .tool_calls
                         .iter()
                         .cloned()
-                        .map(|mut c| {
-                            if c.function.arguments.trim().is_empty() {
-                                c.function.arguments = "{}".to_owned();
-                            }
-                            c
-                        })
+                        .map(crate::agent::call_repair::vet_as_json)
                         .collect(),
                 });
             }

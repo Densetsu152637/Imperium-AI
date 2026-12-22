@@ -399,12 +399,14 @@ the client (`crates/imperium-engine/src/agent/call_repair.rs`), without a model 
   hook or permission keep their own messages. With `harness.tool_loading` on nothing is added,
   since other tools are reached through `call_tool`.
 - **Invalid arguments.** Arguments that do not parse as JSON get one repair attempt (a code
-  fence removed, trailing commas before `}` or `]` removed outside strings). Arguments that
-  stay unparseable are left as they are, for the tool's own lenient reader to accept or answer
-  with its own error (a Windows path with unescaped backslashes is read that way). Empty
+  fence removed, trailing commas before `}` or `]` removed outside strings, then backslashes that
+  start no JSON escape read as themselves, as in an unescaped Windows path). Arguments that
+  stay unparseable are left as they are, for the tool to answer with its own error; the loop
+  guard counts such a call whatever its tool, since it ran nothing. Empty
   arguments stay an empty object, and valid arguments are untouched. The repair runs on every
-  model's calls, hosted ones included, before the assistant message is stored, so the history
-  keeps the repaired arguments.
+  model's calls, hosted ones included, before the assistant message is stored, so the history,
+  the permission checks, the hooks and the tool all read the repaired arguments. A Ratio
+  profile's turn uses the same repair.
 
 ## Parallel reads (implemented)
 
@@ -1913,8 +1915,12 @@ model's own call id.
   tool set (from Imperium's record of the frame) allows, met with the call's `tools` argument
   when it gives one; `model.chat_as` offers none. The reply's tool calls are handed to the
   program in the model's order, labelled as the reply is, and join the conversation with it,
-  pending until each is answered. A reply with an empty or repeated call id, arguments that are
-  not JSON or more than 1,024 calls fails the call (`ModelFailed`) and joins nothing.
+  pending until each is answered. Arguments that are not JSON are repaired first, as the native
+  loop repairs them ([tool-call repair](#tool-call-repair-implemented)). Ones that stay
+  unparseable reach the program as the object `{"unreadable_arguments": "<their text>"}`:
+  dispatching such a call runs nothing and gives the model an error, and the loop guard counts
+  it. A reply with an empty or repeated call id or more than 1,024 calls fails the call
+  (`ModelFailed`) and joins nothing.
 - **A model's calls.** `tools.dispatch` and `tools.dispatch_all` take only calls pending on the
   conversation (any other is `Invalid`). Each is run in order, under its own class, and its
   result is appended to the conversation as a `tool` message paired with the call by id, then
