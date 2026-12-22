@@ -685,7 +685,9 @@ async fn an_ask_rule_asks_before_each_call_in_every_mode() {
                 } else {
                     assert_eq!(questions.len(), 1, "{what}: {questions:?}");
                     assert!(
-                        questions[0].contains(&arguments().to_string()),
+                        questions[0]
+                            .replace(' ', "")
+                            .contains(&arguments().to_string()),
                         "{what}: {questions:?}"
                     );
                     assert!(output.contains("denied"), "{what}: {output}");
