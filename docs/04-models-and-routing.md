@@ -160,7 +160,7 @@ imperium models cancel dl-1
 - **Card tags.** Before a download's first byte, the daemon reads the repository's card tags from
   the Hub and records what they say in `hub-card-tags.json` in the data folder; every scan puts it
   back on the repository's models. A model only its tags mark as one whose refusals were removed so
-  keeps the mark in `models.local` and never decides auto-mode permissions
+  keeps the mark in `models.local` and does not decide auto-mode permissions unless you allow it
   ([auto mode](05-tools-and-isolation.md)). Tags that cannot be read count as a mark until another
   download from the repository reads them; a mark, once read, stays. A reading that cannot be
   recorded fails the download. Models downloaded before this record existed have no reading:
@@ -375,7 +375,7 @@ before it downloads:
   (checked again for each asset just before it is fetched, whatever planned the install), and
   an installed release is always a plain `b<digits>` build (it names a folder; see *Release tags* below). Every asset is checked
   against the SHA-256 `digest` GitHub publishes for it; an asset without one, or with a
-  different hash, is refused and nothing is replaced.
+  different hash, is refused and nothing is replaced. GitHub limits requests made without an account per network address. When it refuses the machine-wide llama.cpp install, try again in an hour, or from another network.
 - **Release tags.** llama.cpp has named its releases in two ways, and Imperium reads both.
   Build tags (`b12900`) carry the binaries. Stable releases are now semantic versions
   (`v1.2.0`, optionally with a pre-release such as `-rc.1`), and a semver release carries no
