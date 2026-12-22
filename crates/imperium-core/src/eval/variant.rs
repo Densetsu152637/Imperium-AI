@@ -5,6 +5,8 @@ use imperium_config::HarnessMode;
 use imperium_protocol::methods::EvalVariant;
 use sha2::{Digest, Sha256};
 
+use super::ratio::RatioFlags;
+
 /// The paragraph separator the base prompt's parts are joined with.
 const PARAGRAPH: &str = "\n\n";
 
@@ -41,6 +43,8 @@ pub(crate) struct LoopFlags {
     /// (`harness.parallel_reads`). Unlike a session's, its default is 0 (one after another), so
     /// evaluations run as before unless a run asks for it.
     pub parallel_reads: u32,
+    /// `ratio.<limit>` and `ratio.trust`, for the run's Ratio harnesses.
+    pub ratio: RatioFlags,
 }
 
 /// The flags and what they do, for error messages.
@@ -74,8 +78,13 @@ impl LoopFlags {
             result_spill: false,
             clear_stale_results: true,
             parallel_reads: 0,
+            ratio: RatioFlags::default(),
         };
         for (key, value) in flags {
+            if let Some(name) = key.strip_prefix("ratio.") {
+                parsed.ratio.set(name, value)?;
+                continue;
+            }
             let bad = |what: &str| format!("flag {key}={value}: expected {what}");
             match key.as_str() {
                 "max_steps" => {
@@ -139,7 +148,7 @@ impl LoopFlags {
                 }
                 other => {
                     return Err(format!(
-                        "unknown flag {other:?}; the flags are {}",
+                        "unknown flag {other:?}; the flags are {}, ratio.trust and ratio.<limit>",
                         FLAG_NAMES.join(", ")
                     ));
                 }

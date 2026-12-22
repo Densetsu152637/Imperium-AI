@@ -292,6 +292,7 @@ impl Agent {
             preamble,
             // Set by the turn, which owns the loop watch.
             safe_points: None,
+            recorded_subagents: self.shared.replay.is_some(),
         }
     }
 

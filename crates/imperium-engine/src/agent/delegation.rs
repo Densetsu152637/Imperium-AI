@@ -619,6 +619,10 @@ impl Agent {
     /// named it, with the authority the subagent may never exceed ([`Self::delegation_scope`])
     /// and, when a harness frame starts it, its budget carved from what that frame has left.
     /// `Ok(None)` for the native loop.
+    ///
+    /// A run may choose for its subagents (`--subagent-harness`): then the package is its choice,
+    /// for every subagent that a harness can run (a single_call or knowledge one keeps the native
+    /// loop).
     fn subagent_harness(
         &self,
         called: Option<&str>,
@@ -627,6 +631,7 @@ impl Agent {
         knowledge: bool,
         budget: Option<&SpawnBudget>,
     ) -> Result<Option<SubHarness>, String> {
+        let asked = called;
         let called = called
             .map(str::trim)
             .filter(|name| !name.is_empty() && *name != "native");
@@ -637,13 +642,16 @@ impl Agent {
                 .filter(|harness| *harness != "native")
                 .map(|harness| (def, harness))
         });
-        let (name, by) = match (called, from_file) {
-            (None, None) if budget.is_some() => {
-                return Err(
-                    "budget is for a subagent that runs a Ratio harness; give harness too".into(),
-                );
+        match self.run_choice(asked, file)? {
+            crate::ratio::RunChoice::Harness(chosen) if !single_call && !knowledge => {
+                let name = chosen.harness.program.name.clone();
+                return self.sub_harness(&name, budget, || Ok(*chosen)).map(Some);
             }
-            (None, None) => return Ok(None),
+            crate::ratio::RunChoice::Native => return no_harness(budget),
+            crate::ratio::RunChoice::Harness(_) | crate::ratio::RunChoice::AsNamed => {}
+        }
+        let (name, by) = match (called, from_file) {
+            (None, None) => return no_harness(budget),
             (Some(_), Some((def, _))) => {
                 return Err(format!(
                     "harness cannot be given for the agent {}: its file names the harness it runs",
@@ -679,13 +687,41 @@ impl Agent {
                 "the harness {name} was refused: this session runs no Ratio harness for a subagent"
             ));
         };
+        self.sub_harness(name, budget, || registry.resolve(name, by))
+            .map(Some)
+    }
+
+    /// What the run chose for a new subagent; `asked` and `file` are the call's `harness` and the
+    /// subagent's agent file.
+    fn run_choice(
+        &self,
+        asked: Option<&str>,
+        file: Option<&imperium_extensions::AgentDef>,
+    ) -> Result<crate::ratio::RunChoice, String> {
+        let Some(registry) = &self.shared.subagent_harnesses else {
+            return Ok(crate::ratio::RunChoice::AsNamed);
+        };
+        let named = asked.is_some_and(|name| !name.trim().is_empty())
+            || file.is_some_and(|def| def.harness.is_some());
+        registry
+            .of_run(named)
+            .map_err(|message| format!("the run's subagent harness was refused: {message}"))
+    }
+
+    /// The harness `name`, as `resolve` gives it, as a new subagent's loop: within the authority
+    /// of whoever starts it, with its budget carved from what a harness frame has left.
+    fn sub_harness(
+        &self,
+        name: &str,
+        budget: Option<&SpawnBudget>,
+        resolve: impl FnOnce() -> Result<crate::ratio::SubagentHarness, String>,
+    ) -> Result<SubHarness, String> {
         let parent = self.delegation_scope();
         // Refused now, not at its first turn, when it could not open within the parent.
         crate::ratio::subagent_scope(&parent, &::ratio::frame::Scope::session())
             .map_err(|message| format!("the harness {name} was refused: {message}"))?;
-        let resolved = registry
-            .resolve(name, by)
-            .map_err(|message| format!("the harness {name} was refused: {message}"))?;
+        let resolved =
+            resolve().map_err(|message| format!("the harness {name} was refused: {message}"))?;
         // Its run is charged to the frame of this call; nothing is held until a turn runs.
         let frame = self
             .dispatch_ledger
@@ -696,12 +732,12 @@ impl Agent {
         carve
             .check(frame.as_ref())
             .map_err(|message| format!("the harness {name} was refused: {message}"))?;
-        Ok(Some(SubHarness {
+        Ok(SubHarness {
             resolved,
             parent,
             carve,
             frame,
-        }))
+        })
     }
 
     /// The authority a subagent this agent starts may not exceed: the scope of the harness
@@ -2221,6 +2257,14 @@ impl SpawnBudget {
             ..::ratio::frame::Caps::NONE
         }
     }
+}
+
+/// A subagent on the native loop, which takes no harness budget.
+fn no_harness(budget: Option<&SpawnBudget>) -> Result<Option<SubHarness>, String> {
+    if budget.is_some() {
+        return Err("budget is for a subagent that runs a Ratio harness; give harness too".into());
+    }
+    Ok(None)
 }
 
 /// A new subagent's harness: the package, the authority it may not exceed, its budget and the

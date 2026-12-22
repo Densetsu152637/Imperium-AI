@@ -911,6 +911,8 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             ratio_tape: None,
             plugin_dirs: Vec::new(),
             workflow_pack_dir: None,
+            subagent_harness: None,
+            force_subagent_harness: false,
         },
     }
 }

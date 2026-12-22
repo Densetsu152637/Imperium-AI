@@ -2,6 +2,8 @@
 //! the root agent's requests, keeps what was sent and what came back, and keeps the token and
 //! cost ledger the ceilings read.
 
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use imperium_api::{ChatMessage, Pricing, ToolCall, ToolSpec, Usage};
@@ -102,6 +104,114 @@ impl ToolWatch for Watch {
         let mut record = lock(&self.record);
         if !record.warnings.iter().any(|known| known == message) {
             record.warnings.push(message.to_string());
+        }
+    }
+}
+
+/// The texts of a run's harness that are labelled secret, as its requests carry them, and the key
+/// their digests are taken under (the run's `k_redact`).
+#[derive(Default)]
+pub(crate) struct Secrets {
+    pub key: Option<[u8; 32]>,
+    /// The longest first, so that a secret inside another goes with it.
+    texts: BTreeSet<(Reverse<usize>, String)>,
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secrets({} texts)", self.texts.len())
+    }
+}
+
+/// The shortest secret looked for inside a longer text; a shorter one is hidden where it is the
+/// whole text, which is how a request carries it.
+const MIN_WITHIN: usize = 8;
+
+impl Secrets {
+    /// Notes that `text` is labelled secret.
+    pub(crate) fn note(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.texts.insert((Reverse(text.len()), text.to_owned()));
+        }
+    }
+
+    /// What stands for the secret `text` outside the daemon.
+    pub(crate) fn digest(&self, text: &str) -> String {
+        match &self.key {
+            Some(key) => imperium_engine::ratio::redacted(key, text),
+            None => "[secret]".to_owned(),
+        }
+    }
+
+    /// `text` with every secret in it as its digest.
+    fn shown(&self, text: &str) -> String {
+        if self.texts.contains(&(Reverse(text.len()), text.to_owned())) {
+            return self.digest(text);
+        }
+        self.texts
+            .iter()
+            .map(|(_, secret)| secret)
+            .filter(|secret| secret.len() >= MIN_WITHIN)
+            .fold(text.to_owned(), |shown, secret| {
+                if shown.contains(secret.as_str()) {
+                    shown.replace(secret.as_str(), &self.digest(secret))
+                } else {
+                    shown
+                }
+            })
+    }
+
+    fn json(&self, value: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => Value::String(self.shown(text)),
+            Value::Array(items) => items.iter().map(|item| self.json(item)).collect(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| (name.clone(), self.json(value)))
+                .collect(),
+            other => other.clone(),
+        }
+    }
+
+    /// `request` as a run's result shows it.
+    pub(crate) fn request(&self, request: &EvalRequest) -> EvalRequest {
+        if self.texts.is_empty() {
+            return request.clone();
+        }
+        EvalRequest {
+            system_prompt: self.shown(&request.system_prompt),
+            messages: request.messages.iter().map(|m| self.json(m)).collect(),
+            tools: request.tools.clone(),
+        }
+    }
+
+    /// The assistant message `reply` to `request` as a run's result shows it. The reply to a
+    /// request that carries a secret is secret itself: its text and its calls' arguments are.
+    pub(crate) fn reply(
+        &self,
+        request: Option<&EvalRequest>,
+        reply: &serde_json::Value,
+    ) -> serde_json::Value {
+        let secret = !self.texts.is_empty()
+            && request.is_some_and(|request| self.request(request) != *request);
+        if !secret {
+            return self.json(reply);
+        }
+        let mut shown = self.json(reply);
+        self.hide(&mut shown["content"], &reply["content"]);
+        let calls = reply["tool_calls"].as_array().map_or(0, Vec::len);
+        for call in 0..calls {
+            let raw = &reply["tool_calls"][call]["function"]["arguments"];
+            self.hide(&mut shown["tool_calls"][call]["function"]["arguments"], raw);
+        }
+        shown
+    }
+
+    /// Puts the digest of the text `raw` in `at`; anything but a text stays.
+    fn hide(&self, at: &mut serde_json::Value, raw: &serde_json::Value) {
+        if let Some(text) = raw.as_str().filter(|text| !text.is_empty()) {
+            *at = self.digest(text).into();
         }
     }
 }
@@ -318,5 +428,78 @@ fn estimate(messages: &[ChatMessage], completion: &Completion) -> Usage {
         cached_tokens: 0,
         charged: None,
         cost_unknown: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn secrets(texts: &[&str]) -> Secrets {
+        let mut secrets = Secrets {
+            key: Some([7; 32]),
+            ..Secrets::default()
+        };
+        for text in texts {
+            secrets.note(text);
+        }
+        secrets
+    }
+
+    fn request(messages: Vec<serde_json::Value>) -> EvalRequest {
+        EvalRequest {
+            system_prompt: "You are Imperium, a coding agent.".into(),
+            messages,
+            tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_labelled_message_is_shown_by_its_digest_and_the_rest_as_it_is() {
+        let secrets = secrets(&["TOKEN=hunter2", "ok"]);
+        let shown = secrets.request(&request(vec![
+            json!({"role": "user", "content": "is it ok to read it?"}),
+            json!({"role": "tool", "tool_call_id": "c", "content": "TOKEN=hunter2"}),
+            json!({"role": "user", "content": "ok"}),
+            json!({"role": "user", "content": "it said TOKEN=hunter2 twice"}),
+        ]));
+        let digest = imperium_engine::ratio::redacted(&[7; 32], "TOKEN=hunter2");
+        assert_eq!(shown.messages[0]["content"], "is it ok to read it?");
+        assert_eq!(shown.messages[1]["content"], digest.as_str());
+        assert_eq!(shown.messages[1]["tool_call_id"], "c");
+        assert_eq!(shown.messages[2]["content"], secrets.digest("ok").as_str());
+        assert_eq!(
+            shown.messages[3]["content"],
+            format!("it said {digest} twice")
+        );
+        assert!(!format!("{secrets:?}").contains("hunter2"));
+    }
+
+    /// A model that read a secret may repeat it in any words, so its whole reply is one.
+    #[test]
+    fn the_reply_to_a_labelled_request_is_a_secret_whole() {
+        let secrets = secrets(&["TOKEN=hunter2"]);
+        let reply = json!({"role": "assistant", "content": "the token is h-u-n-t-e-r-2",
+            "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "write_file", "arguments": "{\"text\":\"h u n\"}"}}]});
+        let labelled = request(vec![json!({"role": "user", "content": "TOKEN=hunter2"})]);
+        let shown = secrets.reply(Some(&labelled), &reply);
+        assert_eq!(
+            shown["content"],
+            secrets.digest("the token is h-u-n-t-e-r-2").as_str()
+        );
+        let call = &shown["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "write_file");
+        assert!(call["arguments"].as_str().unwrap().starts_with("[secret: "));
+        let plain = request(vec![json!({"role": "user", "content": "hello"})]);
+        assert_eq!(secrets.reply(Some(&plain), &reply), reply);
+    }
+
+    #[test]
+    fn a_run_without_secrets_shows_everything_as_it_was_sent() {
+        let sent = request(vec![json!({"role": "user", "content": "hello"})]);
+        assert_eq!(Secrets::default().request(&sent), sent);
     }
 }

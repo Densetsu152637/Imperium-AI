@@ -1314,6 +1314,84 @@ fn ratio_files(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
     }
 }
 
+/// The trust sites a package reaches: where it takes untrusted text as trusted, or removes a
+/// secrecy label, itself, in its imports and in every package it can load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrustSites {
+    pub sites: Vec<imperium_protocol::methods::EvalTrustSite>,
+    /// `false` when a load could not be followed, so a site may be missing.
+    pub complete: bool,
+}
+
+/// The trust sites of `resolved`, read again from where it was compiled from.
+///
+/// # Errors
+///
+/// When the package no longer is the one that was compiled.
+pub(crate) fn trust_sites(
+    resolved: &Resolved,
+    config_dir: &Path,
+    sources: &Sources,
+) -> Result<TrustSites, String> {
+    use imperium_engine::ratio::lang;
+    let name = &resolved.program.name;
+    let primary = match &resolved.path {
+        Some(path) if !path.is_dir() => Some(file_package(path, name)?),
+        _ => None,
+    };
+    let registry = UserRegistry::new(config_dir, primary, sources)?;
+    let qualified = lang::QualifiedName::parse(name).map_err(|e| format!("{name}: {e:?}"))?;
+    let checked = lang::harnesses_check(&registry, &lang::StdRegistry::embedded(), &qualified);
+    // The list must be of the program that runs: the files may have changed since it was compiled.
+    let same = lang::lower(&checked.loaded, &checked.checked)
+        .ok()
+        .and_then(|program| {
+            let package = program.packages.iter().find(|p| p.name == *name)?;
+            Some(package.closure_hash_hex() == resolved.program.closure_hash)
+        })
+        .unwrap_or(false);
+    if !same {
+        return Err(format!("{name} changed while it was being loaded"));
+    }
+    Ok(TrustSites {
+        sites: checked
+            .trust_sites
+            .iter()
+            .map(|site| imperium_protocol::methods::EvalTrustSite {
+                package: site.package.clone(),
+                file: site.file.clone(),
+                line: site.line,
+                kind: site.kind.name().to_owned(),
+                reason: site.reason.clone(),
+            })
+            .collect(),
+        complete: checked.complete,
+    })
+}
+
+/// The package a `.ratio` file is the entry of, named `name` when it was resolved
+/// (`user:<stem>` or `project:<stem>`).
+fn file_package(file: &Path, name: &str) -> Result<DiskPackage, String> {
+    let stem = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let source = if name.starts_with("user:") {
+        Source::User
+    } else {
+        Source::Project
+    };
+    let entry = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(DiskPackage {
+        id: package_id(source, &stem)?,
+        root: file.parent().map(Path::to_path_buf).unwrap_or_default(),
+        entry: RelPath::parse(&entry).map_err(|e| format!("{entry}: {e:?}"))?,
+    })
+}
+
 /// Runs the `test` blocks of the package `spec` names (a package or a `.ratio` file) against
 /// Ratio's testing host: scripted, so no model, tool or file outside the package's fixtures is
 /// touched. A shipped package's fixtures are not embedded in this build, so its tests run
@@ -1348,25 +1426,10 @@ pub fn test(
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let (source, _) = name.split_once(':').unwrap_or(("project", ""));
-            let source = if source == "user" {
-                Source::User
-            } else {
-                Source::Project
-            };
-            let root = file.parent().map(Path::to_path_buf).unwrap_or_default();
-            let entry = file
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
             (
-                Some(DiskPackage {
-                    id: package_id(source, &stem)?,
-                    root: root.clone(),
-                    entry: RelPath::parse(&entry).map_err(|e| format!("{entry}: {e:?}"))?,
-                }),
+                Some(file_package(file, &name)?),
                 TestFiles::Disk {
-                    base: root,
+                    base: file.parent().map(Path::to_path_buf).unwrap_or_default(),
                     fixtures: format!("{stem}.fixtures"),
                     golden: format!("{stem}.golden"),
                 },
@@ -1447,9 +1510,58 @@ pub struct SubagentRegistry {
     /// `[harness.settings]` of the user's own configuration.
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
     pub base: HarnessBase,
+    /// What an evaluation run chose for its subagents (`--subagent-harness`).
+    pub(crate) run: Option<crate::eval::RunSubagents>,
+    /// In an evaluation run: `ratio.trust`, which nobody is there to be asked about.
+    pub(crate) trust: Option<crate::eval::RunTrust>,
+}
+
+impl SubagentRegistry {
+    /// A subagent's harness on `program`, with fresh keys and a store in memory.
+    fn started(
+        &self,
+        program: Program,
+        source: String,
+        settings: BTreeMap<String, BTreeMap<String, String>>,
+        notices: Vec<String>,
+    ) -> Result<imperium_engine::ratio::SubagentHarness, String> {
+        let (_, keys) = imperium_engine::ratio::Keys::fresh()?;
+        let base = self.base.clone();
+        Ok(imperium_engine::ratio::SubagentHarness {
+            harness: imperium_engine::ratio::Harness {
+                program,
+                source,
+                aliases: base.aliases,
+                settings,
+                headless: base.headless,
+                cost_cap: base.cost_cap,
+                token_cap: base.token_cap,
+                card: base.card,
+                watch: None,
+                keys,
+                journal: Arc::new(imperium_engine::ratio::MemoryJournal::default()),
+                tape: None,
+                store: Arc::default(),
+                limits: base.limits,
+            },
+            notices,
+        })
+    }
 }
 
 impl imperium_engine::ratio::SubagentHarnesses for SubagentRegistry {
+    fn of_run(&self, named: bool) -> Result<imperium_engine::ratio::RunChoice, String> {
+        use imperium_engine::ratio::RunChoice;
+        let Some(run) = self.run.as_ref().filter(|run| run.force || !named) else {
+            return Ok(RunChoice::AsNamed);
+        };
+        let Some(chosen) = run.harness.as_deref().cloned() else {
+            return Ok(RunChoice::Native);
+        };
+        self.started(chosen.program, chosen.source, chosen.settings, Vec::new())
+            .map(|harness| RunChoice::Harness(Box::new(harness)))
+    }
+
     fn resolve(
         &self,
         name: &str,
@@ -1507,27 +1619,10 @@ impl imperium_engine::ratio::SubagentHarnesses for SubagentRegistry {
                 resolved.program.name
             ));
         }
-        let (_, keys) = imperium_engine::ratio::Keys::fresh()?;
-        let base = self.base.clone();
-        Ok(imperium_engine::ratio::SubagentHarness {
-            harness: imperium_engine::ratio::Harness {
-                program: resolved.program,
-                source: resolved.source,
-                aliases: base.aliases,
-                settings,
-                headless: base.headless,
-                cost_cap: base.cost_cap,
-                token_cap: base.token_cap,
-                card: base.card,
-                watch: None,
-                keys,
-                journal: Arc::new(imperium_engine::ratio::MemoryJournal::default()),
-                tape: None,
-                store: Arc::default(),
-                limits: base.limits,
-            },
-            notices,
-        })
+        if let Some(trust) = &self.trust {
+            trust.check(&resolved, &self.config_dir, &Sources::none())?;
+        }
+        self.started(resolved.program, resolved.source, settings, notices)
     }
 }
 
@@ -2003,6 +2098,8 @@ Take care.
             offered: offered.iter().map(|p| (*p).to_owned()).collect(),
             settings: BTreeMap::new(),
             base: HarnessBase::interactive(&settings),
+            run: None,
+            trust: None,
         }
     }
 
