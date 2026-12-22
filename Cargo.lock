@@ -3563,6 +3563,7 @@ dependencies = [
 name = "imperium-protocol"
 version = "0.2.0"
 dependencies = [
+ "imperium-api",
  "serde",
  "serde_json",
  "ts-rs",
@@ -3611,6 +3612,7 @@ dependencies = [
 name = "imperium-sandbox"
 version = "0.2.0"
 dependencies = [
+ "imperium-api",
  "imperium-ipc",
  "imperium-limits",
  "imperium-policy",

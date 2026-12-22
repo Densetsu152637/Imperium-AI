@@ -9,6 +9,7 @@ import {
   LOCAL_OFF_NOTE,
   downloadSummary,
   localEnabled,
+  localSummary,
   offersOf,
   offReason,
   rescanMessage,
@@ -169,4 +170,27 @@ test("sizes and offers read from an older daemon that sends neither", () => {
   assert.deepEqual(offersOf(undefined), []);
   assert.deepEqual(offersOf({} as never), []);
   assert.equal(offersOf({ offers: [{ runtime: "llamacpp" }] } as never).length, 1);
+});
+
+test("the compact summary claims no state before the listing is read", () => {
+  // Not read (start-up, Imperium Core away, a failed read): no "on" or "off", whatever the caller holds.
+  assert.deepEqual(localSummary(null), { state: null, text: "Not read yet" });
+  assert.deepEqual(localSummary(null, true), { state: null, text: "Not read yet" });
+  assert.deepEqual(localSummary(null, false), { state: null, text: "Not read yet" });
+  const listing = (enabled: boolean | undefined, loaded: boolean[]) =>
+    ({ local_enabled: enabled, models: loaded.map((isLoaded, index) => ({ id: `m${index}`, loaded: isLoaded })) }) as never;
+  assert.deepEqual(localSummary(listing(false, [])), { state: "off", text: "No models found yet · none runs while off" });
+  assert.deepEqual(localSummary(listing(true, [true, false])), { state: "on", text: "2 models · 1 loaded" });
+  assert.deepEqual(localSummary(listing(true, [false])), { state: "on", text: "1 model · 0 loaded" });
+  // An old daemon sends no switch: its local models were always on.
+  assert.equal(localSummary(listing(undefined, [])).state, "on");
+});
+
+test("the Models panel draws the summary's badge from localSummary and keeps tooltips off its filter field", () => {
+  const panel = readFileSync(new URL("../src/panels/ModelsPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /\{state && <Badge/);
+  // A text field matches :focus-visible on a click, so a Tooltip on it would open over the summary's
+  // action and take the first click meant for it. The matched fields are the field's description.
+  assert.doesNotMatch(panel, /<Tooltip[^>]*>\s*<input/);
+  assert.match(panel, /aria-describedby=\{filterHintId\}/);
 });

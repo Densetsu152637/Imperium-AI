@@ -6,6 +6,7 @@
 
 mod caps;
 pub mod confine;
+mod control_text;
 mod edit_match;
 mod exec;
 pub mod file_locks;
@@ -30,9 +31,10 @@ pub use caps::{
     groups_changed as cap_groups_changed, install as install_cap_source, run_capped,
     start_supervised,
 };
+pub use control_text::check_host_command;
 pub use exec::{SPAWNED_MARK, program, shell};
 pub use files::HOSTED_UNKNOWN_WINDOW_TOKENS;
-pub use invocation::{Access, Invocation, ToolError, specs};
+pub use invocation::{Access, Invocation, NOTHING_RAN, ToolError, read_literal_backslashes, specs};
 pub use mentions::{
     FileMatch, FileSearch, MAX_MATCHES, find_files, fuzzy_score, mention_withheld, read_remote_file,
 };

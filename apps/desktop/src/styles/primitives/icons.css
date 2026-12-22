@@ -65,6 +65,13 @@ button.icon-only.row-tool {
   transition: opacity var(--dur-fast) var(--ease-standard);
 }
 
+/* A row's main actions keep the tool's size and are never hidden (a file's Accept and Reject in
+   Review). The modifier is here, after the rule that hides: this file loads after the panels'
+   styles and wins ties, so a panel's own `opacity: 1` at the same weight would lose to it. */
+button.icon-only.row-tool.row-tool-shown {
+  opacity: 1;
+}
+
 button.icon-only.row-tool .lucide {
   width: var(--icon-sm);
   height: var(--icon-sm);

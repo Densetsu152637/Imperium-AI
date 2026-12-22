@@ -134,14 +134,16 @@ async fn websocket(
         .map(|(socket, _)| socket)
 }
 
-/// Readable by the owner only (mode 0600; on Windows the temporary folder's entries already
-/// name only the user, SYSTEM and the Administrators).
+/// Readable by the owner only: mode 0600, or on Windows an entry for the user alone (a temporary
+/// folder may let other accounts in, such as a sandbox's, and its files inherit that).
 fn make_private(_file: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+    #[cfg(windows)]
+    imperium_ipc::restrict_to_current_user(_file).unwrap();
 }
 
 /// Lets every other user read `file`: mode 0644, or an Everyone entry on Windows.

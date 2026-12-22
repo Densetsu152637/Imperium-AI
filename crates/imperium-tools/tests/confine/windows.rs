@@ -294,24 +294,29 @@ fn without_the_sandbox_every_attempt_succeeds() {
     assert_eq!(value(&report, "child.start"), "allowed");
     // Unconfined, the same user opens the front's process and both its threads: the confined
     // refusals below are the profile's doing, not a probe that cannot open anything.
-    assert!(
-        value(&report, "child.openprocess").starts_with("allowed:"),
-        "{report:#?}"
-    );
+    let process = value(&report, "child.openprocess");
+    assert!(process.starts_with("allowed:"), "{report:#?}");
+    // The rights to change the access list and the owner included, which the front's own access
+    // list must keep from a worker with the same owner.
+    for right in ["write_dac", "write_owner"] {
+        assert!(process.contains(right), "{right}: {report:#?}");
+    }
     assert_eq!(
         value(&report, "child.openthreads.count"),
         "2",
         "{report:#?}"
     );
     let threads = value(&report, "child.openthreads");
-    assert_eq!(
-        threads
-            .split(';')
-            .filter(|thread| thread.contains("set_context"))
-            .count(),
-        2,
-        "{report:#?}"
-    );
+    for right in ["set_context", "write_dac", "write_owner"] {
+        assert_eq!(
+            threads
+                .split(';')
+                .filter(|thread| thread.contains(right))
+                .count(),
+            2,
+            "{right}: {report:#?}"
+        );
+    }
 }
 
 #[test]

@@ -4689,11 +4689,17 @@ Manage sessions (also `sessions`)
 Usage: imperium help session [COMMAND]
 
 Commands:
-  list       List running sessions (with --archived, the archived ones)
-  archive    Archive a session: it stops, keeps its history, and does not resume after a restart
-  unarchive  Resume an archived session
-  export     Export a session's transcript (messages, tool calls, subagents, files), also an archived session's: Markdown or JSON, to a file or standard output
-  delete     Stop and forget a session so it does not continue after a restart
+  prepare-envelope  Review and approve a one-use permission envelope on the local daemon
+  list              List running sessions (with --archived, the archived ones)
+  archive           Archive a session: it stops, keeps its history, and does not resume after a restart
+  unarchive         Resume an archived session
+  export            Export a session's transcript (messages, tool calls, subagents, files), also an archived session's: Markdown or JSON, to a file or standard output
+  delete            Stop and forget a session so it does not continue after a restart
+
+===== imperium help session prepare-envelope =====
+Review and approve a one-use permission envelope on the local daemon
+
+Usage: imperium help session prepare-envelope
 
 ===== imperium help session list =====
 List running sessions (with --archived, the archived ones)

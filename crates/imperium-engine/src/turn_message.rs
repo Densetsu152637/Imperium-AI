@@ -5,6 +5,10 @@
 
 use crate::breakdown::{Category, Spans, join_parts};
 
+/// What the user is told when a model, asked again, still gave no answer.
+pub(crate) const NO_ANSWER_NOTICE: &str =
+    "the model gave no answer, neither text nor a tool call; send another message to continue";
+
 /// What goes before a turn's text in its user message, in order: the harness aids (native turns
 /// only), the load manifest, recalled memories and attached files' text, each already made safe.
 /// `defang` says whether the text itself is defanged when it joins them (task scopes are on).
