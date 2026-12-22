@@ -1,8 +1,8 @@
 use super::pull_requests::forbidden;
 use super::*;
 
-/// The settings that are ways into this machine (the phone listener, the OpenAI-compatible API):
-/// only the user changes them through `config.set` ([`Connection::user_only`]), and nobody on a
+/// The settings that are ways into this machine (the phone listener and the address a pairing QR
+/// code sends a phone to, the OpenAI-compatible API): only the user changes them through `config.set` ([`Connection::user_only`]), and nobody on a
 /// server.
 pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
 
@@ -379,6 +379,52 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use imperium_config::{Config, Layer, Paths};
+    use imperium_protocol::jsonrpc::Outcome;
+
+    /// `phone.public_url` is where a pairing QR code sends a phone, so only the user sets or
+    /// unsets it: a loopback token holder and a paired phone get `-32005`, and nothing is saved.
+    #[test]
+    fn the_phone_pairing_address_is_set_only_by_the_user() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let state = DaemonState::new(paths.clone(), settings, None);
+        let outcome = |connection: &mut Connection, id: i64, method: &str, params: Value| {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            connection
+                .handle_text(&request.to_string())
+                .response
+                .expect("an immediate reply")
+                .outcome
+        };
+        for (who, mut connection) in [
+            ("a token holder", Connection::new(Arc::clone(&state))),
+            (
+                "a paired phone",
+                Connection::restricted(Arc::clone(&state), vec![Handshake::NAME, ConfigSet::NAME]),
+            ),
+        ] {
+            let hello = json!({
+                "client": {"name": "test", "version": "0"},
+                "protocol": {"major": PROTOCOL_VERSION.major, "minor": PROTOCOL_VERSION.minor}
+            });
+            let greeted = outcome(&mut connection, 1, Handshake::NAME, hello);
+            assert!(matches!(greeted, Outcome::Result(_)), "{who}: {greeted:?}");
+            for value in [json!("wss://other.example.ts.net"), Value::Null] {
+                let params = json!({"key": "phone.public_url", "value": value});
+                match outcome(&mut connection, 2, ConfigSet::NAME, params) {
+                    Outcome::Error(refused) => {
+                        assert_eq!(refused.code, codes::FORBIDDEN, "{who}: {}", refused.message);
+                        assert_eq!(refused.code, -32005);
+                    }
+                    Outcome::Result(set) => panic!("{who} set it: {set}"),
+                }
+            }
+        }
+        let saved = std::fs::read_to_string(paths.user_config_file()).unwrap_or_default();
+        assert!(!saved.contains("public_url"), "{saved}");
+    }
 
     /// The quoted words between `marker` (which ends with the list's opening `[`) and the next
     /// `];` of `source`, skipping `//` comment lines.

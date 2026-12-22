@@ -1,0 +1,157 @@
+//! `harness.code_mode` changed with `config.set` on a running daemon: sessions made afterwards
+//! are offered `run_script` or not, and a missing worker is explained on the setting. One test,
+//! because the worker hook and the daemon's launcher are per process.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::post;
+use imperium_core::{Connection, DaemonState, SessionOptions, code_mode};
+use imperium_protocol::jsonrpc::{Outcome, Response};
+use imperium_protocol::session::SessionEvent;
+use serde_json::{Value, json};
+
+type Requests = Arc<Mutex<Vec<Value>>>;
+
+/// A model that keeps every request and answers `done`.
+async fn serve() -> (String, Requests) {
+    let requests = Requests::default();
+    let kept = Arc::clone(&requests);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let kept = Arc::clone(&kept);
+            async move {
+                kept.lock().unwrap().push(body);
+                let chunk = json!({"choices": [
+                    {"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}
+                ]});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, requests)
+}
+
+/// A daemon whose settings come from its user file, which `config.set` writes and re-reads.
+fn daemon(home: &Path, base_url: &str) -> Arc<DaemonState> {
+    let config = format!(
+        "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{base_url}\"\n\
+         [workflow]\nenabled = false\n[memory]\nenabled = false\n[ratio]\nenabled = false\n"
+    );
+    let paths = imperium_config::Paths::under(home);
+    std::fs::create_dir_all(paths.user_config_file().parent().unwrap()).unwrap();
+    std::fs::write(paths.user_config_file(), config).unwrap();
+    let loaded =
+        imperium_config::load(&paths, None, std::iter::empty::<(String, String)>()).unwrap();
+    let state = DaemonState::with_secrets(
+        paths,
+        loaded.settings().unwrap(),
+        None,
+        Arc::new(imperium_config::MemorySecrets::new()),
+    );
+    state.remember_config(&loaded);
+    state
+}
+
+async fn rpc(connection: &mut Connection, method: &str, params: Value) -> Value {
+    let request =
+        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+    let reply = connection.handle_text(&request);
+    let Response { outcome, .. } = match (reply.response, reply.deferred) {
+        (Some(response), _) => response,
+        (None, Some(deferred)) => tokio::time::timeout(Duration::from_secs(60), deferred)
+            .await
+            .expect("the reply arrives"),
+        (None, None) => panic!("no reply to {method}"),
+    };
+    match outcome {
+        Outcome::Result(value) => value,
+        Outcome::Error(error) => panic!("{method}: {}", error.message),
+    }
+}
+
+async fn set_mode(user: &mut Connection, mode: &str) -> Value {
+    let params = json!({"key": "harness.code_mode", "value": mode});
+    rpc(user, "config.set", params).await["entry"].clone()
+}
+
+/// The setting's description, which carries why `run_script` is unavailable.
+async fn described(user: &mut Connection) -> String {
+    let listed = rpc(user, "config.describe", json!({})).await;
+    listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "harness.code_mode")
+        .expect("the setting is listed")["description"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Makes a session, runs one turn and says whether the model was offered `run_script`.
+async fn offered(state: &Arc<DaemonState>, project: &Path, requests: &Requests) -> bool {
+    requests.lock().unwrap().clear();
+    let (session, mut events) = state
+        .create_session_with(&project.to_string_lossy(), None, SessionOptions::default())
+        .expect("the session starts");
+    session.send("hello".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match events.recv().await.unwrap().event {
+                SessionEvent::TurnCompleted { .. } => break,
+                SessionEvent::TurnFailed { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn ends");
+    let sent = requests.lock().unwrap();
+    let tools = sent.first().expect("the model was called")["tools"]
+        .as_array()
+        .expect("tools are offered");
+    tools
+        .iter()
+        .any(|tool| tool["function"]["name"] == "run_script")
+}
+
+#[tokio::test]
+async fn code_mode_changes_apply_to_new_sessions_and_a_missing_worker_is_explained() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let (url, requests) = serve().await;
+    let state = daemon(home.path(), &url);
+    let mut user = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
+    let hello =
+        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 13}});
+    rpc(&mut user, "system.handshake", hello).await;
+
+    // No worker: off says nothing, on says why sessions get no `run_script`.
+    let worker = home.path().join("worker");
+    code_mode::testing::set_worker(worker.clone());
+    assert!(!described(&mut user).await.contains("Not available"));
+    let entry = set_mode(&mut user, "on").await;
+    let shown = entry["description"].as_str().unwrap();
+    assert!(shown.contains("is not installed"), "{shown}");
+    assert!(described(&mut user).await.contains("is not installed"));
+
+    // A worker file (never started here: no program runs).
+    std::fs::write(&worker, "").unwrap();
+    set_mode(&mut user, "off").await;
+    assert!(!offered(&state, project.path(), &requests).await);
+    set_mode(&mut user, "on").await;
+    assert!(!described(&mut user).await.contains("Not available"));
+    assert!(offered(&state, project.path(), &requests).await);
+    set_mode(&mut user, "off").await;
+    assert!(!offered(&state, project.path(), &requests).await);
+}

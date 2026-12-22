@@ -181,6 +181,11 @@ fn applied_entry(daemon: &DaemonState, state: &SettingState) -> ConfigEntry {
         entry.default = tier.clone();
         entry.value = tier;
     }
+    if state.def.key == "harness.code_mode"
+        && let Some(reason) = crate::code_mode::unavailable(daemon.settings().harness.code_mode)
+    {
+        entry.description = format!("{} {reason}", entry.description);
+    }
     entry
 }
 

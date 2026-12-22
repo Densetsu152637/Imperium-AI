@@ -21,10 +21,13 @@ imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-limits = { version = "0.2.0", path = "../imperium-limits" }
 imperium-local = { version = "0.2.0", path = "../imperium-local" }
 imperium-memory = { version = "0.2.0", path = "../imperium-memory" }
+imperium-phone-link = { version = "0.2.0", path = "../imperium-phone-link" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-protocol = { version = "0.2.0", path = "../imperium-protocol" }
 imperium-sandbox = { version = "0.2.0", path = "../imperium-sandbox" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
+# The pairing QR code (`imperium phone pair --qr`). MIT, no dependencies.
+qrcodegen = "1.8.0"
 reqwest = "0.13.5"
 rpassword = "7.5.4"
 serde = { version = "1.0.229", features = ["derive"] }
