@@ -1,6 +1,6 @@
 // Whole things or none (docs/22: nothing is clipped): in every panel of the side rails, at every
 // window size, no line of text and no control is cut by an edge. An empty state, and what shares a
-// panel with one (an address bar, a card), is shown whole or not at all. Content that is longer
+// panel with one (an address bar, a card), is shown whole or not at all, its box as well as its words. Content that is longer
 // than its panel (a list, a table, a diff) scrolls: there a line may meet the scrolling body's own
 // top or bottom edge, and nothing else may cut anything.
 //
@@ -37,13 +37,12 @@ function cuts(page: Page): Promise<string[]> {
       if (body.clientHeight === 0) continue;
       const panel = body.closest<HTMLElement>(".panel")!.dataset.panel ?? "?";
       const scrolls = body.scrollHeight > body.clientHeight + near;
+      // A body that leads with an empty state (its child, or inside its child) has nothing to scroll
+      // to: nothing in it may be cut, whatever else it holds. So may nothing in a body that does not scroll.
+      const strict = !scrolls || !!body.querySelector(":scope > .empty-state, :scope > * > .empty-state");
       /** How `box`, drawn by `owner`, meets the boxes that clip it: null when whole or not drawn at all. */
       const verdict = (box: Box, owner: Element, isControl: boolean): string | null => {
         if (box.right - box.left < 2 || box.bottom - box.top < 2) return null;
-        // An empty state that is the body's child, and what shares the body's child with one, is strict;
-        // so is a body that does not scroll.
-        const top = [...body.children].find((child) => child.contains(owner));
-        const strict = !scrolls || !!top?.matches(".empty-state, :has(> .empty-state)");
         for (let clip: Element | null = owner.parentElement; clip; clip = clip === body ? null : clip.parentElement) {
           const style = getComputedStyle(clip);
           if (style.overflowX === "visible" && style.overflowY === "visible") continue;
@@ -61,10 +60,16 @@ function cuts(page: Page): Promise<string[]> {
         const style = getComputedStyle(element);
         return style.visibility !== "hidden" && style.display !== "none" && !element.closest(".visually-hidden, [hidden]");
       };
-      for (const control of body.querySelectorAll("button, input, textarea, select, a[href], [role='switch']")) {
+      // Controls, and boxes with an edge of their own (a card, a field, a notice): a sliver of one is a cut thing too.
+      const edged = (element: Element) => {
+        const style = getComputedStyle(element);
+        return style.borderTopStyle !== "none" && Number.parseFloat(style.borderTopWidth) > 0 && style.borderTopColor !== "rgba(0, 0, 0, 0)";
+      };
+      for (const control of body.querySelectorAll("*")) {
+        if (!control.matches("button, input, textarea, select, a[href], [role='switch']") && !edged(control)) continue;
         if (!shown(control)) continue;
         const how = verdict(control.getBoundingClientRect(), control, true);
-        if (how) found.push(`${panel}: ${control.getAttribute("aria-label") ?? control.textContent?.trim().slice(0, 30) ?? control.tagName} (${how})`);
+        if (how) found.push(`${panel}: ${control.getAttribute("aria-label") ?? (control.textContent?.trim().slice(0, 30) || control.tagName)} (${how})`);
       }
       const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
