@@ -8,6 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{RequestBuilder, Response, StatusCode};
 
+/// How the error for a refused request begins: a caller tells by it a refusal from a failure of
+/// what was asked for.
+pub const REFUSED: &str = "GitHub refused the request";
 /// How often a refused request is asked again.
 const MAX_RETRIES: u32 = 2;
 /// The longest single wait. An answer that names a longer one is an error at once.
@@ -69,7 +72,7 @@ fn refusal(response: &Response, wait: Option<Duration>) -> String {
     url.set_query(None);
     if wait.is_none() && status == StatusCode::FORBIDDEN {
         return format!(
-            "GitHub refused the request ({status} for {url}). Its limit for this network address \
+            "{REFUSED} ({status} for {url}). Its limit for this network address \
              may be used up, or a proxy or firewall may block it: try again in an hour, or from \
              another network"
         );
@@ -80,7 +83,7 @@ fn refusal(response: &Response, wait: Option<Duration>) -> String {
         Some(minutes) => format!("in about {minutes} minutes"),
     };
     format!(
-        "GitHub refused the request ({status} for {url}): its limit for requests from this network \
+        "{REFUSED} ({status} for {url}): its limit for requests from this network \
          address is used up. Try again {when}, or from another network"
     )
 }
@@ -88,6 +91,7 @@ fn refusal(response: &Response, wait: Option<Duration>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::searxng_env::{Fetch, HttpFetch};
     use axum::Router;
     use axum::http::HeaderName;
     use std::sync::Arc;
@@ -182,6 +186,24 @@ mod tests {
             .to_string();
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert!(error.contains("Try again in about 60 minutes"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_searxng_download_names_the_cause_and_leaves_no_file() {
+        let (url, _) = refusing(u32::MAX, StatusCode::FORBIDDEN, &[]).await;
+        let fetch = HttpFetch::new(tokio::runtime::Handle::current()).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("source.tar.gz");
+        let to = file.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            fetch.get(&url, "application/vnd.github+json", &to)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.starts_with(REFUSED), "{error}");
+        assert!(error.contains("try again in an hour"), "{error}");
+        assert!(!file.exists());
     }
 
     #[test]
