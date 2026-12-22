@@ -134,7 +134,8 @@ impl UserSet {
                 || llama.context != ContextLimit::Auto
                 || flag(&["-c", "--ctx-size"]),
             mmap: flag(&["--mmap", "--no-mmap"]),
-            draft: own.draft_model.is_some(),
+            // `--spec-type` is the user's own speculation, which a profile's draft would override.
+            draft: own.draft_model.is_some() || flag(&["--spec-type"]),
         }
     }
 }
@@ -213,6 +214,7 @@ impl ProfileStore {
 mod tests {
     use super::*;
     use crate::hardware::Gpu;
+    use imperium_config::{Config, CpuMoeLayers, Layer, LocalModelSettings};
 
     fn key() -> ProfileKey {
         ProfileKey {
@@ -295,6 +297,92 @@ mod tests {
         std::fs::write(&second, "owt").unwrap();
         assert_ne!(before, hash_model_files(&parts).unwrap());
         assert!(hash_model_files(&[dir.path().join("gone")]).is_err());
+    }
+
+    fn default_llama() -> LlamaCppSettings {
+        let settings = Config::from_layers([Layer::defaults()]).settings();
+        settings.unwrap().runtime.llamacpp
+    }
+
+    fn per_model(change: impl FnOnce(&mut LocalModelSettings)) -> UserSet {
+        let mut own = LocalModelSettings::default();
+        change(&mut own);
+        let mut llama = default_llama();
+        llama.models.insert("m".into(), own);
+        UserSet::of(&llama, "m")
+    }
+
+    fn global(change: impl FnOnce(&mut LlamaCppSettings)) -> UserSet {
+        let mut llama = default_llama();
+        change(&mut llama);
+        UserSet::of(&llama, "m")
+    }
+
+    #[test]
+    fn nothing_is_user_set_by_default() {
+        assert_eq!(global(|_| {}), UserSet::default());
+    }
+
+    #[test]
+    fn a_models_own_keys_are_user_set() {
+        let context = UserSet {
+            context: true,
+            ..UserSet::default()
+        };
+        assert_eq!(
+            per_model(|m| m.context = Some(ContextLimit::Tokens(4096))),
+            context
+        );
+        assert_eq!(per_model(|m| m.pool_tokens = Some(4096)), context);
+        assert!(per_model(|m| m.flash_attn = Some("on".into())).flash_attn);
+        assert!(per_model(|m| m.cache_type_k = Some("q8_0".into())).cache_type_k);
+        assert!(per_model(|m| m.cache_type_v = Some("q8_0".into())).cache_type_v);
+        assert!(per_model(|m| m.cpu_moe_layers = Some(CpuMoeLayers::Off)).cpu_moe_layers);
+        assert!(per_model(|m| m.draft_model = Some("small".into())).draft);
+    }
+
+    #[test]
+    fn a_changed_global_key_is_user_set() {
+        assert!(global(|g| g.flash_attn = "off".into()).flash_attn);
+        let cache = global(|g| g.cache_type = "q8_0".into());
+        assert!(cache.cache_type_k && cache.cache_type_v);
+        assert!(global(|g| g.pool_tokens = Some(4096)).context);
+        assert!(global(|g| g.context = ContextLimit::Tokens(4096)).context);
+    }
+
+    #[test]
+    fn a_flag_in_the_extra_arguments_is_user_set() {
+        type Field = fn(UserSet) -> bool;
+        let flags: [(&str, Field); 21] = [
+            ("-ncmoe", |u| u.cpu_moe_layers),
+            ("--n-cpu-moe", |u| u.cpu_moe_layers),
+            ("-cmoe", |u| u.cpu_moe_layers),
+            ("--cpu-moe", |u| u.cpu_moe_layers),
+            ("-t", |u| u.threads),
+            ("--threads", |u| u.threads),
+            ("-b", |u| u.batch_size),
+            ("--batch-size", |u| u.batch_size),
+            ("-ub", |u| u.ubatch_size),
+            ("--ubatch-size", |u| u.ubatch_size),
+            ("-fa", |u| u.flash_attn),
+            ("--flash-attn", |u| u.flash_attn),
+            ("-ctk", |u| u.cache_type_k),
+            ("--cache-type-k", |u| u.cache_type_k),
+            ("-ctv", |u| u.cache_type_v),
+            ("--cache-type-v", |u| u.cache_type_v),
+            ("-c", |u| u.context),
+            ("--ctx-size", |u| u.context),
+            ("--mmap", |u| u.mmap),
+            ("--no-mmap", |u| u.mmap),
+            ("--spec-type", |u| u.draft),
+        ];
+        for (flag, field) in flags {
+            for arg in [flag.to_string(), format!("{flag}=1")] {
+                assert!(field(global(|g| g.extra_args = vec![arg.clone()])), "{arg}");
+                let own = per_model(|m| m.extra_args = Some(vec![arg.clone()]));
+                assert!(field(own), "{arg}");
+            }
+        }
     }
 
     #[test]

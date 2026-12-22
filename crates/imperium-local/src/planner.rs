@@ -9,7 +9,7 @@ use imperium_config::{CpuMoeLayers, DraftLaunch, ModelLaunch};
 
 use crate::hardware::Hardware;
 use crate::scan::LocalModel;
-use crate::tuning::{TunedSettings, UserSet};
+use crate::tuning::{TunedSettings, UserSet, quantised};
 
 /// Compute buffers and runtime state llama.cpp needs beyond weights and KV cache.
 pub const RUNTIME_OVERHEAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -441,6 +441,30 @@ pub fn place(footprint: Footprint, budget: Budget) -> Option<Placement> {
     })
 }
 
+/// The value llama-server ends up with: the last one the extra arguments give, else `field`.
+fn effective<'a>(args: &'a [String], names: &[&str], field: &'a str) -> &'a str {
+    let mut found = field;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.split_once('=') {
+            Some((flag, value)) if names.contains(&flag) => found = value,
+            None if names.contains(&arg.as_str()) => {
+                found = args.next().map_or(found, String::as_str);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn flash_off(launch: &ModelLaunch) -> bool {
+    effective(
+        &launch.extra_args,
+        &["-fa", "--flash-attn"],
+        &launch.flash_attn,
+    ) == "off"
+}
+
 /// `launch` with a tuned profile's settings, each only where the user set none. Settings with no
 /// field of their own go to the end of the extra arguments.
 pub fn apply_profile(launch: &ModelLaunch, tuned: &TunedSettings, user: UserSet) -> ModelLaunch {
@@ -458,8 +482,7 @@ pub fn apply_profile(launch: &ModelLaunch, tuned: &TunedSettings, user: UserSet)
         out.flash_attn = if tuned.flash_attn { "on" } else { "off" }.to_string();
     }
     // A quantised cache needs flash attention, which the user may have turned off.
-    let full_precision = matches!(tuned.cache_type.as_str(), "f32" | "f16" | "bf16");
-    if full_precision || out.flash_attn != "off" {
+    if !quantised(&tuned.cache_type) || !flash_off(&out) {
         if !user.cache_type_k {
             out.cache_type_k.clone_from(&tuned.cache_type);
         }
@@ -467,6 +490,15 @@ pub fn apply_profile(launch: &ModelLaunch, tuned: &TunedSettings, user: UserSet)
             out.cache_type_v.clone_from(&tuned.cache_type);
         }
     } else if !user.flash_attn {
+        out.flash_attn.clone_from(&launch.flash_attn);
+    }
+    // A quantised V cache the user kept must not meet a profile that turns flash attention off.
+    let cache_v = effective(
+        &out.extra_args,
+        &["-ctv", "--cache-type-v"],
+        &out.cache_type_v,
+    );
+    if !user.flash_attn && flash_off(&out) && quantised(cache_v) {
         out.flash_attn.clone_from(&launch.flash_attn);
     }
     let numbers = [
@@ -1262,6 +1294,46 @@ mod tests {
         };
         let launch = auto_launch();
         assert_eq!(apply_profile(&launch, &tuned(), user), launch);
+    }
+
+    #[test]
+    fn a_profile_keeps_flash_attention_for_a_quantised_cache_the_user_set() {
+        let profile = TunedSettings {
+            flash_attn: false,
+            cache_type: "f16".into(),
+            ..tuned()
+        };
+        let cache_set = UserSet {
+            cache_type_v: true,
+            ..UserSet::default()
+        };
+        let by_key = ModelLaunch {
+            cache_type_v: "q8_0".into(),
+            ..auto_launch()
+        };
+        let mut by_flag = auto_launch();
+        by_flag.extra_args = vec!["-ctv".into(), "q8_0".into()];
+        let mut by_inline_flag = auto_launch();
+        by_inline_flag.extra_args = vec!["--cache-type-v=q8_0".into()];
+        for launch in [by_key, by_flag, by_inline_flag] {
+            let out = apply_profile(&launch, &profile, cache_set);
+            assert_eq!(out.flash_attn, launch.flash_attn, "{launch:?}");
+        }
+        // With no quantised cache of the user's, the profile turns it off.
+        let out = apply_profile(&auto_launch(), &profile, UserSet::default());
+        assert_eq!(out.flash_attn, "off");
+    }
+
+    #[test]
+    fn a_profile_adds_no_quantised_cache_when_the_arguments_turn_flash_attention_off() {
+        let mut launch = auto_launch();
+        launch.extra_args = vec!["--flash-attn".into(), "off".into()];
+        let user = UserSet {
+            flash_attn: true,
+            ..UserSet::default()
+        };
+        let out = apply_profile(&launch, &tuned(), user);
+        assert_eq!(out.cache_type_v, launch.cache_type_v);
     }
 
     #[test]

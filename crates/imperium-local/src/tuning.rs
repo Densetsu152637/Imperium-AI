@@ -299,7 +299,7 @@ pub struct TuningRequest {
 pub async fn tune<B: TuningBackend + ?Sized>(
     backend: &mut B,
     request: TuningRequest,
-    plan: impl Fn(&TunedSettings) -> Option<Placement>,
+    plan: impl Fn(&TunedSettings) -> Option<Placement> + Send + Sync,
     cancel: watch::Receiver<bool>,
 ) -> TuningReport {
     let previous = backend.current();
@@ -355,7 +355,7 @@ fn within(budget: Budget, vram_bytes: u64, ram_bytes: u64) -> bool {
     }
 }
 
-fn quantised(cache_type: &str) -> bool {
+pub(crate) fn quantised(cache_type: &str) -> bool {
     !matches!(cache_type, "f32" | "f16" | "bf16")
 }
 
@@ -375,7 +375,7 @@ struct Search<'p> {
     previous: TunedSettings,
     user: UserSet,
     budget: Budget,
-    plan: &'p dyn Fn(&TunedSettings) -> Option<Placement>,
+    plan: &'p (dyn Fn(&TunedSettings) -> Option<Placement> + Send + Sync),
     deadline: Instant,
     cancel: watch::Receiver<bool>,
     trials: Vec<Trial>,
@@ -573,8 +573,26 @@ impl Search<'_> {
         if self.plans(&settings) {
             let applied =
                 bounded(self.deadline, &mut self.cancel, backend.apply(&settings)).await?;
-            let scored = match applied {
-                Ok(()) => bounded(self.deadline, &mut self.cancel, backend.score()).await?,
+            let measured = match applied {
+                Ok(()) => bounded(self.deadline, &mut self.cancel, backend.measure()).await?,
+                Err(error) => Err(error),
+            };
+            let scored = match measured {
+                // The full-precision cache is the larger load, so it is held to the budget too.
+                Ok(measured)
+                    if !within(
+                        self.budget,
+                        measured.peak_vram_bytes,
+                        measured.peak_ram_bytes,
+                    ) =>
+                {
+                    self.trials.push(Trial {
+                        settings,
+                        outcome: Err(Rejection::OverBudget(measured)),
+                    });
+                    return Err(Stopped::OverBudget);
+                }
+                Ok(_) => bounded(self.deadline, &mut self.cancel, backend.score()).await?,
                 Err(error) => Err(error),
             };
             match scored {
@@ -616,6 +634,8 @@ mod tests {
     }
 
     struct Fake {
+        /// What is loaded before the run.
+        start: TunedSettings,
         loaded: TunedSettings,
         applied: Vec<TunedSettings>,
         /// Generation speed of a configuration.
@@ -632,6 +652,7 @@ mod tests {
     impl Fake {
         fn new() -> Self {
             Fake {
+                start: current(),
                 loaded: current(),
                 applied: Vec::new(),
                 speed: |s| f64::from(s.threads) * 10.0,
@@ -646,7 +667,7 @@ mod tests {
 
     impl TuningBackend for Fake {
         fn current(&self) -> TunedSettings {
-            current()
+            self.start.clone()
         }
 
         fn apply<'a>(&'a mut self, settings: &'a TunedSettings) -> TuningFuture<'a, ()> {
@@ -801,6 +822,32 @@ mod tests {
         request.user.threads = true;
         run(&mut fake, request).await;
         assert!(fake.applied.iter().all(|s| s.threads == 4));
+    }
+
+    #[tokio::test]
+    async fn an_over_budget_full_precision_reference_stops_the_run() {
+        let mut fake = Fake::new();
+        fake.start = TunedSettings {
+            cache_type: "q8_0".into(),
+            ..current()
+        };
+        fake.peak_vram = |s| if s.cache_type == "f16" { 9 * GIB } else { GIB };
+        let report = run(&mut fake, request(SearchSpace::default())).await;
+        assert_eq!(report.stopped, Stopped::OverBudget);
+        assert_eq!(report.best, None);
+        assert_eq!(fake.loaded.cache_type, "q8_0");
+        assert!(matches!(
+            report.trials.last().map(|t| &t.outcome),
+            Some(Err(Rejection::OverBudget(_)))
+        ));
+    }
+
+    #[test]
+    fn the_run_can_be_spawned_on_a_multi_threaded_runtime() {
+        fn sendable(_: impl Send) {}
+        let mut fake = Fake::new();
+        let (_sender, cancel) = watch::channel(false);
+        sendable(tune(&mut fake, request(threads(&[8])), plan, cancel));
     }
 
     #[tokio::test]
