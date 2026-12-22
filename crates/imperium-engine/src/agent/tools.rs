@@ -1211,14 +1211,23 @@ impl Agent {
         // Its duration is counted back from the announcement, as for a kept read.
         let (result, started) = match self.kept_provider_result(call, name, arguments) {
             Some((output, took)) => (Ok(output), started.checked_sub(took).unwrap_or(started)),
-            None => (provider.call(&context, name, arguments).await, started),
+            None => (
+                authority::call(provider, &context, name, arguments).await,
+                started,
+            ),
         };
         let (ok, output) = match result {
             Ok(output) => (true, output),
-            Err(error) => (false, format!("error: {error}")),
+            Err(error) => (false, ToolOutput::unmarked(format!("error: {error}"))),
         };
-        let output = self.after_tool(name, arguments, ok, output).await;
-        self.tool_finished(call, name, ok, output, Some(started))
+        // The mark vouches for the provider's text, so a hook's replacement does not carry it.
+        let vouched = output.authoritative.then(|| output.text.clone());
+        let text = self.after_tool(name, arguments, ok, output.text).await;
+        let output = ToolOutput {
+            authoritative: vouched.is_some_and(|vouched| vouched == text),
+            text,
+        };
+        self.tool_finished_as(call, name, ok, false, output, Some(started))
     }
 
     /// Why a provider call is refused for a call it makes inside it (a batch's action): each is
@@ -1657,7 +1666,7 @@ impl Agent {
         output: String,
         started: Option<Instant>,
     ) -> String {
-        self.tool_finished_as(call, tool, ok, false, output, started)
+        self.tool_finished_as(call, tool, ok, false, ToolOutput::unmarked(output), started)
     }
 
     /// What the model is told when `approval` was not given, naming who refused: a person, the
@@ -1681,19 +1690,21 @@ impl Agent {
             tool,
             false,
             matches!(approval, Approval::Declined(_)),
-            text,
+            ToolOutput::unmarked(text),
             None,
         )
     }
 
-    /// [`Self::tool_finished`], saying whether the call ended because a person declined it.
+    /// [`Self::tool_finished`], saying whether the call ended because a person declined it, with
+    /// an output that may be marked authoritative. The model is told of the mark here; a
+    /// program's call returns the tool's text alone, and the program's own result has no mark.
     fn tool_finished_as(
         &self,
         call: &ToolCall,
         tool: &str,
         ok: bool,
         declined: bool,
-        output: String,
+        output: ToolOutput,
         started: Option<Instant>,
     ) -> String {
         self.last_tool_ok.store(ok, Ordering::SeqCst);
@@ -1704,9 +1715,14 @@ impl Agent {
         self.note_tool_ended(ok, declined, started.is_some());
         // An Imperium key in a tool's output is masked before the model, the transcript or
         // any client sees it: only the prefix and last four characters stay.
-        let output = match imperium_cloud_client::key::redact(&output) {
-            std::borrow::Cow::Borrowed(_) => output,
+        let text = match imperium_cloud_client::key::redact(&output.text) {
+            std::borrow::Cow::Borrowed(_) => output.text,
             std::borrow::Cow::Owned(masked) => masked,
+        };
+        let output = if self.program_parent().is_some() {
+            text
+        } else {
+            authority::present(ToolOutput { text, ..output })
         };
         self.emit(SessionEvent::ToolFinished {
             call_id: call.id.clone(),

@@ -9,10 +9,10 @@ meta {
 // against the strongest rival. The read-only critic never does the work; a takeover after
 // repeated rejections is `std:consul_escalation`'s, in the task's own frame.
 
-import "./review.ratio" {
+import "./review.ratio" as mod_review {
   ArtifactKind, Severity, Confidence, Basis, Verdict, Method, Finding, ConsulCritique, Abilities,
   Improvement, Reviewed, features, triage, skipped, merge, verdict, summary, method_name, same_finding, cap,
-  converged
+  converged, report_artifact
 }
 import "./methods.ratio" as m
 
@@ -26,6 +26,12 @@ pub type CriticConfidence = Confidence
 pub type CriticBasis = Basis
 pub type CriticVerdict = Verdict
 pub type CriticImprovement = Improvement
+
+/// `RESULT_LABEL` of `review.ratio`, for Emperor's tests.
+pub const RESULT_LABEL = mod_review.RESULT_LABEL
+
+/// `result_block` of `review.ratio`, for Emperor: a report's parsed `doctrine-result/1` block.
+pub fn result_block(report: Untrusted<Str>) -> Json? { mod_review.result_block(report) }
 
 /// The model table id of Princeps, the one model Emperor and Consul run on.
 pub const PRINCEPS: ModelRef = "princeps"
@@ -98,12 +104,14 @@ pub harness consul(
     web: m.precedent_allowed(tools.has("web_search"), eval.is_headless()),
     files: false,
   }
-  let f = features(artifact)
+  // A report is shown with its structured result block parsed.
+  let shown = if kind is report { report_artifact(artifact) } else { artifact }
+  let f = features(shown)
   let methods = narrowed(triage(kind, f, prior != none, can), only)
   for why in skipped(kind, methods, f, can) {
     log.info("consul skipped {why}")
   }
-  let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: sources, persona: persona, shots: m.clean_pool(), most: m.reply_cap(light) }
+  let b: m.Brief = { artifact: shown, kind: kind, goals: goals, sources: sources, persona: persona, shots: m.clean_pool(), most: m.reply_cap(light) }
 
   // Each method in its own frame, in parallel within the width. A method that failed for a transient
   // reason (`transient`) is tried once more in a fresh frame, a little warmer (`RETRY_TEMPERATURE`);
