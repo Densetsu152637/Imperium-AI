@@ -852,6 +852,9 @@ impl DaemonState {
         // So do its terminals, and its file handles (before anything is removed).
         self.end_session_terminals(id);
         self.end_session_files(id);
+        if let Some(local) = self.local_supervisor() {
+            local.end_session(id);
+        }
         self.placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
