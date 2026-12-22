@@ -139,6 +139,7 @@ fn local_card() -> Card {
         local: true,
         structured: ratio::host::Structured::None,
         logprobs: false,
+        thinking_cap: false,
     }
 }
 

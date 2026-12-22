@@ -12,7 +12,7 @@ t=$'\t'
 expect() {
   local what="$1" want="$2" families="$3" got=0
   cat > "$file"
-  REQUIRED_JOBS="${REQUIRED_JOBS:-}" SECURITY="${SECURITY:-}" BOTH_OS_FAMILIES="${BOTH_OS_FAMILIES:-}" FAMILIES="$families" JOBS_FILE="$file" bash "$script" > /dev/null 2>&1 || got=$?
+  REQUIRED_JOBS="${REQUIRED_JOBS:-}" FULL_TRAIN="${FULL_TRAIN:-}" SECURITY="${SECURITY:-}" BOTH_OS_FAMILIES="${BOTH_OS_FAMILIES:-}" FAMILIES="$families" JOBS_FILE="$file" bash "$script" > /dev/null 2>&1 || got=$?
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: exit $got, expected $want" >&2
     exit 1
@@ -126,3 +126,21 @@ SECURITY= expect "no label set at all: one OS is enough" 0 "rust" <<EOF2
 rust (ubuntu-22.04)${t}completed${t}success
 EOF2
 unset BOTH_OS_FAMILIES
+
+# A release train's pull request: the full set gates even when the caller names nothing.
+train_jobs() { # train_jobs <job to fail, or none>
+  local job result
+  for job in 'rust (ubuntu-22.04)' 'rust (windows-latest)' 'script-worker (ubuntu-22.04)' \
+    'script-worker (windows-latest)' 'limits (ubuntu-22.04)' 'limits (windows-latest)' \
+    deny 'confine (ubuntu-24.04)' sandbox-noble limits-dbus; do
+    result=success
+    if [ "$job" = "$1" ]; then result=failure; fi
+    printf '%s\tcompleted\t%s\n' "$job" "$result"
+  done
+}
+FULL_TRAIN=true expect "full train: everything green" 0 "" < <(train_jobs none)
+for failing in 'rust (ubuntu-22.04)' 'rust (windows-latest)' 'script-worker (windows-latest)' \
+  'limits (windows-latest)' deny 'confine (ubuntu-24.04)' sandbox-noble limits-dbus; do
+  FULL_TRAIN=true expect "full train: $failing failed" 1 "" < <(train_jobs "$failing")
+done
+FULL_TRAIN=true expect "full train: no job listed yet" 2 "" < /dev/null
