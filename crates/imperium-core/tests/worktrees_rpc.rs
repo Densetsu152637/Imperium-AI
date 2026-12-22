@@ -18,26 +18,30 @@ use imperium_protocol::jsonrpc::{Outcome, Response, codes};
 use imperium_protocol::session::{ROOT_AGENT, SessionEvent, SessionStatus};
 use imperium_tools::WriterTrees;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 /// A model that answers every turn with `done`; a conversation that holds `slow` is answered
-/// after three seconds, so a turn can be caught running.
-async fn serve() -> String {
+/// only while nothing holds it back, so a turn can be caught running.
+async fn serve(hold: watch::Receiver<bool>) -> String {
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|axum::Json(body): axum::Json<Value>| async move {
-            let slow = body["messages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|m| m["role"] == "user" && m["content"].to_string().contains("slow"));
-            if slow {
-                tokio::time::sleep(Duration::from_secs(3)).await;
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let mut hold = hold.clone();
+            async move {
+                let slow = body["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m["role"] == "user" && m["content"].to_string().contains("slow"));
+                if slow {
+                    hold.wait_for(|held| !*held).await.unwrap();
+                }
+                let chunk = json!({"choices": [{"delta": {"content": "done"}}]});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
             }
-            let chunk = json!({"choices": [{"delta": {"content": "done"}}]});
-            (
-                [("content-type", "text/event-stream")],
-                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
-            )
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -133,9 +137,12 @@ struct World {
     env: String,
     /// A plain session on the repository: the delegator of the writers.
     delegator: String,
+    /// While `true`, the model does not answer a `slow` turn.
+    hold: watch::Sender<bool>,
 }
 
 async fn world(extra: &str) -> World {
+    let (hold, held) = watch::channel(false);
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     let dir = repo.path();
@@ -145,7 +152,7 @@ async fn world(extra: &str) -> World {
     }
     git(dir, &["add", "."]);
     git(dir, &["commit", "-q", "-m", "init"]);
-    let state = daemon(home.path(), &serve().await, extra);
+    let state = daemon(home.path(), &serve(held).await, extra);
     let mut user = shake(Connection::new(Arc::clone(&state)).as_desktop_app_for_tests()).await;
     let env = call(
         &mut user,
@@ -168,6 +175,7 @@ async fn world(extra: &str) -> World {
         repo,
         env,
         delegator,
+        hold,
     }
 }
 
@@ -805,9 +813,11 @@ async fn merging_and_syncing_are_refused_while_a_turn_runs() {
         ),
         (worker.clone(), "worktrees.sync", tree.clone()),
     ] {
+        world.hold.send_replace(true);
         start_slow_turn(&world.state, &running).await;
         let refused = world.rows(method, json!({"path": path})).await.unwrap_err();
         assert!(refused.contains("a turn is running"), "{method}: {refused}");
+        world.hold.send_replace(false);
         after_turns(&world.state, &running, 1).await;
     }
     assert!(!repo.join("w.txt").exists(), "nothing was merged");
@@ -837,6 +847,7 @@ async fn a_writers_worktree_is_not_removed_while_its_delegator_works_even_with_f
         .unwrap_err();
     assert!(kept.contains("with force"), "{kept}");
 
+    world.hold.send_replace(true);
     start_slow_turn(&world.state, &world.delegator).await;
     let refused = world
         .rows(
@@ -847,6 +858,7 @@ async fn a_writers_worktree_is_not_removed_while_its_delegator_works_even_with_f
         .unwrap_err();
     assert!(refused.contains("force does not remove"), "{refused}");
     assert!(writer_tree.is_dir());
+    world.hold.send_replace(false);
     let delegator = world.delegator.clone();
     after_turns(&world.state, &delegator, 1).await;
 

@@ -114,6 +114,8 @@ struct Client {
     runtime: Arc<Runtime>,
     claim_lost: AtomicBool,
     calls: AtomicUsize,
+    /// How many calls are answered only once all of them are out; one lets each through.
+    together: tokio::sync::Barrier,
 }
 
 impl ChatClient for Client {
@@ -131,6 +133,7 @@ impl ChatClient for Client {
             self.claim_lost.store(true, Ordering::SeqCst);
         }
         Box::pin(async move {
+            self.together.wait().await;
             tokio::time::sleep(Duration::from_millis(80)).await;
             on_text("done");
             Ok(Completion {
@@ -313,6 +316,8 @@ async fn emperor(slots: u32) -> (Arc<Runtime>, Arc<Client>, Vec<(bool, String)>)
         runtime: Arc::clone(&runtime),
         claim_lost: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
+        // The cap on the model is half the slots, so from four both workers call at once.
+        together: tokio::sync::Barrier::new(if slots >= 4 { 2 } else { 1 }),
     });
     let mut clients = ChatClients::default();
     let served: Arc<dyn ChatClient> = Arc::clone(&client) as Arc<dyn ChatClient>;
