@@ -1017,8 +1017,8 @@ impl Permissions {
 
     /// The rules "don't ask again" would save for a call that asks. A command line gets one per
     /// command in it that would still ask on its own ([`suggest`]), at most
-    /// [`MAX_SUGGESTED_RULES`]; a command that gets no rule (an interpreter, a shell, a wrapper or
-    /// a runner) is left out, so a line holding one keeps asking. Nothing is suggested for a line
+    /// [`MAX_SUGGESTED_RULES`]; a command that gets no rule (an interpreter, a shell, a wrapper, a
+    /// runner or one that launches another) is left out, so a line holding one keeps asking. Nothing is suggested for a line
     /// that could not be read, substitutes commands or redirects to a file. Any other call gets the
     /// one rule [`suggest`] makes.
     pub fn suggest_rules(&self, tool: &str, target: &Target) -> Vec<PermissionRule> {
@@ -2040,9 +2040,12 @@ const BROWSER_TOOLS: &str = "browser_";
 /// file's folder for a file tool, and the whole tool otherwise. No rule is offered for a
 /// command whose rule would run any code: an interpreter, a shell, a runner such as `npx` or
 /// `cargo run`, or a wrapper such as `env` or `sudo` that runs whatever follows it
-/// ([`over_broad_command`]), nor for a browser tool.
+/// ([`over_broad_command`]), nor for one that launches another command or can when an argument
+/// says so ([`LAUNCH_BY_ARGUMENT`]). None is offered either for a browser tool, nor for
+/// `web_fetch`: the call does not carry its host here, and a rule for the whole tool would allow
+/// every one.
 pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
-    if tool.starts_with(BROWSER_TOOLS) {
+    if tool.starts_with(BROWSER_TOOLS) || canonical_tool(tool) == Some(Canonical::WebFetch) {
         return None;
     }
     let pattern = match target {
@@ -2058,6 +2061,14 @@ pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
             }
             let words = command_words(line);
             let first = words.first()?;
+            let launches = LAUNCH_BY_ARGUMENT.contains(&first.to_ascii_lowercase().as_str())
+                || analyse(line, Dialect::Posix)
+                    .parts
+                    .iter()
+                    .any(|part| part.embedded);
+            if launches {
+                return None;
+            }
             let mut pattern = first.clone();
             if let Some(second) = words.get(1)
                 && second.len() <= 30
@@ -2092,9 +2103,46 @@ pub fn suggest(tool: &str, target: &Target) -> Option<PermissionRule> {
 
 /// Programs that run whatever command follows them, so a rule naming one allows every command.
 const WRAPPERS: &[&str] = &[
-    "env", "sudo", "doas", "nohup", "timeout", "nice", "ionice", "xargs", "time", "command",
-    "exec", "stdbuf", "setsid", "runas", "watch", "wsl",
+    "env",
+    "sudo",
+    "doas",
+    "nohup",
+    "timeout",
+    "nice",
+    "ionice",
+    "xargs",
+    "time",
+    "command",
+    "exec",
+    "stdbuf",
+    "setsid",
+    "runas",
+    "watch",
+    "wsl",
+    // Shell built-ins that run a file, a string or the command after them.
+    "source",
+    ".",
+    "eval",
+    "builtin",
+    "noglob",
+    "coproc",
+    "parallel",
+    // What the Windows shells start programs with.
+    "start",
+    "call",
+    "forfiles",
+    "rundll32",
+    "schtasks",
+    "start-process",
+    "invoke-expression",
+    "iex",
 ];
+
+/// Programs that only read or filter as a rule, but run any command when an argument says so
+/// (`find -exec`, `fd -x`, `awk 'BEGIN {system(...)}'`) or on another machine (`ssh`). A rule
+/// naming one covers those arguments too, and an allow rule is not checked against the command
+/// launched, so none is suggested. One the user writes is theirs: it is not refused.
+const LAUNCH_BY_ARGUMENT: &[&str] = &["find", "fd", "fdfind", "awk", "gawk", "mawk", "nawk", "ssh"];
 
 /// Interpreters and shells: a rule naming one allows any code they are given.
 const INTERPRETERS: &[&str] = &[
@@ -2118,6 +2166,11 @@ const INTERPRETERS: &[&str] = &[
     "fish",
     "dash",
     "ksh",
+    "ash",
+    "mksh",
+    "csh",
+    "tcsh",
+    "busybox",
     "pwsh",
     "powershell",
     "cmd",
@@ -2153,6 +2206,17 @@ const RUNNERS: &[(&str, &[&str])] = &[
     ("pnpm", &["dlx", "exec"]),
     ("yarn", &["dlx", "exec"]),
     ("bun", &["x"]),
+    ("poetry", &["run"]),
+    ("pipenv", &["run"]),
+    ("pdm", &["run"]),
+    ("hatch", &["run", "env"]),
+    ("rye", &["run"]),
+    ("pixi", &["run", "exec"]),
+    ("conda", &["run"]),
+    ("mamba", &["run"]),
+    ("micromamba", &["run"]),
+    ("bundle", &["exec"]),
+    ("nix", &["run", "shell", "develop"]),
 ];
 
 /// Whether `name` (a program's name, as [`command_words`] gives it) is an interpreter or a
@@ -2295,16 +2359,12 @@ pub fn over_broad_rule(rule: &PermissionRule) -> Option<String> {
 /// never be taken for one.
 const EDITS_ALLOWANCE: &str = "edits in the working directory";
 
-/// Tools whose arguments decide what they reach, so an answer to one call says nothing of the
-/// next: commands, pull requests, an MCP server's tools, the browser's, and what is written to
-/// memory.
-fn arguments_decide(tool: &str) -> bool {
-    matches!(
-        tool,
-        COMMAND_TOOL | "open_pull_request" | "memory_remember" | "memory_edit" | "memory_forget"
-    ) || tool.starts_with("mcp__")
-        || tool.starts_with(BROWSER_TOOLS)
-}
+/// The tools, beside file tools in the working directory, that may be allowed for a session:
+/// whatever their arguments, a call reaches nothing the one the user saw did not. Every other
+/// tool's arguments decide what it reaches (a command, a URL, an MCP server's tool, a pull
+/// request, what is written to memory), so an answer to one call says nothing of the next. A
+/// list of the safe ones, so a new or a provider's tool has no allowance until it is named here.
+const SESSION_TOOLS: &[&str] = &["set_model_card"];
 
 /// Whether `relative` (a [`Target::Path`]'s) stays in the working directory as it is spelled.
 fn stays_inside(relative: &str) -> bool {
@@ -2314,23 +2374,19 @@ fn stays_inside(relative: &str) -> bool {
 /// What "for this session" remembers for a call, as the session's allowance set holds it, or
 /// `None` when no such allowance is offered (nothing is remembered then, whatever a client
 /// answers): a file edit in the working directory allows every edit there
-/// ([`EDITS_ALLOWANCE`]) and one outside it nothing; a tool whose arguments decide what it reaches
-/// ([`arguments_decide`]) nothing; any other tool its name.
+/// ([`EDITS_ALLOWANCE`]), a file read there that tool there, and either outside it nothing; one of
+/// [`SESSION_TOOLS`] its name; any other tool nothing.
 pub fn session_allowance(tool: &str, target: &Target) -> Option<String> {
-    if arguments_decide(tool) {
-        return None;
-    }
-    let edits = canonical_tool(tool) == Some(Canonical::Edit);
     match target {
         Target::Path {
             relative: Some(relative),
             ..
-        } if stays_inside(relative) => Some(if edits {
-            EDITS_ALLOWANCE.to_string()
-        } else {
-            tool.to_string()
-        }),
-        Target::Other if !edits => Some(tool.to_string()),
+        } if stays_inside(relative) => match canonical_tool(tool) {
+            Some(Canonical::Edit) => Some(EDITS_ALLOWANCE.to_string()),
+            Some(Canonical::Read) => Some(tool.to_string()),
+            _ => None,
+        },
+        Target::Other if SESSION_TOOLS.contains(&tool) => Some(tool.to_string()),
         _ => None,
     }
 }
@@ -3283,9 +3339,39 @@ mod tests {
             "kubectl run tmp --image=busybox",
             "nerdctl run img",
             "nerdctl exec box sh",
+            "source venv/bin/activate",
+            ". ./env.sh",
+            "eval ls",
+            "builtin cd x",
+            "noglob ls",
+            "coproc ls",
+            "parallel ls ::: a b",
+            "start notepad",
+            "busybox ls",
+            "poetry run pytest",
+            "pipenv run pytest",
+            "pdm run pytest",
+            "hatch run test",
+            "hatch env run test",
+            "rye run test",
+            "pixi run test",
+            "conda run -n x pytest",
+            "conda --version",
+            "bundle exec rspec",
+            "nix run nixpkgs#hello",
+            "nix shell nixpkgs#hello",
+            "nix develop",
+            // They launch a command when an argument says so, which the rule would cover.
+            "find . -name x -exec rm {} +",
+            "find . -delete",
+            "fd -x rm",
+            "awk -f x.awk",
+            "ssh host uptime",
         ] {
             assert_eq!(suggested(line), None, "{line}");
         }
+        assert_eq!(suggested("poetry install"), Some("poetry install".into()));
+        assert_eq!(suggested("bundle install"), Some("bundle install".into()));
         assert_eq!(suggested("kubectl get pods"), Some("kubectl get".into()));
         assert_eq!(suggested("docker compose"), None);
         assert_eq!(suggested("docker ps"), Some("docker ps".into()));
@@ -3321,6 +3407,25 @@ mod tests {
             "kubectl",
             "nerdctl run",
             "nerdctl exec",
+            "source",
+            ".",
+            "eval",
+            "builtin",
+            "noglob",
+            "coproc",
+            "parallel",
+            "ash",
+            "poetry run",
+            "poetry",
+            "pipenv run",
+            "pdm run",
+            "hatch run",
+            "rye run",
+            "conda run",
+            "bundle exec",
+            "nix run",
+            "nix shell",
+            "nix develop",
         ] {
             assert!(
                 over_broad_rule(&rule(COMMAND_TOOL, pattern, Allow)).is_some(),
@@ -3335,6 +3440,11 @@ mod tests {
             "yarn add",
             "kubectl get",
             "uv pip",
+            "poetry install",
+            "conda install",
+            "nix build",
+            // Not suggested, but the user may write it.
+            "find",
         ] {
             assert!(
                 over_broad_rule(&rule(COMMAND_TOOL, pattern, Allow)).is_none(),
@@ -3371,9 +3481,21 @@ mod tests {
             "browser_click",
             "browser_read",
             "memory_remember",
+            "web_fetch",
+            "media_transcribe",
+            "start_session",
+            // A tool nobody has judged yet.
+            "some_new_tool",
         ] {
             assert_eq!(session_allowance(tool, &Target::Other), None, "{tool}");
         }
+        assert_eq!(
+            session_allowance("some_new_tool", &path("/p/a.rs", Some("a.rs"))),
+            None
+        );
+        // Nor does an entry an older daemon kept for the whole tool cover a fetch.
+        let old = ["web_fetch".to_string()].into();
+        assert!(!session_allows(&old, "web_fetch", &Target::Other).allowed);
         assert_eq!(
             session_allowance(COMMAND_TOOL, &command("cargo test")),
             None
@@ -3444,6 +3566,25 @@ mod tests {
             assert!(patterns(&none, line).is_empty(), "{line}");
         }
         assert_eq!(patterns(&none, "git status && python x.py"), ["git status"]);
+        // Nor does what runs a file, a string or another command, whichever way it is written.
+        for alone in [
+            "source venv/bin/activate",
+            ". ./env.sh",
+            "eval ls",
+            "poetry run pytest",
+            "pipenv run pytest",
+            "bundle exec rspec",
+            "conda run -n x pytest",
+            "nix develop",
+            "parallel ls ::: a b",
+            r"find . -name x -exec sh -c 'ls; id' \;",
+            "find . -name x -exec sh -c ls {} +",
+            "find . -delete",
+        ] {
+            assert!(patterns(&none, alone).is_empty(), "{alone}");
+            let line = format!("{alone} && pip install x");
+            assert_eq!(patterns(&none, &line), ["pip install"], "{line}");
+        }
         // Nor does a line with a substitution or a redirect, or one that cannot be read.
         for line in [
             "git add $(cat list) && git status",
@@ -3457,7 +3598,14 @@ mod tests {
             none.suggest_rules("browser_open", &Target::Other)
                 .is_empty()
         );
-        assert_eq!(none.suggest_rules("web_fetch", &Target::Other).len(), 1);
+        // A rule for the whole of `web_fetch` would allow every host.
+        for tool in ["web_fetch", "WebFetch"] {
+            assert!(none.suggest_rules(tool, &Target::Other).is_empty());
+        }
+        assert_eq!(
+            none.suggest_rules("set_model_card", &Target::Other).len(),
+            1
+        );
     }
 
     #[test]
