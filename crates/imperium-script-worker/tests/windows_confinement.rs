@@ -23,7 +23,7 @@ use imperium_script::windows::{
     labels::{self, Labelled},
     spawn,
 };
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 
 /// What the probe reported, and its working folder with that folder's label (read while the
 /// probe's launch still holds the folder).
@@ -276,6 +276,94 @@ async fn a_low_worker_cannot_write_read_the_daemons_files_reach_the_daemon_or_sp
         seen["connect_remote"].contains("os error 10013"),
         "outside the machine: {seen:?}"
     );
+}
+
+/// Whether this process, as the daemon's user, can open process `pid` for handle duplication and
+/// each of `threads` to set its context.
+fn the_daemon_can_open(pid: u32, threads: &[u32]) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Threading::{OpenProcess, OpenThread, PROCESS_DUP_HANDLE, THREAD_SET_CONTEXT},
+    };
+    let close = |handle: HANDLE| {
+        // SAFETY: a handle just opened below, closed once; null is not closed.
+        !handle.is_null() && unsafe { CloseHandle(handle) } != 0
+    };
+    // SAFETY: plain values; `close` closes what each call returns.
+    close(unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) })
+        && threads
+            .iter()
+            .all(|tid| close(unsafe { OpenThread(THREAD_SET_CONTEXT, 0, *tid) }))
+}
+
+/// Every worker runs in the one AppContainer. A program that escaped in one session must not open
+/// another session's worker: it could take that worker's pipe or write its memory, and call tools
+/// with that session's permissions.
+#[tokio::test]
+async fn a_worker_cannot_open_another_live_worker_or_its_threads() {
+    common::labelled_stand_in();
+    let Confined {
+        process,
+        stdin,
+        stdout,
+        stderr,
+        folder: _folder,
+    } = spawn(&common::windows_probe_path(), &[arg("--wait")], 64, None)
+        .expect("the other worker launches");
+    for pipe in [&stdin, &stdout, &stderr] {
+        pipe.connect().await.unwrap();
+    }
+    let mut lines = BufReader::new(stdout).lines();
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let (name, value) = line.split_once('=').expect("a report line");
+            if name == "ready" {
+                return;
+            }
+            ids.insert(name.to_owned(), value.trim().parse().unwrap());
+        }
+        panic!("the other worker ended before it was ready: {ids:?}");
+    })
+    .await
+    .expect("the other worker gets ready");
+    assert_eq!(ids["pid"], process.id());
+    let threads = [ids["first_thread"], ids["later_thread"]];
+
+    let probed = probe(vec![
+        arg("--open-process"),
+        arg(ids["pid"].to_string()),
+        arg("--open-thread"),
+        arg(threads[0].to_string()),
+        arg("--open-thread"),
+        arg(threads[1].to_string()),
+    ])
+    .await;
+
+    // The ids name a live process and live threads, so a refusal is about access.
+    assert!(the_daemon_can_open(ids["pid"], &threads), "{ids:?}");
+    let seen = &probed.seen;
+    for name in [
+        "open_process_dup_handle",
+        "open_process_vm_write",
+        "open_process_vm_read",
+        "open_process_vm_operation",
+        "open_process_create_thread",
+        "open_thread_0",
+        "open_thread_1",
+    ] {
+        assert!(
+            seen[name].starts_with("denied") && seen[name].contains("os error 5)"),
+            "{name}: {seen:?}"
+        );
+    }
+
+    // It was still waiting: only now, with its input closed, does it end.
+    drop(stdin);
+    let code = tokio::time::timeout(Duration::from_secs(60), process.wait())
+        .await
+        .expect("the other worker ends");
+    assert_eq!(code, Some(0));
 }
 
 #[tokio::test]

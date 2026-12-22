@@ -18,13 +18,16 @@
 //! whatever the folders above grant. Another container's grant (the CAS container's on its
 //! runtime folder) is kept: it does not reach the worker.
 //!
-//! A folder whose own label and access list are already set is left alone, so a normal start
-//! costs two reads per folder; that fast path reads only the folder itself, so an entry added to
-//! a file inside it later (by hand, say) is not noticed until the folder is set again. When they
-//! are set, Windows propagates them to what the folder holds, and every file and folder in it is
-//! then read back: one without the label or whose access list still lets the worker's container
-//! in (an entry of its own, or one the user may not change) fails the whole call, naming its
-//! path, and code mode is unavailable until it is fixed ([`status`]). While a call is under way
+//! When they are set, Windows propagates them to what the folder holds, and every file and folder
+//! in it is then read back: one without the label or whose access list still lets the worker's
+//! container in (an entry of its own, or one the user may not change) fails the whole call, naming
+//! its path, and code mode is unavailable until it is fixed ([`status`]). Only when all of them
+//! passed does the folder's own access list get an entry that says so
+//! ([`appcontainer::finish_closing`]). A folder with that entry is left alone, so a normal start
+//! costs two reads per folder; one without it is set and read back again, so neither a failed call
+//! nor a daemon that ended halfway is taken for a finished one at the next start. The fast path
+//! reads only the folder itself, so an entry added to a file inside it later (by hand, say) is not
+//! noticed until the folder is set again. While a call is under way
 //! ([`begin`]), code mode is unavailable too, so no worker starts while a moved root is being
 //! labelled.
 
@@ -59,7 +62,8 @@ pub const NO_READ_UP_LABEL: &str = "S:(ML;OICI;NWNR;;;ME)";
 /// What [`apply`] did to one folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Labelled {
-    /// The folder already carried the label and was closed to containers; nothing was written.
+    /// An earlier call finished the folder (label, closed access list, everything in it checked);
+    /// nothing was written.
     Already,
     /// The label and the closed access list were set and found on everything the folder holds.
     Set,
@@ -122,32 +126,41 @@ pub fn apply(folders: &[PathBuf]) -> Result<Vec<(PathBuf, Labelled)>, String> {
 
 fn label_folder(folder: &Path, closing: &appcontainer::Closing) -> Result<Labelled, String> {
     std::fs::create_dir_all(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
+    let folder = &resolved(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
     let current = label_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
     let access = access_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
-    let labelled = carries(&current, true);
-    let closed = appcontainer::is_protected(&access) && !closing.opens(&access);
-    if labelled && closed {
+    if carries(&current, true) && closing.is_finished(&access) {
         return Ok(Labelled::Already);
     }
-    let set = if labelled {
-        Ok(())
-    } else {
-        set_label(folder, NO_READ_UP_LABEL)
-            .map_err(|err| format!("cannot label {}: {err}", folder.display()))
-    };
-    let close = if closed {
-        Ok(())
-    } else {
-        appcontainer::close_to_containers(folder, &access, closing)
-    };
+    // The access list first: that drops the entry of an earlier finished call. A folder that still
+    // had it when its label came back would look finished before it is checked.
+    let close = appcontainer::close_to_containers(folder, &access, closing);
+    if closing.has_finished_entry(&access) {
+        close.clone()?;
+    }
+    let set = set_label(folder, NO_READ_UP_LABEL)
+        .map_err(|err| format!("cannot label {}: {err}", folder.display()));
     // Whatever the calls said, find the first path that is not covered: that is the one to name.
     verify(folder, closing)?;
     set?;
     close?;
+    let access = access_of(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
+    appcontainer::finish_closing(folder, &access, closing)?;
     Ok(Labelled::Set)
 }
 
-/// Checks every file and folder under `root` (links are not followed) carries the label.
+/// The folder itself: where a link leads when `folder` is one (a data folder moved to another
+/// drive, say). [`verify`] does not follow links, so it would check nothing behind it.
+fn resolved(folder: &Path) -> io::Result<PathBuf> {
+    if std::fs::symlink_metadata(folder)?.file_type().is_symlink() {
+        std::fs::canonicalize(folder)
+    } else {
+        Ok(folder.to_path_buf())
+    }
+}
+
+/// Checks every file and folder under `root` (links in it are not followed) carries the label and
+/// is closed to the worker's container.
 fn verify(root: &Path, closing: &appcontainer::Closing) -> Result<(), String> {
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
@@ -188,8 +201,9 @@ fn verify(root: &Path, closing: &appcontainer::Closing) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the SDDL label part `sddl` holds a mandatory label of at least Medium that forbids
-/// reading up; `container` also requires it to be inheritable by files and folders.
+/// Whether the SDDL label part `sddl` holds a mandatory label of at least Medium, effective on the
+/// object itself, that forbids reading up; `container` also requires it to be inheritable by files
+/// and folders.
 pub fn carries(sddl: &str, container: bool) -> bool {
     let Some(sacl) = sddl.split("S:").nth(1) else {
         return false;
@@ -199,13 +213,21 @@ pub fn carries(sddl: &str, container: bool) -> bool {
         let [kind, flags, rights, _, _, sid, ..] = fields.as_slice() else {
             return false;
         };
+        // Two letters a flag: `IOID` holds no `OI`.
+        let has = |flag: &str| {
+            flags
+                .as_bytes()
+                .chunks(2)
+                .any(|code| code == flag.as_bytes())
+        };
         *kind == "ML"
+            && !has("IO")
             && rights.contains("NR")
             && matches!(
                 *sid,
                 "ME" | "HI" | "SI" | "S-1-16-8192" | "S-1-16-12288" | "S-1-16-16384"
             )
-            && (!container || (flags.contains("OI") && flags.contains("CI")))
+            && (!container || (has("OI") && has("CI")))
     })
 }
 
@@ -311,7 +333,7 @@ pub fn set_label(path: &Path, sddl: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::carries;
+    use super::{Labelled, appcontainer, carries, label_folder, label_of};
 
     #[test]
     fn the_label_is_recognised_in_its_sddl_forms() {
@@ -324,5 +346,80 @@ mod tests {
         assert!(!carries("S:(ML;OICI;NW;;;ME)", true));
         assert!(!carries("S:(ML;OICI;NWNR;;;LW)", true));
         assert!(!carries("", false));
+        // Only for what the folder will hold, not for the object itself.
+        assert!(!carries("S:(ML;OICIIO;NWNR;;;ME)", true));
+        assert!(!carries("S:(ML;OICIIO;NWNR;;;ME)", false));
+        // Inherited by folders only: `IOID` spells no `OI`.
+        assert!(!carries("S:(ML;CIIOID;NWNR;;;ME)", true));
+        assert!(!carries("S:(ML;CI;NWNR;;;ME)", true));
+    }
+
+    /// A restarted daemon knows nothing of the failure, and the folder itself is labelled and
+    /// closed by then: it must be checked again, not taken for done.
+    #[test]
+    fn a_folder_that_failed_its_check_fails_again_after_a_restart() {
+        let closing = appcontainer::Closing::current().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let open = data.join("open.json");
+        std::fs::write(&open, "secret").unwrap();
+        // An entry of the file's own, which closing the folder does not take away.
+        appcontainer::grant_read_execute(&open, false).unwrap();
+
+        for start in 1..=2 {
+            let reason = label_folder(&data, &closing).unwrap_err();
+            assert!(reason.contains("open.json"), "start {start}: {reason}");
+        }
+        std::fs::remove_file(&open).unwrap();
+        assert_eq!(label_folder(&data, &closing), Ok(Labelled::Set));
+        assert_eq!(label_folder(&data, &closing), Ok(Labelled::Already));
+    }
+
+    /// A folder closed but never checked (an earlier release's, or a daemon that ended halfway)
+    /// is checked; so is a finished one that was opened again.
+    #[test]
+    fn a_folder_without_the_finished_entry_is_checked_again() {
+        let closing = appcontainer::Closing::current().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        assert_eq!(label_folder(&data, &closing), Ok(Labelled::Set));
+        let finished = super::access_of(&data).unwrap();
+        assert!(closing.is_finished(&finished), "{finished}");
+
+        appcontainer::close_to_containers(&data, &finished, &closing).unwrap();
+        assert_eq!(label_folder(&data, &closing), Ok(Labelled::Set));
+
+        appcontainer::grant_read_execute(&data, true).unwrap();
+        assert_eq!(label_folder(&data, &closing), Ok(Labelled::Set));
+        assert_eq!(label_folder(&data, &closing), Ok(Labelled::Already));
+    }
+
+    /// The daemon's folder may be a junction (moved to another drive): what is behind it is
+    /// labelled and checked, not only the link.
+    #[test]
+    fn a_folder_that_is_a_junction_is_checked_behind_it() {
+        let closing = appcontainer::Closing::current().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let held = target.join("held.json");
+        std::fs::write(&held, "secret").unwrap();
+        appcontainer::grant_read_execute(&held, false).unwrap();
+        let link = root.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let reason = label_folder(&link, &closing).unwrap_err();
+        assert!(reason.contains("held.json"), "{reason}");
+        std::fs::remove_file(&held).unwrap();
+        std::fs::write(&held, "secret").unwrap();
+        assert_eq!(label_folder(&link, &closing), Ok(Labelled::Set));
+        assert!(carries(&label_of(&held).unwrap(), false));
     }
 }
