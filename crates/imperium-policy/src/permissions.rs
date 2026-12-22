@@ -3150,7 +3150,10 @@ mod tests {
         let file = suggest("write_file", &path("/p/src/a.rs", Some("src/a.rs"))).unwrap();
         assert_eq!(file.pattern, "/p/src/**");
         assert_eq!(file.action, Allow);
-        assert_eq!(suggest("web_fetch", &Target::Other).unwrap().pattern, "");
+        // Any other tool gets a rule for the whole of it, except where that would allow every host.
+        let tool = suggest("set_model_card", &Target::Other).unwrap();
+        assert_eq!(tool.pattern, "");
+        assert_eq!(suggest("web_fetch", &Target::Other), None);
     }
 
     #[test]
