@@ -390,10 +390,7 @@ its Linux job builds the release daemon, CLI and desktop app.
   user's view unchanged) and for the user, an update from the marketplace shown in the trust view and
   taken with *Update without approving* (withheld, not approved), *Approve* from the row (`counted`
   again), uninstall and *Undo*. Each one checks the command's answer or the page, and `imperium
-  plugin list`. `panes.py` then runs the terminal and Files panes against a model endpoint of its
-  own: a terminal, a file opened at a line, the folder tree and the files a reply names (one opens,
-  one outside the session's folders does not), and a mod frame and a Preview page that must not
-  open a terminal. The logs (daemon, CLI, agents, tauri-driver) are
+  plugin list`. The logs (daemon, CLI, agents, tauri-driver) are
   kept as the `presence-e2e-logs` artifact. With `live` the job runs the
   [live scenario](#live-official-marketplace-presence-liveyml) alone.
 - **macOS and Windows** (`headless`): runs `imperium-ipc`'s presence tests with their output
