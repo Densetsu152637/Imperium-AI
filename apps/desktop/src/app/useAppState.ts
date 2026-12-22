@@ -18,6 +18,7 @@ import { useUpdates } from "../shared/UpdateControl";
 import { useFoldState } from "./layout/useFoldState";
 import { useLayoutModel } from "./layout/useLayoutModel";
 import { useAppSettings } from "./useAppSettings";
+import { useCollapsedProjects } from "./useCollapsedProjects";
 import { useDaemonData } from "./useDaemonData";
 import { useFailures } from "./useFailures";
 import { useOverlays } from "./useOverlays";
@@ -37,8 +38,10 @@ export function useAppState() {
   const restore = settings.restoreSession || isDetached;
   const [status, setStatus] = useState<Status>({ kind: "connecting" });
   const store = useSessionStore(restore ? saved.session : null, cachedSessions);
-  const envs = useEnvironments(restore ? saved.environment : null, restore && saved.projectView);
-  const [sessionSort, setSessionSort] = useState<SessionSort>(saved.sessionSort);
+  const envs = useEnvironments(restore ? saved.environment : null);
+  // A sort saved as "environment" is what every list is now: grouped by project.
+  const [sessionSort, setSessionSort] = useState<SessionSort>(saved.sessionSort === "status" ? "status" : "recent");
+  const { collapsedProjects, setProjectOpen } = useCollapsedProjects(saved.collapsedProjects, isDetached);
   const client = status.kind === "connected" ? status.client : null;
   const layout = useLayoutModel({ saved, client, envId: envs.envId, envIdRef: envs.envIdRef, selected: store.selected, allSessions: store.allSessions });
   const overlays = useOverlays(isDetached, settings.shortcuts);
@@ -64,6 +67,8 @@ export function useAppState() {
     envs,
     sessionSort,
     setSessionSort,
+    collapsedProjects,
+    setProjectOpen,
     layout,
     overlays,
     fold,

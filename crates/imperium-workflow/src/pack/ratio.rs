@@ -134,6 +134,7 @@ wf_support = "ratio/wf_support/main.ratio"
     #[test]
     fn legacy_packs_have_no_ratio_packages() {
         let pack = pack_fixture("iwc = \"1.1\"\n[hosts]\nimperium = 'IMPERIUM.md'\n");
+        std::fs::write(pack.path().join("IMPERIUM.md"), "# Host\n").unwrap();
         let legacy = Pack::load(pack.path()).unwrap();
         assert_eq!(legacy.host_entry.as_deref(), Some("IMPERIUM.md"));
         assert!(legacy.ratio_packages().is_empty());

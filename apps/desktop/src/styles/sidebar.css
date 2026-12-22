@@ -1,4 +1,4 @@
-/* The sidebar: environment and session rows, session search, groups, archived sessions and project icons. */
+/* The sidebar: project (environment) and session rows, session search, groups, archived sessions and project icons. */
 
 /* Lists: rows that tint on hover; the current one sits on the accent wash. Every navigation row is
    --row-h tall at every density, with its leading mark (a project tile or a status dot) in one
@@ -101,7 +101,7 @@
   min-width: 0;
 }
 
-/* Environment and session rows: a leading mark, the title, a pin mark, and (sessions) how long ago. */
+/* Project and session rows: a leading mark, the title, a pin mark, and (sessions) how long ago. */
 .list button.nav-row-main {
   flex-direction: row;
   align-items: center;
@@ -189,9 +189,12 @@
 .list .row:hover .session-ago,
 .list .row:focus-within .session-ago,
 .list .row:has(.row-menu-button.open) .session-ago,
-.environments .row:hover .pin-mark,
-.environments .row:focus-within .pin-mark,
-.environments .row:has(.row-menu-button.open) .pin-mark {
+.list .project-row:hover .pin-mark,
+.list .project-row:focus-within .pin-mark,
+.list .project-row:has(.row-menu-button.open) .pin-mark,
+.list .project-row:hover .session-group-count,
+.list .project-row:focus-within .session-group-count,
+.list .project-row:has(.row-menu-button.open) .session-group-count {
   visibility: hidden;
 }
 
@@ -291,19 +294,40 @@
   padding: 0 calc(1 * var(--px));
 }
 
-/* Sessions: a sort control, then the sessions, under headings when grouped. */
-.sessions-toolbar {
-  display: flex;
+/* Projects: each environment's row (a disclosure, then the environment) over its sessions, indented
+   under it. */
+.list button.project-toggle {
+  flex: none;
+  flex-direction: row;
   align-items: center;
-  gap: var(--sp-2);
+  justify-content: center;
+  width: var(--control-h-sm);
+  height: var(--row-h);
+  padding: 0;
+  color: var(--text-muted);
 }
 
-.sessions-toolbar .sessions-scope {
-  flex: 1;
-  min-width: 0;
+.project-toggle .lucide {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.project-row > .session-group-count {
+  flex: none;
+  padding-inline: var(--sp-1);
+  font-size: var(--fs-xs);
+}
+
+.list.project-sessions {
+  margin-top: calc(2 * var(--px));
+  padding-left: var(--control-h-sm);
+}
+
+.project-empty {
   margin: 0;
-  padding-bottom: 0;
-  border-bottom: none;
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) calc(var(--control-h-sm) + var(--sp-2));
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
 }
 
 button.select.sessions-sort {
@@ -312,10 +336,6 @@ button.select.sessions-sort {
   width: auto;
   font-size: var(--fs-sm);
   border-color: var(--border);
-}
-
-.session-group + .session-group {
-  margin-top: var(--sp-2);
 }
 
 .session-group-label {
@@ -354,10 +374,6 @@ button.select.sessions-sort {
 
 .sessions > :has(+ .archived-sessions) {
   margin-bottom: var(--sp-2);
-}
-
-.sessions > .session-group + .archived-sessions {
-  margin-top: auto;
 }
 
 .archived-sessions > summary {
@@ -400,46 +416,6 @@ button.select.sessions-sort {
   font-size: var(--fs-sm);
   line-height: var(--lh-ui);
   color: var(--text-muted);
-}
-
-/* Sessions list: global, or one environment's with a way back */
-.sessions-scope {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-1) var(--sp-2);
-  margin: 0 0 var(--sp-2);
-  padding-bottom: var(--sp-2);
-  border-bottom: 1px solid var(--border);
-}
-
-.sessions-scope .back {
-  height: var(--control-h-sm);
-  padding: 0 var(--sp-2);
-  font-size: var(--fs-sm);
-  background: transparent;
-  box-shadow: none;
-  color: var(--text-muted);
-}
-
-.sessions-scope .back:hover:not(:disabled) {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.scope-name {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-2);
-  min-width: 0;
-  font-size: var(--fs-md);
-  font-weight: var(--fw-semibold);
-}
-
-.scope-name > span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .list .row-meta {

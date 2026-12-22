@@ -1,5 +1,5 @@
 // What the window does besides acting on a session: answer an approval, reload the models and the
-// mods, and change which environment is shown.
+// mods, and change which environment is selected.
 
 import type { EnvironmentInfo, LocalModelListResult, ModListResult, ModelListResult } from "@imperium/protocol";
 
@@ -8,7 +8,7 @@ import type { EnvironmentActions } from "../panels/NavigationPanels";
 import type { AppState } from "./useAppState";
 
 /** The part of the window's state these actions read and write. */
-export type WorkspaceCtx = Pick<AppState, "client" | "data" | "envs" | "overlays" | "failures">;
+export type WorkspaceCtx = Pick<AppState, "client" | "data" | "envs" | "overlays" | "failures" | "setProjectOpen">;
 
 /** The actions, bound to this render's state. */
 export type WorkspaceActions = ReturnType<typeof workspaceActions>;
@@ -53,10 +53,10 @@ const environmentActions = (ctx: WorkspaceCtx): EnvironmentActions => ({
   onDelete: (id) => ctx.overlays.setEnvWindow({ id, confirmDelete: true }),
 });
 
-/** Selects an environment and shows only its sessions. */
-const showEnvironment = ({ envs }: WorkspaceCtx) => (id: string) => {
+/** Selects an environment (new sessions start there) and opens its project. */
+const showEnvironment = ({ envs, setProjectOpen }: WorkspaceCtx) => (id: string) => {
   envs.setEnvId(id);
-  envs.setEnvView(true);
+  setProjectOpen(id, true);
 };
 
 /** Binds the window's own actions to this render's state. */

@@ -67,7 +67,7 @@ impl Supervisor {
 
     /// [`Action::ResizePool`]: restarts `model` with a pool of `tokens` once no call runs on it.
     async fn resize_pool(&self, model: String, tokens: u32, reason: Reason) -> Result<(), String> {
-        let (busy, held, idle_since) = {
+        let (busy, held, idle_since, previous) = {
             let mut state = lock(&self.state);
             let users = lock(&self.presence.users);
             let Some(entry) = state.loaded.get_mut(&model) else {
@@ -105,11 +105,12 @@ impl Supervisor {
                 *lock(&entry.pool.last_used),
                 *lock(&entry.pool.last_interactive),
             );
-            (entry.busy(), held, idle_since)
+            (entry.busy(), held, idle_since, entry.pool.pool_tokens)
         };
         if held.is_some() {
             // The pool it starts with next is the one asked for, not the most it grew to.
             lock(&self.grown).insert(model.clone(), tokens);
+            lock(&self.memory).remember(&model, previous);
         } else {
             self.grow_to(&model, tokens);
         }

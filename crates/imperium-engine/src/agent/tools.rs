@@ -1296,11 +1296,12 @@ impl Agent {
         self.dispatch_ledger = None;
         if let Some(done) = done {
             let effective = effective_call(&tool_call);
-            watch.record(
-                &effective.function.name,
-                &effective.function.arguments,
-                &done.text,
-            );
+            let (name, arguments) = (&effective.function.name, &effective.function.arguments);
+            if matches!(done.outcome, crate::ratio::CallOutcome::Denied(_)) {
+                watch.record_refused(name, arguments);
+            } else {
+                watch.record(name, arguments, &done.text);
+            }
             let _ = reply.send(done);
         }
     }

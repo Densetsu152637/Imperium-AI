@@ -15,6 +15,8 @@ Generic ceiling and selection rules (skill `doctrine:dispatch`) apply except: bo
 
 ## Scope and threat model
 
+For a focused threat review or an agent-tooling vetting, run `workflow security-assess` (script: [security-assess](../../workflows/security-assess.js), modes `review` and `vet-tooling`); if no runner or not permitted, follow the steps below. Root still authorizes active probing, decides what is enabled, writes relaxation notices and sets the ceiling.
+
 Assigned reviewers use the [auditor profile](${CLAUDE_PLUGIN_ROOT}/profiles/AGENTS.auditor.md).
 
 - Verify access to the relevant code and configuration. Establish the review objective, authorized targets/environment, revision, and expected controls. A focused review is not a whole-system assurance claim.

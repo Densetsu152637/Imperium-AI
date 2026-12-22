@@ -380,11 +380,12 @@ impl LocalRuntime {
         };
         // A pool cut to fit beside the loaded models is all one agent could use.
         let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool).max(1);
-        let planned_context = if planned_pool < launch.pool_tokens {
-            launch.context.min(planned_pool)
-        } else {
-            launch.context
-        };
+        let context = crate::model_config::listed_context(
+            status.map(|s| s.context),
+            launch.context,
+            launch.pool_tokens,
+            planned_pool,
+        );
         let mut row = LocalModelRow {
             overhead_base_bytes: None,
             overhead_bytes_per_token: None,
@@ -398,7 +399,7 @@ impl LocalRuntime {
             mmproj: model.mmproj.as_ref().map(|path| path.display().to_string()),
             problem: self.model_problem(model),
             architecture: model.info.architecture.clone(),
-            quantization: model.info.quantization().map(str::to_string),
+            quantization: model.info.quantization_label(&model.path),
             parts: model.parts,
             size_bytes: model.size_bytes,
             context_length: model.info.context_length,
@@ -426,7 +427,7 @@ impl LocalRuntime {
             queued: status.map_or(0, |s| s.queued),
             cpu_lane,
             tokens_per_s: self.supervisor.tokens_per_s(&model.id),
-            context: status.map_or(planned_context, |s| s.context),
+            context,
             context_auto: launch.context_auto,
             pool_tokens: status.map_or(planned_pool, |s| s.pool_tokens),
             pool_reserved_tokens: status.map_or(0, |s| s.pool_reserved_tokens),
@@ -451,7 +452,11 @@ impl LocalRuntime {
             expert_layers: (footprint.experts.layers > 0).then_some(footprint.experts.layers),
         };
         // The KV cache at the context an agent gets on it.
-        crate::downloads::Kv::of_local(&model.info, row.context).fill_row(&mut row);
+        let kv = match crate::model_config::kv_context(row.context, model.info.context_length) {
+            Some(tokens) => crate::downloads::Kv::of_local(&model.info, tokens),
+            None => crate::downloads::Kv::unknown("the model's context is unknown".into()),
+        };
+        kv.fill_row(&mut row);
         row
     }
 

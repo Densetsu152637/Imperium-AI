@@ -182,14 +182,20 @@ fn voice_strength_off_or_no_personality_adds_no_voice_rules() {
 }
 
 #[test]
-fn no_pack_with_voice_rules_adds_nothing_and_raises_no_notice() {
+fn a_pack_without_voice_rules_leaves_them_to_the_bundled_pack_and_raises_no_notice() {
     let home = tempfile::tempdir().unwrap();
     let packs = tempfile::tempdir().unwrap();
     let listed = voiced_pack(packs.path(), false);
     let extra = format!("{listed}[policy]\npersonality = \"luxion\"\n");
     let (block, notices) = personality(home.path(), &extra);
     let block = block.unwrap();
-    assert!(block.contains("PLAIN LUXION") && !block.contains("<voice-strength>"));
+    let bundled = bundled_pack().expect("the source tree has policy/imperium-doctrine");
+    let rules = std::fs::read_to_string(bundled.join("personalities/voice.md")).unwrap();
+    let rule = rules.lines().rfind(|line| !line.trim().is_empty()).unwrap();
+    let text = block.find("PLAIN LUXION").expect("the personality");
+    let voice = block.find("<voice-strength>").expect("the voice rules");
+    assert!(text < voice, "{block}");
+    assert!(block[voice..].contains(rule.trim()), "{block}");
     assert!(notices.is_empty(), "{notices:?}");
 }
 

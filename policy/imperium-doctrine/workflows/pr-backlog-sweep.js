@@ -1,11 +1,11 @@
 export const meta = {
   name: 'pr-backlog-sweep',
-  description: 'Doctrine PR backlog sweep: read the facts of every open PR, triage every failing check once, and route each PR to an action; in deps mode a critic judges each dependency bump; reruns, closes and merges nothing',
+  description: 'Doctrine PR backlog sweep: read the facts of every open PR, triage every failing check once, and route each PR to an action; in deps mode route dependency verdicts to the recorded critic; reruns, closes and merges nothing',
   whenToUse: 'Several open PRs across repositories (or a dependabot batch) that need one status table and a next action each, before root updates branches, reruns, fixes or merges.',
   phases: [
-    { title: 'Facts', detail: 'one explorer per repository reads each PR: base, behind count, mergeable, run head versus current head, checks' },
+    { title: 'Facts', detail: 'one explorer per repository reads each PR: base, head branch, behind count, mergeable, run head versus current head, checks' },
     { title: 'Classify', detail: 'child triage-ci once over every failing check of every PR' },
-    { title: 'Route', detail: 'code assigns one action per PR and orders PRs that touch the same file; deps mode adds one critic verdict per bump' },
+    { title: 'Route', detail: 'code assigns one action per PR and orders PRs that touch the same file; deps mode uses recorded critic verdicts' },
   ],
 }
 
@@ -17,16 +17,11 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  * Imperium Doctrine built-in workflow: pr-backlog-sweep. Read-only: it never reruns jobs, updates branches, closes,
  * pushes or merges; root acts on the returned actions. Class: procedure. Nesting: composite with one child type
  * (triage-ci), called exactly once per run when any check fails; under Claude Code it cannot itself be a child.
- * Swarm size: one explorer per repository, one triage-ci child, and in deps mode one critic per dependency bump
- * (tier 3 adds a refuting critic on each close or merge verdict). Tier 1 is one repository: its explorer, the
- * child at tier 1 (one agent) and no critics; the other repositories and the bumps are listed in `unverified`.
- *
- * Models (the ceiling caps them; Economy, Specialist, Frontier): facts explorer Economy; deps
- * critic Economy for a patch bump, Specialist for a minor or major bump; refuting critic Specialist. The child
- * triage-ci sets its own models. Every agent call passes `model` and `effort`.
+ * One explorer reads each repository. CI and dependency verdicts stay with the recorded PR pair.
+ * Tier 1 sweeps one repository in at most 2 agents, including any standalone child allowance.
  *
  * `class` is green | stale-green | pending | flake | infra | real | unknown | conflicting. Actions: merge-train,
- * update-branch (to the update-branch node or fix-round), fix-round, close, park, wait, rerun, hand-merge-security,
+ * update-branch (to the update-branch node or fix-round), fix-round, resume-train-fixer, close, park, wait, rerun, hand-merge-security,
  * act-fallback. act-fallback (Local act fallback rule): every failing check is on the current head, has a recorded
  * cause outside the revision (runner outage, billing, quota), none is required by branch protection, and no local
  * act rehearsal of that head failed. Root then runs the act rehearsal and decides; the script never runs act.
@@ -37,6 +32,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  *   repos           [{ name, slug, base, path }]   repositories to sweep (slug is owner/name, path an absolute checkout)
  *   prs             [number | { repo, n }]         optional: only these PRs (a bare number applies to every repo)
  *   mode            string                         default 'backlog'. 'deps' adds a verdict per dependency bump
+ *   triageRecords   { ... }                         optional recorded workers, CI and dependency verdicts keyed by owner/repo#PR
  *   register        string                         optional flake or failure-signature register path (passed to triage-ci)
  *   securityLabels  [string]                       optional labels that make a PR security-boundary: root hand-merges it
  *   macosCancelHours number                        optional: a macOS cancellation older than this is infra (default 6)
@@ -52,7 +48,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  *   ownerDecisions: [string],
  *   unverified: [string],
  *   verified: boolean,              (false at tier 1 or whenever anything is unverified)
- *   pushed: false,
+ *   pushed: false, triageHandoffs: CI and dependency requests keyed by exact PR head,
  * }
  */
 
@@ -79,6 +75,7 @@ const PR_FACTS = {
     mergeable: { type: 'string', enum: ['MERGEABLE', 'CONFLICTING', 'UNKNOWN'] },
     behind: { type: 'number' },
     headSha: { type: 'string' },
+    headBranch: { type: 'string' },
     lastRunHeadSha: { type: 'string' },
     files: { type: 'array', items: { type: 'string' } },
     dependency: { type: 'boolean' },
@@ -90,6 +87,7 @@ const PR_FACTS = {
         type: 'object',
         properties: {
           name: { type: 'string' },
+          checkId: { type: 'string' },
           os: { type: 'string' },
           state: { type: 'string', enum: ['success', 'failure', 'pending', 'cancelled'] },
           ageHours: { type: 'number' },
@@ -105,16 +103,6 @@ const PR_FACTS = {
   required: ['n', 'labels', 'mergeable', 'behind', 'headSha', 'lastRunHeadSha', 'files', 'checks'],
 }
 const FACTS = { type: 'object', properties: { prs: { type: 'array', items: PR_FACTS } }, required: ['prs'] }
-const VERDICT = {
-  type: 'object',
-  properties: { verdict: { type: 'string', enum: ['merge', 'merge-after-rerun', 'fix', 'close'] }, reason: { type: 'string' } },
-  required: ['verdict', 'reason'],
-}
-const REFUTE = {
-  type: 'object',
-  properties: { agree: { type: 'boolean' }, reason: { type: 'string' } },
-  required: ['agree', 'reason'],
-}
 const ACTION_OF = { merge: 'merge-train', 'merge-after-rerun': 'rerun', fix: 'fix-round', close: 'close' }
 
 const unverified = []
@@ -127,7 +115,7 @@ const filter = only.length ? ` Only these PRs: ${only.map((p) => (p.repo ? `${p.
 const read = await pipeline(
   repos,
   (r) => agent(
-    `Read the open pull requests of ${r.slug} (checkout ${r.path}, base ${r.base || 'main'}).${filter} For each PR give: number, title, labels, mergeable (CONFLICTING when the forge says so), how many commits it is behind the base, the current head SHA, the head SHA of the latest check run (a CONFLICTING PR has no pull_request run: use an empty string), the changed file paths, every check with its OS (when the name shows one), state, and for a cancelled check its age in hours, a saved log path or run URL for each failure, for each failing check the cause the run or job records when it did not run for a reason outside the code (runner outage, billing, quota; empty when none is recorded), whether each check is required by branch protection, whether it is a dependency bump (dependabot or renovate) with its bump size (patch, minor, major, none) and whether the bump changes a data or file format. Report what the forge shows; do not judge. ${RULES}`,
+    `Read the open pull requests of ${r.slug} (checkout ${r.path}, base ${r.base || 'main'}).${filter} For each PR give: number, title, labels, mergeable (CONFLICTING when the forge says so), how many commits it is behind the base, the head branch and current head SHA, the head SHA of the latest check run (a CONFLICTING PR has no pull_request run: use an empty string), the changed file paths, every check with its forge check-run identifier as checkId when available, its OS (when the name shows one), state, and for a cancelled check its age in hours, a saved log path or run URL for each failure, for each failing check the cause the run or job records when it did not run for a reason outside the code (runner outage, billing, quota; empty when none is recorded), whether each check is required by branch protection, whether it is a dependency bump (dependabot or renovate) with its bump size (patch, minor, major, none) and whether the bump changes a data or file format. Report what the forge shows; do not judge. ${RULES}`,
     { label: `facts:${r.name}`, phase: 'Facts', schema: FACTS, agentType: 'doctrine:explorer', model: modelFor('economy'), effort: 'low' }
   )
 )
@@ -148,34 +136,57 @@ const isOldMacCancel = (c) => c.state === 'cancelled' && isMac(c) && (c.ageHours
 const failing = []
 for (const p of prs) {
   p.fresh = p.lastRunHeadSha === p.headSha
-  p.triaged = []
-  if (p.mergeable === 'CONFLICTING') continue
+  if (p.mergeable === 'CONFLICTING' || !p.fresh) continue
   for (const c of p.checks) {
     if (c.state === 'failure' || (c.state === 'cancelled' && !isOldMacCancel(c))) failing.push({ pr: p, check: c })
   }
 }
 
-// Stage 2: one child triage-ci over every failing check of every PR.
+// Keep each record scoped to one repository, PR and check-run head.
+const keyOf = (p) => `${p.slug}#${p.n}`
+const checkKey = (pr, check) => JSON.stringify([keyOf(pr), typeof check.checkId === 'string' && check.checkId.trim()
+  ? check.checkId : [check.name, check.os || '', check.url || check.logPath || '']])
+const observed = (p) => a.triageRecords?.[keyOf(p)]
+const sha = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value)
 phase('Classify')
 let triage = null
 if (failing.length) {
-  const input = {
-    checks: failing.map(({ pr, check }) => ({ name: `${pr.repo}#${pr.n} ${check.name}`, os: check.os, logPath: check.logPath, url: check.url })),
-    register: a.register,
-    tier: TIER <= 1 ? 1 : Math.min(TIER, 2),
-    ceiling: a.ceiling,
-  }
-  log(`${failing.length} failing checks -> triage-ci once`)
-  try { triage = await workflow('doctrine:triage-ci', input) } catch (e) {
-    log(`workflow('doctrine:triage-ci') failed (${e?.message || e}); trying 'triage-ci'`)
-    try { triage = await workflow('triage-ci', input) } catch (e2) {
-      triage = null
-      log(`workflow('triage-ci') failed (${e2?.message || e2})`)
-      unverified.push(`triage-ci failed; ${failing.length} failing checks unclassified`)
+  const options = new Map()
+  for (const { pr, check } of failing) {
+    const key = keyOf(pr)
+    if (!options.has(key)) {
+      const prior = observed(pr)
+      options.set(key, {
+        repo: pr.slug, pr: String(pr.n), head: pr.headSha, headBranch: pr.headBranch,
+        base: allRepos.find((repo) => repo.slug === pr.slug)?.base,
+        ...(prior?.owners ? { owners: prior.owners } : {}),
+        ...(prior?.classifications ? { classifications: prior.classifications } : {}),
+        ...(prior?.review ? { review: prior.review } : {}),
+        checks: [],
+      })
     }
+    options.get(key).checks.push({ name: check.name, checkId: checkKey(pr, check), os: check.os, logPath: check.logPath, url: check.url })
+  }
+  const input = { checks: [], pullRequests: [...options.values()], register: a.register,
+    tier: TIER <= 1 ? 1 : Math.min(TIER, 2) }
+  log(`${failing.length} failing checks on ${options.size} PRs -> one partitioned triage request`)
+  try { triage = await workflow('doctrine:triage-ci', input) } catch (error) {
+    if (/^(?:unknown workflow\b|workflow not found\b|workflow .+ is not registered$)/i.test(error?.message || '')) {
+      try { triage = await workflow('triage-ci', input) } catch { /* Root receives the unverified rows. */ }
+    }
+    if (!triage) unverified.push(`triage-ci failed; ${failing.length} failing checks unclassified`)
   }
 }
-const classOf = new Map((triage?.checks || []).map((c) => [c.name, c]))
+const triageHandoffs = (triage?.handoffs || []).map((handoff) => ({
+  ...handoff,
+  routes: (triage.groups || []).filter((route) =>
+    route.repo === handoff.repo && route.pr === handoff.pr && route.head === handoff.head),
+}))
+const classOf = new Map()
+for (const check of triage?.checks || []) {
+  if (typeof check.checkId !== 'string') continue
+  classOf.set(check.checkId, classOf.has(check.checkId) ? null : check)
+}
 
 // Stage 3: route in code.
 phase('Route')
@@ -200,20 +211,42 @@ const rows = prs.map((p) => {
   if (p.mergeable === 'CONFLICTING') {
     return { ...out, class: 'conflicting', evidence: `CONFLICTING with ${p.behind} commits behind; no pull_request run exists, so no checks were read`, action: 'update-branch' }
   }
+  if (!p.fresh && p.checks.some((check) => ['failure', 'cancelled'].includes(check.state))) {
+    unverified.push(`${p.repo}#${p.n}: failing run is on a stale head (${p.lastRunHeadSha})`)
+    return { ...out, class: 'pending', evidence: 'Waiting for checks on the current head.', action: 'wait' }
+  }
   const fallback = actFallback(p)
   if (fallback) return { ...out, class: 'infra', evidence: fallback, action: 'act-fallback' }
   const verdicts = []
+  const realCheckIds = []
   const notes = []
   for (const c of p.checks) {
     if (isOldMacCancel(c)) { verdicts.push('infra'); notes.push(`${c.name}: macOS cancellation ${c.ageHours}h old (infra by rule)`); continue }
     if (c.state !== 'failure' && c.state !== 'cancelled') continue
-    const t = classOf.get(`${p.repo}#${p.n} ${c.name}`)
-    if (!t) { verdicts.push('unknown'); notes.push(`${c.name}: no triage result`); unverified.push(`${p.repo}#${p.n} ${c.name}: not triaged`); continue }
+    const t = classOf.get(checkKey(p, c))
+    const show = c.os ? `${c.name} (${c.os})` : c.name
+    if (!t || t.repo !== p.slug || t.pr !== String(p.n) || t.head !== p.headSha) { verdicts.push('unknown'); notes.push(`${show}: no triage result`); unverified.push(`${p.repo}#${p.n} ${show}: not triaged`); continue }
     verdicts.push(t.class)
-    notes.push(`${c.name}: ${t.class} (${t.signature || t.cause || ''})`)
+    if (t.class === 'real') realCheckIds.push(t.checkId)
+    notes.push(`${show}: ${t.class} (${t.signature || t.cause || ''})`)
   }
   const bad = worst(verdicts)
   if (bad) {
+    const train = /^(?:refs\/heads\/)?release\/.+$/.test(p.headBranch || '')
+    if (bad === 'real' && !p.headBranch?.trim()) {
+      unverified.push(`${p.repo}#${p.n}: confirm the PR head branch before routing a CI fix`)
+      return { ...out, class: bad, evidence: notes.join('; '), action: 'park' }
+    }
+    if (bad === 'real' && train) {
+      const reviewedRoutes = (triage?.groups || []).filter((group) =>
+        group.repo === p.slug && group.pr === String(p.n) && group.head === p.headSha
+        && group.class === 'real' && group.route?.action === 'resume-train-fixer'
+        && group.route.role === 'train-implementer' && group.route.owner
+        && Array.isArray(group.checkIds) && group.checkIds.length === realCheckIds.length && realCheckIds.every((id) => group.checkIds.includes(id)))
+      const authorized = !verdicts.includes('unknown') && reviewedRoutes.length === 1
+      if (!authorized) unverified.push(`${p.repo}#${p.n}: train CI needs an authorized aggregate fix route`)
+      return { ...out, class: bad, evidence: notes.join('; '), action: authorized ? 'resume-train-fixer' : 'park' }
+    }
     const action = bad === 'real' ? 'fix-round' : bad === 'unknown' ? 'park' : 'rerun'
     return { ...out, class: bad, evidence: notes.join('; '), action }
   }
@@ -230,46 +263,37 @@ const rows = prs.map((p) => {
 })
 const rowOf = new Map(rows.map((r) => [`${r.repo}#${r.n}`, r]))
 
-// Deps mode: one critic verdict per dependency bump (tier 1 runs none and lists them).
+// Apply a recorded critic verdict only to this exact dependency PR revision.
 const ownerDecisions = []
 const closeCandidates = []
 if (MODE === 'deps') {
-  const bumps = prs.filter((p) => p.dependency)
-  if (TIER <= 1) {
-    if (bumps.length) unverified.push(`tier 1 ran no dependency verdicts for: ${bumps.map((p) => `${p.repo}#${p.n}`).join(', ')}`)
-  } else {
-    log(`${bumps.length} dependency bumps -> ${bumps.length} critics${TIER >= 3 ? ' + refuters on close and merge' : ''}`)
-    await pipeline(
-      bumps,
-      (p) => {
-        const row = rowOf.get(`${p.repo}#${p.n}`)
-        const level = p.bump === 'patch' ? 'economy' : 'specialist'
-        return agent(
-          `Judge dependency bump PR ${p.repo}#${p.n} "${p.title || ''}" (${p.bump} bump${p.dataFormat ? ', changes a data or file format' : ''}), class ${row.class}: ${row.evidence}. Changed files: ${(p.files || []).slice(0, 20).join(', ')}. Verdict: merge, merge-after-rerun (only a flake or infra failure blocks it), fix (the bump breaks the code), or close (superseded, unneeded or unsafe). Read the changelog or release notes of the bump before judging. ${RULES}`,
-          { label: `bump:${p.repo}#${p.n}`, phase: 'Route', schema: VERDICT, agentType: 'doctrine:critic', model: modelFor(level), effort: level === 'economy' ? 'low' : 'medium' }
-        )
-      },
-      async (v, p) => {
-        const row = rowOf.get(`${p.repo}#${p.n}`)
-        if (!v) { unverified.push(`${p.repo}#${p.n}: dependency verdict failed`); return null }
-        let verdict = v.verdict
-        if (TIER >= 3 && (verdict === 'close' || verdict === 'merge')) {
-          const r = await agent(
-            `Refute this verdict on dependency bump PR ${p.repo}#${p.n} (${p.bump}): "${verdict}" because ${v.reason}. Look for the evidence that it is wrong. ${RULES}`,
-            { label: `refute:${p.repo}#${p.n}`, phase: 'Route', schema: REFUTE, agentType: 'doctrine:critic', model: modelFor('specialist'), effort: 'medium' }
-          )
-          if (!r) unverified.push(`${p.repo}#${p.n}: refuting critic failed; ${v.verdict} verdict unrefuted`)
-          if (r && !r.agree) { verdict = 'fix'; row.evidence += ` | verdict ${v.verdict} disputed: ${r.reason}`; ownerDecisions.push(`${p.repo}#${p.n}: critics disagree on the ${p.bump} bump (${v.verdict}); decide before acting`) }
-        }
-        if (p.bump === 'major' && p.dataFormat) ownerDecisions.push(`${p.repo}#${p.n}: major bump that changes a data format; confirm before merging`)
-        if (row.class === 'conflicting' || row.action === 'hand-merge-security') return v
-        // The verdict applies to a clean PR; a failing or waiting PR keeps its action unless the verdict closes it.
-        if (verdict === 'close') { row.action = 'close'; closeCandidates.push({ repo: p.repo, n: p.n, reason: v.reason }) }
-        else if (row.action === 'merge-train') row.action = ACTION_OF[verdict]
-        row.evidence += ` | bump verdict ${verdict}: ${v.reason}`
-        return v
-      }
-    )
+  for (const p of prs.filter((item) => item.dependency)) {
+    const row = rowOf.get(`${p.repo}#${p.n}`)
+    const observation = observed(p)
+    const critic = observation?.owners?.critic
+    const v = observation?.dependencyReview
+    if (p.bump === 'major' && p.dataFormat) ownerDecisions.push(`${p.repo}#${p.n}: major bump that changes a data format; confirm before merging`)
+    const finalDecision = v?.verdict === 'close' || v?.verdict === 'merge'
+    if (!sha(p.headSha) || !critic || v?.critic !== critic || v.head !== p.headSha
+      || !Object.hasOwn(ACTION_OF, v.verdict) || (TIER >= 3 && finalDecision && v.rootConfirmed !== true)) {
+      unverified.push(`${p.repo}#${p.n}: no current dependency verdict from the recorded critic`)
+      if (row.action === 'merge-train') row.action = 'park'
+      triageHandoffs.push({
+        action: 'review-dependency', repo: p.slug, pr: String(p.n), head: p.headSha,
+        headBranch: p.headBranch || null, critic: critic || null, bump: p.bump,
+        dataFormat: p.dataFormat, files: p.files, requirements: ['read the release notes', 'review compatibility on this head',
+          ...(TIER >= 3 ? ['root checks evidence before a close or merge verdict'] : [])],
+      })
+      continue
+    }
+    if (row.class === 'conflicting' || row.action === 'hand-merge-security') continue
+    if (v.verdict === 'close') {
+      row.action = 'close'
+      closeCandidates.push({ repo: p.repo, n: p.n, reason: v.reason })
+    } else if (row.action === 'merge-train') {
+      row.action = ACTION_OF[v.verdict]
+    }
+    row.evidence += ` | bump verdict ${v.verdict}: ${v.reason}`
   }
 }
 
@@ -298,6 +322,7 @@ return {
   closeCandidates,
   ownerDecisions: [...new Set(ownerDecisions)],
   unverified: [...new Set(unverified)],
+  triageHandoffs,
   verified: TIER > 1 && unverified.length === 0,
   pushed: false,
 }

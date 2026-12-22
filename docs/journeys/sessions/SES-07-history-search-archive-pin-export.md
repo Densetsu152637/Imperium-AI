@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Sort the list | Sessions panel select "Sort sessions" | Options "Recent", "By environment", "By status"; "By status" groups: Waiting for approval, Active, Paused, Idle, Merged, No environment; each group collapsible |
+| 1 | Read the list | Projects panel | One project per environment (Home first, then pinned), its sessions nested under it; sessions with no environment under "Unsorted"; select "Sort sessions" offers "Recent" and "By status" and orders the sessions inside each project; the chevron "Sessions in <name>" folds a project and the choice survives a restart |
 | 2 | Open the row menu | Row button "More for <title>" | Menu: Rename, Pin/Unpin, Archive/Unarchive, Export as Markdown, Export as JSON, Delete session |
 | 3 | Rename in place | Menu -> Rename (or double-click the title), type, Enter | Field "Session title" edits; Enter keeps; Esc/Escape keeps the old title; a persistent agent's session cannot be renamed by double-click |
 | 4 | Pin | Menu -> Pin | Row gets a "Pinned" marker and moves to the pinned area; Unpin reverses |
@@ -27,12 +27,12 @@ Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 6 | No matches | Empty state "No session mentions that" |
 | 6 | Search backend fails | Notice titled "Search failed" with the reason; list returns on Clear |
-| 6 | Scope | Search covers the selected environment only when one is filtered (confirm), else all |
+| 6 | Scope | Search covers every session, whichever project is selected |
 | 3 | Empty title | Reverts to the previous/auto title |
 | 5 | Session is running | Archiving stops it or is refused with a message (record which) |
 | 9 | Session has worktrees/PR | Dialog warns what else is removed (worktree files); Cancel keeps all |
 | 9 | Delete fails | Danger toast; row stays |
-| 1 | No sessions | Empty state "No sessions yet" with the button "Start a session" (while disconnected: "Imperium Core is not connected. Reconnect from the bar at the top of the window.", no button) |
+| 1 | No sessions | Each project says "No sessions"; below the list, empty state "No sessions yet" with the button "Start a session" (while disconnected: "Imperium Core is not connected. Reconnect from the bar at the top of the window.", no button) |
 | 1 | Daemon auto-archive (`sessions.auto_archive_after_days`, SET-15) | Idle sessions appear under Archived without user action |
 
 Accessibility per step
@@ -44,9 +44,10 @@ Accessibility per step
 
 Variants
 
-- Sheet mode at 560px (Sessions in a sheet); light/dark; 200% scale.
+- Sheet mode at 560px (Projects in a sheet); light/dark; 200% scale.
 
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: the empty Sessions list offers "Start a session" instead of describing the "+" (F-22, F-12).
+- UX-PROJECTS: sessions are listed under their project in one Projects panel; search covers every session.

@@ -245,7 +245,7 @@ test.describe("the move to environments in a fresh window", () => {
       if (message.type() === "warning") warnings.push(message.text());
     });
     await openApp(page);
-    await expect(panel(page, "Sessions").getByText("Walk 7")).toBeVisible();
+    await expect(panel(page, "Projects").getByText("Walk 7")).toBeVisible();
     expect(daemon.called("environments.create")).toEqual([]);
     expect(warnings.filter((text) => text.includes("an environment"))).toEqual([]);
   });

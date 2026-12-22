@@ -109,7 +109,7 @@ const CHECKS: Check[] = [
   {
     journey: J3,
     async findings(page) {
-      const rows = panel(page, "Sessions").getByRole("list", { name: "All sessions" }).getByRole("listitem");
+      const rows = panel(page, "Projects").getByRole("list", { name: "Sessions in demo" }).getByRole("listitem");
       await expect(rows).toHaveCount(2);
       // The rows' own buttons: the open session's says so with `aria-current`.
       const selected = rows.getByRole("button", { name: /^Working/ });
@@ -173,16 +173,16 @@ const CHECKS: Check[] = [
       const bar = page.getByRole("region", { name: "Layout editor" });
       await expect(bar).toBeVisible();
       const from = await panel(page, "Agents").getByRole("heading", { name: "Agents" }).boundingBox();
-      const to = await panel(page, "Sessions").getByRole("heading", { name: "Sessions" }).boundingBox();
+      const to = await panel(page, "Projects").getByRole("heading", { name: "Projects" }).boundingBox();
       if (!from || !to) throw new Error("no panel headers to drag between");
-      const idle = await signature(panel(page, "Sessions"), true);
+      const idle = await signature(panel(page, "Projects"), true);
       await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
       await page.mouse.down();
       await page.mouse.move(to.x + to.width / 2, to.y + 2, { steps: 12 });
       // The mark is drawn once the editor has followed the pointer: wait for it rather than read at once.
       let target = idle;
       await expect
-        .poll(async () => (target = await signature(panel(page, "Sessions"), true)) !== idle, { timeout: 2_000 })
+        .poll(async () => (target = await signature(panel(page, "Projects"), true)) !== idle, { timeout: 2_000 })
         .toBe(true)
         .catch(() => undefined);
       // Esc drops the drag where it started.

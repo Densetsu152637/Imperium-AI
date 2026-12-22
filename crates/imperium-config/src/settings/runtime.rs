@@ -143,6 +143,8 @@ pub struct LlamaCppSettings {
     /// install; off, a machine-wide build installed by an administrator serves every account.
     #[serde(default)]
     pub prefer_user_build: bool,
+    /// Seconds a model no live session uses stays loaded while idle. One a live session has used
+    /// stays at least 15 minutes, or this long when longer; 0 unloads any idle model at once.
     pub idle_unload_s: u64,
     /// Most tokens one agent may use on a local model: `auto` or a number.
     pub context: ContextLimit,

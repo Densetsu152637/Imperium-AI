@@ -196,6 +196,7 @@ impl Supervisor {
                     && !entry.placement.all_layers_on_gpu
                     && !entry.has_crashed()
                     && !(entry.stale || entry.growing || entry.promoting)
+                    && !lock(&self.memory).just_loaded(id)
                     && rebalance.not_before.get(*id).is_none_or(|at| now >= *at)
             })
             .map(|(id, entry)| {
@@ -424,6 +425,17 @@ impl Supervisor {
                 .filter_map(|id| state.loaded.remove_entry(id))
                 .collect()
         };
+        // Told to the calls waiting while each comes back. A pool being shrunk is flagged like
+        // one that grows, and is not named a growth.
+        for (id, entry) in &victims {
+            let next = lock(&self.grown).get(id).copied();
+            let shrinks = next.is_some_and(|tokens| tokens < entry.pool.pool_tokens);
+            if entry.promoting {
+                lock(&self.memory).restarting(id, Restart::Promoting);
+            } else if entry.growing && !shrinks {
+                lock(&self.memory).restarting(id, Restart::Growing);
+            }
+        }
         // Slots saved under a key the restarted server will not have could never be restored:
         // they are not saved.
         let victims = victims
@@ -471,9 +483,19 @@ impl Supervisor {
         self.changed.notify_waiters();
     }
 
+    /// The wait a call shows while `id` is down for a restart: why it restarts.
+    pub(super) fn restart_wait(&self, id: &str) -> Option<LocalWait> {
+        lock(&self.memory).restart_of(id).map(|why| match why {
+            Restart::Growing => LocalWait::GrowingPool,
+            Restart::Promoting => LocalWait::MakingRoom,
+        })
+    }
+
     /// Why a call for `id` that must wait its turn waits.
     pub(super) fn why_waiting(&self, id: &str) -> LocalWait {
+        let restart = self.restart_wait(id);
         match lock(&self.state).loaded.get(id) {
+            None => restart.unwrap_or(LocalWait::OtherModel),
             // Its server exited: it is loaded again once the controller has unloaded it.
             Some(entry) if entry.crashed => LocalWait::Loading,
             Some(entry) if entry.growing => LocalWait::GrowingPool,
