@@ -4,7 +4,7 @@ use super::*;
 
 /// The tools offered directly while loading is on, in the order of the full list: the file and
 /// command tools, and the loop's own protocol tools when the agent has them.
-const CORE_TOOLS: [&str; 15] = [
+const CORE_TOOLS: [&str; 16] = [
     "read_file",
     "write_file",
     "edit_file",
@@ -18,6 +18,9 @@ const CORE_TOOLS: [&str; 15] = [
     ACTIVATE_PLUGIN,
     "request_clarification",
     "update_state",
+    // A run on a shared board is the user's opt-in (`harness.peer_board`) and runs on the local
+    // model, which is what turns loading on: hidden, the board would go unused.
+    crate::board::RUN_BOARD,
     crate::board::BOARD_READ,
     crate::board::BOARD_POST,
 ];
