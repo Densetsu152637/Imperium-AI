@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The .msi counterpart of path.nsh: puts the install folder, which holds imperium.exe, on the
+     machine PATH, as the .msi installs for the whole machine. Windows Installer adds the entry once,
+     keeps the others in order and takes off only this one on uninstall.
+     tauri.conf.json lists this file under bundle.windows.wix; scripts/ci/test-installer-path.ps1 tests
+     it against a built .msi. Tauri renders the file as a Handlebars template. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="ImperiumMachinePath" Guid="{5B9E0C1D-6C0B-4E4B-9C53-0F2C7E1A6D78}">
+        <!-- Every account runs programs from the machine PATH, so only a folder under Program Files
+             goes on it, never one an ordinary user may write to. INSTALLDIR is unset here when the
+             default folder, which is under Program Files, is used; otherwise the user chose it or it
+             came from HKCU. A ";" would make two entries, and ".." could leave Program Files. -->
+        <Condition><![CDATA[(NOT INSTALLDIR OR INSTALLDIR ~<< ProgramFiles64Folder) AND NOT (INSTALLDIR >< "..") AND NOT (INSTALLDIR >< ";")]]></Condition>
+        <RegistryValue Root="HKLM" Key="Software\io.github.densetsu152637.imperium\Installer" Name="MachinePathEntry" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+        <Environment Id="ImperiumMachinePathEntry" Name="PATH" Value="[INSTALLDIR]" System="yes" Action="set" Part="last" Permanent="no" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>
