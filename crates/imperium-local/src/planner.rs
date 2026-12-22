@@ -5,10 +5,11 @@
 //! required = weights + kv_bytes_per_token × pool_tokens + runtime_overhead
 //! ```
 
-use imperium_config::{CpuMoeLayers, ModelLaunch};
+use imperium_config::{CpuMoeLayers, DraftLaunch, ModelLaunch};
 
 use crate::hardware::Hardware;
 use crate::scan::LocalModel;
+use crate::tuning::{TunedSettings, UserSet};
 
 /// Compute buffers and runtime state llama.cpp needs beyond weights and KV cache.
 pub const RUNTIME_OVERHEAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -49,6 +50,14 @@ pub fn overhead_terms(embedding: Option<u64>, vocab: Option<u64>) -> Option<(u64
         BASE_OVERHEAD_BYTES.saturating_add(logits),
         embedding.saturating_mul(CONTEXT_BUFFER_BYTES),
     ))
+}
+
+/// The logits buffer a micro-batch of `ubatch` tokens needs beyond the one the overhead assumes.
+fn ubatch_extra_bytes(ubatch: u64, vocab: Option<u64>) -> u64 {
+    ubatch
+        .saturating_sub(UBATCH_TOKENS)
+        .saturating_mul(vocab.unwrap_or(0))
+        .saturating_mul(4)
 }
 
 /// Assumed when a header lacks what the KV estimate needs: a fifth of the weights.
@@ -430,6 +439,106 @@ pub fn place(footprint: Footprint, budget: Budget) -> Option<Placement> {
         required_bytes: required,
         cpu_moe_layers: moe,
     })
+}
+
+/// `launch` with a tuned profile's settings, each only where the user set none. Settings with no
+/// field of their own go to the end of the extra arguments.
+pub fn apply_profile(launch: &ModelLaunch, tuned: &TunedSettings, user: UserSet) -> ModelLaunch {
+    let mut out = launch.clone();
+    if !user.cpu_moe_layers {
+        out.cpu_moe_layers = CpuMoeLayers::from(tuned.cpu_moe_layers);
+    }
+    if !user.context && launch.context_auto && !launch.pool_fixed && tuned.context > 0 {
+        out.context = launch.context.min(tuned.context);
+        out.context_auto = false;
+        out.pool_tokens = launch.pool_tokens.min(out.context);
+        out.pool_max = launch.pool_max.min(out.context);
+    }
+    if !user.flash_attn {
+        out.flash_attn = if tuned.flash_attn { "on" } else { "off" }.to_string();
+    }
+    // A quantised cache needs flash attention, which the user may have turned off.
+    let full_precision = matches!(tuned.cache_type.as_str(), "f32" | "f16" | "bf16");
+    if full_precision || out.flash_attn != "off" {
+        if !user.cache_type_k {
+            out.cache_type_k.clone_from(&tuned.cache_type);
+        }
+        if !user.cache_type_v {
+            out.cache_type_v.clone_from(&tuned.cache_type);
+        }
+    } else if !user.flash_attn {
+        out.flash_attn.clone_from(&launch.flash_attn);
+    }
+    let numbers = [
+        ("--threads", tuned.threads, user.threads),
+        ("--batch-size", tuned.batch_size, user.batch_size),
+        ("--ubatch-size", tuned.ubatch_size, user.ubatch_size),
+    ];
+    for (flag, value, held) in numbers {
+        if !held && value > 0 {
+            out.extra_args.extend([flag.to_string(), value.to_string()]);
+        }
+    }
+    if !user.mmap && !tuned.mmap {
+        out.extra_args.push("--no-mmap".to_string());
+    }
+    if !user.draft && launch.draft.is_none() {
+        out.draft = tuned.draft.clone().map(|model| DraftLaunch {
+            model,
+            max: None,
+            min: None,
+            gpu_layers: None,
+        });
+    }
+    out
+}
+
+/// The planner's placement of `model` started with `launch` under `tuned`, with `draft` beside
+/// it: the memory check of the tuning search ([`crate::tuning::tune`]).
+pub fn tuned_placement(
+    model: &LocalModel,
+    launch: &ModelLaunch,
+    tuned: &TunedSettings,
+    draft: DraftMemory,
+    budget: Budget,
+) -> Option<Placement> {
+    let mut wanted = apply_profile(launch, tuned, UserSet::default());
+    wanted.pool_tokens = tuned.context;
+    let mut footprint = Footprint::of(model, &wanted).with_draft(draft);
+    footprint.overhead_bytes = footprint.overhead_bytes.saturating_add(ubatch_extra_bytes(
+        u64::from(tuned.ubatch_size),
+        model.info.vocab_size,
+    ));
+    place(footprint, budget)
+}
+
+/// What a load uses: `launch` with the model's tuned profile, when there is one and the planner
+/// can still place it in `budget`; otherwise `launch` as it is.
+pub fn tuned_launch(
+    model: &LocalModel,
+    launch: &ModelLaunch,
+    tuned: Option<&TunedSettings>,
+    user: UserSet,
+    draft: DraftMemory,
+    budget: Budget,
+) -> ModelLaunch {
+    let Some(tuned) = tuned else {
+        return launch.clone();
+    };
+    let wanted = apply_profile(launch, tuned, user);
+    let mut footprint = Footprint::of(model, &wanted).with_draft(draft);
+    let ubatch = if user.ubatch_size {
+        0
+    } else {
+        u64::from(tuned.ubatch_size)
+    };
+    footprint.overhead_bytes = footprint
+        .overhead_bytes
+        .saturating_add(ubatch_extra_bytes(ubatch, model.info.vocab_size));
+    match place(footprint, budget) {
+        Some(_) => wanted,
+        None => launch.clone(),
+    }
 }
 
 /// Whether a model fits in memory now, for agents choosing a model (`list_models`).
@@ -1088,5 +1197,100 @@ mod tests {
     fn cache_types_scale_the_kv_cache() {
         assert_eq!(cache_element_bytes("f16"), 2.0);
         assert!(cache_element_bytes("q8_0") < 1.1);
+    }
+
+    fn tuned() -> TunedSettings {
+        TunedSettings {
+            cpu_moe_layers: 4,
+            threads: 8,
+            batch_size: 1024,
+            ubatch_size: 256,
+            flash_attn: true,
+            cache_type: "q8_0".into(),
+            context: 8_192,
+            mmap: false,
+            draft: Some("small".into()),
+        }
+    }
+
+    fn auto_launch() -> ModelLaunch {
+        ModelLaunch {
+            context_auto: true,
+            context: 65_536,
+            pool_fixed: false,
+            ..launch(2, 16_384, "f16", "f16")
+        }
+    }
+
+    #[test]
+    fn a_profile_is_used_where_the_user_set_nothing() {
+        let out = apply_profile(&auto_launch(), &tuned(), UserSet::default());
+        assert_eq!(out.cpu_moe_layers, CpuMoeLayers::Layers(4));
+        assert_eq!((out.context, out.pool_tokens), (8_192, 8_192));
+        assert_eq!(
+            (out.cache_type_k.as_str(), out.flash_attn.as_str()),
+            ("q8_0", "on")
+        );
+        assert_eq!(out.draft.map(|d| d.model), Some("small".to_string()));
+        assert_eq!(
+            out.extra_args,
+            [
+                "--threads",
+                "8",
+                "--batch-size",
+                "1024",
+                "--ubatch-size",
+                "256",
+                "--no-mmap"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_profile_never_overrides_what_the_user_set() {
+        let user = UserSet {
+            cpu_moe_layers: true,
+            threads: true,
+            batch_size: true,
+            ubatch_size: true,
+            flash_attn: true,
+            cache_type_k: true,
+            cache_type_v: true,
+            context: true,
+            mmap: true,
+            draft: true,
+        };
+        let launch = auto_launch();
+        assert_eq!(apply_profile(&launch, &tuned(), user), launch);
+    }
+
+    #[test]
+    fn a_profile_that_no_longer_fits_is_not_used() {
+        let model = kv_model();
+        let launch = auto_launch();
+        let none = Budget::default();
+        let out = tuned_launch(
+            &model,
+            &launch,
+            Some(&tuned()),
+            UserSet::default(),
+            DraftMemory::default(),
+            none,
+        );
+        assert_eq!(out, launch);
+        let ample = Budget {
+            vram_bytes: 64 * GIB,
+            ram_bytes: 64 * GIB,
+            unified: false,
+        };
+        let out = tuned_launch(
+            &model,
+            &launch,
+            Some(&tuned()),
+            UserSet::default(),
+            DraftMemory::default(),
+            ample,
+        );
+        assert_eq!(out.context, 8_192);
     }
 }
