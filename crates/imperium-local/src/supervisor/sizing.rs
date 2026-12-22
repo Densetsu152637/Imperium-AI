@@ -132,6 +132,9 @@ impl Supervisor {
         let Some(need) = context::demand(request.prompt_tokens, launch.max_output_tokens) else {
             return;
         };
+        if cause == Reason::Call {
+            lock(&self.memory).needed(id, need);
+        }
         if let Some(target) = context::grow_target(launch.pool_tokens, need, launch.context) {
             self.grow_to(id, target);
         }

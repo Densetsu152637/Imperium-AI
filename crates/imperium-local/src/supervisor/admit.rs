@@ -445,6 +445,12 @@ impl Supervisor {
         let Some(entry) = state.loaded.get_mut(id) else {
             return Some((Step::Wait, false));
         };
+        // A call that needs the remembered pool keeps it remembered, also one that fits the
+        // pool the model runs with.
+        let max_output = entry.pool.max_output_tokens.load(Ordering::SeqCst);
+        if may_load && let Some(need) = context::demand(request.prompt_tokens, max_output) {
+            lock(&self.memory).needed(id, need);
+        }
         // Growing or moving: nothing new starts on it, so the calls running drain, and the
         // first call waiting for it restarts it.
         if entry.growing || entry.promoting {
@@ -462,7 +468,14 @@ impl Supervisor {
             entry.stale = true;
             entry.promoting = true;
         } else if may_load && let Some(target) = entry.growth(request) {
-            self.grow_to(id, target);
+            // A pool shrunk while the model stayed loaded grows straight back to the size it
+            // recently needed, not by one restart per doubling.
+            let remembered = {
+                let mut memory = lock(&self.memory);
+                memory.needed(id, target);
+                memory.remembered(id)
+            };
+            self.grow_to(id, target.max(remembered.unwrap_or(0)));
             // The pool it would restart with: a restart to the size it runs with frees nothing,
             // so it is not flagged, and no call flags another growth for a while.
             let next = self.launch(id).pool_tokens;

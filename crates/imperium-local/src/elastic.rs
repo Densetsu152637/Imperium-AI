@@ -87,12 +87,21 @@ impl Default for PoolMemory {
 
 impl PoolMemory {
     /// `model` gives up a pool of `tokens`. A larger one still remembered stays, with its age,
-    /// so a pool that shrinks in steps is remembered at its largest and reusing what is
-    /// remembered does not keep it for ever.
+    /// so a pool that shrinks in steps is remembered at its largest and reloading what is
+    /// remembered does not by itself keep it for ever ([`PoolMemory::needed`] does).
     pub(crate) fn remember(&mut self, model: &str, tokens: u32) {
         if self.remembered(model).is_none_or(|kept| tokens > kept) {
             self.pools
                 .insert(model.to_string(), (tokens, tokio::time::Instant::now()));
+        }
+    }
+
+    /// A call of `model` needs `tokens`. More than half the remembered pool needs that pool
+    /// (pools grow by doubling), so its age starts over; a smaller call leaves it to expire.
+    pub(crate) fn needed(&mut self, model: &str, tokens: u32) {
+        if let Some(kept) = self.remembered(model).filter(|&kept| tokens > kept / 2) {
+            self.pools
+                .insert(model.to_string(), (kept, tokio::time::Instant::now()));
         }
     }
 

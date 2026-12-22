@@ -400,6 +400,88 @@ async fn a_shrunk_pool_is_reloaded_at_the_remembered_size_for_a_while() {
     );
 }
 
+/// A pool shrunk while the model stays loaded grows back to the remembered size in one restart.
+#[tokio::test(start_paused = true)]
+async fn a_shrunk_pool_still_loaded_grows_straight_back_to_the_remembered_size() {
+    let (supervisor, log) = start_auto(64);
+    drop(
+        supervisor
+            .acquire_with("a", "s/root", small(100_000))
+            .await
+            .unwrap(),
+    );
+    supervisor
+        .execute(
+            imperium_local::residency::Action::ResizePool {
+                model: "a".into(),
+                tokens: 16_384,
+            },
+            imperium_local::residency::Reason::Shrink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(log.launches("a"), 2);
+    drop(
+        supervisor
+            .acquire_with("a", "s/root", small(20_000))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(log.launches("a"), 3);
+    assert!(
+        log.args("a").contains("--ctx-size 131072 "),
+        "{}",
+        log.args("a")
+    );
+}
+
+/// A call that needs the remembered pool starts its hour over; loading it from memory alone
+/// does not.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_needs_the_remembered_pool_keeps_it_remembered() {
+    let (supervisor, log) = start_auto(64);
+    let call = |prompt: u32| {
+        let supervisor = Arc::clone(&supervisor);
+        async move {
+            drop(
+                supervisor
+                    .acquire_with("a", "s/root", small(prompt))
+                    .await
+                    .unwrap(),
+            );
+        }
+    };
+    let minutes = |n: u64| tokio::time::advance(Duration::from_secs(n * 60));
+    call(20_000).await;
+    supervisor.unload_idle_now(Duration::ZERO).await;
+    // Once on the load itself, once on the loaded model that already fits it.
+    for loads_first in [false, true] {
+        minutes(50).await;
+        if loads_first {
+            call(100).await;
+        }
+        call(20_000).await;
+        minutes(5).await;
+        supervisor.unload_idle_now(Duration::ZERO).await;
+        minutes(15).await;
+        call(100).await;
+        assert!(
+            log.args("a").contains("--ctx-size 32768 "),
+            "{}",
+            log.args("a")
+        );
+        supervisor.unload_idle_now(Duration::ZERO).await;
+    }
+    // Small calls only loaded it since: the hour runs out.
+    minutes(45).await;
+    call(100).await;
+    assert!(
+        log.args("a").contains("--ctx-size 16384 "),
+        "{}",
+        log.args("a")
+    );
+}
+
 /// While a model restarts to grow its pool, the waiting call is told so, also while the new
 /// server starts.
 #[tokio::test]
