@@ -175,7 +175,7 @@ impl Machine for ThisMachine {
     }
 }
 
-/// Runs `ask` on this machine, or on the one a test put in its place ([`testing::pretend`]).
+/// Runs `ask` on this machine, or on the one a test put in its place (`testing::pretend`).
 fn on_this_machine(ask: impl FnOnce(&dyn Machine) -> bool) -> bool {
     #[cfg(test)]
     if let Some(machine) = testing::pretended() {
