@@ -1773,7 +1773,7 @@ print('own', bool(own))
         let (_serial, lab) = lab!();
         let prepared = lab.prepare(&lab.project(&[("a", "a")]));
         let paths = prepared.run.paths();
-        let lock = paths.folder.join("lock");
+        let lock = paths.folder.with_extension("lock");
         for folder in [&paths.workspace, &paths.home, &paths.tmp] {
             let at = folder.display();
             lab.cmd(
@@ -1942,7 +1942,7 @@ time.sleep(10)
 
         let stale = lab.root.path().join("0123456789abcdef0123456789abcdef");
         fs::create_dir_all(stale.join("workspace").join("inner")).unwrap();
-        fs::File::create(stale.join("lock")).unwrap();
+        fs::File::create(stale.with_extension("lock")).unwrap();
         let swept = sweep(&lab.root).unwrap();
         assert!(swept.removed.contains(&stale));
         assert!(!stale.exists());
@@ -2156,7 +2156,10 @@ while not os.path.exists('stop'):
 
         // The command tries to keep the sweep away: a marker of its own, and a read-only lock.
         let done = lab
-            .cmd(&prepared, r"echo x>..\keep & attrib +r ..\lock")
+            .cmd(
+                &prepared,
+                r"echo x>..\keep & echo x>..\lock & attrib +r ..\lock",
+            )
             .await;
         let planted = prepared.run.paths().folder.join("keep");
         assert!(planted.is_file(), "{}", all_text(&done));
@@ -2181,6 +2184,56 @@ while not os.path.exists('stop'):
         sweep(&lab.root).unwrap();
         assert!(!has_profile(&id), "a run without a folder left its profile");
         assert!(!folder.with_extension("profile").exists());
+    }
+
+    /// Puts a reparse tag of no known owner on its own `lock`, on the run's and on the run folder. That
+    /// takes only the right to write attributes, also while another process holds the file locked.
+    const TAG_THE_LOCKS: &str = r"
+import ctypes, struct, sys
+from ctypes import wintypes
+kernel = ctypes.WinDLL('kernel32')
+kernel.CreateFileW.restype = wintypes.HANDLE
+def tag(path, value):
+    file = kernel.CreateFileW(path, 0x100, 7, None, 3, 0x02200000, None)
+    if file == wintypes.HANDLE(-1).value:
+        return 'closed'
+    file, data = wintypes.HANDLE(file), struct.pack('<IHH16s4s', value, 4, 0, b'7' * 16, b'abcd')
+    size = ctypes.byref(wintypes.DWORD())
+    done = kernel.DeviceIoControl(file, 0x900A4, data, len(data), None, 0, size, None)
+    kernel.CloseHandle(file)
+    return 'tagged' if done else 'refused'
+open('../lock', 'w').close()
+print('own=' + tag('../lock', 0x1234), 'run=' + tag(sys.argv[1], 0x1234), 'folder=' + tag('..', 0x10001234))
+";
+
+    /// Line 8: a command cannot make its live run look stale, nor a crashed one look unreadable.
+    #[tokio::test]
+    async fn a_command_cannot_tag_the_runs_lock() {
+        let (_serial, lab) = lab!();
+        let python = python!(lab);
+        let prepared = lab.prepare(&lab.project(&[("a", "a")]));
+        let folder = prepared.run.paths().folder.clone();
+        let lock = folder.with_extension("lock");
+        let at = lock.display().to_string();
+        let done = lab
+            .run(&prepared, &python, &["-c", TAG_THE_LOCKS, &at])
+            .await;
+        let out = all_text(&done);
+        // Windows may refuse the container the other two; the sweep must not care either way.
+        println!("MEASURE reparse tags: {out}");
+        assert!(out.contains("run=closed"), "{out}");
+
+        let swept = sweep(&lab.root).unwrap();
+        assert!(!swept.removed.contains(&folder), "{swept:?}");
+        assert_eq!(swept.locked, 1);
+        assert!(folder.is_dir());
+
+        prepared.run.keep().unwrap();
+        fs::remove_file(folder.with_extension("keep")).unwrap();
+        let swept = sweep(&lab.root).unwrap();
+        assert!(swept.removed.contains(&folder), "{swept:?}");
+        assert!(fs::symlink_metadata(&folder).is_err());
+        assert!(!lock.exists());
     }
 
     const CLOSE_A_FOLDER: &str = r"

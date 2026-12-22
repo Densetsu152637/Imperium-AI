@@ -62,7 +62,7 @@ use crate::{
 
 mod cleanup;
 
-pub(crate) use cleanup::{forget_orphan, forget_profile, open_up};
+pub(crate) use cleanup::{forget_orphan, forget_profile, is_folder, lock_file, open_up};
 
 /// The container every run shares; a run's capability (or its own profile) is this name with a dot
 /// and the run's id.
@@ -200,17 +200,6 @@ pub(crate) fn pin(paths: &RunPaths, id: &str, own_profile: bool) -> io::Result<V
         );
     }
     Ok(held)
-}
-
-/// Makes a file of Imperium's own in the run folder, which can be neither renamed nor deleted while it
-/// is open.
-pub(crate) fn create_held(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .share_mode(FILE_SHARE_READ_WRITE)
-        .open(path)
 }
 
 /// Whether `id` has the form of a run's id, so no other name ever reaches a profile call.

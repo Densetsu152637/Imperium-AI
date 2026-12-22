@@ -7,9 +7,11 @@
 //!   tmp/         empty
 //!   manifest     the copy's starting manifest, written here and never mounted
 //!   lock         held (an exclusive file lock) while the run is alive
+//! <run root>/<run id>.lock
+//!                (Windows) the lock, in place of the one above: a command may change what is in
+//!                the run folder there, so what the sweep trusts is beside it
 //! <run root>/<run id>.keep
-//!                the run was kept for debugging; beside the folder, since on Windows a command
-//!                may write in the run folder itself
+//!                the run was kept for debugging
 //! <run root>/<run id>.profile
 //!                (Windows) the run has an AppContainer profile of its own
 //! ```
@@ -25,7 +27,6 @@ use std::{
 
 use crate::{SandboxError, manifest::Manifest};
 
-const LOCK_FILE: &str = "lock";
 const MANIFEST_FILE: &str = "manifest";
 const KEEP_EXTENSION: &str = "keep";
 /// A folder with no lock file yet is a run still being made; it is stale only after this long.
@@ -187,7 +188,7 @@ impl Run {
         #[cfg(windows)]
         crate::windows::secure(&run.paths.folder, &run.id, root.has_own_profiles())
             .map_err(|error| SandboxError::io("closing the run folder to others", error))?;
-        let lock = create_lock(&run.paths.folder.join(LOCK_FILE))
+        let lock = create_lock(&lock_file(&run.paths.folder))
             .map_err(|error| SandboxError::io("creating the run's lock", error))?;
         lock.try_lock()
             .map_err(|error| SandboxError::io("taking the run's lock", io::Error::other(error)))?;
@@ -264,8 +265,16 @@ fn keep_marker(folder: &Path) -> PathBuf {
     folder.with_extension(KEEP_EXTENSION)
 }
 
-/// Opens a run's lock file to see whether it is held. A command may have made the file read-only
-/// (on Windows it may change the run folder), and reading is enough to try the lock.
+/// The lock of the run whose folder is `folder`, where none of its commands can reach it.
+#[cfg(not(windows))]
+fn lock_file(folder: &Path) -> PathBuf {
+    folder.join("lock")
+}
+
+#[cfg(windows)]
+use crate::windows::lock_file;
+
+/// Opens a run's lock file to see whether it is held; for a read-only file, reading is enough.
 fn open_lock(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
@@ -275,19 +284,12 @@ fn open_lock(path: &Path) -> io::Result<File> {
 }
 
 /// Makes the run's lock file.
-#[cfg(not(windows))]
 fn create_lock(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .write(true)
         .create_new(true)
         .open(path)
-}
-
-/// Makes the run's lock file, which a command of the run cannot remove.
-#[cfg(windows)]
-fn create_lock(path: &Path) -> io::Result<File> {
-    crate::windows::create_held(path)
 }
 
 impl Drop for Run {
@@ -311,7 +313,11 @@ fn remove_folder(folder: &Path) -> io::Result<()> {
     remove().or_else(|_| {
         open_up(folder);
         remove()
-    })
+    })?;
+    // Last, so that a folder that stays keeps its lock; the sweep removes a lock without a folder.
+    #[cfg(windows)]
+    let _ = fs::remove_file(lock_file(folder));
+    Ok(())
 }
 
 /// How deep [`open_up`] goes: it holds one descriptor per level.
@@ -460,19 +466,14 @@ enum LockState {
     Held,
     /// No live run does.
     Free,
-    /// There is none: the run is still being made, or its last command removed the lock.
+    /// There is none: the run is still being made, or its maker crashed first.
     Missing,
     /// It could not be tried; the next sweep does.
     Unknown,
 }
 
-/// Reads the state of the lock at `path`. While a run lives it holds a plain file there, which its
-/// commands can neither replace nor close to the user. Once it is killed they may (on Windows, for
-/// the moment they outlive it), so anything else there is no live run's.
+/// Reads the state of the lock at `path`.
 fn lock_state(path: &Path) -> LockState {
-    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
-        return LockState::Free;
-    }
     match open_lock(path) {
         Ok(lock) => match lock.try_lock() {
             Ok(()) => LockState::Free,
@@ -480,20 +481,24 @@ fn lock_state(path: &Path) -> LockState {
             Err(TryLockError::Error(_)) => LockState::Unknown,
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => LockState::Missing,
-        // On Unix it may be the lock of another user's live run.
-        Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied => {
-            LockState::Free
-        }
         Err(_) => LockState::Unknown,
     }
 }
 
 /// Whether a folder last changed at `modified` is too old to be a run still being made. A time as far
-/// ahead of the clock counts too: a command may set it.
+/// ahead of the clock counts too, or a clock set back would keep the folder.
 fn is_past_grace(modified: SystemTime) -> bool {
     let distance = modified.elapsed().unwrap_or_else(|ahead| ahead.duration());
     distance > UNLOCKED_GRACE
 }
+
+#[cfg(not(windows))]
+fn is_folder(meta: &fs::Metadata) -> bool {
+    meta.is_dir()
+}
+
+#[cfg(windows)]
+use crate::windows::is_folder;
 
 /// What a sweep did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -523,7 +528,7 @@ pub fn sweep(root: &RunRoot) -> io::Result<Swept> {
         let Ok(meta) = fs::symlink_metadata(&folder) else {
             continue;
         };
-        if !meta.is_dir() {
+        if !is_folder(&meta) {
             // A failure leaves the marker for the next sweep.
             #[cfg(windows)]
             let _ = crate::windows::forget_orphan(&folder);
@@ -532,7 +537,7 @@ pub fn sweep(root: &RunRoot) -> io::Result<Swept> {
         if keep_marker(&folder).exists() {
             continue;
         }
-        let stale = match lock_state(&folder.join(LOCK_FILE)) {
+        let stale = match lock_state(&lock_file(&folder)) {
             LockState::Free => true,
             LockState::Held => {
                 swept.locked += 1;
