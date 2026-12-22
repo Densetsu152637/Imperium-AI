@@ -13,11 +13,12 @@ export type ShortcutId =
   | "session.next"
   | "session.previous"
   | "panel.projects.toggle"
-  | "panel.sessions.toggle"
   | "panel.review.toggle"
   | "panel.models.toggle"
   | "panel.usage.toggle"
   | "panel.files.toggle"
+  | "panel.terminal.toggle"
+  | "terminal.leave"
   | "panel.approvals.focus"
   | "panel.agents.toggle"
   | "panel.telemetry.toggle"
@@ -32,8 +33,7 @@ export type ShortcutId =
  * shortcut shows it and moves focus to the first request waiting.
  */
 export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
-  projects: "panel.projects.toggle",
-  sessions: "panel.sessions.toggle",
+  "project-list": "panel.projects.toggle",
   approvals: "panel.approvals.focus",
   agents: "panel.agents.toggle",
   review: "panel.review.toggle",
@@ -45,6 +45,7 @@ export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
   preview: "panel.preview.toggle",
   browser: "panel.browser.toggle",
   files: "panel.files.toggle",
+  terminal: "panel.terminal.toggle",
 };
 
 export type ShortcutAction = {
@@ -61,12 +62,13 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "session.stop", label: "Stop or resume session", description: "Stop the running session, or resume a stopped one.", default: "Mod+." },
   { id: "session.next", label: "Next session", description: "Switch to the next open session in the list (archived ones are skipped).", default: "Mod+PageDown" },
   { id: "session.previous", label: "Previous session", description: "Switch to the previous open session in the list.", default: "Mod+PageUp" },
-  { id: "panel.projects.toggle", label: "Environments panel", description: "Show or hide the Environments panel.", default: "Mod+Shift+E" },
-  { id: "panel.sessions.toggle", label: "Sessions panel", description: "Show or hide the Sessions panel.", default: "Mod+Shift+S" },
+  { id: "panel.projects.toggle", label: "Projects panel", description: "Show or hide the Projects panel.", default: "Mod+Shift+E" },
   { id: "panel.review.toggle", label: "Review panel", description: "Show or hide the Review panel.", default: "Mod+Shift+D" },
   { id: "panel.models.toggle", label: "Models panel", description: "Show or hide the Models panel.", default: "Mod+Shift+M" },
   { id: "panel.usage.toggle", label: "Usage panel", description: "Show or hide the Usage panel.", default: "Mod+Shift+U" },
   { id: "panel.files.toggle", label: "Toggle files", description: "Show or hide the Files panel.", default: "Mod+Shift+F" },
+  { id: "panel.terminal.toggle", label: "Toggle terminal", description: "Show or hide the Terminal panel.", default: "Mod+`" },
+  { id: "terminal.leave", label: "Leave terminal", description: "In a terminal, move the keyboard to the next panel; every other key goes to the shell.", default: "F6" },
   { id: "panel.approvals.focus", label: "Approvals", description: "Go to the first approval waiting for your answer, showing the Approvals panel.", default: "Mod+Shift+A" },
   { id: "panel.agents.toggle", label: "Agents panel", description: "Show or hide the Agents panel (G for aGents).", default: "Mod+Shift+G" },
   { id: "panel.telemetry.toggle", label: "Telemetry panel", description: "Show or hide the Telemetry panel (L for teLemetry).", default: "Mod+Shift+L" },

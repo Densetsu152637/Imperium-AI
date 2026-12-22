@@ -6,7 +6,7 @@ import type { SessionSummary } from "@imperium/protocol";
 import { nestBranches } from "./branches.ts";
 
 /**
- * The open sessions' ids in the order the Sessions panel draws them: group by group, each branch
+ * The open sessions' ids in the order the Projects panel draws them: group by group, each branch
  * right after the session it was branched from (`nestBranches`, as the panel does per group).
  */
 export function listedIds(groups: readonly { sessions: readonly { summary: SessionSummary }[] }[]): string[] {

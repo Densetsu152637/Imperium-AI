@@ -38,10 +38,10 @@ pub use unix::{Listener, Stream, connect, is_busy, peer_pid};
 pub use windows::confine;
 #[cfg(windows)]
 pub use windows::{
-    ClientProcess, Elevated, Guard, Listener, Stream, client_process, connect, current_user_sid,
-    file_acl, harden_dll_search, hello_check, is_busy, link_count, other_writer, peer_pid,
-    restrict_folder_to_administrators, restrict_folder_to_current_user, restrict_to_current_user,
-    reveal, run_elevated,
+    ClientProcess, Elevated, Guard, Listener, Stream, TcpSocket, client_process, connect,
+    current_user_sid, file_acl, harden_dll_search, hello_check, is_busy, link_count, other_writer,
+    peer_pid, restrict_folder_to_administrators, restrict_folder_to_current_user,
+    restrict_to_current_user, reveal, run_elevated, tcp_sockets,
 };
 
 #[cfg(all(test, any(unix, windows)))]

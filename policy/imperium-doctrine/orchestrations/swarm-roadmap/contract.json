@@ -10,6 +10,8 @@
   "args": {
     "type": "object",
     "properties": {
+      "handoffOnly": { "type": "boolean" },
+      "assignments": { "type": "object" },
       "plan": { "type": "string", "description": "absolute path of the plan document with the node table" },
       "nodes": {
         "type": "array",

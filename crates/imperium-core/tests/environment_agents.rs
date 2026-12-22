@@ -1341,7 +1341,7 @@ async fn moving_the_working_folders_restarts_an_idle_agent_as_its_agent() {
     let root = target.path().join("moved");
     let moved = state.move_workspaces(&root.display().to_string()).unwrap();
     assert!(moved.warnings.is_empty(), "{:?}", moved.warnings);
-    assert_eq!(moved.restarted_sessions, [session_id.clone()]);
+    assert_eq!(moved.restarted_sessions, std::slice::from_ref(&session_id));
     let check = |state: &Arc<DaemonState>| {
         let session = state.session(&session_id).unwrap();
         let summary = state.summary(&session);

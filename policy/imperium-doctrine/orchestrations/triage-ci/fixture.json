@@ -12,7 +12,9 @@
         "log": "npm ERR! network request to registry.example.org failed: ETIMEDOUT"
       }
     ],
-    "pr": "#123"
+    "pr": "#123",
+    "head": "1111111111111111111111111111111111111111",
+    "headBranch": "release/0.17.1"
   },
   "agents": {
     "triage": {
@@ -114,6 +116,7 @@
   "failures": {
     "classify-failed": {
       "tier": 2,
+      "args": { "pr": null },
       "agents": { "classify:lint": null },
       "expect": { "labels": ["classify:lint","classify:unit","verify:unit","route"], "return": {"failed":["lint"]} }
     }

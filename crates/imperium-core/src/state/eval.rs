@@ -55,6 +55,22 @@ impl DaemonState {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether an evaluation client over loopback TCP stands in for the user.
+    #[cfg(feature = "testing")]
+    pub(crate) fn eval_as_user_over_tcp(&self) -> bool {
+        self.eval_as_user_tcp
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lets an evaluation client over loopback TCP stand in for the user, for tests of what the
+    /// user's own run does. It admits nobody by itself: [`Self::allow_eval_over_tcp`] does that,
+    /// and does not imply this.
+    #[cfg(feature = "testing")]
+    pub fn allow_eval_as_user_over_tcp(&self) {
+        self.eval_as_user_tcp
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Starts an evaluation session in an environment, or in the environment of a folder, or in
     /// Home: the same choice `session.create` makes.
     pub(crate) fn create_eval(

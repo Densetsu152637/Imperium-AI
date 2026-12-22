@@ -12,6 +12,10 @@
   "args": {
     "type": "object",
     "properties": {
+      "base": { "type": "string" },
+      "currentHead": { "type": "string" },
+      "pr": { "type": "string" },
+      "head": { "type": "string" },
       "repo": { "type": "string", "description": "absolute checkout path" },
       "range": { "type": "string", "description": "git range, default origin/main...HEAD" },
       "brief": { "type": "string", "description": "what the change is meant to do" },
@@ -32,6 +36,7 @@
   "returns": {
     "type": "object",
     "properties": {
+      "handoff": { "type": "object" },
       "range": { "type": "string" },
       "dimensions": { "type": "array", "items": { "type": "string" } },
       "securityBoundary": { "type": ["boolean", "null"] },

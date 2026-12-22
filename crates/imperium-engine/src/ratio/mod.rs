@@ -278,6 +278,17 @@ impl std::fmt::Debug for RatioHost {
     }
 }
 
+/// The key of the root agent's harness turn in [`RunEntries`]. No agent has this id, so
+/// cancelling an agent by its id never reaches the root's turn: only [`cancel_runs`] does.
+pub(crate) const ROOT_TURN: &str = "@turn";
+
+/// Cancels every harness run of a session: the root's turn and each subagent's.
+pub(crate) fn cancel_runs(runs: &RunEntries) {
+    for run in lock(runs).values() {
+        run.token.cancel();
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }

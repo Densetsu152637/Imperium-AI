@@ -55,7 +55,7 @@ export function localDescription(row: LocalModelRow): string {
   const parts: string[] = [];
   parts.push(row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?"));
   if (row.context_length) parts.push(`${tokensShort(row.context_length)} ctx`);
-  if (row.context > 0) {
+  if (row.context != null && row.context > 0) {
     parts.push(`up to ${tokensShort(row.context)}/agent${row.context_auto ? " (auto)" : ""}`);
     if (row.runtime === "llamacpp" && row.pool_tokens > 0 && row.pool_tokens < row.context) {
       parts.push(`${tokensShort(row.pool_tokens)} reserved`);

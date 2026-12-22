@@ -46,24 +46,33 @@ impl Agent {
             attachments,
         });
         // A harness subagent's cancellation lasts its whole run, so one that came before this
-        // turn (or between its queued turns) stops it here. A turn outside such a run
-        // registers its own for as long as it lasts.
+        // turn (or between its queued turns) stops it here. A turn outside such a run, the
+        // root's included, registers its own for as long as it lasts.
         let cancel = self
             .ratio_cancel
             .clone()
             .filter(|_| sub.is_some())
             .unwrap_or_default();
         let shared = Arc::clone(&self.shared);
-        let _cancel_entry = sub.filter(|_| self.ratio_cancel.is_none()).map(|sub| {
-            crate::ratio::CancelEntry::register(
-                &shared.ratio_cancels,
-                &self.id,
-                cancel.clone(),
-                Arc::clone(&sub.parent),
-            )
+        let entry = match sub {
+            Some(_) if self.ratio_cancel.is_some() => None,
+            Some(sub) => Some((self.id.as_str(), Arc::clone(&sub.parent))),
+            // The root's turn has no parent: its entry only carries the cancellation.
+            None => Some((
+                crate::ratio::ROOT_TURN,
+                Arc::new(::ratio::frame::Scope::session()),
+            )),
+        };
+        let _cancel_entry = entry.map(|(id, parent)| {
+            crate::ratio::CancelEntry::register(&shared.ratio_cancels, id, cancel.clone(), parent)
         });
+        // `Session::stop` sets the stop, then cancels what is registered: a stop that came
+        // before the entry above is seen here.
+        if shared.controls.is_stopped() {
+            cancel.cancel();
+        }
         if let ControlFlow::Break(outcome) = self
-            .ratio_preflight(harness, sub, &cancel, !rendered.images.is_empty())
+            .ratio_preflight(harness, &cancel, !rendered.images.is_empty())
             .await
         {
             return outcome;
@@ -128,11 +137,10 @@ impl Agent {
     async fn ratio_preflight(
         &mut self,
         harness: &crate::ratio::Harness,
-        sub: Option<&SubagentRatio>,
         cancel: &::ratio::CancelToken,
         images: bool,
     ) -> ControlFlow<TurnOutcome> {
-        if sub.is_some() && cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             self.cancelled = true;
             return ControlFlow::Break(self.fail_turn(
                 format!("Cancelled before the harness {} ran.", harness.program.name),
