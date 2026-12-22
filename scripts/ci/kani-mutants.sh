@@ -28,7 +28,6 @@ harnesses=(
   "p3_short_name_is_an_8_3_name|forms.rs|short_name|(1..=6)|(2..=6)"
   "p3_alias_form_is_a_stream_or_a_short_name|forms.rs|alias_form|contains(\":$\")|contains(\"$:\")"
   "p3_a_revision_is_not_an_alias|forms.rs|alias_form|word.contains(['/', '\\\\']) && |"
-  "p4_a_normalised_path_is_folded|../rules/paths.rs|normalise_path_for|else if !absolute|else if absolute"
   "p4_a_path_let_through_is_in_the_folder|words.rs|below|rest.strip_prefix('/')|Some(rest)"
   "unquoted_wildcard_does_not_panic|forms.rs|unquoted_wildcard|chars.next();|chars.next().unwrap();"
   "brace_expansion_does_not_panic|forms.rs|brace_expansion|chars.next();|chars.next().unwrap();"

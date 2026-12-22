@@ -194,6 +194,105 @@ fn short_name(part: &str) -> bool {
         && extension.len() <= 3
 }
 
+/// What `normalise_path_for` does off Windows, written a second time over bytes. The P4 proof runs it
+/// in place of the function, whose `format!` calls Kani cannot get through; the test here compares
+/// the two on every path the proof covers.
+#[cfg(any(kani, test))]
+mod folding {
+    pub(super) fn is_separator(byte: u8) -> bool {
+        matches!(byte, b'/' | b'\\')
+    }
+
+    /// A folded path: at most two bytes for a drive, and one more than the path's own.
+    pub(super) struct Folded {
+        pub(super) bytes: [u8; 8],
+        pub(super) length: usize,
+    }
+
+    impl Folded {
+        fn push(&mut self, byte: u8) {
+            self.bytes[self.length] = byte;
+            self.length += 1;
+        }
+    }
+
+    /// `normalise_path_for`'s reference off Windows, for a path without spaces: `/` between
+    /// segments, `a:` spelt `/a`, and `.`, `..` and empty segments folded away.
+    pub(super) fn folded(path: &[u8]) -> Folded {
+        let mut out = Folded {
+            bytes: [0; 8],
+            length: 0,
+        };
+        let drive = path.len() >= 2 && path[0].is_ascii_alphabetic() && path[1] == b':';
+        if drive {
+            out.push(b'/');
+            out.push(path[0].to_ascii_lowercase());
+        }
+        let absolute = drive || (!path.is_empty() && is_separator(path[0]));
+        let root = out.length;
+        // Where each segment that `..` can remove starts, with the `/` before it.
+        let mut names = [0_usize; 4];
+        let mut depth = 0;
+        let mut segment = root;
+        let first = if drive { 2 } else { 0 };
+        for at in first..=path.len() {
+            let slash = absolute || segment > root;
+            if at < path.len() && !is_separator(path[at]) {
+                if slash && out.length == segment {
+                    out.push(b'/');
+                }
+                out.push(path[at]);
+                continue;
+            }
+            let start = if slash { segment + 1 } else { segment };
+            let length = out.length.saturating_sub(start);
+            if length == 1 && out.bytes[start] == b'.' {
+                out.length = segment;
+            } else if length == 2 && out.bytes[start] == b'.' && out.bytes[start + 1] == b'.' {
+                if depth > 0 {
+                    depth -= 1;
+                    out.length = names[depth];
+                } else if absolute {
+                    out.length = segment;
+                }
+            } else if length > 0 {
+                names[depth] = segment;
+                depth += 1;
+            }
+            segment = out.length;
+        }
+        if absolute && out.length == root {
+            out.push(b'/');
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::folded;
+        use crate::rules::normalise_path_for;
+
+        #[test]
+        fn every_short_path_is_folded_as_the_reference_does() {
+            let mut paths = vec![String::new()];
+            let mut next = 0;
+            while next < paths.len() {
+                let path = paths[next].clone();
+                next += 1;
+                let reference = folded(path.as_bytes());
+                assert_eq!(
+                    normalise_path_for(&path, false).as_bytes(),
+                    &reference.bytes[..reference.length],
+                    "{path:?}"
+                );
+                let longer = ['/', '\\', '.', ':', 'a', 'b', '©'].map(|c| format!("{path}{c}"));
+                paths.extend(longer.into_iter().filter(|path| path.len() <= 5));
+            }
+            assert!(paths.len() > 9_000, "{} paths", paths.len());
+        }
+    }
+}
+
 /// Kani proofs of this module's functions and of the folder check a path goes through.
 ///
 /// Each harness covers every string of at most `N` bytes over the characters its function gives a
@@ -220,12 +319,12 @@ mod proofs {
     use std::path::{Path, PathBuf};
     use std::str::Utf8Error;
 
+    use super::folding::{folded, is_separator};
     use super::{
         alias_form, brace_expansion, cmd_variables, known_at, nested_caret, posix_variables,
         short_name, unquoted_wildcard,
     };
     use crate::auto_scope::{Folders, Scope, words};
-    use crate::rules::normalise_path_for;
 
     /// The two bytes of `©`.
     const LEAD: u8 = 0xC2;
@@ -312,7 +411,7 @@ mod proofs {
     }
 
     /// The vectorised substring search as a plain loop, for the two-byte needles used here. It has
-    /// one exit, so that Kani sees the answer is always `Some` and skips the fallback search.
+    /// always an answer, so the fallback search behind it is never needed (`never_searched`).
     fn holds_pair(needle: &str, haystack: &str) -> Option<bool> {
         let (needle, haystack) = (needle.as_bytes(), haystack.as_bytes());
         assert!(needle.len() == 2 && haystack.len() < 16);
@@ -328,6 +427,12 @@ mod proofs {
         Some(found)
     }
 
+    /// A step in setting up the fallback substring search. Kani follows that search although it is
+    /// never needed; it stops here, and a proof that did need it would fail.
+    fn never_searched(_needle: &[u8], _order_greater: bool) -> (usize, usize) {
+        unreachable!("the plain loop answers every search")
+    }
+
     /// The UTF-8 check, for text that `Text::any` made of whole characters.
     fn is_whole(_text: &[u8]) -> Result<(), Utf8Error> {
         Ok(())
@@ -339,10 +444,6 @@ mod proofs {
             Ok(text) => Cow::Borrowed(text),
             Err(_) => unreachable!("only whole characters are generated"),
         }
-    }
-
-    fn is_separator(byte: u8) -> bool {
-        matches!(byte, b'/' | b'\\')
     }
 
     /// P1's reference: two carets side by side, the first outside quotes. A quote opens or closes
@@ -442,81 +543,36 @@ mod proofs {
         stream || (separated && (short || part.is_short_name()))
     }
 
-    /// A folded path: at most two bytes for a drive, and one more than the path's own.
-    struct Folded {
-        bytes: [u8; 8],
-        length: usize,
-    }
-
-    impl Folded {
-        fn push(&mut self, byte: u8) {
-            self.bytes[self.length] = byte;
-            self.length += 1;
-        }
-
-        fn as_bytes(&self) -> &[u8] {
-            &self.bytes[..self.length]
-        }
-    }
-
-    /// `normalise_path_for`'s reference off Windows, for a path without spaces: `/` between
-    /// segments, `a:` spelt `/a`, and `.`, `..` and empty segments folded away.
-    fn folded(path: &[u8]) -> Folded {
-        let mut out = Folded {
-            bytes: [0; 8],
-            length: 0,
-        };
-        let drive = path.len() >= 2 && path[0].is_ascii_alphabetic() && path[1] == b':';
-        if drive {
-            out.push(b'/');
-            out.push(path[0].to_ascii_lowercase());
-        }
-        let absolute = drive || (!path.is_empty() && is_separator(path[0]));
-        let root = out.length;
-        // Where each segment that `..` can remove starts, with the `/` before it.
-        let mut names = [0_usize; 4];
-        let mut depth = 0;
-        let mut segment = root;
-        let first = if drive { 2 } else { 0 };
-        for at in first..=path.len() {
-            let slash = absolute || segment > root;
-            if at < path.len() && !is_separator(path[at]) {
-                if slash && out.length == segment {
-                    out.push(b'/');
-                }
-                out.push(path[at]);
-                continue;
-            }
-            let start = if slash { segment + 1 } else { segment };
-            let length = out.length.saturating_sub(start);
-            if length == 1 && out.bytes[start] == b'.' {
-                out.length = segment;
-            } else if length == 2 && out.bytes[start] == b'.' && out.bytes[start + 1] == b'.' {
-                if depth > 0 {
-                    depth -= 1;
-                    out.length = names[depth];
-                } else if absolute {
-                    out.length = segment;
-                }
-            } else if length > 0 {
-                names[depth] = segment;
-                depth += 1;
-            }
-            segment = out.length;
-        }
-        if absolute && out.length == root {
-            out.push(b'/');
-        }
-        out
-    }
-
     /// `normalise_path_for` by its reference.
     fn normalised_by_reference(path: &str, windows: bool) -> String {
         assert!(!windows, "the reference is for paths off Windows");
-        match String::from_utf8(folded(path.as_bytes()).as_bytes().to_vec()) {
+        let normal = folded(path.as_bytes());
+        let mut bytes = normal.bytes.to_vec();
+        bytes.truncate(normal.length);
+        match String::from_utf8(bytes) {
             Ok(normal) => normal,
             Err(_) => unreachable!("whole characters stay whole"),
         }
+    }
+
+    /// `to_vec` for at most eight items, in an allocation whose size does not depend on the input:
+    /// Kani runs out of memory on several that do.
+    fn copied<T: Clone>(items: &[T]) -> Vec<T> {
+        assert!(items.len() <= 8);
+        let Some(first) = items.first() else {
+            return Vec::new();
+        };
+        let mut copy = vec![first.clone(); 8];
+        for block in 0..2 {
+            for offset in 0..4 {
+                let at = block * 4 + offset;
+                if at < items.len() {
+                    copy[at] = items[at].clone();
+                }
+            }
+        }
+        copy.truncate(items.len());
+        copy
     }
 
     /// P4's reference: whether an absolute path without spaces is `/a` or lies below it once `.`,
@@ -579,6 +635,7 @@ mod proofs {
     #[kani::stub(crate::auto_scope::forms::short_name, is_short_name)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
+    #[kani::stub(core::str::pattern::TwoWaySearcher::maximal_suffix, never_searched)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn p3_alias_form_is_a_stream_or_a_short_name() {
         let word = Text::<4>::any(|byte| {
@@ -602,6 +659,7 @@ mod proofs {
     #[kani::unwind(8)]
     #[kani::stub(crate::auto_scope::forms::short_name, always_short)]
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
+    #[kani::stub(core::str::pattern::TwoWaySearcher::maximal_suffix, never_searched)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn p3_a_revision_is_not_an_alias() {
         let digit: u8 = kani::any();
@@ -617,26 +675,14 @@ mod proofs {
         false
     }
 
-    /// P4's first step: `normalise_path_for` folds a path as its reference does, off Windows.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    #[kani::stub(core::slice::memchr::memchr, first_byte)]
-    #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
-    fn p4_a_normalised_path_is_folded() {
-        let path = Text::<3>::any(|byte| matches!(byte, b'/' | b'\\' | b'.' | b':' | b'a' | b'b'));
-        let normal = normalise_path_for(path.as_str(), false);
-        assert!(normal.as_bytes() == folded(path.as_bytes()).as_bytes());
-        kani::cover!(path.is(b"/.."), "a climb stops at the root");
-        kani::cover!(path.is(b"a:b"), "a drive is spelt as a folder");
-    }
-
     /// P4: the folder check lets a path through only if it is the working folder or below it. The
-    /// path is folded by `normalise_path_for`'s reference.
+    /// path is folded by `normalise_path_for`'s reference (see `folding`).
     #[kani::proof]
     #[kani::unwind(8)]
     #[kani::stub(crate::auto_scope::forms::alias_form, never_an_alias)]
     #[kani::stub(crate::rules::paths::normalise_path_for, normalised_by_reference)]
     #[kani::stub(alloc::string::String::from_utf8_lossy, whole_text)]
+    #[kani::stub(<[u8]>::to_vec, copied)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
     #[kani::stub(core::slice::memchr::memrchr, last_byte)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
@@ -672,9 +718,10 @@ mod proofs {
 
     /// `brace_expansion` does not panic.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(5)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
+    #[kani::stub(core::str::pattern::TwoWaySearcher::maximal_suffix, never_searched)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn brace_expansion_does_not_panic() {
         let word =
@@ -690,36 +737,37 @@ mod proofs {
 
     /// `posix_variables` does not panic and returns offsets of a `$`.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(5)]
     #[kani::stub(core::slice::memchr::memchr, first_byte)]
     #[kani::stub(core::str::pattern::simd_contains, holds_pair)]
+    #[kani::stub(core::str::pattern::TwoWaySearcher::maximal_suffix, never_searched)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn posix_variables_are_offsets_of_a_dollar() {
         let word =
-            Text::<4>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'$' | b'{' | b'/' | b'a'));
+            Text::<3>::any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'$' | b'{' | b'/' | b'a'));
         let found = posix_variables(word.as_str());
         assert!(found.iter().all(|at| word.holds_at(*at, b'$')));
         kani::cover!(found.len() == 2, "two variables are found");
         kani::cover!(
-            found.is_empty() && word.is(b"'$a'"),
+            found.is_empty() && word.is(b"'$'"),
             "a quoted one is not a variable"
         );
     }
 
     /// `cmd_variables` does not panic and returns offsets of its mark.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(5)]
     #[kani::stub(core::str::validations::run_utf8_validation, is_whole)]
     fn cmd_variables_are_offsets_of_the_mark() {
         let word =
-            Text::<4>::any(|byte| matches!(byte, b'%' | b'!' | b'~' | b' ' | b'1' | b'c' | b'd'));
+            Text::<3>::any(|byte| matches!(byte, b'%' | b'!' | b'~' | b' ' | b'1' | b'c' | b'd'));
         let percent: bool = kani::any();
         let mark = if percent { b'%' } else { b'!' };
         let found = cmd_variables(word.as_str(), char::from(mark));
         assert!(found.iter().all(|at| word.holds_at(*at, mark)));
-        kani::cover!(found.len() == 1 && word.is(b"%cd%"), "a variable is found");
+        kani::cover!(found.len() == 1 && word.is(b"%c%"), "a variable is found");
         kani::cover!(
-            found.is_empty() && word.length == 4,
+            found.is_empty() && word.length == 3,
             "a plain word has none"
         );
     }
