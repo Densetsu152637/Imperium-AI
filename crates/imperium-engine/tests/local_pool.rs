@@ -281,6 +281,13 @@ async fn turn(
     text: &str,
 ) -> Vec<SessionEvent> {
     session.send(text.into()).unwrap();
+    rest_of_turn(events).await
+}
+
+/// The events up to the end of the next turn, whichever agent's it is.
+async fn rest_of_turn(
+    events: &mut tokio::sync::broadcast::Receiver<imperium_protocol::session::AgentEvent>,
+) -> Vec<SessionEvent> {
     let mut seen = Vec::new();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
@@ -900,7 +907,9 @@ async fn a_local_subagents_report_says_when_nothing_could_have_written() {
     let dir = tempfile::tempdir().unwrap();
     let session = start(&pool, &script, dir.path());
     let mut events = session.subscribe();
-    let seen = turn(&session, &mut events, "hand it on").await;
+    // The subagent's turn ends first, then the root's.
+    let mut seen = turn(&session, &mut events, "hand it on").await;
+    seen.extend(rest_of_turn(&mut events).await);
     let awaited = seen
         .iter()
         .find_map(|event| match event {
@@ -909,7 +918,7 @@ async fn a_local_subagents_report_says_when_nothing_could_have_written() {
             } if call_id == "c2" => Some(output),
             _ => None,
         })
-        .expect("the awaited report");
+        .unwrap_or_else(|| panic!("no awaited report: {seen:?}"));
     assert!(
         awaited.contains("[engine: nothing that could write a file ran in this task]"),
         "{awaited}"

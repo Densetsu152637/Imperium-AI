@@ -1545,7 +1545,21 @@ pub(super) fn needs_escalation(report: &TaskReport) -> bool {
             .report
             .lines()
             .next()
-            .is_some_and(|line| line.trim() == "CONFIDENCE: LOW")
+            .is_some_and(|line| line.trim() == LOW_CONFIDENCE)
+}
+
+/// The first line of a report whose subagent is not confident in it.
+const LOW_CONFIDENCE: &str = "CONFIDENCE: LOW";
+
+/// `report` with the engine's fact at its head, after the line [`needs_escalation`] reads there.
+fn with_no_file_changed(report: &str) -> String {
+    match report.split_once('\n') {
+        Some((first, rest)) if first.trim() == LOW_CONFIDENCE => {
+            format!("{first}\n{NO_FILE_CHANGED_IN_TASK}\n\n{rest}")
+        }
+        None if report.trim() == LOW_CONFIDENCE => format!("{report}\n{NO_FILE_CHANGED_IN_TASK}"),
+        _ => format!("{NO_FILE_CHANGED_IN_TASK}\n\n{report}"),
+    }
 }
 
 /// Why a message to subagent `id` (on `model`, `None` when unknown) is refused: one written
@@ -2168,7 +2182,7 @@ pub(super) async fn run_subagent(
     // A local model can report an edit it never made. Another agent reads this report, so it
     // gets the engine's fact beside it (a helper with no tools has nothing to say it about).
     if agent.model.local && !agent.single_call && shared.activity.noted() == noted {
-        outcome.text = format!("{NO_FILE_CHANGED_IN_TASK}\n\n{}", outcome.text);
+        outcome.text = with_no_file_changed(&outcome.text);
     }
     // A finished subagent can no longer read or stop its background commands, so the ones still
     // running are stopped and all its entries leave the session's table.
