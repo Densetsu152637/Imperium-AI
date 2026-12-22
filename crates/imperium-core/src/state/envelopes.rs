@@ -184,7 +184,7 @@ mod tests {
         });
 
         assert_ne!(first.is_ok(), second.is_ok());
-        assert_eq!(first.or(second).unwrap(), (canonical, envelope));
+        assert_eq!(first.or(second).unwrap(), (canonical.clone(), envelope));
         assert!(state.claim_permission_envelope(project_dir, &id).is_err());
     }
 

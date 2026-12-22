@@ -92,6 +92,21 @@ if [ "$code" = true ] && [ "$heavy_run" != true ]; then
   fi
 fi
 
+# A release-node pull request that touches Rust code or the protocol types also needs proof that the
+# lint job compared them (its `protocol` output): a skipped step leaves none.
+if [ "${TRAIN_NODE:-false}" = true ]; then
+  case "$(output protocol)" in
+    false) ;;
+    true)
+      checked="$(jq -r '.lint.outputs.protocol // ""' <<< "$needs")"
+      if [ "$(result lint)" != success ] || [ "$checked" != true ]; then
+        fail "protocol types: lint $(result lint), check output '$checked', expected a passed check"
+      fi
+      ;;
+    *) fail "detect did not say whether a release-node pull request needs the protocol check" ;;
+  esac
+fi
+
 # Lint must pass on a merge-train push or release-node PR when Rust checks apply.
 lint="$(result lint)"
 if { [ "${TRAIN_PUSH:-false}" = true ] || [ "${TRAIN_NODE:-false}" = true ]; } &&
