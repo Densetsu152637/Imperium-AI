@@ -72,7 +72,8 @@ pub struct GgufInfo {
     pub load_problem: Option<String>,
 }
 
-/// The descriptive `general.*` fields of a GGUF header.
+/// The descriptive `general.*` fields of a GGUF header, and what is known of the model's
+/// repository on the Hub.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct About {
     /// `general.basename`, such as `Qwen3-Coder`.
@@ -90,6 +91,9 @@ pub struct About {
     /// Where the model says it comes from, as (key, value): its own and its base models'
     /// repositories, addresses and names ([`names_a_source`]).
     pub sources: Vec<(String, String)>,
+    /// Why the model's repository on the Hub reads as one whose refusals were removed. Not in the
+    /// header: whoever scans the folders adds it from what was recorded at the download.
+    pub hub_mark: Option<String>,
 }
 
 /// Whether a header key says where the model comes from: `general.repo_url`,

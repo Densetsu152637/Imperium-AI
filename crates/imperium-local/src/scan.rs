@@ -36,8 +36,9 @@ pub struct LocalModel {
 
 impl LocalModel {
     /// Why the model reads as one whose refusals were removed
-    /// ([`imperium_config::refusals_removed`]): from its file name, its repository, and what its
-    /// header says of its names, tags and sources.
+    /// ([`imperium_config::refusals_removed`]): from its file name, its repository, what its
+    /// header says of its names, tags and sources, and what its repository's card tags said when
+    /// it was downloaded.
     pub fn refusals_removed(&self) -> Option<String> {
         let about = &self.info.about;
         let named = [
@@ -59,6 +60,7 @@ impl LocalModel {
                         .map(|(key, text)| (key.as_str(), text.as_str())),
                 ),
         )
+        .or_else(|| about.hub_mark.clone())
     }
 }
 

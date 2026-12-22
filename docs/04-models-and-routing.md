@@ -156,6 +156,14 @@ imperium models cancel dl-1
   running have left. When that would leave less than 2 GiB free, `models.download` refuses and
   says how much is needed and free. `models.local` reports the same free space as
   `hardware.download_dir_free_bytes`.
+- **Card tags.** Before a download's first byte, the daemon reads the repository's card tags from
+  the Hub and records what they say in `hub-card-tags.json` in the data folder; every scan puts it
+  back on the repository's models. A model only its tags mark as one whose refusals were removed so
+  keeps the mark in `models.local` and never decides auto-mode permissions
+  ([auto mode](05-tools-and-isolation.md)). Tags that cannot be read count as a mark until another
+  download from the repository reads them; a mark, once read, stays. A reading that cannot be
+  recorded fails the download. Models downloaded before this record existed have no reading:
+  downloading one again reads the tags without fetching the files again.
 - **Removing.** `models.remove` (`model`, `repo?`) deletes a model the daemon downloaded: each
   finished download is recorded in `model-downloads.json` in the data folder, and only those
   records are removed, from `models.download_dir` only. The record's folder must be where the

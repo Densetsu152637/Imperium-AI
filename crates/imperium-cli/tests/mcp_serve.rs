@@ -2176,8 +2176,10 @@ async fn fake_hub() -> String {
              "pipeline_tag": "text-generation", "gguf": {"total": 1_000_000}}
         ]))
     };
+    let info = || async { axum::Json(json!({"tags": ["gguf", "conversational"]})) };
     let app = Router::new()
         .route("/api/models", get(search))
+        .route("/api/models/{owner}/{name}", get(info))
         .route("/api/models/{owner}/{name}/tree/{revision}", get(tree))
         .route("/{owner}/{name}/resolve/{revision}/{*path}", get(resolve));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

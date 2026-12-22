@@ -13,7 +13,7 @@ use imperium_local::runtime::{
     Roots, SOURCE_CUSTOM, SOURCE_DETECTED, llama_cpp_ref, resolve, server_path,
 };
 use imperium_local::runtime_check::home_dir;
-use imperium_local::scan::{Format, Skipped, scan};
+use imperium_local::scan::{Format, Scan, Skipped, scan};
 use imperium_local::supervisor::{CPU_LANE_SLOTS, CpuLane, LoadedStatus, Runtimes, Supervisor};
 use imperium_protocol::methods::{
     GpuInfo, HardwareInfo, LocalModelListResult, LocalModelRow, RuntimeInfo, SkippedModel,
@@ -70,6 +70,17 @@ pub(crate) fn scan_folders(paths: &Paths, settings: &Settings) -> Vec<PathBuf> {
     folders
 }
 
+/// Scans `folders`, with what the Hub's card tags said of the downloaded models put on them.
+fn scan_marked(paths: &Paths, settings: &Settings, folders: &[PathBuf]) -> Scan {
+    let mut found = scan(folders);
+    crate::hub_tags::mark(
+        paths.data_dir(),
+        &settings.models.download_dir(paths.data_dir()),
+        &mut found.models,
+    );
+    found
+}
+
 /// The local models pinned to the CPU lane by `placement = "cpu"` rows of the model table, with
 /// how each is served.
 pub(crate) fn cpu_pins(settings: &Settings) -> HashMap<String, CpuLane> {
@@ -119,7 +130,7 @@ impl LocalRuntime {
         if folders.is_empty() {
             return None;
         }
-        let found = scan(&folders);
+        let found = scan_marked(paths, settings, &folders);
         let hardware = probe(&settings.hardware);
         let llamacpp = &settings.runtime.llamacpp;
         let (pack, server) = server_path(llamacpp, &Roots::of(paths), &hardware);
@@ -281,7 +292,7 @@ impl LocalRuntime {
     /// saves (see `DaemonState::rescan_local_models`), so a save made meanwhile is not undone.
     pub fn rescan(&self, paths: &Paths, settings: &Settings) {
         let folders = scan_folders(paths, settings);
-        let found = scan(&folders);
+        let found = scan_marked(paths, settings, &folders);
         tracing::info!(models = found.models.len(), "local models scanned again");
         self.supervisor.set_models(found.models);
         *self.scanned.lock().unwrap_or_else(PoisonError::into_inner) = (folders, found.skipped);
