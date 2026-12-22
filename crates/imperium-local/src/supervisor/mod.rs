@@ -153,6 +153,9 @@ pub struct Supervisor {
     settings: LlamaCppSettings,
     /// Per-model settings, replaced when the app saves them.
     model_settings: Mutex<BTreeMap<String, LocalModelSettings>>,
+    /// Per model, the `n_ctx` its server refused a request over and the window planned when it
+    /// did; the limit applies only while the planned window is still that one.
+    refused_context: Mutex<BTreeMap<String, (u64, u64)>>,
     /// In order of preference; a model is served by the first available one accepting it.
     backends: Vec<Arc<dyn RuntimeBackend>>,
     launcher: Arc<dyn Launcher>,
