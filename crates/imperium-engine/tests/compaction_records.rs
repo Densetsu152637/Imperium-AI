@@ -68,17 +68,40 @@ struct Setup {
     project: tempfile::TempDir,
     pack: tempfile::TempDir,
     config: tempfile::TempDir,
+    /// The pack's file that holds the rules.
+    rules_file: &'static str,
 }
 
 impl Setup {
+    /// The rules are the pack's entry, of which at most `imports::MAX_FILE_BYTES` are served.
     fn new(sentences: usize) -> Setup {
+        Setup::with_rules_in("AGENTS.md", sentences)
+    }
+
+    /// The rules are a file of the root agent's role, which is served whole however long it is.
+    fn with_role_rules(sentences: usize) -> Setup {
+        Setup::with_rules_in("RULES.md", sentences)
+    }
+
+    fn with_rules_in(rules_file: &'static str, sentences: usize) -> Setup {
         let setup = Setup {
             project: tempfile::tempdir().unwrap(),
             pack: tempfile::tempdir().unwrap(),
             config: tempfile::tempdir().unwrap(),
+            rules_file,
         };
+        let pack = setup.pack.path();
+        if rules_file != "AGENTS.md" {
+            std::fs::write(pack.join("AGENTS.md"), "# Index\n").unwrap();
+            let roles = format!("[roles]\nroot = [\"{rules_file}\"]\n");
+            std::fs::write(pack.join("imperium-workflow.toml"), roles).unwrap();
+        }
         let rules = format!("# Rules\n\n{}\n", RULE.repeat(sentences));
-        std::fs::write(setup.pack.path().join("AGENTS.md"), rules).unwrap();
+        std::fs::write(pack.join(rules_file), rules).unwrap();
+        // Rules that are cut when they are served would make every size below meaningless.
+        let index = ContextIndex::new(vec![Pack::load(pack).unwrap()], setup.project.path());
+        let served = index.load(&setup.rules()).unwrap();
+        assert_eq!(served.matches(RULE.trim()).count(), sentences);
         std::fs::create_dir_all(setup.project.path().join("src")).unwrap();
         for part in 0..40 {
             let path = setup.project.path().join(format!("src/part_{part}.rs"));
@@ -90,7 +113,7 @@ impl Setup {
     /// The reference of the required rules.
     fn rules(&self) -> String {
         let pack = self.pack.path().file_name().unwrap().to_string_lossy();
-        format!("{pack}:AGENTS.md")
+        format!("{pack}:{}", self.rules_file)
     }
 
     fn extensions(&self) -> Extensions {
@@ -544,12 +567,19 @@ pub harness turn(turn: Turn) -> Reply
     })
 }
 
-/// The rules are a third of the harness's window: the first requests hold them, and a shortened
-/// conversation has no room for them. The session's own model has a large window, so that they are
-/// required whole and only the harness's requests are shortened.
+/// Rules of about 16,500 tokens (11 a sentence) in a window whose requests may take 34,000. Beside
+/// the tools and the prompt (about 6,000) the first requests hold them. A shortened request aims
+/// at 20,400, which leaves about 14,400 for references: too few for the rules by some 2,000. They
+/// still fit beside the last exchange when they are loaded again.
+const RATIO_WINDOW: u64 = 40_000;
+const RATIO_RULES: usize = 1_500;
+
+/// The first requests hold the rules, and a shortened conversation has no room for them. The
+/// session's own model has a large window, so that they are required whole and only the harness's
+/// requests are shortened.
 #[tokio::test]
 async fn a_ratio_turn_shortened_without_a_required_rule_is_held_at_once() {
-    let setup = Setup::new(1_200);
+    let setup = Setup::with_role_rules(RATIO_RULES);
     let rules = setup.rules();
     let worker = Arc::new(RatioWorker {
         rules: rules.clone(),
@@ -558,7 +588,7 @@ async fn a_ratio_turn_shortened_without_a_required_rule_is_held_at_once() {
     });
     let config = setup.config(Arc::clone(&worker) as Arc<dyn ChatClient>, 200_000);
     let options = SessionOptions {
-        ratio_harness: Some(loop_harness(40_000)),
+        ratio_harness: Some(loop_harness(RATIO_WINDOW)),
         ..SessionOptions::default()
     };
     let session = spawn(config, options);
@@ -579,7 +609,7 @@ async fn a_ratio_turn_shortened_without_a_required_rule_is_held_at_once() {
 /// requests are shortened without them, it is held as the first turn is.
 #[tokio::test]
 async fn a_ratio_turn_is_held_when_a_rule_an_earlier_compaction_kept_is_left_out() {
-    let setup = Setup::new(1_200);
+    let setup = Setup::with_role_rules(RATIO_RULES);
     let rules = setup.rules();
     let worker = Arc::new(RatioWorker {
         rules: rules.clone(),
@@ -587,7 +617,7 @@ async fn a_ratio_turn_is_held_when_a_rule_an_earlier_compaction_kept_is_left_out
     });
     let config = setup.config(Arc::clone(&worker) as Arc<dyn ChatClient>, 200_000);
     let options = SessionOptions {
-        ratio_harness: Some(loop_harness(40_000)),
+        ratio_harness: Some(loop_harness(RATIO_WINDOW)),
         ..SessionOptions::default()
     };
     let session = spawn(config, options);
