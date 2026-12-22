@@ -6,7 +6,7 @@ import user:consul {
 }
 
 import "./changes.ratio" {
-  CommitCheck, MAX_COMMITS, check_commit, claim_problems, read_changes
+  CommitCheck, MAX_COMMITS, check_commit, read_changes, report_problems, writer_note
 }
 
 import "./gate.ratio" {
@@ -122,7 +122,7 @@ pub fn review_diff(conv: Conversation, changes: Untrusted<Str>, goals: Untrusted
 }
 
 const REPORT_BLOCKED = "A subagent reports that it is blocked. Do not treat its step as done: revise the plan with update_plan, with what unblocks the step."
-const CLAIMS_UNCONFIRMED = "A subagent's result claims commits or paths that do not check out. Verify them before you build on its report."
+const CLAIMS_UNCONFIRMED = "A subagent's result claims commits or paths that do not check out or could not be checked. Verify them before you build on its report."
 
 /// The heading `await_tasks` gives each report.
 const REPORT_HEAD = r"^## \S+ \(.*, (paused|finished|unfinished|failed)\)$"
@@ -145,9 +145,11 @@ pub fn report_sections(answer: Untrusted<Str>) -> [Untrusted<Str>] {
 }
 
 /// Where the reports of an answer go: `blocked` holds the result blocks that say blocked, which go
-/// back to the plan; `to_review` holds every other report, for Consul; `claims` holds the result
-/// blocks of those, whose commits and paths are checked first.
-pub type Sorted = { blocked: [Json], to_review: [Untrusted<Str>], claims: [Json] }
+/// back to the plan; `to_review` holds every other report, for Consul; `claims` holds those of
+/// them with a result block, whose commits and paths are checked first.
+pub type Claim = { block: Json, section: Untrusted<Str> }
+
+pub type Sorted = { blocked: [Json], to_review: [Untrusted<Str>], claims: [Claim] }
 
 fn says_blocked(block: Json) -> Bool {
   if let status = json.get(block, "/status") {
@@ -162,13 +164,14 @@ fn says_blocked(block: Json) -> Bool {
 pub fn sort_reports(answer: Untrusted<Str>) -> Sorted {
   var blocked: [Json] = []
   var to_review: [Untrusted<Str>] = []
-  var claims: [Json] = []
+  var claims: [Claim] = []
   for section in report_sections(answer) {
     if let block = result_block(section) {
       if says_blocked(block) {
         blocked = list.push(blocked, block)
       } else {
-        claims = list.push(claims, block)
+        let claim: Claim = { block: block, section: section }
+        claims = list.push(claims, claim)
         to_review = list.push(to_review, section)
       }
     } else {
@@ -189,11 +192,12 @@ fn strings(block: Json, pointer: Str) -> [Untrusted<Str>] {
   out
 }
 
-/// Checks a result's claims: its commits exist and its paths were touched.
+/// Checks a result's claims: its commits exist and its paths were touched, also by the commits
+/// the engine made of a writer's work.
 @allow(model_guard)
-fn check_claims(block: Json) -> [Untrusted<Str>] {
-  let commits = strings(block, "/commits")
-  let paths = strings(block, "/paths")
+fn check_claims(claim: Claim) -> [Untrusted<Str>] {
+  let commits = strings(claim.block, "/commits")
+  let paths = strings(claim.block, "/paths")
   if list.is_empty(commits) and list.is_empty(paths) {
     return []
   }
@@ -202,7 +206,12 @@ fn check_claims(block: Json) -> [Untrusted<Str>] {
     checked = list.push(checked, check_commit(sha))
   }
   let unchecked = list.len(commits) - list.len(checked)
-  claim_problems(paths, checked, unchecked, read_changes())
+  let note = writer_note(claim.section)
+  var engine: [CommitCheck] = []
+  for sha in list.take(note.commits, MAX_COMMITS) {
+    engine = list.push(engine, check_commit(sha))
+  }
+  report_problems(paths, checked, engine, unchecked, note.writer, read_changes())
 }
 
 /// Reports are reviewed when a subagent reports, which the tool result decides. A report whose
@@ -220,8 +229,8 @@ pub fn review_report(conv: Conversation, report: Untrusted<Str>, briefs: [Untrus
     return
   }
   var problems: [Untrusted<Str>] = []
-  for block in sorted.claims {
-    problems = list.concat(problems, check_claims(block))
+  for claim in sorted.claims {
+    problems = list.concat(problems, check_claims(claim))
   }
   let brief_goals: Untrusted<Str> = if not list.is_empty(briefs) {
     text.join(briefs, "\n")
@@ -235,7 +244,7 @@ pub fn review_report(conv: Conversation, report: Untrusted<Str>, briefs: [Untrus
     eval.metric("emperor_report_claims_unconfirmed", 1.0)
     let listed = text.join(problems, "\n")
     context.notice(conv, CLAIMS_UNCONFIRMED, data: listed)
-    goals = "{brief_goals}\nThe harness checked the report's claims and these failed:\n{listed}"
+    goals = "{brief_goals}\nThe harness checked the report's claims; these failed or could not be confirmed:\n{listed}"
   }
   let reviewed = text.join(sorted.to_review, "\n\n")
   eval.metric("emperor_report_reviews", 1.0)

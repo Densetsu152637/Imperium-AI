@@ -301,6 +301,49 @@ pub fn plain_path(path: Untrusted<Str>) -> Untrusted<Str> {
   re.replace(r"/+$", re.replace(r"^(\./)+", slashed, ""), "")
 }
 
+/// What the engine's own lines say of one report: whether it came from a writer, whose work is in
+/// a worktree the turn's change list does not cover, and the commits the engine made of that work
+/// (`writers.rs` writes them, one per worktree). A paused report counts as a writer's: its work
+/// is not committed yet and nothing says where it is.
+pub type WriterNote = { writer: Bool, commits: [Untrusted<Str>] }
+
+pub fn writer_note(section: Untrusted<Str>) -> WriterNote {
+  var writer = re.is_match(r"^## \S+ \(.*, paused\)", section)
+  var commits: [Untrusted<Str>] = []
+  for line in text.lines(section) {
+    if re.is_match(r"^Branch \S+ (\(.*\)(:| holds )|in .* could not be committed)", line) {
+      writer = true
+      if let c = re.captures(r"\) holds the writer's work as commit ([0-9a-f]{7,40}),", line) {
+        commits = list.push(commits, c.groups[1].unwrap_or(""))
+      }
+    }
+  }
+  let note: WriterNote = { writer: writer, commits: commits }
+  note
+}
+
+/// The failed claims of one report. The engine's commits are not claims: those git finds add
+/// their files, and the rest name no problem. A writer's change list is never whole, so a path
+/// its commits do not cover is unconfirmed rather than untouched.
+pub fn report_problems(paths: [Untrusted<Str>], claimed: [CommitCheck], engine: [CommitCheck], unchecked: Int, writer: Bool, changes: ChangeSet?) -> [Untrusted<Str>] {
+  var checked = claimed
+  for c in engine {
+    if let found = c.found {
+      if found {
+        checked = list.push(checked, c)
+      }
+    }
+  }
+  var seen: ChangeSet? = changes
+  if writer {
+    if let set = changes {
+      let partial: ChangeSet = { files: set.files, complete: false }
+      seen = partial
+    }
+  }
+  claim_problems(paths, checked, unchecked, seen)
+}
+
 /// Whether the claimed path (a file or a folder, relative or absolute) covers the touched file.
 pub fn same_path(claimed: Untrusted<Str>, touched: Untrusted<Str>) -> Bool {
   let c = plain_path(claimed)
@@ -379,4 +422,25 @@ test "what could not be checked is never taken as confirmed" {
   let unknown: CommitCheck = { sha: "abc1234", found: none, files: [] }
   let problems = claim_problems(["src/a.rs"], [unknown], 0, none)
   assert_eq(problems, ["commit abc1234 could not be checked", "path src/a.rs could not be confirmed as touched"])
+}
+
+test "the engine's writer lines give the commits it made" {
+  let done = writer_note("## agent-1 (princeps, finished)\nBranch agent/a-1 (C:/w (x)/a) holds the writer's work as commit 0123abcd, 1 file(s) changed:\nM src/a.rs\nBranch agent/a-1 (C:/w/b) holds the writer's work as commit 4567cdef, 1 file(s) changed:\nM src/b.rs\n\nDone.")
+  assert(done.writer, "a writer's report")
+  assert_eq(done.commits, ["0123abcd", "4567cdef"])
+  let kept = writer_note("## agent-2 (princeps, finished)\nBranch agent/a-2 (C:/w/a): not committed, because a permission rule (git_commit) or plan mode forbids committing.")
+  assert(kept.writer, "uncommitted work is a writer's too")
+  assert(list.is_empty(kept.commits), "no commit")
+  assert(writer_note("## agent-3 (princeps, finished)\nBranch agent/a-3 in C:/w/a could not be committed (x).").writer, "a failed commit")
+  assert(writer_note("## agent-4 (princeps, paused)\nHalfway.").writer, "a paused report")
+  assert(not writer_note("## agent-5 (princeps, finished)\nBranch coverage is fine.").writer, "prose is no writer line")
+}
+
+test "the engine's commit covers a writer's claimed paths" {
+  let empty: ChangeSet = { files: [], complete: true }
+  let made: CommitCheck = { sha: "0123abcd", found: true, files: ["src/a.rs"] }
+  assert(list.is_empty(report_problems(["src/a.rs"], [], [made], 0, true, empty)), "the commit holds the path")
+  let elsewhere: CommitCheck = { sha: "0123abcd", found: false, files: [] }
+  assert_eq(report_problems(["src/a.rs"], [], [elsewhere], 0, true, empty), ["path src/a.rs could not be confirmed as touched"])
+  assert_eq(report_problems(["src/a.rs"], [], [], 0, false, empty), ["path src/a.rs was not touched"])
 }
