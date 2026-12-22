@@ -710,7 +710,8 @@ impl Connection {
     /// `session.create` and `set_permission_mode`: no folder the protected list holds (also
     /// judged by the store as it saves the environment), no mode that runs edits or everything
     /// unasked, no harness, agent profile or plugin folder of its own choosing, and no
-    /// environment whose own permissions allow more.
+    /// environment whose own permissions allow more. The mode, harness, agent and plugins are open
+    /// to a person logged in over SSH from another machine too, and nothing else is.
     fn eval_gate(&self, params: &SessionEvalCreateParams) -> Result<(), ErrorObject> {
         if self.eval_is_the_users() {
             return Ok(());
@@ -736,10 +737,7 @@ impl Connection {
             || options.agent.is_some()
             || !options.plugin_dirs.is_empty()
         {
-            self.user_only_widening(
-                false,
-                "start an evaluation session with its own mode, harness, agent or plugins",
-            )?;
+            self.evaluation_options_gate()?;
         }
         let target = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.environments().get(env),

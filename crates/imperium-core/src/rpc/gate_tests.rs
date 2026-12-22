@@ -703,3 +703,166 @@ async fn a_bare_folder_found_as_a_widening_environment_is_the_users() {
     );
     assert!(daemon.state.sessions().is_empty());
 }
+
+// Evaluation sessions over SSH: their options are open to a person logged in from another machine,
+// and nothing else is. The process table and the SSH client's address are the test's own.
+
+use crate::peer::testing::{COMMAND, FakeMachine, pretend};
+
+const REMOTE: Option<&[&str]> = Some(&["203.0.113.7"]);
+
+/// The `imperium` command on the local socket, as the process [`COMMAND`] of a [`FakeMachine`].
+fn command(daemon: &Daemon) -> Connection {
+    let mut connection = Connection::new(Arc::clone(&daemon.state)).with_peer(Some((COMMAND, 0)));
+    connection.handle_text(&request(
+        1,
+        Handshake::NAME,
+        json!({
+            "client": {"name": imperium_protocol::methods::EVAL_CLIENT, "version": "0"},
+            "protocol": {"major": PROTOCOL_VERSION.major, "minor": PROTOCOL_VERSION.minor}
+        }),
+    ));
+    connection
+}
+
+/// `session.eval_create` in `folder` with each option that widens the run.
+fn widening_evals(folder: &std::path::Path) -> Vec<(&'static str, Value)> {
+    [
+        ("permission_mode", json!("full")),
+        ("permission_mode", json!("accept_edits")),
+        ("harness", json!("quaestor")),
+        ("agent", json!("reviewer")),
+        ("plugin_dirs", json!([folder])),
+    ]
+    .into_iter()
+    .map(|(option, value)| {
+        let mut params = eval_params(&folder.display().to_string(), None);
+        params["options"][option] = value;
+        (option, params)
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_person_over_ssh_from_another_machine_gives_an_evaluation_its_options() {
+    let daemon = daemon();
+    let folder = tempfile::tempdir().unwrap();
+    let _machine = pretend(FakeMachine::over_ssh(REMOTE));
+    for (option, params) in widening_evals(folder.path()) {
+        for method in ["session.eval_create", "session.prompt_preview"] {
+            // A mode is judged by the gate alone; the rest is looked up after it.
+            if method == "session.prompt_preview" && option == "permission_mode" {
+                continue;
+            }
+            let admitted = call(&mut command(&daemon), method, params.clone()).await;
+            assert_admitted(&admitted, &format!("{method} with {option}"));
+        }
+    }
+    let full = eval_params(&folder.path().display().to_string(), Some("full"));
+    let created = call(&mut command(&daemon), "session.eval_create", full).await;
+    assert!(created.is_ok(), "{created:?}");
+
+    // A protected folder stays closed to it.
+    let protected = eval_params(&protected_folder(&daemon), Some("full"));
+    let refused = call(&mut command(&daemon), "session.eval_create", protected).await;
+    assert_refused(&refused, "a protected folder over SSH");
+}
+
+#[tokio::test]
+async fn an_evaluations_options_are_refused_to_every_other_ssh_session() {
+    let daemon = daemon();
+    let folder = tempfile::tempdir().unwrap();
+    for (what, machine) in [
+        ("loopback", FakeMachine::over_ssh(Some(&["127.0.0.1"]))),
+        ("IPv6 loopback", FakeMachine::over_ssh(Some(&["::1"]))),
+        ("own address", FakeMachine::over_ssh(Some(&["192.0.2.1"]))),
+        ("unknown client", FakeMachine::over_ssh(None)),
+        ("marked", FakeMachine::over_ssh(REMOTE).marked()),
+        ("forwarded", FakeMachine::over_ssh(REMOTE).forwarded()),
+        // The app's Terminal pane: its shell carries the mark.
+        ("terminal pane", FakeMachine::at_the_terminal().marked()),
+    ] {
+        let _machine = pretend(machine);
+        for (option, params) in widening_evals(folder.path()) {
+            let refused = call(&mut command(&daemon), "session.eval_create", params).await;
+            assert_refused(&refused, &format!("{option}, {what}"));
+            let message = refused.unwrap_err().message;
+            assert!(
+                message.contains("from your own terminal on this machine, or in an SSH session"),
+                "it says what to do instead: {message}"
+            );
+        }
+        let plain = eval_params(&folder.path().display().to_string(), None);
+        let admitted = call(&mut command(&daemon), "session.eval_create", plain).await;
+        assert_admitted(&admitted, &format!("no option, {what}"));
+    }
+}
+
+/// The other calls that are the user's keep refusing a login that may give an evaluation its
+/// options, and still take the same command from this machine's terminal.
+#[tokio::test]
+async fn nothing_but_an_evaluation_is_opened_to_a_person_over_ssh() {
+    let daemon = daemon();
+    let (project, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let session = new_session(&mut user(&daemon), project.path()).await;
+    let calls = [
+        (
+            SessionCreate::NAME,
+            json!({"project_dir": second.path(), "mode": "chat"}),
+        ),
+        (
+            SessionCreate::NAME,
+            json!({"project_dir": second.path(), "harness": "quaestor"}),
+        ),
+        (
+            SessionControl::NAME,
+            json!({"session_id": session, "action": "set_mode", "mode": "chat"}),
+        ),
+        (
+            SessionControl::NAME,
+            json!({"session_id": session, "action": "set_permission_mode",
+                   "permission_mode": "full"}),
+        ),
+        (
+            ConfigSet::NAME,
+            json!({"key": "limits.mode", "value": "off"}),
+        ),
+        (
+            "permissions.add_rule",
+            json!({"rule": {"tool": "bash", "pattern": "*", "action": "allow"}}),
+        ),
+        (
+            SessionRespond::NAME,
+            json!({"session_id": session, "request_id": 1, "decision": "allow"}),
+        ),
+        (PhoneDevices::NAME, json!({})),
+    ];
+    for (method, params) in &calls {
+        let what = format!("{method} {params}");
+        {
+            let _machine = pretend(FakeMachine::over_ssh(REMOTE));
+            let refused = call(&mut command(&daemon), method, params.clone()).await;
+            assert_refused(&refused, &what);
+        }
+        let _machine = pretend(FakeMachine::at_the_terminal());
+        let admitted = call(&mut command(&daemon), method, params.clone()).await;
+        assert_admitted(&admitted, &what);
+    }
+}
+
+/// On a server the gate of an evaluation's options stays open to every token holder and the
+/// user-only calls stay closed to all, wherever the SSH session comes from.
+#[tokio::test]
+async fn a_server_judges_no_ssh_session() {
+    let daemon = daemon_with(|settings| settings.daemon.server = true);
+    let folder = tempfile::tempdir().unwrap();
+    for clients in [REMOTE, Some(&["127.0.0.1"][..]), None] {
+        let _machine = pretend(FakeMachine::over_ssh(clients));
+        for (option, params) in widening_evals(folder.path()) {
+            let admitted = call(&mut command(&daemon), "session.eval_create", params).await;
+            assert_admitted(&admitted, &format!("{option} on a server, {clients:?}"));
+        }
+        let refused = call(&mut command(&daemon), PhoneDevices::NAME, json!({})).await;
+        assert_refused(&refused, "a user-only call on a server");
+    }
+}
