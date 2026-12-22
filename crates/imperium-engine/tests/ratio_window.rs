@@ -49,6 +49,12 @@ struct Endpoint {
     sent: Mutex<Vec<String>>,
     /// Whether a summary fails.
     mute: bool,
+    /// Whether the engine serves it as a local model.
+    local: bool,
+    /// Cancelled while a summary is written, as a stop or a plain No during it does.
+    stopped: Option<CancelToken>,
+    /// The reply cap of every summary asked for.
+    caps: Mutex<Vec<Option<u32>>>,
 }
 
 impl Endpoint {
@@ -89,6 +95,7 @@ impl ChatClient for Endpoint {
             .collect::<Vec<_>>()
             .join("\n----\n");
         lock(&self.sent).push(text.clone());
+        let max_tokens = request.max_tokens;
         Box::pin(async move {
             let tokens = prompt_tokens(&text);
             if tokens > WINDOW {
@@ -99,6 +106,12 @@ impl ChatClient for Endpoint {
                 });
             }
             let summary = text.contains(SUMMARY_PROMPT);
+            if summary {
+                lock(&self.caps).push(max_tokens);
+                if let Some(stopped) = &self.stopped {
+                    stopped.cancel();
+                }
+            }
             let reply = match (summary, self.mute) {
                 (true, true) => "",
                 (true, false) => SUMMARY,
@@ -135,7 +148,7 @@ fn entry(client: &Arc<Endpoint>) -> ModelEntry {
         },
         model: "m".to_owned(),
         pricing: None,
-        local: false,
+        local: client.local,
         context_window: None,
         kind: "scripted".into(),
         reasoning: None,
@@ -276,6 +289,10 @@ impl Fixture {
     }
 
     fn chat(&self, conv: i64) -> Result<ModelResponse, HostError> {
+        self.chat_until(conv, CancelToken::new())
+    }
+
+    fn chat_until(&self, conv: i64, cancel: CancelToken) -> Result<ModelResponse, HostError> {
         let request = RatioChat {
             builtin: Arc::from("model.chat"),
             model: None,
@@ -292,7 +309,7 @@ impl Fixture {
         };
         ratio::block_on(Arc::clone(&self.host).chat(
             frame(),
-            effect(),
+            EffectCtx { cancel, ..effect() },
             ConvId(conv as u64),
             request,
         ))
@@ -400,6 +417,53 @@ fn the_stored_conversation_marks_and_rollbacks_do_not_see_the_summary() {
     assert!(last.contains("RESULT-0 ") && last.contains("RESULT-20 "));
     assert!(!last.contains(SUMMARY), "{last}");
     assert_eq!(fixture.client.summaries(), summaries);
+}
+
+/// A turn the user ended while a summary was written sends nothing after it.
+#[test]
+fn nothing_is_sent_once_the_call_was_cancelled() {
+    let stopped = CancelToken::new();
+    let fixture = Fixture::with(
+        Endpoint {
+            stopped: Some(stopped.clone()),
+            ..Endpoint::default()
+        },
+        |_| {},
+    );
+    let conv = fixture.start_main(TASK);
+    let mut calls = 0;
+    while !stopped.is_cancelled() {
+        fixture.read_file(conv, calls, Labels::NONE);
+        calls += 1;
+        assert!(calls < 40, "no summary was asked for");
+        let answer = fixture.chat_until(conv, stopped.clone());
+        assert_eq!(answer.is_err(), stopped.is_cancelled());
+    }
+    let sent = lock(&fixture.client.sent).len();
+    assert_eq!(fixture.client.summaries(), 1);
+    assert_eq!(fixture.client.requests(false).len(), calls - 1);
+    assert!(fixture.chat_until(conv, stopped).is_err());
+    assert_eq!(lock(&fixture.client.sent).len(), sent);
+}
+
+/// A local model writes the summary under the cap a compaction between turns has.
+#[test]
+fn a_local_models_summary_is_capped() {
+    let fixture = Fixture::with(
+        Endpoint {
+            local: true,
+            ..Endpoint::default()
+        },
+        |_| {},
+    );
+    let conv = fixture.start_main(TASK);
+    fixture.work(conv, 0..16);
+    let caps = lock(&fixture.client.caps).clone();
+    assert!(!caps.is_empty());
+    assert!(
+        caps.iter().all(|cap| cap.is_some_and(|cap| cap <= 4_096)),
+        "{caps:?}"
+    );
 }
 
 /// A copy of a fitted conversation starts from the same summary.
