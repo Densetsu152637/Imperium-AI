@@ -1884,7 +1884,7 @@ async fn a_capped_turn_asks_for_everything_but_a_read() {
                     .session
                     .respond(
                         request_id,
-                        imperium_protocol::session::PermissionDecision::Deny,
+                        imperium_protocol::session::PermissionDecision::deny_with("no"),
                     )
                     .unwrap();
             }

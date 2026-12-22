@@ -25,6 +25,7 @@ impl Paths {
     /// Uses `IMPERIUM_HOME` when set and non-empty, otherwise the platform's conventional
     /// per-user directories.
     pub fn from_env() -> Result<Self, PathsError> {
+        crate::build_profile::keep_mark();
         match std::env::var_os("IMPERIUM_HOME") {
             Some(home) if !home.is_empty() => Ok(Self::under(Path::new(&home))),
             _ => Self::platform(),

@@ -313,9 +313,9 @@ async fn run_answering(
             .expect("an event within 30 s")
             .unwrap();
         if let (SessionEvent::PermissionRequested { request_id, .. }, Some(answer)) =
-            (&event.event, answer)
+            (&event.event, &answer)
         {
-            session.respond(*request_id, answer).unwrap();
+            session.respond(*request_id, answer.clone()).unwrap();
         }
         if let SessionEvent::TurnFailed { message } = &event.event {
             panic!("{message}");

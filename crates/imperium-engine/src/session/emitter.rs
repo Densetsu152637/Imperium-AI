@@ -195,7 +195,7 @@ pub(crate) struct PermissionBroker {
 pub(super) const WITHDRAWN_KEPT: usize = 64;
 
 /// How a permission request ended, as the engine sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reply {
     /// A client answered it.
     Decided(PermissionDecision),
@@ -258,6 +258,11 @@ impl PermissionBroker {
             withdrawn.pop_front();
         }
         true
+    }
+
+    /// Whether the request still waits for an answer.
+    pub(crate) fn is_pending(&self, id: u64) -> bool {
+        lock(&self.pending).contains_key(&id)
     }
 
     /// Whether the request was taken back unanswered (among the latest [`WITHDRAWN_KEPT`]).

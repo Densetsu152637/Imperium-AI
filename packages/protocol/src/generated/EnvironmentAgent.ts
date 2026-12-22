@@ -29,4 +29,9 @@ initiative: Initiative,
  * What the agent may use beyond the environment's own permissions; also binds the
  * sessions and subagents it starts.
  */
-permissions: AgentPermissions, };
+permissions: AgentPermissions, 
+/**
+ * Why the agent is not running, when its last start failed; filled in by
+ * `environments.list` and `environments.agent_list`, never stored.
+ */
+start_error?: string, };

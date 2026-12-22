@@ -230,6 +230,10 @@ impl Supervisor {
     /// stale; the residency controller restarts them once nothing is using them (see
     /// `unload_stale_now`). This never waits.
     pub fn set_model_settings(&self, settings: BTreeMap<String, LocalModelSettings>) {
+        {
+            let previous = lock(&self.model_settings);
+            lock(&self.load_failures).retain(|id, _| previous.get(id) == settings.get(id));
+        }
         *lock(&self.model_settings) = settings;
         lock(&self.draft_failed).clear();
         self.mark_stale();

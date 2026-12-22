@@ -164,6 +164,15 @@ async fn rpc_later(
     }
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 /// What a turn did: each tool's (name, ok, output), and the permission requests it made,
 /// answered with `answer`.
 #[derive(Debug, Default)]
@@ -205,7 +214,7 @@ async fn run_prompt(
                     ..
                 } => {
                     turn.asked.push((tool, summary));
-                    session.respond(request_id, answer).unwrap();
+                    session.respond(request_id, going_on(&answer)).unwrap();
                 }
                 SessionEvent::TurnCompleted { .. } => break,
                 SessionEvent::TurnFailed { message } => panic!("{message}"),
@@ -564,7 +573,7 @@ async fn an_installed_plugin_with_a_server_stays_off_until_the_user_turns_it_on(
     .await;
     let state = daemon(home.path(), &url, "");
     let mut connection = connect(&state);
-    let deny = PermissionDecision::Deny;
+    let deny = || PermissionDecision::Deny;
 
     // The install asks (and is allowed here), and leaves the plugin off.
     let (_, turn) = run_prompt(
@@ -592,7 +601,7 @@ async fn an_installed_plugin_with_a_server_stays_off_until_the_user_turns_it_on(
     assert!(words["installed_from"]["session_id"].is_string());
 
     // A later session cannot start its server.
-    let (_, turn) = run_prompt(&state, project.path(), deny, "activate words").await;
+    let (_, turn) = run_prompt(&state, project.path(), deny(), "activate words").await;
     let (tool, ok, output) = &turn.tools[0];
     assert_eq!(tool, "activate_plugin");
     assert!(!*ok, "{output}");
@@ -609,7 +618,7 @@ async fn an_installed_plugin_with_a_server_stays_off_until_the_user_turns_it_on(
     .unwrap();
     assert_eq!(saved["restart"], true);
     let state = reopen(home.path());
-    let (_, turn) = run_prompt(&state, project.path(), deny, "activate words").await;
+    let (_, turn) = run_prompt(&state, project.path(), deny(), "activate words").await;
     let (tool, ok, output) = &turn.tools[0];
     assert_eq!(tool, "activate_plugin");
     assert!(!*ok, "{output}");
@@ -622,7 +631,7 @@ async fn an_installed_plugin_with_a_server_stays_off_until_the_user_turns_it_on(
     // The migration has run (the install ran it) and does not carry over an approval for what an
     // agent installed since: nothing approves it until the desktop app does.
     state.migrate_plugins();
-    let (_, turn) = run_prompt(&state, project.path(), deny, "activate words").await;
+    let (_, turn) = run_prompt(&state, project.path(), deny(), "activate words").await;
     let (tool, ok, output) = &turn.tools[0];
     assert_eq!(tool, "activate_plugin");
     assert!(!*ok, "{output}");
@@ -801,9 +810,9 @@ async fn run_in_mode(
                     summary,
                     ..
                 } => {
-                    let answer = answers[turn.asked.len().min(answers.len() - 1)];
+                    let answer = &answers[turn.asked.len().min(answers.len() - 1)];
                     turn.asked.push((tool, summary));
-                    session.respond(request_id, answer).unwrap();
+                    session.respond(request_id, going_on(answer)).unwrap();
                 }
                 SessionEvent::TurnCompleted { .. } => break,
                 SessionEvent::TurnFailed { message } => panic!("{message}"),
@@ -1048,7 +1057,7 @@ async fn requests_only_the_user_may_answer_are_marked_by_the_daemon() {
                 } => {
                     marked.push((tool, user_only));
                     session
-                        .respond(request_id, PermissionDecision::Deny)
+                        .respond(request_id, PermissionDecision::deny_with("no"))
                         .unwrap();
                 }
                 SessionEvent::TurnCompleted { .. } => break,

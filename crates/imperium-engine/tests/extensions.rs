@@ -321,7 +321,7 @@ async fn lifecycle_events_reach_http_hooks_with_their_payloads() {
         match event {
             SessionEvent::PermissionRequested { request_id, .. } => {
                 session
-                    .respond(request_id, PermissionDecision::Deny)
+                    .respond(request_id, PermissionDecision::deny_with("no"))
                     .unwrap();
             }
             SessionEvent::TurnCompleted { .. } => break,
@@ -505,7 +505,7 @@ async fn hooked_turn(event: &str, answer: Value) -> Rewrite {
             } => {
                 seen.asked.push(summary);
                 session
-                    .respond(request_id, PermissionDecision::Deny)
+                    .respond(request_id, PermissionDecision::deny_with("no"))
                     .unwrap();
             }
             SessionEvent::ToolStarted { summary, .. } => seen.started.push(summary),

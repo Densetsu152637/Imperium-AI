@@ -139,6 +139,20 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: bash scripts/ci/check-linux-packages.sh
+      # `imperium` resolves in a new shell after an install and is gone after an uninstall. x64 only:
+      # the packages differ by target alone. The Linux test installs in a throwaway container; the
+      # Windows one installs on the runner and restores the user PATH.
+      - name: Test that the Linux packages put imperium on the PATH
+        if: matrix.id == 'linux-x64'
+        shell: bash
+        run: |
+          for package in dist/*.deb dist/*.rpm; do
+            if [ -e "$package" ]; then bash scripts/ci/test-installer-path.sh "$package"; fi
+          done
+      - name: Test that the Windows installer puts imperium on the PATH
+        if: matrix.id == 'windows-x64'
+        shell: pwsh
+        run: ./scripts/ci/test-installer-path.ps1 -Installer (Get-Item dist/*-setup.exe).FullName
       - name: Package CLI
         shell: bash
         env:

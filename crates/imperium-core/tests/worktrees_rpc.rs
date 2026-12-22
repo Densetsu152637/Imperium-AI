@@ -929,3 +929,78 @@ worktree_dir = {:?}
     let (_, after, _) = world.on_worktree().await;
     assert!(under_trees(&after), "{}", after.display());
 }
+
+/// How many sessions and environments the daemon has, and how many worktrees the repository.
+async fn counts(world: &mut World) -> (usize, usize, usize) {
+    let sessions = world.rows("session.list", json!({})).await.unwrap();
+    let environments = world.rows("environments.list", json!({})).await.unwrap();
+    (
+        sessions["sessions"].as_array().unwrap().len(),
+        environments["environments"].as_array().unwrap().len(),
+        git(world.repo.path(), &["worktree", "list"])
+            .lines()
+            .count(),
+    )
+}
+
+#[tokio::test]
+async fn a_strict_worktree_request_with_worktrees_off_creates_nothing() {
+    let mut world = world("[worktrees]\nmode = \"off\"\n").await;
+    let before = counts(&mut world).await;
+
+    let fresh = tempfile::tempdir().unwrap();
+    for target in [
+        json!({"environment_id": world.env}),
+        json!({"project_dir": fresh.path()}),
+    ] {
+        let mut params = target;
+        params["worktree"] = json!(true);
+        params["worktree_strict"] = json!(true);
+        let error = world.rows("session.create", params).await.unwrap_err();
+        assert!(error.contains("worktrees.mode is off"), "{error}");
+    }
+    assert_eq!(counts(&mut world).await, before);
+
+    // A client that does not send the flag still gets a session on the shared folders.
+    let created = world
+        .rows(
+            "session.create",
+            json!({"environment_id": world.env, "worktree": true}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        created["warnings"]
+            .to_string()
+            .contains("worktrees.mode is off"),
+        "{created}"
+    );
+    assert_eq!(counts(&mut world).await.0, before.0 + 1);
+}
+
+#[tokio::test]
+async fn a_strict_worktree_request_outside_git_creates_nothing() {
+    let mut world = world("").await;
+    let plain = tempfile::tempdir().unwrap();
+    let before = counts(&mut world).await;
+
+    let error = world
+        .rows(
+            "session.create",
+            json!({"project_dir": plain.path(), "worktree": true, "worktree_strict": true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("not in a git repository"), "{error}");
+    assert_eq!(counts(&mut world).await, before);
+
+    // Where a worktree can be made, the flag changes nothing.
+    let created = world
+        .rows(
+            "session.create",
+            json!({"environment_id": world.env, "worktree": true, "worktree_strict": true}),
+        )
+        .await
+        .unwrap();
+    assert!(created["worktrees"][0]["path"].is_string(), "{created}");
+}

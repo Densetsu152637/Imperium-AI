@@ -125,6 +125,13 @@ test("the approval card offers Allow and Deny, the always choices one step away,
     assert.ok(answered.includes(words));
     assert.ok(!answered.includes("> Allow</button>"));
   }
+  // A comment on the denial is offered only where it is taken.
+  assert.ok(!open.includes("Deny with a comment"));
+  const commented = render(ui.ApprovalCard, { summary: "Run a command", onAllow: noop, onDeny: noop, onDenyWithComment: noop });
+  assert.match(commented, /aria-expanded="false"[^>]*>.*Deny with a comment…<\/button>/);
+  // One that is over with no decision to name says how in the view's own words.
+  const closed = render(ui.ApprovalCard, { summary: "Run a command", answered: "closed", decisionText: "Withdrawn: the turn was stopped" });
+  assert.match(closed, /<p class="approval-card-decision closed">Withdrawn: the turn was stopped<\/p>/);
   // An ApprovalInfo in a list keeps the list's semantics: the item holds the group.
   assert.match(render(ui.ApprovalCard, { approval: { id: 1, kind: "push", summary: "Push" }, onRespond: noop }), /^<li class="approval-card-item"><div role="group"/);
 });

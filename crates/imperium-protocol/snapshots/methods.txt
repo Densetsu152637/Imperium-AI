@@ -44,6 +44,7 @@ method files.locate
 method files.read
 method files.roots
 method files.stat
+method files.write
 method harnesses.check
 method harnesses.list
 method harnesses.source
@@ -128,8 +129,12 @@ method runtime.set_server
 method runtime.status
 method runtime.update
 method runtime.update_external
+method schedules.create
+method schedules.delete
+method schedules.enable
 method schedules.list
 method schedules.run
+method schedules.update
 method session.agent_ask
 method session.agent_cancel
 method session.agent_knowledge
@@ -155,6 +160,7 @@ method session.files
 method session.init
 method session.list
 method session.merge
+method session.move
 method session.prepare_envelope
 method session.prompt_preview
 method session.queue
@@ -196,6 +202,7 @@ method worktrees.merge
 method worktrees.remove
 method worktrees.sync
 notification approval.requested
+notification approval.withdrawn
 notification autofix.event
 notification budgets.alert
 notification budgets.changed

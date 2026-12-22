@@ -177,6 +177,10 @@ pub type AcquireFuture<'a> = Pin<Box<dyn Future<Output = Result<LocalLease, Stri
 pub type LoadedFuture<'a> =
     Pin<Box<dyn Future<Output = Result<LocalLease, AcquireError>> + Send + 'a>>;
 
+/// Words in a load error that say the model is flagged unusable, so a session shows the error as
+/// its status detail.
+pub const UNUSABLE_MODEL_MARKER: &str = "is flagged unusable";
+
 /// Why [`LocalModels::acquire_loaded`] gave no slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcquireError {

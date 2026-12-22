@@ -712,6 +712,16 @@ impl Session {
             .map_err(|_| SessionClosed)
     }
 
+    /// Whether the permission request still waits for an answer. Its events stay in the history
+    /// after it was answered or taken back, and through a move or a restart, so the history alone
+    /// does not say.
+    pub fn request_pending(&self, request_id: u64) -> bool {
+        self.shared
+            .0
+            .get()
+            .is_some_and(|shared| shared.broker.is_pending(request_id))
+    }
+
     /// Whether the daemon took the permission request back unanswered (`permission_withdrawn`):
     /// an answer to it is refused as expired.
     pub fn request_expired(&self, request_id: u64) -> bool {

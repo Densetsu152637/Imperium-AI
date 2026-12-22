@@ -18,49 +18,43 @@ if [ -z "${IMPERIUM_LIMITED:-}" ]; then
   fi
 fi
 
-# The tests of imperium-protocol only write the bindings, schemas and method names (they compare
-# nothing), so the comparison is this: what a test run wrote against what is checked in.
-verify_exports() {
-  # cargo test regenerates the protocol's TypeScript bindings; they must match what is checked in.
-  generated=packages/protocol/src/generated
-  untracked="$(git ls-files --others --exclude-standard -- "$generated")"
-  if ! git diff --quiet -- "$generated" || [ -n "$untracked" ]; then
-    echo "Generated protocol types are out of date. Run cargo test and commit $generated:" >&2
-    git status --short -- "$generated" >&2
-    git --no-pager diff -- "$generated" >&2
-    for file in $untracked; do
-      echo "--- new file: $file" >&2
-      cat "$file" >&2
-    done
-    exit 1
+# Fails when what a test run wrote under the given paths differs from what is checked in, and prints
+# the difference in full, new files included, so it can be committed from a CI log.
+exports_match() {
+  local message="$1" file untracked
+  shift
+  untracked="$(git ls-files --others --exclude-standard -- "$@")"
+  if git diff --quiet -- "$@" && [ -z "$untracked" ]; then
+    return 0
   fi
+  echo "$message" >&2
+  git status --short -- "$@" >&2
+  git --no-pager diff -- "$@" >&2
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    echo "--- new file: $file" >&2
+    cat "$file" >&2
+  done <<<"$untracked"
+  return 1
+}
 
+# The tests of imperium-protocol only write the bindings, schemas and method names (they compare
+# nothing), so the comparison is this: what a test run wrote against what is checked in. Every group
+# is compared before the script fails, so one run shows all that is out of date.
+verify_exports() {
+  local stale=0
+  # cargo test regenerates the protocol's TypeScript bindings; they must match what is checked in.
+  exports_match "Generated protocol types are out of date. Run cargo test and commit what it writes:" \
+    packages/protocol/src/generated || stale=1
   # The same for the tool schemas the protocol crate exports; the prompts next to them are
   # hand-written files, so this also catches stray or modified files there.
-  contract=crates/imperium-protocol/schemas
-  untracked="$(git ls-files --others --exclude-standard -- "$contract")"
-  if ! git diff --quiet -- "$contract" || [ -n "$untracked" ]; then
-    echo "Exported tool schemas are out of date. Run cargo test and commit $contract:" >&2
-    git status --short -- "$contract" >&2
-    exit 1
-  fi
-
+  exports_match "Exported tool schemas are out of date. Run cargo test and commit what it writes:" \
+    crates/imperium-protocol/schemas || stale=1
   # Snapshots written by tests: the protocol's method names and the command-line help (the
   # latter only where the test runs, on Linux). A change to either shows up here, in review.
-  snapshots="crates/imperium-protocol/snapshots crates/imperium-cli/snapshots"
-  # shellcheck disable=SC2086
-  untracked="$(git ls-files --others --exclude-standard -- $snapshots)"
-  # shellcheck disable=SC2086
-  if ! git diff --quiet -- $snapshots || [ -n "$untracked" ]; then
-    echo "Snapshots are out of date. Run cargo test and commit what it writes:" >&2
-    # shellcheck disable=SC2086
-    git status --short -- $snapshots >&2
-    # shellcheck disable=SC2086
-    git --no-pager diff -- $snapshots >&2
-    for file in $untracked; do
-      echo "--- new file: $file" >&2
-      cat "$file" >&2
-    done
+  exports_match "Snapshots are out of date. Run cargo test and commit what it writes:" \
+    crates/imperium-protocol/snapshots crates/imperium-cli/snapshots || stale=1
+  if [ "$stale" != 0 ]; then
     exit 1
   fi
 }

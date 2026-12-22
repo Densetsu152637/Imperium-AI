@@ -88,6 +88,8 @@ pub enum ArchiveError {
     NotFound(String),
     #[error("session {0} is a persistent or project agent, which runs while the daemon does")]
     Persistent(String),
+    #[error("session {0} is being moved to another project; try again in a moment")]
+    Moving(String),
     #[error("could not record the archive: {0}")]
     Record(#[from] std::io::Error),
     #[error(transparent)]
@@ -322,6 +324,9 @@ impl DaemonState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(summary) = self.archived_map().get(id) {
             return Ok((summary.clone(), None));
+        }
+        if self.is_moving(id) {
+            return Err(ArchiveError::Moving(id.to_string()));
         }
         let session = self
             .session(id)

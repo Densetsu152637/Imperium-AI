@@ -166,6 +166,10 @@ pub struct Settings {
     /// set it.
     #[serde(default)]
     pub terminal: TerminalSettings,
+    /// `[files]`: the desktop app's file editor. Read from the user's own layers only, like
+    /// `[terminal]`.
+    #[serde(default)]
+    pub files: FilesSettings,
     /// `[limits]`: caps on every process Imperium starts. Only the user's own layers raise a
     /// cap; an environment's file and `IMPERIUM_LIMITS__*` variables can only lower one (see
     /// docs/05-tools-and-isolation.md#resource-caps-implemented-in-part).
@@ -210,6 +214,22 @@ impl Default for TerminalSettings {
         Self {
             enabled: true,
             shell: Vec::new(),
+        }
+    }
+}
+
+/// What the daemon does for the desktop app's file editor.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FilesSettings {
+    /// Off refuses every save (`files.write`), and files are read as not writable.
+    pub write_enabled: bool,
+}
+
+impl Default for FilesSettings {
+    fn default() -> Self {
+        Self {
+            write_enabled: true,
         }
     }
 }

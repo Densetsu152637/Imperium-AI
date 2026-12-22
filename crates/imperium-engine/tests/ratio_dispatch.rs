@@ -491,6 +491,15 @@ fn canonical(dir: &Path) -> PathBuf {
     PathBuf::from(imperium_tools::plain_path(&dir.canonicalize().unwrap()))
 }
 
+/// `answer` with a comment on a No: a bare one ends the root agent's turn, and these tests look at
+/// what the agent does next.
+fn going_on(answer: &PermissionDecision) -> PermissionDecision {
+    match answer {
+        PermissionDecision::Deny => PermissionDecision::deny_with("no"),
+        given => given.clone(),
+    }
+}
+
 async fn run(case: &Case, runner: Runner) -> Seen {
     let harness = runner != Runner::Native;
     let dir = tempfile::tempdir().unwrap();
@@ -652,10 +661,10 @@ async fn run(case: &Case, runner: Runner) -> Seen {
     let mut events = session.subscribe();
     let mut seen = Seen::default();
     if let Some(path) = case.bridged {
-        seen.bridged = Some(bridged(&session, &mut events, path, case.answer).await);
+        seen.bridged = Some(bridged(&session, &mut events, path, case.answer.clone()).await);
     }
     session.send("go".into()).unwrap();
-    let answer = (!case.unanswered).then_some(case.answer);
+    let answer = (!case.unanswered).then(|| going_on(&case.answer));
     turn_ends(&session, &mut events, answer, &mut seen).await;
     seen.reply = lock(&watch.0).last().map(|t| match &t.reply {
         Ok(reply) => reply.text.clone(),
@@ -692,7 +701,7 @@ async fn bridged(
                 ..
             } => {
                 questions.push(summary);
-                session.respond(request_id, answer).unwrap();
+                session.respond(request_id, answer.clone()).unwrap();
             }
             SessionEvent::ToolFinished { .. } => break,
             _ => {}
@@ -727,8 +736,8 @@ async fn turn_ends(
             } => {
                 seen.asked.push(user_only.unwrap_or(false));
                 seen.questions.push(summary);
-                if let Some(answer) = answer {
-                    session.respond(request_id, answer).unwrap();
+                if let Some(answer) = &answer {
+                    session.respond(request_id, answer.clone()).unwrap();
                 }
             }
             SessionEvent::PermissionWithdrawn { .. } => seen.withdrawn += 1,
@@ -898,7 +907,7 @@ async fn ask_mode_asks_before_an_edit_from_either() {
             let mut c = case("ask mode", "write_file", write("a.txt"), expect);
             c.mode = PermissionMode::Ask;
             c.rules = vec![rule("write_file", "", RuleAction::Allow)];
-            c.answer = answer;
+            c.answer = answer.clone();
             c
         };
         let native = run(&asks(), Runner::Native).await;
@@ -947,7 +956,7 @@ async fn an_install_is_the_users_call_for_either() {
             c.installs = true;
             c.mode = PermissionMode::Full;
             c.rules = vec![rule(INSTALL, "", RuleAction::Allow)];
-            c.answer = answer;
+            c.answer = answer.clone();
             c
         };
         for runner in [Runner::Native, Runner::CallTool, Runner::Loop] {

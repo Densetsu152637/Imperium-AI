@@ -546,8 +546,7 @@ impl Agent {
     }
 
     /// Whether asking about `approve_tool` on `target` would be answered without the user: a
-    /// tool the session pre-approved, or one the user allowed for the rest of the session (for
-    /// `run_command`, that exact command line).
+    /// tool the session pre-approved, or one the user allowed for the rest of the session.
     fn needs_no_question(
         &self,
         approve_tool: &str,

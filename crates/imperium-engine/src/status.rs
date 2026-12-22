@@ -30,6 +30,8 @@ struct Tracker {
     hold: Option<SessionHold>,
     /// A message waits for the session to be given a model.
     needs_model: bool,
+    /// The error of the last failed turn when it says the session's model is unusable.
+    unusable: Option<String>,
     /// Messages wait in the root's queue.
     queued: bool,
     /// A resume set a failed session working for its queued message, whose turn has not begun.
@@ -56,6 +58,7 @@ impl Tracker {
         let base = self.base.unwrap_or(SessionStatus::Idle);
         match (&base, &self.overlay) {
             (SessionStatus::Idle, Some((status, detail))) => (*status, Some(detail.clone())),
+            (SessionStatus::NeedsAttention, _) => (base, self.unusable.clone()),
             _ => (base, None),
         }
     }
@@ -155,6 +158,7 @@ impl Controls {
         match &event.event {
             SessionEvent::TurnStarted { .. } if root => {
                 tracker.base = Some(SessionStatus::Working);
+                tracker.unusable = None;
                 tracker.awaiting_turn = false;
             }
             SessionEvent::MessageQueued { .. } if root => tracker.queued = true,
@@ -165,9 +169,13 @@ impl Controls {
                 tracker.base = Some(SessionStatus::Idle);
                 tracker.awaiting_turn = false;
                 tracker.asking.clear();
+                tracker.unusable = None;
             }
-            SessionEvent::TurnFailed { .. } if root => {
+            SessionEvent::TurnFailed { message } if root => {
                 tracker.base = Some(SessionStatus::NeedsAttention);
+                tracker.unusable = message
+                    .contains(imperium_api::UNUSABLE_MODEL_MARKER)
+                    .then(|| message.clone());
                 tracker.awaiting_turn = false;
                 tracker.asking.clear();
                 tracker.paused = false;
@@ -412,6 +420,8 @@ mod tests {
                 tool: "w".into(),
                 summary: "s".into(),
                 suggested_rule: None,
+                options: Vec::new(),
+                suggested_rules: Vec::new(),
                 user_only: None,
             },
         });
@@ -461,6 +471,28 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_failed_on_an_unusable_model_says_so_in_the_status_detail() {
+        let controls = Controls::new(policy("stop"));
+        let root = |event| AgentEvent {
+            agent_id: "root".into(),
+            event,
+        };
+        let message = format!("`m` {}", imperium_api::UNUSABLE_MODEL_MARKER);
+        controls.observe(&root(SessionEvent::TurnFailed {
+            message: message.clone(),
+        }));
+        assert_eq!(
+            controls.status(),
+            (SessionStatus::NeedsAttention, Some(message))
+        );
+        controls.observe(&root(SessionEvent::TurnStarted {
+            text: "again".into(),
+            attachments: Vec::new(),
+        }));
+        assert_eq!(controls.status(), (SessionStatus::Working, None));
+    }
+
+    #[test]
     fn a_withdrawn_request_ends_its_wait_with_no_turn_completing() {
         let controls = Controls::new(policy("stop"));
         let event = |event| AgentEvent {
@@ -472,6 +504,8 @@ mod tests {
             tool: "memory_lesson".into(),
             summary: String::new(),
             suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
             user_only: Some(true),
         }));
         assert!(controls.is_asking());

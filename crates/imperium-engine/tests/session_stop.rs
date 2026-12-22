@@ -451,8 +451,7 @@ async fn a_stop_during_a_permission_wait_withdraws_the_request_and_asks_again_on
 }
 
 /// The pilot's state at its daemon restart: stopped while a permission request waited. After the
-/// restart the session is still stopped, its cut-off turn is reported, and nothing runs or asks
-/// until it is resumed.
+/// restart the session is still stopped, and nothing runs or asks until it is resumed.
 #[tokio::test]
 async fn a_session_stopped_during_a_permission_wait_stays_stopped_across_a_restart() {
     let fake = Arc::new(Fake::default());

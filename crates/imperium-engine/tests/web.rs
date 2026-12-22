@@ -177,7 +177,7 @@ async fn agents_research_and_cite_sources() {
             } => {
                 asked.push(summary);
                 session
-                    .respond(request_id, PermissionDecision::Deny)
+                    .respond(request_id, PermissionDecision::deny_with("no"))
                     .unwrap();
             }
             SessionEvent::ToolFinished { ok, output, .. } => finished.push((ok, output)),

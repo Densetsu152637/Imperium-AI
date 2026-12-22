@@ -1,7 +1,11 @@
 use ::ratio::host::DeniedBy;
+use imperium_protocol::session::PermissionOption;
 use imperium_protocol::subagent_result::ResultLesson;
 
 use super::*;
+
+/// What the agent is told when the user declined to save a memory.
+const DECLINED_SAVE: &str = "The user declined to save this memory.";
 
 impl Agent {
     pub(super) fn memory(&self) -> Result<&SessionMemory, String> {
@@ -161,10 +165,8 @@ impl Agent {
                     args.description,
                     truncate(&args.body, 600)
                 );
-                if !self.approve("memory_remember", &summary).await {
-                    let text = "The user declined to save this memory.".into();
-                    return Err(self.denied(DeniedBy::User, text));
-                }
+                self.approve("memory_remember", &summary, DECLINED_SAVE)
+                    .await?;
             }
             WritePolicy::Auto => {}
         }
@@ -374,12 +376,8 @@ impl Agent {
                 Err(self.denied(DeniedBy::Rule, text))
             }
             WritePolicy::Ask => {
-                if self.approve(tool, summary).await {
-                    Ok(())
-                } else {
-                    let text = format!("The user declined to {verb} this memory.");
-                    Err(self.denied(DeniedBy::User, text))
-                }
+                let declined = format!("The user declined to {verb} this memory.");
+                self.approve(tool, summary, &declined).await
             }
             WritePolicy::Auto => Ok(()),
         }
@@ -410,10 +408,8 @@ impl Agent {
                     "save environment memory {}: {}\n{}",
                     args.name, args.description, args.body
                 );
-                if !self.approve("memory_remember", &summary).await {
-                    let text = "The user declined to save this memory.".into();
-                    return Err(self.denied(DeniedBy::User, text));
-                }
+                self.approve("memory_remember", &summary, DECLINED_SAVE)
+                    .await?;
             }
             WritePolicy::Auto => {}
         }
@@ -594,6 +590,8 @@ impl LessonAsk {
                     tool: "memory_lesson".into(),
                     summary: proposal.summary(self.scope, &self.from),
                     suggested_rule: None,
+                    options: vec![PermissionOption::Allow, PermissionOption::Deny],
+                    suggested_rules: Vec::new(),
                     user_only: Some(true),
                 },
             );

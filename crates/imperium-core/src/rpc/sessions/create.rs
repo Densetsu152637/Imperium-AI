@@ -61,6 +61,7 @@ impl Connection {
     ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
         let envelope_root = self.bind_approved_envelope(&mut params)?;
         let target = self.session_create_target(&params)?;
+        self.refuse_unmet_strict_worktree(&params, target.as_ref())?;
         let model = params.model.as_deref();
         // A model picked for the session is checked without loading it; its first turn loads it.
         if model.is_some()
@@ -240,6 +241,35 @@ impl Connection {
                 .map_err(|why| ErrorObject::new(codes::INVALID_PARAMS, why))?;
         }
         Ok(target)
+    }
+
+    /// `worktree_strict`: what would keep the requested worktree from being made is found
+    /// before `launch_session` can make an environment, a folder or a session.
+    fn refuse_unmet_strict_worktree(
+        &self,
+        params: &SessionCreateParams,
+        target: Option<&EnvironmentInfo>,
+    ) -> Result<(), ErrorObject> {
+        if params.worktree_strict != Some(true) || params.worktree != Some(true) {
+            return Ok(());
+        }
+        let why = if self.state.worktrees_off() {
+            "worktrees.mode is off, so no worktree can be made".to_string()
+        } else if params.subfolder.is_some() || params.read_only == Some(true) {
+            "a session narrowed to a subfolder or mounted read-only cannot start on a worktree"
+                .to_string()
+        } else if let Some(dir) = &params.project_dir
+            // A folder no environment has yet would get one made for it. An existing
+            // environment is judged by `create_in_environment`, which makes nothing first.
+            && params.environment_id.is_none()
+            && target.is_none()
+            && crate::worktrees::repository(Path::new(dir)).is_none()
+        {
+            format!("a worktree was asked for but the folder is not in a git repository ({dir})")
+        } else {
+            return Ok(());
+        };
+        Err(create_error(CreateError::Worktree(why)))
     }
 
     fn launch_session(

@@ -2,6 +2,7 @@
 // actions, the panels and where they are placed, and the wiring to the palette and the keyboard.
 
 import { useFiles } from "../files/useFiles.ts";
+import { approvalCounts } from "../sessions/approvals";
 import { useTour } from "../tour/useTour";
 import { workspacePlacement } from "./layout/placement";
 import { panelSet } from "./panels/panelSet";
@@ -60,7 +61,8 @@ export function useAppModel() {
   const workspace = workspaceActions(state);
   const actions = useSessionActions(sessionInputs(state, link.known));
   // An approval waiting is never held up by the tour (useTour).
-  const approvalsWaiting = state.data.approvals.length > 0;
+  const approvals = approvalCounts(state.data.approvals);
+  const approvalsWaiting = approvals.waiting > 0;
   const tour = useAppTour(state, approvalsWaiting);
   link.selectRef.current = actions.selectSession;
   useAttention(state, actions.selectSession);
@@ -68,7 +70,7 @@ export function useAppModel() {
   // The Files panel's state lives here so its header menu and the palette reach the open file.
   const files = useFiles({ session: state.store.session, client: state.client, active: !layout.shape.hidden.includes("files") || !!layout.detached.files });
   const panels = panelSet({ state, link, actions, workspace, files });
-  const placement = workspacePlacement({ panels, layout, approvalsWaiting, editingLayout: overlays.editingLayout });
+  const placement = workspacePlacement({ panels, layout, approvalsListed: approvals.listed, editingLayout: overlays.editingLayout });
   useWorkspaceWiring({ state, actions, workspace, panels, startTour: tour.startTour });
-  return { state, link, workspace, actions, tour, panels, placement, approvalsWaiting };
+  return { state, link, workspace, actions, tour, panels, placement, approvalsListed: approvals.listed, approvalsWaiting };
 }

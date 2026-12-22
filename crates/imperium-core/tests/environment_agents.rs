@@ -1216,3 +1216,158 @@ async fn sessions_an_agent_started_stay_restricted_after_the_agent_is_deleted_an
         "with no record the strictest profile applies: {stripped_tools:?}"
     );
 }
+
+#[tokio::test]
+async fn a_restart_keeps_an_agents_title_and_pin() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let url = fake_model(Arc::default()).await;
+    let extra = "[sessions]\nagent_state_keep = true";
+    let state = daemon_with(home.path(), &url, extra);
+    let mut connection = connect(&state);
+    let id = new_environment(&mut connection, folder.path());
+    let agent = call(
+        &mut connection,
+        "environments.agent_create",
+        json!({"environment_id": id, "name": "Planner"}),
+    );
+    let session_id = agent["session_id"].as_str().unwrap().to_string();
+    say(&state, &session_id, "remember this").await;
+    let session = state.session(&session_id).unwrap();
+    state.set_pinned(&session, true).unwrap();
+    drop((session, connection, state));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let state = daemon_with(home.path(), &url, extra);
+    // Only its agent brings the session back, never as an ordinary one.
+    state.resume_sessions();
+    assert!(state.session(&session_id).is_none());
+    state.start_project_agents();
+    let session = state.session(&session_id).unwrap();
+    let summary = state.summary(&session);
+    assert_eq!(summary.title, "Work · Planner");
+    assert!(summary.pinned);
+    assert!(summary.persistent);
+}
+
+#[tokio::test]
+async fn an_agent_that_failed_to_start_says_why_and_starts_once_a_default_model_is_set() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let url = fake_model(Arc::default()).await;
+    let config = format!(
+        "[endpoints.fake]\nbase_url = \"{url}\"\n[workflow]\nenabled = false\n\
+         [memory]\nenabled = false\n"
+    );
+    let paths = imperium_config::Paths::under(home.path());
+    let file = paths.user_config_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &config).unwrap();
+    let settings = imperium_config::Config::from_layers([
+        imperium_config::Layer::defaults(),
+        imperium_config::Layer::new(
+            imperium_config::Source::User("test".into()),
+            config.parse().unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap();
+    let state = DaemonState::new(paths, settings, None);
+    let mut connection = connect(&state);
+    let id = new_environment(&mut connection, folder.path());
+    let agent = call(
+        &mut connection,
+        "environments.agent_create",
+        json!({"environment_id": id, "name": "Planner"}),
+    );
+    assert_eq!(agent["started"], false, "{agent}");
+    let listed = call(
+        &mut connection,
+        "environments.agent_list",
+        json!({"environment_id": id}),
+    );
+    assert!(
+        listed["agents"][0]["start_error"]
+            .as_str()
+            .unwrap()
+            .contains("models.default"),
+        "{listed}"
+    );
+    let all = call(&mut connection, "environments.list", json!({}));
+    assert!(
+        all["environments"][1]["agents"][0]["start_error"].is_string(),
+        "{all}"
+    );
+
+    call(
+        &mut connection,
+        "config.set",
+        json!({"key": "models.default", "value": "fake:m"}),
+    );
+    let listed = call(
+        &mut connection,
+        "environments.agent_list",
+        json!({"environment_id": id}),
+    );
+    assert!(listed["agents"][0]["session_id"].is_string(), "{listed}");
+    assert!(listed["agents"][0].get("start_error").is_none(), "{listed}");
+    let agent_id = agent["id"].as_str().unwrap();
+    assert!(state.project_agents().agent(agent_id).is_some());
+}
+
+#[tokio::test]
+async fn moving_the_working_folders_restarts_an_idle_agent_as_its_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let url = fake_model(Arc::clone(&log)).await;
+    let state = daemon_with(home.path(), &url, "");
+    let mut connection = connect(&state);
+    let id = new_environment(&mut connection, folder.path());
+    let agent = call(
+        &mut connection,
+        "environments.agent_create",
+        json!({"environment_id": id, "name": "Planner"}),
+    );
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let session_id = agent["session_id"].as_str().unwrap().to_string();
+    say(&state, &session_id, "remember this").await;
+    let session = state.session(&session_id).unwrap();
+    state.set_pinned(&session, true).unwrap();
+    state.set_title(&session_id, "Mine", true).unwrap();
+    drop(session);
+
+    let root = target.path().join("moved");
+    let moved = state.move_workspaces(&root.display().to_string()).unwrap();
+    assert!(moved.warnings.is_empty(), "{:?}", moved.warnings);
+    assert_eq!(moved.restarted_sessions, std::slice::from_ref(&session_id));
+    let check = |state: &Arc<DaemonState>| {
+        let session = state.session(&session_id).unwrap();
+        let summary = state.summary(&session);
+        assert!(summary.persistent);
+        assert!(summary.pinned);
+        assert_eq!(summary.title, "Mine");
+        let running = state.project_agents().agent(&agent_id).unwrap();
+        assert!(Arc::ptr_eq(&running, &session), "one session, one journal");
+    };
+    check(&state);
+    say(&state, &session_id, "after the move").await;
+    let asked_as_agent = log.lock().unwrap().iter().any(|body| {
+        let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+        system.contains("persistent agents") && body.to_string().contains("after the move")
+    });
+    assert!(
+        asked_as_agent,
+        "the restarted session keeps the agent's instructions"
+    );
+    drop((connection, state));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let extra = format!("[workspaces]\nroot = '{}'\n", root.display());
+    let state = daemon_with(home.path(), &url, &extra);
+    state.resume_sessions();
+    assert!(state.session(&session_id).is_none());
+    state.start_project_agents();
+    check(&state);
+}
