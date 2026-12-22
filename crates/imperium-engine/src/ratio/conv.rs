@@ -840,6 +840,30 @@ impl Conversations {
 mod tests {
     use super::*;
 
+    /// Every way to copy a departed conversation gives a departed one; the others stay as they are.
+    #[test]
+    fn a_copy_of_a_departed_conversation_has_departed_too() {
+        let convs = Conversations::new(String::new());
+        let before = convs.fork("f", MAIN_CONVERSATION, None).unwrap();
+        convs
+            .append(
+                "",
+                MAIN_CONVERSATION,
+                ConvMessage::new("user", "hi", Labels::NONE),
+            )
+            .unwrap();
+        convs.depart(MAIN_CONVERSATION);
+        let fork = convs.fork("f", MAIN_CONVERSATION, None).unwrap();
+        let fork_at = convs.fork("f", fork, Some(0)).unwrap();
+        convs.open_frame("", Context::Main, "child", false, Context::Fork);
+        let own = convs.current("child", Context::Fork).unwrap().0 as i64;
+        for id in [MAIN_CONVERSATION, fork, fork_at, own] {
+            assert!(convs.departed(id), "{id}");
+        }
+        let made = convs.create("f", String::new());
+        assert!(!convs.departed(before) && !convs.departed(made));
+    }
+
     #[test]
     fn a_pin_holds_its_messages_within_the_budget_until_a_rollback_passes_it() {
         let convs = Conversations::new(String::new());
@@ -909,29 +933,5 @@ mod tests {
             );
         }
         assert!(convs.pin("f", conv, (0, None), String::new(), None).is_ok());
-    }
-
-    /// Every way to copy a departed conversation gives a departed one; the others stay as they are.
-    #[test]
-    fn a_copy_of_a_departed_conversation_has_departed_too() {
-        let convs = Conversations::new(String::new());
-        let before = convs.fork("f", MAIN_CONVERSATION, None).unwrap();
-        convs
-            .append(
-                "",
-                MAIN_CONVERSATION,
-                ConvMessage::new("user", "hi", Labels::NONE),
-            )
-            .unwrap();
-        convs.depart(MAIN_CONVERSATION);
-        let fork = convs.fork("f", MAIN_CONVERSATION, None).unwrap();
-        let fork_at = convs.fork("f", fork, Some(0)).unwrap();
-        convs.open_frame("", Context::Main, "child", false, Context::Fork);
-        let own = convs.current("child", Context::Fork).unwrap().0 as i64;
-        for id in [MAIN_CONVERSATION, fork, fork_at, own] {
-            assert!(convs.departed(id), "{id}");
-        }
-        let made = convs.create("f", String::new());
-        assert!(!convs.departed(before) && !convs.departed(made));
     }
 }
