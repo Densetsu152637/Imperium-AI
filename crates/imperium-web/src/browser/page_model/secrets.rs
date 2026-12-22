@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::{Ax, Dom, MASK, Node, card_spans, credential_field, lookup, split_cards};
+use super::{
+    Ax, Dom, MASK, Node, card_spans, credential_field, lookup, split_cards, split_cards_where,
+};
 
 /// How far something is drawn past a box to the left, top, right and bottom, as parts of the
 /// width of the page's root element: the snapshot's unit of length depends on the screen.
@@ -189,10 +191,8 @@ fn drawn_secrets(dom: &Dom, drawn: &[(usize, String)]) -> Vec<usize> {
     }
     for pieces in rows.values() {
         let (owners, texts): (Vec<usize>, Vec<&str>) = pieces.iter().copied().unzip();
-        let cards = split_cards(&texts)
-            .into_iter()
-            .filter(|digits| !counts(digits));
-        found.extend(cards.flatten().map(|piece| owners[piece]));
+        let cards = split_cards_where(&texts, written_as_card);
+        found.extend(cards.into_iter().flatten().map(|piece| owners[piece]));
     }
     found
 }
@@ -206,12 +206,19 @@ fn side_by_side(dom: &Dom, index: usize) -> bool {
     })
 }
 
-/// Whether digits (given by the piece each is in) are small numbers side by side, as the days of
-/// a calendar are: one or two digits a piece, and not one in each, as in boxes for a number's
-/// digits. One in ten runs of such numbers passes for a card number by chance.
-fn counts(digits: &[usize]) -> bool {
-    let lengths: Vec<usize> = digits.chunk_by(|a, b| a == b).map(<[usize]>::len).collect();
-    lengths.iter().all(|length| *length <= 2) && lengths.contains(&2)
+/// Whether digit groups (the piece each is in, and its length) are laid out as a card number is
+/// written: in its usual groups, whole, or a digit in each piece. What stands side by side is often
+/// a row of a table or a calendar, and one in ten runs of its numbers passes the Luhn check by
+/// chance, more where prices (`187.15`) offer several runs.
+fn written_as_card(groups: &[(usize, usize)]) -> bool {
+    let lengths: Vec<usize> = groups.iter().map(|(_, length)| *length).collect();
+    match lengths.as_slice() {
+        [_] | [4, 4, 4, 4] | [4, 4, 4, 4, 3] | [4, 6, 5] | [4, 6, 4] => true,
+        lengths => {
+            lengths.iter().all(|length| *length == 1)
+                && groups.windows(2).all(|pair| pair[0].0 != pair[1].0)
+        }
+    }
 }
 
 /// Which of the `pieces` of a line hold part of an Imperium key written across them. A key has no
@@ -655,6 +662,42 @@ mod tests {
             "some of them pass the check"
         );
         assert!(hidden_pieces("grid", "block", &days).is_empty());
+    }
+
+    #[test]
+    fn the_decimals_of_a_table_row_are_not_a_card_number() {
+        for cells in [
+            &["Jan 5", "187.15", "188.44", "183.89", "184.25"][..],
+            // Read with nothing between them, these have groups of four digits.
+            &["Jan 5", "18.70", "18.01", "18.87", "18.81", "18.59"],
+            // Every group has one digit, but a piece has two.
+            &["3.8", "2.1", "2.1", "1.0", "2.1", "1.7", "1.5", "2.1"],
+        ] {
+            assert!(!split_cards(cells).is_empty(), "{cells:?} pass the check");
+            let hidden = hidden_pieces("table-row", "table-cell", cells);
+            assert!(hidden.is_empty(), "{hidden:?} of {cells:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_number_beside_decimals_is_hidden_without_them() {
+        // The price and the card pass the check together too.
+        let cells = ["1.00", "4111", "1111", "1111", "1111"];
+        let hidden = hidden_pieces("table-row", "table-cell", &cells);
+        assert_eq!(hidden, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn every_usual_grouping_of_a_card_number_is_hidden_side_by_side() {
+        for groups in [
+            &["3782", "822463", "10005"][..],
+            &["3056", "930902", "5904"],
+            &["4111", "1111", "1111", "1111", "003"],
+        ] {
+            let hidden = hidden_pieces("flex", "block", groups);
+            let all: Vec<usize> = (0..groups.len()).collect();
+            assert_eq!(hidden, all, "{groups:?}");
+        }
     }
 
     #[test]

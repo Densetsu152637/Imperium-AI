@@ -2377,6 +2377,15 @@ fn card_separator(c: char) -> bool {
 /// Luhn check. Windows start and end at group boundaries, so `Qty 2 4111 1111 1111 1111` finds
 /// the card after the quantity.
 fn card_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    card_spans_where(chars, |_| true)
+}
+
+/// [`card_spans`], of only the windows whose digit groups (a character range each) `accept` takes.
+/// It is asked during the search, so a window it refuses does not use up the groups of another.
+fn card_spans_where(
+    chars: &[char],
+    accept: impl Fn(&[(usize, usize)]) -> bool,
+) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut at = 0;
     while at < chars.len() {
@@ -2415,7 +2424,7 @@ fn card_spans(chars: &[char]) -> Vec<(usize, usize)> {
                 if digits.len() > 19 {
                     break;
                 }
-                if digits.len() >= 13 && luhn(&digits) {
+                if digits.len() >= 13 && luhn(&digits) && accept(&groups[first..=last]) {
                     longest = Some(last);
                 }
             }
@@ -2451,6 +2460,15 @@ pub(crate) fn mask_card_numbers(text: &str) -> String {
 /// not known: with a space between, with nothing, and with a space only where neither side brings
 /// a separator of its own (`4111-` before `1111`).
 fn split_cards<T: AsRef<str>>(pieces: &[T]) -> Vec<Vec<usize>> {
+    split_cards_where(pieces, |_| true)
+}
+
+/// [`split_cards`], of only the numbers whose digit groups `accept` takes: for each group, the
+/// piece it is in and how many digits it has. A group ends where its piece does.
+fn split_cards_where<T: AsRef<str>>(
+    pieces: &[T],
+    accept: impl Fn(&[(usize, usize)]) -> bool,
+) -> Vec<Vec<usize>> {
     let spaced: [fn(&str, &str) -> bool; 3] = [
         |_, _| true,
         |_, _| false,
@@ -2469,7 +2487,15 @@ fn split_cards<T: AsRef<str>>(pieces: &[T]) -> Vec<Vec<usize>> {
             joined.extend(piece.chars());
             owners.resize(joined.len(), index);
         }
-        found.extend(card_spans(&joined).into_iter().map(|(from, to)| {
+        let spans = card_spans_where(&joined, |groups| {
+            let groups: Vec<(usize, usize)> = groups
+                .iter()
+                .flat_map(|(from, to)| owners[*from..*to].chunk_by(|a, b| a == b))
+                .map(|digits| (digits[0], digits.len()))
+                .collect();
+            accept(&groups)
+        });
+        found.extend(spans.into_iter().map(|(from, to)| {
             (from..to)
                 .filter(|at| joined[*at].is_ascii_digit())
                 .map(|at| owners[at])
