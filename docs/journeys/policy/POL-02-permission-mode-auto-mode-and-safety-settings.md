@@ -9,17 +9,17 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Open | Settings -> Permissions, scroll below the rules editor | Rows from the table below (the daemon pane `permissions`) |
-| 2 | Default mode | Select "Permission mode" (options Ask, Default, Auto, Accept edits, Plan, Full) | A new session's footer "Permission mode" starts on the matching label (SES-05 names: Ask every time, Ask by rules, Auto, Accept edits, Plan only, Full access). Existing sessions keep theirs |
+| 2 | Default mode | Select "Permission mode" (options, each with its description: Plan only, Ask every time, Ask by rules (marked Default), Auto, Accept edits, Full access: the same names, order and descriptions as the session footer, SES-05) | A new session's footer "Permission mode" starts on the same label. Existing sessions keep theirs |
 | 3 | Auto mode | Choose "Auto"; set "Auto-mode classifier" (a model spec), "Auto-mode timeout (seconds)", "Auto-mode fallbacks before resting", "Auto-mode rest (seconds)" | New session on Auto: routine in-scope calls run; unsure ones ask. After the fallback count the mode rests (asks) for the rest time, with a notice in the session |
 | 4 | Read-only commands | Toggle "Read-only commands without asking" | With it off even `ls`/`git status` ask |
 | 5 | Redirect targets | Toggle "Allow rules may cover redirects" | With it on, an allowed command that redirects into a file is checked against file rules |
-| 6 | Accept-edits commands | Toggle "accept_edits runs file commands" | In Accept edits mode, commands like `mv`/`cp` run without asking when on |
-| 7 | Subagent pushes | Select "Subagent pushes" (deny, ask) | A subagent's git push is denied or asked |
-| 8 | Restart notice | After a change that needs it | Warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
+| 6 | Accept-edits commands | Look for a row about Accept edits running file commands | No such row: `permissions.accept_edits_commands` has no effect yet, so Settings does not offer it (`imperium config set` still takes it) |
+| 7 | Subagent pushes | Select "Subagent pushes" (Deny, Ask) | A subagent's git push is denied or asked |
+| 8 | Restart notice | After a change to a row marked "Needs restart" | Warn notice "Restart to apply" with "Restart now" in the desktop app (where it runs imperium-core); elsewhere the notice says to restart it from the desktop app or where it runs. The rows above apply at once (no badge) |
 
 Success criteria
 
-- Setting values persist after restart (source badge empty, "reset" link present); new sessions behave per the chosen defaults; the effective mode appears in the session footer.
+- Setting values persist after restart (source badge empty, "Reset" button present); new sessions behave per the chosen defaults; the effective mode appears in the session footer.
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
@@ -33,11 +33,11 @@ Settings in this journey
 
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
-| `permissions.mode` | Permission mode | select | ask, default, auto, accept_edits, plan, full | user only |
+| `permissions.mode` | Permission mode | select | Plan only, Ask every time, Ask by rules (default), Auto, Accept edits, Full access (stored as plan, ask, default, auto, accept_edits, full) | user only |
 | `permissions.subagent_push` | Subagent pushes | select | deny, ask | user only |
 | `permissions.read_only_commands` | Read-only commands without asking | toggle | Off by default. On, commands that only read or print (ls, cat, head, tail, grep, find, wc, diff, stat, du, cd, pwd, echo, which, read-only git, and dir, type, findstr and where on Windows) run without a rule in every mode but ask. Every path they name is still checked: a secret file (.env, keys) or a credential folder (~/.ssh, ~/.aws, ...) asks, and a Read deny rule refuses. Interpreters (python -c, node -e) are never covered. Only you can turn it on. Applies to sessions started afterwards. | user only |
 | `permissions.check_redirect_targets` | Allow rules may cover redirects | toggle | Off by default: any redirect to or from a file keeps an allow rule from matching the command. On, the command may match an allow rule once every redirect target is plainly named, lies in the working directory, is not a protected or secret file and no ask rule names it. Only you can turn it on. Applies to sessions started afterwards. | user only |
-| `permissions.accept_edits_commands` | accept_edits runs file commands | toggle | Off by default. On, the accept_edits mode will also run mkdir, touch, mv, cp, rm, rmdir and sed -i inside the working folders once the modes update lands; until then it changes nothing. Only you can turn it on. | user only |
+| `permissions.accept_edits_commands` | Accept edits runs file commands (not shown in Settings) | toggle (CLI only) | Reserved, and not used yet: the permission checks do not read it, so Settings does not show it. Meant to let the Accept edits mode also run mkdir, touch, mv, cp, rm, rmdir and sed -i inside the working folders. Off by default; only you can turn it on. | user only |
 | `permissions.auto.model` | Auto-mode classifier | text | The model that classifies calls in the auto permission mode: a model table id or <endpoint>:<model> spec of a row in the model table. Empty: routing picks the cheapest basic-tier model, on this machine when the session's model runs here. A hosted row is refused for a local session (the call would leave the machine) and the call asks you instead. | user only |
 | `permissions.auto.timeout_s` | Auto-mode timeout (seconds) | number | Seconds one classification may take, a local model's loading included; a late answer asks you. | user only |
 | `permissions.auto.max_fallbacks` | Auto-mode fallbacks before resting | number | Consecutive classifications that ended in an ask or an error after which the classifier rests and every call asks you; 0 never rests. | user only |
@@ -54,3 +54,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: step 2: the mode select uses the footer's names, order and descriptions (S-18); step 6: the no-op "accept_edits runs file commands" row is gone (F-02); step 8: the restart notice is "Restart to apply" and only rows marked "Needs restart" raise it (F-03).
+- 2026-12-20 UX-REWORK/settings-1 (copy): the quoted setting descriptions follow the plain-language rewrite in the registry (no raw keys, environment variables or method names; F-02).

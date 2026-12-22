@@ -27,6 +27,12 @@ pub struct AgentEvent {
     pub event: SessionEvent,
 }
 
+/// The first protocol whose daemon sends `SessionEvent::ScopeEjected`.
+pub const SCOPE_EJECTED_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 118,
+};
+
 /// Something that happened in a session, in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]

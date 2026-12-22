@@ -76,11 +76,14 @@ mod tests {
                 minor: 117
             }
         );
-        let scope_ejected = ProtocolVersion {
-            major: 0,
-            minor: 118,
-        };
-        assert!(PROTOCOL_VERSION.minor >= scope_ejected.minor);
+        assert_eq!(
+            crate::session::SCOPE_EJECTED_PROTOCOL,
+            ProtocolVersion {
+                major: 0,
+                minor: 118
+            }
+        );
+        assert!(PROTOCOL_VERSION.minor >= crate::session::SCOPE_EJECTED_PROTOCOL.minor);
     }
 
     /// Reads `source` for the method names (`const NAME: &'static str = "..."` in a `Method`
