@@ -39,10 +39,6 @@
     "count": 5,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/layout/Columns.tsx": {
-    "count": 1,
-    "stage": "UIX/3"
-  },
   "apps/desktop/src/models/ConfigParts.tsx": {
     "count": 1,
     "stage": "UIX/6"
@@ -126,10 +122,6 @@
   "apps/desktop/src/panels/ModelsPanel.tsx": {
     "count": 1,
     "stage": "UIX/5"
-  },
-  "apps/desktop/src/panels/NavigationPanels.tsx": {
-    "count": 1,
-    "stage": "UIX/3"
   },
   "apps/desktop/src/panels/NewSessionPanel.tsx": {
     "count": 4,

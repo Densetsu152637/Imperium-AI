@@ -193,7 +193,7 @@ export const J14: Journey = {
     await expect(palette).toHaveCount(0);
     await expect(session.getByRole("heading", { name: "Write the changelog" })).toBeVisible();
     // Today the palette leaves focus on the page itself after it switches session; a deliberate
-    // target (the session's heading or region) comes with the shell's restyle (UIX/3).
+    // target (the session's heading or region) is still to come (KNOWN_GAPS).
     await knownGap(KNOWN_GAPS.paletteFocus, () => expect.poll(() => focusIsVisible(page), { timeout: 1_500 }).toBe(true));
 
     await page.keyboard.press("ControlOrMeta+k");
@@ -229,7 +229,9 @@ export const J15: Journey = {
     daemon.live("s1");
     await openApp(page);
     const header = page.getByRole("banner");
-    await expect(header.getByText("imperium-core 0.0.0-fake")).toBeVisible();
+    // The title bar names the core as every view does (the copy table), never by its binary's name.
+    await expect(header.getByText("Imperium Core 0.0.0-fake")).toBeVisible();
+    await expect(header.getByText("imperium-core")).toHaveCount(0);
 
     daemon.drop();
     const banner = page.getByRole("status").filter({ hasText: "Imperium Core is not connected." });
@@ -249,7 +251,7 @@ export const J15: Journey = {
     daemon.resume();
     await banner.getByRole("button", { name: "Retry" }).click();
     await expect(banner).toHaveCount(0);
-    await expect(header.getByText("imperium-core 0.0.0-fake")).toBeVisible();
+    await expect(header.getByText("Imperium Core 0.0.0-fake")).toBeVisible();
     // Reconnected, but the core refuses the send: the failure is a toast in the app (never a
     // native dialog) that says what failed and stays until dismissed.
     await expect(messageBox(page)).toHaveValue("Are you there?");

@@ -1,7 +1,11 @@
 // The shell's own states outside Settings (UX-REWORK/shell-1): panel bodies the keyboard can
 // scroll, the Local models list on a light theme, the window while Imperium Core is away, and a
 // plain browser preview, where the calls the daemon keeps for the desktop app say so in words.
+// And the shell's look (UIX/3): every column a sheet with the gutter round it, and the rail's rows.
 
+import type { Locator, Page } from "@playwright/test";
+
+import { COLUMN_MIN } from "../src/layout/fold.ts";
 import { expectAccessible } from "./a11y.ts";
 import { FORBIDDEN, RpcFailure, fakeSession } from "./fake-daemon.ts";
 import { MODEL_TABLE, fakeLocalModels, localModel } from "./fake-data.ts";
@@ -308,5 +312,157 @@ test.describe("light Sky on checked controls", () => {
       )
       .toEqual(["rgb(2, 119, 181)", "rgb(255, 255, 255)"]);
     await expectAccessible(page, "shell-sky-switch");
+  });
+});
+
+/** What `property` computes to when it is set to `var(token)`: a token's value as the engine writes it. */
+const tokenValue = (page: Page, token: string, property: "width" | "background-color" | "opacity"): Promise<string> =>
+  page.evaluate(
+    ([token, property]) => {
+      const probe = document.createElement("div");
+      probe.style.setProperty(property, `var(${token})`);
+      document.body.append(probe);
+      const value = getComputedStyle(probe).getPropertyValue(property);
+      probe.remove();
+      return value;
+    },
+    [token, property] as const,
+  );
+
+/** Where an element is drawn, with its far edges. */
+async function edges(locator: Locator): Promise<{ left: number; top: number; right: number; bottom: number; width: number }> {
+  const box = await locator.boundingBox();
+  if (!box) throw new Error("the element is not drawn");
+  return { left: box.x, top: box.y, right: box.x + box.width, bottom: box.y + box.height, width: box.width };
+}
+
+/** The sheets of the default window, left to right: the sidebar's rail, the session, the side rail. */
+const sheets = (page: Page): Locator[] => [
+  page.locator('[data-column="left"] .rail'),
+  page.locator('[data-column="main"] > .panel[data-panel="session"]'),
+  page.locator('[data-column="right"] .rail'),
+];
+
+test.describe("panes and their gutter (UIX/3)", () => {
+  test.use({ store: { layout: DEFAULT_LAYOUT } });
+
+  test("the title bar and every column are sheets with --pane-gap between them and round the window's edge", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openApp(page);
+    const gap = Number.parseFloat(await tokenValue(page, "--pane-gap", "width"));
+    expect(gap).toBeGreaterThan(0);
+    const near = (actual: number, expected: number, what: string) => expect(Math.abs(actual - expected), `${what}: ${actual}, expected ${expected}`).toBeLessThanOrEqual(1);
+
+    const bar = await edges(page.getByRole("banner"));
+    near(bar.left, gap, "the title bar's left edge");
+    near(bar.top, gap, "the title bar's top edge");
+    near(bar.right, 1440 - gap, "the title bar's right edge");
+
+    const [sidebar, session, side] = await Promise.all(sheets(page).map(edges));
+    near(sidebar.left, gap, "the sidebar's left edge");
+    near(session.left - sidebar.right, gap, "the gutter between the sidebar and the session");
+    near(side.left - session.right, gap, "the gutter between the session and the side column");
+    near(side.right, 1440 - gap, "the side column's right edge");
+    for (const [name, sheet] of [["sidebar", sidebar], ["session", session], ["side column", side]] as const) {
+      near(sheet.top - bar.bottom, gap, `the gutter between the title bar and the ${name}`);
+      near(sheet.bottom, 900 - gap, `the ${name}'s bottom edge`);
+    }
+    // Each sheet has a pane's corners and an edge.
+    for (const sheet of [page.getByRole("banner"), ...sheets(page)]) {
+      const drawn = await sheet.evaluate((element) => {
+        const style = getComputedStyle(element);
+        return { radius: Number.parseFloat(style.borderTopLeftRadius), edge: Number.parseFloat(style.borderTopWidth) };
+      });
+      expect(drawn.radius).toBeGreaterThan(0);
+      expect(drawn.edge).toBeGreaterThan(0);
+    }
+  });
+
+  test("the gutter comes out of the panes: a window that exactly fits the column minimums still shows every column, none wider than the window", async ({ page }) => {
+    const all = COLUMN_MIN.sidebar + COLUMN_MIN.session + COLUMN_MIN.side;
+    await page.setViewportSize({ width: all, height: 900 });
+    await openApp(page);
+    const gap = Number.parseFloat(await tokenValue(page, "--pane-gap", "width"));
+    const cells = page.locator(".split-row > .split-cell:not(.away)");
+    await expect(cells).toHaveCount(3);
+    const kinds = ["sidebar", "session", "side"] as const;
+    for (const [index, kind] of kinds.entries()) {
+      const cell = cells.nth(index);
+      await expect(cell).toHaveAttribute("data-kind", kind);
+      // The column keeps its minimum, gutter included; its sheet is narrower by the gutter.
+      expect((await edges(cell)).width).toBeGreaterThanOrEqual(COLUMN_MIN[kind] - 0.5);
+      const sheet = await edges(sheets(page)[index]!);
+      expect(sheet.width).toBeLessThanOrEqual(COLUMN_MIN[kind] - gap + 0.5);
+    }
+    // Nothing is pushed past the window's edge.
+    expect((await edges(sheets(page)[2]!)).right).toBeLessThanOrEqual(all - gap + 1);
+  });
+
+  test("below 600 px the session alone is a sheet with the gutter on every side", async ({ page }) => {
+    await page.setViewportSize({ width: 560, height: 800 });
+    await openApp(page);
+    const gap = Number.parseFloat(await tokenValue(page, "--pane-gap", "width"));
+    const session = await edges(sheets(page)[1]!);
+    expect(Math.abs(session.left - gap)).toBeLessThanOrEqual(1);
+    expect(Math.abs(session.right - (560 - gap))).toBeLessThanOrEqual(1);
+    expect(Math.abs(session.bottom - (800 - gap))).toBeLessThanOrEqual(1);
+  });
+});
+
+test.describe("the rail's rows (UIX/3)", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, store: { layout: DEFAULT_LAYOUT } });
+
+  test("the selected session carries the wash, a bar and its weight, and the selected layer replaces the wash under the pointer", async ({ page, daemon }) => {
+    daemon.sessions = [fakeSession("s1", "Fix the parser"), fakeSession("s2", "Write the changelog")];
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    const selected = projects.locator('button.session-row-main[aria-current="true"]');
+    const other = projects.locator("button.session-row-main:not([aria-current])");
+    await expect(selected).toContainText("Fix the parser");
+    await expect(other).toContainText("Write the changelog");
+    // Away from every row, so none is hovered.
+    await page.mouse.move(700, 450);
+    const paint = (row: Locator) =>
+      row.evaluate((element) => ({
+        fill: getComputedStyle(element).backgroundColor,
+        bar: getComputedStyle(element).boxShadow,
+        weight: getComputedStyle(element.querySelector(".name")!).fontWeight,
+      }));
+    await expect.poll(async () => (await paint(selected)).fill).toBe(await tokenValue(page, "--accent-soft", "background-color"));
+    const [here, there] = [await paint(selected), await paint(other)];
+    // Never colour alone: a bar and a heavier name as well as the wash.
+    expect(here.bar).toContain("inset");
+    expect(there.bar).toBe("none");
+    expect(Number(here.weight)).toBeGreaterThan(Number(there.weight));
+
+    await selected.hover();
+    await expect.poll(async () => (await paint(selected)).fill).toBe(await tokenValue(page, "--selected-hover", "background-color"));
+    expect((await paint(selected)).bar).toContain("inset");
+  });
+
+  test("a row's ⋯ menu rests where it can be seen, beside the row's time and never over it", async ({ page }) => {
+    await openApp(page);
+    const projects = panel(page, "Projects");
+    const row = projects.locator(".session-row").filter({ hasText: "Fix the parser" });
+    const more = row.getByRole("button", { name: "More for Fix the parser" });
+    await page.mouse.move(700, 450);
+    await expect.poll(() => more.evaluate((button) => getComputedStyle(button).opacity)).toBe(await tokenValue(page, "--opacity-rest", "opacity"));
+    expect((await edges(row.locator(".session-ago"))).right).toBeLessThanOrEqual((await edges(more)).left + 0.5);
+    // Full under the pointer.
+    await row.hover();
+    await expect.poll(() => more.evaluate((button) => getComputedStyle(button).opacity)).toBe("1");
+
+    // A project's count sits beside its ⋯ menu too.
+    const project = projects.locator(".project-row").filter({ hasText: "demo" });
+    await page.mouse.move(700, 450);
+    expect((await edges(project.locator(".session-group-count"))).right).toBeLessThanOrEqual((await edges(project.getByRole("button", { name: "More for demo" }))).left + 0.5);
+  });
+
+  test("a project's row says its folders in a tooltip, not a native title", async ({ page }) => {
+    await openApp(page);
+    const project = panel(page, "Projects").getByRole("button", { name: "demo", exact: true });
+    await expect(project).not.toHaveAttribute("title", /.*/);
+    await project.hover();
+    await expect(page.getByRole("tooltip")).toContainText("/work/demo");
   });
 });

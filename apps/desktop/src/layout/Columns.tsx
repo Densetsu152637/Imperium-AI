@@ -19,6 +19,8 @@
 // their share of the saved proportions and stay mounted, hidden (a panel keeps its state across a
 // resize), and one of them can be open as a sheet over the workspace (Sheet.tsx): the same cell,
 // moved to the window's edge, so the panel is never shown twice.
+// Each column the window shows is a sheet of its own with a gutter round it (styles/shell/columns.css);
+// the first and the last are marked, because the gutter at the window's edge is theirs alone.
 
 import { ChevronDown, ChevronsDownUp, ChevronsUpDown, ExternalLink, GripVertical, MoveRight, X } from "lucide-react";
 import { useState, useRef, type MouseEvent, type ReactNode, type PointerEvent as ReactPointerEvent } from "react";
@@ -103,6 +105,10 @@ function Split({
   const container = useRef<HTMLDivElement>(null);
   const gone = (index: number) => away?.[index] ?? false;
   const folded = (index: number) => (collapsed?.[index] ?? false) || gone(index);
+  // The columns the window shows, for the gutter: the first and the last of them meet its edge.
+  const shown = axis === "row" ? children.map((_, index) => index).filter((index) => !gone(index)) : [];
+  const edge = (index: number): string | undefined =>
+    [index === shown[0] && "start", index === shown[shown.length - 1] && "end"].filter(Boolean).join(" ") || undefined;
 
   /** The open cells a divider below cell `index` moves between: the nearest above and below. */
   const neighbours = (index: number): [number, number] | null => {
@@ -162,6 +168,7 @@ function Split({
             key={index}
             className={`split-cell${gone(index) ? " away" : folded(index) ? " collapsed" : ""}${sheet?.index === index ? ` sheet-cell sheet-${sheet.side}${sheet.full ? " sheet-full" : ""}` : ""}`}
             data-kind={kinds?.[index]}
+            data-edge={edge(index)}
             data-sheet={sheet?.index === index ? "" : undefined}
             role={sheet?.index === index ? "dialog" : undefined}
             aria-label={sheet?.index === index ? sheet.label : undefined}
@@ -462,7 +469,7 @@ export function Columns({
         }
       : undefined;
 
-  // Columns left of the session's are left rails, the rest right rails (borders face the session).
+  // Columns left of the session's are left rails, the rest right rails: a name for each side, for styles and mods.
   const sessionIndex = columns.findIndex((column) => column.panels.some((panel) => panel.span));
 
   // Column widths are kept per set of columns, so a new or removed column does not squeeze the
@@ -485,13 +492,14 @@ export function Columns({
           <div className={`layout-window-zone${target?.kind === "window" ? " active" : ""}`} data-drop-window>
             <ExternalLink aria-hidden="true" /> Drop a panel here, or beyond the window's edge, to open it in its own window
           </div>
+          {/* Said in words beside the chips, where a keyboard and a touch screen read it too. */}
+          {windows.length > 0 && <span className="muted">In their own windows (press one to dock it, or drag it into a column):</span>}
           {windows.map((entry) => (
             <button
               key={entry.id}
               className="ghost small layout-window-chip"
               onPointerDown={grab({ id: entry.id, title: entry.title, body: null }, true)}
               onClick={() => onDock?.(entry.id)}
-              title={`${entry.title} is in its own window: press to dock it, or drag it into a column`}
             >
               <GripVertical aria-hidden="true" /> {entry.title}
             </button>

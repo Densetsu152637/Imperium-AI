@@ -1,4 +1,5 @@
-/* Columns and stacks. Columns meet at hairlines; dividers show an accent line while hovered. */
+/* Columns and stacks. Each column is a sheet of its own on the backdrop, with a gutter between it and
+   its neighbours and round the window's edge; dividers show an accent line while hovered. */
 .split {
   display: flex;
   width: 100%;
@@ -43,6 +44,23 @@
 /* Below 600 px the session fills the window, whatever its minimum. */
 .app[data-narrow] .split-row > .split-cell {
   min-width: 0;
+}
+
+/* The gutter (docs/22, Layout and density): half of --pane-gap on each side of a column and a whole
+   one where a column meets the window's edge (Columns.tsx marks those cells), so every sheet has
+   --pane-gap round it. It is the cell's padding, inside the cell's minimum width: the gutter comes
+   out of the panes, and the column minimums (layout/fold.ts) stay what they are. A column the
+   window folded away draws nothing, and its sheet (sheets.css) lies against the window's edge. */
+.split-row > .split-cell:not(.away) {
+  padding: var(--pane-gap) calc(var(--pane-gap) / 2);
+}
+
+.split-row > .split-cell[data-edge~="start"]:not(.away) {
+  padding-left: var(--pane-gap);
+}
+
+.split-row > .split-cell[data-edge~="end"]:not(.away) {
+  padding-right: var(--pane-gap);
 }
 
 /* One column of the workspace (Columns.tsx): a spanning panel, a stack, or (in the editor) an empty column. */
@@ -160,11 +178,12 @@
   transition: opacity var(--dur-fast) var(--ease-standard);
 }
 
+/* A column's divider is the gutter between it and the next column. */
 .divider-row {
-  top: 0;
-  bottom: 0;
-  right: calc(-4 * var(--px));
-  width: calc(8 * var(--px));
+  top: var(--pane-gap);
+  bottom: var(--pane-gap);
+  right: calc(var(--pane-gap) / -2);
+  width: var(--pane-gap);
   cursor: col-resize;
 }
 
@@ -189,17 +208,19 @@
   opacity: var(--opacity-rest);
 }
 
-/* Side rails: flat surfaces; panels are open sections rather than boxes. */
+/* Side rails: each is one sheet (tier 1 in glass.css) with a pane's corners and edge, clipped to
+   them; its panels are open sections of it rather than boxes. A pane has an edge, not a shadow
+   (docs/22, Surfaces and elevation). */
 .rail {
+  overflow: hidden;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-lg);
   background: var(--surface);
 }
 
-.rail-left {
-  border-right: 1px solid var(--border);
-}
-
-.rail-right {
-  border-left: 1px solid var(--border);
+/* In a sheet the rail is part of the sheet, which has its own edge (sheets.css). */
+.sheet-cell .rail {
+  border-radius: 0;
 }
 
 /* Panels */
@@ -279,9 +300,17 @@ button.icon-only.panel-tool .lucide {
   outline-offset: calc(-2 * var(--px));
 }
 
-/* The session is the canvas: no header bar, edge to edge. Its title stays for screen readers. */
+/* The session is the canvas: no header bar. Its title stays for screen readers. */
 .panel[data-panel="session"] {
   background: var(--bg);
+}
+
+/* Alone in its column it is that column's sheet (tier 0 in glass.css), with a pane's corners and
+   edge; stacked with other panels it is a section of their rail. */
+.layout-column > .panel[data-panel="session"] {
+  overflow: hidden;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-lg);
 }
 
 .panel[data-panel="session"] > .panel-body {
