@@ -88,6 +88,14 @@ impl RatioHost {
         } else {
             models::chat_messages(&req.rendered)?
         };
+        if !labels.is_empty()
+            && let Some(watch) = &self.watch
+        {
+            watch.labelled(&req.rendered.system_text());
+            for message in &req.rendered.messages {
+                watch.labelled(&message.text());
+            }
+        }
         let input_estimate = estimate_tokens(&models::rendered_text(&req.rendered));
         let prompt_tokens = entry
             .model

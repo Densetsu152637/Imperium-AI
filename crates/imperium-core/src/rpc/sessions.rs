@@ -896,6 +896,8 @@ impl Connection {
         });
         if widening_mode
             || options.harness.is_some()
+            || options.subagent_harness.is_some()
+            || options.variant.flags.contains_key("ratio.trust")
             || options.agent.is_some()
             || !options.plugin_dirs.is_empty()
         {

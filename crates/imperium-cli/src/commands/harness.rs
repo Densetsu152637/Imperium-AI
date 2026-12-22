@@ -1,4 +1,4 @@
-//! `imperium harness`: list, check and test Ratio harnesses.
+//! `imperium harness`: list, check and test Ratio harnesses, and replay a session's turn.
 
 use clap::Subcommand;
 
@@ -24,6 +24,17 @@ pub(crate) enum HarnessCommand {
         /// A package or a .ratio file.
         name: String,
     },
+    /// Run a recorded harness turn of a session again from its tape and say whether it goes as it
+    /// did (no model is called, no tool runs, and the session does not change).
+    Replay {
+        /// The session's id.
+        session: String,
+        /// Which of the session's harness turns, from 1. The newest ones are kept.
+        turn: u32,
+        /// Print the daemon's answer as JSON, with the turn's scheduling events.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Runs one `imperium harness` subcommand.
@@ -32,5 +43,10 @@ pub(crate) fn run(command: HarnessCommand) -> anyhow::Result<()> {
         HarnessCommand::List { json } => harness::list(json),
         HarnessCommand::Check { name } => harness::check(&name),
         HarnessCommand::Test { name } => harness::test(&name),
+        HarnessCommand::Replay {
+            session,
+            turn,
+            json,
+        } => harness::replay(session, turn, json),
     }
 }

@@ -4,11 +4,13 @@
 //! selects again, whatever happens to the files meanwhile.
 
 use imperium_engine::ratio::{
-    Harness, MainSystemText, MemoryJournal, Program, ROOT_MODEL, StoreJournal,
+    Harness, HarnessTape, HarnessWatch, MainSystemText, MemoryJournal, Program, ROOT_MODEL,
+    StoreJournal,
 };
 use imperium_protocol::methods::{
     HarnessConstant, HarnessInfo, HarnessPackage, HarnessProfile, HarnessPromptPreview,
-    HarnessSourceFile, HarnessesCheckResult, HarnessesListResult, HarnessesSourceResult,
+    HarnessSourceFile, HarnessesCheckResult, HarnessesListResult, HarnessesReplayResult,
+    HarnessesSourceResult,
 };
 
 use std::collections::BTreeMap;
@@ -16,6 +18,7 @@ use std::collections::BTreeMap;
 use super::create::EarlyHarness;
 use super::*;
 use crate::harnesses::{Choice, Selection};
+use crate::ratio_tapes::{TapeKeeper, Tapes};
 
 /// The meta key a session's selection is recorded under.
 const META_KEY: &str = "harness";
@@ -98,16 +101,38 @@ impl RootProfile {
     }
 }
 
+/// The kind of the error a replay that left its tape raises.
+const DIVERGED: &str = "Replay";
+
+/// The most scheduling events a replayed turn's result carries.
+const MAX_REPLAY_EVENTS: usize = 10_000;
+
+/// A recorded harness turn, ready to run again.
+struct RecordedTurn {
+    resolved: crate::harnesses::Resolved,
+    setup: imperium_engine::ratio::TurnSetup,
+    tape: String,
+    keys: imperium_engine::ratio::Keys,
+}
+
 /// What a selection's pinned package is, as clients see it.
 pub(crate) fn info(selection: &Selection) -> HarnessInfo {
-    let program = &selection.resolved.program;
+    HarnessInfo {
+        profile: selection.profile.clone(),
+        ..package_info(&selection.resolved)
+    }
+}
+
+/// What a compiled package is, as clients see it.
+fn package_info(resolved: &crate::harnesses::Resolved) -> HarnessInfo {
+    let program = &resolved.program;
     HarnessInfo {
         name: program.name.clone(),
         version: program.version.clone(),
         hash: Some(program.hash.clone()),
         closure_hash: Some(program.closure_hash.clone()),
-        source: Some(selection.resolved.source.clone()),
-        profile: selection.profile.clone(),
+        source: Some(resolved.source.clone()),
+        profile: None,
     }
 }
 
@@ -389,6 +414,21 @@ impl DaemonState {
             // A session that is not remembered keeps its Ratio state in memory.
             None => None,
         };
+        // Each turn's tape is kept beside the journal, for `harnesses.replay`: only where the key
+        // its digests are taken under is kept too.
+        let keeper = journal.filter(|_| remembered.is_some()).map(|journal| {
+            let resolved = &selection.resolved;
+            let file = resolved.path.as_ref().filter(|path| !path.is_dir());
+            Arc::new(TapeKeeper {
+                tapes: Tapes::of(journal),
+                spec: file.map_or_else(
+                    || resolved.program.name.clone(),
+                    |path| path.to_string_lossy().into_owned(),
+                ),
+                hash: resolved.program.hash.clone(),
+                closure_hash: resolved.program.closure_hash.clone(),
+            }) as Arc<dyn HarnessWatch>
+        });
         let (keys, store_journal): (_, Arc<dyn StoreJournal>) = match remembered {
             Some(pair) => pair,
             None => (
@@ -417,10 +457,10 @@ impl DaemonState {
                 logprobs: false,
                 thinking_cap: false,
             },
-            watch: None,
+            tape: keeper.is_some().then_some(HarnessTape::Record),
+            watch: keeper,
             keys,
             journal: store_journal,
-            tape: None,
             store: Arc::default(),
             limits: crate::harnesses::limits(&settings.ratio.limits),
         })
@@ -761,16 +801,8 @@ impl DaemonState {
             self.paths.config_dir(),
             &self.harness_sources(None, &self.settings(), None),
         )?;
-        let program = &resolved.program;
         Ok(HarnessesSourceResult {
-            harness: HarnessInfo {
-                name: program.name.clone(),
-                version: program.version.clone(),
-                hash: Some(program.hash.clone()),
-                closure_hash: Some(program.closure_hash.clone()),
-                source: Some(resolved.source.clone()),
-                profile: None,
-            },
+            harness: package_info(&resolved),
             files: files
                 .into_iter()
                 .map(|f| HarnessSourceFile {
@@ -778,6 +810,103 @@ impl DaemonState {
                     text: f.text,
                 })
                 .collect(),
+        })
+    }
+
+    /// `harnesses.replay`: runs recorded turn `turn` of session `id` again from its tape, on the
+    /// package it was recorded with. The session is neither read nor changed beyond its tape.
+    ///
+    /// # Errors
+    ///
+    /// No such session or recorded turn, a tape that changed or is another version's, or a package
+    /// that changed since.
+    pub(crate) async fn harnesses_replay(
+        self: Arc<Self>,
+        id: String,
+        turn: u32,
+    ) -> Result<HarnessesReplayResult, String> {
+        let state = Arc::clone(&self);
+        let opened = tokio::task::spawn_blocking(move || state.open_recorded_turn(&id, turn));
+        let recorded = opened.await.map_err(|error| error.to_string())??;
+        let program = &recorded.resolved.program;
+        let replayed = imperium_engine::ratio::replay_turn(
+            program,
+            &recorded.setup,
+            &recorded.tape,
+            &recorded.keys,
+            imperium_engine::ratio::lang::CancelToken::new(),
+        )
+        .await?;
+        let (reply, status, error, stopped) = match replayed.reply {
+            Ok(reply) => {
+                let text = if reply.labels.is_empty() {
+                    reply.text
+                } else {
+                    imperium_engine::ratio::redacted(&recorded.keys.redact(), &reply.text)
+                };
+                (Some(text), Some(reply.status), None, false)
+            }
+            Err((kind, message)) => {
+                let stopped = kind == DIVERGED;
+                (None, None, Some(format!("{kind}: {message}")), stopped)
+            }
+        };
+        let omitted = replayed.events.len().saturating_sub(MAX_REPLAY_EVENTS);
+        Ok(HarnessesReplayResult {
+            harness: package_info(&recorded.resolved),
+            turn,
+            ok: !stopped && replayed.report.diverged.is_empty(),
+            reply,
+            status,
+            error,
+            entries: replayed.report.entries,
+            replayed: replayed.report.replayed,
+            redacted: replayed.report.redacted,
+            diverged: replayed.report.diverged,
+            events: replayed
+                .events
+                .into_iter()
+                .take(MAX_REPLAY_EVENTS)
+                .collect(),
+            events_omitted: omitted as u64,
+        })
+    }
+
+    /// The tape of session `id`'s recorded turn, the package it ran and the session's keys.
+    fn open_recorded_turn(&self, id: &str, turn: u32) -> Result<RecordedTurn, String> {
+        // The id names a file: only one this daemon could have given.
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        if id.is_empty() || !id.chars().all(plain) {
+            return Err(format!("no session {id:?}"));
+        }
+        let journal = self
+            .remembered_journal(id)
+            .ok_or_else(|| format!("no session {id}"))?;
+        let (header, tape) = Tapes::of(&journal).read(turn)?;
+        // A project's package loads only from a trusted folder: the session's own, when it is
+        // open.
+        let project = self.session(id).map(|s| s.project_dir().to_owned());
+        let sources = self.harness_sources(
+            project.as_deref().map(Path::new),
+            &self.session_settings(id),
+            None,
+        );
+        let resolved =
+            crate::harnesses::resolve_in(&header.spec, self.paths.config_dir(), &sources)?;
+        let program = &resolved.program;
+        if program.hash != header.hash || program.closure_hash != header.closure_hash {
+            return Err(format!(
+                "{} changed since turn {turn} was recorded (it was {}, it is {}), so the turn \
+                 cannot be replayed",
+                program.name, header.hash, program.hash
+            ));
+        }
+        let keys = crate::ratio_state::session_keys(self.secrets().as_ref(), id)?;
+        Ok(RecordedTurn {
+            resolved,
+            setup: header.setup,
+            tape,
+            keys,
         })
     }
 
