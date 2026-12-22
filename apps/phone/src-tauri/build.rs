@@ -4,9 +4,17 @@
 //! permissions in the capability; `test/shell-config.test.ts` fails when they differ.
 
 fn main() {
-    tauri_build::try_build(
-        tauri_build::Attributes::new()
-            .app_manifest(tauri_build::AppManifest::new().commands(&["app_ready"])),
-    )
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "app_ready",
+            "computers",
+            "open_link",
+            "pair",
+            "reconnect",
+            "rpc_call",
+            "rpc_subscribe",
+            "unpair",
+        ]),
+    ))
     .expect("the phone app's build configuration is invalid");
 }

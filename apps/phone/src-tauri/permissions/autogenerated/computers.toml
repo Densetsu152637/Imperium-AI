@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-computers"
+description = "Enables the computers command without any pre-configured scope."
+commands.allow = ["computers"]
+
+[[permission]]
+identifier = "deny-computers"
+description = "Denies the computers command without any pre-configured scope."
+commands.deny = ["computers"]

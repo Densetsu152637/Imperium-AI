@@ -146,6 +146,22 @@ async fn a_phone_pairs_over_pinned_tls_and_approves_a_queued_action() {
         matches!(&refused, Err(LinkError::Rpc(error)) if error.code == -32005),
         "{refused:?}"
     );
+
+    // Revoked while connected: the link ends as one that is worth another try, and that try says
+    // that the phone is not paired any more.
+    assert!(daemon.devices().revoke(&paired.device_id).unwrap());
+    let lost = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Err(error) = connection.next_notification().await {
+                return error;
+            }
+        }
+    })
+    .await
+    .expect("the computer closes the revoked phone's link");
+    assert!(lost.is_retryable(), "{lost:?}");
+    let again = Connection::open(&transport, &paired.token, client()).await;
+    assert!(matches!(again, Err(LinkError::Unauthorized)));
 }
 
 #[tokio::test]

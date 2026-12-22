@@ -1,14 +1,8 @@
-:root {
-  color-scheme: dark light;
-  font-family: system-ui, sans-serif;
-}
-
-body {
-  margin: 0;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-    env(safe-area-inset-left);
-}
-
-main {
-  padding: 1.5rem;
-}
+/* The phone's stylesheet, in cascade order. Tokens and the list of glass surfaces are the shared
+   ones; the rest are the phone's rules for the shared components' classes and for its own layout. */
+@import "@imperium/ui/styles/tokens.css";
+@import "./styles/base.css";
+@import "./styles/controls.css";
+@import "./styles/components.css";
+@import "./styles/layout.css";
+@import "@imperium/ui/styles/glass.css";
