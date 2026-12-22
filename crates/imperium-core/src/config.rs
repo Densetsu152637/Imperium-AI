@@ -2,7 +2,7 @@
 //! written to the user's `config.toml`. The running daemon keeps the settings it started with;
 //! each entry's `restart` flag says when a restart is needed for a change to apply.
 
-use imperium_config::{SetError, SettingState};
+use imperium_config::{SetError, SettingState, Source};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     ConfigDescribeResult, ConfigEntry, ConfigSetParams, ConfigSetResult, PersonalitiesListResult,
@@ -21,7 +21,7 @@ pub(crate) fn describe(state: &DaemonState) -> Result<ConfigDescribeResult, Erro
     Ok(ConfigDescribeResult {
         entries: imperium_config::describe(&config)
             .iter()
-            .map(entry)
+            .map(|setting| applied_entry(state, setting))
             .collect(),
         user_file: paths.user_config_file().display().to_string(),
     })
@@ -98,7 +98,7 @@ pub(crate) fn set(
     Ok(ConfigSetResult {
         restart: updated.def.restart,
         overridden: updated.overridden(),
-        entry: entry(&updated),
+        entry: applied_entry(state, &updated),
     })
 }
 
@@ -170,6 +170,18 @@ pub(crate) fn personalities(state: &DaemonState) -> PersonalitiesListResult {
             .collect(),
         default: DEFAULT_PERSONALITY.into(),
     }
+}
+
+/// [`entry`] as the running daemon applies it: an `isolation.tier` no layer sets shows the tier
+/// the daemon resolved for this machine, not the built-in placeholder.
+fn applied_entry(daemon: &DaemonState, state: &SettingState) -> ConfigEntry {
+    let mut entry = entry(state);
+    if state.def.key == "isolation.tier" && state.source == Source::Default {
+        let tier = serde_json::Value::String(daemon.settings().isolation.tier.clone());
+        entry.default = tier.clone();
+        entry.value = tier;
+    }
+    entry
 }
 
 fn entry(state: &SettingState) -> ConfigEntry {

@@ -1,0 +1,54 @@
+{
+  "args": {
+    "repo": "C:/example/checkout",
+    "repoKey": "example/example-project",
+    "branch": "fix/lock-release",
+    "pr": "#123",
+    "check": {
+      "name": "unit",
+      "os": "ubuntu-latest",
+      "log": "not ok 14 - lock is released after a crash\n  AssertionError: lock still held after 30000ms"
+    },
+    "base": "origin/main",
+    "head": "1111111111111111111111111111111111111111"
+  },
+  "agents": {
+    "classify:unit": {
+      "class": "real",
+      "confidence": "high",
+      "cause": "The lock is not released after the thrown error.",
+      "signature": "AssertionError: lock still held",
+      "excerpt": "AssertionError: lock still held after 30000ms"
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "classify-failed": {
+      "tier": 2,
+      "args": {"pr": null, "standalone": true},
+      "agents": { "classify:unit": null },
+      "expect": { "labels": ["classify:unit"], "return": { "status": "failed", "class": null } }
+    },
+    "flake-rerun": {
+      "tier": 1,
+      "args": {"pr": null, "standalone": true},
+      "agents": {"classify:unit": {"class": "flake", "confidence": "medium", "cause": "Shared lock", "signature": "lock still held", "excerpt": "waiting for lock"}},
+      "expect": {"labels": ["classify:unit"], "return": {"status": "rerun-recommended", "class": "flake", "rerun": ["unit"]}}
+    },
+    "flake-confirmation": {
+      "tier": 2,
+      "args": {"pr": null, "standalone": true},
+      "agents": {
+        "classify:unit": {"class": "flake", "confidence": "medium", "cause": "Shared lock", "signature": "lock still held", "excerpt": "waiting for lock"},
+        "refute:unit": {"agree": true, "class": "flake", "reason": "The decisive line shows contention outside the latest change."}
+      },
+      "expect": {"labels": ["classify:unit", "refute:unit"], "return": {"status": "rerun-recommended", "class": "flake", "commit": null}}
+    },
+    "missing-evidence": {
+      "tier": 2,
+      "args": {"check": {"name": "unit"}},
+      "agents": {},
+      "expect": {"labels": [], "return": {"status": "handoff", "class": "unknown", "commit": null}}
+    }
+  }
+}

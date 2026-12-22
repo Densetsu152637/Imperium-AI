@@ -8,7 +8,7 @@ import { startPanel } from "./panels.ts";
 
 export default defineMod({
   id: "imperium-nursery",
-  permissions: ["sessions:read", "pets:read", "storage"],
+  permissions: ["sessions:read", "sessions:select", "pets:read", "storage"],
   contributes: {
     panels: [
       { id: "session", title: "Session nursery" },

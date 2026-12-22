@@ -234,6 +234,11 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn planned_context(&self, _model: &str) -> Option<u64> {
         None
     }
+    /// Records that the model's server refused a request as larger than `limit` tokens of
+    /// context, so [`LocalModels::planned_context`] answers at most that for every caller until
+    /// the runtime plans a different window (such as after a restart). A runtime that does not
+    /// keep it ignores the call.
+    fn note_context_limit(&self, _model: &str, _limit: u64) {}
     /// Tokens of reply a call on the model is reserved: its reply cap
     /// (`runtime.llamacpp.max_output_tokens` or the model's own), or what an uncapped reply is
     /// assumed to need; `None` when unknown. Mid-turn compaction leaves this much free.

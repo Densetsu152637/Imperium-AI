@@ -21,6 +21,12 @@ fn made_spill_dir(config: &SessionConfig) -> Option<std::path::PathBuf> {
 }
 
 impl Session {
+    /// Whether this session can still use its creator's explicit permission envelope.
+    pub fn has_permission_envelope(&self) -> bool {
+        self.envelope_expiry
+            .is_some_and(|expiry| imperium_api::time::unix_ms() < expiry)
+    }
+
     /// Starts the session's root agent task. Must be called from within a Tokio runtime.
     pub fn spawn(config: SessionConfig) -> std::io::Result<Self> {
         Self::spawn_with(config, SessionOptions::default())
@@ -56,6 +62,19 @@ impl Session {
         let project_dir = config.workspace.root_display();
         let isolation = config.workspace.isolation_label();
         let workspace = config.workspace.clone();
+        let permission_envelope = options
+            .permission_envelope
+            .filter(|_| !config.resume)
+            .and_then(|envelope| {
+                crate::permission_envelope::BoundEnvelope::new(
+                    envelope,
+                    &workspace,
+                    options.permission_envelope_root.as_deref(),
+                )
+            });
+        let envelope_expiry = permission_envelope
+            .as_ref()
+            .map(|envelope| envelope.expires_at_ms());
         let history = History::default();
         history.lock().extend(previous);
         let controls = Arc::new(Controls::new(config.resume_policy.clone()));
@@ -78,6 +97,11 @@ impl Session {
         if config.resume {
             reset_after_restart(&emitter, &history);
         }
+        let restart = if config.resume {
+            emitter.restart(&crate::scope_store::scopes_dir(&config.journal_path))
+        } else {
+            Restart::default()
+        };
         let inboxes = Arc::new(Inboxes::new(Arc::clone(&emitter), &history.lock()));
         let shared = SharedSlot::default();
         let bridge = Arc::new(BridgeResults::default());
@@ -92,6 +116,8 @@ impl Session {
                 effort: effort.clone(),
                 bridge: Arc::clone(&bridge),
                 replay: options.replay,
+                report_inbox: options.report_inbox,
+                permission_envelope,
                 root_agent: options.root_agent,
                 tool_edits: options.tool_edits,
                 tool_watch: options.tool_watch,
@@ -104,6 +130,7 @@ impl Session {
                 read_gate: options.read_gate,
             },
             Arc::clone(&model),
+            restart,
         ));
         Ok(Session {
             id,
@@ -111,6 +138,7 @@ impl Session {
             effort,
             project_dir,
             isolation,
+            envelope_expiry,
             workspace,
             controls,
             emitter,
@@ -306,12 +334,19 @@ impl Session {
 
     /// Stops all of the session's work: the root and every subagent halt at their next safe
     /// point (a tool call in flight finishes; a model request in flight is cancelled and sent
-    /// again on resume), holding no local-model slot, and queued messages wait. The stop is
-    /// journalled, so it survives a restart. Stopping a stopped session changes nothing.
+    /// again on resume), holding no local-model slot, and queued messages wait. A turn a Ratio
+    /// harness runs, the root's or a subagent's, has no safe point to go on from: it is
+    /// cancelled, with every call it has open, and reports so. The stop is journalled, so it
+    /// survives a restart. Stopping a stopped session changes nothing.
     pub fn stop(&self) {
         self.stop_processes();
         if !self.controls.is_stopped() {
             self.emitter.emit(ROOT_AGENT, SessionEvent::WorkStopped {});
+        }
+        // After the stop is set: a harness turn that registers from here on sees it and cancels
+        // itself (`Agent::run_ratio_turn`), so none slips between the two.
+        if let Some(shared) = self.shared.0.get() {
+            crate::ratio::cancel_runs(&shared.ratio_cancels);
         }
     }
 

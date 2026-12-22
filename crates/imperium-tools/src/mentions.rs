@@ -315,6 +315,10 @@ fn local_listing(workspace: &Workspace) -> Listing {
             } else if !directory && !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
             }
+            // What no file tool may read is not offered either.
+            if workspace.withheld_from_walk(&full) {
+                continue;
+            }
             let relative = entry
                 .path()
                 .strip_prefix(&base)

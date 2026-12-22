@@ -8,9 +8,9 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | List panels | Settings -> "Panels" | One row per panel (Environments, Sessions, Approvals, Agents, Review, Models, Telemetry, Resources, Usage, Worktrees, Preview, Browser, Files, plus mod panels): description "Shown in the workspace. Close it from its x as well." or "In its own window." with a "Dock" button, and a switch named after the panel |
+| 1 | List panels | Settings -> "Panels" | One row per panel (Projects, Approvals, Agents, Review, Models, Telemetry, Resources, Usage, Worktrees, Preview, Browser, Files, plus mod panels): description "Shown in the workspace. Close it from its x as well." or "In its own window." with a "Dock" button, and a switch named after the panel |
 | 2 | Hide and show | Toggle a switch off then on | Panel leaves/returns to the workspace; the command palette shows "Open <panel>" / "Close <panel>" |
-| 3 | Toggle by key | Ctrl+Shift+E/S/D/M/U/F | Environments, Sessions, Review, Models, Usage, Files toggle |
+| 3 | Toggle by key | Ctrl+Shift+E/D/M/U/F | Projects, Review, Models, Usage, Files toggle |
 | 4 | Panel menu | A panel's "<title> options" menu | Items: "Collapse/Expand all in this column", "Open in its own window", "Close panel" |
 | 5 | Edit layout | Titlebar "Edit layout" | Edit mode: columns show drag handles and "Drop a panel here"; "Remove column"; "Collapse/Expand <panel>" per panel; modules list "Modules in <panel>" |
 | 6 | Move and resize | Drag a panel to another column; drag a column edge | Layout updates live; minimum widths keep text readable; keyboard alternative exists (arrow-key move handles; verify) |

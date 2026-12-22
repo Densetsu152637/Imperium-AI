@@ -11,8 +11,11 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: ModelUnloadParams| {
+                    // Unloading stops a model other sessions may be using.
+                    let admitted = self.user_only_widening(false, "unload a model");
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         state
                             .unload_local_model(&params.model)
                             .await
@@ -155,8 +158,15 @@ impl Connection {
                     crate::onboarding::add_endpoint(&self.state, params)
                 })
             }
+            // Testing, downloading and benchmarking load models and spend disk, memory and
+            // (for an endpoint) the user's credit: the user's own calls.
             ModelTest::NAME => call_later::<ModelTest, _>(c.params.take(), c.later, |params| {
-                crate::onboarding::test_model(Arc::clone(&self.state), params)
+                let admitted = self.user_only_widening(false, "test a model");
+                let work = crate::onboarding::test_model(Arc::clone(&self.state), params);
+                async move {
+                    admitted?;
+                    work.await
+                }
             }),
             RuntimeStatus::NAME => call_later::<RuntimeStatus, _>(c.params.take(), c.later, |_| {
                 let state = Arc::clone(&self.state);
@@ -247,7 +257,12 @@ impl Connection {
             }),
             ModelDownload::NAME => {
                 call_later::<ModelDownload, _>(c.params.take(), c.later, |params| {
-                    crate::downloads::start(Arc::clone(&self.state), params)
+                    let admitted = self.user_only_widening(false, "download a model");
+                    let work = crate::downloads::start(Arc::clone(&self.state), params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             HfSearch::NAME => call_later::<HfSearch, _>(c.params.take(), c.later, |params| {
@@ -288,6 +303,7 @@ impl Connection {
                 })
             }
             ModelBench::NAME => call::<ModelBench>(c.params.take(), |params| {
+                self.user_only_widening(false, "benchmark a model")?;
                 crate::bench::start(Arc::clone(&self.state), params)
             }),
             ModelBenchResults::NAME => {

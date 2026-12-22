@@ -2,6 +2,7 @@ use imperium_api::LocalModels;
 use imperium_config::LocalModelSettings;
 use imperium_local::supervisor::SwapDirection;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::helpers::*;
@@ -91,7 +92,9 @@ async fn the_kv_pool_grows_on_demand_and_starts_small_again_after_an_unload() {
     );
     assert_eq!(log.launches("a"), 2);
 
-    // Once the sessions are done and the model is unloaded, it starts small again ...
+    // Once the sessions are done and the model is unloaded, and its grown pool is no longer
+    // remembered, it starts small again ...
+    supervisor.set_pool_memory(Duration::ZERO);
     drop((first, second));
     supervisor.unload_idle_now(Duration::ZERO).await;
     assert!(supervisor.loaded().is_empty());
@@ -325,4 +328,215 @@ async fn an_auto_initial_pool_starts_at_the_ceiling_and_never_grows() {
         );
     }
     assert_eq!(log.launches("a"), 1);
+}
+
+/// An agent's first request (about 14k tokens of prompt, past the 16384-token starting pool
+/// with its reply) loads the model once, at a pool that fits it.
+#[tokio::test]
+async fn a_first_request_past_the_starting_pool_loads_once() {
+    let (supervisor, log) = start_agent();
+    let _turn = supervisor.attach("a", "s/root");
+    for _ in 0..3 {
+        drop(
+            supervisor
+                .acquire_with("a", "s/root", small(14_000))
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(log.launches("a"), 1);
+    assert!(
+        log.args("a").contains("--ctx-size 32768 "),
+        "{}",
+        log.args("a")
+    );
+}
+
+/// A pool that grew and was then shrunk while idle comes back at the size it needed when the
+/// next first call loads the model soon after, and at the starting size much later.
+#[tokio::test(start_paused = true)]
+async fn a_shrunk_pool_is_reloaded_at_the_remembered_size_for_a_while() {
+    let (supervisor, log) = start_auto(64);
+    let first_call = |supervisor: Arc<imperium_local::supervisor::Supervisor>| async move {
+        drop(
+            supervisor
+                .acquire_with("a", "s/root", small(100))
+                .await
+                .unwrap(),
+        );
+    };
+    drop(
+        supervisor
+            .acquire_with("a", "s/root", small(20_000))
+            .await
+            .unwrap(),
+    );
+    supervisor
+        .execute(
+            imperium_local::residency::Action::ResizePool {
+                model: "a".into(),
+                tokens: 16_384,
+            },
+            imperium_local::residency::Reason::Shrink,
+        )
+        .await
+        .unwrap();
+    // The shrink's own reload is not a call: it comes back small.
+    assert!(log.args("a").contains("--ctx-size 16384 "));
+    supervisor.unload_idle_now(Duration::ZERO).await;
+    first_call(Arc::clone(&supervisor)).await;
+    assert!(
+        log.args("a").contains("--ctx-size 32768 "),
+        "{}",
+        log.args("a")
+    );
+    supervisor.unload_idle_now(Duration::ZERO).await;
+    tokio::time::advance(imperium_local::elastic::REMEMBER_POOL_FOR).await;
+    first_call(Arc::clone(&supervisor)).await;
+    assert!(
+        log.args("a").contains("--ctx-size 16384 "),
+        "{}",
+        log.args("a")
+    );
+}
+
+/// A pool shrunk while the model stays loaded grows back to the remembered size in one restart.
+#[tokio::test(start_paused = true)]
+async fn a_shrunk_pool_still_loaded_grows_straight_back_to_the_remembered_size() {
+    let (supervisor, log) = start_auto(64);
+    drop(
+        supervisor
+            .acquire_with("a", "s/root", small(100_000))
+            .await
+            .unwrap(),
+    );
+    supervisor
+        .execute(
+            imperium_local::residency::Action::ResizePool {
+                model: "a".into(),
+                tokens: 16_384,
+            },
+            imperium_local::residency::Reason::Shrink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(log.launches("a"), 2);
+    drop(
+        supervisor
+            .acquire_with("a", "s/root", small(20_000))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(log.launches("a"), 3);
+    assert!(
+        log.args("a").contains("--ctx-size 131072 "),
+        "{}",
+        log.args("a")
+    );
+}
+
+/// A call that needs the remembered pool starts its hour over; loading it from memory alone
+/// does not.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_needs_the_remembered_pool_keeps_it_remembered() {
+    let (supervisor, log) = start_auto(64);
+    let call = |prompt: u32| {
+        let supervisor = Arc::clone(&supervisor);
+        async move {
+            drop(
+                supervisor
+                    .acquire_with("a", "s/root", small(prompt))
+                    .await
+                    .unwrap(),
+            );
+        }
+    };
+    let minutes = |n: u64| tokio::time::advance(Duration::from_secs(n * 60));
+    call(20_000).await;
+    supervisor.unload_idle_now(Duration::ZERO).await;
+    // Once on the load itself, once on the loaded model that already fits it.
+    for loads_first in [false, true] {
+        minutes(50).await;
+        if loads_first {
+            call(100).await;
+        }
+        call(20_000).await;
+        minutes(5).await;
+        supervisor.unload_idle_now(Duration::ZERO).await;
+        minutes(15).await;
+        call(100).await;
+        assert!(
+            log.args("a").contains("--ctx-size 32768 "),
+            "{}",
+            log.args("a")
+        );
+        supervisor.unload_idle_now(Duration::ZERO).await;
+    }
+    // Small calls only loaded it since: the hour runs out.
+    minutes(45).await;
+    call(100).await;
+    assert!(
+        log.args("a").contains("--ctx-size 16384 "),
+        "{}",
+        log.args("a")
+    );
+}
+
+/// While a model restarts to grow its pool, the waiting call is told so, also while the new
+/// server starts.
+#[tokio::test]
+async fn a_restart_names_the_growth_while_the_model_comes_back() {
+    let (supervisor, log) = start_auto(64);
+    drop(
+        supervisor
+            .acquire_with("a", "s/root", small(100))
+            .await
+            .unwrap(),
+    );
+    log.launch_ms.store(2_000, Ordering::SeqCst);
+    let grower = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move {
+            supervisor
+                .acquire_with("a", "s/root", small(20_000))
+                .await
+                .map(drop)
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while log.launches("a") < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the model restarts");
+    assert_eq!(
+        supervisor.wait_reason("s/root"),
+        Some(imperium_api::LocalWait::GrowingPool)
+    );
+    grower.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_context_lowers_the_planned_window_for_every_agent() {
+    let (supervisor, _) = start_auto(64);
+    assert_eq!(supervisor.planned_context("a"), Some(262_144));
+    // A limit above the plan, or none, changes nothing.
+    supervisor.note_context_limit("a", 300_000);
+    supervisor.note_context_limit("a", 0);
+    assert_eq!(supervisor.planned_context("a"), Some(262_144));
+    supervisor.note_context_limit("a", 20_736);
+    assert_eq!(supervisor.planned_context("a"), Some(20_736));
+    // A later, larger report does not raise it again.
+    supervisor.note_context_limit("a", 30_000);
+    assert_eq!(supervisor.planned_context("a"), Some(20_736));
+    // A new plan (the settings changed the window) starts afresh.
+    supervisor.set_model_settings(only(
+        "a",
+        LocalModelSettings {
+            context: Some(40_000.into()),
+            ..LocalModelSettings::default()
+        },
+    ));
+    assert_eq!(supervisor.planned_context("a"), Some(40_000));
 }

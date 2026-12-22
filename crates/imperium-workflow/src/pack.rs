@@ -28,12 +28,17 @@ use serde::Deserialize;
 
 use crate::text::{self, links, terms};
 
+mod ratio;
+mod scoped;
 mod skills;
 mod table;
+mod version;
 
+use scoped::ScopedFolder;
 use skills::{plugin_name, qualify, read_skills};
 pub(crate) use table::Row;
 use table::{noted_root_sections, table_rows};
+pub use version::newest_installed;
 
 /// The manifest file a pack may carry.
 const MANIFEST: &str = "imperium-workflow.toml";
@@ -77,6 +82,10 @@ pub struct Pack {
     pub root: PathBuf,
     /// The entry index, always loaded.
     pub entry: String,
+    /// The Imperium host entry, when the pack specifies one or ships the legacy companion.
+    pub host_entry: Option<String>,
+    claude_entry: Option<String>,
+    ratio_packages: BTreeMap<String, String>,
     /// Files every agent in a role must load.
     pub roles: BTreeMap<String, Vec<String>>,
     /// The files and sections the index offers beyond what each role must load.
@@ -87,6 +96,8 @@ pub struct Pack {
     /// The namespace of the pack's skills: the manifest's `skills_prefix`, else the name in
     /// `.claude-plugin/plugin.json`.
     pub skills_prefix: Option<String>,
+    /// The release version in `.claude-plugin/plugin.json`.
+    pub version: Option<String>,
     /// The skills in `skills/`.
     pub skills: Vec<PackSkill>,
     /// Problems worth telling the user about when the pack loads.
@@ -109,6 +120,51 @@ struct Manifest {
     roles: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     skills_prefix: Option<String>,
+    hosts: Option<Hosts>,
+    #[serde(default)]
+    ratio: ratio::Ratio,
+}
+
+impl Manifest {
+    fn read(root: &Path, tree: &dyn Tree) -> Result<Self, PackError> {
+        match tree.manifest(root)? {
+            Some(text) => toml::from_str(&text).map_err(|error| {
+                PackError::Manifest(root.join(MANIFEST).display().to_string(), error.to_string())
+            }),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// The entry, host and role files the manifest names that are not files inside the pack.
+    /// Ratio packages are checked where they are read; `local_paths` names files of the user's.
+    fn missing_paths(&self, tree: &dyn Tree) -> Vec<String> {
+        let hosts = self.hosts.iter().flat_map(|hosts| {
+            [&hosts.imperium, &hosts.claude, &hosts.claude_code]
+                .into_iter()
+                .flatten()
+        });
+        self.entry
+            .iter()
+            .chain(hosts)
+            .chain(self.roles.values().flatten())
+            .filter(|path| {
+                !text::resolve_link("", "", path).is_some_and(|resolved| {
+                    tree.is_contained_file(resolved.split('#').next().unwrap_or_default())
+                })
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct Hosts {
+    imperium: Option<String>,
+    claude: Option<String>,
+    #[serde(rename = "claude-code")]
+    claude_code: Option<String>,
 }
 
 /// Why a folder is not a loadable pack.
@@ -120,13 +176,30 @@ pub enum PackError {
     /// The manifest could not be read or is invalid; holds the pack's name and the reason.
     #[error("{0}: {1}")]
     Manifest(String, String),
+    /// The manifest names files the pack does not have, so none of the pack is used.
+    #[error(
+        "{manifest}: pack version {version} names missing files: {}; the pack is not active",
+        .paths.join(", ")
+    )]
+    MissingPaths {
+        manifest: String,
+        version: String,
+        paths: Vec<String>,
+    },
 }
 
 /// Where a pack's files are read from: a folder, or a snapshot of one.
 pub(crate) trait Tree {
     /// A file's text, by `/`-separated path relative to the pack.
     fn read(&self, path: &str) -> Option<String>;
+    fn manifest(&self, _root: &Path) -> Result<Option<String>, PackError> {
+        Ok(self.read(MANIFEST))
+    }
     fn is_file(&self, path: &str) -> bool;
+    /// Whether a normalized relative path names a file within this tree.
+    fn is_contained_file(&self, path: &str) -> bool {
+        self.is_file(path)
+    }
     /// The names of the entries directly in `dir`, sorted.
     fn children(&self, dir: &str) -> Vec<String>;
 }
@@ -140,6 +213,14 @@ impl Tree for Folder<'_> {
 
     fn is_file(&self, path: &str) -> bool {
         self.0.join(path).is_file()
+    }
+
+    fn is_contained_file(&self, path: &str) -> bool {
+        let Ok(root) = std::fs::canonicalize(self.0) else {
+            return false;
+        };
+        std::fs::canonicalize(self.0.join(path))
+            .is_ok_and(|file| file.starts_with(&root) && file.is_file())
     }
 
     fn children(&self, dir: &str) -> Vec<String> {
@@ -164,10 +245,31 @@ impl Pack {
         Self::read(root, name, &Folder(root))
     }
 
+    /// Reads an explicitly selected local pack without following paths outside its root.
+    ///
+    /// The returned pack retains the usual import containment rules. An existing manifest
+    /// must be readable and valid, even if the pack would otherwise load by convention.
+    pub fn load_local_checked(root: &Path) -> Result<Self, PackError> {
+        let canonical = std::fs::canonicalize(root)
+            .map_err(|error| PackError::Manifest(root.display().to_string(), error.to_string()))?;
+        let folder = ScopedFolder(&canonical);
+        folder.validate_agents()?;
+        let name = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "workflow".into());
+        Self::read(&canonical, name, &folder)
+    }
+
     /// The pack marked as configured by the user.
     pub fn trusted(mut self) -> Self {
         self.trusted = true;
         self
+    }
+
+    /// The declared Ratio package names and their normalized paths relative to this pack.
+    pub fn ratio_packages(&self) -> &BTreeMap<String, String> {
+        &self.ratio_packages
     }
 
     /// Reads a pack from `tree`, named `default_name` unless its manifest names it.
@@ -176,20 +278,43 @@ impl Pack {
         default_name: String,
         tree: &dyn Tree,
     ) -> Result<Self, PackError> {
-        let manifest: Manifest = match tree.read(MANIFEST) {
-            Some(text) => toml::from_str(&text).map_err(|error| {
-                PackError::Manifest(root.join(MANIFEST).display().to_string(), error.to_string())
-            })?,
-            None => Manifest::default(),
-        };
+        let manifest = Manifest::read(root, tree)?;
+        let version = version::plugin_version(tree);
+        let version_name = version.as_deref().unwrap_or("unknown");
+        let missing = manifest.missing_paths(tree);
+        if !missing.is_empty() {
+            return Err(PackError::MissingPaths {
+                manifest: root.join(MANIFEST).display().to_string(),
+                version: version_name.to_string(),
+                paths: missing,
+            });
+        }
         let entry = manifest.entry.unwrap_or_else(|| "AGENTS.md".into());
         let index = tree
             .read(&entry)
             .ok_or_else(|| PackError::NoEntry(root.display().to_string(), entry.clone()))?;
+        let (host_entry, claude_entry) = match manifest.hosts {
+            Some(hosts) => (hosts.imperium, hosts.claude_code.or(hosts.claude)),
+            None => (tree.is_file("CLAUDE.md").then(|| "CLAUDE.md".into()), None),
+        };
+        let host_entry = host_entry.filter(|host| host != &entry);
+        let claude_entry =
+            claude_entry.filter(|claude| claude != &entry && host_entry.as_ref() != Some(claude));
         let mut pack = Pack {
             name: manifest.name.unwrap_or(default_name),
             root: root.to_path_buf(),
             entry: entry.clone(),
+            host_entry,
+            claude_entry,
+            ratio_packages: manifest.ratio.package_paths(root, tree).map_err(
+                |error| match error {
+                    PackError::Manifest(manifest, reason) => PackError::Manifest(
+                        manifest,
+                        format!("{reason} (pack version {version_name})"),
+                    ),
+                    other => other,
+                },
+            )?,
             roles: manifest.roles,
             candidates: Vec::new(),
             trusted: false,
@@ -198,6 +323,7 @@ impl Pack {
                 .map(|prefix| prefix.trim().to_string())
                 .filter(|prefix| !prefix.is_empty())
                 .or_else(|| plugin_name(tree)),
+            version,
             skills: read_skills(tree),
             warnings: Vec::new(),
             shared: BTreeSet::new(),
@@ -526,6 +652,77 @@ impl Pack {
         }
     }
 
+    pub(crate) fn claude_entry(&self, path: &str) -> bool {
+        self.claude_entry
+            .as_deref()
+            .is_some_and(|entry| path.eq_ignore_ascii_case(entry))
+    }
+
+    /// Converts a skill reference into the path of its actual file in the pack.
+    pub(crate) fn reference_path(&self, reference: &str) -> Option<String> {
+        let Some(rest) = reference.strip_prefix("skill:") else {
+            return Some(reference.to_string());
+        };
+        let (name, file) = rest.split_once('/').unwrap_or((rest, "SKILL.md"));
+        let skill = self.skill_named(name)?;
+        Some(format!("{}/{file}", skill.dir))
+    }
+
+    pub(crate) fn serve_links(&self, reference: &str, content: &str) -> String {
+        let local = format!("{}:", self.name);
+        let file = self.reference_path(reference);
+        // A script or other non-Markdown file is served as written: it has to run.
+        let is_script = file.as_deref().is_some_and(|file| {
+            Path::new(file).extension().is_some_and(|extension| {
+                !["md", "markdown", "mdc", "txt"]
+                    .iter()
+                    .any(|markdown| extension.eq_ignore_ascii_case(markdown))
+            })
+        });
+        if is_script {
+            return content.to_string();
+        }
+        // Code keeps real paths, so a command in it can still run.
+        let root = format!("{}/", self.root.display());
+        let content = text::map_prose(content, |prose| {
+            prose
+                .replace("${CLAUDE_PLUGIN_ROOT}/", &local)
+                .replace(&root, &local)
+        });
+        let Some(file) = file else {
+            return content;
+        };
+        // Only Markdown has Markdown links: in a script, `rows[g](p)` is a call.
+        if !Path::new(&file)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            return content;
+        }
+        text::rewrite_links(&content, |target| {
+            if let Some(rooted) = target.strip_prefix(&local) {
+                let resolved = text::resolve_link("", &file, rooted)?;
+                let normalised = self.normalise(&resolved);
+                return normalised.starts_with("skill:").then_some(normalised);
+            }
+            let path = target.split_once('#').map_or(target, |(path, _)| path);
+            if target.is_empty() || path.contains(':') || path.starts_with('/') {
+                return None;
+            }
+            match text::resolve_link(parent(&file), &file, target) {
+                Some(resolved) => {
+                    let normalised = self.normalise(&resolved);
+                    Some(if normalised.starts_with("skill:") {
+                        normalised
+                    } else {
+                        format!("{local}{normalised}")
+                    })
+                }
+                None => Some(format!("{target}) (outside workflow pack")),
+            }
+        })
+    }
+
     /// The text a reference (no anchor) points at, from the pack's files: a file, a skill's
     /// `SKILL.md`, or a skill's supporting file.
     pub(crate) fn target_text(&self, base: &str, tree: &dyn Tree) -> Option<String> {
@@ -548,6 +745,17 @@ impl Pack {
     /// The text a reference (no anchor) points at, read from the pack's folder.
     pub(crate) fn read_target(&self, base: &str) -> Option<String> {
         self.target_text(base, &Folder(&self.root))
+    }
+
+    /// Reads a target from the pack with containment checks, including a skill's main file.
+    pub(crate) fn read_local_target(&self, base: &str) -> Option<String> {
+        let root = std::fs::canonicalize(&self.root).ok()?;
+        let folder = ScopedFolder(&root);
+        if base.starts_with("skill:") && !base.contains('/') {
+            self.target_text(&format!("{base}/SKILL.md"), &folder)
+        } else {
+            self.target_text(base, &folder)
+        }
     }
 
     /// The pack's skill a full name (`<prefix>:<name>`, or a bare name when the pack has no

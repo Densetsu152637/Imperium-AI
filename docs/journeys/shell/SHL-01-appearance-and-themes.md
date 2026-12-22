@@ -20,7 +20,7 @@ Steps
 | 10 | Density | Select "Density": Compact, Comfortable, Spacious | Spacing between and inside panels changes |
 | 11 | Message font | Select "Message font": Sans-serif, Serif, Monospace | Conversation text face changes (code stays monospace) |
 | 12 | Reduce motion | Toggle "Reduce motion" | Animations and transitions stop (spinners become static, panel slides instant); the OS setting also counts |
-| 13 | Reset | "reset" next to each changed row; or Settings -> Data and storage "Reset app settings" | Defaults return |
+| 13 | Reset | "Reset" next to each changed row; or Settings -> Data and storage "Reset app settings" (asks first, then offers Undo: SHL-06 step 8) | Defaults return |
 
 Settings covered here (app settings in the local settings document; none are daemon settings)
 `theme`, `darkPalette`, `lightPalette`, `accent`, `transparency`, `windowTransparency`, `glassTransparency`, `uiScale`, `proseScale`, `codeScale`, `maxProseCh`, `density`, `proseFont`, `reduceMotion`.
@@ -37,7 +37,7 @@ Edge and error branches
 | 8 | Interface scale 300% at 560px | Layout stays usable; no clipped controls; panels may collapse to sheets |
 | 8 | Message text 50% | Still selectable and readable by zoom; no overlap |
 | 12 | Motion triggered from script (palette, tour) | Respects `reduceMotion` and the OS preference |
-| 13 | Reset app settings | Keeps tour and tips seen; shows the count of changed settings in its description |
+| 13 | Reset app settings | Keeps the tour and tips seen, mods turned on or off, and favourite and hidden models; shows the count of changed settings in its description |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |
@@ -51,5 +51,6 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: step 13: the row button reads "Reset"; Reset app settings asks first and can be undone (S-08).
 - 2026-12-20 UX-REWORK/shell-1: new accent "Sky": sky blue with white ink on the light themes (#0273ae), a lighter sky with dark ink on dark (#38bdf8). The default stays White, which the light palettes draw as their own ink. Step 4 changed (owner request).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: Sky is now light sky #38bdf8 with navy ink #082f49 on the light themes, and is clearly unlike Blue. Checked controls, selected bars, meters and dots use a deeper sky (#0277b5, --accent-strong) to keep 3:1. The focus ring is #0369a1 and accent text #075985.

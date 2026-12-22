@@ -7,8 +7,10 @@ import { snapshotSessions } from "@imperium/client";
 
 import { environmentById } from "../environments/byId";
 import { useMainContextMods } from "../mods/MainContextHost";
+import { markModSwitch } from "../mods/switchGuard";
 import { modEnabled } from "../settings/settings";
 import { useDaemon } from "../shared/DaemonControl";
+import { emitPanelEvent } from "../shared/panelWindows";
 import type { ConnectionSinks } from "./connection/sinks";
 import { useAutoConnect, useConnection } from "./connection/useConnection";
 import type { AppState } from "./useAppState";
@@ -45,7 +47,7 @@ const connectionSinks = ({ isDetached, modBus, settingsModel, store, envs, overl
 });
 
 /** What a detached window copies from the main window's layout as it changes. */
-const selectionFollower = ({ envs, store }: AppState) => ({ setEnvId: envs.setEnvId, setEnvView: envs.setEnvView, setSelected: store.setSelected });
+const selectionFollower = ({ envs, store }: AppState) => ({ setEnvId: envs.setEnvId, setSelected: store.setSelected });
 
 /** Connects the window: runs its start-up effects, opens the daemon connection and keeps the saved state current. */
 export function useDaemonLink(state: AppState) {
@@ -60,18 +62,30 @@ export function useDaemonLink(state: AppState) {
   const daemon = useDaemon(() => void connect(), connected, !isDetached);
   usePersistence(
     isDetached,
-    { envId: envs.envId, selected: store.selected, envView: envs.envView, shapes: layout.shapes, detached: layout.detached, sessionSort: state.sessionSort },
+    { envId: envs.envId, selected: store.selected, collapsedProjects: state.collapsedProjects, shapes: layout.shapes, detached: layout.detached, sessionSort: state.sessionSort },
     { sessions: store.sessions, environments: envs.environments, connected },
   );
   useAutoConnect(connection);
   // One caller per connection, so the picker is not handed a new function on every render.
   const cloudCall = useMemo(() => (client ? <T,>(method: string, params?: unknown) => client.call<T>(method, params) : null), [client]);
   useHiddenModelsSync(client, isDetached, settings.modelMarks);
+  // Filled in by useAppModel once the session actions exist (a mod's `sessions.select` lands there).
+  const selectRef = useRef<(sessionId: string) => void>(() => undefined);
   const modHost = useMemo(
-    () => ({ sessions: snapshotSessions(store.allSessions, envs.environments, environmentById), selected: store.selected, client }),
-    [store.allSessions, envs.environments, store.selected, client],
+    () => ({
+      sessions: snapshotSessions(store.allSessions, envs.environments, environmentById),
+      selected: store.selected,
+      client,
+      // A panel window asks the main window, which owns the selection.
+      select: (sessionId: string) => {
+        if (isDetached) return void emitPanelEvent({ kind: "select", sessionId });
+        markModSwitch();
+        selectRef.current(sessionId);
+      },
+    }),
+    [store.allSessions, envs.environments, store.selected, client, isDetached],
   );
   // Trusted mods the daemon vouches for at load run in this window; the rest keep their frames.
   const mainMods = useMainContextMods(data.mods, (mod) => modEnabled(settings, mod), modBus, modHost);
-  return { appRoot, connect, known: connection.known, daemon, cloudCall, modHost, mainMods };
+  return { appRoot, selectRef, connect, known: connection.known, daemon, cloudCall, modHost, mainMods };
 }

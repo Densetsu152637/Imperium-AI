@@ -1,12 +1,31 @@
 use super::*;
+use imperium_protocol::methods::SessionMode;
 
-/// A session's harness request as [`DaemonState::early_harness`] answers it: the spec, the hash
-/// a recorded selection pinned, and what selecting it gave.
-pub(super) type EarlyHarness = (
-    String,
-    Option<String>,
-    Result<crate::harnesses::Choice, String>,
-);
+/// A session's harness request as [`DaemonState::early_harness`] answers it.
+pub(super) struct EarlyHarness {
+    /// What is recorded as the session's selection.
+    pub spec: String,
+    /// The hash a recorded selection pinned.
+    pub pinned_hash: Option<String>,
+    /// What selecting it gave.
+    pub choice: Result<crate::harnesses::Choice, String>,
+    /// What to tell the user about a choice that stands in for another.
+    pub notice: Option<String>,
+}
+
+impl EarlyHarness {
+    pub(super) fn new(
+        spec: String,
+        choice: Result<crate::harnesses::Choice, String>,
+    ) -> EarlyHarness {
+        EarlyHarness {
+            spec,
+            pinned_hash: None,
+            choice,
+            notice: None,
+        }
+    }
+}
 
 impl DaemonState {
     /// The workspace for a session in `project_dir` (plus `folders`) under `runtime`, with the
@@ -379,7 +398,7 @@ impl DaemonState {
 
     /// Waits for the root agent's turn to end, returning its reply. Permission requests from
     /// any of the session's agents are queued as approval requests, since nobody may be
-    /// watching the session.
+    /// watching the session. Archiving the session ends the wait with an error.
     pub async fn wait_for_turn(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -387,7 +406,7 @@ impl DaemonState {
         timeout: std::time::Duration,
     ) -> Result<String, String> {
         let mut reply = String::new();
-        let outcome = tokio::time::timeout(timeout, async {
+        let turn = async {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -414,8 +433,17 @@ impl DaemonState {
                     _ => {}
                 }
             }
-        })
-        .await;
+        };
+        // Archiving stops the session, so its turn never ends; the handle held here would keep
+        // that turn waiting for a resume.
+        let ended = async {
+            tokio::select! {
+                biased;
+                ended = turn => ended,
+                () = self.until_archived(session.id()) => Err("the session was archived".to_string()),
+            }
+        };
+        let outcome = tokio::time::timeout(timeout, ended).await;
         match outcome {
             Ok(Ok(())) => Ok(reply.trim().to_string()),
             Ok(Err(message)) => Err(message),
@@ -426,7 +454,15 @@ impl DaemonState {
         }
     }
 
-    /// Answers a session's permission request through the approval queue.
+    /// Waits until the session `id` is archived.
+    pub(crate) async fn until_archived(&self, id: &str) {
+        while !self.is_archived(id) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Answers a session's permission request through the approval queue. A request of a session
+    /// archived meanwhile is denied without asking.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -434,12 +470,20 @@ impl DaemonState {
         tool: &str,
         summary: String,
     ) {
+        // Held while the card is queued: archiving lists the session here and then takes its
+        // cards back, so a card is either taken back there or not queued at all.
+        let archived = self.archived_map();
+        if archived.contains_key(session.id()) {
+            let _ = session.respond(request_id, PermissionDecision::Deny);
+            return;
+        }
         let answer = self.approvals.request_for_session(
             self,
             "tool",
             session.id(),
             format!("{tool} in session {}: {summary}", session.id()),
         );
+        drop(archived);
         let session = Arc::clone(session);
         tokio::spawn(async move {
             let decision = if answer.await.unwrap_or(false) {
@@ -481,7 +525,7 @@ impl DaemonState {
         };
         let profile_agent = early_harness
             .as_ref()
-            .and_then(|early| early.2.as_ref().ok())
+            .and_then(|early| early.choice.as_ref().ok())
             .and_then(crate::harnesses::Choice::agent)
             .cloned();
         // A resumed session keeps the tools and instructions of the profile it started with,
@@ -489,7 +533,7 @@ impl DaemonState {
         // selects, never widens it.
         let resumed_profile = match options.resume_id.as_deref() {
             Some(id) if options.eval.is_none() => self
-                .resumed_root_profile(id, early_harness.as_ref().map(|early| &early.2))
+                .resumed_root_profile(id, early_harness.as_ref().map(|early| &early.choice))
                 .map_err(CreateError::Harness)?,
             _ => None,
         };
@@ -550,12 +594,34 @@ impl DaemonState {
             fixed_rules,
             repository_rules,
         )?;
+        envelopes::check_envelope_workspace(&options, &workspace)?;
         // An evaluation session (a headless run) never starts a process on this machine, in any
         // permission mode and any tier: its commands run only in a throwaway sandbox, and none
         // exists yet. The flag is on the workspace, so every
         // subagent's workspace and every background command has it too.
-        if eval.is_some() {
+        if let Some(eval) = &eval {
             workspace = workspace.without_host_processes();
+            // With a throwaway sandbox, commands run in it against the run's copy (the
+            // session's only folder); the environment's path grants, which name host folders,
+            // do not apply there (its read grants are the run's own `--sandbox-read`).
+            if let Some(tier) = eval.run.sandbox_tier() {
+                // Rules naming the original's paths (`Read(/abs/orig/secrets/**)`) cover the
+                // copy too: the session's folder is the copy.
+                let mut permissions = workspace.permissions().clone();
+                if let Some(original) = eval.run.sandbox_original() {
+                    let mut from = vec![original.display().to_string()];
+                    if let Ok(real) = original.canonicalize() {
+                        from.push(real.display().to_string());
+                    }
+                    let from: Vec<&str> = from.iter().map(String::as_str).collect();
+                    permissions = permissions
+                        .with_paths_mirrored(&from, &tier.workspace().display().to_string());
+                }
+                workspace = workspace
+                    .without_grants()
+                    .with_permissions(permissions)
+                    .with_sandbox(imperium_tools::Sandbox::Throwaway(tier));
+            }
             // A remote runtime's folders are reached only through its client, a process on
             // this machine, so every tool would fail mid-run: refused before the session starts.
             if workspace.runtime().is_some() {
@@ -594,8 +660,9 @@ impl DaemonState {
         workspace = workspace.with_session_gh(session_gh);
         // An environment's sessions also get its repositories' worktrees, unless it turned them
         // off. A session started on its own worktrees keeps to them, so its edits stay apart
-        // from the user's checkout.
-        if options.worktrees.is_empty()
+        // from the user's checkout. An approval reference opens only its approved folder.
+        if options.permission_envelope_root.is_none()
+            && options.worktrees.is_empty()
             && eval.is_none()
             && options
                 .environment_id
@@ -604,6 +671,12 @@ impl DaemonState {
                 .is_some_and(|env| env.project_worktrees)
         {
             workspace = workspace.with_project_worktrees();
+        }
+        // A session on its own worktrees commits through the repository's git folder, which
+        // lies outside them.
+        if !options.worktrees.is_empty() {
+            workspace =
+                workspace.with_worktree_git(crate::worktrees::command_git(&options.worktrees));
         }
         let unattended = options.background || !options.pre_approved.is_empty();
         // Saved allow rules that are not applied, named once: in the first session someone
@@ -732,23 +805,6 @@ impl DaemonState {
                 &env_config.repo_disabled_plugins,
             )
         };
-        // An evaluation that runs an agent file as its root reads the file the way a delegation
-        // would find it.
-        let root_agent = match eval.as_ref().and_then(|eval| eval.agent.as_deref()) {
-            Some(name) => Some(
-                self.extensions(
-                    project_dir_path,
-                    settings,
-                    None,
-                    options.environment_id.as_deref(),
-                    &env_config.repo_disabled_plugins,
-                )
-                .agent(name)
-                .cloned()
-                .ok_or_else(|| CreateError::Runtime(format!("no agent file named {name:?}")))?,
-            ),
-            None => None,
-        };
         // A profile also keeps servers from starting at all: a project's own `.mcp.json` names
         // commands, and an agent that may write files must not get one run by starting a session.
         if let Some((profile, _)) = &bound {
@@ -758,19 +814,55 @@ impl DaemonState {
                 .plugins
                 .set_filter(Arc::new(move |name| profile.allows_plugin(name)));
         }
-        let (context, personality) = if eval.is_some() {
-            (None, None)
+        let (context, personality) = if let Some(eval) = &eval {
+            let context = eval
+                .workflow_pack
+                .as_ref()
+                .map(|pack| Arc::new(ContextIndex::pack_only(project_dir_path, pack.clone())));
+            (context, None)
         } else {
             (
                 self.context(project_dir_path, &mut notices),
-                self.personality(&settings.policy.personality, &mut notices),
+                self.personality(
+                    &settings.policy.personality,
+                    settings.policy.voice_strength,
+                    &mut notices,
+                ),
             )
         };
         if let Some(index) = &context {
             super::extensions::with_pack_agents(&mut extensions, index);
         }
+        // A named eval root with a workflow pack resolves from the same pack as delegation.
+        // Keep the existing explicit agent lookup for evaluations without a workflow pack.
+        let root_agent = match eval.as_ref().and_then(|eval| eval.agent.as_deref()) {
+            Some(name) => {
+                let agent = if context.is_some() {
+                    extensions.agent(name).cloned()
+                } else {
+                    self.extensions(
+                        project_dir_path,
+                        settings,
+                        None,
+                        options.environment_id.as_deref(),
+                        &env_config.repo_disabled_plugins,
+                    )
+                    .agent(name)
+                    .cloned()
+                };
+                let agent = agent
+                    .ok_or_else(|| CreateError::Runtime(format!("no agent file named {name:?}")))?;
+                Some(agent)
+            }
+            None => None,
+        };
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
+        // Commands that run with the user's own rights because the OS sandbox is not available
+        // here: said once per session, in its transcript (the header keeps showing it).
+        if !resume {
+            notices.extend(self.isolation_notice(&workspace));
+        }
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {
             Some(id) => id,
             None => new_session_id().map_err(|error| CreateError::Start(error.to_string()))?,
@@ -817,6 +909,10 @@ impl DaemonState {
         // moves into the session.
         let file_roots = crate::files::roots_of(&workspace, &options.worktrees);
         let files_remote = !local;
+        // Evaluations return delegated reports inline, including with a workflow pack.
+        let report_inbox = context.as_ref().filter(|_| eval.is_none()).and_then(|_| {
+            crate::report_inbox::ScratchInbox::registered(self.me.clone(), &id, &file_roots)
+        });
         if resume {
             // A resumed session keeps its pin and its title.
             let meta = std::fs::read_to_string(self.meta_path(&id))
@@ -1005,26 +1101,73 @@ impl DaemonState {
                 // profile's tools and body into the prompt the way the harness session would,
                 // so the preview prints what the entry sees.
                 None => {
-                    if let Some(spec) = &eval.preview_harness {
-                        profile_agent = crate::harnesses::select(
-                            spec,
-                            &self.harness_profiles(),
-                            &settings.harness.settings,
-                            self.paths.config_dir(),
-                            &self.harness_sources(
-                                Some(Path::new(project_dir)),
-                                settings,
-                                options.environment_id.as_deref(),
-                            ),
-                            &self.settings().harness.offered,
+                    // No `--harness`: the run's mode decides, as for an interactive session
+                    // (`--mode`, else chat for a run that named no environment, else the
+                    // environment's default). A preview shows the native prompt unless it names
+                    // a harness.
+                    let named = eval.mode;
+                    let mode = named.or(options.mode).unwrap_or_else(|| {
+                        Self::default_mode(
+                            options.environment_id.as_deref(),
+                            settings.ratio.enabled,
                         )
-                        .map_err(|error| {
-                            CreateError::Harness(format!("--harness {spec}: {error}"))
-                        })?
-                        .agent()
-                        .cloned();
+                    });
+                    // The environment defaults to code: when that cannot run, the run keeps the
+                    // tools and instructions of the profile code mode would have used.
+                    let code_by_default = named.or(options.mode).is_none()
+                        && Self::default_mode(options.environment_id.as_deref(), true)
+                            == SessionMode::Code;
+                    if mode == SessionMode::Code && eval.preview_harness.is_none() && !eval.preview
+                    {
+                        let spec = self.code_harness_spec();
+                        match self.ratio_harness(
+                            eval,
+                            &spec,
+                            settings,
+                            Path::new(project_dir),
+                            options.environment_id.as_deref(),
+                        ) {
+                            Ok((harness, agent)) => {
+                                profile_agent = agent;
+                                harness
+                            }
+                            // The default that cannot run falls back to chat with a notice, as
+                            // an interactive session does; a `--mode code` the user named is
+                            // refused.
+                            Err(error) if named.is_none() => {
+                                notices.push(format!(
+                                    "The default mode for this run is code, but its harness \
+                                     {spec} cannot run, so it runs in chat mode: {error}"
+                                ));
+                                profile_agent = self.selected_profile();
+                                None
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        if let Some(spec) = &eval.preview_harness {
+                            profile_agent = crate::harnesses::select(
+                                spec,
+                                &self.harness_profiles(),
+                                &settings.harness.settings,
+                                self.paths.config_dir(),
+                                &self.harness_sources(
+                                    Some(Path::new(project_dir)),
+                                    settings,
+                                    options.environment_id.as_deref(),
+                                ),
+                                &self.settings().harness.offered,
+                            )
+                            .map_err(|error| {
+                                CreateError::Harness(format!("--harness {spec}: {error}"))
+                            })?
+                            .agent()
+                            .cloned();
+                        } else if code_by_default && !eval.preview {
+                            profile_agent = self.selected_profile();
+                        }
+                        None
                     }
-                    None
                 }
             },
             None => {
@@ -1057,6 +1200,7 @@ impl DaemonState {
                 agent.tools.is_some() || agent.no_tools || !agent.prompt.trim().is_empty()
             }),
         });
+        envelopes::check_envelope_workspace(&options, &workspace)?;
         let session = Session::spawn_with(
             SessionConfig {
                 attended,
@@ -1197,6 +1341,9 @@ impl DaemonState {
             },
             imperium_engine::SessionOptions {
                 replay: eval.as_ref().and_then(|eval| eval.subagent_replay.clone()),
+                report_inbox,
+                permission_envelope: options.permission_envelope,
+                permission_envelope_root: options.permission_envelope_root,
                 root_agent,
                 tool_edits: eval
                     .as_ref()
@@ -1331,6 +1478,10 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.clone(), placement);
+        // A session resumed or unarchived counts as a user of local models again.
+        if let Some(local) = self.local_supervisor() {
+            local.resume_session(&id);
+        }
         self.sessions
             .lock()
             .expect("session map lock is never poisoned by a panic while held")
@@ -1369,7 +1520,7 @@ impl DaemonState {
         let mut options = options;
         // A harness the caller names is checked before a worktree, a folder or a branch is made,
         // so a refused selection leaves nothing behind.
-        if options.eval.is_none() && options.harness.is_some() {
+        if options.eval.is_none() && Self::selection_is_explicit(&options) {
             let narrowed = self.environment_settings(Some(&env.id)).settings;
             let project = env.folders.first().map(Path::new);
             self.early_harness(&options, &narrowed, project, Some(&env.id))?;
@@ -1396,7 +1547,16 @@ impl DaemonState {
         // The id of a new Home session whose folder this call made, to take it back if the
         // session does not start.
         let mut made_home_folder = None;
-        if env.folders.is_empty() && env.builtin && !options.workspaces_locked {
+        // A headless run with a throwaway sandbox works in its copy only.
+        let throwaway = options
+            .eval
+            .as_ref()
+            .and_then(|eval| eval.0.run.sandbox_folder());
+        if env.folders.is_empty()
+            && env.builtin
+            && !options.workspaces_locked
+            && throwaway.is_none()
+        {
             if options.worktree {
                 return Err(CreateError::Worktree(
                     "Home has no project folders to start on a worktree".into(),
@@ -1436,16 +1596,17 @@ impl DaemonState {
             options.id = Some(id);
             options.home_dir = Some(dir.display().to_string());
         }
-        if env.folders.is_empty() && options.home_dir.is_none() {
+        if env.folders.is_empty() && options.home_dir.is_none() && throwaway.is_none() {
             return Err(EnvironmentError::Invalid(format!(
                 "the environment {} has no folders yet; add one first",
                 env.name
             ))
             .into());
         }
-        let mut folders = match options.home_dir.take() {
-            Some(dir) => vec![dir],
-            None => env.folders.clone(),
+        let mut folders = match (throwaway, options.home_dir.take()) {
+            (Some(copy), _) => vec![copy.display().to_string()],
+            (None, Some(dir)) => vec![dir],
+            (None, None) => env.folders.clone(),
         };
         // Narrowed to a subfolder: it is the session's only folder, so the environment's other
         // folders (and the rest of this one) are closed to its tools.
@@ -1538,23 +1699,85 @@ impl DaemonState {
             && !options.background
             && !options.persistent
             && options.launcher.is_none();
-        let (spec, pinned_hash) = match (&options.harness, recorded) {
-            (Some(spec), _) => (spec.clone(), None),
-            (None, Some((spec, hash))) => (spec, hash),
-            // `harness.select` is the user's own setting, never an environment's.
-            (None, None) if attended_start => match &self.settings().harness.select {
-                Some(spec) if spec.trim() != "native" => (spec.clone(), None),
-                _ => return Ok(None),
-            },
-            (None, None) => return Ok(None),
+        let (spec, pinned_hash) = match (&options.harness, options.mode, recorded) {
+            (Some(spec), _, _) => (spec.clone(), None),
+            // Chat is the native loop, still under the selected profile's limits. A resumed
+            // session keeps the ones it recorded.
+            (None, Some(SessionMode::Chat), _) => {
+                return Ok(options
+                    .resume_id
+                    .is_none()
+                    .then(|| self.chat_harness(settings, project, environment_id, false))
+                    .flatten());
+            }
+            (None, Some(SessionMode::Code), _) => (self.code_harness_spec(), None),
+            (None, None, Some((spec, hash))) => (spec, hash),
+            // The default mode of the environment: code is `harness.select`, which is the
+            // user's own setting, never an environment's.
+            (None, None, None) if attended_start => {
+                return Ok(self.default_harness(options, settings, project, environment_id));
+            }
+            (None, None, None) => return Ok(None),
         };
         let choice = self.select_harness(&spec, settings, project, environment_id);
-        if options.harness.is_some()
+        if Self::selection_is_explicit(options)
             && let Err(error) = &choice
         {
             return Err(CreateError::Harness(error.clone()));
         }
-        Ok(Some((spec, pinned_hash, choice)))
+        // A mode and a harness named together must agree.
+        if let (Some(mode), Ok(choice)) = (options.mode, &choice) {
+            let actual = match choice {
+                crate::harnesses::Choice::Ratio(_) => SessionMode::Code,
+                crate::harnesses::Choice::Native { .. } => SessionMode::Chat,
+            };
+            if actual != mode {
+                return Err(CreateError::Harness(format!(
+                    "the harness {spec} runs in {} mode, not {}",
+                    actual.as_str(),
+                    mode.as_str()
+                )));
+            }
+        }
+        Ok(Some(EarlyHarness {
+            pinned_hash,
+            ..EarlyHarness::new(spec, choice)
+        }))
+    }
+
+    /// What a session a person starts runs when nothing names a mode or a harness: the
+    /// environment's default mode. Code that cannot run (Ratio is off, or the selection does not
+    /// resolve) falls back to chat, which keeps the selected profile's tools and instructions.
+    fn default_harness(
+        &self,
+        options: &SessionOptions,
+        settings: &imperium_config::Settings,
+        project: Option<&Path>,
+        environment_id: Option<&str>,
+    ) -> Option<EarlyHarness> {
+        let mode =
+            |ratio_enabled| Self::default_mode(options.environment_id.as_deref(), ratio_enabled);
+        let instead_of_code = mode(true) == SessionMode::Code;
+        let chat = || self.chat_harness(settings, project, environment_id, instead_of_code);
+        match mode(settings.ratio.enabled) {
+            SessionMode::Chat => chat(),
+            SessionMode::Code => {
+                let spec = self.code_harness_spec();
+                let choice = self.select_harness(&spec, settings, project, environment_id);
+                if choice.is_err()
+                    && let Some(fallback) = chat()
+                {
+                    return Some(fallback);
+                }
+                Some(EarlyHarness::new(spec, choice))
+            }
+        }
+    }
+
+    /// Whether the caller named the session's harness or mode, so a selection that does not
+    /// resolve is refused rather than falling back to the native loop with a notice.
+    fn selection_is_explicit(options: &SessionOptions) -> bool {
+        options.harness.is_some() || options.mode == Some(SessionMode::Code)
     }
 
     /// The harness an interactive session starts with, compiled and pinned: the one
@@ -1582,14 +1805,21 @@ impl DaemonState {
         CreateError,
     > {
         use crate::harnesses::Choice;
-        let Some((spec, pinned_hash, choice)) = early else {
+        let Some(EarlyHarness {
+            spec,
+            pinned_hash,
+            choice,
+            notice,
+        }) = early
+        else {
             return Ok(None);
         };
+        notices.extend(notice);
         let choice = match choice {
             Ok(choice) => choice,
             // A resumed session or the default selection that no longer resolves runs the
             // native loop with a notice; a selection the caller made now is refused.
-            Err(error) if options.harness.is_none() => {
+            Err(error) if !Self::selection_is_explicit(options) => {
                 notices.push(format!("{error}; this session runs the native loop"));
                 return Ok(None);
             }

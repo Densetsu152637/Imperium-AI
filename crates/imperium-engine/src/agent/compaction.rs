@@ -213,9 +213,10 @@ impl Agent {
             return false;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let stale = compact::stale_results(&self.messages, keep, &|content| {
-            self.already_ejected(content)
-        });
+        let stale =
+            compact::stale_results(&self.messages, keep, self.scopes.enabled(), &|content| {
+                self.already_ejected(content)
+            });
         let freed: u64 = stale.iter().map(|result| result.freed_tokens).sum();
         let after = tokens.saturating_sub(freed);
         if stale.is_empty() || after >= trigger * compact::BELOW_TRIGGER_PERCENT / 100 {
@@ -319,10 +320,7 @@ impl Agent {
     /// The context window this agent's model is expected to have: the model table's, else (for a
     /// local model) what the runtime would start it with.
     pub(super) fn expected_window(&self) -> Option<u64> {
-        self.model.context_window.or_else(|| {
-            self.local_models()
-                .and_then(|local| local.planned_context(&self.model.model))
-        })
+        self.known_window(&self.model)
     }
 
     /// The conversation estimated against the window this agent's model is expected to have,
@@ -330,10 +328,7 @@ impl Agent {
     /// what the runtime would start it with.
     pub(super) fn estimate_fit(&self) -> ContextFit {
         let (_, tools) = self.offered_tools();
-        let window = self.model.context_window.or_else(|| {
-            self.local_models()
-                .and_then(|local| local.planned_context(&self.model.model))
-        });
+        let window = self.known_window(&self.model);
         let request = Request {
             messages: &self.messages,
             spans: &self.spans,
@@ -393,7 +388,12 @@ impl Agent {
             .measure_for(target, &self.messages, &self.spans, &tools, scale)
             .await?;
         let before_tokens = before.total();
-        let Some(window) = before.window else {
+        // A local server's own refusal says how much it really holds: plan with that.
+        let window = match (before.window, self.learned_for(target)) {
+            (Some(window), Some(learned)) => Some(window.min(learned)),
+            (window, learned) => learned.or(window),
+        };
+        let Some(window) = window else {
             if force {
                 return Err(SwitchError::UnknownWindow(target.spec.clone()));
             }

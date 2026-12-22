@@ -7,7 +7,7 @@
 // shown as off, and nothing downloads, installs or starts (models/localModels.ts). It replaced the
 // Local models panel; the model browser (models/browser) is where models are found.
 
-import { Check, FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Check, FlaskConical, FolderMinus, FolderPlus, PackageSearch, Power, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useRef, useState } from "react";
 import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelUseResult } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
@@ -17,7 +17,7 @@ import { IconButton } from "../../components/IconButton";
 import { Spinner } from "../../components/LoadingState";
 import { Switch } from "../../components/Switch";
 import { Tooltip } from "../../components/Tooltip";
-import { callAsUser } from "../../daemon/userCall";
+import { callAsUser, callGated } from "../../daemon/userCall";
 import { HiddenGroupRow, ModelMarkButtons } from "../../panels/ModelMarks";
 import { localDescription, localSpec, memoryPlan } from "../../panels/ModelSelect";
 import { ModelSetup, addModelFolder } from "../../panels/ModelSetup";
@@ -27,7 +27,18 @@ import { LOCAL_OFF_NOTE, localEnabled, offReason, rowIsOff, runRescan, setLocalE
 import { arrangeModels, markOf, type ModelMark } from "../modelPrefs";
 import { HfDownload } from "./HfDownload";
 import { RuntimeCard } from "./RuntimeCard";
-import { canRemove, downloadFolders, removeFolder, removeModel, removeQuestion, removedText, unloadModel } from "./overview";
+import {
+  answerDefaultOffer,
+  canRemove,
+  defaultOffer,
+  defaultOfferAnswered,
+  downloadFolders,
+  removeFolder,
+  removeModel,
+  removeQuestion,
+  removedText,
+  unloadModel,
+} from "./overview";
 
 const GIB = 1024 ** 3;
 
@@ -54,7 +65,7 @@ function placement(row: LocalModelRow): string {
 
 /** A context length in words: 131072 → "128K". */
 function context(tokens: number | null): string {
-  if (!tokens) return "?";
+  if (!tokens) return "unknown";
   return tokens >= 1024 ? `${Math.round(tokens / 1024)}K` : String(tokens);
 }
 
@@ -311,6 +322,7 @@ function ModelTable({
   const [removing, setRemoving] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
   const { marks, toggle } = useModelMarks();
+  const [offerAnswered, setOfferAnswered] = useState(() => defaultOfferAnswered(localStorage));
 
   if (listing.models.length === 0) {
     return (
@@ -326,6 +338,11 @@ function ModelTable({
     // `models.default` is the user's own setting: the app's own connection.
     callAsUser<ModelUseResult>(client, "models.use", { model: localSpec(row) }).then(onChanged, (failure) => setError(message(failure)));
   };
+  const offered = defaultOffer(listing, offerAnswered);
+  const answerOffer = () => {
+    answerDefaultOffer(localStorage);
+    setOfferAnswered(true);
+  };
   const test = async (row: LocalModelRow) => {
     if (!client) return;
     setTesting(row.path);
@@ -334,7 +351,7 @@ function ModelTable({
       return rest;
     });
     try {
-      const result = await client.call<ModelTestResult>("models.test", { model: localSpec(row) });
+      const result = await callGated<ModelTestResult>(client, "models.test", { model: localSpec(row) });
       setResults((all) => ({ ...all, [row.path]: result }));
       onChanged();
     } catch (failure) {
@@ -357,7 +374,7 @@ function ModelTable({
       setWorking(null);
     }
   };
-  const unload = (row: LocalModelRow) => client && void act(row, () => unloadModel(callOf(client), row).then(() => null));
+  const unload = (row: LocalModelRow) => client && void act(row, () => unloadModel((_, params) => callGated(client, "models.unload", params), row).then(() => null));
   // Deleting the user's files: the app's own connection (`models.remove` answers only to it).
   const remove = (row: LocalModelRow) => {
     setRemoving(null);
@@ -405,6 +422,29 @@ function ModelTable({
   };
   return (
     <>
+      {offered && (
+        <Notice
+          tone="info"
+          className="local-offer"
+          action={
+            <div className="local-offer-actions">
+              <button
+                className="small"
+                disabled={!client}
+                onClick={() => {
+                  use(offered);
+                  answerOffer();
+                }}
+              >
+                Make default
+              </button>
+              <IconButton size="sm" icon={X} label="Not now" onClick={answerOffer} />
+            </div>
+          }
+        >
+          No default model is set. Use {offered.alias ?? offered.id} for new sessions?
+        </Notice>
+      )}
       <table className="table compact local-model-table" role="table">
         <thead role="rowgroup">
           <tr role="row">
@@ -514,7 +554,7 @@ function ModelRows({
               </Badge>
             )}
             <span className="muted spec-inline">
-              {row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context > 0 && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
+              {row.quantization ?? (row.runtime !== "llamacpp" ? "safetensors" : "?")} · {gib(row.size_bytes)} · {context(row.context_length)} context{row.context != null && row.context !== row.context_length ? ` · ${context(row.context)}/agent` : ""}
             </span>
             <span className="muted fit-inline">{fit}</span>
           </span>
@@ -524,13 +564,13 @@ function ModelRows({
         <td
           role="cell"
           title={
-            row.context > 0
+            row.context != null
               ? `Trained for ${context(row.context_length)} tokens; one agent may use up to ${context(row.context)}${row.context_auto ? " (auto: what fits in memory)" : ""}. The KV cache reserves ${context(row.pool_tokens)} now and grows on demand.`
               : undefined
           }
         >
           {context(row.context_length)}
-          {row.context > 0 && row.context !== row.context_length && <span className="muted"> · {context(row.context)}/agent</span>}
+          {row.context != null && row.context !== row.context_length && <span className="muted"> · {context(row.context)}/agent</span>}
         </td>
         <td role="cell" className="model-fit">
           <Badge tone={row.loaded ? "ok" : "neutral"} title={row.problem ?? `needs ${gib(row.required_bytes)}`}>

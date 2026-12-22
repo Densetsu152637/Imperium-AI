@@ -1213,6 +1213,10 @@ mod tests {
             Arc::clone(&state),
             std::future::pending(),
         ));
+        // The test's daemon is reached over loopback TCP; the real `imperium plugins` command is
+        // the user's own process on the local socket, which adding a marketplace, installing,
+        // switching on, updating and removing plugins are answered to.
+        imperium_core::treat_every_caller_as_the_user_for_tests(true);
         let client = Client::connect(
             &endpoint,
             Peer {

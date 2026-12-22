@@ -51,6 +51,7 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod recall;
 mod rejections;
 mod result;
 mod sampling;
@@ -253,6 +254,11 @@ pub(crate) struct Agent {
     compact_stalled: bool,
     /// The notice that mid-turn compaction was skipped as not worth it has been given.
     compact_skip_noticed: bool,
+    /// The context size a local server refused a request for (its `n_ctx`), with the model id it
+    /// belongs to, and the window the runtime planned for it then: this agent plans with the
+    /// limit from then on, when smaller than the planned one, until the runtime plans a
+    /// different window (the model was restarted with a new pool).
+    learned_window: Option<(String, u64, Option<u64>)>,
     /// The instruction files the conversation holds; read from it on first use.
     instructions: Option<instructions::Tracker>,
     /// Whether the latest tool call succeeded (only successful file calls load instruction
@@ -370,6 +376,10 @@ pub(crate) struct Agent {
     /// For a harness subagent: the frame its run is charged to (that of the call that started or
     /// resumed it; none for a native or the user's).
     run_frame: Option<crate::ratio::RunFrame>,
+    /// The largest id of this agent's scopes that the journal's `scope_ejected` events name: a
+    /// restored book's new scopes start above it (and above the store's), so while the journal
+    /// survives an id is never given out twice.
+    scope_journal_floor: crate::scope::ScopeId,
 }
 
 /// A subagent's Ratio harness (RatioHost stage 6): the package it runs instead of the native
@@ -515,9 +525,10 @@ impl Agent {
         if can_delegate && let Some(agents) = shared.extensions.agents_index() {
             parts.push((Category::SystemSkills, agents));
         }
-        if let Some(eager) =
-            imperium_extensions::skills::eager_instructions(&shared.extensions.skills)
-        {
+        if let Some(eager) = imperium_extensions::skills::eager_instructions_with(
+            &shared.extensions.skills,
+            |skill| crate::skill_invocation::load(shared.context.as_deref(), &role, skill, None),
+        ) {
             parts.push((Category::SkillsLoaded, eager));
         }
         if let Some(memory) = &shared.memory {
@@ -614,6 +625,7 @@ impl Agent {
             compact_mark: None,
             compact_stalled: false,
             compact_skip_noticed: false,
+            learned_window: None,
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
             dispatch_gate: Mutex::new(None),
@@ -657,6 +669,7 @@ impl Agent {
             cancelled: false,
             ratio_cancel: None,
             run_frame: None,
+            scope_journal_floor: crate::scope::UNSCOPED,
         }
     }
 

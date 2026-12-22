@@ -25,7 +25,8 @@ impl DaemonState {
     }
 
     /// Replaces the settings snapshot, such as after the app saved model settings.
-    pub(crate) fn replace_settings(&self, settings: Settings) {
+    pub(crate) fn replace_settings(&self, mut settings: Settings) {
+        self.resolve_isolation(&mut settings);
         protect_extension_dirs(&self.paths, &settings);
         // The user's permission lists apply to running sessions from their next call.
         self.permissions.set_lists(&settings.permissions);

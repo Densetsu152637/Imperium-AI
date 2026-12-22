@@ -627,6 +627,7 @@ mod tests {
 
     fn launch_spec(cpu_only: bool) -> LaunchSpec {
         LaunchSpec {
+            estimate_bytes: 0,
             backend: Arc::new(crate::backend::LlamaCpp::default()),
             format: crate::scan::Format::Gguf,
             model_id: "m".into(),

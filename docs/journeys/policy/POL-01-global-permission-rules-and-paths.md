@@ -18,6 +18,8 @@ Steps
 | 8 | Save | Click Save | Notice "Saved. Rules apply to running sessions from their next tool call; paths apply to sessions started from now on."; Revert and Save disable |
 | 9 | Prove a rule | In an open session ask the agent to run a command matching an allow rule, then one matching a deny rule | Allow runs without a prompt; deny is refused with the rule named |
 | 10 | Revert | Edit then click Revert | Draft returns to the saved set |
+| 11 | Leave with a draft | Add a path, open another pane (Budgets), then come back | The draft is still there and Save is enabled; while it is unsaved the sidebar shows an "Unsaved" badge under "Permissions" |
+| 12 | Close with a draft | Press Esc (or the close button, click outside, the Settings shortcut Ctrl+,, "Open connectors", "Open plugins", "Configure models", or About "Take the tour") | Settings stays open with the question "Save changes?" ("Permissions has changes that are not saved.") and buttons "Keep editing" (focused), "Discard", "Save and close". Keep editing or Esc dismisses it and puts focus back where it was; Discard closes without saving (then opens what was asked for); Save and close saves, then closes (and opens it) |
 
 Success criteria
 
@@ -31,7 +33,10 @@ Edge and error branches
 | 8 | Save fails (disk, user-only call refused) | Danger notice; draft stays |
 | 8 | Daemon not connected | Empty state "Connect to imperium-core to change permissions." |
 | 1 | Old-shape or Claude-style lists in the file (`allow`, `ask`, `deny`) | Not editable here; read and reported by `imperium permissions migrate --dry-run` (CLI-01) |
-| any | Navigate away with unsaved edits | Draft is lost silently or kept (record; suspected S-02 if silent) |
+| 12 | Save and close fails (refused, invalid path) | Settings stays open on Permissions with the danger notice; the draft is kept |
+| 12 | Close button pressed twice | The second press closes and discards, as in the environment window |
+| 11 | imperium-core goes away with a draft | The draft and the "Unsaved" mark stay; a notice "Not connected" says the changes are kept; closing still asks |
+| 11 | "Restart now" with a draft | A question "Save changes before restarting?" with Cancel and "Save and restart"; the restart waits for the save |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |
@@ -46,3 +51,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: steps 11 and 12 added: a draft survives a change of pane with an "Unsaved" mark, and closing asks Save changes? (Keep editing, Discard, Save and close) instead of losing it (S-06). Walked on the fake daemon by e2e/settings.spec.ts.
+- 2026-12-20 UX-REWORK/settings-1 fix-r1: step 12 now covers every way of closing (shortcut, the panes' Open buttons, the tour) and focus returns on Keep editing; new branches for a disconnect and Restart now with a draft (critic D1, D2, D4).

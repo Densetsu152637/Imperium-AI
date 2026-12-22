@@ -1,0 +1,82 @@
+{
+  "args": {
+    "repo": "/work/main",
+    "chain": [
+      {"pr": "41", "branch": "feature/import", "worktree": "/work/import"},
+      {"pr": "42", "branch": "feature/export", "worktree": "/work/export"}
+    ],
+    "slots": [{"name": "release", "file": "VERSION", "kind": "version", "pattern": "[0-9]+[.][0-9]+[.][0-9]+"}],
+    "order": ["41", "42"],
+    "checks": ["check-version"]
+  },
+  "agents": {
+    "claims": {
+      "baseSha": "2222222222222222222222222222222222222222",
+      "taken": [{"slot": "release", "values": ["1.2.3"]}],
+      "prs": [
+        {
+          "ref": "41",
+          "branch": "feature/import",
+          "head": "d39d245",
+          "conflicts": false,
+          "ready": true,
+          "blocked": "",
+          "files": ["VERSION", "docs/import.md"],
+          "claims": [{"slot": "release", "value": "1.2.3", "file": "VERSION"}],
+          "derived": [{"slot": "release", "path": "docs/import.md", "text": "New in 1.2.3"}]
+        },
+        {
+          "ref": "42",
+          "branch": "feature/export",
+          "head": "c81fc91",
+          "conflicts": false,
+          "ready": true,
+          "blocked": "",
+          "files": ["VERSION", "docs/export.md"],
+          "claims": [{"slot": "release", "value": "1.2.3", "file": "VERSION"}],
+          "derived": [{"slot": "release", "path": "docs/export.md", "text": "New in 1.2.3"}]
+        }
+      ]
+    },
+    "verify": {
+      "baseSha": "2222222222222222222222222222222222222222",
+      "heads": [{"pr": "41", "head": "a0f41ee"}],
+      "leftovers": [],
+      "checks": [
+        {
+          "check": "check-version",
+          "pass": true,
+          "unverified": false,
+          "note": "Release notes match VERSION."
+        }
+      ]
+    }
+  },
+  "workflows": {
+    "doctrine:fix-round": {
+      "status": "fixed",
+      "commit": "a0f41ee",
+      "head": "a0f41ee",
+      "rounds": [{"round": 1}],
+      "worktree": "/work/import"
+    }
+  },
+  "failures": {
+    "claims": {
+      "tier": 1,
+      "agents": {"claims": null},
+      "expect": {
+        "labels": ["claims"],
+        "return": {"status": "failed", "remaining": ["41", "42"], "verified": false, "pushed": false}
+      }
+    },
+    "verify": {
+      "tier": 2,
+      "agents": {"verify": null},
+      "expect": {
+        "labels": ["claims", "workflow:doctrine:fix-round", "verify"],
+        "return": {"status": "failed", "remaining": ["42"], "verified": false, "pushed": false}
+      }
+    }
+  }
+}

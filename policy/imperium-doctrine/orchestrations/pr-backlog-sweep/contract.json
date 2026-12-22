@@ -1,0 +1,110 @@
+{
+  "name": "pr-backlog-sweep",
+  "source": "workflows/pr-backlog-sweep.js",
+  "description": "Read pull requests, triage failing checks in one batch and route dependency bumps for review.",
+  "tiers": [1, 2, 3],
+  "phases": ["Facts", "Classify", "Route"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Facts"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "triageRecords": { "type": "object" },
+      "repos": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "slug": { "type": "string" },
+            "base": { "type": "string" },
+            "path": { "type": "string" }
+          },
+          "required": ["name", "slug", "path"]
+        }
+      },
+      "prs": {
+        "type": "array",
+        "items": {
+          "type": ["integer", "object"],
+          "properties": { "repo": { "type": "string" }, "n": { "type": "integer" } },
+          "required": ["repo", "n"]
+        }
+      },
+      "mode": { "type": "string", "enum": ["backlog", "deps"] },
+      "register": { "type": "string" },
+      "securityLabels": { "type": "array", "items": { "type": "string" } },
+      "macosCancelHours": { "type": "number" },
+      "actRehearsals": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "repo": { "type": "string" },
+            "n": { "type": "integer" },
+            "head": { "type": "string" },
+            "passed": { "type": "boolean" }
+          },
+          "required": ["repo", "n", "head", "passed"]
+        }
+      },
+      "ceiling": { "type": "string", "enum": ["economy", "specialist", "frontier"] },
+      "tier": { "type": "integer" }
+    },
+    "required": ["repos"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "triageHandoffs": { "type": "array", "items": { "type": "object" } },
+      "prs": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "repo": { "type": "string" },
+            "n": { "type": "integer" },
+            "class": { "type": "string" },
+            "evidence": { "type": "string" },
+            "action": { "type": "string" },
+            "after": { "type": "array", "items": { "type": "integer" } }
+          },
+          "required": ["repo", "n", "class", "evidence", "action", "after"]
+        }
+      },
+      "chains": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": { "repo": { "type": "string" }, "n": { "type": "integer" } },
+            "required": ["repo", "n"]
+          }
+        }
+      },
+      "closeCandidates": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "repo": { "type": "string" }, "n": { "type": "integer" }, "reason": { "type": "string" } },
+          "required": ["repo", "n", "reason"]
+        }
+      },
+      "ownerDecisions": { "type": "array", "items": { "type": "string" } },
+      "unverified": { "type": "array", "items": { "type": "string" } },
+      "verified": { "type": "boolean" },
+      "pushed": { "type": "boolean", "enum": [false] }
+    },
+    "required": ["prs", "chains", "closeCandidates", "ownerDecisions", "unverified", "verified", "pushed"]
+  },
+  "tierRules": {
+    "1": "Inspect one repository. If checks fail, partitioned triage-ci submits a PR handoff. Skip dependency verdicts.",
+    "2": "Inspect all repositories and run one tier 2 triage for failures. Dependency verdicts use the recorded critic.",
+    "3": "Require root to corroborate recorded close and merge verdicts."
+  },
+  "maxAgents": { "1": 2 },
+  "childBudget": { "triage-ci": "tier" },
+  "effects": { "writes": "none", "pushes": false, "merges": false, "opensPrs": false }
+}

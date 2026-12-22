@@ -15,7 +15,7 @@ export const J20: Journey = {
     daemon.live("s2");
     await openApp(page);
 
-    await panel(page, "Sessions").getByRole("button", { name: "New session" }).click();
+    await panel(page, "Projects").getByRole("button", { name: "New session" }).click();
     const session = panel(page, "Session");
     const picker = session.getByRole("combobox", { name: "Profile", exact: true });
     // It starts on the user's default (`harness.select`, native here).
@@ -44,7 +44,7 @@ export const J20: Journey = {
     await expect(active).toBeVisible();
 
     // Reopened (another session, then this one again): the daemon's record still names Emperor.
-    const sessions = panel(page, "Sessions");
+    const sessions = panel(page, "Projects");
     // A row's button is named by its status and title ("Idle Fix the parser ..."); its menu is "More for ...".
     const row = (title: string) => sessions.getByRole("button", { name: new RegExp(`^(?!More for).*${title}`) });
     await row("Fix the parser").click();

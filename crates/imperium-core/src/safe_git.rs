@@ -54,9 +54,86 @@ pub(crate) const DROPPED_ENV: &[&str] = &[
 
 /// A git command in `dir` with hooks and fsmonitor off, the repository's own filter, diff and
 /// merge drivers neutralised ([`drivers`]), no pager, no prompts, and no console window.
+///
+/// The call also fails in a linked worktree whose git folder no longer names its repository
+/// ([`redirected_worktree`]): git would read another config there.
 pub(crate) fn command(dir: &Path) -> Command {
-    let overrides = drivers(dir);
+    neutralised(dir, redirected_worktree(dir), drivers(dir))
+}
+
+/// [`command`] in `dir` for a call that also runs git in the folder `also` (`worktree remove`
+/// runs a status there): the drivers git sees in either are neutralised.
+pub(crate) fn command_also(dir: &Path, also: &Path) -> Command {
+    let overrides = drivers(dir).zip(drivers(also)).map(|(mut here, there)| {
+        here.extend(there);
+        here
+    });
+    let redirected = redirected_worktree(dir) || redirected_worktree(also);
+    neutralised(dir, redirected, overrides)
+}
+
+/// Whether the linked worktree's git folder `own` names `common` as its repository, read from its
+/// `commondir` file as git reads it.
+pub(crate) fn names_common(own: &Path, common: &Path) -> bool {
+    let file = own.join("commondir");
+    if !std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(named) = std::fs::read_to_string(&file) else {
+        return false;
+    };
+    let named = own.join(named.trim_end_matches(['\n', '\r']));
+    matches!(
+        (named.canonicalize(), common.canonicalize()),
+        (Ok(named), Ok(common)) if named == common
+    )
+}
+
+/// Whether `dir` is in a linked worktree whose git folder (`<common>/worktrees/<name>`) does not
+/// lead back to `<common>`. A sandboxed command can write in that folder.
+fn redirected_worktree(dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let Some(dot_git) = dir
+        .ancestors()
+        .map(|folder| folder.join(".git"))
+        .find(|dot_git| dot_git.symlink_metadata().is_ok())
+    else {
+        return false;
+    };
+    let (Some(tree), Ok(text)) = (dot_git.parent(), std::fs::read_to_string(&dot_git)) else {
+        return false;
+    };
+    let Some(named) = text.strip_prefix("gitdir: ") else {
+        return false;
+    };
+    let Ok(own) = tree
+        .join(named.trim_end_matches(['\n', '\r']))
+        .canonicalize()
+    else {
+        return false;
+    };
+    let Some(worktrees) = own
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
+    else {
+        return false;
+    };
+    // A submodule named `worktrees/<name>` has no repository two folders up.
+    worktrees
+        .parent()
+        .is_some_and(|common| common.join("HEAD").is_file() && !names_common(&own, common))
+}
+
+/// A git command in `dir` with `overrides` set; one that fails when they are unknown, or when
+/// `redirected`.
+fn neutralised(dir: &Path, redirected: bool, overrides: Option<Vec<(String, String)>>) -> Command {
     let mut command = base(dir);
+    if redirected {
+        refuse(&mut command, Refusal::Redirected);
+        return command;
+    }
     // Command-line config (`-c`), which git reads after every config file, in every git version
     // the listing works in.
     // The call fails instead of running with drivers it could not neutralise.
@@ -80,6 +157,7 @@ pub(crate) fn command(dir: &Path) -> Command {
 enum Refusal {
     Unreadable,
     EqualsInName,
+    Redirected,
 }
 
 /// What a refused key starts with; git names the key when it rejects it.
@@ -92,6 +170,7 @@ impl Refusal {
         match self {
             Refusal::Unreadable => "imperium-refused:driver-list-unreadable",
             Refusal::EqualsInName => "imperium-refused:driver-name-holds-equals",
+            Refusal::Redirected => "imperium-refused:worktree-git-folder-redirected",
         }
     }
 
@@ -105,6 +184,10 @@ impl Refusal {
             Refusal::EqualsInName => {
                 "the repository's config names a filter, diff or merge driver with an `=` in \
                  its name, which Imperium cannot turn off, so git was not run"
+            }
+            Refusal::Redirected => {
+                "the worktree's git folder no longer names its repository (its `commondir` \
+                 file), so git was not run"
             }
         }
     }
@@ -413,9 +496,13 @@ fn failure(args: &[String], stderr: &[u8]) -> String {
         .unwrap_or_default();
     let stderr = String::from_utf8_lossy(stderr);
     if stderr.contains(REFUSED)
-        && let Some(why) = [Refusal::Unreadable, Refusal::EqualsInName]
-            .into_iter()
-            .find(|why| args.iter().any(|arg| arg == why.key()))
+        && let Some(why) = [
+            Refusal::Unreadable,
+            Refusal::EqualsInName,
+            Refusal::Redirected,
+        ]
+        .into_iter()
+        .find(|why| args.iter().any(|arg| arg == why.key()))
     {
         return format!("git {sub} refused: {}", why.reason());
     }

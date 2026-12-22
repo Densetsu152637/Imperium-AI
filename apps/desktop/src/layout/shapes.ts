@@ -37,10 +37,10 @@ export type Shapes = {
 };
 
 /**
- * Built-in panels that start closed: the Files panel is opened from Settings → Panels, the
- * palette or its shortcut. A saved layout meets each once (`introduceClosed`, state.ts).
+ * Built-in panels that start closed: the Files and Terminal panels are opened from Settings →
+ * Panels, the palette or their shortcuts. A saved layout meets each once (`introduceClosed`, state.ts).
  */
-export const DEFAULT_CLOSED: readonly string[] = ["files"];
+export const DEFAULT_CLOSED: readonly string[] = ["files", "terminal"];
 
 export const DEFAULT_SHAPE: LayoutShape = { arrangement: null, hidden: [], modules: {} };
 

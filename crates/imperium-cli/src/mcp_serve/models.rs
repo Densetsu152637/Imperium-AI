@@ -3,9 +3,9 @@
 //!
 //! The tools call the daemon's `models.*` and `runtime.status` methods, so the daemon's own
 //! checks apply (local models switched on, downloads only into `models.download_dir`, removal
-//! only of models it downloaded, the disk check). Two tools spend bandwidth or disk,
-//! `download_model` and `remove_model`: they run only when the harness was started with
-//! `--allow-models`, one download at a time, and a removal must echo the repository and size
+//! only of models it downloaded, the disk check). The tools that change the machine's models,
+//! `download_model`, `cancel_download`, `remove_model` and `set_default_model`, run only when
+//! the harness was started with `--allow-models`, one download at a time, and a removal must echo the repository and size
 //! `list_local_models` reported. Text from the Hub (names, tags, model cards) is the
 //! uploaders': results carry a notice, and a model card comes framed as untrusted data. The
 //! Hugging Face token stays with the daemon and never appears here.
@@ -50,13 +50,14 @@ pub(super) async fn run(hub: &Hub, name: &str, args: &Value) -> Option<Result<Va
     })
 }
 
-/// Refuses a tool that spends bandwidth or disk unless `--allow-models` was given.
+/// Refuses a tool that changes the machine's models (downloads, cancels a download, deletes,
+/// or picks the default) unless `--allow-models` was given.
 fn allowed(hub: &Hub, tool: &str) -> Result<(), String> {
     if hub.options.allow_models {
         return Ok(());
     }
     Err(format!(
-        "{tool} is off: it downloads or deletes models, so the harness offers it only when \
+        "{tool} is off: it changes this machine's models (downloads, removals, the default), so the harness offers it only when \
          started with `imperium mcp-serve --allow-models` (add it to the server's args in \
          .mcp.json and restart the MCP server)"
     ))
@@ -414,6 +415,7 @@ async fn wait_for_download(hub: &Hub, args: &Value) -> Result<Value, String> {
 }
 
 async fn cancel_download(hub: &Hub, args: &Value) -> Result<Value, String> {
+    allowed(hub, "cancel_download")?;
     let job_id = required(args, "job_id")?;
     hub.call("models.download_cancel", json!({"job_id": job_id}))
         .await
@@ -471,6 +473,7 @@ async fn remove_model(hub: &Hub, args: &Value) -> Result<Value, String> {
 }
 
 async fn set_default_model(hub: &Hub, args: &Value) -> Result<Value, String> {
+    allowed(hub, "set_default_model")?;
     let model = required(args, "model")?;
     hub.call("models.use", json!({"model": model})).await
 }
@@ -567,7 +570,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "download_model",
-            "Download a model into the download folder (needs mcp-serve --allow-models and local models on; one download at a time). Returns a job to follow with wait_for_download.",
+            "Download a model into the download folder (needs mcp-serve --allow-models and local models on; one download at a time; a desktop daemon answers downloads only to the user's own process, so this tool works there only for a daemon in server mode). Returns a job to follow with wait_for_download.",
             json!({
                 "repo": repo,
                 "quant": {"type": "string", "description": "A quantisation such as Q4_K_M; the repository's default when left out."},
@@ -589,7 +592,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "cancel_download",
-            "Stop a running download; its partial files stay, so downloading again resumes.",
+            "Stop a running download (needs mcp-serve --allow-models); its partial files stay, so downloading again resumes.",
             json!({"job_id": {"type": "string"}}),
             &["job_id"],
         ),
@@ -611,7 +614,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "set_default_model",
-            "Make a model the default for new sessions (models.default).",
+            "Make a model the default for new sessions (models.default; needs mcp-serve --allow-models).",
             json!({"model": {"type": "string", "description": "A local model's id, a model-table id or <endpoint>:<model>."}}),
             &["model"],
         ),

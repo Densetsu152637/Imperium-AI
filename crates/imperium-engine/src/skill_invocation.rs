@@ -300,6 +300,13 @@ impl SkillLimits {
     }
 
     /// The turn of `agent` ended: every tool is available again.
+    /// Whether a skill limits `agent`'s tools now.
+    pub(crate) fn is_limited(&self, agent: &str) -> bool {
+        lock(&self.active)
+            .get(agent)
+            .is_some_and(|limits| !limits.is_empty())
+    }
+
     pub(crate) fn end_turn(&self, agent: &str) {
         lock(&self.active).remove(agent);
     }
@@ -377,6 +384,27 @@ impl Drop for SkillTurn {
     }
 }
 
+/// Loads a plugin skill via its registered workflow pack when it belongs to one.
+pub(crate) fn load(
+    context: Option<&imperium_workflow::ContextIndex>,
+    role: &str,
+    skill: &Skill,
+    file: Option<&str>,
+) -> Result<String, String> {
+    if let Some(index) = context
+        && let Some(reference) = index.pack_skill(&skill.full_name(), &skill.dir)
+    {
+        let reference = match file {
+            Some(file) => format!("{reference}/{file}"),
+            None => reference,
+        };
+        return index
+            .load_as(role, &reference)
+            .map_err(|error| error.to_string());
+    }
+    skills::load(skill, file)
+}
+
 /// A message that invokes a skill (`/<skill> [arguments]`).
 #[derive(Debug)]
 pub(crate) struct Invoked {
@@ -389,7 +417,11 @@ pub(crate) struct Invoked {
 /// What `text` invokes: `None` when it is not `/<name>` for a skill the user may invoke (it is
 /// then sent as written, or a command file expands it); `Err` when it names a skill but cannot
 /// invoke it (an ambiguous bare name, an unreadable file).
-pub(crate) fn invoked(all: &[Skill], text: &str) -> Option<Result<Invoked, String>> {
+pub(crate) fn invoked(
+    all: &[Skill],
+    text: &str,
+    load: impl FnOnce(&Skill) -> Result<String, String>,
+) -> Option<Result<Invoked, String>> {
     let rest = text.trim_start().strip_prefix('/')?;
     let (name, arguments) = rest
         .split_once(char::is_whitespace)
@@ -410,7 +442,7 @@ pub(crate) fn invoked(all: &[Skill], text: &str) -> Option<Result<Invoked, Strin
     }
     let full = skill.full_name();
     Some(
-        skills::load(skill, None)
+        load(skill)
             .map(|instructions| {
                 let line = format!("/{full} {arguments}");
                 Invoked {
@@ -787,7 +819,8 @@ mod tests {
     #[test]
     fn a_slash_message_invokes_a_user_invocable_skill_with_its_arguments() {
         let (_root, found) = skill("migrate", "argument-hint: \"[from] [to]\"\n");
-        let call = invoked(&found, "/migrate SearchBar \"Type Script\"")
+        let load = |skill: &Skill| skills::load(skill, None);
+        let call = invoked(&found, "/migrate SearchBar \"Type Script\"", load)
             .unwrap()
             .unwrap();
         assert!(
@@ -796,14 +829,14 @@ mod tests {
         );
         assert!(call.prompt.contains("Check SearchBar then Type Script."));
         assert_eq!(call.limit, None);
-        assert!(invoked(&found, "/unknown x").is_none());
-        assert!(invoked(&found, "migrate x").is_none());
+        assert!(invoked(&found, "/unknown x", load).is_none());
+        assert!(invoked(&found, "migrate x", load).is_none());
         let (_hidden, hidden) = skill("background", "user-invocable: false\n");
-        assert!(invoked(&hidden, "/background").is_none());
+        assert!(invoked(&hidden, "/background", load).is_none());
         assert!(slash_skills(&hidden).is_empty());
         // A built-in command keeps its name.
         let (_init, init) = skill("init", "");
-        assert!(invoked(&init, "/init").is_none());
+        assert!(invoked(&init, "/init", load).is_none());
         assert!(slash_skills(&init).is_empty());
     }
 }

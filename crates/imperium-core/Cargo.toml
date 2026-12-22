@@ -49,6 +49,8 @@ imperium-script = { version = "0.2.0", path = "../imperium-script" }
 imperium-pty = { version = "0.2.0", path = "../imperium-pty" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
+# A headless run's throwaway sandbox: its run folder, copy, extraction and backend.
+imperium-sandbox = { path = "../imperium-sandbox" }
 imperium-web = { version = "0.2.0", path = "../imperium-web" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
 notify-rust = "4.19.0"
@@ -61,7 +63,7 @@ serde = "1.0.229"
 serde_json = "1.0.154"
 similar = "3.2.1"
 sha2 = "0.11.1"
-sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
+sysinfo = { version = "0.38.4", default-features = false, features = ["network", "system"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

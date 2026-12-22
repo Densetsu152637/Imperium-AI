@@ -18,7 +18,7 @@ import type { LocalModelListResult } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
 import { Dialog } from "../../components/Dialog";
-import { callAsUser } from "../../daemon/userCall";
+import { callAsUser, callGated } from "../../daemon/userCall";
 import { setLocalEnabled } from "../localModels";
 import { DEFAULT_FILTERS, browserApi, downloadBlock, isSearch, recommendationItems, searchItems, type Filters, type ListItem } from "./browserModel";
 import { useDownloadJobs, useHubSearch, useListNavigation, useRecommendations } from "./browserHooks";
@@ -43,7 +43,9 @@ export function ModelBrowser({
   /** Opens the model dialog's Local models page (after a download is done). */
   onOpenLocalModels?: () => void;
 }) {
-  const api = useMemo(() => (client ? browserApi((method, params) => client.call(method, params)) : null), [client]);
+  const api = useMemo(() => (client ? browserApi((method, params) =>
+    method === "models.download" ? callGated(client, method, params) : client.call(method, params),
+  ) : null), [client]);
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [error, setError] = useState<string | null>(null);
   /** Failed downloads the user dismissed. */

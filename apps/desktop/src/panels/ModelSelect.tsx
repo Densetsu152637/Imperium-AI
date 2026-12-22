@@ -8,11 +8,14 @@ import { useEffect, useId, useState } from "react";
 import type { LocalModelRow, ModelRow, RuntimeInfo, SessionControlResult } from "@imperium/protocol";
 
 import { IconButton } from "../components/IconButton";
+import { Tooltip } from "../components/Tooltip";
 import { Select, type SelectOption } from "../components/Select";
 import { modelOptions } from "../models/modelOptions";
 import { effortHint, effortToSend } from "../sessions/effort";
+import { modeLockedHint, modeToSend, type SessionMode } from "../sessions/sessionMode";
 import { formatTokens } from "@imperium/client";
 import { useSettings } from "../settings/settings";
+import { PERMISSION_MODES, type PermissionMode } from "../settings/permissionModes";
 
 export { asSpec, localDescription, localSpec, memoryPlan, modelOptions, sizeShort, tokensShort } from "../models/modelOptions";
 
@@ -193,17 +196,75 @@ export function needsRuntime(spec: string, runtime: RuntimeInfo | null | undefin
   return spec.startsWith("llamacpp:") && runtime != null && !runtime.installed;
 }
 
-/** A permission mode, as `session.control` `set_permission_mode` takes it. */
-export type PermissionMode = "ask" | "default" | "auto" | "accept_edits" | "plan" | "full";
-
-const MODE_OPTIONS: SelectOption[] = [
-  { value: "plan", label: "Plan only", description: "Agents read and plan; no writes or commands" },
-  { value: "ask", label: "Ask every time", description: "Every write, edit, and command asks, whatever the rules allow" },
-  { value: "default", label: "Ask by rules", description: "Writes and commands ask unless a rule allows them" },
-  { value: "auto", label: "Auto", description: "A classifier lets routine in-scope calls run; anything unsure asks you" },
-  { value: "accept_edits", label: "Accept edits", description: "File edits run without asking; commands follow the rules" },
-  { value: "full", label: "Full access", description: "Everything runs except what deny rules or the safety floor stop" },
+const SESSION_MODE_OPTIONS: SelectOption[] = [
+  { value: "chat", label: "Chat", description: "The model's own loop, with all your tools, servers and rules" },
+  { value: "code", label: "Code", description: "A Ratio harness drives the loop (needs Ratio turned on)" },
 ];
+
+/**
+ * The open session's mode, beside its model: chat or code. A change takes effect at the next
+ * turn, so the control waits while a turn runs, saying why; the daemon's refusal (Ratio off, for
+ * code) shows beside it.
+ */
+export function SessionModeSelect({
+  current,
+  busy,
+  disabled,
+  onChange,
+}: {
+  current: SessionMode;
+  /** A turn is running: the mode changes between turns. */
+  busy: boolean;
+  /** The session is archived. */
+  disabled?: boolean;
+  /** Sets the mode; rejects with the daemon's reason. */
+  onChange: (mode: SessionMode) => Promise<unknown>;
+}) {
+  const [pending, setPending] = useState<SessionMode | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const hintId = useId();
+  const locked = modeLockedHint(busy, disabled ?? false);
+  const choose = (value: string) => {
+    const mode = modeToSend(current, value as SessionMode);
+    if (mode === null) return;
+    setPending(mode);
+    setError(null);
+    onChange(mode)
+      .catch((reason: unknown) => setError(message(reason)))
+      .finally(() => setPending(null));
+  };
+  const box = (
+    <span className={`session-mode-select${locked ? " unavailable" : ""}`}>
+      <Select
+        aria-label="Session mode"
+        className="session-mode-select-button"
+        value={pending ?? current}
+        options={SESSION_MODE_OPTIONS}
+        inert={locked !== null}
+        aria-describedby={locked ? hintId : undefined}
+        disabled={pending !== null}
+        onChange={choose}
+      />
+      {locked && (
+        <span id={hintId} className="visually-hidden">
+          {locked}
+        </span>
+      )}
+      {error && (
+        <span className="model-status error" role="alert">
+          {error}
+        </span>
+      )}
+    </span>
+  );
+  return locked ? <Tooltip text={locked} describe={false}>{box}</Tooltip> : box;
+}
+
+/** A permission mode, as `session.control` `set_permission_mode` takes it. */
+export type { PermissionMode };
+
+/** The modes with the names and descriptions Settings → Permissions uses too. */
+const MODE_OPTIONS: SelectOption[] = PERMISSION_MODES.map((mode) => ({ ...mode }));
 
 /**
  * The open session's permission mode, beside its model and effort. A change applies from the

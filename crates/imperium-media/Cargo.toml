@@ -10,6 +10,7 @@ description = "Media tools for Imperium agents: images (OpenAI-compatible or Com
 [dependencies]
 base64 = "0.23.1"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
+imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-protocol = { version = "0.2.0", path = "../imperium-protocol" }
 pdf-extract = "0.12.1"
 reqwest = { version = "0.13.5", features = ["json", "multipart", "query"] }

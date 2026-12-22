@@ -201,6 +201,7 @@ async fn status_reports_idle_countdown_and_unload_spares_models_in_use() {
 #[test]
 fn launch_arguments_carry_the_plan() {
     let spec = LaunchSpec {
+        estimate_bytes: 0,
         cpu_moe_layers: 0,
         draft: None,
         backend: Arc::new(LlamaCpp::default()),
@@ -228,6 +229,7 @@ fn launch_arguments_carry_the_plan() {
     );
     assert!(!args.contains("--device"), "{args}");
     let lane = LaunchSpec {
+        estimate_bytes: 0,
         gpu_layers: 0,
         cpu_only: true,
         ..spec.clone()
@@ -246,6 +248,7 @@ fn launch_arguments_carry_the_plan() {
     assert!(args.contains("--slot-save-path slots"), "{args}");
     assert!(args.ends_with("--mmproj proj.gguf --n-cpu-moe 4"), "{args}");
     let vllm = LaunchSpec {
+        estimate_bytes: 0,
         backend: Arc::new(Vllm::default()),
         format: Format::Safetensors,
         model_path: PathBuf::from("/models/Qwen3-8B"),

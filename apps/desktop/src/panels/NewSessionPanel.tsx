@@ -25,6 +25,7 @@ import { ModelSetup } from "./ModelSetup";
 import { WORKTREE_LABELS } from "../environments/environmentSections";
 import { harnessToSend, shownProfile } from "../sessions/profiles";
 import { ProfileSelect, useProfileChoices } from "./ProfileSelect";
+import { useKept } from "../sessions/useKept";
 
 export type NewSessionOptions = {
   environmentId: string;
@@ -104,7 +105,7 @@ export function NewSessionPanel({
 }: Props) {
   const settings = useSettings();
   const changeSettings = useChangeSettings();
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useKept("new-session", "");
   // Undefined until the user picks: then the configured default applies.
   const [chosenModel, setChosenModel] = useState<string | undefined>(undefined);
   const [worktree, setWorktree] = useState(false);
@@ -115,9 +116,9 @@ export function NewSessionPanel({
   const field = useRef<HTMLTextAreaElement>(null);
   const defaults = useDefaultModel(client);
   const profiles = useProfileChoices(client);
-  // Null until the user picks: then `harness.select` applies. Never written back to the setting.
+  // Null until the user picks: then the environment's default applies. Never written back to
+  // the setting.
   const [pickedProfile, setPickedProfile] = useState<string | null>(null);
-  const profile = shownProfile(profiles, pickedProfile);
 
   useEffect(() => field.current?.focus(), []);
 
@@ -129,6 +130,9 @@ export function NewSessionPanel({
     environments.find((env) => env.pinned) ??
     environments[0] ??
     null;
+  // Home is the built-in environment: its sessions default to chat, a custom one's to code.
+  const home = environment?.builtin ?? true;
+  const profile = shownProfile(profiles, pickedProfile, home);
   const hasGit = environment !== null && gitEnvironments.includes(environment.id);
   // Narrowing needs project folders to narrow: Home has none until the user adds some.
   const narrowable = environment !== null && environment.folders.length > 0;
@@ -164,7 +168,7 @@ export function NewSessionPanel({
     ? "Imperium Core is not connected. Reconnect from the bar at the top of the window."
     : !environment
       ? environments.length === 0
-        ? "Create an environment first (Environments → + New environment)"
+        ? "Create an environment first (Projects → New environment)"
         : "Choose an environment"
       : environment.folders.length === 0 && !environment.builtin
         ? `Add a folder to ${environment.name} first`
@@ -181,9 +185,9 @@ export function NewSessionPanel({
       worktree: hasGit && worktree && !narrowed,
       subfolder: narrowable ? subfolder.trim() : "",
       readOnly: narrowable && readOnly,
-      profile: harnessToSend(profiles, pickedProfile),
+      profile: harnessToSend(profiles, pickedProfile, home),
       text,
-    }).catch((reason: unknown) => {
+    }).then(() => setDraft(""), (reason: unknown) => {
       setError(reason instanceof Error ? reason.message : String(reason));
       setCreating(false);
     });
@@ -284,7 +288,7 @@ export function NewSessionPanel({
             </small>
           )}
         </span>
-        <ProfileSelect choices={profiles} value={profile} onChange={setPickedProfile} onOpenSettings={onOpenAgentSettings} />
+        <ProfileSelect choices={profiles} value={profile} home={home} onChange={setPickedProfile} onOpenSettings={onOpenAgentSettings} />
         {narrowable && (
           <>
             <input

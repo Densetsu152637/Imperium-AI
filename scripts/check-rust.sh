@@ -18,6 +18,63 @@ if [ -z "${IMPERIUM_LIMITED:-}" ]; then
   fi
 fi
 
+# The tests of imperium-protocol only write the bindings, schemas and method names (they compare
+# nothing), so the comparison is this: what a test run wrote against what is checked in.
+verify_exports() {
+  # cargo test regenerates the protocol's TypeScript bindings; they must match what is checked in.
+  generated=packages/protocol/src/generated
+  untracked="$(git ls-files --others --exclude-standard -- "$generated")"
+  if ! git diff --quiet -- "$generated" || [ -n "$untracked" ]; then
+    echo "Generated protocol types are out of date. Run cargo test and commit $generated:" >&2
+    git status --short -- "$generated" >&2
+    git --no-pager diff -- "$generated" >&2
+    for file in $untracked; do
+      echo "--- new file: $file" >&2
+      cat "$file" >&2
+    done
+    exit 1
+  fi
+
+  # The same for the tool schemas the protocol crate exports; the prompts next to them are
+  # hand-written files, so this also catches stray or modified files there.
+  contract=crates/imperium-protocol/schemas
+  untracked="$(git ls-files --others --exclude-standard -- "$contract")"
+  if ! git diff --quiet -- "$contract" || [ -n "$untracked" ]; then
+    echo "Exported tool schemas are out of date. Run cargo test and commit $contract:" >&2
+    git status --short -- "$contract" >&2
+    exit 1
+  fi
+
+  # Snapshots written by tests: the protocol's method names and the command-line help (the
+  # latter only where the test runs, on Linux). A change to either shows up here, in review.
+  snapshots="crates/imperium-protocol/snapshots crates/imperium-cli/snapshots"
+  # shellcheck disable=SC2086
+  untracked="$(git ls-files --others --exclude-standard -- $snapshots)"
+  # shellcheck disable=SC2086
+  if ! git diff --quiet -- $snapshots || [ -n "$untracked" ]; then
+    echo "Snapshots are out of date. Run cargo test and commit what it writes:" >&2
+    # shellcheck disable=SC2086
+    git status --short -- $snapshots >&2
+    # shellcheck disable=SC2086
+    git --no-pager diff -- $snapshots >&2
+    for file in $untracked; do
+      echo "--- new file: $file" >&2
+      cat "$file" >&2
+    done
+    exit 1
+  fi
+}
+
+# `protocol` as the first argument regenerates and compares only imperium-protocol's exports (CI's
+# `lint` job of a pull request into a release train). The generated types are removed first: ts-rs
+# never deletes, so a type that no longer exists would otherwise leave its file unnoticed.
+if [ "${1:-}" = protocol ]; then
+  rm -rf packages/protocol/src/generated
+  cargo test --locked -p imperium-protocol
+  verify_exports
+  exit 0
+fi
+
 # `lint` as the first argument runs only the formatting and clippy checks (CI's fast-fail `lint` job
 # of a pull request); the full run below repeats them before the tests.
 cargo fmt --all --check
@@ -45,7 +102,19 @@ for package in imperium-core imperium-cli imperium-desktop; do
     echo "$package enables imperium-web's test-support feature in a normal build." >&2
     exit 1
   fi
+  # Nor the daemon's own test hooks, one of which lets an evaluation client act as the user.
+  if grep -F 'imperium-core feature "testing"' <<<"$tree"; then
+    echo "$package enables imperium-core's testing feature in a normal build." >&2
+    exit 1
+  fi
 done
+# The tree does not list the features of the package it is asked about, so the daemon's own are
+# read here (`default = ["testing"]` would pass above).
+features="$(cargo tree --locked -p imperium-core --edges normal --depth 0 --format '{p} [{f}]')"
+if grep -E '\[(.*,)?testing(,.*)?\]' <<<"$features"; then
+  echo "imperium-core enables its own testing feature in a normal build." >&2
+  exit 1
+fi
 # Positive controls: with dev edges the features are listed, so the greps above match the real
 # format.
 tree="$(cargo tree --locked -p imperium-github --edges all,features)"
@@ -58,48 +127,11 @@ grep -qF 'imperium-web feature "test-support"' <<<"$tree" || {
   echo "cargo tree no longer lists imperium-web's test-support feature; fix the leak check." >&2
   exit 1
 }
+grep -qF 'imperium-core feature "testing"' <<<"$tree" || {
+  echo "cargo tree no longer lists imperium-core's testing feature; fix the leak check." >&2
+  exit 1
+}
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# cargo test regenerates the protocol's TypeScript bindings; they must match what is checked in.
-generated=packages/protocol/src/generated
-untracked="$(git ls-files --others --exclude-standard -- "$generated")"
-if ! git diff --quiet -- "$generated" || [ -n "$untracked" ]; then
-  echo "Generated protocol types are out of date. Run cargo test and commit $generated:" >&2
-  git status --short -- "$generated" >&2
-  git --no-pager diff -- "$generated" >&2
-  for file in $untracked; do
-    echo "--- new file: $file" >&2
-    cat "$file" >&2
-  done
-  exit 1
-fi
-
-# The same for the tool schemas the protocol crate exports; the prompts next to them are
-# hand-written files, so this also catches stray or modified files there.
-contract=crates/imperium-protocol/schemas
-untracked="$(git ls-files --others --exclude-standard -- "$contract")"
-if ! git diff --quiet -- "$contract" || [ -n "$untracked" ]; then
-  echo "Exported tool schemas are out of date. Run cargo test and commit $contract:" >&2
-  git status --short -- "$contract" >&2
-  exit 1
-fi
-
-# Snapshots written by tests: the protocol's method names and the command-line help (the
-# latter only where the test runs, on Linux). A change to either shows up here, in review.
-snapshots="crates/imperium-protocol/snapshots crates/imperium-cli/snapshots"
-# shellcheck disable=SC2086
-untracked="$(git ls-files --others --exclude-standard -- $snapshots)"
-# shellcheck disable=SC2086
-if ! git diff --quiet -- $snapshots || [ -n "$untracked" ]; then
-  echo "Snapshots are out of date. Run cargo test and commit what it writes:" >&2
-  # shellcheck disable=SC2086
-  git status --short -- $snapshots >&2
-  # shellcheck disable=SC2086
-  git --no-pager diff -- $snapshots >&2
-  for file in $untracked; do
-    echo "--- new file: $file" >&2
-    cat "$file" >&2
-  done
-  exit 1
-fi
+verify_exports

@@ -8,7 +8,7 @@ import { useEffect, useId, useState } from "react";
 import type { HarnessesListResult } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 import { Select } from "../components/Select";
-import { defaultOption, defaultUnavailable, profileChoices, profileLabel, type ProfileChoices } from "../sessions/profiles";
+import { defaultUnavailable, profileChoices, profileLabel, untouchedOption, type ProfileChoices } from "../sessions/profiles";
 
 /** What `harnesses.list` says, asked once per client; `unavailable` when the daemon cannot say. */
 export function useProfileChoices(client: DaemonClient | null): ProfileChoices {
@@ -36,6 +36,8 @@ type Props = {
   choices: ProfileChoices;
   /** The profile shown (`shownProfile`), or null while none can be picked. */
   value: string | null;
+  /** Whether the session is created in Home, where the default is the native loop. */
+  home: boolean;
   onChange: (value: string) => void;
   /** Opens Settings on the Agents pane, where the Ratio profiles switch is. */
   onOpenSettings?: () => void;
@@ -48,7 +50,7 @@ type Props = {
  */
 const OFF_REASON = "Off in your settings: Settings → Agents → Ratio profiles.";
 
-export function ProfileSelect({ choices, value, onChange, onOpenSettings }: Props) {
+export function ProfileSelect({ choices, value, home, onChange, onOpenSettings }: Props) {
   const noteId = useId();
   if (choices.kind === "unavailable") return null;
   if (choices.kind === "off" || choices.kind === "loading") {
@@ -81,7 +83,7 @@ export function ProfileSelect({ choices, value, onChange, onOpenSettings }: Prop
       </span>
     );
   }
-  const fallback = defaultOption(choices);
+  const fallback = untouchedOption(choices, home);
   const options = choices.options.map((option) => ({
     value: option.value,
     label: option.label,

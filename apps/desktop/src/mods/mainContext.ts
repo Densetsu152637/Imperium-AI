@@ -84,6 +84,7 @@ export function createMainContext(mod: Pick<ModInfo, "id" | "permissions" | "pan
       subscribe: (listener: (event: unknown) => void) => on("session", listener),
       list: () => request("sessions.list"),
       selected: () => request("sessions.selected"),
+      select: (sessionId: string) => request("sessions.select", { sessionId }),
       onChange: (listener: (sessions: unknown, selected: unknown) => void) =>
         on("sessions.changed", (change) => {
           const { sessions, selected } = (change ?? {}) as { sessions?: unknown; selected?: unknown };

@@ -8,10 +8,10 @@ Replaces: none.
 
 Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | # | Intent | Action | Expected visible result |
-| 1 | Find the rows | Ctrl+, then "Agents", or type a row label in "Search settings" | Each row shows its label, a description ending in the key in brackets, and its control. These rows share the Agents pane with SET-02 and SET-03; all appear in the daemon order. |
-| 2 | Change a value | Edit each row in the table below by its control type | Saved without a button: toggles and selects at once, text/number/list on Enter or blur. No error notice. A "reset" link appears and, when the setting needs a restart, the warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
+| 1 | Find the rows | Ctrl+, then "Agents", or type a row label in "Search settings" | Each row shows its label, a plain description (no key), a "Needs restart" badge when a change applies only after imperium-core restarts, and its control, under the sub-headings "Agent loop", "Context" and "Escalation" (SET-02 and SET-03 hold the other groups). These rows share the Agents pane with SET-02 and SET-03; all appear in the daemon order. |
+| 2 | Change a value | Edit each row in the table below by its control type | Saved without a button: toggles and selects at once, text/number/list on Enter, on blur, or when Esc closes Settings. No error notice. A "Reset" button appears and, for a row marked "Needs restart", the warn notice "Restart to apply" with "Restart now" (desktop app running imperium-core) or the words "Restart it from the desktop app or where it runs" |
 | 3 | Prove the effect | Do the proof for each group (see "Effects to confirm") | The behaviour changes as described |
-| 4 | Reset | Click "reset" on each changed row | The row returns to its default (shown as placeholder or "Default" in a select) and the link disappears |
+| 4 | Reset | Click "Reset" on each changed row | The row returns to its default (shown as placeholder or "Default" in a select) and the button disappears |
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
@@ -32,13 +32,13 @@ Settings in this journey
 | `agents.loop_window` | Loop window | number | How many recent calls the same-call check looks at. | user only |
 | `agents.resume_days` | Resume sessions (days) | number | Sessions active within this many days continue after the daemon restarts. | user or agent |
 | `escalation.profile` | Escalation profile | text | The harness profile (one of your own agent files, or a built-in one such as consul) that takes over a subagent task that keeps being rejected: it continues that task from where it stands, with the same conversation, tools, permission mode, budget and location, at most once per task. Empty (the default) binds nothing. Only you set it, in your own config.toml: an agent, a project file, the environment or the app settings file cannot, and changing it asks you every time. | user only |
-| `escalation.kinds` | Escalation counts | list, one per line | Which rejections count toward a takeover: approval_declined (you declined an approval), tool_failed (a tool did not run or returned an error) and critic_rejected (a critic the engine started for that task refused its result). Default: critic_rejected only. | user only |
+| `escalation.kinds` | Escalation counts | list, one per line | Which rejections count toward a takeover, one per line: approval_declined (you declined an approval), tool_failed (a tool did not run or returned an error), critic_rejected (a critic started for that task refused its result). Default: only a critic's rejection counts. | user only |
 | `escalation.threshold` | Escalation threshold | number | Counted rejections of one subagent task within one turn that start a takeover (1 to 10). Default 2. The count is per task, never across tasks. | user only |
 | `context.auto_compact_at` | Compact at | number (decimal) | Compact an agent's conversation mid-turn when the next model call would use this share of its model's context window (0.85 is 85%); 0 never does. Needs a known context window. | user or agent |
 
 Success criteria
 
-- Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
+- Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Config file") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
@@ -60,3 +60,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: step 1: descriptions no longer end in the key (S-20) and rows that apply after a restart carry a "Needs restart" badge (F-03); step 2 notice is "Restart to apply" and Esc saves a typed value; step 4 button reads "Reset"; the config file row is "Config file". Rows now sit under sub-headings (S-19). Not walked.
+- 2026-12-20 UX-REWORK/settings-1 (copy): the quoted setting descriptions follow the plain-language rewrite in the registry (no raw keys, environment variables or method names; F-02).

@@ -355,7 +355,9 @@ enabled = true
 
     let holder = leased(&endpoint, "imperium models pull", None).await;
     let mut client = Client::connect(&endpoint, me()).await.unwrap();
-    client
+    // Downloading is the user's own call; the TCP client stands in for the user's process here.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let started = client
         .call::<ModelDownload>(ModelDownloadParams {
             repo: "acme/tiny-GGUF".into(),
             quant: None,
@@ -363,8 +365,9 @@ enabled = true
             revision: None,
             mmproj: false,
         })
-        .await
-        .unwrap();
+        .await;
+    imperium_core::treat_every_caller_as_the_user_for_tests(false);
+    started.unwrap();
     wait_for(|| {
         daemon
             .lifetime_status()
@@ -537,4 +540,73 @@ async fn clients_that_start_the_daemon_at_once_share_one() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("the daemon did not exit after the last client left");
+}
+
+/// The daemon started as no client starts it, with nowhere for stderr to go.
+fn start_bare(home: &std::path::Path) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_imperium-core"))
+        .env("IMPERIUM_HOME", home)
+        .env_remove("IMPERIUM_LOG")
+        .env_remove("IMPERIUM_STDERR_LOG")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// Waits, as long as a real process may take to start, for the daemon `child` to publish its
+/// endpoint.
+async fn listening(home: &std::path::Path, child: &std::process::Child) -> DaemonEndpoint {
+    let file = home.join("data").join("daemon.json");
+    for _ in 0..600 {
+        if let Ok(endpoint) = imperium_protocol::discovery::read_endpoint(&file)
+            && endpoint.pid == child.id()
+        {
+            return endpoint;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the daemon did not listen");
+}
+
+#[tokio::test]
+async fn the_daemon_writes_its_log_and_reports_a_killed_run() {
+    const UNCLEAN: &str = "previous run did not stop cleanly";
+    let home = tempfile::tempdir().unwrap();
+    let log = home.path().join("data").join("imperium-core.log");
+    let read = || std::fs::read_to_string(&log).unwrap();
+
+    let mut first = start_bare(home.path());
+    listening(home.path(), &first).await;
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(!read().contains(UNCLEAN), "{}", read());
+    let before = read().len();
+
+    let mut second = start_bare(home.path());
+    let endpoint = listening(home.path(), &second).await;
+    assert!(read().len() > before, "a restart adds lines: {}", read());
+    assert_eq!(read().matches(UNCLEAN).count(), 1, "{}", read());
+    let mut client = Client::connect(&endpoint, me()).await.unwrap();
+    client.call::<Shutdown>(ShutdownParams {}).await.unwrap();
+    drop(client);
+    let stopped = tokio::task::spawn_blocking(move || second.wait());
+    let status = tokio::time::timeout(Duration::from_secs(30), stopped)
+        .await
+        .expect("the daemon stops when asked")
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{status}");
+
+    let mut third = start_bare(home.path());
+    listening(home.path(), &third).await;
+    third.kill().unwrap();
+    third.wait().unwrap();
+    assert_eq!(
+        read().matches(UNCLEAN).count(),
+        1,
+        "a clean stop leaves nothing to report: {}",
+        read()
+    );
 }

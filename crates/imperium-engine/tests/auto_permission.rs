@@ -248,49 +248,72 @@ impl Setup {
 }
 
 fn start(dir: &std::path::Path, setup: Setup) -> Session {
+    start_with_envelope(dir, setup, None)
+}
+
+fn start_with_envelope(
+    dir: &std::path::Path,
+    setup: Setup,
+    permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
+) -> Session {
+    start_with_configured_workspace(dir, setup, permission_envelope, |workspace| workspace)
+}
+
+fn start_with_configured_workspace(
+    dir: &std::path::Path,
+    setup: Setup,
+    permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
+    configure: impl FnOnce(Workspace) -> Workspace,
+) -> Session {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let number = COUNT.fetch_add(1, Ordering::Relaxed);
     let permissions = Permissions::new(SharedRules::new(setup.rules), SharedRules::default());
-    let workspace = Workspace::new(dir).unwrap().with_permissions(permissions);
-    let session = Session::spawn(SessionConfig {
-        id: format!("auto-{number}"),
-        workspace,
-        model: Some(setup.model),
-        catalog: setup.catalog,
-        routing: imperium_config::RoutingSettings::default(),
-        clients: Default::default(),
-        local: setup.local,
-        tools: Vec::new(),
-        notices: Vec::new(),
-        extensions: Default::default(),
-        memory: None,
-        context: setup.context,
-        enforce: imperium_config::Enforce::Off,
-        pre_approved: Vec::new(),
-        launcher: None,
-        resume: setup.resume.is_some(),
-        resume_policy: imperium_engine::default_resume_policy(),
-        instructions: None,
-        personality: None,
-        max_steps: 10,
-        loop_guard: Default::default(),
-        background: None,
-        checkpoints: None,
-        budget_gate: None,
-        auto_compact: false,
-        auto_compact_at: None,
-        attended: setup.attended,
-        attachments: Default::default(),
-        auto_permissions: setup.settings,
-        harness: Default::default(),
-        keep_agent_state: false,
-        effort: Default::default(),
-        knowledge: Default::default(),
-        journal_path: setup
-            .resume
-            .clone()
-            .unwrap_or_else(|| dir.join(format!(".journal-{number}.jsonl"))),
-    })
+    let workspace = configure(Workspace::new(dir).unwrap().with_permissions(permissions));
+    let session = Session::spawn_with(
+        SessionConfig {
+            id: format!("auto-{number}"),
+            workspace,
+            model: Some(setup.model),
+            catalog: setup.catalog,
+            routing: imperium_config::RoutingSettings::default(),
+            clients: Default::default(),
+            local: setup.local,
+            tools: Vec::new(),
+            notices: Vec::new(),
+            extensions: Default::default(),
+            memory: None,
+            context: setup.context,
+            enforce: imperium_config::Enforce::Off,
+            pre_approved: Vec::new(),
+            launcher: None,
+            resume: setup.resume.is_some(),
+            resume_policy: imperium_engine::default_resume_policy(),
+            instructions: None,
+            personality: None,
+            max_steps: 10,
+            loop_guard: Default::default(),
+            background: None,
+            checkpoints: None,
+            budget_gate: None,
+            auto_compact: false,
+            auto_compact_at: None,
+            attended: setup.attended,
+            attachments: Default::default(),
+            auto_permissions: setup.settings,
+            harness: Default::default(),
+            keep_agent_state: false,
+            effort: Default::default(),
+            knowledge: Default::default(),
+            journal_path: setup
+                .resume
+                .clone()
+                .unwrap_or_else(|| dir.join(format!(".journal-{number}.jsonl"))),
+        },
+        imperium_engine::SessionOptions {
+            permission_envelope,
+            ..Default::default()
+        },
+    )
     .unwrap();
     session.set_permission_mode(setup.mode);
     session
@@ -1375,4 +1398,271 @@ async fn a_reply_that_stays_unreadable_asks_the_user_and_never_allows() {
         assert!(!dir.path().join("a.txt").exists(), "{name}");
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "{name}");
     }
+}
+
+#[tokio::test]
+async fn an_envelope_only_approves_a_matching_session_call_and_keeps_normal_refusals() {
+    use imperium_protocol::methods::PermissionEnvelope;
+
+    for (path, owned, expiry, mode, action, expected) in [
+        (
+            "allowed.txt",
+            true,
+            true,
+            PermissionMode::Default,
+            None,
+            true,
+        ),
+        (
+            "other.txt",
+            true,
+            true,
+            PermissionMode::Default,
+            None,
+            false,
+        ),
+        (
+            "allowed.txt",
+            false,
+            true,
+            PermissionMode::Default,
+            None,
+            false,
+        ),
+        (
+            "allowed.txt",
+            true,
+            false,
+            PermissionMode::Default,
+            None,
+            false,
+        ),
+        ("allowed.txt", true, true, PermissionMode::Plan, None, false),
+        (".env", true, true, PermissionMode::Default, None, false),
+        (
+            "allowed.txt",
+            true,
+            true,
+            PermissionMode::Default,
+            Some(RuleAction::Ask),
+            false,
+        ),
+        (
+            "allowed.txt",
+            true,
+            true,
+            PermissionMode::Default,
+            Some(RuleAction::Deny),
+            false,
+        ),
+    ] {
+        let arguments = json!({"path": path, "content": "x"}).to_string();
+        let server = fake(
+            vec![tool_call("write_file", &arguments), sse("done")],
+            verdict(true, "in scope"),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut setup = Setup::hosted(&server);
+        setup.mode = mode;
+        if let Some(action) = action {
+            setup.rules.push(PermissionRule {
+                tool: "write_file".into(),
+                pattern: "allowed.txt".into(),
+                action,
+            });
+        }
+        let envelope = owned.then(|| PermissionEnvelope {
+            paths: vec![
+                if path == ".env" {
+                    ".env"
+                } else {
+                    "allowed.txt"
+                }
+                .into(),
+            ],
+            commands: Vec::new(),
+            git_actions: Vec::new(),
+            expires_at_ms: if expiry {
+                imperium_api::time::unix_ms() + 60_000
+            } else {
+                1
+            },
+        });
+        let session = start_with_envelope(dir.path(), setup, envelope);
+        let turn = run(&session, "create the named note", PermissionDecision::Deny).await;
+        assert_eq!(
+            dir.path().join(path).is_file(),
+            expected,
+            "{path}: {:?}",
+            turn.asked
+        );
+        assert_eq!(
+            turn.notices().iter().any(
+                |note| note.contains(&format!("{}:envelope approved write_file", session.id()))
+            ),
+            expected
+        );
+        session.stop();
+    }
+}
+
+#[tokio::test]
+async fn an_envelope_approves_only_the_exact_foreground_command() {
+    let command = "echo envelope-fixture";
+    check_enveloped_command(command, command, &[], true).await;
+    check_enveloped_command(command, "echo envelope-fixture extra", &[], false).await;
+}
+
+#[tokio::test]
+async fn an_exact_git_command_also_needs_its_verb_in_the_envelope() {
+    let command = "git status";
+    check_enveloped_command(command, command, &["status"], true).await;
+    check_enveloped_command(command, command, &[], false).await;
+}
+
+async fn check_enveloped_command(
+    command: &str,
+    approved_command: &str,
+    git_actions: &[&str],
+    approved: bool,
+) {
+    use imperium_protocol::methods::PermissionEnvelope;
+    use imperium_tools::Sandbox;
+
+    let arguments = json!({"command": command, "background": false}).to_string();
+    let server = fake(
+        vec![tool_call("run_command", &arguments), sse("done")],
+        verdict(false, "this call needs permission"),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::hosted(&server);
+    setup.mode = PermissionMode::Default;
+    let envelope = PermissionEnvelope {
+        paths: Vec::new(),
+        commands: vec![approved_command.into()],
+        git_actions: git_actions.iter().map(|&action| action.into()).collect(),
+        expires_at_ms: imperium_api::time::unix_ms() + 60_000,
+    };
+    let session = start_with_configured_workspace(dir.path(), setup, Some(envelope), |workspace| {
+        // Exercise permission handling while keeping the command from starting any process.
+        workspace
+            .with_sandbox(Sandbox::Os { network: false })
+            .without_host_processes()
+    });
+    let turn = run(&session, "check the fixture", PermissionDecision::Deny).await;
+    let grant = format!(
+        "Permission envelope {}:envelope approved run_command",
+        session.id()
+    );
+    assert_eq!(turn.notices().contains(&grant), approved, "{command}");
+    let [(ok, output)] = turn.finished.as_slice() else {
+        panic!("expected one command result: {:?}", turn.finished);
+    };
+    assert!(!*ok, "{output}");
+    if approved {
+        assert!(turn.asked.is_empty(), "{:?}", turn.asked);
+        assert!(
+            output.contains(&imperium_tools::no_host_processes_message()),
+            "{output}"
+        );
+    } else {
+        assert!(
+            matches!(turn.asked.as_slice(), [(tool, summary)]
+                if tool == "run_command" && summary.contains(command)),
+            "{:?}",
+            turn.asked
+        );
+    }
+    session.stop();
+}
+
+#[tokio::test]
+async fn a_delegated_agent_still_needs_approval_for_an_enveloped_path() {
+    let server = fake_with_subagent(
+        vec![
+            tool_call("spawn_agent", r#"{"brief":"write delegated.txt"}"#),
+            tool_call("await_tasks", "{}"),
+            sse("Done."),
+        ],
+        vec![
+            tool_call("write_file", r#"{"path":"delegated.txt","content":"x"}"#),
+            sse("Done."),
+        ],
+        verdict(false, "requires approval"),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::hosted(&server);
+    setup.mode = PermissionMode::Default;
+    let envelope = imperium_protocol::methods::PermissionEnvelope {
+        paths: vec!["delegated.txt".into()],
+        commands: Vec::new(),
+        git_actions: Vec::new(),
+        expires_at_ms: imperium_api::time::unix_ms() + 60_000,
+    };
+    let session = start_with_envelope(dir.path(), setup, Some(envelope));
+    let turn = run(&session, "delegate the note", PermissionDecision::Deny).await;
+
+    assert!(turn.asked.iter().any(|(tool, _)| tool == "write_file"));
+    assert!(!dir.path().join("delegated.txt").exists());
+    assert!(
+        !turn
+            .notices()
+            .iter()
+            .any(|note| note.contains(":envelope approved write_file"))
+    );
+    session.stop();
+}
+
+#[tokio::test]
+async fn a_bridged_call_still_needs_approval_for_an_enveloped_path() {
+    let server = fake(vec![sse("Idle.")], verdict(false, "requires approval")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::hosted(&server);
+    setup.mode = PermissionMode::Default;
+    let envelope = imperium_protocol::methods::PermissionEnvelope {
+        paths: vec!["bridged.txt".into()],
+        commands: Vec::new(),
+        git_actions: Vec::new(),
+        expires_at_ms: imperium_api::time::unix_ms() + 60_000,
+    };
+    let session = start_with_envelope(dir.path(), setup, Some(envelope));
+    let mut events = session.subscribe();
+    let call_id = session
+        .start_tool(
+            "write_file",
+            json!({"path": "bridged.txt", "content": "x"}).to_string(),
+            true,
+        )
+        .unwrap();
+
+    let request_id = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match events.recv().await.unwrap().event {
+                SessionEvent::PermissionRequested {
+                    request_id, tool, ..
+                } => {
+                    assert_eq!(tool, "write_file");
+                    break request_id;
+                }
+                SessionEvent::ToolFinished {
+                    tool: Some(tool), ..
+                } if tool == "write_file" => {
+                    panic!("bridged write finished without a permission request");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a bridged permission request");
+    session
+        .respond(request_id, PermissionDecision::Deny)
+        .unwrap();
+    let result = session.tool_result(&call_id, Duration::from_secs(20)).await;
+    assert!(matches!(result, imperium_engine::bridge::BridgeWait::Done(result) if !result.ok));
+    assert!(!dir.path().join("bridged.txt").exists());
+    session.stop();
 }

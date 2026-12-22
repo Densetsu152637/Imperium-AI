@@ -4,9 +4,9 @@
 //! `unsafe` (file writes, `setrlimit` and `CommandExt::exec`).
 //!
 //! Arguments: `[--class NAME] [--cgroup PATH] [--rlimit-data BYTES] [--oom-adj N] [--confine
-//! [--landlock-deny-tcp] [--landlock ACCESS PATH]...] -- PROGRAM ARGS...`. Every child gets
-//! `RLIMIT_CORE = 0` and `IMPERIUM_LIMITS_UNIT=<class>` (a hint for a daemon started inside a
-//! unit, which grants nothing). With `--confine` the launcher applies a Landlock ruleset
+//! [--landlock-deny-tcp] [--landlock-deny-sockets] [--landlock ACCESS PATH]...] -- PROGRAM
+//! ARGS...`. Every child gets `RLIMIT_CORE = 0` and `IMPERIUM_LIMITS_UNIT=<class>` (a hint for a
+//! daemon started inside a unit, which grants nothing). With `--confine` the launcher applies a Landlock ruleset
 //! ([`crate::confine`]) last, after the cgroup and the rlimits, so the program is both capped and
 //! confined.
 //!
@@ -64,6 +64,12 @@ fn parse(args: Vec<OsString>) -> Result<Options, String> {
             }
             Some("--confine") => {
                 options.confine.get_or_insert_with(Confinement::default);
+            }
+            Some("--landlock-deny-sockets") => {
+                options
+                    .confine
+                    .get_or_insert_with(Confinement::default)
+                    .deny_sockets = true;
             }
             Some("--landlock-deny-tcp") => {
                 options
@@ -223,6 +229,7 @@ mod tests {
         let options = parse(args(&[
             "--confine",
             "--landlock-deny-tcp",
+            "--landlock-deny-sockets",
             "--landlock",
             "rw",
             "/work",
@@ -233,6 +240,7 @@ mod tests {
         .unwrap();
         let confine = options.confine.unwrap();
         assert!(confine.deny_tcp);
+        assert!(confine.deny_sockets);
         assert_eq!(
             confine.rules,
             vec![(PathBuf::from("/work"), crate::confine::Access::ReadWrite)]

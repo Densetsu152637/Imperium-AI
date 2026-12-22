@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use imperium_config::{Paths, Settings};
 
 /// Asks the safety floor to guard the folders whose files the daemon runs or vouches for: the
@@ -81,17 +83,63 @@ pub(super) fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     if let Some(server) = &settings.runtime.llamacpp.custom_path {
         crate::llama_runtime::guard_beside_build(server);
     }
+    // Plugins in the user's own folders skip the load-time gate, so neither a file tool nor a
+    // sandboxed command writes there.
     for dir in &settings.extensions.plugin_dirs {
-        protect_dir(dir);
-        // Plugins in the user's own folders skip the load-time gate, so a file tool never writes
-        // there.
-        refuse_writes_under(dir);
+        guard_plugin_dir(dir);
     }
+}
+
+/// Guards a plugin folder whose hooks and servers the daemon loads and runs unconfined: a write
+/// there asks or is refused for the file tools, and commands in the OS and container tiers get it
+/// read-only, even where a session folder or a writable grant contains it. The folder is made if
+/// it is missing (a missing folder cannot be mounted read-only); one that cannot be made is
+/// logged and left unguarded, so it does not refuse every command daemon-wide.
+pub(super) fn guard_plugin_dir(dir: &Path) {
+    imperium_policy::permissions::protect_dir(dir);
+    imperium_policy::permissions::refuse_writes_under(dir);
+    // A relative folder is read against the daemon's own folder, as the loader reads it.
+    match std::path::absolute(dir) {
+        Ok(absolute) => {
+            for unmade in imperium_tools::guard_from_commands_if_made([absolute]) {
+                tracing::warn!(
+                    folder = %unmade.display(),
+                    "the plugin folder does not exist and cannot be made; it is not guarded"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(folder = %dir.display(), %error, "could not guard the plugin folder")
+        }
+    }
+}
+
+/// What the daemon keeps for itself that no command may read: the sessions' transcripts with the
+/// index built from them, the users' attachments and the daemon's logs, then the TLS listeners'
+/// folders (their private keys) and the daemon's own log file.
+pub(super) fn daemon_private_paths(paths: &Paths) -> Vec<PathBuf> {
+    let mut private = transcript_paths(paths);
+    private
+        .extend(["tls", "phone-tls", "imperium-core.log"].map(|name| paths.data_dir().join(name)));
+    private
+}
+
+/// The hidden folders that hold a folder per session, which that session is granted: the
+/// attachments, and the transcripts, beside which its saved tool results are kept.
+pub(super) fn session_owned_parents(paths: &Paths) -> [PathBuf; 2] {
+    ["attachments", "sessions"].map(|name| paths.data_dir().join(name))
+}
+
+fn transcript_paths(paths: &Paths) -> Vec<PathBuf> {
+    ["sessions", "index", "attachments", "logs"]
+        .map(|name| paths.data_dir().join(name))
+        .into()
 }
 
 /// Keeps what would hand a command the daemon out of the OS isolation tier: the endpoint file
 /// (it holds the access token), the local socket's folder, the paired phones' file, the
-/// encrypted secret store with its key or passphrase file, and the signed-in browser profile. A command that read the token, or
+/// encrypted secret store with its key or passphrase file, the signed-in browser profile, the TLS
+/// private keys and the session transcripts. A command that read the token, or
 /// opened the socket, could change the configuration or start an unconfined session, which
 /// would run code outside the sandbox.
 pub(super) fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
@@ -106,7 +154,19 @@ pub(super) fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) 
     if let Some(folder) = &settings.daemon.socket_dir {
         hidden.push(folder.clone());
     }
+    // Only a path that exists when a command starts is hidden from it. The transcripts' folders
+    // are made now, so one written while a command runs is not readable; the TLS folders appear
+    // when their listener starts with the daemon (their absence says that no listener has a key).
+    for folder in transcript_paths(paths) {
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            tracing::warn!(folder = %folder.display(), %error, "could not create the folder");
+        }
+    }
+    hidden.extend(daemon_private_paths(paths));
     imperium_tools::hide_from_os_sandbox(hidden);
+    // A session is granted its own attachments and saved tool results, which its commands read
+    // too; every other session's stay hidden.
+    imperium_tools::reopen_read_grants_under(session_owned_parents(paths));
     // The endpoint file exists while the daemon runs: while it is missing (a folder around it was
     // renamed away), no command runs in the OS or container tier.
     imperium_tools::require_present([paths.daemon_endpoint_file()]);
