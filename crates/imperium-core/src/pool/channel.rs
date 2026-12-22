@@ -161,6 +161,21 @@ impl End {
     }
 }
 
+/// Closes a channel whose right is already gone: tells the other computer and waits for its
+/// answer, since a link dropped straight after a send can lose the message. A revocation waiting
+/// on `closing` is answered with whether the other computer dropped its half.
+pub(super) async fn tell_revoked<S: Frames>(
+    mut link: Link<S>,
+    mut closing: oneshot::Receiver<oneshot::Sender<bool>>,
+) -> End {
+    let told = link.say_revoked().await;
+    drop(link);
+    if let Ok(answer) = closing.try_recv() {
+        let _ = answer.send(told);
+    }
+    End::Revoked
+}
+
 /// Holds `link` open until `closing` says to close it, the other side does, or it falls silent.
 /// It is closed when this returns. `drop_half` runs when the other side takes the right back, and
 /// says whether this side's half is gone for good, which is what the other side is then told.

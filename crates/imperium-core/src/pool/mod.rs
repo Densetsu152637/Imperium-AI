@@ -277,7 +277,7 @@ impl Pool {
         self: &Arc<Self>,
         peer: Peer,
         right: PoolRight,
-        mut link: channel::Link<S>,
+        link: channel::Link<S>,
     ) {
         let number = self.next_number();
         let (close, closing) = oneshot::channel();
@@ -292,15 +292,15 @@ impl Pool {
         let pool = Arc::clone(self);
         tokio::spawn(async move {
             let audit = |event, note| pool.audit.record(event, Some(about(&peer, right)), note);
-            if pool.peers.has(&peer.id, right) {
-                audit(Event::ChannelOpened, None);
+            audit(Event::ChannelOpened, None);
+            let end = if pool.peers.has(&peer.id, right) {
                 let drop_half = || pool.revoked_by_peer(&peer, right);
-                let end = channel::hold(link, closing, drop_half).await;
-                audit(Event::ChannelClosed, Some(end.as_str()));
+                channel::hold(link, closing, drop_half).await
             } else {
                 // Revoked while the pairing was finishing: the other side has its half by now.
-                link.say(&channel::Message::Revoked).await;
-            }
+                channel::tell_revoked(link, closing).await
+            };
+            audit(Event::ChannelClosed, Some(end.as_str()));
             lock(&pool.channels).retain(|channel| channel.number != number);
         });
     }
