@@ -55,6 +55,11 @@ impl Agent {
                 None,
             );
         }
+        let kind = CallKind::Other { asks: false };
+        let asks = match self.own_tool_rules(name, kind, "run a program") {
+            Ok(asks) => asks,
+            Err(refusal) => return self.tool_finished(call, name, false, refusal, None),
+        };
         let summary = self.annotate("run a program".to_string());
         // A hook on `run_script` gates the program as a whole: it may block it or rewrite the
         // code, which then runs through these same checks. It does not see the calls the
@@ -68,6 +73,14 @@ impl Agent {
                 *lock(&self.pending_rewrite) = Some(new);
                 return String::new();
             }
+        }
+        // An ask rule's question is about the code as it will run, so it comes after the hook.
+        if asks
+            && let Some(denied) = self
+                .own_tool_denied(call, name, &rule_question(&summary, arguments))
+                .await
+        {
+            return denied;
         }
         let Some(started) = self.tool_started(call, name, summary) else {
             return self.tool_finished(call, name, false, super::tools::WITHDRAWN.into(), None);

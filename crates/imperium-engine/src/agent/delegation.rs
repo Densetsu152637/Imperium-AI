@@ -706,7 +706,7 @@ impl Agent {
 
     /// The authority a subagent this agent starts may not exceed: the scope of the harness
     /// frame whose call is starting it (Imperium's own record of that frame, never what the
-    /// program supplied), else this agent's own: its permission mode, its tools, whether anyone
+    /// program supplied), else this agent's own: its tools, whether anyone
     /// attends, and the caps of the session's harness when this is its root agent.
     fn delegation_scope(&self) -> ::ratio::frame::Scope {
         if let Some(scope) = &self.dispatch_scope {
@@ -720,7 +720,6 @@ impl Agent {
             });
         let tools = self.tool_universe().0;
         crate::ratio::authority(
-            self.workspace.permissions().mode(),
             Some(tools.iter().map(|tool| tool.name.as_str())),
             true,
             self.shared.attended,

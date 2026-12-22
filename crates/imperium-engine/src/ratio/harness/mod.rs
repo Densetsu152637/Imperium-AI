@@ -11,13 +11,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ::ratio::frame::{
-    Amounts, BudgetKind, Caps, Card, Context, Ledgers, Location, Mode, NodeId, Reservation, Scope,
+    Amounts, BudgetKind, Caps, Card, Context, Ledgers, Location, NodeId, Reservation, Scope,
     Structured, ToolPat, ToolSet,
 };
 use ::ratio::host::Usage as RatioUsage;
 use ::ratio::{CancelToken, Limits};
-use imperium_api::Priority;
-use imperium_api::{PermissionMode, Usage};
+use imperium_api::{Priority, Usage};
 use imperium_protocol::session::SessionEvent;
 
 use super::{
@@ -137,7 +136,8 @@ pub(crate) struct AgentSide {
     /// id. An id not in it stays at the run's own endpoint.
     pub(crate) alias_models: BTreeMap<String, crate::ResolvedModel>,
     pub(crate) local: bool,
-    pub(crate) mode: PermissionMode,
+    /// The session's permission mode as it is now (`session.info`).
+    pub(crate) mode: super::ModeNow,
     pub(crate) attended: bool,
     pub(crate) gate: Option<Arc<dyn BudgetGate>>,
     /// The turn's change set, for `turn.changes`.
