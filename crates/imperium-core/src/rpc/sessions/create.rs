@@ -82,6 +82,7 @@ impl Connection {
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),
             harness: params.harness.clone(),
+            mode: params.mode,
             permission_envelope: params.permission_envelope.take(),
             permission_envelope_root: envelope_root,
             ..SessionOptions::default()
@@ -109,6 +110,7 @@ impl Connection {
                 session_id: session.id().to_string(),
                 model: session.model(),
                 isolation: session.isolation().to_string(),
+                isolation_notice: summary.isolation_notice,
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
@@ -138,6 +140,7 @@ impl Connection {
         if params.permission_envelope.is_some()
             || params.environment_id.is_some()
             || params.model.is_some()
+            || params.mode.is_some()
             || params.worktree == Some(true)
             || params.worktree_branch.is_some()
             || params.subfolder.is_some()
@@ -176,6 +179,11 @@ impl Connection {
         &self,
         params: &SessionCreateParams,
     ) -> Result<Option<EnvironmentInfo>, ErrorObject> {
+        // A session's mode is the user's own choice, like its harness: it has the rule
+        // `set_mode` has.
+        if params.mode.is_some() {
+            self.user_only("select a session's mode")?;
+        }
         if params
             .harness
             .as_deref()

@@ -12,6 +12,7 @@ import { RepoLayoutBadge } from "../../layout/RepoLayoutBadge";
 import { usingRepoLayout } from "../../layout/shapes";
 import { PANELS_ICON } from "../../settings/sections";
 import { bindingFor } from "../../settings/shortcuts";
+import { requestSettingsClose } from "../../settings/closeGuard";
 import type { Status } from "../../shared/ConnectionBanner";
 import { UpdateControl } from "../../shared/UpdateControl";
 import { HelpMenu } from "../../tour/HelpMenu";
@@ -93,7 +94,7 @@ function TitlebarTools({ state, startTour }: Pick<TitlebarProps, "state" | "star
       />
       <IconButton
         icon={Settings}
-        onClick={() => setShowSettings((open) => !open)}
+        onClick={() => (showSettings ? requestSettingsClose(() => setShowSettings(false)) : setShowSettings(true))}
         aria-expanded={showSettings}
         data-tour="settings"
         label="Settings"

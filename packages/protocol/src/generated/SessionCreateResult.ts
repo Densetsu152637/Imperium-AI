@@ -7,6 +7,12 @@ export type SessionCreateResult = { session_id: string,
  */
 model: string | null, isolation: string, 
 /**
+ * The notice of [`super::SessionSummary::isolation_notice`]: the session's commands run with
+ * the user's own rights because the OS sandbox is not available here. Clients print it as a
+ * warning. Added in 0.121.
+ */
+isolation_notice?: string, 
+/**
  * The environment the session works in.
  */
 environment_id: string | null, 

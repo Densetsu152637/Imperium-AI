@@ -47,3 +47,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: no step changed: the footer's mode names and descriptions now come from the same list as Settings -> Permissions "Permission mode" (S-18), so the two match by construction.

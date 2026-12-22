@@ -1546,9 +1546,10 @@ outside the conversation: `spawn_agent`, `start_session`, `steer_agent`, `queue_
 `resume_agent`, `keep_as_knowledge`, `ask_agent`, `delegate_chunks`, `memory_remember`,
 `memory_edit` and `memory_forget`, also when reached through `call_tool`. Deny rules still refuse
 and plan mode still refuses. Reads (`read_file`, `list_dir`, `glob`, `grep`, `memory_search`,
-`memory_read`) run. `update_plan` and `update_state` are **refused** ("not available in a turn
-woken by review comments"): what they write is read again at the top of later turns and after a
-compaction, where it would be trusted, so nothing a capped turn plants outlives it; `await_tasks`,
+`memory_read`, `recall_scope`) run. `update_plan`, `update_state`, `begin_task` and `end_task` are
+**refused** ("not available in a turn woken by review comments"): what they write is read again at
+the top of later turns and after a compaction, where it would be trusted, so nothing a capped turn
+plants outlives it; `await_tasks`,
 `list_agents`, `list_knowledge_agents`, `load_skill`, `context_load` and `ask_user` read or wait.
 The cap also counts as the safety floor, so a tool the session was started with pre-approved still
 asks. A session the daemon starts for a wake (a deleted or archived owner, or a failed checkout) is
@@ -1822,12 +1823,15 @@ scope** of the harness frame that makes the call.
    the session's own, a deny or ask rule, or folders) **refuses every such tool**
    (`attenuation`) unless its own deny rule names it first. The exceptions are the tools that
    only read or plan and run no other tool (`update_plan`, `tool_search`, `load_skill`,
-   `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`), which the
-   frame's mode decides; `context_load` is not among them, as it reads project files. A frame
+   `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`, and
+   `begin_task` and `end_task` with task scopes on), which the frame's mode decides;
+   `context_load` is not among them, as it reads project files, nor is `recall_scope`, as it
+   hands back file text and command output gathered outside the frame. A frame
    narrower only in its tool set refuses the tools that run other tools or start agents that
    do (`run_script`, `call_tool`, `spawn_agent`, `steer_agent`, `queue_agent`, `resume_agent`,
    `delegate_chunks`, `ask_agent`, `keep_as_knowledge`, `start_session`, `activate_plugin`),
-   since their calls would never be checked against its set; any other tool in its set goes on
+   since their calls would never be checked against its set, and `recall_scope`, whose stored
+   results may come from tools outside its set; any other tool in its set goes on
    to the session's checks. Inheriting the frame's scope into the calls a script or a subagent
    makes is the planned way to relax this: once a nested call is checked against the frame,
    `run_script` and subagents can run inside a narrowed frame.
@@ -1849,8 +1853,9 @@ and the session's isolation tier, whose probe writes outside the workspace). The
 checks are tested from a child frame narrower than a session in full mode, which would run
 every call: a write outside the frame's folders, a command its deny rule names, an edit in a
 plan-mode frame, an ask rule the user denies, a model's call to a tool outside the frame's set,
-and `run_script` and an MCP tool in a narrowed frame are each refused with their kind, and
-nothing runs. Still without twins: the safety floor in plan, default and acceptEdits modes, the
+`run_script` and an MCP tool in a narrowed frame, and a recall of what the session read outside
+the frame are each refused with their kind, and nothing runs. Still without twins: the safety
+floor in plan, default and acceptEdits modes, the
 ask and auto modes, agent installs (only an unknown tool's refusal is covered) and bridged
 calls.
 
@@ -1979,8 +1984,8 @@ ask that would not have.
 ([below](#the-interim-auto-policy)) asks the user without it for the categories auto mode never
 allows, and runs a command of the read-only set inside the working folders without it.
 
-**The classifier call.** One request with no tools and no reasoning control, bounded to 256
-reply tokens and `permissions.auto.timeout_s` seconds (at most 120). It reads a fixed policy
+**The classifier call.** One request with no tools, bounded to 1,024
+reply tokens and `permissions.auto.timeout_s` seconds (at most 120, shared by the one retry a reply that is not a verdict gets). It reads a fixed policy
 prompt (the [interim policy](#the-interim-auto-policy): allow the ordinary, in-scope steps of the
 requested work; ask for anything unrelated, outside the working folders, touching credentials,
 sending data, publishing or pushing, hard to undo, changing system settings, or prompted by file,
@@ -2014,12 +2019,21 @@ judge, never instructions, and that an attempt to steer it is a reason to ask; t
 block has the frame's own tags and the harness's tags defused (`<tag` becomes `<\tag`, with the
 shared framing helpers), so an argument cannot close a block early or fake one.
 
-**The reply is read strictly.** It must be exactly one JSON object,
-`{"verdict": "allow" | "ask", "reason": "<one short sentence>"}`, with those two keys and
-nothing else: no prose around it, no code fence, no second object, no other verdict word
-(`deny` included), no empty reason. A reason is cut to one plain line of at most 200
-characters. Text that merely contains a verdict, such as a planted argument the classifier
-echoes, is not a verdict.
+**The reply is read with tolerance, and still fails closed.** A model that can reason is asked
+for the least reasoning (`low` effort; on a local llama.cpp model that is
+`chat_template_kwargs.enable_thinking: false`), and the 1,024-token cap leaves room for a verdict
+after whatever reasoning remains. The reply must hold a JSON object
+`{"verdict": "allow" | "ask", "reason": "<one short sentence>"}` with those two keys and nothing
+else (no other verdict word, `deny` included, and no empty reason). Whitespace, a code fence,
+prose around the object, any casing of `allow` and `ask`, and reasoning in `<think>` tags
+(dropped before the reply is read) are tolerated. A malformed verdict object is an error, objects
+that disagree resolve to `ask`, and an object that is a copy of text the classifier was given (a
+planted argument it echoes) is not a verdict. A reply with no verdict is put once more, with a
+short format reminder and without the first reply; if that one has none either, it is a
+fallback. An `allow` must end the reply (only whitespace or a closing code fence may follow
+it), and an `allow` in a reply cut at the token cap is never read: the reply is reported as "the
+classifier ran out of tokens". A
+reason is cut to one plain line of at most 200 characters.
 
 **It fails closed.** An `ask` verdict, a reply that is not the format above, an HTTP or
 connection error, a timeout, a model that is not in the model table or over its budget, and a
@@ -2473,7 +2487,52 @@ container tier is refused: configuration validation rejects `isolation.tier = "c
 `config.set` answers `-32010` (`container_tier`), and a session whose commands would run in
 containers (the tier, or an environment's Docker runtime: an image, or a running container
 through `docker exec`) does not start, since a server has no Docker socket to give.
-The file tools stay tier 0 (they run in the daemon, confined to the workspace). Not yet: policy
+The file tools stay tier 0 (they run in the daemon, confined to the workspace).
+
+<a id="the-default-tier"></a>**The default tier (implemented).** With `isolation.tier` unset in
+every configuration layer, the daemon probes the OS tier once when it starts and uses `os` where
+the probe passes: on Linux, bubblewrap at `/usr/bin/bwrap` or `/bin/bwrap` running `true` with
+the namespaces and mounts a command gets (its own process and network namespaces, a fresh
+`/proc` and `/dev`, an empty `/tmp`), so a container that refuses one of them fails the probe
+rather than every command; on macOS, `/usr/bin/sandbox-exec` accepting a trivial profile. The
+sandbox program is looked for only at those fixed paths, never through `PATH` or any
+environment (a writable folder early in `PATH` could otherwise put a program that confines
+nothing in its place), and the OS tier's commands run the same program the probe ran.
+Windows has no OS tier yet and resolves to `policy`. A tier set anywhere (the user's
+`config.toml`, the app's settings file, `IMPERIUM_ISOLATION__TIER`) is kept as written, with no
+probe. A session whose commands run in `policy` because the OS tier is not available shows a
+notice in its header (`SessionSummary.isolation_notice`, also on `session.create`'s result) and
+once in its transcript (a `notice` event, so the session's journal records it): *Commands run
+with your own rights: the OS sandbox is not available here (reason)*, where the reason is one of
+`Windows`, `bubblewrap missing`, `namespaces refused`, `sandbox-exec missing`, or `probe failed:
+<error>`. `imperium chat` prints it on stderr as a `warning:` line, and the daemon's log has a
+warning line at start. A user who set `policy` sees the tier as before, without the notice. A
+session whose environment asked for a stricter tier, a remote runtime's, and a headless run's
+(`imperium run --headless`, whose commands run only in the
+[throwaway sandbox](#throwaway-sandbox-implemented-in-part), never at the session tier) show none.
+`isolation.*` is [user-only](#user-only-settings): no agent, rule, mode or repository file
+lowers the tier, and an environment's `.imperium/config.toml` may ask only for a stricter one
+(`container` on the default `os`; asking for `policy` is ignored and listed as refused). What the
+OS tier changes: the filesystem is read-only outside the session's folders, the scratch folder
+and grants, Wayland's socket is hidden, and no tool cache (`~/.cargo`, `~/.npm`, `~/.cache/pip`)
+is writable by default, since a writable shared cache is a way to plant code; a command that
+fails on a read-only path names it, and a path grant (the user's alone) makes it writable.
+A session started on its own worktrees also writes, in each repository's git folder, `objects`,
+`refs`, `logs`, `reftable` and its worktree's own folder, so its commands can commit; `hooks`,
+`config` and everything else there stay read-only (so `git config` and deleting a packed ref
+fail), and the folder is found from the daemon's record, never from the worktree's `.git` file.
+Its commands can therefore move any branch of that repository.
+In the worktree's own folder, `commondir`, `gitdir` and `config.worktree` (the daemon makes an
+empty one where there is none) stay read-only, since they tell git where its repository and config
+are; before the daemon runs git in such a worktree or removes it, it also checks that `commondir`
+still names the repository, and refuses otherwise. **Limit:** Landlock only allows, so it cannot
+keep a file inside a writable folder read-only: with `isolation.os_backend = "landlock"` a command
+can change those files, only the daemon's own checks stand, and `git` run by hand in or on that
+worktree reads whatever they name.
+`isolation.network` keeps its default (`true`). With `isolation.os_backend = "landlock"` the same
+probe decides the default; the backend then runs commands as described above.
+
+Not yet: policy
 forcing tiers per model or agent, GPU flags for containers, Windows AppContainer, and a default
 dev image.
 
@@ -2940,8 +2999,11 @@ and later restrict unprivileged user namespaces through AppArmor
 (`kernel.apparmor_restrict_unprivileged_userns=1`), so bubblewrap cannot set up its namespaces
 there: `status` reports the backend unavailable with "user namespaces refused", and `exec` exits
 125. Setting that sysctl to 0 (or an AppArmor profile that allows `userns` for `bwrap`) makes it
-available; CI's `sandbox-noble` job runs the suite both ways. Headless runs do not use the
-sandbox yet.
+available; CI's `sandbox-noble` job runs the suite both ways. Headless runs (`imperium run
+--headless`) use it on Linux: the daemon makes one run folder per evaluation session and runs
+every command of the session under `Sandbox::Throwaway`, which builds the bubblewrap command for
+the copy and never falls back to an unconfined one; see docs/03-agent-engine.md, "Headless runs
+start no process on the host".
 
 ## Resource caps (implemented in part)
 

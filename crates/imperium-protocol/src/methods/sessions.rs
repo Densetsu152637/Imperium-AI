@@ -397,6 +397,13 @@ pub struct SessionSummary {
     pub reasoning: bool,
     /// Where the session's commands run, such as `tier 0 · folder policy`.
     pub isolation: String,
+    /// Set when the session's commands run with the user's own rights because the default tier
+    /// fell back to `policy` (`isolation.tier` unset and the OS sandbox not available here): the
+    /// notice to show in the session's header, which names the reason. Absent when the user
+    /// chose the tier, and from daemons that predate it. Added in 0.121.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub isolation_notice: Option<String>,
     /// The session's title: one the user gave it (`session.control` `rename`), else one
     /// generated after its first exchange, else its first message.
     pub title: String,
@@ -478,6 +485,11 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness: Option<super::HarnessInfo>,
+    /// The session's mode: `chat` (the native loop) or `code` (a Ratio harness). Absent from
+    /// daemons before 0.120; a client then derives it from `harness`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<super::SessionMode>,
 }
 
 /// Where a branched session came from.

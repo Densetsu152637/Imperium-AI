@@ -55,6 +55,8 @@ pub struct Workspace {
     /// For a writer subagent's workspace: each worktree folder (canonical) and the delegator's
     /// folder it stands in for, so permission rules written for the delegator's paths match.
     path_map: Vec<(PathBuf, PathBuf)>,
+    /// The git folders outside the session's worktrees that its commands may use.
+    worktree_git: Vec<WorktreeGit>,
     /// The persistent agent's profile, when the session belongs to one: it can only narrow what
     /// the workspace allows (see [`AgentProfile`]).
     profile: AgentProfile,
@@ -113,6 +115,23 @@ impl GrantedPath {
     }
 }
 
+/// What git needs outside a session's own worktree: the repository's common git folder, which a
+/// command in the OS tier reads, and the folders inside it that a commit writes. `hooks`, `config`
+/// and the other worktrees' folders are never among them. The daemon fills it from its own record
+/// of the worktree.
+///
+/// The worktree's own folder is writable, but the files in it that tell git where its repository,
+/// worktree and config are (`read_only`) must not be: bubblewrap and Seatbelt keep them read-only.
+/// Landlock cannot keep a file inside a writable folder read-only, so there only the daemon's
+/// own check, before it runs git in or removes the worktree, stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeGit {
+    pub common: PathBuf,
+    pub writable: Vec<PathBuf>,
+    /// Files inside `writable` folders that stay read-only.
+    pub read_only: Vec<PathBuf>,
+}
+
 /// A remote workspace's runtime and folders (POSIX paths inside it, the root first).
 #[derive(Debug, Clone)]
 pub(crate) struct RemoteFolders {
@@ -149,6 +168,7 @@ impl Workspace {
             processes: Processes::default(),
             writers: None,
             path_map: Vec::new(),
+            worktree_git: Vec::new(),
             profile: AgentProfile::default(),
             protected: Vec::new(),
             read_only: false,
@@ -202,6 +222,7 @@ impl Workspace {
             results: None,
             writers: None,
             path_map: Vec::new(),
+            worktree_git: Vec::new(),
             processes: Processes::default(),
             profile: AgentProfile::default(),
             protected: Vec::new(),
@@ -479,6 +500,7 @@ impl Workspace {
             writers: None,
             scratch: None,
             path_map: Vec::new(),
+            worktree_git: Vec::new(),
             ..self.clone()
         };
         moved = moved.with_folders(rest)?;
@@ -521,6 +543,16 @@ impl Workspace {
         full.to_path_buf()
     }
 
+    /// The same workspace with no path grants: only its folders are open to the tools (a
+    /// headless run's throwaway copy, whose commands cannot reach a host grant either).
+    pub fn without_grants(self) -> Self {
+        Workspace {
+            grants: Vec::new(),
+            scratch: None,
+            ..self
+        }
+    }
+
     /// The same workspace with commands run under `sandbox`.
     pub fn with_sandbox(self, sandbox: Sandbox) -> Self {
         Workspace { sandbox, ..self }
@@ -547,6 +579,19 @@ impl Workspace {
             session_gh: on,
             ..self
         }
+    }
+
+    /// The same workspace for a session started on its own worktrees, whose commands may also
+    /// use the git folders those worktrees keep outside themselves.
+    pub fn with_worktree_git(self, worktree_git: Vec<WorktreeGit>) -> Self {
+        Workspace {
+            worktree_git,
+            ..self
+        }
+    }
+
+    pub(crate) fn worktree_git(&self) -> &[WorktreeGit] {
+        &self.worktree_git
     }
 
     /// The same workspace for the agent `owner`: a background command started through it is

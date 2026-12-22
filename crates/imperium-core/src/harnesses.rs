@@ -860,6 +860,20 @@ pub(crate) fn settings_trusted(origin: &str) -> bool {
     origin == "user" || origin == imperium_extensions::BUILTIN_ORIGIN
 }
 
+/// Whether `spec` is a bare name, the only form that can name a harness profile (a qualified
+/// package name or a file never does).
+pub fn is_bare(spec: &str) -> bool {
+    !spec.contains(':') && !spec.ends_with(".ratio")
+}
+
+/// The harness profile `spec` names, when one of `profiles` has that bare name.
+pub fn named_profile<'a>(spec: &str, profiles: &'a [AgentDef]) -> Option<&'a AgentDef> {
+    let spec = spec.trim();
+    is_bare(spec)
+        .then(|| profiles.iter().find(|p| p.name == spec))
+        .flatten()
+}
+
 /// Resolves a selection (`--harness`, `--profile`, `session.create`'s `harness`, `set_harness`,
 /// `harness.select`): `native`, a profile, a package or a `.ratio` file. `settings` is
 /// `[harness.settings]` of the user's own configuration.
@@ -882,11 +896,7 @@ pub fn select(
             agent: None,
         });
     }
-    let bare = !spec.contains(':') && !spec.ends_with(".ratio");
-    let profile = bare
-        .then(|| profiles.iter().find(|p| p.name == spec))
-        .flatten();
-    let Some(profile) = profile else {
+    let Some(profile) = named_profile(spec, profiles) else {
         return Ok(Choice::Ratio(Box::new(Selection {
             resolved: runnable(resolve_in(spec, config_dir, sources)?)?,
             profile: None,

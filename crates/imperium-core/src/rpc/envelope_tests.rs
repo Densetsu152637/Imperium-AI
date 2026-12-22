@@ -151,6 +151,7 @@ async fn reference_rejects_workspace_and_authority_overrides() {
         ("read_only", json!(false)),
         ("model", json!("fake:m")),
         ("harness", json!("user:consul")),
+        ("mode", json!("code")),
         ("caller_key", json!(true)),
         (
             "permission_envelope",

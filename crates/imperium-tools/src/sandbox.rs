@@ -11,11 +11,12 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::process::Command;
 
 use crate::GrantedPath;
+use crate::WorktreeGit;
 
 use crate::ToolError;
 use crate::exec::{SPAWNED_MARK, shell};
@@ -392,7 +393,120 @@ pub enum Sandbox {
         image: String,
         network: bool,
     },
+    /// A headless run's throwaway sandbox: commands run against the run's private copy of the
+    /// workspace, with an allow list of readable folders, a clean environment and (by default)
+    /// no network, and nothing they do reaches the host except through the run's extraction.
+    Throwaway(Throwaway),
 }
+
+/// What a command in a run's throwaway sandbox is built from ([`Sandbox::Throwaway`]): the OS
+/// backend that confines it and everything of the run it needs. The run folder itself (the copy,
+/// its manifest and its lock) belongs to whoever made the run; this only builds commands in it.
+#[derive(Clone)]
+pub struct Throwaway {
+    backend: Arc<dyn imperium_sandbox::Backend>,
+    run: imperium_sandbox::RunPaths,
+    env: Vec<(OsString, OsString)>,
+    network: bool,
+    read_grants: Vec<PathBuf>,
+    disk_cap_bytes: u64,
+}
+
+impl Throwaway {
+    /// Commands for the run whose folders are `run`, confined by `backend`, with exactly the
+    /// environment `env` ([`imperium_sandbox::build_environment`]), the checked read grants
+    /// and the run folder's disk cap (one file is held to it by the backend).
+    #[must_use]
+    pub fn new(
+        backend: Arc<dyn imperium_sandbox::Backend>,
+        run: imperium_sandbox::RunPaths,
+        env: Vec<(OsString, OsString)>,
+        network: bool,
+        read_grants: Vec<PathBuf>,
+        disk_cap_bytes: u64,
+    ) -> Self {
+        Self {
+            backend,
+            run,
+            env,
+            network,
+            read_grants,
+            disk_cap_bytes,
+        }
+    }
+
+    /// The run's copy of the workspace: the session's only folder.
+    #[must_use]
+    pub fn workspace(&self) -> &Path {
+        &self.run.workspace
+    }
+
+    /// The backend's name (`bwrap`, ...).
+    #[must_use]
+    pub fn backend(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    /// The confined process for `command` (`sh -c`), in `cwd`, which must be the run's copy or a
+    /// folder inside it: a command is never built for a host folder, and never unconfined.
+    fn command(&self, cwd: &Path, command: &str) -> Result<Command, ToolError> {
+        let inside = |root: &Path| {
+            let (Ok(cwd), Ok(root)) = (cwd.canonicalize(), root.canonicalize()) else {
+                return false;
+            };
+            cwd.starts_with(root)
+        };
+        if !inside(&self.run.workspace) {
+            return Err(ToolError::Io(format!(
+                "the command was not run: {} is not inside the run's throwaway copy, and a \
+                 headless run's commands run only there",
+                cwd.display()
+            )));
+        }
+        let mut spec = imperium_sandbox::SandboxSpec::new(
+            self.run.clone(),
+            OsString::from("/bin/sh"),
+            vec![OsString::from("-c"), OsString::from(command)],
+        );
+        spec.cwd = cwd.to_path_buf();
+        spec.env.clone_from(&self.env);
+        spec.network = self.network;
+        spec.read_grants.clone_from(&self.read_grants);
+        spec.disk_cap_bytes = self.disk_cap_bytes;
+        let built = self.backend.command(&spec).map_err(|error| {
+            ToolError::Io(format!(
+                "the command was not run: the throwaway sandbox could not confine it ({error})"
+            ))
+        })?;
+        Ok(Command::from(built))
+    }
+}
+
+impl std::fmt::Debug for Throwaway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The environment's values stay out of logs.
+        f.debug_struct("Throwaway")
+            .field("backend", &self.backend.name())
+            .field("run", &self.run.folder)
+            .field("network", &self.network)
+            .field("read_grants", &self.read_grants)
+            .field("disk_cap_bytes", &self.disk_cap_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Throwaway {
+    fn eq(&self, other: &Self) -> bool {
+        self.backend.name() == other.backend.name()
+            && self.run.folder == other.run.folder
+            && self.network == other.network
+            && self.read_grants == other.read_grants
+            && self.disk_cap_bytes == other.disk_cap_bytes
+            && self.env == other.env
+    }
+}
+
+impl Eq for Throwaway {}
 
 impl Sandbox {
     /// A short label for the interface, such as `tier 2 · container ubuntu:24.04`.
@@ -410,6 +524,15 @@ impl Sandbox {
             Sandbox::Container { image, network, .. } => format!(
                 "tier 2 · container {image}{}",
                 if *network { "" } else { ", no network" }
+            ),
+            Sandbox::Throwaway(throwaway) => format!(
+                "throwaway sandbox · {}{}",
+                throwaway.backend(),
+                if throwaway.network {
+                    ""
+                } else {
+                    ", no network"
+                }
             ),
         }
     }
@@ -454,8 +577,17 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
     ) -> Result<Command, ToolError> {
-        self.capped_command_for(roots, grants, command, name, read_only, session_gh, &[])
-            .map(|(process, _)| process)
+        self.capped_command_for(
+            roots,
+            grants,
+            command,
+            name,
+            read_only,
+            session_gh,
+            &[],
+            &[],
+        )
+        .map(|(process, _)| process)
     }
 
     /// Like [`Sandbox::named_command_for`], with `container_flags` (the resource caps'
@@ -473,6 +605,7 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
         container_flags: &[String],
+        worktree_git: &[WorktreeGit],
     ) -> Result<(Command, Option<Confinement>), ToolError> {
         let (mut process, confinement) = self.unscoped_command(
             roots,
@@ -482,6 +615,7 @@ impl Sandbox {
             read_only,
             session_gh,
             container_flags,
+            worktree_git,
         )?;
         // Every tier: the command (or its sandbox or container runtime) inherits nothing beyond
         // stdio, so a descriptor not yet marked close-on-exec (a terminal pane's pseudo
@@ -506,7 +640,7 @@ impl Sandbox {
         name: Option<&str>,
         container_flags: &[String],
     ) -> Result<(Command, Option<Confinement>), ToolError> {
-        workspace.check_host_processes()?;
+        check_commands(workspace)?;
         let roots = workspace.command_roots();
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         workspace.sandbox().capped_command_for(
@@ -517,6 +651,7 @@ impl Sandbox {
             workspace.is_read_only(),
             workspace.session_gh(),
             container_flags,
+            workspace.worktree_git(),
         )
     }
 
@@ -530,11 +665,13 @@ impl Sandbox {
         read_only: bool,
         session_gh: bool,
         container_flags: &[String],
+        worktree_git: &[WorktreeGit],
     ) -> Result<(Command, Option<Confinement>), ToolError> {
         let Some(root) = roots.first() else {
             return Err(ToolError::Io("the workspace has no folder".into()));
         };
-        if !matches!(self, Sandbox::Policy) {
+        // The throwaway sandbox binds none of the daemon's folders, so it needs no mask intact.
+        if !matches!(self, Sandbox::Policy | Sandbox::Throwaway(_)) {
             require_intact()?;
         }
         match self {
@@ -558,16 +695,42 @@ impl Sandbox {
                         .filter(|grant| grant.writable)
                         .map(|grant| grant.path.as_path()),
                 );
-                // A writable grant inside (or around) a read-only folder must not reopen it.
+                // A worktree session commits through its repository's git folder.
+                if !read_only {
+                    writable.extend(
+                        worktree_git
+                            .iter()
+                            .flat_map(|git| git.writable.iter().map(PathBuf::as_path)),
+                    );
+                }
+                let readable: Vec<&Path> = worktree_git
+                    .iter()
+                    .map(|git| git.common.as_path())
+                    .collect();
+                // A writable grant inside (or around) a read-only folder must not reopen it, and
+                // what tells git where a worktree's config is stays read-only in its own folder.
                 let protected: Vec<&Path> = if read_only {
                     roots.to_vec()
                 } else {
-                    Vec::new()
+                    worktree_git
+                        .iter()
+                        .flat_map(|git| git.read_only.iter().map(PathBuf::as_path))
+                        // A worktree removed since has nothing left to bind.
+                        .filter(|path| path.is_file())
+                        .collect()
                 };
+                // The folders holding those files, which must not be renamed away and replaced.
+                let pinned: Vec<&Path> = protected
+                    .iter()
+                    .filter(|path| path.is_file())
+                    .filter_map(|path| path.parent())
+                    .collect();
                 os_command(
                     root,
                     &writable,
+                    &readable,
                     &protected,
+                    &pinned,
                     command,
                     *network,
                     gh_masks(session_gh),
@@ -575,7 +738,14 @@ impl Sandbox {
                 .map(|process| (mark_as_spawned(process), None))
             }
             Sandbox::OsLandlock { network } => landlock_command(
-                root, roots, grants, command, *network, read_only, session_gh,
+                root,
+                roots,
+                grants,
+                command,
+                *network,
+                read_only,
+                session_gh,
+                worktree_git,
             )
             .map(|(process, confinement)| (mark_as_spawned(process), Some(confinement))),
             Sandbox::Container {
@@ -595,8 +765,40 @@ impl Sandbox {
                 process.args(args).env(SPAWNED_MARK, "1");
                 Ok((process, None))
             }
+            // The copy is the run's to change (its changes come back only through extraction),
+            // so a read-only mount, which it cannot keep, is refused rather than ignored.
+            Sandbox::Throwaway(throwaway) => {
+                if read_only {
+                    return Err(ToolError::Io(
+                        "this session's folders are a read-only mount, which the throwaway \
+                         sandbox does not keep, so commands are refused"
+                            .into(),
+                    ));
+                }
+                throwaway
+                    .command(root, command)
+                    .map(|process| (process, None))
+            }
         }
     }
+}
+
+/// Refuses a command (`run_command`, a background command) the workspace may not start. A
+/// workspace without host processes ([`crate::Workspace::without_host_processes`]) runs commands
+/// only in a throwaway sandbox: with [`Sandbox::Throwaway`] they run confined in it, with any
+/// other tier they are refused. Nothing else a workspace without host processes might start (a
+/// remote runtime's client, a code-mode worker) is let through by this.
+pub(crate) fn check_commands(workspace: &crate::Workspace) -> Result<(), ToolError> {
+    if matches!(workspace.sandbox(), Sandbox::Throwaway(_)) {
+        if workspace.runtime().is_some() {
+            return Err(ToolError::Io(
+                "a throwaway sandbox runs commands on this machine only, not in a remote runtime"
+                    .into(),
+            ));
+        }
+        return Ok(());
+    }
+    workspace.check_host_processes()
 }
 
 /// The error for a command that could not be started: a Landlock ruleset the child could not
@@ -618,6 +820,7 @@ fn mark_as_spawned(mut process: Command) -> Command {
 /// The Landlock backend's command: the session's folders and writable grants read and write
 /// (read only in a read-only mount, for read-only grants, and inside the daemon's guarded
 /// folders outside their open ones), everything the daemon hides unreachable.
+#[allow(clippy::too_many_arguments)]
 fn landlock_command(
     cwd: &Path,
     roots: &[&Path],
@@ -626,15 +829,32 @@ fn landlock_command(
     network: bool,
     read_only: bool,
     session_gh: bool,
+    worktree_git: &[WorktreeGit],
 ) -> Result<(Command, Confinement), ToolError> {
     let guards = current_guards();
     let mut writable: Vec<PathBuf> = Vec::new();
     let mut readable: Vec<PathBuf> = Vec::new();
-    let candidates = roots.iter().map(|root| (*root, !read_only)).chain(
-        grants
-            .iter()
-            .map(|grant| (grant.path.as_path(), grant.writable)),
-    );
+    // The git folder is listed as readable only where no folder already covers it: Landlock
+    // cannot keep a folder inside a writable one read-only.
+    let git_common = worktree_git
+        .iter()
+        .map(|git| git.common.as_path())
+        .filter(|common| !roots.iter().any(|root| common.starts_with(root)))
+        .map(|common| (common, false));
+    let git_writable = worktree_git
+        .iter()
+        .flat_map(|git| git.writable.iter())
+        .map(|path| (path.as_path(), !read_only));
+    let candidates = roots
+        .iter()
+        .map(|root| (*root, !read_only))
+        .chain(
+            grants
+                .iter()
+                .map(|grant| (grant.path.as_path(), grant.writable)),
+        )
+        .chain(git_common)
+        .chain(git_writable);
     for (path, may_write) in candidates {
         for name in names_of(path) {
             // Inside a guarded folder (the daemon's) only the open folders stay writable.
@@ -882,34 +1102,61 @@ fn displayed(roots: &[&Path]) -> Vec<String> {
 }
 
 /// Runs `command` in `cwd` with writes allowed only in `writable` (and temporary files), and
-/// never in `protected`, even where a writable path covers it.
+/// never in `protected`, even where a writable path covers it. The `readable` folders are bound
+/// read-only before the writable ones, so they stay visible under the private /tmp.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     cwd: &Path,
     writable: &[&Path],
+    readable: &[&Path],
     protected: &[&Path],
+    // A writable folder bound onto itself is a mount point, which cannot be renamed.
+    _pinned: &[&Path],
     command: &str,
     network: bool,
     extra_hidden: Vec<Mask>,
 ) -> Result<Command, ToolError> {
-    let mut process = Command::new("bwrap");
+    let bwrap = crate::os_probe::sandbox_program().ok_or_else(|| {
+        ToolError::Io(
+            "bubblewrap was not found at /usr/bin/bwrap or /bin/bwrap; install the bubblewrap package"
+                .into(),
+        )
+    })?;
+    let mut process = Command::new(bwrap);
     let mut hidden = hidden_masks();
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
     let guards = relevant_guards(current_guards(), &writable);
-    process
-        .args(bwrap_args(
-            &shown(&writable),
-            &displayed(protected),
-            &guards,
-            &hidden,
-            &cwd.display().to_string(),
-            network,
-        ))
-        .args(["sh", "-c", command]);
+    let mut args = bwrap_args(
+        &shown(&writable),
+        &displayed(protected),
+        &guards,
+        &hidden,
+        &cwd.display().to_string(),
+        network,
+    );
+    // Right after the root, /dev, /proc and /tmp mounts, so every later mount wins over these.
+    let binds = displayed(readable)
+        .into_iter()
+        .flat_map(|path| ["--ro-bind".to_string(), path.clone(), path]);
+    args.splice(BASE_MOUNT_ARGS..BASE_MOUNT_ARGS, binds);
+    process.args(args).args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
 }
+
+/// The bubblewrap arguments the OS tier's probe runs `true` with ([`crate::probe_os_tier`]): a
+/// command's own ([`bwrap_args`]) with no writable, protected, guarded or hidden path, in `/`,
+/// with the network off, so the probe needs every namespace, bind and mount a command needs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn probe_bwrap_args() -> Vec<String> {
+    bwrap_args(&[], &[], &Guards::default(), &[], "/", false)
+}
+
+/// How many of [`bwrap_args`]' arguments mount the root, /dev, /proc and /tmp.
+#[cfg(target_os = "linux")]
+const BASE_MOUNT_ARGS: usize = 9;
 
 /// bubblewrap: the whole filesystem read-only, the `writable` paths and a private /tmp
 /// writable, its own process namespace, and optionally no network. Runs in `cwd`. The
@@ -994,37 +1241,54 @@ fn bwrap_args(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     cwd: &Path,
     writable: &[&Path],
+    // Seatbelt allows every read but the hidden paths'.
+    _readable: &[&Path],
     protected: &[&Path],
+    pinned: &[&Path],
     command: &str,
     network: bool,
     extra_hidden: Vec<Mask>,
 ) -> Result<Command, ToolError> {
-    let mut process = Command::new("sandbox-exec");
+    let sandbox_exec = crate::os_probe::sandbox_program()
+        .ok_or_else(|| ToolError::Io("/usr/bin/sandbox-exec was not found".into()))?;
+    let mut process = Command::new(sandbox_exec);
     let mut hidden = hidden_masks();
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
     let guards = relevant_guards(current_guards(), &writable);
-    process
-        .args([
-            "-p",
-            &seatbelt_profile(
-                &shown(&writable),
-                &displayed(protected),
-                &guards,
-                &hidden,
-                &HIDDEN
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .loopback_ports,
-                network,
-            ),
-        ])
-        .args(["sh", "-c", command]);
+    let mut profile = seatbelt_profile(
+        &shown(&writable),
+        &displayed(protected),
+        &guards,
+        &hidden,
+        &HIDDEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .loopback_ports,
+        network,
+    );
+    profile.push_str(&seatbelt_pins(&shown(&writable_names(pinned))));
+    process.args(["-p", &profile]).args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
+}
+
+/// Seatbelt rules that keep each of `folders` itself from being removed or renamed, while what
+/// is inside stays as the rules before say: a rule by path does not follow a renamed folder, so
+/// another folder moved to its place would bring its own files.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seatbelt_pins(folders: &[String]) -> String {
+    folders
+        .iter()
+        .map(|folder| {
+            let quoted = folder.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("(deny file-write* (literal \"{quoted}\"))")
+        })
+        .collect()
 }
 
 /// A Seatbelt profile allowing everything but writes outside the `writable` paths and
@@ -1134,10 +1398,13 @@ const TERMINAL_DEVICES: &str = concat!(
 );
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     _cwd: &Path,
     _writable: &[&Path],
+    _readable: &[&Path],
     _protected: &[&Path],
+    _pinned: &[&Path],
     _command: &str,
     _network: bool,
     _extra_hidden: Vec<Mask>,
@@ -1272,6 +1539,35 @@ mod tests {
             args.contains("-v /home/me/.cargo:/home/me/.cargo -w"),
             "{args}"
         );
+    }
+
+    /// The default tier's probe needs every namespace and mount a command needs, so a host where
+    /// the probe passes (a container refusing `/proc`, say, fails it) runs the commands too.
+    #[test]
+    fn the_probe_runs_bubblewrap_with_every_option_a_command_gets() {
+        let probe = probe_bwrap_args();
+        let command = bwrap_args(
+            &["/home/me/project".to_string()],
+            &["/home/me/project/.git".to_string()],
+            &Guards::default(),
+            &[],
+            "/home/me/project",
+            false,
+        );
+        for option in command.iter().filter(|arg| arg.starts_with("--")) {
+            if option != "--bind" {
+                assert!(probe.contains(option), "{option} missing from {probe:?}");
+            }
+        }
+        for option in [
+            "--proc",
+            "--dev",
+            "--tmpfs",
+            "--unshare-pid",
+            "--unshare-net",
+        ] {
+            assert!(probe.iter().any(|arg| arg == option), "{option}");
+        }
     }
 
     #[test]
@@ -1734,6 +2030,15 @@ mod tests {
     }
 
     #[test]
+    fn seatbelt_pins_deny_the_folder_itself_and_not_what_is_inside() {
+        assert_eq!(
+            seatbelt_pins(&["/r/.git/worktrees/a".into()]),
+            "(deny file-write* (literal \"/r/.git/worktrees/a\"))"
+        );
+        assert_eq!(seatbelt_pins(&[]), "");
+    }
+
+    #[test]
     fn seatbelt_denies_writes_under_guarded_folders_except_the_workspace_inside() {
         let writable = vec![
             "/Users/me".to_string(),
@@ -2144,5 +2449,109 @@ mod tests {
                 .trim(),
             "made"
         );
+    }
+
+    /// A backend that records the spec it was asked to confine and builds a marker command.
+    struct Recording(Mutex<Vec<imperium_sandbox::SandboxSpec>>);
+
+    impl imperium_sandbox::Backend for Recording {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        fn probe(&self) -> imperium_sandbox::Probe {
+            imperium_sandbox::Probe::Available {
+                backend: "recording".into(),
+                version: None,
+            }
+        }
+
+        fn command(
+            &self,
+            spec: &imperium_sandbox::SandboxSpec,
+        ) -> Result<std::process::Command, imperium_sandbox::SandboxError> {
+            self.0.lock().unwrap().push(spec.clone());
+            Ok(std::process::Command::new("confined-marker"))
+        }
+    }
+
+    fn throwaway_workspace(
+        copy: &Path,
+        backend: Arc<Recording>,
+    ) -> (crate::Workspace, imperium_sandbox::RunPaths) {
+        let run = imperium_sandbox::RunPaths {
+            folder: copy.parent().unwrap().to_path_buf(),
+            workspace: copy.to_path_buf(),
+            home: copy.parent().unwrap().join("home"),
+            tmp: copy.parent().unwrap().join("tmp"),
+        };
+        let tier = Throwaway::new(
+            backend,
+            run.clone(),
+            vec![("PATH".into(), "/usr/bin".into())],
+            false,
+            Vec::new(),
+            1 << 20,
+        );
+        let workspace = crate::Workspace::new(copy)
+            .unwrap()
+            .without_host_processes()
+            .with_sandbox(Sandbox::Throwaway(tier));
+        (workspace, run)
+    }
+
+    /// A workspace without host processes runs commands only through its throwaway tier: the
+    /// backend confines each one (in the copy, with the run's environment and no network), and
+    /// a folder outside the copy or a read-only mount is refused, never run unconfined.
+    #[test]
+    fn the_throwaway_tier_confines_every_command_to_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("workspace");
+        std::fs::create_dir(&copy).unwrap();
+        let backend = Arc::new(Recording(Mutex::new(Vec::new())));
+        let (workspace, run) = throwaway_workspace(&copy, Arc::clone(&backend));
+        assert!(!workspace.host_processes_allowed());
+        check_commands(&workspace).unwrap();
+        let (process, _) = Sandbox::workspace_command(&workspace, "ls", None, &[]).unwrap();
+        assert_eq!(process.as_std().get_program(), "confined-marker");
+        let specs = backend.0.lock().unwrap().clone();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].program, "/bin/sh");
+        assert_eq!(
+            specs[0].args,
+            vec![OsString::from("-c"), OsString::from("ls")]
+        );
+        assert_eq!(specs[0].run.folder, run.folder);
+        assert!(!specs[0].network);
+        assert_eq!(specs[0].env, vec![("PATH".into(), "/usr/bin".into())]);
+
+        let Sandbox::Throwaway(tier) = workspace.sandbox().clone() else {
+            unreachable!()
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let refused = Sandbox::Throwaway(tier.clone())
+            .command(&[outside.path()], &[], "ls")
+            .unwrap_err();
+        assert!(refused.to_string().contains("not inside"), "{refused}");
+        let read_only = Sandbox::Throwaway(tier)
+            .named_command(&[copy.as_path()], &[], "ls", None, true)
+            .unwrap_err();
+        assert!(read_only.to_string().contains("read-only"), "{read_only}");
+        assert_eq!(
+            backend.0.lock().unwrap().len(),
+            1,
+            "a refused command was built"
+        );
+    }
+
+    /// Without the throwaway tier, a workspace without host processes still refuses commands.
+    #[test]
+    fn no_throwaway_tier_still_refuses_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::Workspace::new(dir.path())
+            .unwrap()
+            .without_host_processes();
+        assert!(check_commands(&workspace).is_err());
+        assert!(Sandbox::workspace_command(&workspace, "ls", None, &[]).is_err());
     }
 }

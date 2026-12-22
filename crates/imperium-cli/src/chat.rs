@@ -14,12 +14,12 @@ use imperium_protocol::methods::{
     SessionBranch, SessionBranchParams, SessionBuiltin, SessionBuiltinParams, SessionCheckpoints,
     SessionCheckpointsParams, SessionCheckpointsResult, SessionCompare, SessionCompareParams,
     SessionComparePick, SessionComparePickParams, SessionControl, SessionControlParams,
-    SessionCreate, SessionCreateParams, SessionFile, SessionFiles, SessionFilesParams, SessionInit,
-    SessionInitParams, SessionMerge, SessionMergeParams, SessionMergeResult, SessionQueue,
-    SessionQueueParams, SessionRespond, SessionRespondParams, SessionReview, SessionReviewParams,
-    SessionReviewResult, SessionRewind, SessionRewindParams, SessionRewindResult, SessionSend,
-    SessionSendParams, SessionSubscribe, SessionSubscribeParams, SessionSuggestionRespond,
-    SuggestionRespondParams,
+    SessionCreate, SessionCreateParams, SessionCreateResult, SessionFile, SessionFiles,
+    SessionFilesParams, SessionInit, SessionInitParams, SessionMerge, SessionMergeParams,
+    SessionMergeResult, SessionQueue, SessionQueueParams, SessionRespond, SessionRespondParams,
+    SessionReview, SessionReviewParams, SessionReviewResult, SessionRewind, SessionRewindParams,
+    SessionRewindResult, SessionSend, SessionSendParams, SessionSubscribe, SessionSubscribeParams,
+    SessionSuggestionRespond, SuggestionRespondParams,
 };
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, AgentSummary, Attachment, ContextCategory, ExtensionKind,
@@ -32,6 +32,25 @@ use tokio::sync::mpsc;
 use crate::rpc::{block_on, connect};
 use crate::thinking;
 
+/// A daemon older than session modes drops `mode` unread and starts the session in its own
+/// default, which would pass for the mode asked for.
+fn refuse_mode_on_old_daemon(
+    mode: Option<imperium_protocol::methods::SessionMode>,
+    protocol: imperium_protocol::ProtocolVersion,
+) -> anyhow::Result<()> {
+    if mode.is_some() && !imperium_protocol::methods::has_session_modes(protocol) {
+        anyhow::bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --mode: \
+             restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            imperium_protocol::methods::SESSION_MODE_PROTOCOL.major,
+            imperium_protocol::methods::SESSION_MODE_PROTOCOL.minor
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     env: Option<String>,
@@ -42,6 +61,7 @@ pub fn run(
     subfolder: Option<String>,
     read_only: bool,
     show_thinking: bool,
+    mode: Option<imperium_protocol::methods::SessionMode>,
 ) -> anyhow::Result<()> {
     // With neither --env nor --project the session starts in the built-in Home environment,
     // which has no project folders to put on a worktree.
@@ -69,6 +89,7 @@ pub fn run(
         .transpose()?;
     block_on(async {
         let (mut client, _) = connect().await?;
+        refuse_mode_on_old_daemon(mode, client.daemon().protocol)?;
         let environment_id = match &env {
             Some(env) => Some(crate::env::resolve(&mut client, env).await?.id),
             None => None,
@@ -83,6 +104,7 @@ pub fn run(
                 subfolder,
                 read_only: read_only.then_some(true),
                 harness: None,
+                mode,
                 caller_key: None,
                 permission_envelope: None,
                 permission_envelope_ref: None,
@@ -91,6 +113,9 @@ pub fn run(
             })
             .await?;
         let mut session_id = session.session_id.clone();
+        if let Some(warning) = isolation_warning(&session) {
+            eprintln!("{warning}");
+        }
         if read_only {
             println!(
                 "The session's folders are a read-only mount: the agent can read them but not \
@@ -124,7 +149,7 @@ pub fn run(
              <text> adds a message to the running turn, /queue lists what waits. /context shows \
              what the model is reading, /model <id> switches models, /effort <low|medium|high|max> \
              sets how hard a reasoning model thinks, /mode <ask|default|auto|accept_edits|plan|full> \
-             sets how actions are approved, /compact summarises older turns, /rewind lists \
+             sets how actions are approved, /mode <chat|code> switches between chat and the code harness, /compact summarises older turns, /rewind lists \
              checkpoints and puts files and the conversation back to one, /diff [n] shows what \
              the session changed (since checkpoint n); /branch continues in a copy of this \
              conversation, /compare <model> <model> -- <message> runs a message on several \
@@ -184,6 +209,15 @@ pub fn run(
         }
         Ok(())
     })
+}
+
+/// The `warning:` line `imperium chat` prints on stderr when the session's commands run with
+/// the user's own rights because the OS sandbox is not available here.
+fn isolation_warning(session: &SessionCreateResult) -> Option<String> {
+    session
+        .isolation_notice
+        .as_ref()
+        .map(|notice| format!("warning: {notice}"))
 }
 
 /// Reads standard input on its own thread, so the user can type while a turn runs. The
@@ -387,6 +421,7 @@ impl Chat {
             }
             Some(Command::Control(action)) => {
                 let mut harness = None;
+                let mut session_mode = None;
                 let (action, model, effort, permission_mode) = match action {
                     Control::SetModel(model) => ("set_model", Some(model), None, None),
                     Control::SetEffort(effort) => ("set_effort", None, Some(effort), None),
@@ -395,6 +430,10 @@ impl Chat {
                     Control::SetHarness(name) => {
                         harness = Some(name);
                         ("set_harness", None, None, None)
+                    }
+                    Control::SetSessionMode(mode) => {
+                        session_mode = Some(mode);
+                        ("set_mode", None, None, None)
                     }
                 };
                 let result = client
@@ -410,9 +449,15 @@ impl Chat {
                         pinned: None,
                         title: None,
                         harness,
+                        mode: session_mode,
                     })
                     .await;
                 match result {
+                    Ok(result) if action == "set_mode" => println!(
+                        "Mode: {} (was {}); it applies from the next turn.",
+                        result.mode.map_or("chat", |mode| mode.as_str()),
+                        result.previous_mode.map_or("chat", |mode| mode.as_str())
+                    ),
                     Ok(result) if action == "set_harness" => {
                         let shown = |h: Option<&imperium_protocol::methods::HarnessInfo>| {
                             h.map_or_else(
@@ -883,7 +928,8 @@ impl Chat {
             | SessionEvent::ModelCallCompleted { .. }
             | SessionEvent::HarnessCallStarted { .. }
             | SessionEvent::HarnessCallCompleted { .. }
-            | SessionEvent::ConversationLabelled { .. } => {}
+            | SessionEvent::ConversationLabelled { .. }
+            | SessionEvent::ScopeEjected { .. } => {}
             SessionEvent::ContextBreakdown {
                 model,
                 context_window,
@@ -1801,6 +1847,8 @@ enum Control {
     SetMode(String),
     /// `/compact`: summarise older turns now.
     Compact,
+    /// `/mode chat` or `/mode code`: the session's mode (the native loop, or the code harness).
+    SetSessionMode(imperium_protocol::methods::SessionMode),
     /// `/harness <name>`: the loop the root agent runs from the next turn (`native`, a profile,
     /// a package or a `.ratio` file).
     SetHarness(String),
@@ -1819,8 +1867,12 @@ fn control_command(text: &str) -> Option<Control> {
         return (!name.is_empty()).then(|| Control::SetHarness(name.to_string()));
     }
     if let Some(mode) = text.strip_prefix("/mode ") {
-        let mode = mode.trim();
-        return (!mode.is_empty()).then(|| Control::SetMode(mode.to_ascii_lowercase()));
+        let mode = mode.trim().to_ascii_lowercase();
+        // `chat` and `code` are the session's mode; every other value is a permission mode.
+        if let Ok(session_mode) = mode.parse() {
+            return Some(Control::SetSessionMode(session_mode));
+        }
+        return (!mode.is_empty()).then_some(Control::SetMode(mode));
     }
     let model = text.strip_prefix("/model ")?.trim();
     (!model.is_empty()).then(|| Control::SetModel(model.to_string()))
@@ -2090,6 +2142,33 @@ fn choose_answer(question: &Question, input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn created(isolation_notice: Option<&str>) -> SessionCreateResult {
+        SessionCreateResult {
+            session_id: "s1".into(),
+            model: None,
+            isolation: "tier 0 · folder policy".into(),
+            isolation_notice: isolation_notice.map(str::to_string),
+            environment_id: None,
+            folders: Vec::new(),
+            worktrees: Vec::new(),
+            warnings: Vec::new(),
+            caller_key: None,
+            permission_envelope_id: None,
+        }
+    }
+
+    #[test]
+    fn chat_warns_when_commands_run_with_the_users_own_rights() {
+        let notice =
+            "Commands run with your own rights: the OS sandbox is not available here (Windows)";
+        assert_eq!(
+            isolation_warning(&created(Some(notice))).as_deref(),
+            Some(format!("warning: {notice}").as_str())
+        );
+        // A tier the user chose, or the OS sandbox: no warning.
+        assert_eq!(isolation_warning(&created(None)), None);
+    }
     use imperium_protocol::methods::{ReviewFile, ReviewHunk};
 
     #[test]
@@ -2260,6 +2339,31 @@ mod tests {
             Some(Control::SetMode("plan".into()))
         );
         assert_eq!(control_command("/mode "), None);
+        // `chat` and `code` are the session's mode, not a permission mode.
+        assert_eq!(
+            control_command("/mode Code"),
+            Some(Control::SetSessionMode(
+                imperium_protocol::methods::SessionMode::Code
+            ))
+        );
+        assert_eq!(
+            control_command("/mode chat"),
+            Some(Control::SetSessionMode(
+                imperium_protocol::methods::SessionMode::Chat
+            ))
+        );
+        // `--mode` against a daemon without session modes is refused, not ignored.
+        let old = imperium_protocol::ProtocolVersion {
+            major: 0,
+            minor: imperium_protocol::methods::SESSION_MODE_PROTOCOL.minor - 1,
+        };
+        let code = Some(imperium_protocol::methods::SessionMode::Code);
+        let error = refuse_mode_on_old_daemon(code, old)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("would ignore --mode: restart"), "{error}");
+        assert!(refuse_mode_on_old_daemon(None, old).is_ok());
+        assert!(refuse_mode_on_old_daemon(code, imperium_protocol::PROTOCOL_VERSION).is_ok());
         assert!(describe_mode("plan").contains("refused"));
         assert!(describe_effort("max", true).ends_with("max."));
         assert!(describe_effort("low", false).contains("cannot reason"));

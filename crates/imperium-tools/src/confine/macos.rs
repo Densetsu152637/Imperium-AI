@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use super::{Launch, Profile, Unavailable};
 
 const ENV: &str = "/usr/bin/env";
-const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+pub(crate) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// The system profile with the rules a program needs to start (macOS 13 and later).
 const DYLD_SUPPORT: &str = "(import \"dyld-support.sb\")";
 

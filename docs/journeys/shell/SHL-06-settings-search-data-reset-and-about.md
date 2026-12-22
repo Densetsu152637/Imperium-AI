@@ -14,11 +14,11 @@ Steps
 | 4 | Edit from search | Change a found setting | Works exactly as in its pane |
 | 5 | Palette jump | Ctrl+K "Settings: Budgets" | Opens that section directly |
 | 6 | Working folders | Section "Data and storage" row "Working folders" (`workspaces.root`) | Shows the path with a way to change it; moving asks first and moves existing folders (a "Move them back to the default folder" action when changed); never a path inside the config or data folder |
-| 7 | Where files live | Same section | Rows "App settings and layout" (path), "Daemon settings" (path of the user config file, or "connect to imperium-core to see it") |
-| 8 | Reset app settings | Row "Reset app settings" (description names how many changed) -> "Reset" | All app settings return to defaults except the tour state and tips seen; disabled when nothing changed. No confirmation (record; suspected S-08) |
+| 7 | Where files live | Same section | Rows "App settings and layout" (path), "Config file" ("Where imperium-core keeps every setting under Agent and daemon."; the path, or "Connect to imperium-core to see where.") |
+| 8 | Reset app settings | Row "Reset app settings" (description names how many changed) -> danger button "Reset..." | A question "Reset app settings?" counts and names the changed settings (up to three, then a count: "5 app settings go back to the default: Theme, Density, Accent colour and 2 more.") and says what is kept (mods turned on or off, favourite and hidden models, the tour and tips, the settings under Agent and daemon, the layout and sessions), with Cancel (focused) and "Reset app settings". Cancel changes nothing. Confirming resets every app setting except those kept, and shows "App settings reset to their defaults." with "Undo", which restores them. The button is disabled when nothing changed |
 | 9 | Reset layout | Row "Reset layout" -> "Reset" | Default panels and sizes |
-| 10 | About | Section "About" | Rows: Imperium (`v<version> - <channel>` or "browser preview"), imperium-core (`<version> - protocol x.y` or "not connected"), Tour ("Take the tour"), Source (github.com/Densetsu152637/Imperium-AI, plain text not a link: suspected S-13) |
-| 11 | Close | Esc or the close button | Settings closes; focus returns to the opener |
+| 10 | About | Section "About" | Rows: Imperium (`v<version> - <channel>` or "browser preview"), imperium-core (`<version> - protocol x.y` or "not connected"), Tour ("Take the tour"), Source (github.com/Densetsu152637/Imperium-App, plain text not a link: suspected S-13) |
+| 11 | Close | Esc or the close button | Settings closes; focus returns to the opener. With an unsaved draft in Permissions, Budgets or API it asks "Save changes?" first (POL-01 step 12) |
 
 Settings covered here
 `restoreSession` (app); `workspaces.root` via the table below.
@@ -38,6 +38,7 @@ Edge and error branches
 | 6 | Folder exists/has files | Move reports the outcome; failure leaves the old root |
 | 6 | Path rejected (inside config/data) | Daemon error shown |
 | 8 | Settings changed by reset while another window is open | Other window updates |
+| 8 | Another setting changed after the reset | Undo is withdrawn (it would undo more than the reset) |
 | 2 | Off | Next launch opens with nothing selected |
 
 Accessibility per step
@@ -52,3 +53,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: step 7 row renamed "Config file"; step 8: Reset asks first and offers Undo (S-08); step 11: closing with an unsaved draft asks first (S-06). Walked on the fake daemon by e2e/settings.spec.ts.
+- 2026-12-20 UX-REWORK/settings-1 fix-r1: step 8: a reset no longer clears mods' on/off choices or favourite and hidden models (owner decision); the question counts every key and states what is kept (critic D3).

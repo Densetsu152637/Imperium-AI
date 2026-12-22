@@ -77,17 +77,67 @@ pub(crate) struct Section {
     pub text: String,
 }
 
+/// The fenced code block the lines read so far are in, as CommonMark reads fences: it opens
+/// on three or more backticks or tildes, and only a bare run of the same character, at least as
+/// long, closes it.
+#[derive(Default)]
+struct Fences(Option<(char, usize)>);
+
+impl Fences {
+    /// Takes the next line: whether it opens, closes or is inside a fenced block.
+    fn code(&mut self, line: &str) -> bool {
+        let line = line.trim_start();
+        let run = line
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '`' | '~'))
+            .map(|marker| (marker, line.chars().take_while(|&c| c == marker).count()))
+            .filter(|&(_, length)| length >= 3);
+        match (self.0, run) {
+            // A backtick in a backtick fence's info string makes it a code span, not a fence.
+            (None, Some((marker, length))) if marker == '~' || !line[length..].contains('`') => {
+                self.0 = Some((marker, length));
+                true
+            }
+            (None, _) => false,
+            (Some((opening, least)), Some((marker, length)))
+                if marker == opening && length >= least && line[length..].trim().is_empty() =>
+            {
+                self.0 = None;
+                true
+            }
+            (Some(_), _) => true,
+        }
+    }
+}
+
+/// Applies `edit` to the text outside fenced code and code spans, which stay as written.
+pub(crate) fn map_prose(document: &str, edit: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(document.len());
+    let mut fences = Fences::default();
+    for line in document.split_inclusive('\n') {
+        if fences.code(line) {
+            out.push_str(line);
+            continue;
+        }
+        let mut start = 0;
+        for span in code_spans(line) {
+            out.push_str(&edit(&line[start..span.start]));
+            out.push_str(&line[span.clone()]);
+            start = span.end;
+        }
+        out.push_str(&edit(&line[start..]));
+    }
+    out
+}
+
 /// Where each heading section of a document's lines starts and ends: `(start, end, level,
 /// heading)`, `end` exclusive (fenced code is not mistaken for headings).
 fn spans(lines: &[&str]) -> Vec<(usize, usize, usize, String)> {
     let mut headings = Vec::new();
-    let mut in_fence = false;
+    let mut fences = Fences::default();
     for (index, line) in lines.iter().enumerate() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
+        if fences.code(line) {
             continue;
         }
         let level = line.bytes().take_while(|&b| b == b'#').count();
@@ -239,13 +289,9 @@ pub(crate) fn root_file(text: &str) -> bool {
     {
         return true;
     }
-    let mut in_fence = false;
+    let mut fences = Fences::default();
     for line in body.lines().map(str::trim) {
-        if line.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
+        if fences.code(line) {
             continue;
         }
         let level = line.bytes().take_while(|&b| b == b'#').count();
@@ -451,44 +497,20 @@ pub(crate) fn resolve_link(base: &str, file: &str, target: &str) -> Option<Strin
 /// Rewrites inline destinations and keeps code fences and external URLs verbatim.
 pub(crate) fn rewrite_links(document: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(document.len());
-    let mut fence = None;
+    let mut fences = Fences::default();
     for line in document.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let marker = trimmed
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '`' | '~'))
-            .map(|marker| {
-                let length = trimmed.chars().take_while(|&c| c == marker).count();
-                (marker, length)
-            });
-        if let Some((marker, length)) = marker
-            && length >= 3
-        {
-            match fence {
-                None => fence = Some((marker, length)),
-                Some((opening_marker, opening_length))
-                    if marker == opening_marker
-                        && length >= opening_length
-                        && trimmed[length..].trim().is_empty() =>
-                {
-                    fence = None;
-                }
-                Some(_) => {}
-            }
+        if fences.code(line) {
             out.push_str(line);
             continue;
         }
         let mut start = 0;
-        if fence.is_none() {
-            for link in links(line) {
-                let Some(replacement) = resolve(&link.target) else {
-                    continue;
-                };
-                out.push_str(&line[start..link.target_range.start]);
-                out.push_str(&replacement);
-                start = link.target_range.end;
-            }
+        for link in links(line) {
+            let Some(replacement) = resolve(&link.target) else {
+                continue;
+            };
+            out.push_str(&line[start..link.target_range.start]);
+            out.push_str(&replacement);
+            start = link.target_range.end;
         }
         out.push_str(&line[start..]);
     }
@@ -571,6 +593,36 @@ mod tests {
             });
             assert_eq!(rewritten, expected);
         }
+    }
+
+    #[test]
+    fn sections_follow_the_fence_that_is_open() {
+        for example in [
+            "~~~\n## Example (Claude lane)\n~~~\n",
+            "````\n```\n## Example (Claude lane)\n````\n",
+            "~~~~\n~~~\n## Example (Claude lane)\n~~~~\n",
+            "```\n``` not a close\n## Example (Claude lane)\n```\n",
+        ] {
+            let kept = format!("## Shared\n{example}");
+            let document = format!("{kept}## Hidden (Claude lane)\nsecret\n");
+            let cut = |section: &Section| section.heading.ends_with("(Claude lane)");
+            let served = redact_sections(&document, 1, cut, |_| "left out".into());
+            assert_eq!(served, format!("{kept}left out\n"), "{example}");
+        }
+        // A code span at the start of a line opens no fence.
+        let document = "```x``` text\n## Hidden (Claude lane)\nsecret\n";
+        let served = redact_sections(document, 1, |_| true, |_| "left out".into());
+        assert_eq!(served, "```x``` text\nleft out\n");
+        assert!(root_file("````\n```\n````\nRole: root.\n"));
+    }
+
+    #[test]
+    fn prose_edits_leave_code_as_written() {
+        let document = "a `a` a\n~~~\na\n~~~\n```sh\na\n```\na\n";
+        assert_eq!(
+            map_prose(document, |prose| prose.replace('a', "b")),
+            "b `a` b\n~~~\na\n~~~\n```sh\na\n```\nb\n"
+        );
     }
 
     #[test]

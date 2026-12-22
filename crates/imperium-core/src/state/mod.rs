@@ -58,6 +58,7 @@ mod environments;
 mod eval;
 mod extensions;
 pub(crate) mod harness;
+mod isolation;
 pub(crate) use extensions::plugin_switch;
 mod config_access;
 mod helpers;
@@ -101,6 +102,10 @@ pub struct SessionOptions {
     /// The harness the root agent runs (`session.create`'s `harness`): a profile, a package or
     /// a `.ratio` file; `None`: what a resumed session recorded, else `harness.select`.
     pub harness: Option<String>,
+    /// The session's mode (`session.create`'s `mode`, roadmap node MODE): chat runs the native
+    /// loop, code the user's code harness. `None`: what a resumed session recorded, else the
+    /// default of its environment ([`DaemonState::default_mode`]).
+    pub mode: Option<imperium_protocol::methods::SessionMode>,
     /// Tools that run without asking.
     pub pre_approved: Vec<String>,
     /// Explicitly granted by a local session's creator; never read from resumed state.
@@ -332,6 +337,11 @@ pub struct DaemonState {
     /// The notice naming saved allow rules that are not applied because they would run any code,
     /// until the first session started after load shows it.
     over_broad_notice: Mutex<Option<String>>,
+    /// How an unset `isolation.tier` is resolved ([`DaemonState::resolve_isolation_default`]),
+    /// what the probe found (it runs once), and why the default fell back to `policy`.
+    isolation_probe: OnceLock<isolation::OsTierProbe>,
+    isolation_probed: OnceLock<Result<(), imperium_tools::OsTierUnavailable>>,
+    isolation_fallback: Mutex<Option<imperium_tools::OsTierUnavailable>>,
     /// Budgets and the usage ledger they count.
     budgets: crate::budgets::BudgetBook,
     /// The session search index, opened on first use.
@@ -496,6 +506,9 @@ impl DaemonState {
             resources: Arc::default(),
             permissions,
             over_broad_notice: Mutex::new(over_broad_notice),
+            isolation_probe: OnceLock::new(),
+            isolation_probed: OnceLock::new(),
+            isolation_fallback: Mutex::new(None),
             budgets,
             session_index: OnceLock::new(),
             measurements: model_awareness::Measurements::default(),

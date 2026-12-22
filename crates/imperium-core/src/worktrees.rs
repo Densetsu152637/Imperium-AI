@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use imperium_config::{Settings, WorktreeLocation};
 use imperium_protocol::methods::SessionWorktree;
+use imperium_tools::WorktreeGit;
 use sha2::{Digest, Sha256};
 
 /// Where a repository's worktrees go.
@@ -682,6 +683,106 @@ pub(crate) fn registered_root(repo: &Path, path: &Path) -> Result<String, String
     Ok(root)
 }
 
+/// What commands in the OS tier may use of git outside the worktrees `records`, which the daemon
+/// made. A record that cannot be verified gets nothing, so its commands cannot commit.
+pub(crate) fn command_git(records: &[SessionWorktree]) -> Vec<WorktreeGit> {
+    records
+        .iter()
+        .filter_map(|record| match worktree_git(record) {
+            Ok(git) => Some(git),
+            Err(reason) => {
+                tracing::warn!(
+                    worktree = %record.path,
+                    %reason,
+                    "the sandbox does not open the git folder of this worktree"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+/// The git folders of `record`'s worktree, found from the repository the daemon recorded and
+/// never from the worktree's `.git` file, which a session can rewrite.
+fn worktree_git(record: &SessionWorktree) -> Result<WorktreeGit, String> {
+    let repo = Path::new(&record.repo);
+    let root = registered_root(repo, Path::new(&record.path))?;
+    let (common, own) = git_folders(repo, Path::new(&root))?;
+    // What tells git where its repository, worktree and config are. An empty `config.worktree`
+    // is made where there is none, so that a command cannot make one.
+    match std::fs::File::create_new(own.join("config.worktree")) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("config.worktree could not be made: {error}"));
+        }
+        _ => {}
+    }
+    let read_only: Vec<PathBuf> = ["commondir", "gitdir", "config.worktree"]
+        .iter()
+        .map(|name| own.join(name))
+        .collect();
+    // A link could be replaced, and its target is not what a read-only mount would hold.
+    if !read_only
+        .iter()
+        .all(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+    {
+        return Err("the worktree's git folder holds something other than its own files".into());
+    }
+    // A link among them could lead anywhere, so only real folders are opened.
+    let writable = ["objects", "refs", "logs", "reftable"]
+        .iter()
+        .map(|name| common.join(name))
+        .chain([own.clone()])
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .collect();
+    Ok(WorktreeGit {
+        common,
+        writable,
+        read_only,
+    })
+}
+
+/// The repository's common git folder and, inside it, the one folder git keeps for the linked
+/// worktree at `root`, refused unless that folder's `commondir` leads back to the former: a
+/// sandboxed command can write there, and git reads its config from wherever `commondir` says.
+fn git_folders(repo: &Path, root: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let root = root.canonicalize().map_err(|error| error.to_string())?;
+    let common = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = Path::new(&common)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let own: Vec<PathBuf> = std::fs::read_dir(common.join("worktrees"))
+        .map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|admin| {
+            std::fs::read_to_string(admin.join("gitdir")).is_ok_and(|named| {
+                admin
+                    .join(named.trim())
+                    .parent()
+                    .and_then(|tree| tree.canonicalize().ok())
+                    .is_some_and(|tree| tree == root)
+            })
+        })
+        .collect();
+    let [own] = own.as_slice() else {
+        return Err(format!(
+            "{} git folders claim the worktree, not one",
+            own.len()
+        ));
+    };
+    if !crate::safe_git::names_common(own, &common) {
+        return Err(
+            "its git folder's `commondir` does not name the repository; \
+                    remove the worktree by hand"
+                .into(),
+        );
+    }
+    Ok((common, own.clone()))
+}
+
 /// Whether git's own folder for the worktree `tree` is one of `repo`'s linked-worktree folders
 /// (`<common dir>/worktrees/<name>`). A session can rewrite the `.git` file in its worktree to
 /// point at another repository, whose status would then be read as the worktree's.
@@ -798,11 +899,8 @@ pub(crate) fn remove(records: &[SessionWorktree]) -> (Vec<String>, Vec<String>) 
         if removed.iter().any(same) {
             continue;
         }
-        match git(
-            Path::new(&record.repo),
-            &["worktree", "remove", "--force", "--", &root],
-        ) {
-            Ok(_) => {
+        match remove_tree(Path::new(&record.repo), &root, true) {
+            Ok(()) => {
                 forget_figure(Path::new(&root));
                 removed.push(root);
             }
@@ -908,18 +1006,29 @@ pub(crate) fn merge_base(repo: &Path, one: &str, other: &str) -> Option<String> 
         .filter(|sha| !sha.is_empty())
 }
 
+/// `git worktree remove` of the listed worktree `root`, refused unless git's own folder for it
+/// still names `repo` ([`git_folders`]), with the drivers git sees in the worktree neutralised
+/// too: git runs a status there first (unless `force`).
+fn remove_tree(repo: &Path, root: &str, force: bool) -> Result<(), String> {
+    let canonical = Path::new(root)
+        .canonicalize()
+        .map_err(|error| format!("the worktree is gone: {error}"))?;
+    git_folders(repo, &canonical)?;
+    let mut command = crate::safe_git::command_also(repo, Path::new(root));
+    command.args(["worktree", "remove"]);
+    if force {
+        command.arg("--force");
+    }
+    command.args(["--", root]);
+    crate::safe_git::run(&mut command).map(|_| ())
+}
+
 /// Removes the linked worktree at `path` of `repo`: looked up in the repository's own list
 /// ([`registered_root`]) and removed with `git worktree remove` (`--force` with `force`, which
 /// takes uncommitted changes with it). Its branch stays. Returns the folder removed.
 pub(crate) fn remove_one(repo: &Path, path: &Path, force: bool) -> Result<String, String> {
     let root = registered_root(repo, path)?;
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push("--");
-    args.push(&root);
-    git(repo, &args)?;
+    remove_tree(repo, &root, force)?;
     forget_figure(Path::new(&root));
     Ok(root)
 }
@@ -958,6 +1067,93 @@ mod tests {
         run(&top, &["add", "-A"]);
         run(&top, &["commit", "-q", "-m", "init"]);
         (dir, top)
+    }
+
+    /// A repository whose `.txt` files use the filter `x`, with a linked worktree beside it.
+    fn repo_with_worktree() -> (tempfile::TempDir, PathBuf, PathBuf, tempfile::TempDir) {
+        let (dir, top) = repo();
+        std::fs::write(top.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        run(&top, &["add", "-A"]);
+        run(&top, &["commit", "-q", "-m", "attributes"]);
+        let outside = tempfile::tempdir().unwrap();
+        let tree = PathBuf::from(plain(&outside.path().canonicalize().unwrap())).join("tree");
+        run(
+            &top,
+            &["worktree", "add", "-q", "-b", "side", &plain(&tree)],
+        );
+        (dir, top, tree, outside)
+    }
+
+    /// Makes a status in `tree` compare `a.txt` by content again, which runs its clean filter.
+    fn touch(tree: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(tree.join("a.txt"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000))
+            .unwrap();
+    }
+
+    /// A filter that leaves `marker` behind when git runs it.
+    fn marking_config(marker: &Path) -> String {
+        let marker = plain(marker).replace('\\', "/");
+        format!("[filter \"x\"]\n\tclean = \"echo ran >'{marker}'; cat\"\n")
+    }
+
+    #[test]
+    fn a_redirected_commondir_refuses_removal_and_runs_nothing() {
+        let (_dir, top, tree, outside) = repo_with_worktree();
+        let marker = outside.path().join("marker");
+        // Another repository's folder, holding a config of its own.
+        let other = outside.path().join("other");
+        run(
+            &top,
+            &["clone", "-q", "--bare", &plain(&top), &plain(&other)],
+        );
+        let mut config = std::fs::read_to_string(other.join("config")).unwrap();
+        config.push_str(&marking_config(&marker));
+        config = config.replace("bare = true", "bare = false");
+        std::fs::write(other.join("config"), config).unwrap();
+        let own = top.join(".git").join("worktrees").join("tree");
+        std::fs::write(
+            own.join("commondir"),
+            format!("{}\n", plain(&other).replace('\\', "/")),
+        )
+        .unwrap();
+        touch(&tree);
+
+        for force in [false, true] {
+            let refused = remove_one(&top, &tree, force).unwrap_err();
+            assert!(refused.contains("commondir"), "{refused}");
+        }
+        let refused = git(&tree, &["status", "--porcelain"]).unwrap_err();
+        assert!(refused.contains("commondir"), "{refused}");
+        let record = SessionWorktree {
+            folder: plain(&top),
+            repo: plain(&top),
+            path: plain(&tree),
+            branch: "side".into(),
+            base: None,
+        };
+        assert!(command_git(std::slice::from_ref(&record)).is_empty());
+        let (removed, failed) = remove(&[record]);
+        assert!(removed.is_empty() && failed.len() == 1, "{failed:?}");
+        assert!(tree.join("a.txt").is_file());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn removal_neutralises_the_drivers_only_the_worktree_sees() {
+        let (_dir, top, tree, outside) = repo_with_worktree();
+        let marker = outside.path().join("marker");
+        run(&top, &["config", "extensions.worktreeConfig", "true"]);
+        let own = top.join(".git").join("worktrees").join("tree");
+        std::fs::write(own.join("config.worktree"), marking_config(&marker)).unwrap();
+        touch(&tree);
+
+        remove_one(&top, &tree, false).unwrap();
+        assert!(!marker.exists());
+        assert!(!tree.exists());
     }
 
     #[test]

@@ -129,6 +129,11 @@ pub struct EvalOptions {
     /// command is refused, and `require` refuses the run itself before the first model call.
     #[serde(default)]
     pub sandbox: EvalSandboxMode,
+    /// How the throwaway sandbox is made and what happens to its changes
+    /// (`imperium run --sandbox-*`). Added in [`EVAL_SANDBOX_RUN_PROTOCOL`]; an older daemon
+    /// ignores it, so the CLI refuses any of it there.
+    #[serde(default, skip_serializing_if = "EvalSandboxOptions::is_default")]
+    pub sandbox_options: EvalSandboxOptions,
     /// The Ratio harness the root agent's turns run instead of the native loop
     /// (`imperium run --harness`): a package (`consul`, `user:consul`,
     /// `std:default`) or the path of a `.ratio` file. Unset, the native loop runs. Refused when
@@ -136,6 +141,13 @@ pub struct EvalOptions {
     /// older daemon ignores it.
     #[serde(default)]
     pub harness: Option<String>,
+    /// The run's mode (`imperium run --mode`): `chat` runs the native loop, `code` the harness
+    /// `harness` names, else the user's code harness (`harness.select`, else `std:default`).
+    /// Unset, the environment's default decides (chat in Home and when no environment is sent,
+    /// code in a custom one while `ratio.enabled` allows; a default that cannot run falls back
+    /// to chat), unless `harness` names one. With `harness` the two must agree. Added in 0.120; an older daemon ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<super::SessionMode>,
     /// Model names a harness uses, each resolved to the run's own endpoint
     /// (`imperium run --model-alias <name>=<target>`): `root` (the run's model) or
     /// `<base url>#<model id>` with the run's own base URL (another model there). Anything else is
@@ -241,18 +253,150 @@ pub enum EvalSandboxMode {
     None,
 }
 
+/// `imperium run --sandbox-*`: how a run's throwaway sandbox is made and what happens to the
+/// changes in its copy. Every field narrows or names something; none widens what a command may
+/// reach beyond the run's copy, the system's program folders and the grants named here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalSandboxOptions {
+    /// `--sandbox-apply`: write the copy's changes back onto the workspace at the end.
+    #[serde(default)]
+    pub apply: bool,
+    /// `--sandbox-network on`: share the host's network whole (off by default).
+    #[serde(default)]
+    pub network: bool,
+    /// `--sandbox-read`: read-only grants for a tool chain; floored paths are refused.
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// `--sandbox-env`: variables passed through, with the client's values; secret-shaped
+    /// names are refused.
+    #[serde(default)]
+    pub env: Vec<EvalSandboxEnv>,
+    /// `--sandbox-exclude`: globs left out of the copy.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// `--sandbox-include-secret`: files the secret patterns would leave out, copied anyway.
+    #[serde(default)]
+    pub include_secret: Vec<String>,
+    /// `--sandbox-max-copy-mb`: a larger workspace is refused before any model call (2048).
+    #[serde(default)]
+    pub max_copy_mb: Option<u64>,
+    /// `--sandbox-disk-mb`: how far the run folder may grow past the copy (4096).
+    #[serde(default)]
+    pub disk_mb: Option<u64>,
+}
+
+impl EvalSandboxOptions {
+    /// Nothing asked beyond the defaults.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One `--sandbox-env` variable and the client's value of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalSandboxEnv {
+    pub name: String,
+    pub value: String,
+}
+
 /// Where an evaluation session's commands run: the `sandbox` block of a run's result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalSandbox {
     pub mode: EvalSandboxMode,
-    /// A throwaway sandbox runs the commands. Until one exists, `false`, and every command is
-    /// refused.
+    /// A throwaway sandbox runs the commands. When `false`, every command is refused.
     pub available: bool,
     /// The sandbox's backend (`bwrap`, `seatbelt`, `appcontainer`, `container`) when there is
     /// one.
     pub backend: Option<String>,
-    /// Why there is none, such as `no throwaway sandbox yet`.
+    /// Why there is none, such as `bubblewrap missing`.
     pub reason: Option<String>,
+    /// The backend's version, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_version: Option<String>,
+    /// The commands could reach the network.
+    #[serde(default)]
+    pub network: bool,
+    /// What the copy took (none without a sandbox).
+    #[serde(default)]
+    pub copy_bytes: u64,
+    #[serde(default)]
+    pub copy_files: u64,
+    /// Paths left out of the copy, with why (`secret_pattern`, `exclude_glob`).
+    #[serde(default)]
+    pub excluded: Vec<EvalSandboxPath>,
+    /// The SHA-256 of the copy's final manifest (one line per file, sorted), once the run has
+    /// ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    /// Every path the run added, modified or deleted in its copy.
+    #[serde(default)]
+    pub changes: Vec<EvalSandboxChange>,
+    /// Paths never applied to the host (links, `.git/`, the floor's paths, bad names, size).
+    #[serde(default)]
+    pub refused: Vec<EvalSandboxPath>,
+    /// The changes were written back (`--sandbox-apply`).
+    #[serde(default)]
+    pub applied: bool,
+    /// Host paths left alone because they changed during the run or cannot take the change.
+    #[serde(default)]
+    pub conflicts: Vec<EvalSandboxPath>,
+    /// A limit of the run folder that ended the run (`disk`).
+    #[serde(default)]
+    pub limited: Vec<EvalSandboxLimit>,
+    /// Why the changes could not be read back, when they could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl EvalSandbox {
+    /// A run whose commands have no sandbox, and why.
+    pub fn unavailable(mode: EvalSandboxMode, reason: impl Into<String>) -> Self {
+        Self {
+            mode,
+            available: false,
+            backend: None,
+            reason: Some(reason.into()),
+            backend_version: None,
+            network: false,
+            copy_bytes: 0,
+            copy_files: 0,
+            excluded: Vec::new(),
+            manifest_sha256: None,
+            changes: Vec::new(),
+            refused: Vec::new(),
+            applied: false,
+            conflicts: Vec::new(),
+            limited: Vec::new(),
+            error: None,
+        }
+    }
+}
+
+/// A path and why it was left out, refused or left alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalSandboxPath {
+    pub path: String,
+    pub reason: String,
+}
+
+/// One path a run changed in its copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalSandboxChange {
+    pub path: String,
+    /// `added`, `modified` or `deleted`.
+    pub status: String,
+    /// The copy's file's SHA-256 (none for a deletion or a link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub bytes: u64,
+}
+
+/// A limit of the run that was reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalSandboxLimit {
+    /// `disk`.
+    pub limit: String,
+    pub value_bytes: u64,
 }
 
 /// `data.exit_reason` of the `session.eval_create` error that refuses a run with
@@ -267,6 +411,20 @@ pub const EVAL_SANDBOX_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion
     major: 0,
     minor: 77,
 };
+
+/// The first protocol whose daemon runs an evaluation's commands in a throwaway sandbox and
+/// reads `EvalOptions::sandbox_options`: an older one drops the options unread (it would neither
+/// apply the changes nor honour a grant), so the CLI refuses any of them there.
+pub const EVAL_SANDBOX_RUN_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 119,
+};
+
+/// Whether a daemon speaking `protocol` runs an evaluation's commands in a throwaway sandbox.
+pub fn runs_eval_sandboxes(protocol: crate::ProtocolVersion) -> bool {
+    protocol.major == EVAL_SANDBOX_RUN_PROTOCOL.major
+        && protocol.minor >= EVAL_SANDBOX_RUN_PROTOCOL.minor
+}
 
 /// The first protocol whose daemon reads `EvalOptions::harness` and `model_aliases`: an older one
 /// drops them unread and runs the native loop, which a run would score as the harness's.
@@ -668,6 +826,25 @@ mod tests {
         assert!(!keeps_eval_commands_off_the_host(ProtocolVersion {
             major: EVAL_SANDBOX_PROTOCOL.major,
             minor: EVAL_SANDBOX_PROTOCOL.minor - 1,
+        }));
+    }
+
+    /// 0.118 is the `scope_ejected` session event and 0.119 the throwaway sandbox: a merge that
+    /// gives both one number would make the older daemon look up to date.
+    #[test]
+    fn eval_sandboxes_need_a_daemon_since_0_119() {
+        assert_eq!(
+            EVAL_SANDBOX_RUN_PROTOCOL,
+            ProtocolVersion {
+                major: 0,
+                minor: 119
+            }
+        );
+        assert!(runs_eval_sandboxes(PROTOCOL_VERSION));
+        assert!(runs_eval_sandboxes(EVAL_SANDBOX_RUN_PROTOCOL));
+        assert!(!runs_eval_sandboxes(ProtocolVersion {
+            major: EVAL_SANDBOX_RUN_PROTOCOL.major,
+            minor: EVAL_SANDBOX_RUN_PROTOCOL.minor - 1,
         }));
     }
 }

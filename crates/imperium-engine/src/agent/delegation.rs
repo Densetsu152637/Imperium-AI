@@ -906,7 +906,7 @@ impl Agent {
             return output;
         };
         let name = effective_call(call).function.name.clone();
-        if !spill::applies_to(&name) {
+        if !spill::applies_to(&name, self.scopes.enabled()) {
             return output;
         }
         let threshold = spill::threshold_chars(
@@ -2363,6 +2363,9 @@ pub(crate) fn resume_subagent_as(
     shared
         .emitter
         .with_history(|history| agent.rebuild_loaded(history, agent.messages()));
+    shared
+        .emitter
+        .with_history(|history| agent.restore_scope_fingerprints(history));
     agent.kind = shared.agents.kind(agent_id);
     if before.knowledge.is_some() {
         agent.can_ask = false;

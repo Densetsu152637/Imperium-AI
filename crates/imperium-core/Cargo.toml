@@ -49,6 +49,8 @@ imperium-script = { version = "0.2.0", path = "../imperium-script" }
 imperium-pty = { version = "0.2.0", path = "../imperium-pty" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
+# A headless run's throwaway sandbox: its run folder, copy, extraction and backend.
+imperium-sandbox = { path = "../imperium-sandbox" }
 imperium-web = { version = "0.2.0", path = "../imperium-web" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
 notify-rust = "4.19.0"

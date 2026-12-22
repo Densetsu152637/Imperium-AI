@@ -614,12 +614,35 @@ impl Pack {
 
     pub(crate) fn serve_links(&self, reference: &str, content: &str) -> String {
         let local = format!("{}:", self.name);
-        let content = content
-            .replace("${CLAUDE_PLUGIN_ROOT}/", &local)
-            .replace(&format!("{}/", self.root.display()), &local);
-        let Some(file) = self.reference_path(reference) else {
+        let file = self.reference_path(reference);
+        // A script or other non-Markdown file is served as written: it has to run.
+        let is_script = file.as_deref().is_some_and(|file| {
+            Path::new(file).extension().is_some_and(|extension| {
+                !["md", "markdown", "mdc", "txt"]
+                    .iter()
+                    .any(|markdown| extension.eq_ignore_ascii_case(markdown))
+            })
+        });
+        if is_script {
+            return content.to_string();
+        }
+        // Code keeps real paths, so a command in it can still run.
+        let root = format!("{}/", self.root.display());
+        let content = text::map_prose(content, |prose| {
+            prose
+                .replace("${CLAUDE_PLUGIN_ROOT}/", &local)
+                .replace(&root, &local)
+        });
+        let Some(file) = file else {
             return content;
         };
+        // Only Markdown has Markdown links: in a script, `rows[g](p)` is a call.
+        if !Path::new(&file)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            return content;
+        }
         text::rewrite_links(&content, |target| {
             if let Some(rooted) = target.strip_prefix(&local) {
                 let resolved = text::resolve_link("", &file, rooted)?;

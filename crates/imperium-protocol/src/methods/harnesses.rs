@@ -53,6 +53,63 @@ impl HarnessInfo {
             ..HarnessInfo::default()
         }
     }
+
+    /// The mode this harness is: chat for the native loop, code for any Ratio harness.
+    pub fn mode(&self) -> SessionMode {
+        if self.name == "native" {
+            SessionMode::Chat
+        } else {
+            SessionMode::Code
+        }
+    }
+}
+
+/// The first protocol whose daemon has session modes: `session.create` `mode`, `session.control`
+/// `set_mode` and `SessionSummary.mode`.
+pub const SESSION_MODE_PROTOCOL: ProtocolVersion = ProtocolVersion {
+    major: 0,
+    minor: 120,
+};
+
+/// Whether a daemon speaking `protocol` has session modes.
+pub fn has_session_modes(protocol: ProtocolVersion) -> bool {
+    protocol.major == SESSION_MODE_PROTOCOL.major && protocol.minor >= SESSION_MODE_PROTOCOL.minor
+}
+
+/// How a session's root agent runs (roadmap node MODE). **Chat** is the built-in `native`
+/// harness: the model's default behaviour, with every tool, MCP server, hook, skill, plugin and
+/// permission rule the session would otherwise have. **Code** is a Ratio harness driving the
+/// loop (`harness.select`, else `std:default`); it needs `ratio.enabled` in the user's own
+/// configuration. A session's mode is its harness seen from one side: `native` is chat, any
+/// other harness is code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SessionMode {
+    Chat,
+    Code,
+}
+
+impl SessionMode {
+    /// The wire name: `chat` or `code`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionMode::Chat => "chat",
+            SessionMode::Code => "code",
+        }
+    }
+}
+
+impl std::str::FromStr for SessionMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.trim() {
+            "chat" => Ok(SessionMode::Chat),
+            "code" => Ok(SessionMode::Code),
+            other => Err(format!("unknown mode {other:?}: use chat or code")),
+        }
+    }
 }
 
 /// `harnesses.list`: every package a name can reach and every harness profile.

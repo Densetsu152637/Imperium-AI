@@ -75,7 +75,11 @@ export function ModelsPanel({
       <EmptyState
         className="compact"
         title="No model table yet"
-        body={onAddCloudModel ? "Add one from Imperium Cloud or your config." : "List models in your config file."}
+        body={
+          <>
+            Add one in Settings → Models{onAddCloudModel ? " or from Imperium Cloud" : ""}.
+          </>
+        }
         action={
           onAddCloudModel && (
             <button className="small" onClick={onAddCloudModel}>

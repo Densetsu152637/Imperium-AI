@@ -94,6 +94,9 @@ Options:
       --show-thinking
           Print a thinking model's reasoning as it streams. Without it a run of thinking is one line, `thinking… (10 seconds)`
 
+      --mode <MODE>
+          The session's mode: `chat` runs the native loop; `code` runs your Ratio code harness (`harness.select`, else `std:default`; needs `ratio.enabled`). Without it: chat in Home, code in any other environment when `ratio.enabled` is on, else chat. Switch later with `/mode chat` or `/mode code`
+
   -h, --help
           Print help
 
@@ -103,16 +106,35 @@ Manage sessions (also `sessions`)
 Usage: imperium session [OPTIONS] <COMMAND>
 
 Commands:
-  list       List running sessions (with --archived, the archived ones)
-  archive    Archive a session: it stops, keeps its history, and does not resume after a restart
-  unarchive  Resume an archived session
-  export     Export a session's transcript (messages, tool calls, subagents, files), also an archived session's: Markdown or JSON, to a file or standard output
-  delete     Stop and forget a session so it does not continue after a restart
-  help       Print this message or the help of the given subcommand(s)
+  prepare-envelope  Review and approve a one-use permission envelope on the local daemon
+  list              List running sessions (with --archived, the archived ones)
+  archive           Archive a session: it stops, keeps its history, and does not resume after a restart
+  unarchive         Resume an archived session
+  export            Export a session's transcript (messages, tool calls, subagents, files), also an archived session's: Markdown or JSON, to a file or standard output
+  delete            Stop and forget a session so it does not continue after a restart
+  help              Print this message or the help of the given subcommand(s)
 
 Options:
       --remote <REMOTE>
           Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium session prepare-envelope =====
+Review and approve a one-use permission envelope on the local daemon
+
+Usage: imperium session prepare-envelope [OPTIONS] --project-dir <DIR> --file <FILE>
+
+Options:
+      --project-dir <DIR>
+          Absolute directory the approved session may use
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --file <FILE>
+          JSON file containing the permission envelope
 
   -h, --help
           Print help
@@ -216,12 +238,18 @@ Print this message or the help of the given subcommand(s)
 Usage: imperium session help [COMMAND]
 
 Commands:
-  list       List running sessions (with --archived, the archived ones)
-  archive    Archive a session: it stops, keeps its history, and does not resume after a restart
-  unarchive  Resume an archived session
-  export     Export a session's transcript (messages, tool calls, subagents, files), also an archived session's: Markdown or JSON, to a file or standard output
-  delete     Stop and forget a session so it does not continue after a restart
-  help       Print this message or the help of the given subcommand(s)
+  prepare-envelope  Review and approve a one-use permission envelope on the local daemon
+  list              List running sessions (with --archived, the archived ones)
+  archive           Archive a session: it stops, keeps its history, and does not resume after a restart
+  unarchive         Resume an archived session
+  export            Export a session's transcript (messages, tool calls, subagents, files), also an archived session's: Markdown or JSON, to a file or standard output
+  delete            Stop and forget a session so it does not continue after a restart
+  help              Print this message or the help of the given subcommand(s)
+
+===== imperium session help prepare-envelope =====
+Review and approve a one-use permission envelope on the local daemon
+
+Usage: imperium session help prepare-envelope
 
 ===== imperium session help list =====
 List running sessions (with --archived, the archived ones)
@@ -4495,6 +4523,9 @@ Options:
       --harness <PROFILE|PACKAGE|FILE>
           Run this Ratio harness as the root agent's loop instead of the native one: a harness profile (`consul`, or one of your agents/ files with `harness: ratio:...`), a package (`user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled` (on by default) in your own configuration. A file under `<config>/harnesses/` has your trust, any other file a project's. With `--print-prompt`, prints the prompt as the harness's entry sees it, its pinned hashes and texts, without calling a model. `--profile` is the same flag
 
+      --mode <MODE>
+          The run's mode, stated explicitly so a scored baseline cannot change with a default: `chat` is the native loop (no `--harness`), `code` runs the Ratio harness `--harness` names, else your code harness (`harness.select`, else `std:default`). Without it the run is a Home run, in chat, unless `--harness` is given. The result's `harness` says which ran: `native` is chat
+
       --model-alias <NAME=TARGET>
           A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the root model) or `<name>=<base url>#<model id>` (another model at the same endpoint); repeatable. Never a model of your catalogue or another endpoint
 
@@ -4525,10 +4556,37 @@ Options:
           [default: default]
 
       --sandbox <SANDBOX>
-          Where the agent's commands run. A headless run never runs a command on this machine, in any permission mode: `auto` runs them in a throwaway sandbox when there is one and refuses them otherwise; `require` refuses the run before any model call when there is none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every command. No throwaway sandbox exists yet, so commands are refused
+          Where the agent's commands run. A headless run never runs a command on this machine, in any permission mode: `auto` runs them in a throwaway sandbox when there is one and refuses them otherwise; `require` refuses the run before any model call when there is none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every command. The sandbox works on a copy of `--workspace` (secret files left out) that is deleted when the run ends; bubblewrap on Linux is the only backend so far
           
           [default: auto]
           [possible values: auto, require, none]
+
+      --sandbox-apply
+          After the run, write the sandbox copy's changes back onto `--workspace` (never `.git/`, links or the safety floor's paths; a file changed meanwhile is left alone)
+
+      --sandbox-network <SANDBOX_NETWORK>
+          Share the host's network whole with the sandbox's commands (off by default)
+          
+          [default: off]
+          [possible values: on, off]
+
+      --sandbox-read <PATH>
+          A read-only grant in the sandbox for a tool chain (repeatable); floored paths are refused
+
+      --sandbox-env <NAME>
+          Pass one environment variable, with this shell's value, into the sandbox (repeatable); secret-shaped names are refused
+
+      --sandbox-exclude <GLOB>
+          Leave matching paths out of the sandbox copy (repeatable)
+
+      --sandbox-include-secret <PATH>
+          Copy one file the secret patterns would leave out (repeatable; no globs)
+
+      --sandbox-max-copy-mb <MIB>
+          Refuse a larger workspace before any model call, in MiB (default 2048)
+
+      --sandbox-disk-mb <MIB>
+          How far the sandbox's run folder may grow past the copy, in MiB (default 4096)
 
       --timeout-s <SECONDS>
           Stop the run after this many seconds
