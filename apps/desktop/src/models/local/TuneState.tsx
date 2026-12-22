@@ -2,6 +2,7 @@
 // tuned, when and by how much, a running search, and the button that tunes it (again).
 
 import type { TunedModel, TuneRun } from "@imperium/protocol";
+import { Tooltip } from "@imperium/ui";
 
 import { tunedText, tuningText } from "./overview.ts";
 
@@ -36,15 +37,11 @@ export function TuneState({
           Cancel
         </button>
       ) : (
-        <button
-          className="ghost small"
-          disabled={disabled}
-          aria-label={`${tuned ? "Re-tune" : "Tune"} ${name}`}
-          title="Find the fastest settings that fit in memory. It loads the model many times."
-          onClick={onTune}
-        >
-          {tuned ? "Re-tune" : "Tune"}
-        </button>
+        <Tooltip text="Find the fastest settings that fit in memory. It loads the model many times.">
+          <button className="ghost small" disabled={disabled} aria-label={`${tuned ? "Re-tune" : "Tune"} ${name}`} onClick={onTune}>
+            {tuned ? "Re-tune" : "Tune"}
+          </button>
+        </Tooltip>
       )}
     </span>
   );

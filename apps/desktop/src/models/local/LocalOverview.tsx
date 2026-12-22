@@ -39,6 +39,7 @@ import {
   removeModel,
   removeQuestion,
   removedText,
+  tuningOf,
   unloadModel,
 } from "./overview";
 
@@ -456,8 +457,7 @@ function ModelTable({
           row.runtime === "llamacpp" ? (
             <TuneState
               name={row.alias ?? row.id}
-              tuned={tuning.status?.models.find((one) => one.model === row.id)}
-              run={tuning.status?.runs.filter((one) => one.model === row.id).at(-1)}
+              {...tuningOf(tuning.status, row.id)}
               inUse={tuning.status?.in_use ?? true}
               disabled={!client || busyTuning || row.problem != null || rowIsOff(listing, row)}
               onTune={() => tuning.tune(row.id)}

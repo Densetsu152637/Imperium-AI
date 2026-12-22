@@ -2,7 +2,7 @@
 // are scanned and which one downloads go to, which models can be removed from disk, and the daemon
 // calls of Remove and Unload, as pure functions over an injected `call` (test/localModelsDialog.test.ts).
 
-import type { LocalModelListResult, LocalModelRow, ModelRemoveResult, RuntimeStatusResult, TunedModel, TuneRun } from "@imperium/protocol";
+import type { LocalModelListResult, LocalModelRow, ModelRemoveResult, ModelTuneStatusResult, RuntimeStatusResult, TunedModel, TuneRun } from "@imperium/protocol";
 
 /** Calls a daemon method; the app's `DaemonClient.call` (or `callAsUser`) fits. */
 export type Call = <T>(method: string, params?: unknown) => Promise<T>;
@@ -74,6 +74,17 @@ export function defaultOffer(
 ): LocalModelRow | null {
   if (answered || listing.default_model || !listing.local_enabled) return null;
   return listing.models.find((row) => row.enabled && !row.problem && (row.loaded || row.placement !== "none")) ?? null;
+}
+
+/**
+ * A model's tuned profile and its newest tuning run. Both are keyed by the model id, as the daemon
+ * keeps them.
+ */
+export function tuningOf(
+  status: Pick<ModelTuneStatusResult, "models" | "runs"> | null,
+  id: string,
+): { tuned: TunedModel | undefined; run: TuneRun | undefined } {
+  return { tuned: status?.models.find((one) => one.model === id), run: status?.runs.filter((one) => one.model === id).at(-1) };
 }
 
 /** What a model's row says about its tuned profile. `inUse` is `models.local.tuned_profiles`. */
