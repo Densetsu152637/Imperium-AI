@@ -127,9 +127,9 @@ Journeys already covered by coded end-to-end checks in `apps/desktop/e2e/journey
 
 ## Coverage
 
-### Daemon settings (registry): 243 keys, each mapped to one journey
+### Daemon settings (registry): 246 keys, each mapped to one journey
 
-Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 17, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
+Per journey: EXT-01: 5, POL-02: 9, REM-02: 3, REM-03: 6, SET-01: 9, SET-02: 25, SET-03: 24, SET-04: 2, SET-05: 16, SET-06: 25, SET-07: 8, SET-08: 9, SET-09: 9, SET-10: 4, SET-11: 18, SET-12: 5, SET-13: 12, SET-14: 5, SET-15: 18, SHL-06: 1, SHL-07: 3, WEB-01: 20, WT-01: 10. The Settings pane is the one that shows the row (`SECTION_PANES` in `settings/sections.ts`); `sessions.worktree_dir` is hidden (deprecated; migrated through the Worktrees pane notice, WT-01). The per-key controls, value choices, and who may set each key are in the "Settings in this journey" table of the owning journey.
 
 | Daemon setting key | Settings pane | Journey |
 | --- | --- | --- |
@@ -323,6 +323,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `voice.local.extra_args` | Media and voice | SET-11 |
 | `phone.bind` | Phone | REM-02 |
 | `phone.allow_lan` | Phone | REM-02 |
+| `phone.public_url` | Phone | REM-02 |
 | `api.openai_compatible.enabled` | API | REM-03 |
 | `api.openai_compatible.port` | API | REM-03 |
 | `api.openai_compatible.bind` | API | REM-03 |
@@ -362,6 +363,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `harness.parallel_reads` | Agents | SET-02 |
 | `harness.clear_after_turns` | Agents | SET-02 |
 | `ratio.enabled` | Agents | SET-02 |
+| `harness.code_mode` | Agents | SET-02 |
 | `harness.select` | Agents | SET-02 |
 | `sessions.auto_archive_after_days` | Sessions | SET-15 |
 | `sessions.auto_archive_on_pr_close` | Sessions | SET-15 |
@@ -375,6 +377,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `attachments.describe_max_chars` | Sessions | SET-15 |
 | `terminal.enabled` | Sessions | SET-15 |
 | `terminal.shell` | Sessions | SET-15 |
+| `files.write_enabled` | Sessions | SET-15 |
 | `sessions.attachment_max_mib` | Sessions | SET-15 |
 
 ### App settings: 40 keys

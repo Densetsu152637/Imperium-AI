@@ -81,8 +81,13 @@ longer visible on the wire, but anyone on the network can still try the code, so
 after a few wrong tries stays. The staged fix continues with a PAKE-authenticated Noise channel
 for the native app.
 
-Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (QR
-pairing, key exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri
+`imperium phone pair --qr` shows a QR code for the phone app, with the address, the key to pin and the
+one-time code. `--url` gives another address; `phone.public_url` saves one. Behind `tailscale serve`,
+add `--trust system`: the phone then checks the publicly trusted certificate instead of pinning a key.
+This works only for `*.ts.net` addresses.
+
+Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (key
+exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri
 mobile app, replying to sessions from the phone, and per-device scope editing.
 
 ## Scope

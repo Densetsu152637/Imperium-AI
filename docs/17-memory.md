@@ -90,7 +90,10 @@ or machines it uses, decisions made while working in it. The user can open and e
   something that looks like a secret) is refused before the user is asked to approve it, and so is one that would take
   `Memory.md` past its size limit (replacing an entry in a full file still fits). The
   file is found afresh for each read and write, so it follows the
-  working folders when they are moved, also for sessions that have no scratch folder.
+  working folders when they are moved, also for sessions that have no scratch folder. "Looks like a
+  secret" means any finding of the shared secret matcher: a known key or token shape, an Imperium key,
+  a JSON web token, a PEM private key, a password in a URL, or a long token-like string. A 40 or 64
+  character hex hash does not count.
 - **Which wins.** Environment memory only adds to global memory, and global memory never
   overrides it: where the two conflict, **environment memory takes precedence over global
   memory**, and the agent's instructions say so. It is still data, so it ranks below the system

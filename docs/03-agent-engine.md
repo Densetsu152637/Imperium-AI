@@ -581,8 +581,8 @@ loader did; see [harness variants](#harness-variants) and the output keys under
 
 ## Programs (code mode)
 
-**Implemented behind `harness.code_mode` (off by default; the tool, driver and dispatch; not yet
-in the settings list, the forks, reviews or the desktop's program card).** A small local model
+**Implemented behind `harness.code_mode` (off by default; the tool, driver, dispatch,
+the setting and the desktop's program card; not yet the forks or reviews).** A small local model
 computes in its head and aggregates by reading rows. With code mode on, the agent is offered one
 more tool, `run_script(code)`, whose argument is a short Python program. Inside the program every
 tool the agent may use is a Python function: call it with keyword arguments named as in its
@@ -1110,7 +1110,7 @@ event. The counting starts again, and a second detection in the same turn ends i
 `agents.loop_window` calls that did not repeat came in between (then the next is a first
 detection again; only calls not seen lately count toward that, so a cycle that goes on after the warning is stopped): `turn_failed`
 with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
-attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Evaluation runs do not use the guard. The protocol has
+attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Calls the permission system refuses (denied or unanswered among them) are not progress, however they differ. `agents.loop_repeat_limit` of them in a row, with no allowed call between, are nudged; a second run ends the turn as blocked on approval. Evaluation runs do not use the guard. The protocol has
 no new field or value.
 
 ## Context management
@@ -1470,7 +1470,9 @@ outside the session's folders or one a permission rule guards is reported and no
   out and save the slot. `hold_while_stopped` in the engine is the single place where an
   explicit slot release from the local runtime will be wired in, and `ensure_resident` is
   where the restore goes. State is kept: a subagent's conversation is saved at each safe
-  point, and the root's after its turn.
+  point, and the root's after its turn. A turn run by a Ratio profile is cancelled instead, with its
+  parallel branches and its subagents that run a profile, and is not continued on resume. A turn that
+  waits for a local model's slot leaves the queue.
 - **Queue:** queued messages do not start while the session is stopped, and messages sent
   meanwhile (to an idle root too) join the queue. Steering a stopped session takes effect on
   resume.
@@ -1482,11 +1484,17 @@ outside the session's folders or one a permission rule guards is reported and no
   ends a usage-limit wait. Stopping a stopped session, or resuming a running one, changes
   nothing.
 - **Restarts:** the stop is journalled, so a resumed session starts stopped and does not
-  resume on its own; its queue waits for `resume`. As with any restart, a turn the restart
-  cut off is reported failed, and subagents that were working are marked interrupted
+  resume on its own; its queue waits for `resume`. Resuming continues the turn that was running
+  when the session was stopped, also after the daemon restarts. If the turn could not be kept (for
+  example a tool was still running when the daemon stopped), the session says so and you send the
+  message again. A turn a restart cut off without a stop is reported failed, and subagents that were
+  working are marked interrupted
   ([agent state](#agent-state)). If every handle to a stopped session is dropped mid-turn,
   that turn is abandoned rather than left waiting forever.
-- **Archiving:** a stopped session is not idle-done. It is never archived when its pull
+- **Archiving:** archiving or ending a session with work in progress stops it first and takes back a
+  pending permission request, with its card in the approval queue; an unattended run that waited for
+  the session ends as failed. Unarchived, the session is ready for work; the cut-off turn is reported
+  as failed. A stopped session is not idle-done. It is never archived when its pull
   request closes, and the inactivity check archives it only after
   `sessions.auto_archive_after_days`, like an idle one (still not with queued messages).
 
@@ -2093,6 +2101,14 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--local` | The root model runs on this machine, so the harness aids set to `auto` count as on. |
 | `--timeout-s`, `--journal <file>` | A wall-clock limit (default 1800), enforced by the daemon too (the session stops at the deadline and is deleted 30 seconds later, even if the command is gone), and a file the session's events are written to, one JSON object per line. The session itself is not kept: it is deleted when the run ends, or when the connection that made it closes. |
 | `--print-prompt` | Print the resolved system prompt (with `{workspace}` where the working folder goes) and tool schemas as JSON and stop. No model is called: the daemon builds the session as for a run (`session.prompt_preview`) and answers it with a stand-in model, so the output is what a run would first send. With `tool_loading` on it also prints `deferred_tools` (the tools outside the list, with the full schemas `tool_search` returns, after the variant's edits) and `tool_loading` (`mode`, `core`, `deferred`). |
+
+`--permission-mode full` and `accept_edits`, `--harness`, `--agent` and `--plugin-dir` need your own
+terminal on this machine, or an SSH session from another machine (Windows, and Linux with
+systemd-logind; not macOS). They are refused to a process an agent started, in the app's Terminal
+pane, and in an SSH session from the machine to itself. On Windows an administrator's SSH session
+runs elevated; a daemon that does not run elevated cannot read its environment, so it refuses these
+options there. A run without them starts from any of these places. See
+[who may start one over SSH](05-tools-and-isolation.md#headless-runs-over-ssh).
 
 The root agent has the engine's own tools, plus `web_search` and `web_fetch`: the schemas and
 citation rules are the real ones, search returns an error ("turned off in headless evals"), and

@@ -12,7 +12,7 @@ Steps
 | 2 | Run | "Run benchmark" | Progress per model; results table columns Model, Load, First token, Prompt, Generation, "Peak RAM / VRAM", Date; row appended |
 | 3 | Cancel | "Cancel" mid-run | Stops; partial row marked or omitted (record) |
 | 4 | Empty state | Before any run | "No results for this machine yet. Run a benchmark to see how fast your models are here." plus the note that a different GPU, memory or runtime counts as another machine |
-| 5 | Resources panel | Panel "Resources" | "Machine usage": CPU, RAM (swap in the tooltip "Swap x / y"), per-GPU rows "GPU <n>" and VRAM; or "No GPU reported (NVIDIA, AMD, Intel and Apple Silicon GPUs are read through their tools or drivers)." |
+| 5 | Resources panel | Panel "Resources" | "Machine usage": CPU, RAM (swap in the tooltip "Swap x / y"), per-GPU rows "GPU <n>" and VRAM; or "No GPU reported (NVIDIA, AMD, Intel and Apple Silicon GPUs are read through their tools or drivers)." Watchdog events, if any, appear above the meters; the section "Processes Imperium started" lists each program, its kind, memory against its cap and its process count. |
 | 6 | Local models table | Same panel | Table Model, Placement, Memory, State, Sessions; "Unload <model>" action; "No local model is loaded" when none; busy model tooltip "An agent is mid-turn on it, so it stays loaded" |
 | 7 | Endpoints | Same panel | "Endpoints - last 15 min": Requests, Tokens, Latency, Errors; "No hosted endpoint in use" with body "Endpoints appear here while a session uses one." |
 | 8 | Telemetry | Panel "Telemetry" | Live models with tokens/s; empty "No models in use - Models appear here while a session or subagent uses them." |
@@ -43,3 +43,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 CLOSE-1: step 5 covers watchdog events and the processes section. Not walked.

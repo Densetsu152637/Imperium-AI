@@ -21,6 +21,7 @@ Effects to confirm
 - `harness.dereference`, `harness.state`, `harness.hints`, `harness.clarify`, `harness.tool_loading`, `harness.task_scope` (each auto, on or off): with "on" the session shows the aid (rewritten message, state block, clarifying question, tool-search, scoped context); with "off" it never does; "auto" depends on the model size.
 - Numeric limits (`*_tokens`, `*_chars`, `*_timeout_s`, `*_mib`, `clear_after_turns`): change and observe in the Context drawer (SES-10) that regions grow or shrink accordingly.
 - `harness.result_spill`, `harness.clear_stale_results`, `harness.parallel_reads`, `harness.adaptive_effort`: confirm via the tool log (large results saved to a file, stale results cleared first, read-only calls run in parallel, effort lowered on easy turns).
+- `harness.code_mode` On or Auto with the `imperium-script` worker missing: the row description ends with the reason ("Not available: ..."). New sessions use a change at once, without a restart.
 
 Settings in this journey
 
@@ -48,6 +49,7 @@ Settings in this journey
 | `harness.clear_stale_results` | Clear stale tool results first | toggle | When a conversation reaches the compaction threshold, first replace the results of file reads, searches and fetches from older turns with a short stub (the call and its arguments stay), and skip the summary when that frees enough room. Nothing changes below the threshold. | user only |
 | `harness.parallel_reads` | Parallel read-only calls | number | When a model step makes several file reads, listings or searches in a row, run up to this many at the same time (0 or 1 runs them one after another, 8 is the most). Results go back to the model in the order it called them; anything that writes, runs a command or asks for approval keeps its place in the order. | user only |
 | `harness.clear_after_turns` | Keep tool results of the last (turns) | number | How many of the latest user turns keep their tool results when stale ones are cleared; at least 1. | user only |
+| `harness.code_mode` | Code mode | select | off, on, auto | user only |
 | `ratio.enabled` | Ratio profiles | toggle | Let sessions run a Ratio profile (Emperor, Consul, or one of your own) instead of Imperium's own agent loop. On by default; off, every session runs the native loop and the new-session profile picker is disabled. Only your own settings set it, never an environment's or an agent's (an environment's file can only turn it off). New sessions use a change at once. | user only |
 | `harness.select` | Default profile | select (special row: Native plus profiles that can run a session) | The Ratio profile code mode runs: a profile such as emperor or consul, a package name, or the absolute path of a .ratio file; native or empty means std:default. New sessions in a custom environment start on it; Home sessions start in chat (Imperium's own agent loop). A pick in the new-session picker is for that session only. Needs Ratio profiles on; only your own settings set it, never an environment's or an agent's. New sessions use a change at once. | user only |
 
@@ -76,3 +78,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/settings-1: step 1: descriptions no longer end in the key (S-20) and rows that apply after a restart carry a "Needs restart" badge (F-03); step 2 notice is "Restart to apply" and Esc saves a typed value; step 4 button reads "Reset"; the config file row is "Config file". Rows now sit under sub-headings (S-19). Not walked.
+- 2026-12-22 CLOSE-1: added the Code mode row and its missing-worker reason. Not walked.

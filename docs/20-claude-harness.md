@@ -465,9 +465,9 @@ user (`ask_user`), starting sessions, and MCP and plugin tools are never bridged
   refuse. A bridged tool also cannot start a session or an agent.
 - **Grants are shared with the session.** A bridged call is judged like the session's own: a
   tool the user allowed for the session (`allow_for_session`) or pre-approved runs without
-  asking, and an `allow_for_session` answered to a bridged request lasts for the session, so
-  the session's own model gets that tool allowed too. Use the session the server starts, which
-  has no model turns, to keep this contained; an ask that needs approving every time (the
+  asking. A bridged request offers this call or no, so an `allow_for_session` answered to one allows
+  that call only. `respond_permission` still takes `allow`, `allow_for_session` and `deny`. Its denial
+  carries the session's caller key, so the agent is told and its turn goes on. An ask that needs approving every time (the
   safety floor, ask rules, `ask` mode) still asks.
 - **What `allow_write` is.** `session.run_tool` takes `allow_write` from the caller and the
   daemon trusts it: it is a convenience that keeps the registration honest, not a barrier

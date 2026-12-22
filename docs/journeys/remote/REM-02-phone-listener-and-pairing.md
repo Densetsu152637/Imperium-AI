@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Open the pane | Settings -> "Phone" | Rows "Phone listener address" (`phone.bind`, e.g. 127.0.0.1:7681) and "Allow the phone listener on the network" (`phone.allow_lan`); no pair button, no device list |
+| 1 | Open the pane | Settings -> "Phone" | Rows "Phone listener address" (`phone.bind`, e.g. 127.0.0.1:7681), "Allow the phone listener on the network" (`phone.allow_lan`) and "Phone address for pairing" (`phone.public_url`, text); no pair button, no device list |
 | 2 | Set the address | Type `127.0.0.1:7681`, Tab | Saved; warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
 | 3 | Restart | "Restart now" | Daemon restarts; the app reconnects |
 | 4 | Pair | Terminal: `imperium phone pair` | Prints an eight-digit code valid two minutes (and a pairing URI and the TLS fingerprint when the network listener is on) |
@@ -24,6 +24,7 @@ Settings in this journey
 | --- | --- | --- | --- | --- |
 | `phone.bind` | Phone listener address | text | Address and port to serve paired phones on, such as 127.0.0.1:7681; empty is off. Only loopback addresses are accepted unless the next setting allows more: reach it from a phone through an encrypting proxy such as tailscale serve. | user only |
 | `phone.allow_lan` | Allow the phone listener on the network | toggle | Lets the phone address be one that other computers can reach, and makes the listener serve HTTPS with a self-signed certificate. Risky on a shared network: the phone must accept the certificate warning, so compare the fingerprint imperium phone pair prints before you do. | user only |
+| `phone.public_url` | Phone address for pairing | text | The address phones reach this computer at, such as wss://my-pc.example.ts.net; imperium phone pair --qr puts it in the QR code. Empty uses the phone listener's own address. | user only |
 
 Success criteria
 
@@ -33,6 +34,7 @@ Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 4 | Code expired / wrong 5 times | Pairing refused; run `imperium phone pair` again |
 | 4 | `--remote` over SSH | Refused: pairing needs a local session |
+| 4 | `--qr` with a listener that does not serve TLS | Refused, with the `--trust system` hint |
 | 5 | Host header is a name not an IP | Error 421 from the listener |
 | 8 | Certificate regenerated (`--new-certificate`) | All paired phones must re-pair |
 | 2 | Setting made from the browser preview | Fails (user-only; S-01) |
@@ -50,3 +52,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Gap G-3 recorded (no pairing or device list in the desktop UI).
+- 2026-12-22 CLOSE-1: step 1, the settings table and a branch cover `phone.public_url` and `phone pair --qr`. Not walked.

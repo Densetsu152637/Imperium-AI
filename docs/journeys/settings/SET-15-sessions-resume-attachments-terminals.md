@@ -21,6 +21,7 @@ Effects to confirm
 - `resume.mode`, `resume.at_time`, `resume.retry_every_minutes`, `resume.max_wait_hours`: the default for new sessions of the "When usage runs out" policy (SES-06 step 6).
 - `attachments.describe`, `describe_with`, `describe_max_tokens`, `describe_timeout_s`, `describe_max_images`, `describe_max_chars` and `sessions.attachment_max_mib`: attach an image to a text-only model (SES-03) and read the description or the size refusal.
 - `terminal.enabled` and `terminal.shell`: whether terminal panes can open and which shell they run (check in the Terminal panel, SHL-10).
+- `files.write_enabled`: whether the editor can save (the editor is not built yet in the desktop; record).
 
 Settings in this journey
 
@@ -42,6 +43,7 @@ Settings in this journey
 | `attachments.describe_max_chars` | Description budget (characters) | number | Most characters of image descriptions one message may carry in all. | user or agent |
 | `terminal.enabled` | Terminals | toggle | Let the desktop app open terminals in a session's working folder. Off refuses new terminals. Only this file is read for it, never a project's. | user only |
 | `terminal.shell` | Terminal shell | list, one per line | The shell terminals run, as the program and its arguments. Empty: your account's login shell on macOS and Linux (when /etc/shells lists it), PowerShell on Windows. A bare name is looked up on PATH, skipping relative folders and the session's own folders. Only this file is read for it, never a project's. | user only |
+| `files.write_enabled` | Save files from the editor | toggle | Let the desktop app's editor save files in a session's folders. Off refuses every save and shows files read-only. | user only |
 | `sessions.attachment_max_mib` | Largest attachment (MiB) | number | The largest file that can be attached to a message. Files pasted or dropped from outside the session's folders are copied into its attachments folder; uploads from the app travel over the daemon connection, which takes about 12 MiB at most. | user or agent |
 
 Success criteria
@@ -69,3 +71,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/settings-1: step 1: descriptions no longer end in the key (S-20) and rows that apply after a restart carry a "Needs restart" badge (F-03); step 2 notice is "Restart to apply" and Esc saves a typed value; step 4 button reads "Reset"; the config file row is "Config file". Rows now sit under sub-headings (S-19). Not walked.
+- 2026-12-22 CLOSE-1: added the `files.write_enabled` row and effect. Not walked.

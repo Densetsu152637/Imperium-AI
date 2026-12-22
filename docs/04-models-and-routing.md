@@ -689,6 +689,15 @@ never does:
   page) loads the model to send it one prompt, and `session.control` `compact` asks the
   session's model for a summary at once.
 
+While local models are on and no default model is set, the Local models page offers the first
+model that can run, with *Make default* and *Not now*; an answered offer is not made again. A
+context length that was never read is listed as unknown.
+
+**Models that cannot load.** When a local model's server exits twice running while loading, for the
+same cause, the model is flagged unusable. The local model listing shows the cause, the session's
+status detail shows the error, and the error names another local model to use. The flag clears when
+the model loads, when its file or its settings change, or when the daemon restarts.
+
 **Implemented (stage 2c):** one loaded local model serves many sessions at once. The daemon has
 one supervisor, loaded models are keyed by id, and every session that asks for `llamacpp:<id>`
 reuses the same `llama-server`. What changed is how long a slot is held:
@@ -697,8 +706,8 @@ reuses the same `llama-server`. What changed is how long a slot is held:
   releases it when the request ends, whether it succeeded or failed. Tool calls, `await_tasks`,
   waiting for the user, and usage-limit pauses hold no slot, so any number of roots asleep in
   `await_tasks` leave the slots to the sessions that are working, even on a model with a single
-  slot. The model is loaded on the first call, and stays loaded within `idle_unload_s` of the last
-  call that used it. Hosted endpoints are unaffected.
+  slot. The model is loaded on the first call, and stays loaded as [idle unload](#idle-unload)
+  says. Hosted endpoints are unaffected.
 - **A token reservation.** A llama.cpp lease also reserves tokens from the model's KV pool, which
   is budgeted in tokens. The agent estimates the call's prompt: after its first call, the last
   call's exact prompt and completion tokens plus the messages added since (estimated with a 1.25
@@ -911,9 +920,9 @@ model and the machine allow (`imperium-local/src/context.rs`):
   agents to finish their turns, since the agent that needs the room is mid-turn itself: the slots
   of agents that can come back are saved and restored into the larger pool (the slot key leaves
   out a pool that grows), and a slot that cannot be restored is read again. A model that is
-  unloaded (idle, swapped out for room, or `models.unload`) forgets its grown pool and starts
-  small again next time, so the memory goes back once the sessions that needed it are done. A
-  fixed `pool_tokens` never grows and caps the ceiling.
+  unloaded (idle, swapped out for room, or `models.unload`) gives its grown pool's memory back once
+  the sessions that needed it are done; what the next load starts with is under
+  [idle unload](#idle-unload). A fixed `pool_tokens` never grows and caps the ceiling.
 - **Weights on the GPU first (fix: keep weights on GPU by shrinking the KV pool instead of
   offloading layers).** On a discrete GPU the KV memory gives way before the layers do: when the
   weights and the runtime overhead fit in the VRAM free at start, the ceiling and the pool are cut
@@ -982,8 +991,8 @@ model and the machine allow (`imperium-local/src/context.rs`):
     loaded with now (swap reason `grow`): the queued call restarts it, or with none queued it is
     loaded again at once.
   - The thresholds are constants in `imperium_local::elastic`; no setting changes them. A pool
-    fixed by `pool_tokens`, and vLLM's own cache, are never resized this way. A model unloaded
-    (after `idle_unload_s`, or swapped out for room) still forgets its grown pool.
+    fixed by `pool_tokens`, and vLLM's own cache, are never resized this way. A model that is
+    unloaded or has its pool shrunk is remembered with the pool it needed ([idle unload](#idle-unload)).
 - **Several models in parallel.** A model loaded beside others gets its weights on the GPU first
   and the KV pool from the VRAM left (the arbiter places it with the memory the loaded models
   hold already deducted): when its pool would push layers off the GPU, the pool is cut to fit,
@@ -1086,8 +1095,8 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
 - **The plan loop.** Whenever the supervisor signals a change (a slot freed, an agent waiting or
   going on, settings changed) and at least every 15 s, the controller reads the loaded models
   and plans: a model whose settings changed restarts once no slot, queued call or mid-turn agent
-  of any session holds it (`config`), and a model nobody has used for `idle_unload_s` unloads
-  (`idle`); at most every 15 s it also measures the KV pools and resizes one that stayed nearly
+  of any session holds it (`config`), and an idle model unloads (`idle`) as
+  [idle unload](#idle-unload) says; at most every 15 s it also measures the KV pools and resizes one that stayed nearly
   empty (`shrink`) or that was squeezed and has room again (`grow`), see
   the elastic pools item under the one KV pool. The supervisor executes each action (`Supervisor::execute`) and refuses one that would
   move a model or slot in use, or an idle unload of a model used again since it was planned. The
@@ -1433,6 +1442,19 @@ and passing it to `Supervisor::with_backends`.
   memory reservation. Multiple slots (`--parallel`) over one KV pool (`--kv-unified`) let one
   loaded model serve several agents concurrently; an agent holds a slot and a token reservation
   only while a model call runs.
+
+#### Idle unload
+
+A model is unloaded once idle for `idle_unload_s` (default 60) when no live session uses it, that
+is, every session whose agents ran on it has been deleted or archived, or has moved its agents to
+another model. While an open session uses it, it stays for at least 15 minutes. Unloading releases
+its Hardware-Lock holder record. A call for a model that does not fit evicts an idle model without
+waiting for either timeout.
+
+A model that is unloaded or has its pool shrunk is remembered with the pool it needed, for an hour
+from when the pool was given up or a call last needed it: the next call that loads it starts it at
+that size, and a pool shrunk while the model stays loaded grows straight back to it. A model is not
+restarted to move it to the GPU within a minute of being loaded.
 
 #### vLLM in WSL2 (Windows, implemented)
 
