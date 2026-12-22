@@ -7,7 +7,7 @@ import type { MarketplaceInfo, PluginsBrowseResult, PluginsListResult, SkillInfo
 
 import { userCaller } from "../daemon/userCall";
 import type { Scope } from "./InstalledView";
-import { EMPTY_DRAFT, message, pluginsApi, reload, type Draft, type Offers, type Reloaded } from "./model";
+import { EMPTY_DRAFT, message, newestClaim, pluginsApi, reload, runningActions, type Draft, type Offers, type Reloaded } from "./model";
 import type { ApproveAction, Told, TrustData } from "./trust";
 
 /** The window's tabs. */
@@ -49,13 +49,16 @@ export function usePluginsState(client: DaemonClient | null, environment: string
   const returnTo = useRef<string | null>(null);
   /** Bumped whenever the connection or environment changes, so an answer to an older request is dropped. */
   const generation = useRef(0);
+  // Claimed before each request for the installed list: only the newest request's answer is shown.
+  const [claimList] = useState(newestClaim);
+  const [running] = useState(runningActions);
   const api = useMemo(() => (client ? pluginsApi(client, environment, userCaller) : null), [client, environment]);
   const scopeEnv = (value: Scope) => (value === "environment" ? environment : null);
   return {
     environment, tab, setTab, detail, setDetail, query, setQuery, category, setCategory, marketplace, setMarketplace,
     marketplaces, setMarketplaces, browse, setBrowse, installed, setInstalled, skills, setSkills, offers, setOffers,
     changed, setChanged, notes, setNotes, draft, setDraft, busy, setBusy, error, setError, told, setTold, scope,
-    setScope, trust, setTrust, blocked, setBlocked, idBase, bodyRef, searchRef, returnTo, generation, api, scopeEnv,
+    setScope, trust, setTrust, blocked, setBlocked, idBase, bodyRef, searchRef, returnTo, generation, claimList, running, api, scopeEnv,
   };
 }
 
@@ -87,7 +90,7 @@ export function usePluginsFocus(state: PluginsState): void {
 
 /** Runs actions and re-reads what they changed, dropping any answer that arrives for an older connection. */
 export function usePluginsRunner(s: PluginsState) {
-  const { api, generation, scope, scopeEnv, setInstalled, setSkills, setError, setBusy, setMarketplaces, setBrowse } = s;
+  const { api, generation, claimList, running, scope, scopeEnv, setInstalled, setSkills, setError, setBusy, setMarketplaces, setBrowse } = s;
   const applyReloaded = (data: Reloaded) => {
     setMarketplaces(data.marketplaces);
     setBrowse(data.browse);
@@ -97,10 +100,11 @@ export function usePluginsRunner(s: PluginsState) {
   /** Reads the installed list and the listings again after something changed them. */
   const reloadAfter = async (value: Scope = scope) => {
     const token = generation.current;
+    const newest = claimList();
     try {
       const [list, data] = await Promise.all([api!.installed(scopeEnv(value)), reload(api!)]);
       if (generation.current !== token) return;
-      setInstalled(list);
+      if (newest()) setInstalled(list);
       // The skills awaiting approval load on their own, so a slow listing never holds up the rest.
       void api!.withheldSkills().then(
         (held) => generation.current === token && setSkills(held),
@@ -115,7 +119,8 @@ export function usePluginsRunner(s: PluginsState) {
   /** Runs one action; its result is applied only if the connection and environment are still the same. */
   const act = async <T,>(what: string, run: () => Promise<T>, apply: (value: T) => void): Promise<boolean> => {
     const token = generation.current;
-    setBusy(what);
+    const action = running.start(what);
+    setBusy(action.busy);
     setError(null);
     try {
       const value = await run();
@@ -125,7 +130,8 @@ export function usePluginsRunner(s: PluginsState) {
       if (generation.current === token) setError(message(failure));
       return false;
     } finally {
-      setBusy(null);
+      // Another action may still be running: its controls stay disabled until it ends too.
+      setBusy(action.finish());
     }
   };
   return { act, reloadAfter, applyReloaded };
@@ -136,7 +142,7 @@ export type PluginsRunner = ReturnType<typeof usePluginsRunner>;
 
 /** Each part loads on its own, so a failure in one leaves the others usable (and ends its spinner). */
 export function usePluginsLoad(state: PluginsState): void {
-  const { api, generation, setInstalled, setOffers, setError, setMarketplaces, setBrowse, setSkills } = state;
+  const { api, generation, claimList, setInstalled, setOffers, setError, setMarketplaces, setBrowse, setSkills } = state;
   useEffect(() => {
     if (!api) return;
     const token = ++generation.current;
@@ -160,10 +166,11 @@ export function usePluginsLoad(state: PluginsState): void {
         failed(failure);
       },
     );
+    const newest = claimList();
     api.installed().then(
-      (result) => live() && setInstalled(result),
+      (result) => live() && newest() && setInstalled(result),
       (failure: unknown) => {
-        if (live()) setInstalled({ plugins: [], problems: [] });
+        if (live() && newest()) setInstalled({ plugins: [], problems: [] });
         failed(failure);
       },
     );
