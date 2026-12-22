@@ -1220,13 +1220,17 @@ impl Agent {
     }
 
     /// Announces a tool call that is about to run; returns when it started. `None` when the
-    /// harness call it runs for was withdrawn (cancelled while it waited): it must not run.
+    /// harness call it runs for was withdrawn (cancelled while it waited), or the session was
+    /// stopped since the call was judged or approved: it must not run.
     pub(super) fn tool_started(
         &self,
         call: &ToolCall,
         tool: &str,
         summary: String,
     ) -> Option<Instant> {
+        if self.shared.controls.is_stopped() {
+            return None;
+        }
         if let Some(gate) = lock(&self.dispatch_gate).as_ref()
             && !gate.start()
         {

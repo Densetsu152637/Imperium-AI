@@ -507,7 +507,8 @@ async fn archiving_an_idle_session_records_no_stop() {
 }
 
 /// A model for a root that hands its work to a subagent and ends its turn at once. The
-/// subagent's first answer is the tool call `first`, if any; every other call of it is held open.
+/// subagent's first answer makes the tool calls `first`, if any; every other call of it is held
+/// open.
 struct Handover {
     url: String,
     /// The subagent's model calls so far, and how many of the held ones were given up.
@@ -520,12 +521,22 @@ fn event_stream(delta: serde_json::Value) -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
-fn tool_call(name: &str, arguments: &serde_json::Value) -> String {
-    event_stream(serde_json::json!({"tool_calls": [{"index": 0, "id": name,
-        "function": {"name": name, "arguments": arguments.to_string()}}]}))
+type Calls = Vec<(&'static str, serde_json::Value)>;
+
+/// One answer that makes `calls`.
+fn tool_calls(calls: &[(&str, serde_json::Value)]) -> String {
+    let calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| {
+            serde_json::json!({"index": index, "id": format!("call-{index}"),
+                "function": {"name": name, "arguments": arguments.to_string()}})
+        })
+        .collect();
+    event_stream(serde_json::json!({ "tool_calls": calls }))
 }
 
-async fn serve_a_handover(first: Option<(&'static str, serde_json::Value)>) -> Handover {
+async fn serve_a_handover(first: Calls) -> Handover {
     let (asked, given_up) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
     let (calls, ends) = (Arc::clone(&asked), Arc::clone(&given_up));
     let url = serve(Router::new().route(
@@ -542,15 +553,14 @@ async fn serve_a_handover(first: Option<(&'static str, serde_json::Value)>) -> H
                 };
                 let answer = if text(messages.first()).starts_with("You are an Imperium subagent") {
                     let nth = calls.fetch_add(1, Ordering::SeqCst);
-                    match first.filter(|_| nth == 0) {
-                        Some((name, arguments)) => tool_call(name, &arguments),
-                        None => {
-                            let _held = CountDrop(ends);
-                            std::future::pending::<String>().await
-                        }
+                    if nth == 0 && !first.is_empty() {
+                        tool_calls(&first)
+                    } else {
+                        let _held = CountDrop(ends);
+                        std::future::pending::<String>().await
                     }
                 } else if text(messages.last()).contains("hand over") {
-                    tool_call("spawn_agent", &serde_json::json!({"brief": "sub work"}))
+                    tool_calls(&[("spawn_agent", serde_json::json!({"brief": "sub work"}))])
                 } else {
                     event_stream(serde_json::json!({"content": "done"}))
                 };
@@ -615,7 +625,7 @@ async fn no_call_after(state: &DaemonState, id: &str, model: &Handover, calls: u
 
 #[tokio::test]
 async fn archiving_gives_up_the_model_call_of_a_subagent_that_outlived_its_parents_turn() {
-    let model = serve_a_handover(None).await;
+    let model = serve_a_handover(Vec::new()).await;
     let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let state = daemon(home.path(), &live(&model.url));
     let session = handed_over(&state, project.path()).await;
@@ -638,7 +648,7 @@ async fn archiving_gives_up_the_model_call_of_a_subagent_that_outlived_its_paren
 
 #[tokio::test]
 async fn stopping_gives_up_the_model_call_of_a_subagent_that_outlived_its_parents_turn() {
-    let model = serve_a_handover(None).await;
+    let model = serve_a_handover(Vec::new()).await;
     let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let state = daemon(home.path(), &live(&model.url));
     let session = handed_over(&state, project.path()).await;
@@ -665,7 +675,7 @@ async fn stopping_gives_up_the_model_call_of_a_subagent_that_outlived_its_parent
 #[tokio::test]
 async fn archiving_takes_back_the_request_of_a_subagent_that_outlived_its_parents_turn() {
     let write = serde_json::json!({"path": "b.txt", "content": "x"});
-    let model = serve_a_handover(Some(("write_file", write))).await;
+    let model = serve_a_handover(vec![("write_file", write)]).await;
     let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let state = daemon(home.path(), &live(&model.url));
     let session = handed_over(&state, project.path()).await;
@@ -685,26 +695,95 @@ async fn archiving_takes_back_the_request_of_a_subagent_that_outlived_its_parent
     assert!(!project.path().join("b.txt").exists());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn archiving_ends_the_command_of_a_subagent_that_outlived_its_parents_turn() {
+/// A subagent whose one answer runs a long command, then writes `b.txt`, then starts another
+/// command. The write would follow the first command at once.
+async fn serve_a_command_then_more() -> Handover {
     let command = if cfg!(windows) {
         "ping -n 60 127.0.0.1"
     } else {
         "sleep 60"
     };
-    let run = serde_json::json!({ "command": command });
-    let model = serve_a_handover(Some(("run_command", run))).await;
-    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    serve_a_handover(vec![
+        ("run_command", serde_json::json!({ "command": command })),
+        (
+            "write_file",
+            serde_json::json!({"path": "b.txt", "content": "x"}),
+        ),
+        (
+            "run_command",
+            serde_json::json!({"command": "echo x > c.txt", "background": true}),
+        ),
+    ])
+    .await
+}
+
+/// The session of [`handed_over`] in full mode, once its subagent's command runs.
+async fn running_a_command(
+    model: &Handover,
+    home: &std::path::Path,
+    project: &std::path::Path,
+) -> (Arc<DaemonState>, Arc<Session>) {
     let extra = live(&model.url).replace("\"ask\"", "\"full\"");
-    let state = daemon(home.path(), &extra);
-    let session = handed_over(&state, project.path()).await;
-    let id = session.id().to_string();
+    let state = daemon(home, &extra);
+    let session = handed_over(&state, project).await;
     eventually("the subagent's command", || {
         seen(&session, "t1", |event| {
             matches!(event, SessionEvent::ToolStarted { .. })
         })
     })
     .await;
+    (state, session)
+}
+
+/// Follows the subagent's events until its first call ended, then runs a turn of another session
+/// to its end, which gives a call that wrongly follows its chance; none did.
+async fn nothing_follows_the_first_call(
+    state: &Arc<DaemonState>,
+    mut events: tokio::sync::broadcast::Receiver<imperium_protocol::session::AgentEvent>,
+    project: &std::path::Path,
+) {
+    let mut after = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = events.recv().await.expect("the first call ends");
+            if event.agent_id == "t1" && matches!(event.event, SessionEvent::ToolFinished { .. }) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the command is ended");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (other, _) = state
+        .create_session(&elsewhere.path().display().to_string(), Some("live:m"))
+        .unwrap();
+    other.send("hello".into()).unwrap();
+    eventually("another session's turn", || {
+        seen(&other, "root", |event| {
+            matches!(event, SessionEvent::TurnCompleted { .. })
+        })
+    })
+    .await;
+    while let Ok(event) = events.try_recv() {
+        after.push(event);
+    }
+    assert!(
+        !after.iter().any(|event| matches!(
+            event.event,
+            SessionEvent::ToolStarted { .. } | SessionEvent::ToolFinished { .. }
+        )),
+        "{after:?}"
+    );
+    assert!(!project.join("b.txt").exists());
+    assert!(!project.join("c.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archiving_ends_a_subagents_command_and_the_calls_after_it_never_run() {
+    let model = serve_a_command_then_more().await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (state, session) = running_a_command(&model, home.path(), project.path()).await;
+    let (id, events) = (session.id().to_string(), session.subscribe());
     drop(session);
 
     state.archive(&id).unwrap();
@@ -712,22 +791,28 @@ async fn archiving_ends_the_command_of_a_subagent_that_outlived_its_parents_turn
         event,
         SessionEvent::WorkStopped {}
     )));
-    eventually("the command ended", || {
-        state
-            .archived_history(&id)
-            .expect("archived")
-            .iter()
-            .any(|event| {
-                event.agent_id == "t1" && matches!(event.event, SessionEvent::ToolFinished { .. })
-            })
-    })
-    .await;
+    nothing_follows_the_first_call(&state, events, project.path()).await;
     no_call_after(&state, &id, &model, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_ends_a_subagents_command_and_the_calls_after_it_never_run() {
+    let model = serve_a_command_then_more().await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (state, session) = running_a_command(&model, home.path(), project.path()).await;
+    let (id, events) = (session.id().to_string(), session.subscribe());
+    drop(session);
+
+    // Whether every file could go at once is not what this is about.
+    let _ = state.delete_session(&id, false);
+    assert!(state.session(&id).is_none());
+    nothing_follows_the_first_call(&state, events, project.path()).await;
+    assert_eq!(model.asked.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn deleting_gives_up_the_model_call_of_a_subagent_that_outlived_its_parents_turn() {
-    let model = serve_a_handover(None).await;
+    let model = serve_a_handover(Vec::new()).await;
     let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let state = daemon(home.path(), &live(&model.url));
     let session = handed_over(&state, project.path()).await;

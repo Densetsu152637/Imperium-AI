@@ -568,6 +568,8 @@ mod tests {
             tool: "write_file".into(),
             summary: String::new(),
             suggested_rule: None,
+            options: Vec::new(),
+            suggested_rules: Vec::new(),
             user_only: None,
         };
         assert_eq!(by("t2", asked), SessionStatus::NeedsAttention);

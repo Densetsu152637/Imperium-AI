@@ -39,6 +39,9 @@ impl Agent {
             if index >= ahead_until && !self.turn_declined() {
                 ahead_until = index + self.prefetch_reads(&calls[index..]).await;
             }
+            // Stopped between two calls of the answer: the rest wait for the resume, and are
+            // judged only then.
+            self.wait_while_stopped().await;
             self.run_one_call(&mut run.guard, call, close, window, &mut touched)
                 .await;
         }
