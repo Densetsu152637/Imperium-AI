@@ -1,0 +1,16 @@
+{
+  "name": "imperium-doctrine",
+  "owner": {
+    "name": "Nicholas Bisset"
+  },
+  "metadata": {
+    "description": "Imperium Doctrine plugin marketplace"
+  },
+  "plugins": [
+    {
+      "name": "doctrine",
+      "source": "./",
+      "description": "Agent workflow doctrine with enforcement hooks, structured results and root-only personality injection."
+    }
+  ]
+}

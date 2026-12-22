@@ -1,0 +1,136 @@
+{
+  "args": {
+    "repo": "/example/checkout",
+    "range": "origin/main...HEAD",
+    "brief": "Remove a stale lock before a merge, and cover the crash path with a test."
+  },
+  "agents": {
+    "find:all": {
+      "findings": [
+        {
+          "id": "D1-1",
+          "severity": "high",
+          "title": "Stale lock is not removed after a crash",
+          "location": "example/lock.mjs:40",
+          "evidence": "The release call sits after the throw, so a crash skips it.",
+          "fix": "Release the lock in a finally block."
+        },
+        {
+          "id": "D1-2",
+          "severity": "low",
+          "title": "Lock message is unclear",
+          "location": "example/lock.mjs:55",
+          "evidence": "The message names no path.",
+          "fix": "Include the lock path in the message."
+        }
+      ]
+    },
+    "verify": {
+      "verdicts": [
+        { "id": "D1-1", "real": true, "severity": "high", "reason": "The release is skipped on throw." },
+        { "id": "D1-2", "real": false, "severity": "low", "reason": "The message does include the path." }
+      ]
+    },
+    "scope": {
+      "files": 4,
+      "summary": "Adds a lock helper and a test for the release path.",
+      "securityBoundary": true,
+      "dimensions": [
+        { "name": "correctness", "focus": "whether the release runs on every path" },
+        { "name": "tests", "focus": "whether the tests cover the crash path" }
+      ]
+    },
+    "find:correctness": {
+      "findings": [
+        {
+          "id": "C-1",
+          "severity": "high",
+          "title": "Stale lock is not removed on crash",
+          "location": "example/lock.mjs:40",
+          "evidence": "The release call sits after the throw.",
+          "fix": "Release the lock in a finally block."
+        }
+      ]
+    },
+    "find:tests": {
+      "findings": [
+        {
+          "id": "T-1",
+          "severity": "low",
+          "title": "Test does not cover the crash path",
+          "location": "tests/lock.test.mjs:9",
+          "evidence": "The only test succeeds, so the throw is never exercised.",
+          "fix": "Add a test that throws inside the locked section."
+        },
+        {
+          "id": "T-2",
+          "severity": "high",
+          "title": "stale lock is not removed on crash",
+          "location": "example/lock.mjs:40",
+          "evidence": "The same defect reported again by the tests dimension.",
+          "fix": "Release the lock in a finally block."
+        }
+      ]
+    },
+    "find:security": {
+      "findings": [
+        {
+          "id": "S-1",
+          "severity": "medium",
+          "title": "Lock path follows a symlink",
+          "location": "example/lock.mjs:12",
+          "evidence": "The path is opened without a symlink check.",
+          "fix": "Reject a symlinked lock path."
+        }
+      ]
+    },
+    "verify-correctness": {
+      "verdicts": [
+        { "id": "C-1", "real": true, "severity": "high", "reason": "The release is skipped on throw." },
+        { "id": "T-1", "real": true, "severity": "low", "reason": "No test throws inside the lock." },
+        { "id": "S-1", "real": false, "severity": "medium", "reason": "Nothing here reaches the symlink path." }
+      ]
+    },
+    "verify-security": {
+      "verdicts": [
+        { "id": "C-1", "real": true, "severity": "high", "reason": "A crash leaves the lock held." },
+        { "id": "T-1", "real": false, "severity": "low", "reason": "The gap is a test-coverage note, not a security issue." },
+        { "id": "S-1", "real": true, "severity": "medium", "reason": "The path is followed without a check." }
+      ]
+    },
+    "verify-does": {
+      "verdicts": [
+        { "id": "C-1", "real": true, "severity": "high", "reason": "The throw path is reachable from the caller." },
+        { "id": "T-1", "real": true, "severity": "low", "reason": "The test file has no throwing case." },
+        { "id": "S-1", "real": false, "severity": "medium", "reason": "The symlink case is not reached from the diff." }
+      ]
+    },
+    "arbiter": {
+      "verdicts": [
+        { "id": "T-1", "real": true, "severity": "low", "reason": "The missing crash test is a real gap in this diff." },
+        { "id": "S-1", "real": false, "severity": "medium", "reason": "The symlink path is outside the diff." }
+      ]
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "critic-failed": {
+      "tier": 1,
+      "agents": { "find:all": null },
+      "expect": { "labels": ["find:all"], "return": { "range": "origin/main...HEAD", "verdict": "incomplete", "findings": [] } }
+    },
+    "verifier-failed": {
+      "tier": 1,
+      "agents": { "verify": null },
+      "expect": {
+        "labels": ["find:all", "verify"],
+        "return": { "range": "origin/main...HEAD", "verdict": "incomplete", "coverage": { "files": null, "failedDimensions": [], "unverifiedBatches": 1 } }
+      }
+    },
+    "scope-failed": {
+      "tier": 2,
+      "agents": { "scope": null },
+      "expect": { "labels": ["scope"], "return": { "range": "origin/main...HEAD", "verdict": "incomplete", "findings": [], "error": "scope agent failed; the gate did not run" } }
+    }
+  }
+}

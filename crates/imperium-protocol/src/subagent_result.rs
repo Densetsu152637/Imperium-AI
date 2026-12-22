@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+mod reference;
+pub use reference::{MAX_REPORT_BYTES, ReportReference};
+
 /// The schema's identifier: the value of a result's `schema` field.
 pub const SCHEMA_ID: &str = "doctrine-result/1";
 
@@ -106,7 +109,7 @@ pub enum Extracted {
 
 /// Reads the structured result from the end of a subagent's final message.
 pub fn extract(message: &str) -> Extracted {
-    let Some(body) = trailing_json_block(message) else {
+    let Some((_, body)) = trailing_json_block(message) else {
         return Extracted::Absent;
     };
     if body.len() > MAX_BLOCK_BYTES {
@@ -127,7 +130,7 @@ pub fn extract(message: &str) -> Extracted {
 /// The text of the fenced `json` block that ends `message`, if one does: from the last line that
 /// is exactly ```` ```json ```` to the final line, which must be a closing fence. Backticks inside
 /// a string are fine, since a fence is a whole line and a JSON string cannot span lines.
-fn trailing_json_block(message: &str) -> Option<&str> {
+fn trailing_json_block(message: &str) -> Option<(&str, &str)> {
     let trimmed = message.trim_end();
     let mut lines: Vec<(usize, &str)> = Vec::new();
     let mut at = 0;
@@ -150,7 +153,10 @@ fn trailing_json_block(message: &str) -> Option<&str> {
         return None;
     }
     let start = lines[open].0 + lines[open].1.len() + 1;
-    Some(trimmed.get(start..close_at).unwrap_or_default())
+    Some((
+        &trimmed[..lines[open].0],
+        trimmed.get(start..close_at).unwrap_or_default(),
+    ))
 }
 
 /// Checks `value` against `doctrine-result/1` and reads it.

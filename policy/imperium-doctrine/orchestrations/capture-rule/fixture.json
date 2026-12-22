@@ -1,0 +1,63 @@
+{
+  "args": { "rule": "Use absolute paths in examples.", "repo": "/repo", "memoryIndex": "/memory/MEMORY.md" },
+  "agents": {
+    "locate": {
+      "targets": [
+        {
+          "path": "guides/style.md",
+          "section": "Examples",
+          "kind": "policy",
+          "reason": "Owns example formatting."
+        }
+      ],
+      "existing": [],
+      "contradictions": [],
+      "fresh": true,
+      "duplicateAt": "",
+      "memoryDuplicate": "",
+      "currentVersion": "1.2.0",
+      "openClaims": ["1.2.1"]
+    },
+    "audit": { "head": "abc1234", "removed": [], "claims": ["1.2.1"] }
+  },
+  "workflows": { "doctrine:implement-node": { "status": "converged", "commit": "abc1234" } },
+  "failures": {
+    "unresolved-contradiction": {
+      "tier": 2,
+      "agents": {
+        "locate": {
+          "targets": [
+            {
+              "path": "guides/style.md",
+              "section": "Examples",
+              "kind": "policy",
+              "reason": "Owns example formatting."
+            }
+          ],
+          "existing": [],
+          "contradictions": [
+            {
+              "locator": "guides/style.md#Examples",
+              "text": "Use relative paths.",
+              "why": "Conflicts with absolute paths."
+            }
+          ],
+          "fresh": true,
+          "duplicateAt": "",
+          "memoryDuplicate": "",
+          "currentVersion": "1.2.0",
+          "openClaims": ["1.2.1"]
+        }
+      },
+      "expect": { "labels": ["locate"], "return": { "status": "needs-replaces", "commit": null, "verified": false } }
+    },
+    "version-race": {
+      "tier": 2,
+      "agents": { "audit": { "head": "abc1234", "removed": [], "claims": ["1.2.2"] } },
+      "expect": {
+        "labels": ["locate", "workflow:doctrine:implement-node", "audit"],
+        "return": { "status": "renumber", "renumber": { "from": "1.2.2", "to": "1.2.3" } }
+      }
+    }
+  }
+}

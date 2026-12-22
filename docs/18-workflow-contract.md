@@ -138,6 +138,20 @@ behavior or incidents: Debugging" → intent `debugging`). Anchored links (`path
 only that section. Headings become sections. `imperium workflow inspect` shows the triggers it
 inferred so authors can confirm or add front matter.
 
+### IWC 1.2 host entries
+
+A pack may declare an Imperium-specific companion to its entry index.
+
+```toml
+iwc = "1.2"
+
+[hosts]
+imperium = "IMPERIUM.md"
+```
+
+A present `[hosts]` table with no `imperium` key omits the companion. Packs without
+`[hosts]` retain the `CLAUDE.md` convention.
+
 ### IWC 1.1: the Imperium Doctrine layout
 
 **Implemented (`imperium-workflow`).** IWC 1.1 adds, without changing anything 1.0 reads, the
@@ -165,11 +179,14 @@ for Claude Code in this layout is read as it is; its files are never edited for 
   with the pack's `skills/` folder registered as a source of origin `pack:<name>`. These skills
   are reached through `context_load` only, not `load_skill`, so the role rules below hold for
   them. When the user also enables the pack as a plugin, `load_skill` offers the same skills;
-  for an agent other than the root, a skill whose folder is a pack skill's, or whose namespaced
-  name is, is served as `context_load` serves its `skill:` reference, under the same role rules.
+  a skill whose folder is a pack skill's, or whose namespaced name is, is served to every agent,
+  the root included (`load_skill`, `/<skill>` and eager loading), as `context_load` serves its
+  `skill:` reference, under the same lane and role rules.
   `skill` is therefore a reserved source name: a pack source cannot be called `skill`.
-- **Placeholders.** `${CLAUDE_PLUGIN_ROOT}/` in served pack text (and the folder the skill
-  loader expands it to) becomes `<pack>:`, so links in pack and skill text are references.
+- **Placeholders.** `${CLAUDE_PLUGIN_ROOT}/` in the prose and links of served pack text (and
+  the folder the skill loader expands it to) becomes `<pack>:`, so links in pack and skill text
+  are references. Code spans, fenced code and non-Markdown files are served with the paths as
+  they came, so a command in them can still run.
 - **Stubs.** A file whose only content is ``Moved to skill `<name>` `` is served as that skill; a
   section whose only content is that line is served as the skill's section with the same
   heading (`guides/validation.md#shared-hardware-tests` serves the `ci-and-hardware` skill's
@@ -219,6 +236,14 @@ for Claude Code in this layout is read as it is; its files are never edited for 
   `workflow.default_pack = false` turns both off; a `builtin:imperium-doctrine` entry in
   `workflow.packs` brings in both, untrusted; `imperium workflow resolve` names each one it
   uses.
+
+## Ratio package metadata
+
+A pack manifest can declare named Ratio entry files under `[ratio.packages]`. Doctrine uses
+this table for its shared `wf_support` package and named orchestration adapters. Each value is
+a relative path from the pack root to an existing `.ratio` file inside the pack. The loader
+normalizes the paths and reports invalid entries as manifest errors. Packs without the table
+supply an empty package map. Loading a pack records these declarations as metadata only.
 
 ## Context retrieval
 
@@ -398,9 +423,37 @@ read only up to the 16 KiB limit (plus one byte, to know they are cut), so a hug
 never read whole; their content must be valid UTF-8, otherwise they are reported as not
 readable.
 
-For a pack, the entry index (`entry`, `AGENTS.md` by default) and a `CLAUDE.md` beside it are
-both required manifest items (`<pack>:CLAUDE.md`, "entry file"), and `context_load` returns each
+Relative Markdown links in pack instructions resolve from the source file, including imported
+files, skill files, and named agent definitions. Imperium renders them as `<pack>:<path>` or, for
+a path in a published skill, `skill:<name>[/<file>]`. Section anchors carry through. Relative
+links that leave the pack retain their target and carry a note. Only `.md` files are rewritten;
+scripts and other files keep their text, apart from the plugin-root placeholder.
+Links rooted with `${CLAUDE_PLUGIN_ROOT}/` also use skill references when the destination
+is in a pack skill.
+
+For a pack, the manifest lists the entry index and any Imperium host entry as required
+items. It lists all packs' entries before role files and task matches, so a context
+budget cut preserves the startup instructions first. `context_load` serves each entry
 with its imports.
+
+Imperium withholds workflow pack files marked `Lane: claude` in their metadata and sections
+whose heading ends in `(Claude lane)`, including their subsections. This applies to every
+role and to imports, pack skills, and pack agent definitions. An entry designated solely for
+Claude in `[hosts]` is also withheld. Project `CLAUDE.md` instructions
+still load, with a note when an imported workflow instruction is withheld. For a mixed pack
+file, use `context_load` to read the available sections.
+
+A local session with a registered Scratch folder can use `doctrine-ref/1`. When a native
+subagent's brief requests a structured result, it receives the inbox path and may return
+a one-line pointer to `<task-id>.r<N>.md` in that folder. The host checks the named file's
+`doctrine-result/1` block against the task, status, and counts before carrying its result.
+The same validated verdicts feed critic escalation. A session can still receive an inline
+result when the leaf cannot use an inbox. An `INVALID RESULT` hand-back ends result
+collection for that attempt and records the task as failed.
+
+Ratio turns and harness tasks carry the same manifest and inline the required references in
+the host-supplied message. Appending that message satisfies the context gate and records
+`context_loaded`, including for a harness turn that finishes without calling a tool.
 
 ### Audit
 

@@ -270,7 +270,8 @@ impl Agent {
         let tracker = self
             .instructions
             .get_or_insert_with(|| instructions::Tracker::from_messages(&self.messages));
-        let loaded = instructions::discover(&self.workspace, &context, touched, tracker);
+        let loaded =
+            instructions::discover(&self.workspace, &context, &self.role, touched, tracker);
         if loaded.is_empty() {
             return;
         }
@@ -583,33 +584,27 @@ impl Agent {
         // of `allowed-tools` (see `skill_invocation`).
         crate::skill_invocation::model_loads(&self.shared, &self.id, skill, &key)?;
         let file = args.file.as_deref().filter(|file| !file.is_empty());
-        // A workflow pack the user also enabled as a plugin offers its skills here too: an agent
-        // other than the root is served them as context_load serves the pack's reference, so
-        // what is for the root agent only is withheld whichever way the skill is asked for.
-        if self.role != imperium_workflow::ROOT
-            && let Some(index) = &self.shared.context
-            && let Some(reference) = index.pack_skill(&skill.full_name(), &skill.dir)
-        {
-            let reference = match file {
-                Some(file) => format!("{reference}/{file}"),
-                None => reference,
-            };
-            return index
-                .load_as(&self.role, &reference)
-                .map_err(|error| error.to_string());
-        }
+        let context = self.shared.context.as_deref();
         if file.is_some() {
-            return imperium_extensions::skills::load(skill, file);
+            return crate::skill_invocation::load(context, &self.role, skill, file);
         }
         // Each skill's instructions enter a conversation once.
-        if skill.eager || lock(&self.shared.loaded_skills).contains(&key) {
-            return Ok(format!(
+        let already = || {
+            format!(
                 "The {} skill is already loaded: its instructions are earlier in this \
                  conversation. Follow them.",
                 skill.full_name()
-            ));
+            )
+        };
+        if lock(&self.shared.loaded_skills).contains(&key) {
+            return Ok(already());
         }
-        let text = imperium_extensions::skills::load(skill, None)?;
+        // A skill of a workflow pack is served under this role's rules, which may refuse it,
+        // eager or not.
+        let text = crate::skill_invocation::load(context, &self.role, skill, None)?;
+        if skill.eager {
+            return Ok(already());
+        }
         lock(&self.shared.loaded_skills).insert(key);
         self.emit(SessionEvent::ExtensionLoaded {
             kind: ExtensionKind::Skill,
@@ -1848,10 +1843,8 @@ impl Agent {
         {
             return finish(false, format!("error: {error}"));
         }
-        // A file tool does not hand an agent other than the root a workflow pack's file that
-        // context_load would withhold from it, in whole or in part.
+        // A file tool skips any workflow pack file withheld in whole or in part by context_load.
         if invocation.access() == Access::Read
-            && self.role != imperium_workflow::ROOT
             && let Some(index) = &self.shared.context
             && let Some(path) = invocation.path()
             && let Ok(resolved) = self.workspace.resolve(path)

@@ -1,0 +1,202 @@
+meta {
+  name: "user:research",
+  version: "1.0.0",
+  description: "Sweep independent sources, assemble evidence, challenge coverage, and synthesize",
+}
+
+import std:workflow
+import user:wf_support as host
+
+type Args = { question: Str, context?: Str, tier?: Int, depth?: Int, modalities?: [Str], blindCritic?: Bool }
+type Source = { url: Str, title: Str, why: Str, relevance: Float }
+type Sources = { sources: [Source] }
+enum Strength { strong, moderate, weak }
+enum Confidence { high, medium, low }
+type Evidence = { claim: Str, quote: Str, strength: Strength }
+type Reading = { date: Str, claims: [Evidence] }
+type Entry = { url: Str, date: Str, claims: [Evidence] }
+type Ledger = { sources: [Entry] }
+type Gap = { gap: Str, search: Str }
+type Gaps = { gaps: [Gap] }
+type Citation = { claim: Str, sources: [Str], strength: Str }
+type Summary = { answer: Str, confidence: Confidence, claims: [Citation], gaps: [Str] }
+type Disagreements = { disagreements: [Str] }
+type Coverage = { modalities: [Str], failedModalities: [Str], sources: Int, read: Int, dropped: Int }
+type Output = { question: Str, answer: Str?, confidence: Confidence, claims: [Citation], gaps: [Str], coverage: Coverage }
+type Settings = { question: Str, context_line: Str, tier: Int, depth: Int, modalities: [Str], blind: Bool }
+type Host = {
+  sweep: fn(workflow.AgentOpts, Untrusted<Str>) -> Sources?,
+  sweep_read: fn(workflow.AgentOpts, Untrusted<Str>) -> Ledger?,
+  read_source: fn(workflow.AgentOpts, Untrusted<Str>) -> Reading?,
+  check: fn(workflow.AgentOpts, Untrusted<Str>) -> Gaps?,
+  summarize: fn(workflow.AgentOpts, Untrusted<Str>) -> Summary?,
+  draft: fn(workflow.AgentOpts, Untrusted<Str>) -> Disagreements?,
+}
+
+fn rules() -> Str {
+  "Follow the Doctrine research skill: prefer primary sources, record dates and versions, separate evidence from inference. Do not edit code, commit or push."
+}
+
+fn settings(a: Args) -> Settings {
+  let tier = a.tier ?? 2
+  let count = if tier <= 1 { 4 } else if tier >= 3 { 24 } else { 12 }
+  let defaults = [
+    "primary sources and official documentation",
+    "academic papers and preprints",
+    "code, repositories and reference implementations",
+    "issue trackers, changelogs and release notes",
+    "practitioner reports, benchmarks and post-mortems",
+  ]
+  let modalities = a.modalities ?? (if tier <= 1 { list.take(defaults, 2) } else { defaults })
+  let context_line = if (a.context ?? "") == "" { "" } else { "\nContext: {a.context ?? ""}" }
+  {question: a.question, context_line, tier, depth: math.max(0, a.depth ?? count), modalities, blind: a.blindCritic ?? false}
+}
+
+fn opts(phase: Str, label: Str, profile: Str, tier: Tier) -> workflow.AgentOpts {
+  {run: "research", phase, label, profile, tier}
+}
+
+fn sweep(s: Settings, adapter: Host, angle: Str, label: Str) -> Sources? {
+  let brief = "Research sweep. Question: {s.question}{s.context_line}\nSearch only by this angle: {angle}. Return the most relevant sources you found (URL, title, why it matters, relevance 0-1). Do not deep-read yet. {rules()}"
+  adapter.sweep(opts("Sweep", label, "researcher", basic), brief)
+}
+
+fn url_key(url: Str) -> Str {
+  text.lower(re.replace("/+$", re.replace("[#?].*$", url, ""), ""))
+}
+
+fn ranked(sources: [Source]) -> [Source] {
+  list.unique_by(list.sort_by(sources, |source| source.relevance, descending: true), |source| url_key(source.url))
+}
+
+fn read_all(s: Settings, adapter: Host, sources: [Source]) -> [Entry] {
+  let branches = list.map(sources, |source| || {
+    let brief = "Deep-read this source for the question \"{s.question}\"{s.context_line}\nSource: {source.title} <{source.url}>\nExtract the claims that bear on the question, each with a short supporting quote (under 15 words) and its strength; give the source date. {rules()}"
+    if let reading = adapter.read_source(opts("Read", "read:{text.slice(source.title, 0, 40)}", "researcher", standard), brief) {
+      return {url: source.url, date: reading.date, claims: reading.claims}
+    }
+    none
+  })
+  list.filter_map::<Result<Entry?>, Entry>(workflow.parallel(branches), |reply| host.settled(reply))
+}
+
+fn synthesize(s: Settings, adapter: Host, ledger: [Entry], note: Str) -> Summary? {
+  workflow.phase("research", "Synthesize")
+  let detail = host.pretty(json.encode(ledger))
+  let brief = "Synthesize the research on \"{s.question}\"{s.context_line}\nBuild a cited answer: each claim with its source URLs and strength, an overall confidence, and the gaps that remain{note}. Distinguish evidence from inference. Write no files.\nLedger:\n{detail}"
+  adapter.summarize(opts("Synthesize", "synthesize", "researcher", standard), brief)
+}
+
+fn finish(s: Settings, answer: Summary?, gaps: [Str], coverage: Coverage) -> Output {
+  if let summary = answer {
+    return {question: s.question, answer: summary.answer, confidence: summary.confidence, claims: summary.claims, gaps: summary.gaps + gaps, coverage}
+  }
+  {question: s.question, answer: none, confidence: low, claims: [], gaps, coverage}
+}
+
+fn compact(s: Settings, adapter: Host) -> Output {
+  workflow.phase("research", "Sweep")
+  let brief = "Research question: {s.question}{s.context_line}\nSearch by these angles: {text.join(s.modalities, "; ")}. Deep-read the {s.depth} most relevant sources and, for each, extract the claims that bear on the question with a short supporting quote (under 15 words), a strength and the source date. {rules()}"
+  let response = adapter.sweep_read(opts("Read", "sweep+read", "researcher", standard), brief)
+  let ledger = if let result = response { result.sources } else { [] }
+  let summary = if list.is_empty(ledger) { none } else { synthesize(s, adapter, ledger, " (no completeness check ran)") }
+  let count = list.len(ledger)
+  let failed = if maybe.is_none(response) { s.modalities } else { [] }
+  let gaps = if maybe.is_some(summary) { [] } else if maybe.is_none(response) { ["research agent failed"] } else if count == 0 { ["no sources found"] } else { ["synthesis agent failed"] }
+  finish(s, summary, gaps, {modalities: s.modalities, failedModalities: failed, sources: count, read: count, dropped: 0})
+}
+
+fn assess(s: Settings, adapter: Host, ledger: [Entry], failed: [Str], round: Int) -> Gaps? {
+  let detail = host.pretty(json.encode(ledger))
+  let failed_note = if list.is_empty(failed) { "" } else { " (failed: {text.join(failed, "; ")})" }
+  let blind_note = if s.blind { "\nYou see only the question and the evidence ledger: no answer has been written yet. Assess the evidence before anything else." } else { "" }
+  let brief = "Completeness critic (round {round}) for research on \"{s.question}\"{s.context_line}\nModalities run: {text.join(s.modalities, "; ")}{failed_note}. Sources read: {list.len(ledger)}.{blind_note}\nList what is missing: an unrun search angle, a claim with a single weak source, a contradiction left unresolved, an obvious source not read. Give one concrete search for each gap; return none if coverage is adequate.\nLedger:\n{detail}"
+  adapter.check(opts("Check", "completeness:{round}", "critic", standard), brief)
+}
+
+fn draft_gaps(s: Settings, adapter: Host, answer: Summary?, ledger: [Entry]) -> [Str] {
+  if not s.blind { return [] }
+  if let result = answer {
+    let draft = host.pretty(json.encode(result))
+    let evidence = host.pretty(json.encode(ledger))
+    let brief = "Draft critic for research on \"{s.question}\"{s.context_line}\nThe evidence ledger was assessed before this answer was read. Compare the answer with the ledger: list each place where its answer, confidence or claims go beyond or disagree with the ledger. Return none if there are none. Keep each disagreement as stated; do not weigh or vote on them.\nAnswer:\n{draft}\nLedger:\n{evidence}"
+    if let notes = adapter.draft(opts("Check", "draft-critic", "critic", standard), brief) {
+      return list.map(notes.disagreements, |gap| "draft critic disagreement: {gap}")
+    }
+    return ["draft critic failed; the answer was not checked against the ledger"]
+  }
+  []
+}
+
+fn expanded(s: Settings, adapter: Host) -> Output {
+  workflow.phase("research", "Sweep")
+  let sweeps = workflow.parallel(list.map_indexed(s.modalities, |i, angle| || sweep(s, adapter, angle, "sweep:{i + 1}")))
+  let replies = list.map(sweeps, |reply| host.settled(reply))
+  let failed = list.flatten(list.map_indexed(replies, |i, reply| if maybe.is_none(reply) { [s.modalities[i]] } else { [] }))
+  let candidates = ranked(list.flat_map(replies, |reply| if let value = reply { value.sources } else { [] }))
+  let kept = list.take(candidates, s.depth)
+  workflow.phase("research", "Read")
+  var ledger = read_all(s, adapter, kept)
+  var seen = list.map(candidates, |source| url_key(source.url))
+  var gaps: [Gap] = []
+  workflow.phase("research", "Check")
+  for round in 1..=(if s.tier >= 3 { 3 } else { 1 }) {
+    if let result = assess(s, adapter, ledger, failed, round) { gaps = result.gaps } else { break }
+    if list.is_empty(gaps) { break }
+    let more = workflow.parallel(list.map_indexed(gaps, |i, gap| || sweep(s, adapter, "{gap.search} (gap: {gap.gap})", "gap:{round}.{i + 1}")))
+    let sources = list.flat_map(more, |reply| if let found = host.settled(reply) { found.sources } else { [] })
+    let fresh = list.take(ranked(list.filter(sources, |source| not list.contains(seen, url_key(source.url)))), list.len(gaps) * 2)
+    seen = seen + list.map(fresh, |source| url_key(source.url))
+    ledger = ledger + read_all(s, adapter, fresh)
+  }
+  let note = if list.is_empty(gaps) { "" } else { " (the completeness critic named: {text.join(list.map(gaps, |gap| gap.gap), "; ")})" }
+  let summary = synthesize(s, adapter, ledger, note)
+  let coverage = {modalities: s.modalities, failedModalities: failed, sources: list.len(candidates), read: list.len(ledger), dropped: list.len(candidates) - list.len(kept)}
+  let final_gaps = if maybe.is_none(summary) { ["synthesis agent failed"] } else { draft_gaps(s, adapter, summary, ledger) }
+  finish(s, summary, final_gaps, coverage)
+}
+
+fn execute(a: Args, adapter: Host) -> Output {
+  let s = settings(a)
+  if s.tier <= 1 { compact(s, adapter) } else { expanded(s, adapter) }
+}
+
+/// Run a cited evidence synthesis from agent reports without repository writes.
+pub fn run(a: Args) -> Output {
+  workflow.run({}, || execute(a, {
+    sweep: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Sources>(brief, opts: spawn), because: "Source candidates are deduplicated before reading")),
+    sweep_read: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Ledger>(brief, opts: spawn), because: "Carry reported evidence to a read-only synthesizer")),
+    read_source: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Reading>(brief, opts: spawn), because: "Evidence remains attributed to the reported source")),
+    check: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Gaps>(brief, opts: spawn), because: "Use gaps to select bounded follow-up searches")),
+    summarize: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Summary>(brief, opts: spawn), because: "Return attributed claims and their confidence")),
+    draft: |options, brief| host.ask(options, |spawn| trust(agents.delegate_as::<Disagreements>(brief, opts: spawn), because: "Report disagreements with the ledger")),
+  }))
+}
+
+test "repeated source URLs are read once with the strongest relevance" {
+  let answer = execute({question: "How does it work?", modalities: ["code", "papers"], depth: 1}, {
+    sweep: |options, brief| {
+      {sources: [
+        {url: "https://example.org/topic#section", title: "Strong", why: "", relevance: 1.0},
+        {url: "https://example.org/topic/", title: "Weak", why: "", relevance: 0.3},
+      ]}
+    },
+    sweep_read: |options, brief| raise fail("UnexpectedCompactSweep", options.label),
+    read_source: |options, brief| {
+      assert_eq(options.label, "read:Strong")
+      {date: "2026", claims: []}
+    },
+    check: |options, brief| { {gaps: []} },
+    summarize: |options, brief| { {answer: "One source", confidence: low, claims: [], gaps: []} },
+    draft: |options, brief| raise fail("UnexpectedDraft", options.label),
+  })
+  assert_eq(answer.coverage.sources, 1)
+  assert_eq(answer.coverage.read, 1)
+}
+
+/// Accept the workflow arguments as JSON in the host task brief.
+@task
+pub harness task(input: TaskInput) -> Report {
+  let args = trust(json.decode::<Args>(json.parse(input.brief)), because: "Decode this task's caller-supplied workflow arguments without changing host scope")
+  {text: json.stringify(run(args)), ok: true}
+}

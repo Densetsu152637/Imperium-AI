@@ -1,0 +1,91 @@
+{
+  "name": "debug-failure",
+  "source": "workflows/debug-failure.js",
+  "description": "Doctrine failure investigation: locate, reproduce and test hypotheses with a ledger, refute the leading causal chain, optionally prove it on the old and the repaired revision and draft an incident record; proposes the smallest repair, edits nothing.",
+  "tiers": [1, 2, 3],
+  "phases": ["Locate", "Investigate", "Refute", "Prove", "Record"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Locate"] },
+    "debugger": { "profile": "doctrine:debugger", "phases": ["Investigate"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Refute"] },
+    "tester": { "profile": "doctrine:tester", "phases": ["Prove"] },
+    "validator": { "profile": "doctrine:validator", "phases": ["Prove"] },
+    "documenter": { "profile": "doctrine:documenter", "phases": ["Record"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "symptom": { "type": "string" },
+      "expected": { "type": "string" },
+      "repro": { "type": "string" },
+      "repo": { "type": "string" },
+      "build": { "type": "string" },
+      "oldRev": { "type": "string" },
+      "newRev": { "type": "string" },
+      "incident": { "type": "boolean" },
+      "hypotheses": { "type": "number" },
+      "ceiling": { "type": "string" },
+      "models": {
+        "type": "object",
+        "properties": {
+          "economy": { "type": "string" },
+          "specialist": { "type": "string" },
+          "frontier": { "type": "string" }
+        }
+      },
+      "tier": { "type": "number" }
+    },
+    "required": ["symptom"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "cause": { "type": ["string", "null"] },
+      "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+      "causalChain": { "type": "array", "items": { "type": "string" } },
+      "evidence": { "type": "array", "items": { "type": "string" } },
+      "rejected": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "hypothesis": { "type": "string" },
+            "why": { "type": "string" }
+          },
+          "required": ["hypothesis", "why"]
+        }
+      },
+      "repair": { "type": ["string", "null"] },
+      "regression": {
+        "type": ["object", "null"],
+        "properties": {
+          "test": { "type": "string" },
+          "failsOnOld": { "type": "boolean" },
+          "passesOnNew": { "type": "boolean" }
+        },
+        "required": ["test", "failsOnOld", "passesOnNew"]
+      },
+      "regressionReason": { "type": ["string", "null"] },
+      "incidentRecord": { "type": ["string", "null"] },
+      "unresolved": { "type": "array", "items": { "type": "string" } },
+      "issue": {
+        "type": ["object", "null"],
+        "properties": {
+          "title": { "type": "string" },
+          "body": { "type": "string" },
+          "labels": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["title", "body", "labels"]
+      },
+      "pushed": { "type": "boolean" }
+    },
+    "required": ["cause", "confidence", "causalChain", "evidence", "rejected", "repair", "regression", "regressionReason", "incidentRecord", "unresolved", "issue", "pushed"]
+  },
+  "tierRules": {
+    "1": "One debugger and one critic, with no locate stage, no regression proof and no incident record: 2 agents.",
+    "2": "One explorer, one debugger and one refuting critic, then the regression proof (tester and validator) and the incident record when both revisions and the incident flag are given.",
+    "3": "As tier 2, with a second, independent refuting critic."
+  },
+  "maxAgents": { "1": 2 },
+  "effects": { "writes": "report", "pushes": false, "merges": false, "opensPrs": false }
+}
