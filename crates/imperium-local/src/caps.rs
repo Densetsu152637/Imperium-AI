@@ -267,7 +267,7 @@ impl Report {
 }
 
 enum Kind {
-    Plain(Command),
+    Plain(Box<Command>),
     Unit(Box<UnitCommand>),
 }
 
@@ -305,7 +305,7 @@ impl Setup {
         };
         let plan = source.map(|source| source.plan());
         let plain = |cap| Self {
-            kind: Kind::Plain(Command::new(program)),
+            kind: Kind::Plain(Box::new(Command::new(program))),
             cap,
             enforce: false,
             unenforced: false,
