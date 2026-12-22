@@ -2,16 +2,12 @@
 //! the agent's session on it without starting a new one.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use imperium_engine::{ResolvedModel, Session, SwitchError};
-use imperium_protocol::agents::EnvironmentAgent;
+use imperium_engine::{ResolvedModel, Session};
+use imperium_protocol::methods::SESSION_UPDATED;
 
 use super::{ProjectAgents, restart_environment_agents};
 use crate::DaemonState;
-
-/// How often a switch waiting for the running turn to end looks again.
-const BUSY_RETRY: Duration = Duration::from_millis(100);
 
 impl ProjectAgents {
     fn lock_cleared_models(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
@@ -90,43 +86,26 @@ pub(super) fn usable(daemon: &DaemonState, name: Option<&str>) -> Result<Resolve
     Ok(model)
 }
 
-/// Puts `session` on `model` from its next turn, keeping its conversation. A running turn keeps
-/// its model: the switch is made when it ends, unless the agent's model changed again meanwhile.
-pub(super) fn switch_from_next_turn(
-    daemon: &Arc<DaemonState>,
-    environment_id: &str,
-    agent: &EnvironmentAgent,
-    session: Arc<Session>,
-    model: ResolvedModel,
-) {
-    let daemon = Arc::downgrade(daemon);
-    let environment_id = environment_id.to_string();
-    let (agent_id, wanted) = (agent.id.clone(), agent.model.clone());
-    tokio::spawn(async move {
-        loop {
-            let still_wanted = daemon.upgrade().is_some_and(|daemon| {
-                daemon
-                    .environments()
-                    .get(&environment_id)
-                    .is_some_and(|env| {
-                        env.agents
-                            .iter()
-                            .any(|agent| agent.id == agent_id && agent.model == wanted)
-                    })
-            });
-            if !still_wanted {
-                return;
-            }
-            match session.set_model(model.clone()).await {
-                Err(SwitchError::Busy) => tokio::time::sleep(BUSY_RETRY).await,
-                Err(error) => {
-                    tracing::warn!(agent = %agent_id, model = %model.spec, %error, "could not switch the agent's model");
-                    return;
+/// Puts a running agent's session on `model` from its next turn, telling clients once the
+/// session has taken it.
+fn switch_from_next_turn(daemon: &Arc<DaemonState>, session: Arc<Session>, model: ResolvedModel) {
+    let spec = model.spec.clone();
+    match session.set_model_from_next_turn(model) {
+        Ok(applied) => {
+            let daemon = Arc::downgrade(daemon);
+            tokio::spawn(async move {
+                // Unanswered: a later change replaced this one, or the session ended.
+                if applied.await.is_ok()
+                    && let Some(daemon) = daemon.upgrade()
+                {
+                    daemon.announce(SESSION_UPDATED, daemon.summary(&session));
                 }
-                Ok(_) => return,
-            }
+            });
         }
-    });
+        Err(error) => {
+            tracing::warn!(session = %session.id(), model = %spec, %error, "could not switch the agent's model");
+        }
+    }
 }
 
 /// Applies an agent's changed model: a running agent keeps its session and uses it from its
@@ -149,9 +128,8 @@ pub(crate) fn apply_agent_model(
         && let Ok(model) = usable(daemon, agent.model.as_deref())
     {
         daemon.project_agents().note_model_cleared(agent_id, false);
-        if session.model().as_deref() != Some(model.spec.as_str()) {
-            switch_from_next_turn(daemon, environment_id, agent, session, model);
-        }
+        // Also when the session already runs it: it replaces a choice still waiting.
+        switch_from_next_turn(daemon, session, model);
         return Vec::new();
     }
     restart_environment_agents(daemon, environment_id, Some(agent_id))

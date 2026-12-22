@@ -1416,7 +1416,8 @@ async fn an_agent_runs_on_its_chosen_model_and_a_change_applies_from_the_next_tu
     say(&state, &session_id, "first").await;
     assert_eq!(model_asked(&log, "first").as_deref(), Some("other"));
 
-    // Changed while a turn runs: that turn keeps its model, the next one takes the new one.
+    // Changed while a turn runs: that turn keeps its model, the next one takes the new one,
+    // also when its message was already waiting.
     let session = state.session(&session_id).unwrap();
     let mut events = session.subscribe();
     session.send("slow job".into()).unwrap();
@@ -1427,6 +1428,7 @@ async fn an_agent_runs_on_its_chosen_model_and_a_change_applies_from_the_next_tu
     })
     .await
     .expect("the turn reaches the model");
+    session.send("queued behind".into()).unwrap();
     let update =
         |model: &str| json!({"environment_id": id, "agent_id": agent["id"], "model": model});
     let updated = call(
@@ -1439,14 +1441,20 @@ async fn an_agent_runs_on_its_chosen_model_and_a_change_applies_from_the_next_tu
     assert_eq!(session.model().as_deref(), Some("fake:other"));
     gate.send_replace(true);
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !matches!(
-            events.recv().await.unwrap().event,
-            SessionEvent::TurnCompleted { .. }
-        ) {}
+        let mut ended = 0;
+        while ended < 2 {
+            if matches!(
+                events.recv().await.unwrap().event,
+                SessionEvent::TurnCompleted { .. }
+            ) {
+                ended += 1;
+            }
+        }
     })
     .await
-    .expect("the held turn ends");
+    .expect("the held turn and the waiting one end");
     assert_eq!(model_asked(&log, "slow job").as_deref(), Some("other"));
+    assert_eq!(model_asked(&log, "queued behind").as_deref(), Some("third"));
     on_model(&state, &session_id, "fake:third").await;
     say(&state, &session_id, "second").await;
     assert_eq!(model_asked(&log, "second").as_deref(), Some("third"));

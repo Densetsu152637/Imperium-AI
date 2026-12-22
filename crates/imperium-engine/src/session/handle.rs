@@ -211,6 +211,27 @@ impl Session {
         answer.await.map_err(|_| SwitchError::Closed)?
     }
 
+    /// Switches the session to `model` at its next turn boundary, as [`Session::set_model`]
+    /// does, but without being refused while a turn runs: the running turn finishes on the old
+    /// model, and every later one, waiting messages included, uses `model`. A later call
+    /// replaces an earlier one still waiting. The receiver answers once the session has taken
+    /// the model, and closes unanswered when it was replaced or the session ended.
+    ///
+    /// # Errors
+    ///
+    /// Once the session has ended.
+    pub fn set_model_from_next_turn(
+        &self,
+        model: ResolvedModel,
+    ) -> Result<oneshot::Receiver<()>, SwitchError> {
+        let (applied, answer) = oneshot::channel();
+        self.controls.set_next_model((model, applied));
+        self.commands
+            .send(Command::ApplyNextModel)
+            .map_err(|_| SwitchError::Closed)?;
+        Ok(answer)
+    }
+
     /// Compacts the conversation now for the session's model: the last turns stay verbatim
     /// and older ones are summarised. Refused while a turn runs.
     pub async fn compact(&self) -> Result<ContextFit, SwitchError> {

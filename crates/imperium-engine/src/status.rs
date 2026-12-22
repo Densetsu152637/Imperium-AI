@@ -11,8 +11,9 @@ use imperium_protocol::methods::SessionHold;
 use imperium_protocol::session::{
     AgentEvent, PauseCause, ResumePolicy, SessionEvent, SessionStatus,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
+use crate::ResolvedModel;
 use crate::quiet::RunNow;
 use crate::session::lock;
 
@@ -81,7 +82,13 @@ pub(crate) struct Controls {
     /// Reports from the daemon for the root agent's next turn (see `Session::report`), already
     /// framed, in the order they came.
     reports: Mutex<Vec<String>>,
+    /// The model the root agent takes at its next turn boundary, with who waits for it to be
+    /// taken (see `Session::set_model_from_next_turn`). The latest choice replaces the others.
+    next_model: Mutex<Option<NextModel>>,
 }
+
+/// A model waiting for the turn boundary, and the answer sent once the session has taken it.
+pub(crate) type NextModel = (ResolvedModel, oneshot::Sender<()>);
 
 impl Controls {
     pub(crate) fn new(default_policy: ResumePolicy) -> Self {
@@ -94,7 +101,16 @@ impl Controls {
             stop: watch::Sender::new(false),
             turn_message: Mutex::new(None),
             reports: Mutex::new(Vec::new()),
+            next_model: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_next_model(&self, next: NextModel) {
+        *lock(&self.next_model) = Some(next);
+    }
+
+    pub(crate) fn take_next_model(&self) -> Option<NextModel> {
+        lock(&self.next_model).take()
     }
 
     pub(crate) fn push_report(&self, framed: String) {

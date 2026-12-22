@@ -46,7 +46,12 @@ test("the model select is a labelled listbox button, reachable by keyboard", () 
 test("the row shows the effective model", () => {
   const label = (model: string | undefined, session_id: string | null) => effectiveModelLabel(choices, { model, session_id });
   assert.equal(label("deep", null), "Deep thinker");
-  assert.equal(label("fake:fast", "s1"), "fast");
+  // A running session's model wins over the agent's choice (a switch in the session footer).
+  assert.equal(label("fake:fast", "s1"), "Deep thinker");
+  // An agent that could not start runs nothing: its choice, not its old session's model.
+  assert.equal(effectiveModelLabel(choices, { model: "fake:fast", session_id: "s1", start_error: "no key" }), "fast");
+  // No session model listed: the choice.
+  assert.equal(label("fake:fast", "s2"), "fast");
   // No choice of its own: what its session was switched to, else the default.
   assert.equal(label(undefined, "s1"), "Deep thinker");
   assert.equal(label(undefined, "s2"), "Default model (fast)");

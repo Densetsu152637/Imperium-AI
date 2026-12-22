@@ -58,6 +58,8 @@ impl Loop<'_> {
         // Messages that waited for the last turn run first, in order; while the user has the
         // session stopped they keep waiting, and new ones join them.
         let stopped = *stop.borrow_and_update();
+        // Before any turn starts: a steady queue must not put a changed model off.
+        self.apply_next_model(root);
         // It goes before every waiting message.
         if held && !stopped {
             return Next::Held;
@@ -79,7 +81,11 @@ impl Loop<'_> {
                 self.shared.inboxes.queue_for_root(message);
                 Next::Again
             }
-            Some(Command::Message(message)) => Next::Message(message),
+            Some(Command::Message(message)) => {
+                // It may have been chosen while this waited.
+                self.apply_next_model(root);
+                Next::Message(message)
+            }
             Some(command) => self.serve_idle(root, command).await,
             None => Next::End("closed"),
         }
@@ -104,11 +110,9 @@ impl Loop<'_> {
                 model: target,
                 reply,
             } => {
-                let fit = root.select_model(*target);
-                *lock(self.model) = Some(root.model().spec.clone());
-                *lock(&shared.root_model) = Some(root.model().clone());
-                let _ = reply.send(Ok(fit));
+                let _ = reply.send(Ok(self.select_model(root, *target)));
             }
+            Command::ApplyNextModel => self.apply_next_model(root),
             Command::Compact { reply } => return self.compact_now(root, reply).await,
             Command::Answer {
                 request_id,
@@ -123,6 +127,26 @@ impl Loop<'_> {
             Command::Message(message) => shared.inboxes.queue_for_root(message),
         }
         Next::Again
+    }
+
+    /// Switches the root agent to `target` from its next turn.
+    fn select_model(&self, root: &mut Agent, target: ResolvedModel) -> ContextFit {
+        let fit = root.select_model(target);
+        *lock(self.model) = Some(root.model().spec.clone());
+        *lock(&self.shared.root_model) = Some(root.model().clone());
+        fit
+    }
+
+    /// Takes the model waiting for the turn boundary, if one is.
+    fn apply_next_model(&self, root: &mut Agent) {
+        let Some((target, applied)) = self.shared.controls.take_next_model() else {
+            return;
+        };
+        if target.spec != root.model().spec {
+            self.select_model(root, target);
+        }
+        // Nobody may be waiting to hear of it.
+        let _ = applied.send(());
     }
 
     /// Compacts the conversation on request, answering the commands that arrive meanwhile (a

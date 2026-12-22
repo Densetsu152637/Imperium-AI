@@ -48,20 +48,20 @@ export function agentModelOptions(choices: AgentModels, value: string, marks?: M
   ];
 }
 
+type RowAgent = { model?: string; session_id: string | null; start_error?: string };
+
 /**
- * The model an agent runs on, for its row: its own choice, else the model its session was
- * switched to, else the default.
+ * The model an agent runs on, for its row: what a running agent's session is on (it may have
+ * been switched in the session footer), else the agent's own choice, else the default.
  */
-export function effectiveModelLabel(
-  choices: AgentModels,
-  agent: { model?: string; session_id: string | null },
-): string {
+export function effectiveModelLabel(choices: AgentModels, agent: RowAgent): string {
   const chosen = agentModelSpec(choices, agent.model);
-  if (chosen) return labelOf(choices, chosen);
-  const running = agent.session_id ? choices.sessionModels[agent.session_id] : undefined;
-  return running && running !== agentModelSpec(choices, choices.defaultModel)
-    ? labelOf(choices, running)
-    : defaultLabel(choices);
+  const running = agent.session_id && !agent.start_error ? choices.sessionModels[agent.session_id] : undefined;
+  // Without a choice of its own, running the default still reads as the default.
+  if (running && (chosen || running !== agentModelSpec(choices, choices.defaultModel))) {
+    return labelOf(choices, running);
+  }
+  return chosen ? labelOf(choices, chosen) : defaultLabel(choices);
 }
 
 /** The form's model field. */
@@ -84,6 +84,6 @@ export function AgentModelField({
 }
 
 /** The badge on an agent's row. */
-export function AgentModelBadge({ agent, choices }: { agent: { model?: string; session_id: string | null }; choices: AgentModels }) {
+export function AgentModelBadge({ agent, choices }: { agent: RowAgent; choices: AgentModels }) {
   return <Badge title="The model this agent runs on">{effectiveModelLabel(choices, agent)}</Badge>;
 }
