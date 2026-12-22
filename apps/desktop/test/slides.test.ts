@@ -70,6 +70,14 @@ test("a line moves with what is added or removed above it", () => {
   assert.equal(mapLine(before, "a\n\n---\n\nchanged\n", 5), 5);
 });
 
+test("a line edited around on both sides is found again by its text", () => {
+  const talk = ["# One", "", "First.", "", "---", "", "# Two", "", "Second.", "", "---", "", "# Three", "", "Third.", ""].join("\n");
+  const edited = `# Zero\n\n---\n\n${talk.replace("Second.", "Second, edited.")}`;
+  assert.equal(mapLine(talk, edited, 7), 11);
+  // Of several equal lines, the one nearest to where the change in length puts it.
+  assert.equal(mapLine("a\n## N\nb\n", "## N\nnew\n## N\nc\n", 2), 3);
+});
+
 test("the show's keys", () => {
   for (const key of ["ArrowRight", "ArrowDown", "PageDown", " ", "Enter"]) assert.equal(slideKey(key, "", 0, 3)?.index, 1, key);
   for (const key of ["ArrowLeft", "ArrowUp", "PageUp", "Backspace"]) assert.equal(slideKey(key, "", 2, 3)?.index, 1, key);

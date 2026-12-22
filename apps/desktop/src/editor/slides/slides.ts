@@ -59,7 +59,11 @@ export function slideAtLine(slides: readonly Slide[], line: number): number {
   return index;
 }
 
-/** Where line `line` of `before` is in `after`: lines added or removed above it move it. */
+/**
+ * Where line `line` of `before` is in `after`: lines added or removed above it move it. Inside the
+ * changed region (edits both above and below the line) the same text is looked for, nearest to where
+ * the change in length puts it.
+ */
 export function mapLine(before: string, after: string, line: number): number {
   const from = before.split("\n");
   const to = after.split("\n");
@@ -69,7 +73,13 @@ export function mapLine(before: string, after: string, line: number): number {
   if (line <= same) return line;
   let tail = 0;
   while (tail < shorter - same && from[from.length - 1 - tail] === to[to.length - 1 - tail]) tail++;
-  if (line > from.length - tail) return line + to.length - from.length;
+  const moved = line + to.length - from.length;
+  if (line > from.length - tail) return moved;
+  let found: number | undefined;
+  to.forEach((text, at) => {
+    if (text === from[line - 1] && (found === undefined || Math.abs(at + 1 - moved) < Math.abs(found - moved))) found = at + 1;
+  });
+  if (found !== undefined) return found;
   return Math.max(same + 1, Math.min(line, to.length - tail));
 }
 

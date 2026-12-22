@@ -26,7 +26,7 @@ const WIDTH = 1280;
 
 type Deck = { tree: Root; text: string; slides: Slide[]; index: number };
 
-const FOCUSABLE = 'button:not([disabled]), [href], input, [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** Tab and Shift+Tab move through the show's own controls only, wrapping at both ends. */
 function tabWithin(root: HTMLElement, back: boolean): void {

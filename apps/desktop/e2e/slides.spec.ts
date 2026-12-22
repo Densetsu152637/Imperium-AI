@@ -88,6 +88,22 @@ test("F5 presents, the keys move between slides and Esc returns to the source at
   await expect(files.locator(".files-viewer .files-target-line")).toHaveText("# Two");
 });
 
+test("Tab passes a task list's disabled checkboxes, both ways round", async ({ page, daemon }) => {
+  const { show } = await present(page, daemon, "tasks.md", "- [ ] open\n- [x] done\n");
+  await at(show, "Slide 1 of 1");
+  await expect(show.getByRole("checkbox")).toHaveCount(2);
+  const exit = show.getByRole("button", { name: "Exit presentation" });
+  for (const key of ["Tab", "Shift+Tab"]) {
+    await exit.focus();
+    await page.keyboard.press(key);
+    // Round the show and back to where it started: a stuck focus never returns.
+    for (let step = 0; step < 8 && !(await exit.evaluate((element) => element === document.activeElement)); step++) {
+      await page.keyboard.press(key);
+    }
+    await expect(exit).toBeFocused();
+  }
+});
+
 test("a hostile slide holds only what the preview allows", async ({ page, daemon }) => {
   const sentinel: string[] = [];
   page.on("request", (request) => request.url().includes("sentinel.invalid") && sentinel.push(request.url()));
