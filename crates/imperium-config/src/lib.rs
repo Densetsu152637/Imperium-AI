@@ -106,7 +106,7 @@ pub use settings::{
     RatioContainedBudget, RatioLimits, RatioSecrets, RatioSettings, RatioTrust, ResumeSettings,
     RoutingRule, RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope,
     SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings, VLLM_ENDPOINT,
-    VllmSettings, VoiceSettings, VoiceTranscription, WebSettings, WorkflowSettings,
+    VllmSettings, VoiceSettings, VoiceStrength, VoiceTranscription, WebSettings, WorkflowSettings,
     WorkspacesSettings, WorktreeCleanup, WorktreeLocation, WorktreeMode, WorktreeSettings,
     WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
