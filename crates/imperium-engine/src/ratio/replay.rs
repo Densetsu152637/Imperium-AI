@@ -117,7 +117,7 @@ impl Taped {
                 let text = tape.tape();
                 let (entries, redacted) = counted(&text);
                 let report = TapeReport {
-                    mode: *mode,
+                    mode,
                     entries,
                     redacted,
                     ..TapeReport::default()
