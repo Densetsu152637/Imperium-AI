@@ -398,7 +398,7 @@ impl DaemonState {
 
     /// Waits for the root agent's turn to end, returning its reply. Permission requests from
     /// any of the session's agents are queued as approval requests, since nobody may be
-    /// watching the session.
+    /// watching the session. Archiving the session ends the wait with an error.
     pub async fn wait_for_turn(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -406,7 +406,7 @@ impl DaemonState {
         timeout: std::time::Duration,
     ) -> Result<String, String> {
         let mut reply = String::new();
-        let outcome = tokio::time::timeout(timeout, async {
+        let turn = async {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -433,19 +433,36 @@ impl DaemonState {
                     _ => {}
                 }
             }
-        })
-        .await;
+        };
+        // Archiving stops the session, so its turn never ends; the handle held here would keep
+        // that turn waiting for a resume.
+        let ended = async {
+            tokio::select! {
+                biased;
+                ended = turn => ended,
+                () = self.until_archived(session.id()) => Err("the session was archived".to_string()),
+            }
+        };
+        let outcome = crate::autofix::review::in_time(session.id(), timeout, ended).await;
         match outcome {
-            Ok(Ok(())) => Ok(reply.trim().to_string()),
-            Ok(Err(message)) => Err(message),
-            Err(_) => Err(format!(
+            Some(Ok(())) => Ok(reply.trim().to_string()),
+            Some(Err(message)) => Err(message),
+            None => Err(format!(
                 "timed out after {} s (an approval may be waiting)",
                 timeout.as_secs()
             )),
         }
     }
 
-    /// Answers a session's permission request through the approval queue.
+    /// Waits until the session `id` is archived.
+    pub(crate) async fn until_archived(&self, id: &str) {
+        while !self.is_archived(id) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Answers a session's permission request through the approval queue. A request of a session
+    /// archived meanwhile is denied without asking.
     pub fn bridge_permission(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -453,12 +470,20 @@ impl DaemonState {
         tool: &str,
         summary: String,
     ) {
+        // Held while the card is queued: archiving lists the session here and then takes its
+        // cards back, so a card is either taken back there or not queued at all.
+        let archived = self.archived_map();
+        if archived.contains_key(session.id()) {
+            let _ = session.respond(request_id, PermissionDecision::Deny);
+            return;
+        }
         let answer = self.approvals.request_for_session(
             self,
             "tool",
             session.id(),
             format!("{tool} in session {}: {summary}", session.id()),
         );
+        drop(archived);
         let session = Arc::clone(session);
         tokio::spawn(async move {
             let decision = if answer.await.unwrap_or(false) {

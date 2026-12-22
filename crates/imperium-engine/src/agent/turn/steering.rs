@@ -155,6 +155,19 @@ impl Agent {
         self.ensure_resident().await;
     }
 
+    /// Waits while the user has the session stopped, at a place where the conversation cannot be
+    /// saved (between the calls of one answer), asleep to the local runtime.
+    pub(in crate::agent) async fn wait_while_stopped(&self) {
+        let mut stop = self.shared.controls.stop_signal();
+        if !*stop.borrow_and_update() {
+            return;
+        }
+        let _asleep = self
+            .local_models()
+            .map(|local| local.waiting(&self.model.model, &self.holder()));
+        let _ = stop.wait_for(|stopped| !*stopped).await;
+    }
+
     /// Ends a turn early for a pause: the conversation is saved as it stands (every tool call
     /// has its result), and the outcome says how far the turn got.
     pub(in crate::agent) fn pause_turn(

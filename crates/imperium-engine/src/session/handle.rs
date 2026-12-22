@@ -337,12 +337,20 @@ impl Session {
 
     /// Stops all of the session's work: the root and every subagent halt at their next safe
     /// point (a tool call in flight finishes; a model request in flight is cancelled and sent
-    /// again on resume), holding no local-model slot, and queued messages wait. The stop is
-    /// journalled, so it survives a restart. Stopping a stopped session changes nothing.
+    /// again on resume), holding no local-model slot, and queued messages wait. A turn a Ratio
+    /// harness runs, the root's or a subagent's, has no safe point to go on from: it is
+    /// cancelled, with every call it has open, and reports so. The stop is journalled, so it
+    /// survives a restart. Stopping a stopped session changes nothing.
     pub fn stop(&self) {
-        self.stop_processes();
+        // Set before the commands end: an agent whose command was ended starts nothing more.
         if !self.controls.is_stopped() {
             self.emitter.emit(ROOT_AGENT, SessionEvent::WorkStopped {});
+        }
+        self.stop_processes();
+        // After the stop is set: a harness turn that registers from here on sees it and cancels
+        // itself (`Agent::run_ratio_turn`), so none slips between the two.
+        if let Some(shared) = self.shared.0.get() {
+            crate::ratio::cancel_runs(&shared.ratio_cancels);
         }
     }
 
@@ -365,7 +373,8 @@ impl Session {
     }
 
     /// Like [`Session::stop_processes`], with the kills finished when it returns (before the
-    /// session's scratch folder is deleted).
+    /// session's scratch folder is deleted), and for good: this run of the session starts no
+    /// command after it.
     pub fn stop_processes_now(&self) {
         self.workspace.processes().stop_all_now();
     }
