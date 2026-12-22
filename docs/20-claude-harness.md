@@ -80,7 +80,7 @@ raw permission envelopes are never accepted over MCP.
 Pass that reference as `permission_envelope` together with the same explicit
 absolute `project_dir` to `start_session`. This opt-in path uses the native
 profile and does not accept model, caller key, environment, subfolder,
-read-only, worktree, or profile overrides. Normal permission rules, floors,
+read-only, worktree, session mode, or profile overrides. Normal permission rules, floors,
 and prompts still apply. A daemon that does not return a non-empty approval
 identifier is not used to dispatch the prompt; older daemons therefore cannot
 start this opt-in session. Keep the daemon running until use. Do not retry after an ambiguous response: the
