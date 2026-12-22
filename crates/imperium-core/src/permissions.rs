@@ -350,7 +350,8 @@ pub(crate) fn set(
 }
 
 /// `permissions.add_rule`: one rule into an environment (given, or the session's) or the global
-/// rules, replacing a rule for the same tool and pattern.
+/// rules, replacing a rule for the same tool and pattern. Refused for a session in no project: it
+/// has no rules of its own, and a global one would reach every project.
 pub(crate) fn add_rule(
     state: &DaemonState,
     params: wire::PermissionAddRuleParams,
@@ -362,10 +363,14 @@ pub(crate) fn add_rule(
             let session = state
                 .session(session_id)
                 .ok_or_else(|| invalid(format!("no session {session_id:?}")))?;
-            state
-                .summary(&session)
-                .environment_id
-                .filter(|id| id != UNSORTED_ENVIRONMENT)
+            let environment = state.summary(&session).environment_id;
+            if environment.as_deref() == Some(UNSORTED_ENVIRONMENT) {
+                return Err(invalid(
+                    "this session is in no project, so there is nowhere to keep a rule for it \
+                     alone: allow it for this session, or add a global rule in Settings",
+                ));
+            }
+            environment
         }
         (None, None) => None,
     };

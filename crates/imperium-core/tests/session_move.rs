@@ -519,6 +519,96 @@ async fn the_files_of_a_home_session_go_with_it() {
     assert_eq!(std::fs::read_to_string(scratch).unwrap(), "kept");
 }
 
+/// A Home session taken out of every project, and the folder it works in.
+async fn unsorted_from_home(state: &Arc<DaemonState>) -> (String, String) {
+    let id = session_in(state, "home");
+    agree(&mut user(state).await, &id, None).await;
+    let folder = folder_of(state, &id);
+    (id, folder)
+}
+
+fn folder_of(state: &DaemonState, id: &str) -> String {
+    let summary = state.summary(&state.session(id).unwrap());
+    summary.folders[0].clone()
+}
+
+/// Archiving deletes its scratch folder; unarchiving makes a new, empty one, as for Home.
+#[tokio::test]
+async fn a_home_session_moved_to_unsorted_can_be_unarchived() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), NOWHERE);
+    let (id, folder) = unsorted_from_home(&state).await;
+    // Twice: the record the session writes when it starts keeps what the move wrote.
+    for _ in 0..2 {
+        state.archive(&id).unwrap();
+        assert!(!Path::new(&folder).exists());
+        state.unarchive(&id).unwrap();
+        assert_eq!(folder_of(&state, &id), folder);
+        assert!(Path::new(&folder).is_dir());
+        assert_eq!(
+            environment_of(&state, &id).as_deref(),
+            Some(UNSORTED_ENVIRONMENT)
+        );
+    }
+}
+
+/// Its scratch folder goes with the working folders, and the session with it.
+#[tokio::test]
+async fn a_home_session_moved_to_unsorted_follows_the_working_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), NOWHERE);
+    let (id, folder) = unsorted_from_home(&state).await;
+    std::fs::write(Path::new(&folder).join("draft.md"), "kept").unwrap();
+
+    let target = elsewhere.path().join("moved");
+    let moved = state
+        .move_workspaces(&target.display().to_string())
+        .unwrap();
+    assert_eq!(moved.warnings, Vec::<String>::new());
+    assert_eq!(moved.restarted_sessions, vec![id.clone()]);
+    let expected = target.join("unsorted").join("sessions").join(&id);
+    assert!(same(&folder_of(&state, &id), &expected));
+    let draft = std::fs::read_to_string(expected.join("draft.md")).unwrap();
+    assert_eq!(draft, "kept");
+
+    // And once more from its record alone.
+    state.archive(&id).unwrap();
+    state.unarchive(&id).unwrap();
+    assert!(same(&folder_of(&state, &id), &expected));
+}
+
+/// "Always allow" in a session of no project has nowhere to go: it must not become a rule for
+/// every project.
+#[tokio::test]
+async fn an_always_allow_in_unsorted_is_refused_and_adds_no_global_rule() {
+    let home = tempfile::tempdir().unwrap();
+    let one = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), NOWHERE);
+    let from = project(&state, "one", one.path());
+    let id = session_in(&state, &from);
+    let mut connection = user(&state).await;
+    agree(&mut connection, &id, None).await;
+
+    let before = call(&mut connection, "permissions.get", json!({}))
+        .await
+        .unwrap();
+    let rule = json!({"tool": "run_command", "pattern": "cargo", "action": "allow"});
+    let error = call(
+        &mut connection,
+        "permissions.add_rule",
+        json!({"session_id": id, "rule": rule}),
+    )
+    .await
+    .expect_err("there is no project to add the rule to");
+    assert_eq!(error.code, codes::INVALID_PARAMS, "{}", error.message);
+    assert!(error.message.contains("in no project"), "{}", error.message);
+    let after = call(&mut connection, "permissions.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(after["global"], before["global"]);
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
@@ -576,4 +666,52 @@ async fn a_worktree_is_kept_only_by_a_project_with_its_repository() {
         &Path::new(&before[0].path).join("app")
     ));
     assert!(Path::new(&before[0].path).join("app/main.txt").is_file());
+}
+
+/// A folder link where `at` is, to `target`: a symbolic link on Unix, a junction (which needs no
+/// privilege) on Windows.
+fn link_folder(target: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, at).unwrap();
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(at)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+/// An agent may write in its own worktree, so it can put a link where the other project's folder
+/// is: the move would open what the link leads to, under the name of the folder.
+#[tokio::test]
+async fn a_linked_folder_in_the_worktree_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let (repo, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    git(repo.path(), &["init", "-q"]);
+    std::fs::create_dir(repo.path().join("app")).unwrap();
+    std::fs::write(repo.path().join("app/main.txt"), "hello\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+    let state = daemon(home.path(), NOWHERE);
+    let whole = project(&state, "whole", repo.path());
+    let part = project(&state, "part", &repo.path().join("app"));
+    let options = SessionOptions {
+        worktree: true,
+        ..SessionOptions::default()
+    };
+    let (session, _) = state.create_in_environment(&whole, None, options).unwrap();
+    let id = session.id().to_string();
+    drop(session);
+    let summary = state.summary(&state.session(&id).unwrap());
+    let app = Path::new(&summary.worktrees[0].path).join("app");
+    std::fs::remove_dir_all(&app).unwrap();
+    link_folder(outside.path(), &app);
+
+    let why = refusal(&mut user(&state).await, &id, Some(&part)).await;
+    assert!(why.contains("is a link, or leads out of it"), "{why}");
+    assert_eq!(environment_of(&state, &id), Some(whole));
 }

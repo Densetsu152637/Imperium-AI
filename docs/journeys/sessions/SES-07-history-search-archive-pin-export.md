@@ -37,6 +37,7 @@ Edge and error branches
 | 11 | A turn, a subagent, a queued message, a background command or a terminal is active, or the session waits for an answer or watches a pull request | Danger notice "This session cannot be moved: <reason>"; the dialog stays open, nothing is stopped, the row stays |
 | 11 | The session works on a git worktree | A project with a folder in that repository takes it, on the same branch; any other project and "Unsorted" refuse with the reason |
 | 11 | No session is open, it is already in that project, or it is a project's agent | The project row's item is off and says why |
+| 11 | The project's folder is a link in the session's worktree, or leads out of it | The move is refused with the reason; put the folder back in the worktree first |
 | 11 | Moved to "Unsorted" | It keeps its folders under your own rules alone, and is still under "Unsorted" after a restart |
 | 12 | Another project is picked | The list of changes goes; "Move session" asks again |
 | 1 | No sessions | Each project says "No sessions"; below the list, empty state "No sessions yet" with the button "Start a session" (while disconnected: "Imperium Core is not connected. Reconnect from the bar at the top of the window.", no button) |
@@ -61,3 +62,4 @@ What changed
 - 2026-12-20 UX-REWORK/shell-1: the empty Sessions list offers "Start a session" instead of describing the "+" (F-22, F-12).
 - UX-PROJECTS: sessions are listed under their project in one Projects panel; search covers every session.
 - UX-PROJECTS-MOVE: steps 11 and 12 are new: a session moves to another project from its own menu or the project's, and what the project allows more is agreed to first. Step 2 names the menu as it is.
+- UX-PROJECTS-MOVE/fix-r1: edge branch at step 11: a linked folder in the session's worktree refuses the move.

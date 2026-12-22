@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import type { EnvironmentInfo, SessionMoveResult } from "@imperium/protocol";
 
-import { moveSession, moveTargets, UNSORTED, whyNotHere } from "../src/sessions/moveSession.ts";
+import { inNoProject, moveSession, moveTargets, UNSORTED, whyNotHere } from "../src/sessions/moveSession.ts";
 
 const env = (id: string, folders: string[], builtin = false) => ({ id, name: id, folders, builtin }) as EnvironmentInfo;
 
@@ -44,6 +44,11 @@ test("the move goes through the app's own connection, and Unsorted is no environ
   assert.deepEqual(sent, [
     ["runtime_user_call", { method: "session.move", params: { session_id: "s1", environment_id: null, accepted: ["x"] }, daemon: "token" }],
   ]);
+});
+
+test("only a session moved out of every project has no rules to add to", () => {
+  assert.equal(inNoProject({ environment_id: UNSORTED }), true);
+  assert.equal(inNoProject({ environment_id: "a" }), false);
 });
 
 test("a refusal is told in the daemon's own words", async () => {

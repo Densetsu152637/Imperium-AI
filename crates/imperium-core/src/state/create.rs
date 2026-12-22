@@ -1422,6 +1422,7 @@ impl DaemonState {
                 "comparison_id": placement.comparison_id,
                 "subfolder": options.subfolder,
                 "read_only": placement.read_only,
+                "own_folder": options.own_folder,
                 "started_by": placement.started_by,
                 "effort": effort.as_str(),
                 "permission_mode": permission_mode.as_str(),

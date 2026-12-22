@@ -61,8 +61,8 @@ impl Plan {
     }
 
     /// The session's record in the new project. `folders` are the plan's, where a scratch folder
-    /// moved with the session.
-    fn record(&self, record: &Value, folders: &[String]) -> Value {
+    /// moved with the session; `own_folder` says that it works in that one.
+    fn record(&self, record: &Value, folders: &[String], own_folder: bool) -> Value {
         let mut meta = record.clone();
         let Some(fields) = meta.as_object_mut() else {
             return meta;
@@ -82,6 +82,7 @@ impl Plan {
         fields.insert("folders".into(), serde_json::json!(folders));
         fields.insert("worktrees".into(), serde_json::json!(self.worktrees));
         fields.insert("permission_mode".into(), self.mode.as_str().into());
+        fields.insert("own_folder".into(), own_folder.into());
         meta
     }
 }
@@ -165,7 +166,10 @@ fn carried_worktrees(
                 .iter()
                 .find(|known| known.folder == **folder && known.repo == tree.repo);
             carried.push(match known {
-                Some(known) => known.clone(),
+                Some(known) => {
+                    worktree_root(known)?;
+                    known.clone()
+                }
                 None => SessionWorktree {
                     folder: (*folder).clone(),
                     path: place_in_worktree(tree, folder)?,
@@ -184,11 +188,24 @@ fn carried_worktrees(
     Ok(carried)
 }
 
-/// Where `folder`, in the repository of `tree`, is inside that worktree.
+fn unusable(tree: &SessionWorktree, error: &str) -> String {
+    format!("its git worktree {} cannot be used: {error}", tree.path)
+}
+
+/// The top of the worktree `tree`, by its repository's own list. Refused when a link stands at the
+/// recorded folder or above it in the worktree: an agent may have put it there, and the session
+/// would work where the link leads while the user is told the recorded folder.
+fn worktree_root(tree: &SessionWorktree) -> Result<PathBuf, String> {
+    crate::worktrees::registered_root(Path::new(&tree.repo), Path::new(&tree.path))
+        .map(PathBuf::from)
+        .map_err(|error| unusable(tree, &error))
+}
+
+/// Where `folder`, in the repository of `tree`, is inside that worktree. Refused when a link there
+/// leads anywhere else, as for [`worktree_root`].
 fn place_in_worktree(tree: &SessionWorktree, folder: &str) -> Result<String, String> {
-    let gone = |error: String| format!("its git worktree {} cannot be used: {error}", tree.path);
-    let root = crate::worktrees::repository(Path::new(&tree.path))
-        .ok_or_else(|| gone("it is not a git worktree any more".into()))?;
+    let gone = |error: String| unusable(tree, &error);
+    let root = worktree_root(tree)?;
     let real = |path: &str| {
         Path::new(path)
             .canonicalize()
@@ -198,13 +215,20 @@ fn place_in_worktree(tree: &SessionWorktree, folder: &str) -> Result<String, Str
     let inside = folder
         .strip_prefix(&repo)
         .map_err(|error| gone(error.to_string()))?;
-    let path = if inside.as_os_str().is_empty() {
-        root
-    } else {
-        root.join(inside)
-    };
+    if inside.as_os_str().is_empty() {
+        return Ok(root.display().to_string());
+    }
+    let path = root.join(inside);
     if !path.is_dir() {
         return Err(gone(format!("it has no folder {}", inside.display())));
+    }
+    // Also another worktree inside this one is not its folder.
+    let holder = crate::worktrees::registered_root(Path::new(&tree.repo), &path);
+    if holder.map(PathBuf::from).as_ref() != Ok(&root) {
+        return Err(gone(format!(
+            "its folder {} is a link, or leads out of it",
+            inside.display()
+        )));
     }
     Ok(path.display().to_string())
 }
@@ -554,13 +578,18 @@ impl DaemonState {
             Some(scratch) => plan.folders.iter().map(|f| scratch.follow(f)).collect(),
             None => plan.folders.clone(),
         };
+        // A Home session taken out of every project goes on in its scratch folder.
+        let own_folder = plan.target.is_none()
+            && scratch
+                .as_ref()
+                .is_some_and(|scratch| folders.first() == Some(&scratch.to.display().to_string()));
         let written = {
             let _meta = self.lock_meta();
             self.session_record(id)
                 .filter(Value::is_object)
                 .ok_or_else(|| "its record is missing".to_string())
                 .and_then(|before| {
-                    let after = plan.record(&before, &folders);
+                    let after = plan.record(&before, &folders, own_folder);
                     write_meta(&self.meta_path(id), &after.to_string())
                         .map_err(|error| format!("its record could not be saved: {error}"))?;
                     Ok(before)
@@ -667,13 +696,14 @@ mod tests {
             "title": "Kept",
         });
         assert_eq!(
-            plan.record(&record, &plan.folders),
+            plan.record(&record, &plan.folders, false),
             serde_json::json!({
                 "environment_id": UNSORTED_ENVIRONMENT,
                 "project_dir": "/work",
                 "folders": ["/work"],
                 "worktrees": [],
                 "permission_mode": "ask",
+                "own_folder": false,
                 "title": "Kept",
             })
         );

@@ -1387,10 +1387,14 @@ a notice in its journal, is announced as `session.updated`, and is kept in the s
   request. Nothing is stopped for a move. An environment's persistent agent, an archived session,
   an evaluation session and one under a permission envelope cannot be moved.
 - **Worktrees:** a session on a git worktree keeps it, and its branch, when the new project has a
-  folder in the same repository; otherwise the move is refused.
+  folder in the same repository; otherwise the move is refused. It is also refused when that folder
+  in the worktree is a link or leads out of it.
 - **Out of every project:** the session is listed with `environment_id: "unsorted"`, which no
   environment has. It keeps its folders, under the user's own rules alone, and has no project
-  memory. A session of Home takes the files of its scratch folder along, wherever it goes.
+  memory. "Always allow" has no project to add a rule to there: `permissions.add_rule` with such a
+  session is refused, and the app offers "this session" only. A session of Home takes the files of
+  its scratch folder along, wherever it goes; out of every project it goes on working in that
+  folder, which is made again, empty, when the session is unarchived and follows `workspaces.root`.
 
 In the desktop app a session's menu has "Move to project…" and a project's "Move the open session
 here…".

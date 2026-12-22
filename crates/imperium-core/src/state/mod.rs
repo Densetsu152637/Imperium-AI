@@ -178,6 +178,10 @@ pub struct SessionOptions {
     /// Home's session folder, made by [`DaemonState::create_in_environment`].
     #[doc(hidden)]
     pub home_dir: Option<String>,
+    /// The session is in no environment and works in its own scratch folder, as one moved out of
+    /// Home does. Recorded, so each start uses the scratch folder where it is then.
+    #[doc(hidden)]
+    pub own_folder: bool,
     /// The persistent agent of the session's environment whose permission profile binds it: the
     /// agent's own session, and the sessions it starts (which keep the binding after a restart).
     /// The profile only narrows the session.

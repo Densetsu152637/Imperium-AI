@@ -199,8 +199,19 @@ test.describe("moving a session to another project", () => {
     expect(daemon.called("session.move")).toHaveLength(1);
   });
 
-  test("a session leaves every project for Unsorted", async ({ page }) => {
+  test("a session leaves every project for Unsorted", async ({ page, daemon }) => {
+    const live = daemon.live("s1");
     await openApp(page);
+    const request = (summary: string) =>
+      panel(page, "Session").getByRole("group", { name: "Permission request" }).filter({ hasText: summary });
+    const always = page.getByRole("menuitem", { name: /^Always allow cargo/ });
+    // What the agent asks before the app follows the session would be lost.
+    await expect.poll(() => daemon.called("session.subscribe").length).toBeGreaterThan(0);
+    live.ask(1, "run_command", "cargo test", { tool: "run_command", pattern: "cargo", action: "allow" });
+    await request("cargo test").getByRole("button", { name: "More ways to allow" }).click();
+    await expect(always).toBeVisible();
+    await page.keyboard.press("Escape");
+    await request("cargo test").getByRole("button", { name: "Allow", exact: true }).click();
     const projects = panel(page, "Projects");
     await projects.getByRole("button", { name: "More for Fix the parser" }).click();
     await page.getByRole("menuitem", { name: "Move to project…" }).click();
@@ -210,6 +221,12 @@ test.describe("moving a session to another project", () => {
     await dialog.getByRole("button", { name: "Move session" }).click();
     // Its folder is still demo's first one: being moved out decides, not the folder.
     await expect(projects.getByRole("list", { name: "Sessions in Unsorted" }).getByRole("button", { name: /Fix the parser/ }).first()).toBeVisible();
+
+    // It has no project to keep a rule in, so only the session-wide choice is left.
+    live.ask(2, "run_command", "cargo fmt", { tool: "run_command", pattern: "cargo", action: "allow" });
+    await request("cargo fmt").getByRole("button", { name: "More ways to allow" }).click();
+    await expect(page.getByRole("menuitem", { name: "Always this command, this session" })).toBeVisible();
+    await expect(always).toHaveCount(0);
   });
 
   test("a busy session stays, with the reason", async ({ page, daemon }) => {

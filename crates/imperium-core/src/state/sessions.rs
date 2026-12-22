@@ -162,11 +162,25 @@ impl DaemonState {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let unsorted = env == UNSORTED_ENVIRONMENT;
+                    // Its own scratch folder is made again where the working folders are now: an
+                    // archive deleted it, a move of the working folders took it along, and a
+                    // branch has another one. The lock is kept until the session exists.
+                    let own_folder = unsorted && meta["own_folder"] == true;
+                    let _workspaces = own_folder.then(|| {
+                        self.workspaces_lock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                    });
+                    let scratch = own_folder.then(|| self.unsorted_folder(&id)).transpose()?;
+                    let project = scratch.as_deref().unwrap_or(project);
                     let options = SessionOptions {
+                        own_folder,
+                        workspaces_locked: own_folder,
                         folders: recorded,
                         // Moved out of every project by the user: it stays out, where a session
                         // with no environment recorded would get one for its folder.
-                        environment_id: (env == UNSORTED_ENVIRONMENT).then(|| env.to_string()),
+                        environment_id: unsorted.then(|| env.to_string()),
                         ..options
                     };
                     self.create_session_with(project, model, options)
@@ -203,6 +217,16 @@ impl DaemonState {
             }
             Ok((session, events))
         }
+    }
+
+    /// The scratch folder of a session in no environment, made when it is not there. The caller
+    /// holds the working-folders lock.
+    fn unsorted_folder(&self, id: &str) -> Result<String, CreateError> {
+        crate::workspaces::ensure_session_dir(&self.workspaces_root(), UNSORTED_ENVIRONMENT, id)
+            .map(|dir| dir.display().to_string())
+            .map_err(|error| {
+                CreateError::Start(format!("could not make the session's folder: {error}"))
+            })
     }
 
     /// Briefs restored by [`DaemonState::resume_sessions`] that have not been sent yet.

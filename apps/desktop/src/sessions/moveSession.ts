@@ -15,6 +15,12 @@ import { refusalWords } from "./createWithProfile.ts";
  */
 export const UNSORTED = "unsorted";
 
+/**
+ * Whether the session was moved out of every project. It then has no rules of its own to add to, so
+ * "Always allow …" is not offered in it: the daemon refuses the rule (`permissions.add_rule`).
+ */
+export const inNoProject = (summary: Pick<SessionSummary, "environment_id">): boolean => summary.environment_id === UNSORTED;
+
 /** The move being asked about: the session, and the project it was opened from, if any. */
 export type MoveAsk = { sessionId: string; to: string | null };
 
