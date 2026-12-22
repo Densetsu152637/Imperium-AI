@@ -1,0 +1,114 @@
+{
+  "args": {
+    "question": "Which lock format is safest for worktrees shared between Windows and Linux hosts?",
+    "context": "Two hosts write to one checkout; a crash must not leave a stale lock that blocks the other host."
+  },
+  "agents": {
+    "sweep+read": {
+      "sources": [
+        {
+          "url": "https://docs.example.org/locks",
+          "date": "2026-03-02",
+          "claims": [
+            { "claim": "Lock files are advisory on both hosts.", "quote": "advisory locks only", "strength": "strong" }
+          ]
+        },
+        {
+          "url": "https://issues.example.org/101",
+          "date": "2025-11-14",
+          "claims": [
+            { "claim": "A crash can leave a lock behind.", "quote": "stale lock after crash", "strength": "moderate" }
+          ]
+        }
+      ]
+    },
+    "sweep:1": {
+      "sources": [
+        { "url": "https://docs.example.org/locks", "title": "Lock file reference", "why": "Official description of lock semantics.", "relevance": 0.9 },
+        { "url": "https://docs.example.org/worktrees", "title": "Worktree guide", "why": "Explains shared lock state.", "relevance": 0.7 }
+      ]
+    },
+    "sweep:2": {
+      "sources": [
+        { "url": "https://papers.example.org/locks-2024", "title": "Advisory locks survey", "why": "Compares advisory and mandatory locking.", "relevance": 0.6 }
+      ]
+    },
+    "sweep:3": {
+      "sources": [
+        { "url": "https://code.example.org/lockfile", "title": "Lockfile implementation", "why": "Reference implementation.", "relevance": 0.8 },
+        { "url": "https://docs.example.org/locks/", "title": "Lock file reference, trailing slash", "why": "The same reference with a trailing slash.", "relevance": 0.5 }
+      ]
+    },
+    "sweep:4": {
+      "sources": [
+        { "url": "https://issues.example.org/101", "title": "Stale lock after crash", "why": "A real failure mode on shared checkouts.", "relevance": 0.65 }
+      ]
+    },
+    "sweep:5": {
+      "sources": [
+        { "url": "https://blog.example.org/locks", "title": "Lessons from shared worktrees", "why": "A post-mortem of lock contention.", "relevance": 0.55 }
+      ]
+    },
+    "read:Lock file reference": {
+      "claims": [{ "claim": "Lock files are advisory on both hosts.", "quote": "advisory locks only", "strength": "strong" }],
+      "date": "2026-03-02"
+    },
+    "read:Lockfile implementation": {
+      "claims": [{ "claim": "The reference implementation removes a lock only after its owner exits.", "quote": "removes after owner exits", "strength": "moderate" }],
+      "date": "2026-01-20"
+    },
+    "read:Worktree guide": {
+      "claims": [{ "claim": "Each worktree keeps its own lock file.", "quote": "one lock per worktree", "strength": "moderate" }],
+      "date": "2025-09-08"
+    },
+    "read:Stale lock after crash": {
+      "claims": [{ "claim": "A crash can leave a lock behind.", "quote": "stale lock after crash", "strength": "moderate" }],
+      "date": "2025-11-14"
+    },
+    "read:Advisory locks survey": {
+      "claims": [{ "claim": "Mandatory locks differ across platforms.", "quote": "platform-specific mandatory locks", "strength": "weak" }],
+      "date": "2024-06-30"
+    },
+    "read:Lessons from shared worktrees": {
+      "claims": [{ "claim": "Lock timeouts reduce deadlocks between hosts.", "quote": "timeouts reduced deadlocks", "strength": "weak" }],
+      "date": "2025-04-12"
+    },
+    "completeness:1": {
+      "gaps": [{ "gap": "No source on Windows file-locking semantics", "search": "windows file locking semantics" }]
+    },
+    "gap:1.1": {
+      "sources": [
+        { "url": "https://learn.example.org/windows-locks", "title": "Windows file locking", "why": "Covers the Windows semantics the list lacked.", "relevance": 0.7 }
+      ]
+    },
+    "read:Windows file locking": {
+      "claims": [{ "claim": "Windows mandatory locks hold until the handle closes.", "quote": "held until handle closes", "strength": "strong" }],
+      "date": "2026-02-11"
+    },
+    "completeness:2": {
+      "gaps": []
+    },
+    "synthesize": {
+      "answer": "Advisory lock files are the safest shared format when each host clears a lock only after its owner exits and a timeout guards against crashes.",
+      "confidence": "medium",
+      "claims": [
+        { "claim": "Lock files are advisory on both hosts.", "sources": ["https://docs.example.org/locks"], "strength": "strong" },
+        { "claim": "A crash can leave a lock behind.", "sources": ["https://issues.example.org/101"], "strength": "moderate" }
+      ],
+      "gaps": ["No measured comparison of lock timeouts across hosts"]
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "synthesis-failed": {
+      "tier": 2,
+      "agents": { "synthesize": null },
+      "expect": { "labels": ["sweep:1","sweep:2","sweep:3","sweep:4","sweep:5","read:Advisory locks survey","read:Lessons from shared worktrees","read:Lock file reference","read:Lockfile implementation","read:Stale lock after crash","read:Worktree guide","completeness:1","gap:1.1","read:Windows file locking","synthesize"], "return": {"answer":null,"confidence":"low","claims":[],"gaps":["synthesis agent failed"]} }
+    },
+    "tier-1-researcher-failed": {
+      "tier": 1,
+      "agents": { "sweep+read": null },
+      "expect": { "labels": ["sweep+read"], "return": {"answer":null,"confidence":"low","gaps":["research agent failed"],"coverage":{"modalities":["primary sources and official documentation","academic papers and preprints"],"failedModalities":["primary sources and official documentation","academic papers and preprints"],"sources":0,"read":0,"dropped":0}} }
+    }
+  }
+}

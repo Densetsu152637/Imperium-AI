@@ -1,0 +1,87 @@
+{
+  "args": {
+    "mode": "pickup",
+    "plan": "/example/plan.md",
+    "repos": { "example": "/example/checkout" }
+  },
+  "agents": {
+    "read": {
+      "table": "| ID | Status | Depends on | Owner | Paths | PR |\n| -- | ------ | ---------- | ----- | ----- | -- |\n| EX/1 | done | none | root | src/a | #1 |\n| EX/2 | in progress | EX/1 | leaf | src/b | #12 |\n| EX/3 | pending | EX/1 | | src/c | |\n| EX/4 | pending | EX/2, EX/3 | | src/d | |\n| EX/5 | owner-deferred | none | | src/e | |",
+      "acceptance": [
+        { "id": "EX/2", "checks": ["the second check passes"] },
+        { "id": "EX/3", "checks": ["the third check passes"] },
+        { "id": "EX/4", "checks": ["the fourth check passes"] },
+        { "id": "EX/5", "checks": ["the gated check passes"] }
+      ]
+    },
+    "stale:EX/2": { "observed": "open-draft", "evidence": "the draft PR is open and its head matches" },
+    "critic:gate": {
+      "findings": [
+        { "node": "EX/4", "kind": "dependency", "detail": "EX/4 lists EX/3 but reads only the output of EX/2", "fix": "drop the EX/3 edge" }
+      ]
+    },
+    "refute:gate": { "refuted": [] },
+    "find": {
+      "plans": [{ "path": "/example/docs/plan-a.md", "revision": "2026-12-01", "covers": "the example nodes" }],
+      "overlaps": ["EX/2 appears in both plans"]
+    },
+    "architect": {
+      "draft": "# Example plan\n\n| ID | Status | Depends on | Owner | Paths | PR |\n| -- | ------ | ---------- | ----- | ----- | -- |\n| EX/1 | done | none | root | src/a | #1 |\n| EX/2 | pending | EX/1 | | src/b | |\n| EX/3 | pending | EX/1 | | src/c | |\n| EX/4 | pending | EX/2, EX/3 | | src/d | |",
+      "mergedPlans": ["/example/docs/plan-a.md"],
+      "aliases": [{ "from": "EX/9", "to": "EX/2" }],
+      "conflicts": [],
+      "acceptance": [
+        { "id": "EX/2", "checks": ["the second check passes"] },
+        { "id": "EX/3", "checks": ["the third check passes"] },
+        { "id": "EX/4", "checks": ["the fourth check passes"] }
+      ]
+    },
+    "critic:draft": { "findings": [] }
+  },
+  "workflows": {},
+  "failures": {
+    "read-failed": {
+      "tier": 1,
+      "agents": { "read": null },
+      "expect": {
+        "labels": ["read"],
+        "return": { "status": "failed", "reason": "plan read failed", "ready": [], "blocked": [], "stale": [] }
+      }
+    },
+    "stale-merged": {
+      "tier": 2,
+      "agents": { "stale:EX/2": { "observed": "merged", "evidence": "the pull request was merged" } },
+      "expect": {
+        "labels": ["read", "stale:EX/2"],
+        "return": {
+          "status": "ok",
+          "stale": [{ "id": "EX/2", "recorded": "in progress", "observed": "merged", "evidence": "the pull request was merged" }]
+        }
+      }
+    },
+    "graph-cycle": {
+      "tier": 1,
+      "args": {
+        "mode": "gate",
+        "nodes": [
+          { "id": "EX/1", "status": "pending", "deps": ["EX/2"], "gated": false, "acceptance": ["the first check passes"] },
+          { "id": "EX/2", "status": "pending", "deps": ["EX/1"], "gated": false, "acceptance": ["the second check passes"] }
+        ]
+      },
+      "agents": {},
+      "expect": { "labels": [], "return": { "status": "graph-problems" } }
+    },
+    "gate-critic": {
+      "tier": 2,
+      "args": { "mode": "gate" },
+      "agents": {},
+      "expect": { "labels": ["read", "critic:gate", "refute:gate"], "return": { "status": "findings" } }
+    },
+    "consolidate": {
+      "tier": 1,
+      "args": { "mode": "consolidate", "repo": "/example/checkout", "scope": "merge the example plans" },
+      "agents": {},
+      "expect": { "labels": ["find", "architect", "critic:draft"], "return": { "status": "pass", "wrote": false, "pushed": false } }
+    }
+  }
+}

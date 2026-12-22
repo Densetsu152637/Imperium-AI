@@ -1,0 +1,120 @@
+{
+  "name": "upgrade-deps",
+  "source": "workflows/upgrade-deps.js",
+  "description": "Research requested upgrades, delegate edits to migrate and verify lockfile and suite evidence.",
+  "tiers": [
+    1,
+    2,
+    3
+  ],
+  "phases": [
+    "Research",
+    "Upgrade",
+    "Validate"
+  ],
+  "roles": {
+    "researcher": {
+      "profile": "doctrine:researcher",
+      "phases": [
+        "Research"
+      ]
+    },
+    "validator": {
+      "profile": "doctrine:validator",
+      "phases": [
+        "Validate"
+      ]
+    }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "bumps": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "ceiling": {
+        "type": "string",
+        "enum": [
+          "light",
+          "balanced",
+          "heavy"
+        ]
+      },
+      "tier": {
+        "type": "integer",
+        "enum": [
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    "required": [
+      "bumps"
+    ]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "notes": {
+        "type": "string"
+      },
+      "reports": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "validation": {
+        "type": "string"
+      },
+      "remaining": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "verified": {
+        "type": "boolean"
+      },
+      "pushed": {
+        "type": "boolean",
+        "enum": [
+          false
+        ]
+      },
+      "problem": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "notes",
+      "reports",
+      "validation",
+      "remaining",
+      "verified",
+      "pushed",
+      "problem"
+    ]
+  },
+  "tierRules": {
+    "1": "First bump only, with a single migration writer and independent validation.",
+    "2": "All bumps with migration partition checks and integration review.",
+    "3": "All bumps, also checking residual references independently."
+  },
+  "maxAgents": {
+    "1": 3
+  },
+  "childBudget": {
+    "migrate": "agentBudget"
+  },
+  "effects": {
+    "writes": "worktree",
+    "pushes": false,
+    "merges": false,
+    "opensPrs": false
+  }
+}

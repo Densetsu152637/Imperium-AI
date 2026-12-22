@@ -36,13 +36,14 @@ jobs:
       harnesses: ${{ steps.detect.outputs.harnesses }}
       docs_only: ${{ steps.detect.outputs.docs_only }}
       base_green: ${{ steps.detect.outputs.base_green }}
-      code: ${{ steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true' }}
+      full_train: ${{ steps.train.outputs.full }}
+      code: ${{ steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true' }}
       train_push: ${{ github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/') }}
       train_light: ${{ steps.train.outputs.light }}
       train_security: ${{ steps.train.outputs.security }}
-      windows: ${{ steps.train.outputs.security == 'true' || steps.detect.outputs.windows == 'true' }}
+      windows: ${{ steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || steps.detect.outputs.windows == 'true' }}
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
-      heavy: ${{ github.event.pull_request.draft != true && steps.train.outputs.light != 'true' && (steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true') }}
+      heavy: ${{ github.event.pull_request.draft != true && steps.train.outputs.light != 'true' && (steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,14 +71,18 @@ jobs:
         # The base commit owns the docs fast-path decision.
         run: bash scripts/ci/detect-bootstrap.sh
       - id: train
-        if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'experimental' && startsWith(github.head_ref, 'release/')))
+        if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || ((github.base_ref == 'experimental' || github.base_ref == 'main') && startsWith(github.head_ref, 'release/')))
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
           SECURITY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
-        # The base commit decides whether the change requires security coverage.
+        # The base commit decides whether the change requires security coverage. The train's own
+        # pull request gets the full suites whatever that says.
         run: |
+          if [[ ( "$BASE_REF" == experimental || "$BASE_REF" == main ) && "$HEAD_REF" == release/* ]]; then
+            printf 'full=true\n' >> "$GITHUB_OUTPUT"
+          fi
           policy="$(mktemp)"
           trap 'rm -f "$policy"' EXIT
           if git show "$DIFF_BASE:scripts/ci/detect-train.sh" > "$policy"; then
@@ -759,6 +764,8 @@ jobs:
           # The `security` label: Windows and Linux both required (also read live by the script).
           SECURITY: ${{ needs.detect.outputs.train_security == 'true' || contains(github.event.pull_request.labels.*.name, 'security') }}
           BOTH_OS_FAMILIES: rust;script-worker;limits;python-cas
+          # A release train's pull request: Rust, deny, limits and sandbox jobs all gate.
+          FULL_TRAIN: ${{ needs.detect.outputs.full_train == 'true' && needs.detect.outputs.draft != 'true' }}
           # The families whose code exists and that detect did not skip (the documentation fast path,
           # a draft); limits only for a security pull request.
           FAMILIES: ${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && 'rust;script-worker;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.python_cas == 'true' && 'python-cas;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'limits;' || '' }}

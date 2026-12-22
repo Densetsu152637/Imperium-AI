@@ -143,6 +143,10 @@ security PRs by hand after the OS checks and critic review pass. Recheck the ver
 label change, which reruns CI. The bundle check also runs for security-labelled nodes when its
 existing path filters match.
 
+A release train's own pull request (`release/*` into `experimental`) does not take the one-OS rule below:
+whatever paths changed and with or without the `security` label, `rust`, `script-worker` and `limits` need Linux
+and Windows green, and `deny`, `confine (ubuntu-24.04)`, `sandbox-noble` and `limits-dbus` gate.
+
 ### Merge rule on a pull request into `experimental`
 
 The owner's rule (2026-12-20): a pull request into `experimental` merges when the **standardised tests**
@@ -397,7 +401,7 @@ The GitHub client in `imperium-github` is tested in CI against a fake server
 (`imperium-github-fake`), which only proves the client agrees with the fake. This job runs
 `crates/imperium-github/tests/live.rs` (`cargo test -p imperium-github --test live -- --ignored`)
 against the real API with the workflow's `GITHUB_TOKEN`, to catch GraphQL documents or REST
-shapes GitHub does not accept. It asserts, on `Densetsu152637/Imperium-AI`:
+shapes GitHub does not accept. It asserts, on `Densetsu152637/Imperium-App`:
 
 - `pr_status` on merged pull request #266: state `MERGED`, a 40-hex head SHA, a node id,
   checks that parse, known `mergeable` and `reviewDecision` values, and that the `rateLimit`

@@ -544,10 +544,18 @@ pub(crate) fn index_lines(skills: &[Skill]) -> String {
 /// the user may invoke (`disable-model-invocation`) is left out even when eager: its text
 /// reaches the model only when the user invokes it.
 pub fn eager_instructions(skills: &[Skill]) -> Option<String> {
+    eager_instructions_with(skills, |skill| load(skill, None))
+}
+
+/// Renders eager skills through the caller's skill loader.
+pub fn eager_instructions_with(
+    skills: &[Skill],
+    load: impl Fn(&Skill) -> Result<String, String>,
+) -> Option<String> {
     let loaded: Vec<String> = skills
         .iter()
         .filter(|skill| skill.eager && skill.model_invocable)
-        .filter_map(|skill| match load(skill, None) {
+        .filter_map(|skill| match load(skill) {
             Ok(text) => Some(text),
             Err(error) => {
                 tracing::warn!(skill = %skill.full_name(), %error, "could not read an eager skill");

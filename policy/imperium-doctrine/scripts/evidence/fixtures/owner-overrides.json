@@ -1,0 +1,59 @@
+{
+  "kind": "synthetic",
+  "edits": [
+    {
+      "role": "root",
+      "tool": "Edit",
+      "path": "src/example.mjs",
+      "outcome": "applied"
+    },
+    {
+      "role": "root",
+      "tool": "Write",
+      "path": "src/blocked.mjs",
+      "outcome": "denied"
+    },
+    {
+      "role": "root",
+      "tool": "Edit",
+      "path": "docs/plan.md",
+      "outcome": "applied"
+    },
+    {
+      "role": "implementer",
+      "tool": "Write",
+      "path": "src/example.mjs",
+      "outcome": "applied"
+    }
+  ],
+  "writers": [
+    {
+      "id": "a",
+      "repo": "owner/alpha",
+      "role": "implementer",
+      "start": 0,
+      "end": 10
+    },
+    {
+      "id": "b",
+      "repo": "owner/alpha",
+      "role": "tester",
+      "start": 5,
+      "end": 10
+    },
+    {
+      "id": "c",
+      "repo": "owner/alpha",
+      "role": "local-fixer",
+      "start": 10,
+      "end": 20
+    },
+    {
+      "id": "d",
+      "repo": "owner/beta",
+      "role": "implementer",
+      "start": 0,
+      "end": 20
+    }
+  ]
+}

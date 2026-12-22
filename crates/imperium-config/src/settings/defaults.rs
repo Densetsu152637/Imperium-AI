@@ -67,6 +67,9 @@ expose = []
 # personalities/ folder, such as luxion. "none" (or empty) turns personalities off. An id that
 # is not found falls back to this default.
 personality = "marcus_aurelius"
+# Whether the workflow pack's voice-strength rules (personalities/voice.md) apply to the
+# selected personality: "on" or "off".
+voice_strength = "on"
 
 [agents]
 # Model calls an agent may make in one turn before it stops; 0 is no cap.

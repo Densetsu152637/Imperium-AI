@@ -1,0 +1,248 @@
+{
+  "args": {
+    "packages": [
+      {
+        "name": "core",
+        "repo": "F:/work/core",
+        "version": "0.4.0",
+        "tag": "v0.4.0",
+        "branch": "main",
+        "changelog": "CHANGELOG.md",
+        "pins": [
+          "package.json",
+          "tests/version.test.js"
+        ],
+        "dryRun": "npm publish --dry-run",
+        "intended": [
+          "package.json",
+          "dist/index.js"
+        ],
+        "install": "npm install core@0.4.0",
+        "smoke": "node --version"
+      },
+      {
+        "name": "cli",
+        "repo": "F:/work/cli",
+        "version": "0.2.1",
+        "tag": "v0.2.1",
+        "dependsOn": [
+          "core"
+        ],
+        "changelog": "CHANGELOG.md",
+        "pins": [
+          "package.json"
+        ],
+        "dryRun": "npm publish --dry-run",
+        "intended": [
+          "package.json",
+          "bin/cli.js"
+        ],
+        "install": "npm install cli@0.2.1",
+        "smoke": "npx cli --version"
+      }
+    ]
+  },
+  "agents": {
+    "gates:core": {
+      "g1": {
+        "branch": "main",
+        "defaultBranch": "main",
+        "clean": true,
+        "upToDate": true,
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+      },
+      "g2": {
+        "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "checks": [
+          {
+            "name": "unit (ubuntu)",
+            "conclusion": "success"
+          },
+          {
+            "name": "unit (windows)",
+            "conclusion": "success"
+          }
+        ]
+      },
+      "g3": {
+        "manifestVersion": "0.4.0",
+        "changelogVersion": "0.4.0",
+        "tagExists": false,
+        "tagCommit": "",
+        "pins": [
+          {
+            "file": "package.json",
+            "version": "0.4.0"
+          },
+          {
+            "file": "tests/version.test.js",
+            "version": "0.4.0"
+          }
+        ]
+      },
+      "g4": {
+        "leaseGranted": true,
+        "exit": 0,
+        "files": [
+          "package.json",
+          "dist/index.js"
+        ]
+      }
+    },
+    "gate1:core": {
+      "branch": "main",
+      "defaultBranch": "main",
+      "clean": true,
+      "upToDate": true,
+      "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    },
+    "gate2:core": {
+      "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "checks": [
+        {
+          "name": "unit (ubuntu)",
+          "conclusion": "success"
+        },
+        {
+          "name": "unit (windows)",
+          "conclusion": "success"
+        }
+      ]
+    },
+    "gate3:core": {
+      "manifestVersion": "0.4.0",
+      "changelogVersion": "0.4.0",
+      "tagExists": false,
+      "tagCommit": "",
+      "pins": [
+        {
+          "file": "package.json",
+          "version": "0.4.0"
+        },
+        {
+          "file": "tests/version.test.js",
+          "version": "0.4.0"
+        }
+      ]
+    },
+    "gate4:core": {
+      "leaseGranted": true,
+      "exit": 0,
+      "files": [
+        "package.json",
+        "dist/index.js"
+      ]
+    },
+    "gate1:cli": {
+      "branch": "main",
+      "defaultBranch": "main",
+      "clean": true,
+      "upToDate": true,
+      "head": "b2c3d4e5f60718293a4b5c6d7e8f901234567890"
+    },
+    "gate2:cli": {
+      "sha": "b2c3d4e5f60718293a4b5c6d7e8f901234567890",
+      "checks": [
+        {
+          "name": "unit (ubuntu)",
+          "conclusion": "success"
+        },
+        {
+          "name": "unit (windows)",
+          "conclusion": "success"
+        }
+      ]
+    },
+    "gate3:cli": {
+      "manifestVersion": "0.2.1",
+      "changelogVersion": "0.2.1",
+      "tagExists": false,
+      "tagCommit": "",
+      "pins": [
+        {
+          "file": "package.json",
+          "version": "0.2.1"
+        }
+      ]
+    },
+    "gate4:cli": {
+      "leaseGranted": false,
+      "exit": 0,
+      "files": []
+    },
+    "critic": {
+      "advice": [
+        {
+          "package": "cli",
+          "gate": 4,
+          "missing": "a dry run that held the lease",
+          "check": "rerun the dry run for cli once hardware_lock status shows a free cpu share"
+        }
+      ]
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "gate-validator-failed": {
+      "tier": 2,
+      "agents": {
+        "gate1:core": null
+      },
+      "expect": {
+        "labels": [
+          "gate1:core",
+          "gate2:core",
+          "gate3:core",
+          "gate4:core",
+          "gate1:cli",
+          "gate2:cli",
+          "gate3:cli",
+          "gate4:cli",
+          "critic"
+        ],
+        "return": {
+          "verified": false
+        }
+      }
+    },
+    "install-failed": {
+      "tier": 2,
+      "args": {
+        "mode": "post"
+      },
+      "agents": {
+        "install:core": {
+          "leaseGranted": true,
+          "installExit": 1,
+          "smokeExit": 0,
+          "installedVersion": "",
+          "withdraw": "npm deprecate with a message, then publish a patch that supersedes it; unpublish only within the registry window",
+          "irreversible": [
+            "a published version number can never be reused"
+          ]
+        },
+        "install:cli": {
+          "leaseGranted": true,
+          "installExit": 0,
+          "smokeExit": 0,
+          "installedVersion": "0.2.1",
+          "withdraw": "npm deprecate with a message, then publish a patch that supersedes it; unpublish only within the registry window",
+          "irreversible": [
+            "a published version number can never be reused"
+          ]
+        }
+      },
+      "expect": {
+        "labels": [
+          "install:core"
+        ],
+        "return": {
+          "verified": false,
+          "remaining": [
+            "cli"
+          ]
+        }
+      }
+    }
+  }
+}

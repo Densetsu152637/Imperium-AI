@@ -1,0 +1,75 @@
+{
+  "id": "generic",
+  "name": "Generic AGENTS.md host",
+  "doc": "hosts/generic.md",
+  "lane": "core",
+  "status": "offline only",
+  "entry": {
+    "file": "AGENTS.md",
+    "mode": "agents-md"
+  },
+  "laneLabel": "",
+  "tokens": [],
+  "skills": {
+    "roots": [
+      "skills",
+      ".agents/skills"
+    ],
+    "status": "offline only"
+  },
+  "agents": {
+    "format": "none",
+    "dir": "",
+    "status": "offline only"
+  },
+  "hooks": {
+    "mode": "none",
+    "status": "offline only"
+  },
+  "guards": {
+    "git-guard": "command",
+    "leaf-guard": "text",
+    "result-gate": "command",
+    "intake-gate": "command",
+    "skill-guard": "command",
+    "output-trim": "text",
+    "prompt-reminder": "text",
+    "lesson-capture": "text"
+  },
+  "package": {
+    "manifest": "",
+    "include": [
+      "scripts/changelog-assemble.mjs",
+      "scripts/inbox.mjs",
+      "scripts/ledger",
+      "scripts/ledger.mjs",
+      "scripts/plan",
+      "scripts/plan.mjs",
+      "scripts/publish-check",
+      "scripts/publish-check.mjs",
+      "scripts/retire",
+      "scripts/retire.mjs",
+      "scripts/usage-report.mjs",
+      "scripts/week-survey",
+      "scripts/week-survey.mjs",
+      "scripts/hooks/doctrine-check.mjs",
+      "scripts/hooks/lib",
+      "scripts/hooks/skill-guard.mjs",
+      "templates/subagent-result.schema.json"
+    ],
+    "exclude": [
+      "scripts/hooks/answer-guard.mjs",
+      "scripts/hooks/hosts"
+    ],
+    "installerPlaced": [
+      "AGENTS.md"
+    ]
+  },
+  "tiers": {
+    "mode": "inherit",
+    "overrideFile": "doctrine-tiers.json"
+  },
+  "persona": {
+    "optIn": true
+  }
+}

@@ -3,7 +3,7 @@
 //! rules that never repeat a delta.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use imperium_api::Usage;
 use imperium_api::{
@@ -117,6 +117,8 @@ struct Runtime {
     /// Each attachment as (model, holder).
     attachments: Mutex<Vec<(String, String)>>,
     sleeping: Arc<AtomicUsize>,
+    /// A token the next `acquire_with` cancels, then forgets.
+    cancel_on_acquire: Mutex<Option<CancelToken>>,
 }
 
 impl Runtime {
@@ -130,6 +132,7 @@ impl Runtime {
             attached: AtomicUsize::new(0),
             attachments: Mutex::default(),
             sleeping: Arc::default(),
+            cancel_on_acquire: Mutex::default(),
         })
     }
 
@@ -189,6 +192,9 @@ impl LocalModels for Runtime {
             .lock()
             .unwrap()
             .push((holder.to_owned(), request));
+        if let Some(cancel) = self.cancel_on_acquire.lock().unwrap().take() {
+            cancel.cancel();
+        }
         let now = self.held.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         let room = if request.uncapped {
@@ -352,7 +358,14 @@ fn a_cancelled_call_frees_its_lease_holder_and_place() {
     let (host, _usage, _events) = local_host(&rt, &runtime_, &client, "root");
     let cancel = CancelToken::new();
     let mut first = Arc::clone(&host).stream(frame(&scope()), effect(&cancel), request("m"));
-    while runtime_.held.load(Ordering::SeqCst) == 0 {
+    // Wait for the request itself, not only the lease: a cancel between the two sends nothing
+    // and leaves `Hang` scripted for the second call.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.seen.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the client did not see the request within 10 seconds"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     cancel.cancel();
@@ -360,6 +373,38 @@ fn a_cancelled_call_frees_its_lease_holder_and_place() {
     assert!(
         matches!(end, StreamItem::End(ref e) if e.finish == Finish::Cancelled),
         "{end:?}"
+    );
+    drop(first);
+    assert_eq!(
+        runtime_.held.load(Ordering::SeqCst),
+        0,
+        "the lease dropped with the call"
+    );
+    let (_, end) = drain(&mut call(&host, request("m")));
+    assert!(
+        matches!(end, StreamItem::End(_)),
+        "the place was freed: {end:?}"
+    );
+}
+
+#[test]
+fn a_call_cancelled_while_it_takes_its_lease_frees_it_and_its_place() {
+    let rt = runtime();
+    // One slot: k = 1, so a place that was not freed would block the next call for good.
+    let (runtime_, client) = (Runtime::new(1, Some(500)), Arc::new(Local::default()));
+    let (host, _usage, _events) = local_host(&rt, &runtime_, &client, "root");
+    let cancel = CancelToken::new();
+    *runtime_.cancel_on_acquire.lock().unwrap() = Some(cancel.clone());
+    // No script: whether or not the request is sent before the cancel is seen, nothing hangs.
+    let mut first = Arc::clone(&host).stream(frame(&scope()), effect(&cancel), request("m"));
+    let (_, end) = drain(&mut first);
+    assert!(
+        matches!(end, StreamItem::End(ref e) if e.finish == Finish::Cancelled),
+        "{end:?}"
+    );
+    assert!(
+        runtime_.cancel_on_acquire.lock().unwrap().is_none(),
+        "cancelled inside acquire_with"
     );
     drop(first);
     assert_eq!(

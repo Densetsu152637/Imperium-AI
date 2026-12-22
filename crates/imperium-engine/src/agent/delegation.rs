@@ -1990,6 +1990,11 @@ pub(super) async fn run_subagent(
         }
     }
     let wants_result = super::result::requested(&text);
+    let mut text = text;
+    if wants_result && let Some(guidance) = super::result::inbox_guidance(&agent) {
+        text.push_str("\n\n");
+        text.push_str(&guidance);
+    }
     let mut outcome = agent.run_turn(text, None).await;
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.

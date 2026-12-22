@@ -105,7 +105,7 @@ impl Agent {
             preamble.clone(),
         );
         side.safe_points = Some(Arc::clone(&watch) as Arc<dyn crate::ratio::SafePoints>);
-        let (turn, usage) = self
+        let run = self
             .drive_ratio(harness, side, &text, index, &mut jobs, &watch)
             .await;
         forward.abort();
@@ -116,8 +116,7 @@ impl Agent {
             harness,
             sub,
             preamble.message(text),
-            turn,
-            usage,
+            run,
             cancelled,
             stopped,
         )
@@ -312,7 +311,7 @@ impl Agent {
         index: usize,
         jobs: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ratio::DispatchJob>,
         watch: &RatioLoopWatch,
-    ) -> (crate::ratio::HarnessTurn, Usage) {
+    ) -> crate::ratio::HarnessRun {
         let turn =
             crate::ratio::run_harness_turn(harness, side, text, i64::try_from(index).unwrap_or(0));
         let mut turn = std::pin::pin!(turn);
@@ -333,12 +332,20 @@ impl Agent {
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
         message: (String, crate::breakdown::Spans),
-        turn: crate::ratio::HarnessTurn,
-        usage: Usage,
+        run: crate::ratio::HarnessRun,
         cancelled: bool,
         stopped: Option<String>,
     ) -> TurnOutcome {
+        let crate::ratio::HarnessRun {
+            turn,
+            usage,
+            appended,
+        } = run;
         self.cancelled |= cancelled;
+        // Tool-free turns never pass through serve_dispatch, so record their inline context here.
+        if appended {
+            self.note_turn_appended();
+        }
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
