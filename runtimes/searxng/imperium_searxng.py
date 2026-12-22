@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-MIT-No-AI
+# SPDX-License-Identifier: MIT
+# Stays MIT (see LICENSE-MIT here): it runs in process with AGPL-3.0 code.
 """Imperium's launcher for the managed, loopback-only SearXNG instance.
 
 Run by its absolute path, under the venv's Python in isolated mode:
