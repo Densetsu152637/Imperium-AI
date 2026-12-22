@@ -1,5 +1,6 @@
 //! A `model.chat`: the conversation's request, its stream collected into a reply.
 
+use super::call::AskAgain;
 use super::conv::Snapshot;
 use super::requests::options_of;
 use super::thinking::caps_itself;
@@ -216,10 +217,18 @@ impl ChatCall {
             seam: self.seam.clone(),
             route,
             context,
+            ask_again: Some(AskAgain {
+                turn: Arc::clone(&self.host.requests),
+                max_steps: self.host.info.max_steps,
+                gate: self.host.gate.clone(),
+                ledgers: self.frame.ledgers.clone(),
+                node: self.frame.node,
+            }),
             ..self.request(messages, self.tools.clone())
         };
         // The turn may have ended while a summary was written (the user's plain No, a stop).
         self.still_wanted()?;
+        self.host.requests.count();
         let mut stream = self
             .host
             .start_stream(&self.frame, self.cx.clone(), request, self.main);
@@ -269,6 +278,7 @@ impl ChatCall {
                 .then(|| prompt_tokens(&messages, &tools)),
             route: crate::runtime::Route::default(),
             context: None,
+            ask_again: None,
             messages,
             tools,
         }

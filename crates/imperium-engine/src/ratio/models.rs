@@ -312,6 +312,8 @@ pub(super) struct StreamRequest {
     pub(super) route: Route,
     /// Accounting for the exact conversation request, when it belongs to a session agent.
     pub(super) context: Option<super::accounting::RequestContext>,
+    /// A `model.chat`'s: what a second request after an empty answer is checked against.
+    pub(super) ask_again: Option<super::call::AskAgain>,
 }
 
 /// Who is told of one model call, and as whom.

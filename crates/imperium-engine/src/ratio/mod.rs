@@ -303,6 +303,8 @@ pub struct RatioHost {
     /// The main conversation's latest reply was an answer, with no tool call: a harness agent's
     /// call from here on checks it, which the session is told once.
     answered: AtomicBool,
+    /// This turn's `model.chat` requests.
+    requests: Arc<call::TurnRequests>,
     text: Option<Arc<dyn TextSink>>,
     observer: Option<Arc<dyn Observer>>,
     safe_points: Option<Arc<dyn SafePoints>>,
@@ -471,6 +473,7 @@ impl RatioHost {
             entry_may_replace: config.entry_may_replace,
             turn_appended: Mutex::new(false),
             answered: AtomicBool::new(false),
+            requests: Arc::default(),
             text: config.text,
             observer: config.observer,
             safe_points: config.safe_points,
@@ -558,6 +561,7 @@ impl RatioHost {
         *lock(&self.seed) = fresh_seed();
         *lock(&self.turn_appended) = false;
         self.answered.store(false, Ordering::SeqCst);
+        self.requests.clear();
         lock(&self.memories_used).clear();
         *lock(&self.turn_input) = None;
         self.approvals.new_turn();

@@ -568,6 +568,14 @@ fn a_context_overflow_before_any_delta_is_sent_once_more_with_two_charges() {
     assert_eq!(asked.len(), 2);
     assert!(asked[1].1.uncapped, "the resend is uncapped");
     assert_eq!(usage.charges().len(), 2, "a charge per attempt");
+    let StreamItem::End(end) = end else {
+        panic!("the call ends");
+    };
+    let charged: u64 = usage.charges().iter().map(|(_, u)| u.input_tokens).sum();
+    assert_eq!(
+        end.usage.input_tokens, charged,
+        "the program is told of both attempts"
+    );
 }
 
 #[test]

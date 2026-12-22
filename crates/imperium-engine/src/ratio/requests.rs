@@ -129,6 +129,7 @@ impl RatioHost {
                 prompt_tokens,
                 route: crate::runtime::Route::default(),
                 context: None,
+                ask_again: None,
             },
             false,
         ))
