@@ -113,7 +113,7 @@ impl ChatClient for Script {
         let thinks = calls > self.think_after
             && self
                 .thinkers
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok();

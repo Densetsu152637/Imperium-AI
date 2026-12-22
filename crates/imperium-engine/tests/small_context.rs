@@ -506,8 +506,7 @@ async fn first_call(
     })
     .unwrap();
     turn(&session, "hello").await;
-    let first = recorder.seen.lock().unwrap()[0].clone();
-    first
+    recorder.seen.lock().unwrap()[0].clone()
 }
 
 #[tokio::test]
