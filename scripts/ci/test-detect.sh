@@ -396,6 +396,12 @@ change packages/protocol/index.ts x
 expect "a shared package edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
 change pnpm-lock.yaml x
 expect "a pnpm lock edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+change mods/example/src/view.ts x
+expect "a linted file outside the interface runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+change eslint.config.mjs x
+expect "a lint configuration edit runs the web job" true "$(pr_output web "$before" pull_request experimental '[]')"
+change mods/example/notes.json x
+expect "a file the lint does not read skips the web job" false "$(pr_output web "$before" pull_request experimental '[]')"
 change crates/imperium-limits/src/lib.rs x
 expect "a limits crate edit runs Windows" true "$(pr_output windows "$before" pull_request experimental '[]')"
 change apps/desktop/src-tauri/tauri.conf.json x
