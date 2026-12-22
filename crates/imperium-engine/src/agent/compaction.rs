@@ -470,8 +470,8 @@ impl Agent {
         if let Some(trigger) = trigger {
             aim = aim.min(trigger * compact::BELOW_TRIGGER_PERCENT / 100);
         }
-        let room = (aim.saturating_sub(base) / 2)
-            .min(aim.saturating_sub(base + required_tokens + useful));
+        let room =
+            (aim.saturating_sub(base) / 2).min(aim.saturating_sub(base + required_tokens + useful));
         self.sync_pins();
         let (keep, keep_tokens) = self.keep_through(&before.messages, room);
         let fixed = base + keep_tokens;
