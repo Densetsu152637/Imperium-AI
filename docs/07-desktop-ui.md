@@ -193,7 +193,7 @@ on new text, tool groups opening or closing, and Markdown re-rendering leave the
 alone (the browser's scroll anchoring keeps what is on screen still). A quiet **Jump to latest**
 pill with a down arrow floats over the bottom of the transcript while it is not at the end; it
 shows how many items arrived since following stopped, or a dot when only streamed text did.
-Choosing it, scrolling back to within 32 px of the bottom, sending a message, or opening another
+Choosing it, scrolling back down to within 32 px of the bottom, sending a message, or opening another
 session or subagent follows again. A session search hit stops following so the hit stays in view.
 The rules are pure functions in `packages/client/src/sessions/follow.ts` (tested in `packages/client/test/follow.test.ts`);
 `sessions/useFollowScroll.ts` wires them to the transcript for both views, and
