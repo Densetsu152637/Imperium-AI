@@ -1,6 +1,6 @@
 //! Finding or downloading the `uv` the install uses.
 
-use super::fetch::{GITHUB_API, download_host_ok, sha256_file};
+use super::fetch::{GITHUB, download_host_ok, sha256_file};
 use super::install::{Event, Tools};
 use super::plan::{Plan, UvAsset};
 use std::path::Path;
@@ -32,9 +32,9 @@ pub fn uv_dir(data_dir: &Path, plan: &Plan) -> PathBuf {
     data_dir.join("runtimes").join("uv").join(&plan.uv_version)
 }
 
-/// The pinned uv release, downloaded under `<data>/runtimes/uv/<version>` and checked against both
-/// the digest pinned here and the one GitHub publishes. A uv on `PATH` is never used: what runs
-/// the install is what was verified. Returns its path.
+/// The pinned uv release, downloaded under `<data>/runtimes/uv/<version>` from its fixed release
+/// address, without GitHub's API, and checked against the digest pinned here. A uv on `PATH` is
+/// never used: what runs the install is what was verified. Returns its path.
 pub(super) fn provide_uv(
     data_dir: &Path,
     plan: &Plan,
@@ -65,48 +65,17 @@ pub(super) fn download_uv(
     asset: &UvAsset,
     tools: &Tools<'_>,
 ) -> Result<PathBuf, String> {
-    let release_url = format!(
-        "{GITHUB_API}/repos/astral-sh/uv/releases/tags/{}",
-        plan.uv_version
+    let url = format!(
+        "{GITHUB}/astral-sh/uv/releases/download/{}/{}",
+        plan.uv_version, asset.name
     );
-    if !download_host_ok(&release_url) {
+    if !download_host_ok(&url) {
         return Err("uv's release address is not a GitHub address".into());
     }
-    let release_file = dir.join("release.json");
+    let archive = dir.join(&asset.name);
     tools
         .fetch
-        .get(&release_url, "application/vnd.github+json", &release_file)?;
-    let release: serde_json::Value = std::fs::read_to_string(&release_file)
-        .map_err(|error| error.to_string())
-        .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))?;
-    let listed = release["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|item| item["name"].as_str() == Some(asset.name.as_str()))
-        .ok_or_else(|| format!("uv {} lists no {}", plan.uv_version, asset.name))?;
-    let url = listed["url"].as_str().unwrap_or_default();
-    let prefix = format!("{GITHUB_API}/repos/astral-sh/uv/releases/assets/");
-    let id = url.strip_prefix(prefix.as_str()).unwrap_or_default();
-    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("{url:?} is not an official uv release asset"));
-    }
-    // Both sources must agree: the digest pinned here and the one GitHub publishes.
-    let published = listed["digest"]
-        .as_str()
-        .and_then(|digest| digest.strip_prefix("sha256:"))
-        .map(str::to_ascii_lowercase);
-    if published.as_deref() != Some(asset.sha256.as_str()) {
-        return Err(format!(
-            "uv {}'s {} has the digest {} on GitHub, not the pinned {}; nothing was installed",
-            plan.uv_version,
-            asset.name,
-            published.unwrap_or_else(|| "none".to_string()),
-            asset.sha256
-        ));
-    }
-    let archive = dir.join(&asset.name);
-    tools.fetch.get(url, "application/octet-stream", &archive)?;
+        .get(&url, "application/octet-stream", &archive)?;
     let actual = sha256_file(&archive).map_err(|error| error.to_string())?;
     if actual != asset.sha256 {
         return Err(format!(
@@ -116,6 +85,5 @@ pub(super) fn download_uv(
     }
     crate::runtime::extract(&archive, dir).map_err(|error| error.to_string())?;
     let _ = std::fs::remove_file(&archive);
-    let _ = std::fs::remove_file(&release_file);
     find_file(dir, uv_program_name(), 3).ok_or_else(|| format!("{} holds no uv", asset.name))
 }
