@@ -1463,8 +1463,8 @@ outside the session's folders or one a permission rule guards is reported and no
   (`permission_withdrawn`, not denied: the model is not told the user refused) and the call
   waits for the resume, where it is asked again; the session shows as stopped, not asking. A
   tool call in flight finishes first (reads running together in a
-  [parallel run](#parallel-reads-implemented) are dropped and read again in order, with the
-  same results). A model request in
+  [parallel run](#parallel-reads-implemented) are dropped and read again in order on resume, with
+  the same results), and the other calls of the same answer wait for the resume. A model request in
   flight is cancelled (a notice says so) and sent again on resume. While halted, an agent
   holds no local-model slot: it is asleep to the runtime (`waiting`), which may swap the model
   out and save the slot. `hold_while_stopped` in the engine is the single place where an

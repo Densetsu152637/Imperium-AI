@@ -334,6 +334,7 @@ impl Agent {
                 return self.ended(end, usage, calls);
             }
             for call in tool_calls {
+                self.wait_while_stopped().await;
                 self.last_tool_ok.store(false, Ordering::SeqCst);
                 let output = self.run_tool(&call).await;
                 self.messages.push(ChatMessage::Tool {

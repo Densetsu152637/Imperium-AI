@@ -458,3 +458,64 @@ async fn a_compaction_summary_counts_as_a_model_call() {
             if model == "a:model" && usage.prompt_tokens == 700 && usage.completion_tokens == 40
     )));
 }
+
+/// Stops the session when it is asked about the summary's call: after the compaction began and
+/// before its request is sent.
+#[derive(Debug, Default)]
+struct StopAtSummary(
+    Mutex<
+        Option<(
+            std::sync::Weak<Session>,
+            tokio::sync::broadcast::Receiver<AgentEvent>,
+        )>,
+    >,
+);
+
+impl BudgetGate for StopAtSummary {
+    fn check(&self, _spec: &str) -> BudgetVerdict {
+        if let Some((session, events)) = self.0.lock().unwrap().as_mut() {
+            while let Ok(event) = events.try_recv() {
+                if matches!(event.event, SessionEvent::CompactionStarted { .. }) {
+                    session.upgrade().unwrap().stop();
+                }
+            }
+        }
+        BudgetVerdict::Go
+    }
+
+    fn confirm(&self, _key: &str) {}
+}
+
+#[tokio::test]
+async fn a_stop_during_a_compaction_sends_no_summary_request() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "word ".repeat(1_500)).unwrap();
+    let gate = Arc::new(StopAtSummary::default());
+    let session = Arc::new(start_gated(
+        &url,
+        dir.path(),
+        Some(0.85),
+        Some(Arc::clone(&gate) as Arc<dyn BudgetGate>),
+    ));
+    *gate.0.lock().unwrap() = Some((Arc::downgrade(&session), session.subscribe()));
+    let mut events = session.subscribe();
+    session
+        .send("read a.txt until you are done".into())
+        .unwrap();
+    // The compaction is given up, which a notice says.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !matches!(
+            events.recv().await.unwrap().event,
+            SessionEvent::Notice { ref message } if message.contains("could not be compacted")
+        ) {}
+    })
+    .await
+    .expect("the compaction ends with the stop");
+    assert!(session.is_stopped());
+    let turns = fake.turns().len();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fake.summaries(), 0);
+    assert_eq!(fake.turns().len(), turns, "no call while stopped");
+}

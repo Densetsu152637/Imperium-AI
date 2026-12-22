@@ -1328,9 +1328,14 @@ impl Connection {
         self.state
             .release_taken_over(&params.session_id, self.release_id);
         // A message that starts a turn waits on the session's budgets; steering
-        // joins a running turn, which always finishes.
+        // joins a running turn, which always finishes. When only a subagent works,
+        // there is no turn to join: the message starts one.
         let steering = params.mode == Some(imperium_protocol::session::SendMode::Steer)
-            && session.status().0 == imperium_protocol::session::SessionStatus::Working;
+            && session.status().0 == imperium_protocol::session::SessionStatus::Working
+            && session.agents().iter().any(|agent| {
+                agent.agent_id == imperium_protocol::session::ROOT_AGENT
+                    && agent.status == imperium_protocol::session::AgentStatus::Running
+            });
         if !steering {
             crate::budgets::check(
                 &self.state,
