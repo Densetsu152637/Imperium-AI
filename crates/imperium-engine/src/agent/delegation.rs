@@ -235,8 +235,44 @@ impl Agent {
             (None, Some(model)) => Some(model),
             _ => None,
         };
+        // The file's `tier` (economy, specialist, frontier) wins over its `model`; a call's model
+        // overrides both. A tier this build does not know is told, and the model is used.
+        let mut file_notes = Vec::new();
+        let file_tier = match (
+            &args.model,
+            named_def.as_ref().and_then(|def| def.tier.as_deref()),
+        ) {
+            (None, Some(text)) => match parse_file_tier(text) {
+                Some(tier) => Some(tier),
+                None => {
+                    file_notes.push(format!(
+                        "the agent {} has the tier {text:?}, which is not economy, specialist or \
+                         frontier, so its model (if any) was used",
+                        named_def.as_ref().map_or("", |def| def.name.as_str())
+                    ));
+                    None
+                }
+            },
+            _ => None,
+        };
+        let file_model = file_model.filter(|_| file_tier.is_none());
         let inherit_model = file_model == Some("inherit");
         let file_model = file_model.filter(|_| !inherit_model);
+        // A Claude tier alias (`haiku`, `sonnet`, `opus`, or a `claude-` id of one) in a file with
+        // no `tier` names a tier of Imperium's own, not a model, unless the model table has a row
+        // of exactly that name.
+        let alias_tier = file_tier.or_else(|| {
+            file_model
+                .filter(|wanted| {
+                    !self
+                        .shared
+                        .catalog
+                        .iter()
+                        .any(|row| row.id == *wanted || row.model.spec == *wanted)
+                })
+                .and_then(claude_alias_tier)
+        });
+        let file_model = file_model.filter(|_| alias_tier.is_none());
         let session_id = self.shared.session_id.clone();
         let request_by = |named, deadline_s| {
             task_request(
@@ -278,7 +314,6 @@ impl Agent {
         } else {
             Tier::Basic
         };
-        let mut file_notes = Vec::new();
         // The agent file's model (or the session's, for `inherit`) is kept when it would miss
         // the deadline, since the user chose it; the delegator is told.
         let deadline_note = |spec: &str, agent: &str, notes: &mut Vec<String>| {
@@ -319,6 +354,27 @@ impl Agent {
                          this task requires (its tier, location or capabilities), so the task \
                          was routed normally",
                         def.name
+                    ));
+                }
+            } else if let Some(alias) = alias_tier {
+                // The alias is a preference for a tier: the best model of at least that tier that
+                // the task's call and rules allow, else normal routing (already in `routed`).
+                let tiered = crate::model::route_noted_floor(
+                    &self.shared.catalog,
+                    &self.shared.routing,
+                    &self.model,
+                    request(None),
+                    floor.max(alias),
+                    self.shared.local.as_deref(),
+                );
+                if !tiered.fell_back && location_ok(tiered.model.local) {
+                    routed = tiered;
+                } else {
+                    file_notes.push(format!(
+                        "the agent {} asks for the {} tier, and no model of it is available that meets what \
+                         this task requires, so the task was routed normally",
+                        def.name,
+                        alias.as_str()
                     ));
                 }
             } else if let Some(wanted) = file_model {
@@ -773,16 +829,51 @@ impl Agent {
         Ok(())
     }
 
-    /// `model`'s context window without loading it: the table's, or for a local model the
-    /// one its launch settings plan.
+    /// `model`'s context window without loading it: a hosted model's table value; for a local
+    /// model the one it is served or planned with, or the table's when that is smaller (a table
+    /// value larger than what the server holds would put compaction past the real limit).
     pub(super) fn known_window(&self, model: &ResolvedModel) -> Option<u64> {
-        model.context_window.or_else(|| {
-            self.shared
-                .local
-                .as_deref()
-                .filter(|_| model.local)
-                .and_then(|local| local.planned_context(&model.model))
-        })
+        let planned = self.planned_for(model);
+        let planned = match (planned, self.learned_for(model)) {
+            (Some(planned), Some(learned)) => Some(planned.min(learned)),
+            (planned, learned) => learned.or(planned),
+        };
+        crate::runtime::local_first_window(model.context_window, planned)
+    }
+
+    /// The window the local runtime plans `model` with, if it says.
+    pub(super) fn planned_for(&self, model: &ResolvedModel) -> Option<u64> {
+        self.shared
+            .local
+            .as_deref()
+            .filter(|_| model.local)
+            .and_then(|local| local.planned_context(&model.model))
+    }
+
+    /// The window a local server's own refusal reported for `model`, if this agent has had one
+    /// and the runtime still plans the window it did then (a restart with a new pool starts
+    /// afresh).
+    pub(super) fn learned_for(&self, model: &ResolvedModel) -> Option<u64> {
+        let planned = self.planned_for(model);
+        self.learned_window
+            .as_ref()
+            .filter(|(id, _, then)| model.local && *id == model.model && *then == planned)
+            .map(|(_, window, _)| *window)
+    }
+
+    /// Tokens of reply a mid-turn compaction leaves free on this agent's model: a local model's
+    /// reply reserve (its configurable reply cap), or [`compact::REPLY_HEADROOM_TOKENS`] when the
+    /// runtime cannot tell; none for a hosted model, whose window is the provider's to manage
+    /// (its trigger stays the configured share).
+    pub(super) fn reply_headroom(&self) -> u64 {
+        if !self.model.local {
+            return 0;
+        }
+        self.shared
+            .local
+            .as_deref()
+            .and_then(|local| local.reply_reserve(&self.model.model))
+            .unwrap_or(compact::REPLY_HEADROOM_TOKENS)
     }
 
     /// The window of this agent's current model to guard against: the table's for a hosted
@@ -1485,6 +1576,35 @@ pub(super) struct Retry {
     pub(super) labelled: u32,
 }
 
+/// The tier a file's `tier` field names: `economy`, `specialist` or `frontier` (any case).
+fn parse_file_tier(text: &str) -> Option<Tier> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "economy" => Some(Tier::Basic),
+        "specialist" => Some(Tier::Standard),
+        "frontier" => Some(Tier::Frontier),
+        _ => None,
+    }
+}
+
+/// The tier of Imperium's own that a Claude model alias stands for: `haiku`, `sonnet` and `opus`
+/// or a `claude-` id with one of them in its name, current or legacy (any case). `None` for any
+/// other name.
+fn claude_alias_tier(name: &str) -> Option<Tier> {
+    let lower = name.trim().to_ascii_lowercase();
+    let family = |word: &str| match word {
+        "haiku" => Some(Tier::Basic),
+        "sonnet" => Some(Tier::Standard),
+        "opus" => Some(Tier::Frontier),
+        _ => None,
+    };
+    match lower.strip_prefix("claude-") {
+        None => family(&lower),
+        // `claude-sonnet-4-5`, and the older `claude-3-5-sonnet-20241022`: the first segment
+        // that names a family decides.
+        Some(rest) => rest.split(['-', '@', '[']).find_map(family),
+    }
+}
+
 /// What a delegating call asks routing for.
 fn task_request<'a>(
     named: Option<&'a str>,
@@ -1889,6 +2009,11 @@ pub(super) async fn run_subagent(
         }
     }
     let wants_result = super::result::requested(&text);
+    let mut text = text;
+    if wants_result && let Some(guidance) = super::result::inbox_guidance(&agent) {
+        text.push_str("\n\n");
+        text.push_str(&guidance);
+    }
     let mut outcome = agent.run_turn(text, None).await;
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.
@@ -2373,5 +2498,57 @@ mod label_tests {
         assert!(stopped_on_cancel(done(), Some("user:worker"), true, false).ok);
         assert!(stopped_on_cancel(done(), None, true, true).ok);
         assert!(stopped_on_cancel(done(), Some("user:worker"), false, false).ok);
+    }
+
+    #[test]
+    fn a_local_window_is_never_larger_than_what_the_server_holds() {
+        use crate::runtime::local_first_window;
+        // A table value larger than the planned context is not believed for a local model.
+        assert_eq!(
+            local_first_window(Some(262_144), Some(188_370)),
+            Some(188_370)
+        );
+        // A smaller table value is the user's own limit and stays.
+        assert_eq!(
+            local_first_window(Some(32_768), Some(188_370)),
+            Some(32_768)
+        );
+        assert_eq!(local_first_window(None, Some(65_536)), Some(65_536));
+        // A hosted model (nothing planned) keeps its table value.
+        assert_eq!(local_first_window(Some(200_000), None), Some(200_000));
+        assert_eq!(local_first_window(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn claude_aliases_map_to_tiers_in_any_case() {
+        assert_eq!(claude_alias_tier("haiku"), Some(Tier::Basic));
+        assert_eq!(claude_alias_tier("Sonnet"), Some(Tier::Standard));
+        assert_eq!(claude_alias_tier("OPUS"), Some(Tier::Frontier));
+        assert_eq!(claude_alias_tier("claude-haiku-4-5"), Some(Tier::Basic));
+        assert_eq!(claude_alias_tier("Claude-Sonnet-4-5"), Some(Tier::Standard));
+        assert_eq!(claude_alias_tier("claude-opus"), Some(Tier::Frontier));
+        assert_eq!(
+            claude_alias_tier("claude-3-haiku-20240307"),
+            Some(Tier::Basic)
+        );
+        assert_eq!(
+            claude_alias_tier("Claude-3-5-Sonnet-20241022"),
+            Some(Tier::Standard)
+        );
+        assert_eq!(
+            claude_alias_tier("claude-3-opus-latest"),
+            Some(Tier::Frontier)
+        );
+        assert_eq!(claude_alias_tier("claude-3-sonnetish"), None);
+        assert_eq!(claude_alias_tier("claude-instant-1"), None);
+        assert_eq!(claude_alias_tier("sonnet-4-5"), None);
+        assert_eq!(claude_alias_tier("sonnetish"), None);
+        assert_eq!(claude_alias_tier("inherit"), None);
+        assert_eq!(claude_alias_tier("qwen:7b"), None);
     }
 }

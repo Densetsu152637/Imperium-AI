@@ -202,6 +202,7 @@ mod tests {
             context_auto: false,
             pool_tokens: 16_384,
             pool_fixed: false,
+            pool_start_auto: false,
             pool_max: 16_384,
             pool_clamped: false,
             slots: 2,

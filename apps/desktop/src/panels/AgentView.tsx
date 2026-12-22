@@ -257,6 +257,7 @@ export function AgentView({
 
       <Composer
         sessionId={session.summary.session_id}
+        draftKey={`${session.summary.session_id}/${task.taskId}`}
         busy={running}
         hidden={archived}
         client={client}

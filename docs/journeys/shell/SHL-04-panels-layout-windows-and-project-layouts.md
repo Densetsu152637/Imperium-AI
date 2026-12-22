@@ -19,7 +19,7 @@ Steps
 | 9 | Presets | Settings -> Panels -> "Layout presets": "Export..." / "Import..." | Export writes a JSON file (panel places, closed panels and modules, never code); Import shows "Replace the current layout with "<name>"?" with Replace and Cancel |
 | 10 | Project layout | Row "Project layout": "Save as project layout" / "Use global layout" | The environment gets its own layout (titlebar badge "Project layout", title "<env> uses its own layout; Settings -> Panels switches back to the global one"); a repo layout shows the badge "Repo layout" (title "...from .imperium/layout.json in the repository...") or "Repo layout ignored" with the reason |
 | 11 | Reset | "Reset layout" (also in Data and storage) | Defaults restored (Files starts closed) |
-| 12 | Narrow window | Resize below the column minimums | Panels move into sheets with a close button ("Close <label>"); titlebar "More panels" reaches the rest |
+| 12 | Narrow window | Resize below the column minimums | Panels move into sheets with a close button ("Close <label>"); titlebar "More panels" reaches the rest. Below 600 px "Edit layout" is dimmed but focusable (aria-disabled); pressing it shows the toast "Editing the layout needs a window at least 600 px wide. Widen the window, then try again." and no editor opens |
 
 Settings covered here (app settings / local layout documents)
 Panel visibility, layout and detached windows are stored in the layout document (not in `AppSettings`); `restoreSession` is exercised in SHL-06.
@@ -50,3 +50,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: below 600 px "Edit layout" stays focusable (aria-disabled); pressing it shows the toast "Editing the layout needs a window at least 600 px wide. Widen the window, then try again." (F-11).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: step 12 carries the narrow Edit layout result (was a note only).

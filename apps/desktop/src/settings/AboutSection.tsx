@@ -18,7 +18,7 @@ export function AboutSection({ updates, client, onStartTour }: { updates: Update
         <button onClick={onStartTour}>Take the tour</button>
       </Row>
       <Row label="Source" description="Code, releases, and issues.">
-        <span>github.com/Densetsu152637/Imperium-AI</span>
+        <span>github.com/Densetsu152637/Imperium-App</span>
       </Row>
     </>
   );

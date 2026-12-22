@@ -1,6 +1,7 @@
 //! A turn run by a Ratio harness: the harness's `@turn` (or a subagent's `@task`) entry makes
 //! the turn's model calls through a host built from this agent's authority.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use super::ratio_events::RatioEvents;
@@ -8,6 +9,13 @@ use super::*;
 
 /// What a profile's report says when its loop stopped at the step cap (`agents.max_steps`).
 const STEP_LIMIT_NOTE: &str = "stopped at the step limit";
+
+struct RatioHistory {
+    system: String,
+    system_spans: crate::breakdown::Spans,
+    messages: Vec<crate::ratio::ConvMessage>,
+    spans: HashMap<usize, crate::breakdown::Spans>,
+}
 
 impl Agent {
     /// One turn of the session's Ratio harness: the message goes to its `@turn` entry, which
@@ -64,8 +72,11 @@ impl Agent {
         // the conversation the harness is seeded with, and the required context goes in the
         // message itself.
         lock(&self.inline_pending).clear();
-        let history: Vec<String> = self.ratio_history().1.into_iter().map(|m| m.text).collect();
-        let serving = super::run::Serving::Inline { history: &history };
+        let history = self.ratio_history();
+        let prior_text: Vec<String> = history.messages.iter().map(|m| m.text.clone()).collect();
+        let serving = super::run::Serving::Inline {
+            history: &prior_text,
+        };
         let parts = self.turn_parts(&text, context, rendered.text, serving);
         let preamble = self.preamble(parts);
         let model = self.model.clone();
@@ -77,21 +88,38 @@ impl Agent {
         // The program's tool calls come back here and run through this agent's own path,
         // between the harness's steps.
         let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let side = self.ratio_side(
+        let (turn_cancel, forward) = turn_token(&cancel);
+        let watch = Arc::new(RatioLoopWatch::new(
+            self.shared.loop_guard,
+            turn_cancel.clone(),
+        ));
+        let mut side = self.ratio_side(
             harness,
             sub,
             &text,
             &model,
-            &cancel,
+            &turn_cancel,
             index,
             calls,
+            history,
             preamble.clone(),
         );
-        let (turn, usage) = self
-            .drive_ratio(harness, side, &text, index, &mut jobs)
+        side.safe_points = Some(Arc::clone(&watch) as Arc<dyn crate::ratio::SafePoints>);
+        let run = self
+            .drive_ratio(harness, side, &text, index, &mut jobs, &watch)
             .await;
+        forward.abort();
+        // A turn the loop guard ended says so, and was not cancelled by anyone.
+        let stopped = watch.stopped();
         let cancelled = cancel.is_cancelled();
-        self.settle_ratio(harness, sub, preamble.message(text), turn, usage, cancelled)
+        self.settle_ratio(
+            harness,
+            sub,
+            preamble.message(text),
+            run,
+            cancelled,
+            stopped,
+        )
     }
 
     /// The checks before a harness turn runs, each ending it as a failed turn: a cancellation
@@ -127,33 +155,41 @@ impl Agent {
     /// The system prompt and the conversation so far as the harness reads them. What earlier
     /// turns left carries the labels the conversation holds: a secret an earlier turn read keeps
     /// the whole conversation from a hosted model.
-    fn ratio_history(&self) -> (String, Vec<crate::ratio::ConvMessage>) {
-        let system = match self.messages.first() {
-            Some(ChatMessage::System { content }) => content.clone(),
-            _ => String::new(),
+    fn ratio_history(&self) -> RatioHistory {
+        let (system, system_spans) = match self.messages.first() {
+            Some(ChatMessage::System { content }) => (
+                content.clone(),
+                self.spans.get(&0).cloned().unwrap_or_default(),
+            ),
+            _ => (String::new(), Vec::new()),
         };
         let labels = ::ratio::Labels::from_bits(self.labelled);
-        let history = self
-            .messages
-            .iter()
-            .filter_map(|m| match m {
-                ChatMessage::User { content, .. } => Some(crate::ratio::ConvMessage::new(
-                    "user",
-                    content.clone(),
-                    labels,
-                )),
+        let mut messages = Vec::new();
+        let mut spans = HashMap::new();
+        for (index, message) in self.messages.iter().enumerate() {
+            let (role, content) = match message {
+                ChatMessage::User { content, .. } => ("user", content),
                 ChatMessage::Assistant {
                     content: Some(text),
                     tool_calls,
-                } if tool_calls.is_empty() => Some(crate::ratio::ConvMessage::new(
-                    "assistant",
-                    text.clone(),
-                    labels,
-                )),
-                _ => None,
-            })
-            .collect();
-        (system, history)
+                } if tool_calls.is_empty() => ("assistant", text),
+                _ => continue,
+            };
+            if let Some(parts) = self.spans.get(&index) {
+                spans.insert(messages.len(), parts.clone());
+            }
+            messages.push(crate::ratio::ConvMessage::new(
+                role,
+                content.clone(),
+                labels,
+            ));
+        }
+        RatioHistory {
+            system,
+            system_spans,
+            messages,
+            spans,
+        }
     }
 
     /// What the harness is given of this agent: its model and client, authority, tools,
@@ -168,13 +204,14 @@ impl Agent {
         cancel: &::ratio::CancelToken,
         index: usize,
         calls: tokio::sync::mpsc::UnboundedSender<crate::ratio::DispatchJob>,
+        history: RatioHistory,
         preamble: crate::turn_message::TurnPreamble,
     ) -> crate::ratio::AgentSide {
         let bridge = Arc::new(RatioEvents::new(Arc::clone(&self.shared), self.id.clone()));
         let shared = Arc::clone(&self.shared);
         let agent_id = self.id.clone();
-        let (system, history) = self.ratio_history();
-        let tools = self.tool_universe().0;
+        let (tools, tool_categories) = self.tool_universe();
+        let context_accounting = crate::ratio::ContextAccounting::new(&tools, tool_categories);
         let info = crate::ratio::SessionFacts {
             id: self.shared.session_id.clone(),
             title: String::new(),
@@ -221,8 +258,11 @@ impl Agent {
             info,
             plan: Some(Arc::clone(&self.plan)),
             dispatcher: Some(Arc::new(crate::ratio::AgentDispatch(calls))),
-            system,
-            history,
+            system: history.system,
+            system_spans: history.system_spans,
+            history: history.messages,
+            history_spans: history.spans,
+            context_accounting,
             text: Some(Arc::clone(&bridge) as Arc<dyn crate::ratio::TextSink>),
             observer: Some(bridge as Arc<dyn crate::ratio::Observer>),
             runtime: tokio::runtime::Handle::current(),
@@ -242,6 +282,8 @@ impl Agent {
                 self.workspace.clone(),
             ))),
             preamble,
+            // Set by the turn, which owns the loop watch.
+            safe_points: None,
         }
     }
 
@@ -268,14 +310,15 @@ impl Agent {
         text: &str,
         index: usize,
         jobs: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ratio::DispatchJob>,
-    ) -> (crate::ratio::HarnessTurn, Usage) {
+        watch: &RatioLoopWatch,
+    ) -> crate::ratio::HarnessRun {
         let turn =
             crate::ratio::run_harness_turn(harness, side, text, i64::try_from(index).unwrap_or(0));
         let mut turn = std::pin::pin!(turn);
         loop {
             tokio::select! {
                 done = &mut turn => break done,
-                Some(job) = jobs.recv() => self.serve_dispatch(job).await,
+                Some(job) = jobs.recv() => self.serve_dispatch(job, watch).await,
             }
         }
     }
@@ -283,16 +326,26 @@ impl Agent {
     /// Takes the harness's finished turn into the conversation and ends the turn: its notices,
     /// the message (`message`, as built for a native turn, with its parts' spans) and the reply
     /// (or the failure), and the labels it left on the conversation.
+    #[allow(clippy::too_many_arguments)]
     fn settle_ratio(
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
         message: (String, crate::breakdown::Spans),
-        turn: crate::ratio::HarnessTurn,
-        usage: Usage,
+        run: crate::ratio::HarnessRun,
         cancelled: bool,
+        stopped: Option<String>,
     ) -> TurnOutcome {
+        let crate::ratio::HarnessRun {
+            turn,
+            usage,
+            appended,
+        } = run;
         self.cancelled |= cancelled;
+        // Tool-free turns never pass through serve_dispatch, so record their inline context here.
+        if appended {
+            self.note_turn_appended();
+        }
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
@@ -346,6 +399,10 @@ impl Agent {
             Err((kind, message)) => {
                 if labelled {
                     self.emit_labelled();
+                }
+                if let Some(message) = stopped {
+                    // Ended by the loop guard, as the native loop ends a looping turn.
+                    return self.fail_unfinished(message, usage);
                 }
                 let message = if cancelled {
                     format!("Cancelled while the harness {} ran.", harness.program.name)

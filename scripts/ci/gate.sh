@@ -2,17 +2,23 @@
 # The `CI gate` job's verdict. NEEDS is `toJSON(needs)` of the gate job: each job's result and the
 # detect job's outputs. It fails when:
 #   - detect, docs, workflows or source branch did not succeed;
+#   - a release node did not get the light set, or did not run its lint/type checks;
+#   - a merge-train push did not request full coverage;
 #   - detect's `code` is not `true`, unless it is `false` with `docs_only=true` and
 #     `base_green=true` (the documentation fast path);
 #   - a build or test job whose code exists did not succeed while `code=true`, or ran when it should
 #     have been skipped;
 #   - any other job neither succeeded nor was skipped on the fast path;
-#   - lint failed or was cancelled (it runs on pull requests only, so skipped is fine);
+#   - lint failed, was cancelled or was skipped when required;
 #   - a draft pull request (detect's draft=true, heavy=false) ran a build or test job: a draft runs
 #     detect, lint, docs, workflows and the source check only, and full CI starts when it is marked
 #     ready for review.
-# So a heavy job may be skipped only because its code does not exist (the detect output named
-# beside it below) or because the fast path or a draft applies. Needs jq.
+# Heavy jobs can skip only when their code is absent, the docs or draft rule applies, or the
+# release node defers them to the train PR. Needs jq.
+#
+# A change that touches a sensitive path (detect's train_security=true, detect-train.sh) without the
+# `security` label is not a failure: a warning and the job summary say that it needs a security
+# review and a merge by hand.
 #
 # OS_FAMILIES (space separated job names, set only on a pull request into experimental): jobs whose OS
 # legs gate-any-os.sh judges (at least one green leg) instead; they are not among the gate's needs, so
@@ -50,22 +56,50 @@ case "$code" in
   *) fail "detect gave no code output (got '$code')" ;;
 esac
 
-# detect's heavy output: code and not a draft pull request. A caller that sets none (the tests'
-# fixtures) gets code.
+train_light="$(output train_light)"
+train_security="$(output train_security)"
+if [ "${TRAIN_PUSH:-false}" = true ]; then
+  if [ "$code" != true ] || [ "$(output heavy)" != true ] || [ "$(output docs_only)" != false ] ||
+    [ "$(output draft)" != false ] || [ "$train_light" = true ] || [ "$(output presence)" != true ]; then
+    fail "detect did not request full CI for the merge-train push"
+  fi
+fi
+if [ "${TRAIN_NODE:-false}" = true ]; then
+  case "$train_light:$train_security" in
+    true:true | true:false) ;;
+    *) fail "detect did not give the light checks to a release-train pull request" ;;
+  esac
+fi
+if [ "$train_security" = true ] && [ "${SECURITY_LABEL:-false}" != true ]; then
+  notice='This pull request touches a security-sensitive path (or its changes could not be read): it needs a security review and a merge by hand.'
+  echo "::warning::$notice"
+  printf '%s\n' "$notice" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+fi
+
+# Heavy coverage requires code outside a draft or a release node.
+# Tests without an explicit heavy output fall back to code.
 heavy_run="$(output heavy)"
 if [ -z "$heavy_run" ]; then heavy_run="$code"; fi
 light=false
+if [ "$train_light" = true ] && [ "$heavy_run" != false ]; then
+  fail "the release node should skip its build and test suite"
+fi
 if [ "$code" = true ] && [ "$heavy_run" != true ]; then
-  if [ "$(output draft)" = true ]; then
+  if [ "$(output draft)" = true ] || [ "$train_light" = true ]; then
     light=true
   else
-    fail "detect gave heavy=$heavy_run for code=true without a draft pull request"
+    fail "detect gave heavy=$heavy_run for code=true without a draft or release node"
   fi
 fi
 
-# The fast-fail lint job runs on pull requests only: success or skipped, never failed or cancelled.
+# Lint must pass on a merge-train push or release-node PR when Rust checks apply.
 lint="$(result lint)"
-if [ "$lint" != success ] && [ "$lint" != skipped ]; then fail "lint: $lint"; fi
+if { [ "${TRAIN_PUSH:-false}" = true ] || [ "${TRAIN_NODE:-false}" = true ]; } &&
+  [ "$code" = true ] && [ "$(output rust)" = true ]; then
+  if [ "$lint" != success ]; then fail "lint: $lint, expected success"; fi
+elif [ "$lint" != success ] && [ "$lint" != skipped ]; then
+  fail "lint: $lint"
+fi
 
 # Each build or test job, and the detect output that says whether its code exists (presence: the
 # change touches the plugin approval paths; server: deploy/server exists and the change touches what
@@ -80,6 +114,9 @@ for pair in $heavy; do
   known+=" $job"
   case " ${OS_FAMILIES:-} ${INFORMATIONAL:-} " in *" $job "*) continue ;; esac
   if [ "$code" = true ] && [ "$heavy_run" = true ] && [ "$(output "${pair#*:}")" = true ]; then want=success; else want=skipped; fi
+  if [ "$train_light" = true ] && [ "$code" = true ] && [ "$job" = web ] && [ "$(output web)" = true ]; then
+    want=success
+  fi
   got="$(result "$job")"
   if [ "$got" != "$want" ]; then fail "$job: $got, expected $want"; fi
 done
@@ -95,6 +132,8 @@ done < <(jq -r 'keys[]' <<< "$needs")
 if [ "$failed" = 1 ]; then exit 1; fi
 if [ "$fast" = true ]; then
   echo "All required checks passed; the build and test jobs were skipped: documentation only, on a base that passed CI."
+elif [ "$train_light" = true ]; then
+  echo "Release node lint, type and documentation checks passed. Full CI runs on the train PR."
 elif [ "$light" = true ]; then
   echo "Draft pull request: detect, lint, docs and the source check passed; the build and test jobs run once it is marked ready for review."
 else

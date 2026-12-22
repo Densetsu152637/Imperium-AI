@@ -1041,7 +1041,7 @@ count:
 - the same call (tool name and arguments, keys sorted and whitespace ignored) with the same
   result (compared by hash) that many times one right after the other, within the last
   `agents.loop_window` (12) calls;
-- a cycle of 2 to 4 calls, calls and results alike, that came round that many times with
+- a cycle of 2 to 8 calls, calls and results alike, that came round that many times with
   nothing between;
 - the same reply text in that many rounds in a row, none of which brought a result not seen before.
 
@@ -1053,16 +1053,16 @@ value (a timestamp, an elapsed time) is a new result each time, so such a loop i
 naming what repeated and telling it to change approach or finish, and shows the user a `notice`
 event. The counting starts again, and a second detection in the same turn ends it, unless
 `agents.loop_window` calls that did not repeat came in between (then the next is a first
-detection again): `turn_failed`
+detection again; only calls not seen lately count toward that, so a cycle that goes on after the warning is stopped): `turn_failed`
 with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
-attention and `wait_for_turn` reports it. Evaluation runs do not use the guard. The protocol has
+attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Evaluation runs do not use the guard. The protocol has
 no new field or value.
 
 ## Context management
 
-**Context breakdown (implemented):** after every model call, the agent that made it emits
-`context_breakdown`: what that call's request held, by category, against the model's context
-window, like Claude Code's `/context`. Each agent (the root and every subagent) reports its own
+**Context breakdown (implemented):** after each completed native or Ratio conversation call,
+the agent that made it emits `context_breakdown`. It shows what the request held, by category,
+against the model's context window. Each agent (the root and every subagent) reports its own
 calls, under its agent id. The event also carries the model table's `context_window`
 (`configured_window`), the reply room the call reserved (`reserved_output_tokens`, its
 `max_tokens`) and, for a local model, the context its server holds for the agent
@@ -1081,8 +1081,8 @@ count as loaded skills, so the index's cost and the cost of what was loaded on u
 ([lazy skills and plugins](06-extensibility.md#lazy-skills-and-plugins-implemented)).
 Instruction files found while exploring directories
 ([workflow contract](18-workflow-contract.md#instruction-files-met-while-exploring)) arrive as a
-user message of their own and count under `manifest` too. Conversations restored after a daemon
-restart recognise the manifest, instruction files, and memories by the tags they are wrapped in.
+user message of their own and count under `manifest` too. The native loop recognises the
+manifest, instruction files, and memories in restored conversations by their wrapping tags.
 
 | Category key | Label |
 | --- | --- |
@@ -1130,12 +1130,16 @@ turn. The desktop shows it in the session's *Context and outputs* section
 
 - **Mid-turn compaction (implemented):** each agent, the root and every subagent, checks before
   each model call whether the next request would reach `context.auto_compact_at` (default
-  `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window. The size is the latest call's reported
+  `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window, or earlier
+  for a local model when that share would leave less room than its reply's reserve (its reply
+  cap, `runtime.llamacpp.max_output_tokens` or its own; 8,192 tokens when uncapped): a local
+  model's KV pool cannot grow past its window, so the reply must fit; never below half the window.
+  A hosted model's trigger is the share alone. The size is the latest call's reported
   prompt tokens plus an estimate of the messages added since, or an estimate of the whole request
   before any call has reported. At or past it, the agent runs the [same
   compaction](#switching-models-and-compaction) a model switch uses, emits `compaction_started`
   and `context_compacted`, and carries on with the turn. It needs a known window (the model
-  table's, a local model's planned one); without one nothing happens. It never loops: another
+  table's; for a local model the one it is served or planned with, or the table's when smaller); without one nothing happens. It never loops: another
   attempt waits for at least two new messages, a compaction that did not shrink the conversation
   stops further attempts for that turn, and a failed one is a notice (not tried again until the
   conversation has grown) while the turn continues with the conversation as it is. A
@@ -1723,8 +1727,14 @@ and what it writes and makes belongs to that frame.
   the harness runs, and the placed items count as loaded once the entry appends the turn
   ([workflow contract](18-workflow-contract.md)). The native harness aids (dereference, session
   state, ambiguity hints) are not added: they are the native loop's aids for small models, and a
-  Ratio profile owns its own (decision, RATIO-CTX-GATE). Follow-ups: Ratio model calls emit no
-  context breakdown yet, and images are not given to a harness.
+  Ratio profile owns its own (decision, RATIO-CTX-GATE). Completed Ratio conversation calls
+  report a context breakdown for the messages and tools sent. The `manifest` category counts
+  workflow context carried in those messages. Ratio estimates the categories and calibrates
+  them when the provider reports a prompt token total. `system_append` keeps the categories
+  of the engine's system prompt and counts the harness's addition under `system_base`. A
+  `system` replacement counts entirely under `system_base`. After a restore, Ratio counts
+  earlier user messages without recorded spans under `user`, even when their text contains
+  manifest-like tags. Images are not given to a harness.
 - **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
   before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
   is constant time and a rollback does not recompute it.
@@ -1953,6 +1963,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--effort`, `--thinking on\|off`, `--chat-template-kwargs '<json>'` | Reasoning passthrough: `reasoning_effort`, and `chat_template_kwargs` (`enable_thinking`, anything else a chat template reads) merged into every request body of the root model. |
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
+| `--workflow-pack-dir <path>` | Opt in to one trusted local workflow pack for this evaluation only. Pass an absolute path on the machine running the daemon. When the CLI and daemon share a filesystem, you can use a relative path resolved from the CLI's working directory. The daemon verifies and loads the pack folder. Requires protocol 0.117 or later. `--plugin-dir` independently supplies plugin skills. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
 | `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused when your own config sets `ratio.enabled = false` (on by default; an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |

@@ -9,7 +9,7 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Start the app | Launch the app (`pnpm --filter @imperium/desktop tauri dev`, or the installed Imperium) | A window titled "Imperium" opens on a loading screen (no white flash in dark theme), then the main window: titlebar with the buttons Model browser, Local models, Connectors, Plugins, Edit layout, Settings, Help; columns holding the Environments and Sessions panels and a session area |
-| 2 | See the daemon came up | Look at the connection light in the titlebar and the sidebar | No "imperium-core is not connected." banner. The light shows connected. Home is listed in Environments. The Sessions panel shows "No sessions" or its empty state |
+| 2 | See the daemon came up | Look at the connection light in the titlebar and the sidebar | No "Imperium Core is not connected." banner. The light shows connected. Home is listed in Environments. The Sessions panel shows "No sessions" or its empty state |
 | 3 | Confirm what is running | Settings (Ctrl+,) -> Daemon | Row "imperium-core" shows a running status; "Start imperium-core with Imperium" is on; "Keep running after Imperium closes" is visible; row "Log" has "Show log" |
 | 4 | See the first-run guidance | Look at the new-session area and any overlay | The first-run tour dialog "Welcome to Imperium" appears (see ONB-03); the New session view says "Sessions need a model" (see ONB-02) |
 | 5 | Reopen and keep state | Close the window, launch again | The window restores size/layout; with "Reopen where you left off" on, the last project and session are selected; the daemon is reused (no second daemon) |
@@ -24,8 +24,8 @@ Success criteria
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
-| 1 | Dev build with no daemon running | Banner "imperium-core is not connected." and Settings -> Daemon says "This build has no bundled imperium-core; start and stop it where you run it." Start `imperium-core` in a terminal and Retry |
-| 1 | Daemon not running and "Start imperium-core with Imperium" off | Banner "imperium-core is not connected." with Retry; start it via Settings -> Daemon (Start) or `imperium-core` in a terminal; Retry connects |
+| 1 | Dev build with no daemon running | Banner "Imperium Core is not connected." and Settings -> Daemon says "This build has no bundled imperium-core; start and stop it where you run it." Start `imperium-core` in a terminal and Retry |
+| 1 | Daemon not running and "Start imperium-core with Imperium" off | Banner "Imperium Core is not connected." with Retry; start it via Settings -> Daemon (Start) or `imperium-core` in a terminal; Retry connects |
 | 1 | Build has no bundled daemon | Settings -> Daemon says "This build has no bundled imperium-core; start and stop it where you run it." |
 | 1 | Browser preview (method B, no Tauri) | Banner has fields "Daemon URL" (placeholder ws://127.0.0.1:port/rpc) and "Token" and a Connect button; after Connect the app loads; the URL and token are remembered in local storage |
 | 2 | Wrong token or URL | Connect fails with a visible error and the fields stay editable (confirm exact wording during the walk) |
@@ -46,3 +46,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created from the code as of origin/experimental 89f6d003e; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: the banner names the daemon "Imperium Core". While disconnected, the Environments and Sessions empty states and the New session view say "Imperium Core is not connected. Reconnect from the bar at the top of the window."; the Profile picker is hidden instead of "Loading profiles..." for good; no first-use tip shows until connected (F-12, F-13). Step 1 branches changed.

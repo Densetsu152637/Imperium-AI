@@ -38,12 +38,6 @@ export type KnownViolation = {
  */
 export const KNOWN_VIOLATIONS: KnownViolation[] = [
   {
-    rule: "scrollable-region-focusable",
-    targets: [/^#panel-body-(agents|review|telemetry|resources|preview|browser)$/],
-    stage: "UIX/3",
-    what: "the scrolling bodies of the side panels (Agents, Review, Telemetry, Resources, Preview, Browser) cannot be focused, so the keyboard cannot scroll them",
-  },
-  {
     rule: "label-content-name-mismatch",
     targets: [/^\.jump-latest$/],
     stage: "UIX/4",

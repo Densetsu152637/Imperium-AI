@@ -24,7 +24,7 @@ Success criteria
 Edge and error branches
 | Step | Condition | Expected result and recovery |
 | 1 | Daemon cannot list profiles | No picker is drawn (silent): suspected S-07 (no hint why) |
-| 1 | Loading | Select shows "Loading profiles..." and is inert |
+| 1 | Loading | Select shows "Loading profiles..." and is inert; with no daemon connected the picker is hidden (F-12) |
 | 2 | Daemon refuses the profile (-32005, environment says off) | Create fails with the daemon message; draft kept |
 | 4 | Profile list not yet loaded | Row select disabled, placeholder "Loading..." or "Profiles unavailable" with the reason in the description |
 | 6 | Environment's `.imperium/config.toml` turns ratio off | Create-time refusal naming the environment |
@@ -42,3 +42,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; the e2e J20 covers the pick-by-keyboard path.
+- 2026-12-20 UX-REWORK/shell-1: with no daemon connected the picker is hidden, not "Loading profiles..." for good (F-12).

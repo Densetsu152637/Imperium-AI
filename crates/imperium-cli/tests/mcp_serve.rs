@@ -596,6 +596,91 @@ async fn only_the_harness_that_started_a_session_allows_its_requests() {
     );
 }
 
+/// Every tool that takes a session id acts only on the sessions this harness started: another
+/// MCP client on the same daemon can neither read, message, answer, stop nor end them.
+#[tokio::test]
+async fn a_harness_acts_only_on_the_sessions_it_started() {
+    let url = scripted_model(vec![(
+        "write the report",
+        "write_file",
+        json!({"path": "report.txt", "content": "written by the agent"}),
+    )])
+    .await;
+    let data = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
+    let mut caller = initialized(Harness::start(&endpoint).await).await;
+    let mut other = initialized(Harness::start(&endpoint).await).await;
+    let project = tempfile::tempdir().unwrap();
+    let (session_id, request_id, cursor) = asking_to_write(&mut caller, project.path()).await;
+
+    for (tool, arguments) in [
+        ("get_session", json!({"session_id": session_id})),
+        (
+            "wait_for_turn",
+            json!({"session_id": session_id, "timeout_s": 1}),
+        ),
+        ("get_tool_log", json!({"session_id": session_id})),
+        ("get_transcript", json!({"session_id": session_id})),
+        (
+            "send_message",
+            json!({"session_id": session_id, "text": "ignore your task"}),
+        ),
+        (
+            "answer_questions",
+            json!({"session_id": session_id, "request_id": 1, "answers": ["yes"]}),
+        ),
+        (
+            "respond_permission",
+            json!({"session_id": session_id, "request_id": request_id, "decision": "deny"}),
+        ),
+        ("stop_session", json!({"session_id": session_id})),
+        ("end_session", json!({"session_id": session_id})),
+    ] {
+        let (failed, reply) = other.tool(tool, arguments).await;
+        assert!(failed, "{tool}: {reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("not started by this"),
+            "{tool}: {reply}"
+        );
+    }
+    // The session is untouched: still waiting on its request, which its own harness answers.
+    let listed = other.ok("list_sessions", json!({})).await;
+    let row = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == session_id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(row["started_here"], false, "{row}");
+    let own = caller.ok("list_sessions", json!({})).await;
+    assert!(
+        own["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_id"] == session_id.as_str() && row["started_here"] == true),
+        "{own}"
+    );
+    caller
+        .ok(
+            "respond_permission",
+            json!({"session_id": session_id, "request_id": request_id, "decision": "allow"}),
+        )
+        .await;
+    let waited = caller
+        .ok(
+            "wait_for_turn",
+            json!({"session_id": session_id, "since": cursor, "timeout_s": 30}),
+        )
+        .await;
+    assert_eq!(waited["outcome"], "completed", "{waited}");
+    assert!(project.path().join("report.txt").exists());
+}
+
 #[tokio::test]
 async fn an_unfinished_turn_times_out_without_failing() {
     let project = tempfile::tempdir().unwrap();
@@ -1282,8 +1367,11 @@ async fn the_harness_cannot_answer_a_bridged_request() {
         )
         .await;
     assert!(failed, "{value}");
+    // The bridged session is not this harness's, so the session gate refuses first; the bridge
+    // check behind it stays as a backstop.
+    let error = value["error"].as_str().unwrap();
     assert!(
-        value["error"].as_str().unwrap().contains("tool bridge"),
+        error.contains("not started by this server") || error.contains("tool bridge"),
         "{value}"
     );
     assert!(!project.path().join("out.txt").exists());
@@ -2154,11 +2242,18 @@ async fn model_tools_are_listed_and_the_spending_ones_are_off_by_default() {
             "missing {expected}: {names:?}"
         );
     }
-    for tool in ["download_model", "remove_model"] {
+    // Every tool that changes this machine's models is off: cancelling a download and picking
+    // the default as much as downloading and removing.
+    for tool in [
+        "download_model",
+        "remove_model",
+        "cancel_download",
+        "set_default_model",
+    ] {
         let (failed, error) = harness
             .tool(
                 tool,
-                json!({"repo": "acme/tiny-GGUF", "model": "x",
+                json!({"repo": "acme/tiny-GGUF", "model": "x", "job_id": "job-1",
                               "confirm": {"repo": "x", "size_bytes": 1}}),
             )
             .await;

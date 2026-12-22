@@ -463,16 +463,20 @@ pub struct Verified {
 }
 
 impl Verified {
-    /// What to execute. On Linux, the descriptor the copy was hashed through
-    /// (`/proc/self/fd/N`, resolved in the child between the fork and the exec), so the file
-    /// that runs is the file that was hashed and a swap of the path in between changes
-    /// nothing. Elsewhere the copy's path: Windows denies writes and deletes while the handle is
+    /// What to execute. On Linux, the descriptor the copy was hashed through, named through this
+    /// process (`/proc/<pid>/fd/N`), so the file that runs is the file that was hashed and a
+    /// swap of the path in between changes nothing. Not `/proc/self/fd/N`: the descriptor is
+    /// close-on-exec, and a cap unit's launcher is exec'd before the server is. Elsewhere the copy's path: Windows denies writes and deletes while the handle is
     /// held; macOS has no equivalent and keeps a short verify-to-exec gap.
     pub fn exec_path(&self) -> PathBuf {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            PathBuf::from(format!("/proc/self/fd/{}", self.held.as_raw_fd()))
+            PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                self.held.as_raw_fd()
+            ))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -963,7 +967,8 @@ mod tests {
         approve_with(data.path(), &candidate, "ncm-server 0.0.0", &ran).unwrap();
         let verified = verify(data.path()).unwrap();
         let exec = verified.exec_path();
-        assert!(exec.starts_with("/proc/self/fd/"), "{}", exec.display());
+        let descriptors = format!("/proc/{}/fd/", std::process::id());
+        assert!(exec.starts_with(&descriptors), "{}", exec.display());
         assert!(Command::new(&exec).status().unwrap().success());
     }
 

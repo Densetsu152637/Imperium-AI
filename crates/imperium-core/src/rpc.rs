@@ -144,6 +144,8 @@ mod agent_files;
 #[cfg(test)]
 mod caller_key_tests;
 mod cloud;
+#[cfg(test)]
+mod gate_tests;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
 pub(crate) use sessions::widening_permissions;
@@ -277,6 +279,9 @@ pub struct Connection {
     /// Names this connection to the sessions that are released when it ends
     /// (`session.create` `release_on_idle`).
     release_id: u64,
+    /// The sessions this connection created with `session.create`: a caller that is not the
+    /// user may archive these (ending work it started itself), and no other.
+    created_sessions: std::collections::HashSet<String>,
 }
 
 impl Connection {
@@ -306,6 +311,7 @@ impl Connection {
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
             release_id: next_release_id(),
+            created_sessions: std::collections::HashSet::new(),
         }
     }
 
@@ -385,6 +391,7 @@ impl Connection {
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
             release_id: next_release_id(),
+            created_sessions: std::collections::HashSet::new(),
         }
     }
 
@@ -2368,6 +2375,37 @@ mod tests {
     }
 
     #[test]
+    fn voice_strength_applies_to_new_sessions_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let state = DaemonState::new(paths.clone(), settings, None);
+        // `policy.voice_strength` stays user-only; this connection stands in for the desktop app
+        // so the test process is not mistaken for the daemon itself (its peer is that process).
+        let mut connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+
+        assert_eq!(
+            state.settings().policy.voice_strength,
+            imperium_config::VoiceStrength::On
+        );
+        let set = result(connection.handle_text(&request(
+            2,
+            ConfigSet::NAME,
+            json!({"key": "policy.voice_strength", "value": "off"}),
+        )));
+        assert_eq!(set["restart"], false);
+        assert_eq!(
+            state.settings().policy.voice_strength,
+            imperium_config::VoiceStrength::Off
+        );
+    }
+
+    #[test]
     fn settings_are_described_and_written_to_the_user_file() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::under(home.path());
@@ -3666,7 +3704,7 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_are_archived_and_unarchived_over_rpc() {
-        let mut connection = handshaken();
+        let mut connection = handshaken().as_desktop_app_for_tests();
         let mut notices = connection.state.announcements();
         let dir = tempfile::tempdir().unwrap();
         let created = result_of(&connection.handle_text(&request(
@@ -3802,7 +3840,7 @@ mod tests {
 
     #[test]
     fn environments_are_managed_over_rpc() {
-        let mut connection = handshaken();
+        let mut connection = handshaken().as_desktop_app_for_tests();
         let one = tempfile::tempdir().unwrap();
         let two = tempfile::tempdir().unwrap();
         let created = result_of(&connection.handle_text(&request(
@@ -3950,7 +3988,7 @@ mod tests {
         let prepared = Arc::new(crate::eval::Prepared::new(&params.options, true).unwrap());
         // The preview is under way: its session exists, in an environment made for the run.
         let (session, _events) = state
-            .create_eval(None, params.project_dir.as_deref(), prepared)
+            .create_eval(None, params.project_dir.as_deref(), prepared, false)
             .unwrap();
         let id = session.id().to_string();
         drop(session);
@@ -3974,7 +4012,7 @@ mod tests {
         let prepared = Arc::new(crate::eval::Prepared::new(&params.options, true).unwrap());
         // The connection ended between the request and the session's creation.
         let preview = state
-            .prompt_preview(None, params.project_dir.as_deref(), prepared, &owner)
+            .prompt_preview(None, params.project_dir.as_deref(), prepared, &owner, false)
             .await;
         assert!(preview.is_err(), "no preview for a client that has gone");
         assert!(state.sessions().is_empty());

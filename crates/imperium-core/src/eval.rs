@@ -11,6 +11,7 @@
 mod record;
 mod replay;
 pub(crate) mod variant;
+mod workflow;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -141,6 +142,8 @@ pub(crate) struct Prepared {
     pub agent: Option<String>,
     /// `--plugin-dir`: the plugin folders whose skills (and nothing else) the session has.
     pub plugin_dirs: Vec<std::path::PathBuf>,
+    /// The single explicit workflow pack for this run, loaded before session creation.
+    pub workflow_pack: Option<imperium_workflow::Pack>,
     pub timeout_s: Option<u64>,
     pub subagent_replay: Option<Arc<dyn SubagentReplay>>,
     /// Answer every model call with a fixed reply (a prompt preview).
@@ -240,6 +243,11 @@ impl Prepared {
                 }
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let workflow_pack = options
+            .workflow_pack_dir
+            .as_deref()
+            .map(workflow::load)
+            .transpose()?;
         let pricing = match (options.model.price_in, options.model.price_out) {
             (None, None) => None,
             (input, output) => Some(Pricing {
@@ -334,6 +342,7 @@ impl Prepared {
             // No constrained decoding or log probabilities yet.
             structured: Structured::None,
             logprobs: false,
+            thinking_cap: false,
         };
         let subagent_replay = replay
             .clone()
@@ -375,6 +384,7 @@ impl Prepared {
             effort,
             agent: options.agent.clone(),
             plugin_dirs,
+            workflow_pack,
             timeout_s: options.timeout_s,
             subagent_replay,
             preview,

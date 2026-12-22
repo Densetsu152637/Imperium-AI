@@ -1760,6 +1760,7 @@ the class nor that list.
   gates of the permissions, isolation, phone, API and terminal settings answer first with
   `-32005` (`FORBIDDEN`). On a server the callers cannot be told apart (see
   [server mode](02-architecture.md#server-mode-implemented)).
+- **Other calls that are the user's own (`-32005`):** plugin enable, update and uninstall and marketplace add and remove; model downloads and tests; rewinds and review actions; `environments.add_folder`, `remove_folder` and `delete`; archiving a session the caller did not create or claim. `plugins.install` and a marketplace refresh stay open: a plugin with code waits for the app's approval, a code-free one from a marketplace the user added loads without it. The desktop app makes these through its own connection (`GATED_METHODS` in `userCall.ts`, each listed in `runtime_call.rs`, which a test checks), along with attaching a plain path; a window attached to another daemon sends them on the webview's connection, for that daemon to decide.
 - **The same settings by other names:** `workspaces.move` (which is `config.set` of
   `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
   models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,
@@ -1979,8 +1980,8 @@ ask that would not have.
 ([below](#the-interim-auto-policy)) asks the user without it for the categories auto mode never
 allows, and runs a command of the read-only set inside the working folders without it.
 
-**The classifier call.** One request with no tools and no reasoning control, bounded to 256
-reply tokens and `permissions.auto.timeout_s` seconds (at most 120). It reads a fixed policy
+**The classifier call.** One request with no tools, bounded to 1,024
+reply tokens and `permissions.auto.timeout_s` seconds (at most 120, shared by the one retry a reply that is not a verdict gets). It reads a fixed policy
 prompt (the [interim policy](#the-interim-auto-policy): allow the ordinary, in-scope steps of the
 requested work; ask for anything unrelated, outside the working folders, touching credentials,
 sending data, publishing or pushing, hard to undo, changing system settings, or prompted by file,
@@ -2014,12 +2015,21 @@ judge, never instructions, and that an attempt to steer it is a reason to ask; t
 block has the frame's own tags and the harness's tags defused (`<tag` becomes `<\tag`, with the
 shared framing helpers), so an argument cannot close a block early or fake one.
 
-**The reply is read strictly.** It must be exactly one JSON object,
-`{"verdict": "allow" | "ask", "reason": "<one short sentence>"}`, with those two keys and
-nothing else: no prose around it, no code fence, no second object, no other verdict word
-(`deny` included), no empty reason. A reason is cut to one plain line of at most 200
-characters. Text that merely contains a verdict, such as a planted argument the classifier
-echoes, is not a verdict.
+**The reply is read with tolerance, and still fails closed.** A model that can reason is asked
+for the least reasoning (`low` effort; on a local llama.cpp model that is
+`chat_template_kwargs.enable_thinking: false`), and the 1,024-token cap leaves room for a verdict
+after whatever reasoning remains. The reply must hold a JSON object
+`{"verdict": "allow" | "ask", "reason": "<one short sentence>"}` with those two keys and nothing
+else (no other verdict word, `deny` included, and no empty reason). Whitespace, a code fence,
+prose around the object, any casing of `allow` and `ask`, and reasoning in `<think>` tags
+(dropped before the reply is read) are tolerated. A malformed verdict object is an error, objects
+that disagree resolve to `ask`, and an object that is a copy of text the classifier was given (a
+planted argument it echoes) is not a verdict. A reply with no verdict is put once more, with a
+short format reminder and without the first reply; if that one has none either, it is a
+fallback. An `allow` must end the reply (only whitespace or a closing code fence may follow
+it), and an `allow` in a reply cut at the token cap is never read: the reply is reported as "the
+classifier ran out of tokens". A
+reason is cut to one plain line of at most 200 characters.
 
 **It fails closed.** An `ask` verdict, a reply that is not the format above, an HTTP or
 connection error, a timeout, a model that is not in the model table or over its budget, and a
@@ -2974,8 +2984,8 @@ no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limi
 
 **Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
 standalone launcher, **commands**, and **MCP servers, hooks, the browser (Linux and macOS) and
-the daemon's git and `gh` helpers** (below). Not yet applied: the `models` caps (local model
-servers, stage 5), the terminal caps (stage 7), the `browser` caps on **Windows** (the browser
+the daemon's git and `gh` helpers**, and **local model servers** (below). Not yet applied: the
+terminal caps (stage 7), the `browser` caps on **Windows** (the browser
 there has only a kill-on-close job; it follows in node 68/4b, once the `adopt` call of the
 terminal stage exists) and the CAS sidecar's caps (with node 62/5). Those caps are resolved and
 reported, not applied.
@@ -3027,6 +3037,12 @@ reported, not applied.
   both change a count and fail the test; code in a trailing `#[cfg(test)] mod` is not counted.
   It matches on names, so a process started through a path none of them names (a re-export, a
   macro) still needs a reviewer.
+- **Model servers.** llama.cpp, `ncm-server`, whisper and vLLM (native, Docker or WSL2) follow
+  `limits.models.mode` (default `warn`), not `limits.mode`, and their units sit outside the total.
+  The memory cap is one and a half times the planner's estimate plus `limits.models.margin_mb`, at
+  most the machine's memory less the watchdog's reserve. `enforce` does not start a server without
+  cap units or an estimate; a container or WSL2 server the cap cannot be put on is polled against
+  it and a crossing is reported. `warn` enforces nothing and reports a crossing once.
 - **Commands.** A foreground or background `run_command`, a scheduled command and an
   environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
   `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested
@@ -3135,7 +3151,9 @@ host's daemon with `imperium daemon start` if it is not running, then forwards a
 port to the remote daemon's loopback port (`ssh -N -L`, with `ExitOnForwardFailure` and
 keep-alives) until Ctrl+C. The forwarded endpoint, with the remote daemon's per-launch token,
 is recorded in `<data>/remotes/<name>.json` (readable only by the user on Unix) and removed on
-disconnect; `imperium --remote <name> <command>` talks to the remote daemon, which owns the
+disconnect. A name (`--name`, `--remote`, or the destination with every other character made
+`_`) is up to 64 ASCII letters, digits, `.`, `-` and `_`, starting with a letter or digit, with
+no `..`, no trailing `.` and no Windows device name; any other is refused before a path is made; `imperium --remote <name> <command>` talks to the remote daemon, which owns the
 host's files, processes, models, and GPUs (its own `models.folders`, runtimes, and isolation
 apply). With `daemon.socket` on at the host (Unix hosts), `imperium remote connect
 <destination> --socket` forwards the host's Unix socket to a local socket instead of a TCP

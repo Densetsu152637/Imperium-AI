@@ -7,7 +7,7 @@
 //! resolve to through the run's aliases. Stage 3 gives it the agent's tools: its calls, and
 //! its model's, are dispatched through the agent's own path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ::ratio::frame::{
@@ -108,6 +108,14 @@ pub struct HarnessTurn {
     pub labels: ::ratio::Labels,
 }
 
+/// A harness turn and the state its agent needs at settlement.
+pub(crate) struct HarnessRun {
+    pub(crate) turn: HarnessTurn,
+    pub(crate) usage: Usage,
+    /// Whether the entry appended the host-provided turn or task message.
+    pub(crate) appended: bool,
+}
+
 /// Told how each turn of a session's harness ended.
 pub trait HarnessWatch: std::fmt::Debug + Send + Sync {
     fn turn(&self, turn: &HarnessTurn);
@@ -136,8 +144,12 @@ pub(crate) struct AgentSide {
     pub(crate) changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
     /// The engine's assembled system prompt for this agent (`context.system_default`).
     pub(crate) system: String,
+    /// Categories for the bytes of the engine's assembled system prompt.
+    pub(crate) system_spans: crate::breakdown::Spans,
     /// The user and assistant messages earlier turns left in the conversation.
     pub(crate) history: Vec<ConvMessage>,
+    pub(crate) history_spans: HashMap<usize, crate::breakdown::Spans>,
+    pub(crate) context_accounting: super::ContextAccounting,
     /// The main conversation's reply text, as it streams, and the harness agents' calls.
     pub(crate) text: Option<Arc<dyn TextSink>>,
     pub(crate) observer: Option<Arc<dyn Observer>>,
@@ -165,6 +177,8 @@ pub(crate) struct AgentSide {
     /// What goes before the turn's message in the main conversation, built by the agent as
     /// for a native turn (RATIO-CTX-GATE).
     pub(crate) preamble: crate::turn_message::TurnPreamble,
+    /// What waits for the next safe point before a model call on the main conversation.
+    pub(crate) safe_points: Option<Arc<dyn super::SafePoints>>,
 }
 
 /// A harness subagent's budget for one turn: its own carve, and the frame of its run.

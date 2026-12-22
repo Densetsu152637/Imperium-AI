@@ -151,11 +151,18 @@ pub fn find_daemon() -> Option<PathBuf> {
         .ok()
         .map(|exe| exe.with_file_name(&name))
         .filter(|path| path.is_file());
-    beside.or_else(|| {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|dir| dir.join(&name))
-            .find(|path| path.is_file())
-    })
+    beside.or_else(|| on_path(&std::env::var_os("PATH")?, &name))
+}
+
+/// `name` in the first absolute folder of `path` that holds it. A relative entry (`.`, `bin`,
+/// or the empty entry a stray `:` leaves) names a folder under whatever the current directory
+/// is, often a project an agent can write to, so it is skipped: the daemon started on demand is
+/// only ever one found at a fixed place.
+fn on_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 /// The lease a client takes on the daemon it attaches to.
@@ -303,5 +310,34 @@ pub async fn attach_via(
                 launch.timeout.as_secs()
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_path_entry_never_supplies_the_daemon() {
+        let name = "imperium-core-path-test";
+        // A folder named relative to the current directory, as `.` or `bin` would be.
+        let relative = tempfile::Builder::new()
+            .prefix(".path-test")
+            .tempdir_in(".")
+            .unwrap();
+        std::fs::write(relative.path().join(name), b"").unwrap();
+        let entry = relative.path().file_name().unwrap().to_owned();
+        assert!(Path::new(&entry).is_relative());
+        assert!(Path::new(&entry).join(name).is_file());
+        let joined = |dirs: &[&std::ffi::OsStr]| std::env::join_paths(dirs).unwrap();
+        assert_eq!(on_path(&joined(&[&entry]), name), None);
+        assert_eq!(on_path(&joined(&[std::ffi::OsStr::new("")]), name), None);
+
+        // The same folder named absolutely is used, after a relative entry that holds it too.
+        let absolute = std::fs::canonicalize(relative.path()).unwrap();
+        assert_eq!(
+            on_path(&joined(&[&entry, absolute.as_os_str()]), name),
+            Some(absolute.join(name))
+        );
     }
 }

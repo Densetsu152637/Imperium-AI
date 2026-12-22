@@ -3,6 +3,20 @@
 use super::*;
 
 impl Supervisor {
+    /// The window the model's server has or would start with, before any refusal lowers it.
+    fn raw_planned_context(&self, id: &str) -> Option<u64> {
+        if !self.has_model(id) {
+            return None;
+        }
+        // A loaded server's context, else what the model would be started with.
+        let context = self
+            .loaded()
+            .into_iter()
+            .find(|loaded| loaded.model_id == id)
+            .map_or_else(|| self.launch(id).context, |loaded| loaded.context);
+        (context > 0).then_some(u64::from(context))
+    }
+
     /// Where `id` stands for a requester of `session` (`None`: every claim is another session's).
     fn availability_of(&self, id: &str, session: Option<&str>) -> Availability {
         let Some(model) = self.model(id) else {
@@ -63,16 +77,42 @@ impl LocalModels for Supervisor {
     }
 
     fn planned_context(&self, id: &str) -> Option<u64> {
+        let planned = self.raw_planned_context(id)?;
+        let refused = lock(&self.refused_context).get(id).copied();
+        let window = match refused {
+            Some((limit, then)) if then == planned => planned.min(limit),
+            _ => planned,
+        };
+        (window > 0).then_some(window)
+    }
+
+    fn note_context_limit(&self, id: &str, limit: u64) {
+        let Some(planned) = self.raw_planned_context(id) else {
+            return;
+        };
+        if limit == 0 || limit >= planned {
+            return;
+        }
+        let mut refused = lock(&self.refused_context);
+        let lower = refused
+            .get(id)
+            .is_none_or(|(known, then)| *then != planned || limit < *known);
+        if lower {
+            refused.insert(id.to_owned(), (limit, planned));
+        }
+    }
+
+    fn reply_reserve(&self, id: &str) -> Option<u64> {
         if !self.has_model(id) {
             return None;
         }
-        // A loaded server's context, else what the model would be started with.
-        let context = self
-            .loaded()
-            .into_iter()
-            .find(|loaded| loaded.model_id == id)
-            .map_or_else(|| self.launch(id).context, |loaded| loaded.context);
-        (context > 0).then_some(u64::from(context))
+        // A loaded server's reply cap (settings apply without a restart), else its launch's.
+        let loaded = lock(&self.state)
+            .loaded
+            .get(id)
+            .map(|loaded| loaded.pool.max_output_tokens.load(Ordering::SeqCst));
+        let cap = loaded.unwrap_or_else(|| self.launch(id).max_output_tokens);
+        Some(u64::from(context::reply_tokens(cap)))
     }
 
     fn slots(&self, id: &str) -> Option<u32> {

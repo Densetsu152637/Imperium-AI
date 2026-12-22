@@ -100,8 +100,7 @@ impl Supervisor {
             } else {
                 None
             };
-            entry.stale = true;
-            entry.growing = true;
+            entry.flag_growth();
             let idle_since = (
                 *lock(&entry.pool.last_used),
                 *lock(&entry.pool.last_interactive),

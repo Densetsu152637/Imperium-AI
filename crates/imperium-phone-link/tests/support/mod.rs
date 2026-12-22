@@ -157,6 +157,8 @@ pub fn server_config(
     signing_key: &[u8],
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<ServerConfig> {
+    // The test server uses the same provider as the crate under test.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let key = provider
         .key_provider

@@ -4,6 +4,9 @@
 import { useEffect, useRef } from "react";
 
 import { updateNotice } from "../../shared/attention";
+import { acceptsSelect } from "../../mods/selectRequest";
+import { markModSwitch } from "../../mods/switchGuard";
+import { listenPanelEvents } from "../../shared/panelWindows";
 import { focusMainWindow, notify, onNoticeOpened } from "../../shared/notify";
 import type { AppState } from "../useAppState";
 
@@ -27,6 +30,17 @@ export function useAttention({ isDetached, updates, settingsModel, store }: AppS
     return onNoticeOpened((notice) => {
       void focusMainWindow();
       if (notice.sessionId && sessionsRef.current[notice.sessionId]) selectSessionRef.current(notice.sessionId);
+    });
+  }, [isDetached]);
+
+  // A mod in a panel window asked for a session (`sessions.select`): show it and come forward, but only for a listed one.
+  useEffect(() => {
+    if (isDetached) return;
+    return listenPanelEvents((event) => {
+      if (event.kind !== "select" || !acceptsSelect(sessionsRef.current, event.sessionId)) return;
+      markModSwitch();
+      selectSessionRef.current(event.sessionId);
+      void focusMainWindow();
     });
   }, [isDetached]);
 }

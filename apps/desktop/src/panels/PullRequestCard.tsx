@@ -18,7 +18,7 @@ import { Badge, Notice, ToolState } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
 import type { DaemonClient } from "@imperium/client";
-import { withAttachedDaemon } from "../daemon/userCall";
+import { withAttachedDaemon, callGated } from "../daemon/userCall";
 import { message } from "../shared/plainText";
 import { formatAgo } from "../shared/ago";
 import { openExternal } from "../shared/openExternal";
@@ -212,7 +212,13 @@ function Bound({
     setProblem(null);
     setBusy(true);
     try {
-      onStatus(await client.call<PrStatus>("pull_requests.set_monitor", { session_id: sessionId, url: status.url, ...change }));
+      const params = { session_id: sessionId, url: status.url, ...change };
+      // Acknowledging untrusted text is the user's own call; the auto-fix switch is not.
+      onStatus(
+        await (change.ack_untrusted
+          ? callGated<PrStatus>(client, "pull_requests.set_monitor", params)
+          : client.call<PrStatus>("pull_requests.set_monitor", params)),
+      );
     } catch (error) {
       setProblem(message(error));
     } finally {

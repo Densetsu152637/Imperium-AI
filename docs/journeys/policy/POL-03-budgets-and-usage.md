@@ -16,6 +16,7 @@ Steps
 | 6 | Reach a limit | Set a tiny token budget with "Ask first", send a message | The agent pauses with a permission request about the budget (once per budget, session and window); decline fails the turn; "Block" refuses the turn with the budget message |
 | 7 | Alert | Cross a threshold | System notification "budget alert" and an in-app notice; badge in the session footer (budget mark, role=status, tooltip lines) |
 | 8 | Usage panel | Panel "Usage" (Ctrl+Shift+U) | "Budgets" list with bars; "History" with "Measure" tabs (tokens/cost) and "Usage per day"; "Top environments", "Top endpoints", "Top models"; buttons titled "Show the history of <budget>; <action>"; empty "Nothing used in these days" / "No budgets - Add them in Settings -> Budgets." |
+| 8b | Leave with a draft | Change "Month resets on day", open another pane and come back; then press Esc | The edit is kept and "Budgets" shows an "Unsaved" badge; Esc asks "Save changes?" ("Budgets has changes that are not saved.") with Keep editing, Discard, Save and close (POL-01 step 12) |
 | 9 | Cap API calls | Scope "API calls" budget | Used-up budget refuses OpenAI-compatible API calls with a 429 error (REM-03) |
 
 Success criteria
@@ -44,3 +45,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/settings-1: step 8b added: budget drafts survive a change of pane and closing asks first (S-06). Walked on the fake daemon by e2e/settings.spec.ts.

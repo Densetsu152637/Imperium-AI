@@ -1,0 +1,21 @@
+{
+  "1": [
+    {"phase":"Walk","label":"walk:all","profile":"doctrine:navigator","tier":1,"isolation":null,"schema":"c77e680fb533","promptHash":"82068aee3b1726e4"}
+  ],
+  "2": [
+    {"phase":"Walk","label":"walk:checkout-01-buy","profile":"doctrine:navigator","tier":2,"isolation":null,"schema":"c77e680fb533","promptHash":"fee6b112cdf8a37c"},
+    {"phase":"Walk","label":"walk:checkout-02-refund","profile":"doctrine:navigator","tier":2,"isolation":null,"schema":"c77e680fb533","promptHash":"97952b706688f525"},
+    {"phase":"Verify","label":"verify:checkout-01-buy:a","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"7a773ec735fa","promptHash":"a809327ead7e0857"},
+    {"phase":"Verify","label":"verify:checkout-02-refund:a","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"7a773ec735fa","promptHash":"fe8558547c4ec7f7"},
+    {"phase":"Update","label":"update:checkout-01-buy","profile":"doctrine:documenter","tier":2,"isolation":null,"schema":"06485d0cdaaf","promptHash":"371e77ac776ad8e9"}
+  ],
+  "3": [
+    {"phase":"Walk","label":"walk:checkout-01-buy","profile":"doctrine:navigator","tier":3,"isolation":null,"schema":"c77e680fb533","promptHash":"fee6b112cdf8a37c"},
+    {"phase":"Walk","label":"walk:checkout-02-refund","profile":"doctrine:navigator","tier":3,"isolation":null,"schema":"c77e680fb533","promptHash":"97952b706688f525"},
+    {"phase":"Verify","label":"verify:checkout-01-buy:a","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"7a773ec735fa","promptHash":"a809327ead7e0857"},
+    {"phase":"Verify","label":"verify:checkout-01-buy:b","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"7a773ec735fa","promptHash":"8b54f8055fc37608"},
+    {"phase":"Verify","label":"verify:checkout-02-refund:a","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"7a773ec735fa","promptHash":"fe8558547c4ec7f7"},
+    {"phase":"Verify","label":"verify:checkout-02-refund:b","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"7a773ec735fa","promptHash":"b0f8c67d3364dce8"},
+    {"phase":"Update","label":"update:checkout-01-buy","profile":"doctrine:documenter","tier":3,"isolation":null,"schema":"06485d0cdaaf","promptHash":"371e77ac776ad8e9"}
+  ]
+}

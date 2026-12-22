@@ -8,6 +8,7 @@
 //! description: Reviews a diff for bugs. Use after a change is written.
 //! tools: read_file, grep        # or a YAML list; left out: the parent's tools
 //! model: inherit                # or a model id or spec; left out: normal routing
+//! tier: economy                 # or specialist, frontier; wins over model for routing
 //! ---
 //! You review code. ...
 //! ```
@@ -59,6 +60,10 @@ pub struct AgentDef {
     /// A model id or spec, or `inherit` (the delegating agent's model); `None`: the delegation's
     /// ordinary routing.
     pub model: Option<String>,
+    /// `tier`: the capability tier the agent wants (`economy`, `specialist` or `frontier`), as
+    /// written. It wins over `model` for routing; the engine reads it, and a value it does not
+    /// know is a notice, not an error. `None`: the file names no tier.
+    pub tier: Option<String>,
     /// Skills the agent starts with, as the file lists them under `skills` (a full name such as
     /// `doctrine:coding`, or a bare one). The engine loads each through the skill loader when
     /// the agent starts, so its text is in the agent's first request.
@@ -168,6 +173,16 @@ impl AgentFolder {
 /// a later folder replaces an earlier one. Returns the agents by name, and what to tell the user
 /// (a file that could not be used, and the keys it has that are ignored).
 pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
+    discover_with(folders, &|_, text| Ok(text.to_string()))
+}
+
+/// Filters an agent definition before parsing it.
+pub type AgentFilter<'a> = dyn Fn(&Path, &str) -> Result<String, String> + 'a;
+
+pub(crate) fn discover_with(
+    folders: &[AgentFolder],
+    filter: &AgentFilter<'_>,
+) -> (Vec<AgentDef>, Vec<String>) {
     let mut agents: BTreeMap<String, AgentDef> = BTreeMap::new();
     let mut notices = Vec::new();
     for folder in folders {
@@ -176,7 +191,7 @@ pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
         // Names seen in this folder, so two files of one source do not silently shadow.
         let mut here: BTreeMap<String, PathBuf> = BTreeMap::new();
         for file in files {
-            let (agent, mut found) = read_file(&file, &folder.origin);
+            let (agent, mut found) = read_file(&file, &folder.origin, filter);
             notices.append(&mut found);
             let Some(mut agent) = agent else {
                 continue;
@@ -230,7 +245,11 @@ fn collect_files(dir: &Path, depth: usize) -> Vec<PathBuf> {
         .collect()
 }
 
-fn read_file(path: &Path, origin: &str) -> (Option<AgentDef>, Vec<String>) {
+fn read_file(
+    path: &Path,
+    origin: &str,
+    filter: &AgentFilter<'_>,
+) -> (Option<AgentDef>, Vec<String>) {
     let shown = path.display();
     // A symlink in a repository can point anywhere on the machine; its target is not
     // instructions someone chose to ship.
@@ -264,6 +283,10 @@ fn read_file(path: &Path, origin: &str) -> (Option<AgentDef>, Vec<String>) {
     if text.len() as u64 > MAX_FILE_BYTES {
         return (None, too_big(path));
     }
+    let text = match filter(path, &text) {
+        Ok(text) => text,
+        Err(why) => return (None, vec![format!("{shown}: {why}")]),
+    };
     match parse(&text, origin, path) {
         Ok((agent, ignored)) => {
             let notices = (!ignored.is_empty())
@@ -307,6 +330,7 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
     let mut description = None;
     let mut tools = None;
     let mut model = None;
+    let mut tier = None;
     let mut skills = Vec::new();
     let mut harness = None;
     let mut harness_settings = BTreeMap::new();
@@ -315,6 +339,7 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
             "name" => name = Some(scalar(&key, value)?),
             "description" => description = Some(scalar(&key, value)?),
             "model" => model = Some(scalar(&key, value)?),
+            "tier" => tier = Some(scalar(&key, value)?),
             // A repeated `skills` key adds to the earlier items (the YAML reader already folds
             // repeats, so this holds one value).
             "skills" => {
@@ -353,6 +378,9 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
     let model = model
         .map(|model| model.trim().to_string())
         .filter(|model| !model.is_empty());
+    let tier = tier
+        .map(|tier| tier.trim().to_string())
+        .filter(|tier| !tier.is_empty());
     let agent = AgentDef {
         name,
         description: description.chars().take(DESCRIPTION_CHARS).collect(),
@@ -360,6 +388,7 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
         no_tools: tools.as_ref().is_some_and(Vec::is_empty),
         tools: tools.filter(|tools| !tools.is_empty()),
         model,
+        tier,
         skills,
         namespace: None,
         prompt,
@@ -453,6 +482,7 @@ pub fn builtin_profiles(packages: &[&str]) -> Vec<AgentDef> {
             tools: None,
             no_tools: false,
             model: None,
+            tier: None,
             skills: Vec::new(),
             namespace: None,
             prompt: String::new(),
@@ -615,6 +645,21 @@ mod tests {
         assert_eq!(agent.tools, None);
         assert_eq!(agent.model, None);
         assert_eq!(agent.origin, "user");
+    }
+
+    #[test]
+    fn a_tier_is_read_beside_the_model() {
+        let agent = parse_ok("---\nname: a\ndescription: d\ntier: economy\nmodel: haiku\n---\nx");
+        assert_eq!(agent.tier.as_deref(), Some("economy"));
+        assert_eq!(agent.model.as_deref(), Some("haiku"));
+    }
+
+    #[test]
+    fn an_empty_tier_is_no_tier() {
+        let blank = parse_ok("---\nname: a\ndescription: d\ntier:\n---\nx");
+        assert_eq!(blank.tier, None);
+        let quoted = parse_ok("---\nname: a\ndescription: d\ntier: \"  \"\n---\nx");
+        assert_eq!(quoted.tier, None);
     }
 
     #[test]
@@ -884,6 +929,7 @@ mod tests {
             tools: None,
             no_tools: false,
             model: None,
+            tier: None,
             skills: Vec::new(),
             namespace: None,
             prompt: "p".into(),

@@ -160,6 +160,10 @@
   --danger: #ff8f85;
   --danger-soft: rgb(255 143 133 / 0.14);
   --ok: #5fd39a;
+  /* Ink on a filled status colour (a Merged badge, the recording microphone): never the accent's
+     ink, which is chosen for the accent's fill. */
+  --on-ok: #0a1433;
+  --on-danger: #0a1433;
   --ok-soft: rgb(95 211 154 / 0.14);
   --warn: #f0c264;
   --warn-soft: rgb(240 194 100 / 0.14);
@@ -229,7 +233,14 @@
   --ctx-manifest: #e3b25a;
   --ctx-memories: #c98d3f;
   --ctx-attachments: #d9779b;
-  --ctx-user: var(--accent);
+  /* The accent where it stands alone on a surface (a checked control, a selected row's bar, a meter,
+     a status dot) and needs 3:1 against it: the accent itself, except where an accent's fill is too
+     light for that (light Sky), which sets a deeper one. */
+  --accent-strong: var(--accent);
+  /* What is drawn on --accent-strong (a switch's knob, a checkbox's tick): the accent's ink,
+     except where the strong accent differs from the fill (light Sky), which sets its own. */
+  --accent-strong-ink: var(--accent-ink);
+  --ctx-user: var(--accent-strong);
   --ctx-assistant: var(--ok);
   --ctx-results: var(--text-muted);
   --ctx-overhead: #8b93a8;

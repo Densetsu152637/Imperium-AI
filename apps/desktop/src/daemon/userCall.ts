@@ -1,11 +1,14 @@
 // The daemon calls it answers only to a process of the user's own on its local socket (pairing,
 // the API, connectors, plugin secrets, runtime downloads and the choice of llama-server, a
 // model's saved `extra_args`, approvals and permission answers, permission modes and rules, the
-// Worktrees panel's `worktrees.*` calls, and `config.set` of the user-only keys; docs/05-tools-and-isolation.md): the webview's own
+// Worktrees panel's `worktrees.*` calls, `config.set` of the user-only keys, and the `GATED_METHODS`
+// below; docs/05-tools-and-isolation.md): the webview's own
 // connection is the loopback socket with the token, which a mod's page could open too, so inside
 // the desktop app these go through the app's own connection, the `runtime_user_call` command
 // (src-tauri/src/runtime_call.rs), which makes only those calls. Anywhere else (a browser
-// preview, a test) `callAsUser` makes them as ordinary calls.
+// preview, a test) they are ordinary calls on the window's own connection: the daemon makes the
+// ones it allows there and refuses the rest, which reach the user as `NEEDS_DESKTOP` (what to do),
+// never as a raw protocol error or a missing native bridge.
 //
 // The app's own connection is always to the daemon on this computer's local socket. The webview
 // may be attached to another (a URL and token typed in), so every call names the daemon the
@@ -30,9 +33,39 @@ export const appBridge = (): Bridge => ({ inside: isTauri(), invoke });
 /** The daemon this window is attached to (set when it connects), named to the app on each call. */
 const attached = cell<DaemonConnection | null>(null);
 
-/** Records the daemon this window is attached to; `null` when it disconnects. */
-export const attachDaemon = (connection: DaemonConnection | null) => {
+/** The window's own client of that daemon: outside the app the user's calls go on it. */
+const attachedClient = cell<Caller | null>(null);
+
+/** Records the daemon this window is attached to and its client; `null` when it disconnects. */
+export const attachDaemon = (connection: DaemonConnection | null, client: Caller | null = null) => {
   attached.set(connection);
+  attachedClient.set(connection ? client : null);
+};
+
+/** What a call the window cannot make says: no daemon is attached. */
+export const NOT_CONNECTED = "This window is not connected to Imperium Core. Connect first, then try again.";
+
+/** What a call the daemon accepts only from the desktop app says when it is refused anywhere else. */
+export const NEEDS_DESKTOP =
+  "Open the Imperium desktop app to do this: Imperium Core accepts it only from the app on this computer, not from a browser page.";
+
+/** The daemon's refusals of a call that is not the user's own (`-32005` forbidden, `-32013` user-only setting). */
+const REFUSED_CODES = new Set([-32005, -32013]);
+
+/**
+ * Whether `error` is the daemon refusing a call because it did not come from the user's own
+ * process on its local socket (imperium-core `rpc/access.rs`, `rpc/config.rs` `USER_ONLY`).
+ */
+export const refusedOutsideApp = (error: unknown): boolean => {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "number" && REFUSED_CODES.has(code)) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /only a process of your own/.test(message);
+};
+
+/** Turns the daemon's refusal of a user-only call into `NEEDS_DESKTOP`; other errors pass unchanged. */
+const explainRefusal = (error: unknown): never => {
+  throw refusedOutsideApp(error) ? new Error(NEEDS_DESKTOP, { cause: error }) : error;
 };
 
 /**
@@ -47,19 +80,95 @@ export async function callAsUser<Result>(
   bridge: Bridge = appBridge(),
   daemon: string | null = attached.get()?.token ?? null,
 ): Promise<Result> {
-  if (!bridge.inside) return client.call<Result>(method, params);
-  if (!daemon) throw new Error("This window is not connected to imperium-core.");
+  if (!bridge.inside) return client.call<Result>(method, params).catch(explainRefusal);
+  if (!daemon) throw new Error(NOT_CONNECTED);
   return (await bridge.invoke("runtime_user_call", { method, params, daemon })) as Result;
 }
 
-/** A caller that sends each call through the app's own connection (see `callAsUser`). */
-export const userCaller = {
-  call: <Result,>(method: string, params: unknown = {}): Promise<Result> => {
-    const daemon = attached.get()?.token;
-    if (!daemon) return Promise.reject(new Error("This window is not connected to imperium-core."));
-    return invoke<Result>("runtime_user_call", { method, params, daemon });
+/**
+ * A caller that makes each call as the user (see `callAsUser`) on the window's attached client:
+ * through the app's own connection inside the app, else on that client. `bridge`, `daemon` and
+ * `client` are read at each call, so a test can stand in for them.
+ */
+export const makeUserCaller = (
+  bridge: () => Bridge = appBridge,
+  daemon: () => string | null = () => attached.get()?.token ?? null,
+  client: () => Caller | null = () => attachedClient.get(),
+): Caller => ({
+  call: async <Result,>(method: string, params: unknown = {}): Promise<Result> => {
+    const native = bridge();
+    const own = client();
+    if (!native.inside && !own) throw new Error(NOT_CONNECTED);
+    return callAsUser<Result>(own ?? { call: () => Promise.reject(new Error(NOT_CONNECTED)) }, method, params, native, daemon());
   },
-};
+});
+
+/** The window's user caller (see `makeUserCaller`). */
+export const userCaller: Caller = makeUserCaller();
+
+/**
+ * The daemon methods the app makes through `callGated`, because the daemon answers them (some only
+ * in one of their forms) to the user's own process alone. `runtime_call.rs` must list each of them
+ * in `METHODS`, which a test there checks against this list.
+ */
+export const GATED_METHODS = [
+  "environments.add_folder",
+  "environments.remove_folder",
+  "environments.delete",
+  "environments.agent_delete",
+  "plugins.set_enabled",
+  "plugins.update",
+  "plugins.uninstall",
+  "plugins.marketplace_add",
+  "plugins.marketplace_remove",
+  "models.download",
+  "models.test",
+  "models.bench",
+  "models.unload",
+  "initiative.review",
+  "session.attach",
+  "session.control",
+  "session.rewind",
+  "session.review_hunk",
+  "pull_requests.set_monitor",
+] as const;
+
+export type GatedMethod = (typeof GATED_METHODS)[number];
+
+/** The app's refusal, sending nothing, of a window attached to another daemon than the local one. */
+const attachedElsewhere = (error: unknown): boolean => /attached to another imperium-core/.test(String(error));
+
+/**
+ * `callAsUser` for a `GatedMethod`. A daemon in server mode leaves these open to its token
+ * holders, and the app's own connection reaches only the local daemon: when the app says the
+ * window is attached to another one, the call goes on the webview's connection, and that daemon
+ * decides.
+ */
+export function callGated<Result>(
+  client: Caller,
+  method: GatedMethod,
+  params: unknown,
+  bridge: Bridge = appBridge(),
+  daemon: string | null = attached.get()?.token ?? null,
+): Promise<Result> {
+  return callAsUser<Result>(client, method, params, bridge, daemon).catch((error: unknown) =>
+    attachedElsewhere(error) ? client.call<Result>(method, params) : Promise.reject(error),
+  );
+}
+
+/**
+ * `session.attach`. A plain path (not a mention) is copied into the session's store only for the
+ * user; mentions and uploaded bytes stay on the webview's connection.
+ */
+export const attachToSession = <Result,>(
+  client: Caller,
+  params: { session_id: string | null; name: string; path?: string; data?: string; mention?: boolean },
+  bridge: Bridge = appBridge(),
+  daemon: string | null = attached.get()?.token ?? null,
+): Promise<Result> =>
+  params.path !== undefined && !params.mention
+    ? callGated<Result>(client, "session.attach", params, bridge, daemon)
+    : client.call<Result>("session.attach", params);
 
 /**
  * Whether an environment's own permissions allow more than the user's rules alone (a path grant

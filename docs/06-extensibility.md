@@ -489,6 +489,7 @@ name: code-reviewer
 description: Reviews a diff for bugs and missing tests. Use after a change is written.
 tools: Read, Grep           # or a YAML list; left out: the delegator's tools
 model: inherit              # or a model id or <endpoint>:<model>; left out: normal routing
+tier: economy              # or specialist, frontier; wins over model for routing
 ---
 You review code. Report only problems you can point to ...
 ```
@@ -529,7 +530,8 @@ You review code. Report only problems you can point to ...
 
 - **Fields.** `name` (required, kebab-case) and `description` (required: when to use it) must be
   set, and the body must not be empty, or the file is skipped with a notice. `tools` is a comma
-  list or a YAML list; `model` is a model id or spec, or `inherit`; `skills` is a comma list or a
+  list or a YAML list; `model` is a model id or spec, or `inherit`; `tier` is `economy`,
+  `specialist` or `frontier` (see below); `skills` is a comma list or a
   YAML list of skill names, each loaded through the skill loader when the agent starts (see
   below). Any other key (`color`, `hooks`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
   these files use (plain, quoted and block scalars, block and inline lists); malformed YAML skips
@@ -573,6 +575,16 @@ You review code. Report only problems you can point to ...
   floor, plan mode, the agent's permission profile and MCP and plugin allowlists are applied to
   every call of a named agent exactly as to any subagent's: the file's tool list is only a
   further filter in front of them.
+- **`tier`.** The capability tier the agent wants: `economy`, `specialist` or `frontier` (any
+  case; they are the routing tiers basic, standard and frontier). The task is routed to the best
+  available model of at least that tier, on top of the call's own tier, location and rules. It
+  wins over `model` in the same file. Like `model` it is a preference: when no model of the tier
+  is available, or the value is not one of the three, the task is routed normally and a notice
+  says why; the spawn never fails. A `model` on the call overrides both.
+- **Claude aliases.** For agent files written for Claude Code, with no `tier`, a `model` of
+  `haiku`, `sonnet` or `opus` (or a `claude-` id with one of them in its name, such as
+  `claude-sonnet-4-5` or the older `claude-3-5-sonnet-20241022`; any case) stands for the economy, specialist or frontier tier. A model table row with exactly
+  that id still routes by name.
 - **`model`.** A preference, never an override. `inherit` is the delegating agent's model; a model
   id or spec goes through the same routing as `spawn_agent`'s `model`. The file's choice applies
   only when it satisfies the location the task is confined to (the call's `location`, else a
@@ -1159,7 +1171,14 @@ Beyond pushed events, a frame asks the app for data with request/response messag
 only the window of that frame, and only for methods the mod's permissions cover.
 `sessions:read` adds `sessions.list()` (snapshots of every session and its agents, with each
 agent's status), `sessions.selected()`, and `sessions.onChange(...)`, which the app pushes at most
-every 250 ms. `pets:read` adds `pets.list()` (installed Pixel Pets packages, whether or not the
+every 250 ms. `sessions:select` (separate from `sessions:read`, and it grants no reading) adds
+`sessions.select(sessionId)`: the app shows that session in its main session panel and answers
+`true`; a session that is not listed changes nothing and answers `false`. The host also requires the
+user's own press (a pointer release, Enter or Space) inside that mod, made within the last second:
+each press allows one switch, at most one per 500 ms, and a request without one answers `false`.
+From a panel in a window of its own, the request goes to the main window, which switches and comes
+forward. The unsent message and attachments stay with their session, and for 500 ms after a switch
+made by a mod the Allow, Always allow and answer buttons ignore clicks. `pets:read` adds `pets.list()` (installed Pixel Pets packages, whether or not the
 daemon's own pet is on) and `pets.strip(petId, animation)` (a `data:image/png` URL, served by the
 daemon from the pet's own `strips/` folder). `storage` adds `storage.get(key)` and
 `storage.set(key, value)`: JSON values kept per mod in the app's `mods` document, with keys up to

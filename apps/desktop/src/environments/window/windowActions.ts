@@ -4,7 +4,7 @@
 import type { DaemonClient } from "@imperium/client";
 import type { EnvironmentInfo, PermissionSet } from "@imperium/protocol";
 
-import { userCaller } from "../../daemon/userCall";
+import { callGated, userCaller } from "../../daemon/userCall";
 import { pickFolder } from "../../daemon/connection";
 import { isRemote, runtimeOf } from "../../panels/EnvironmentRuntimeFields";
 import { closeAction, environmentDirty, footerSaveBlocked, saveTarget, worktreeDirDraft } from "../environmentSections";
@@ -27,7 +27,7 @@ export interface WindowActions {
 function makeAttempt({ client, setBusy, setError }: WindowState) {
   return async <T,>(work: (client: DaemonClient) => Promise<T>): Promise<T | null> => {
     if (!client) {
-      setError("Not connected to imperium-core.");
+      setError("Imperium Core is not connected.");
       return null;
     }
     setBusy(true);
@@ -57,7 +57,7 @@ function folderActions(w: WindowState, props: WindowProps, attempt: Attempt) {
       return;
     }
     const env = await attempt((c) =>
-      c.call<EnvironmentInfo>("environments.add_folder", {
+      callGated<EnvironmentInfo>(c, "environments.add_folder", {
         id: environment.id,
         folder,
       }),
@@ -71,7 +71,7 @@ function folderActions(w: WindowState, props: WindowProps, attempt: Attempt) {
       return;
     }
     const env = await attempt((c) =>
-      c.call<EnvironmentInfo>("environments.remove_folder", {
+      callGated<EnvironmentInfo>(c, "environments.remove_folder", {
         id: environment.id,
         folder,
       }),
@@ -152,7 +152,7 @@ function saveActions(w: WindowState, props: WindowProps, attempt: Attempt) {
 
   const remove = async () => {
     if (!environment) return;
-    const done = await attempt((c) => c.call("environments.delete", { id: environment.id }));
+    const done = await attempt((c) => callGated(c, "environments.delete", { id: environment.id }));
     if (done !== null) {
       props.onDeleted(environment.id);
       props.onClose();

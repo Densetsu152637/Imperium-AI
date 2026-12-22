@@ -9,6 +9,7 @@ import { useState } from "react";
 import type { DownloadJob, HfFilesResult } from "@imperium/protocol";
 
 import { Badge, Notice } from "@imperium/ui";
+import { callGated } from "../daemon/userCall";
 import { IconButton } from "../components/IconButton";
 import type { DaemonClient } from "@imperium/client";
 import { approxSize, downloadable, type HouseModel } from "../models/houseModels";
@@ -39,7 +40,7 @@ export function HouseModelCard({
     setError(null);
     try {
       const files = await client.call<HfFilesResult>("models.hf_files", { repo: model.source.repo });
-      await client.call<DownloadJob>("models.download", {
+      await callGated<DownloadJob>(client, "models.download", {
         repo: files.repo,
         revision: files.revision,
         quant: model.source.quant ?? files.default ?? files.variants[0]?.name ?? null,

@@ -1,10 +1,14 @@
 //! `imperium config set` and `imperium config unset`: change one setting from the settings
 //! registry (the same table the desktop Settings window uses). With a daemon running the change
 //! goes through it, so settings it applies at once (such as `policy.personality`) take effect
-//! for new sessions; otherwise the user's `config.toml` is written directly.
+//! for new sessions; otherwise the user's `config.toml` is written directly. A command run for
+//! one of the daemon's agents, or one that cannot tell whether it is (usual on Windows), never
+//! writes the file itself: the daemon judges such a caller's change, and with no daemon to ask
+//! nothing is written ([`refuse_offline_for_agents`]).
 
 use anyhow::{Context, anyhow, bail};
 use imperium_config::{Paths, SettingDef, SettingKind};
+use imperium_local::caller::Verdict;
 use imperium_protocol::methods::{ConfigSet, ConfigSetParams};
 use serde_json::Value as Json;
 
@@ -78,10 +82,13 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
         value: value.clone(),
     };
     let through_daemon = block_on(async {
-        let Ok((mut client, _)) = connect().await else {
-            return Ok(None);
-        };
-        Ok(Some(client.call::<ConfigSet>(params).await?))
+        match connect().await {
+            Ok((mut client, _)) => Ok(Some(client.call::<ConfigSet>(params).await?)),
+            // Only a daemon that is not running leaves the file to this command; a daemon that
+            // answered and refused (or a failed handshake) changes nothing.
+            Err(error) if daemon_not_running(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     })?;
     let (shown, restart) = match through_daemon {
         Some(result) => (result.entry.value, result.restart),
@@ -89,6 +96,7 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
             bail!("the remote daemon did not answer, so nothing was changed")
         }
         None => {
+            refuse_offline_for_agents(key, imperium_local::caller::verdict())?;
             let paths = Paths::from_env()?;
             let value = &offline_default(&paths, key, value)?;
             let state = imperium_config::set_user_setting(&paths, key, value, std::env::vars())
@@ -109,6 +117,42 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
     println!("{key} = {shown}");
     if restart {
         println!("Restart imperium-core for the change to apply.");
+    }
+    Ok(())
+}
+
+/// Whether `error` says no daemon is running (as opposed to one that answered and refused).
+fn daemon_not_running(error: &anyhow::Error) -> bool {
+    use imperium_cli::client::ClientError;
+    use imperium_protocol::discovery::EndpointError;
+    matches!(
+        error.downcast_ref::<ClientError>(),
+        Some(
+            ClientError::Endpoint(EndpointError::NotRunning(_))
+                | ClientError::Connect(_)
+                | ClientError::Launch(_)
+        )
+    )
+}
+
+/// Refuses the offline write for a command that may be run for one of the daemon's agents (it,
+/// or a process it descends from, carries the daemon's spawned mark, or an ancestor is the daemon,
+/// or the walk could not tell): without the daemon nobody judges the
+/// change, and a setting can widen what agents may do, so the file is the user's to edit. Fails
+/// closed for every key: which settings widen access is the daemon's to know, not this command's.
+fn refuse_offline_for_agents(key: &str, verdict: Verdict) -> anyhow::Result<()> {
+    match verdict {
+        Verdict::User => {}
+        Verdict::Agent => bail!(
+            "{key} was not changed: the daemon did not answer, and this command runs for an \
+             agent of the daemon, so it does not write config.toml itself; set it from your own \
+             terminal or in the app's Settings"
+        ),
+        Verdict::Unknown => bail!(
+            "{key} was not changed: the daemon did not answer, and this command cannot tell \
+             whether it runs for an agent; start imperium-core (or use the app's Settings) to \
+             change settings, or, if it cannot start, edit config.toml by hand"
+        ),
     }
     Ok(())
 }
@@ -175,11 +219,17 @@ fn value(def: &SettingDef, values: Vec<String>) -> anyhow::Result<Json> {
             text.parse::<f64>()
                 .map_err(|_| anyhow!("{} takes a number", def.key))?,
         ),
-        // `runtime.llamacpp.context` takes `auto` or a number; the registry reads both.
-        _ if def.key == "runtime.llamacpp.context" => match text.parse::<u64>() {
-            Ok(tokens) => Json::from(tokens),
-            Err(_) => Json::from(text),
-        },
+        // These take `auto` or a number; the registry reads both.
+        _ if matches!(
+            def.key,
+            "runtime.llamacpp.context" | "runtime.llamacpp.initial_pool"
+        ) =>
+        {
+            match text.parse::<u64>() {
+                Ok(tokens) => Json::from(tokens),
+                Err(_) => Json::from(text),
+            }
+        }
         _ => Json::from(text),
     })
 }
@@ -196,6 +246,46 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_caller_is_refused_with_its_own_message() {
+        assert!(refuse_offline_for_agents("k", Verdict::User).is_ok());
+        let agent = refuse_offline_for_agents("k", Verdict::Agent)
+            .unwrap_err()
+            .to_string();
+        let unknown = refuse_offline_for_agents("k", Verdict::Unknown)
+            .unwrap_err()
+            .to_string();
+        assert!(agent.contains("runs for an agent"), "{agent}");
+        assert!(unknown.contains("cannot tell"), "{unknown}");
+        assert!(unknown.contains("edit config.toml by hand"), "{unknown}");
+        assert!(
+            !agent.contains("  ") && !unknown.contains("  "),
+            "{agent} / {unknown}"
+        );
+    }
+
+    #[test]
+    fn only_a_daemon_that_is_not_running_leaves_the_file_to_the_command() {
+        use imperium_cli::client::ClientError;
+        use imperium_protocol::discovery::EndpointError;
+        let unreadable = anyhow::Error::new(ClientError::Endpoint(EndpointError::Unreadable {
+            path: "endpoint.json".into(),
+            reason: "bad".into(),
+        }));
+        assert!(!daemon_not_running(&unreadable));
+        let absent = anyhow::Error::new(ClientError::Endpoint(EndpointError::NotRunning(
+            "endpoint.json".into(),
+        )));
+        assert!(daemon_not_running(&absent));
+        let refused = anyhow::Error::new(ClientError::Protocol("odd".into()));
+        assert!(!daemon_not_running(&refused));
+        let rejected = anyhow::Error::new(ClientError::LocalSocket("no".into()));
+        assert!(!daemon_not_running(&rejected));
+        let stopped = anyhow::Error::new(ClientError::Launch("x".into())).context("stopped");
+        assert!(daemon_not_running(&stopped));
+        assert!(!daemon_not_running(&anyhow!("something else")));
+    }
+
+    #[test]
     fn a_local_models_own_setting_takes_its_value_by_what_it_reads_as() {
         let key = r#"runtime.llamacpp.models."Qwen3.5-9B".context"#;
         assert!(imperium_config::local_model_key(key).is_some());
@@ -206,6 +296,17 @@ mod tests {
         assert_eq!(of(&["auto"]), Json::from("auto"));
         assert_eq!(of(&["true"]), Json::from(true));
         assert_eq!(of(&["--a", "--b"]), Json::from(vec!["--a", "--b"]));
+    }
+
+    #[test]
+    fn an_agent_run_command_never_writes_the_config_file_offline() {
+        for key in ["policy.personality", "pets.enabled", "models.default"] {
+            let error = refuse_offline_for_agents(key, Verdict::Agent)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not changed"), "{error}");
+        }
+        assert!(refuse_offline_for_agents("pets.enabled", Verdict::User).is_ok());
     }
 
     #[test]
@@ -223,6 +324,10 @@ mod tests {
         assert_eq!(
             of("runtime.llamacpp.context", &["16384"]).unwrap(),
             Json::from(16384)
+        );
+        assert_eq!(
+            of("runtime.llamacpp.initial_pool", &["auto"]).unwrap(),
+            Json::from("auto")
         );
         assert!(of("pets.enabled", &["maybe"]).is_err());
         assert!(of("policy.personality", &["a", "b"]).is_err());

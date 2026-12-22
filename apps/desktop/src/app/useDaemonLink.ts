@@ -7,8 +7,10 @@ import { snapshotSessions } from "@imperium/client";
 
 import { environmentById } from "../environments/byId";
 import { useMainContextMods } from "../mods/MainContextHost";
+import { markModSwitch } from "../mods/switchGuard";
 import { modEnabled } from "../settings/settings";
 import { useDaemon } from "../shared/DaemonControl";
+import { emitPanelEvent } from "../shared/panelWindows";
 import type { ConnectionSinks } from "./connection/sinks";
 import { useAutoConnect, useConnection } from "./connection/useConnection";
 import type { AppState } from "./useAppState";
@@ -67,11 +69,23 @@ export function useDaemonLink(state: AppState) {
   // One caller per connection, so the picker is not handed a new function on every render.
   const cloudCall = useMemo(() => (client ? <T,>(method: string, params?: unknown) => client.call<T>(method, params) : null), [client]);
   useHiddenModelsSync(client, isDetached, settings.modelMarks);
+  // Filled in by useAppModel once the session actions exist (a mod's `sessions.select` lands there).
+  const selectRef = useRef<(sessionId: string) => void>(() => undefined);
   const modHost = useMemo(
-    () => ({ sessions: snapshotSessions(store.allSessions, envs.environments, environmentById), selected: store.selected, client }),
-    [store.allSessions, envs.environments, store.selected, client],
+    () => ({
+      sessions: snapshotSessions(store.allSessions, envs.environments, environmentById),
+      selected: store.selected,
+      client,
+      // A panel window asks the main window, which owns the selection.
+      select: (sessionId: string) => {
+        if (isDetached) return void emitPanelEvent({ kind: "select", sessionId });
+        markModSwitch();
+        selectRef.current(sessionId);
+      },
+    }),
+    [store.allSessions, envs.environments, store.selected, client, isDetached],
   );
   // Trusted mods the daemon vouches for at load run in this window; the rest keep their frames.
   const mainMods = useMainContextMods(data.mods, (mod) => modEnabled(settings, mod), modBus, modHost);
-  return { appRoot, connect, known: connection.known, daemon, cloudCall, modHost, mainMods };
+  return { appRoot, selectRef, connect, known: connection.known, daemon, cloudCall, modHost, mainMods };
 }

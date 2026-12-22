@@ -160,6 +160,7 @@ fn supervisor(launcher: Arc<FakeLlama>, vram_gib: u64) -> Arc<Supervisor> {
         cache_type: "f16".into(),
         slots: Some(1),
         pool_tokens: None,
+        initial_pool: imperium_config::ContextLimit::Tokens(imperium_config::INITIAL_POOL_TOKENS),
         flash_attn: "auto".into(),
         max_output_tokens: 8192,
         models: Default::default(),

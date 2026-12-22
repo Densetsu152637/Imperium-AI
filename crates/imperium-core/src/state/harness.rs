@@ -74,6 +74,7 @@ impl RootProfile {
             skills: Vec::new(),
             namespace: None,
             model: None,
+            tier: None,
             prompt: self.prompt.clone(),
             harness: None,
             harness_settings: BTreeMap::new(),
@@ -292,6 +293,7 @@ impl DaemonState {
                 local,
                 structured: imperium_engine::ratio::lang::frame::Structured::None,
                 logprobs: false,
+                thinking_cap: false,
             },
             watch: None,
             keys,
@@ -786,7 +788,7 @@ pub harness turn(turn: Turn) -> Reply
         let run = || {
             let prepared = Arc::new(crate::eval::Prepared::new(&options, false).unwrap());
             state
-                .create_eval(Some(&environment), None, prepared)
+                .create_eval(Some(&environment), None, prepared, false)
                 .map(|(session, _)| session)
         };
 

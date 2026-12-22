@@ -7,6 +7,7 @@ import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import type { ResourceSnapshot } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 import { Badge, EmptyState, Notice } from "@imperium/ui";
+import { callGated } from "../daemon/userCall";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
 import { ModelName } from "../components/ModelName";
@@ -76,13 +77,12 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
   const unload = (model: string) => {
     if (!client) return;
     setUnloading(model);
-    client
-      .call("models.unload", { model })
+    callGated(client, "models.unload", { model })
       .catch((reason: unknown) => setError(message(reason)))
       .finally(() => setUnloading(null));
   };
 
-  if (!client) return <EmptyState className="compact" title="Not connected" body="Resources appear once imperium-core is connected." />;
+  if (!client) return <EmptyState className="compact" title="Not connected" body="Resources appear once Imperium Core is connected." />;
   if (!snapshot) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState label="Reading resources…" />;
   const { cpu, memory } = snapshot;
   const daemon = snapshot.processes.find((process) => process.role === "daemon");

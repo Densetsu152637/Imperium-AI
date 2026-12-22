@@ -1,0 +1,27 @@
+{
+  "1": [
+    {"phase":"Gates","label":"gates:core","profile":"doctrine:validator","tier":1,"isolation":null,"schema":"fb38ebdee512","promptHash":"db00241e99e629fc"}
+  ],
+  "2": [
+    {"phase":"Gates","label":"gate1:core","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"d33ec869dcf8","promptHash":"182dbc7802f4f0c2"},
+    {"phase":"Gates","label":"gate2:core","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"594d31cc2202","promptHash":"72cbd9d8936e0dc9"},
+    {"phase":"Gates","label":"gate3:core","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"80a404aeb8ca","promptHash":"f556e9c0770ad04f"},
+    {"phase":"Gates","label":"gate4:core","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"26873fb41352","promptHash":"491d84f2b6490be0"},
+    {"phase":"Gates","label":"gate1:cli","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"d33ec869dcf8","promptHash":"1a955d3288f06213"},
+    {"phase":"Gates","label":"gate2:cli","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"594d31cc2202","promptHash":"a2ccbcda3b4ce759"},
+    {"phase":"Gates","label":"gate3:cli","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"80a404aeb8ca","promptHash":"2ed10e61009585c5"},
+    {"phase":"Gates","label":"gate4:cli","profile":"doctrine:validator","tier":2,"isolation":null,"schema":"26873fb41352","promptHash":"7692ff7486ee372a"},
+    {"phase":"Review","label":"critic","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"dc5bf6d062d5","promptHash":"01ef365c643b5064"}
+  ],
+  "3": [
+    {"phase":"Gates","label":"gate1:core","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"d33ec869dcf8","promptHash":"182dbc7802f4f0c2"},
+    {"phase":"Gates","label":"gate2:core","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"594d31cc2202","promptHash":"72cbd9d8936e0dc9"},
+    {"phase":"Gates","label":"gate3:core","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"80a404aeb8ca","promptHash":"f556e9c0770ad04f"},
+    {"phase":"Gates","label":"gate4:core","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"26873fb41352","promptHash":"491d84f2b6490be0"},
+    {"phase":"Gates","label":"gate1:cli","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"d33ec869dcf8","promptHash":"1a955d3288f06213"},
+    {"phase":"Gates","label":"gate2:cli","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"594d31cc2202","promptHash":"a2ccbcda3b4ce759"},
+    {"phase":"Gates","label":"gate3:cli","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"80a404aeb8ca","promptHash":"2ed10e61009585c5"},
+    {"phase":"Gates","label":"gate4:cli","profile":"doctrine:validator","tier":3,"isolation":null,"schema":"26873fb41352","promptHash":"7692ff7486ee372a"},
+    {"phase":"Review","label":"critic","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"dc5bf6d062d5","promptHash":"01ef365c643b5064"}
+  ]
+}

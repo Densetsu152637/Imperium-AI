@@ -1,0 +1,153 @@
+{
+  "name": "migrate",
+  "source": "workflows/migrate.js",
+  "description": "Apply a scoped transformation in independent worktrees and review its integration.",
+  "tiers": [
+    1,
+    2,
+    3
+  ],
+  "phases": [
+    "Inventory",
+    "Transform",
+    "Validate",
+    "Integration"
+  ],
+  "roles": {
+    "explorer": {
+      "profile": "doctrine:explorer",
+      "phases": [
+        "Inventory",
+        "Validate"
+      ]
+    },
+    "implementer": {
+      "profile": "doctrine:implementer",
+      "phases": [
+        "Transform"
+      ]
+    },
+    "validator": {
+      "profile": "doctrine:validator",
+      "phases": [
+        "Validate"
+      ]
+    },
+    "critic": {
+      "profile": "doctrine:critic",
+      "phases": [
+        "Integration"
+      ]
+    }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "transform": {
+        "type": "string"
+      },
+      "agentBudget": {
+        "type": "integer",
+        "enum": [
+          1
+        ]
+      },
+      "ceiling": {
+        "type": "string",
+        "enum": [
+          "light",
+          "balanced",
+          "heavy"
+        ]
+      },
+      "tier": {
+        "type": "integer",
+        "enum": [
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    "required": [
+      "transform"
+    ]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "partitions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "report": {
+              "type": "string"
+            },
+            "validation": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "files",
+            "report",
+            "validation"
+          ]
+        }
+      },
+      "remaining": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "integration": {
+        "type": "string"
+      },
+      "verified": {
+        "type": "boolean"
+      },
+      "pushed": {
+        "type": "boolean",
+        "enum": [
+          false
+        ]
+      },
+      "problem": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "partitions",
+      "remaining",
+      "integration",
+      "verified",
+      "pushed",
+      "problem"
+    ]
+  },
+  "tierRules": {
+    "1": "Check the first set with the critic, or hand a single child transform to the parent for validation.",
+    "2": "Validate each independent partition before integration review.",
+    "3": "Also search independently for remaining references."
+  },
+  "maxAgents": {
+    "1": 3
+  },
+  "childBudget": {},
+  "effects": {
+    "writes": "worktree",
+    "pushes": false,
+    "merges": false,
+    "opensPrs": false
+  }
+}

@@ -70,7 +70,11 @@ fn describe_flag(
 }
 
 fn invalid(error: AttachmentError) -> ErrorObject {
-    ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
+    let code = match error {
+        AttachmentError::Refused(_) => codes::FORBIDDEN,
+        _ => codes::INVALID_PARAMS,
+    };
+    ErrorObject::new(code, error.to_string())
 }
 
 /// `session.attach`.

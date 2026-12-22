@@ -42,11 +42,11 @@
 
 .tabs-list .tabs-tab.active {
   color: var(--text);
-  border-bottom-color: var(--accent);
+  border-bottom-color: var(--accent-strong);
 }
 
 .tabs-list.vertical .tabs-tab.active {
-  border-right-color: var(--accent);
+  border-right-color: var(--accent-strong);
 }
 
 .tabs-badge {
@@ -155,7 +155,7 @@
 
 .notice-box.tone-info {
   background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  border-color: color-mix(in srgb, var(--accent-strong) 30%, transparent);
 }
 
 .notice-box.tone-info .notice-icon {

@@ -3,8 +3,13 @@
 //! deltas, a model of the session's own is called at its own endpoint, and a local model is
 //! refused before anything is admitted or sent.
 
+use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
 
 use imperium_api::{BillingCurrency, Charged, Priority};
 use imperium_engine::ratio::{HostConfig, LastUsage, ModelEntry, RatioHost, UsageSink};
@@ -92,15 +97,43 @@ fn request(model: &str) -> ModelRequest {
         logprobs: false,
         raw: false,
         secret: false,
+        thinking_cap: None,
         require_schema: false,
     }
 }
 
-/// Reads the stream to its end: the deltas it delivered and how it ended.
+/// How long one stream may take to end before its test fails.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(30);
+
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Reads the stream to its end: the deltas it delivered and how it ended. Panics when it has
+/// not ended within [`DRAIN_DEADLINE`], so a hang fails with the test's name.
 fn drain(stream: &mut Box<dyn ModelStream>) -> (Vec<String>, StreamItem) {
+    let deadline = Instant::now() + DRAIN_DEADLINE;
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = TaskContext::from_waker(&waker);
     let mut deltas = Vec::new();
     loop {
-        match ratio::block_on(std::future::poll_fn(|cx| stream.poll_next(cx))) {
+        let mut next = pin!(std::future::poll_fn(|cx| stream.poll_next(cx)));
+        let item = loop {
+            if let Poll::Ready(item) = next.as_mut().poll(&mut cx) {
+                break item;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "the stream did not end within {DRAIN_DEADLINE:?}; deltas so far: {deltas:?}"
+            );
+            std::thread::park_timeout(left);
+        };
+        match item {
             StreamItem::Delta(text) => deltas.push(text.value),
             end => return (deltas, end),
         }
@@ -182,6 +215,7 @@ fn card(local: bool) -> Card {
         local,
         structured: Structured::None,
         logprobs: false,
+        thinking_cap: false,
     }
 }
 

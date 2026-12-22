@@ -13,7 +13,7 @@ Steps
 | 3 | Dismiss | Click the dismiss control | Toast leaves; others stay |
 | 4 | Stack with downloads | Start a model download | The "Downloads" card sits under the toasts (aria "Model downloads"); the stack lifts so it never covers the composer's send button |
 | 5 | Automation failures | Let GitHub auto-fix fail on a PR | A failure toast from the daemon naming the PR and the cause; untrusted text is shown as text only |
-| 6 | Lose the daemon | Stop the daemon (SHL-07) | Banner "imperium-core is not connected." with Retry; the composer is disabled (tooltip "Not connected to imperium-core"); panels show "Not connected" empty states |
+| 6 | Lose the daemon | Stop the daemon (SHL-07) | Banner "Imperium Core is not connected." with Retry; the composer is disabled (tooltip "Imperium Core is not connected"); panels show "Not connected" empty states |
 | 7 | Regain it | Start the daemon, or Retry | Banner clears; sessions list returns; pending toasts remain until dismissed; a message typed meanwhile is still in the box |
 
 Success criteria
@@ -41,3 +41,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (surface-completeness pass).
+- 2026-12-20 UX-REWORK/shell-1: step 6: the banner and Send tooltip name "Imperium Core"; empty lists say where to reconnect (F-12, F-23).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: F-23 is partly done: banners and empty states say "Imperium Core", but the titlebar shows the daemon's own name "imperium-core <version>", and Settings -> Daemon and the mods keep other names (open for shell-2).

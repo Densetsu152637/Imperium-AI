@@ -8,7 +8,7 @@ import { describeRule } from "../components/PermissionsEditor";
 import { Badge, Markdown, Notice, ThinkingBlock, ToolCall } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { Menu } from "../components/Menu";
-import { formatCost, formatCount, type Entry } from "@imperium/client";
+import { describeOutcome, formatCost, formatCount, type Entry } from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { COMMENT_TARGET } from "./CommentLayer";
 import { steeredLabel } from "../sessions/queue";
@@ -168,7 +168,9 @@ export function EntryView({
             <strong>{entry.summary}</strong>?
           </span>
           {entry.answered ? (
-            <span className="muted">Answered</span>
+            <span className="muted permission-outcome" data-decision={entry.decision ?? "answered"}>
+              {describeOutcome(entry)}
+            </span>
           ) : (
             <span className="buttons">
               <button className="primary small" onClick={() => onRespond(entry.requestId, "allow")}>
