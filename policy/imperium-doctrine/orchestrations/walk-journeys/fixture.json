@@ -1,0 +1,281 @@
+{
+  "args": {
+    "target": "http://localhost:3000",
+    "revision": "3f9c2e1",
+    "repo": "F:/example/shop",
+    "journeysDir": "docs/journeys",
+    "journeys": [
+      "checkout-01-buy",
+      "checkout-02-refund"
+    ],
+    "variants": [
+      "390x844 light",
+      "1280x800 dark"
+    ],
+    "principles": "docs/ui-design-principles.md",
+    "accounts": [
+      "shopper-test"
+    ],
+    "update": true
+  },
+  "agents": {
+    "walk:all": {
+      "journeys": [
+        {
+          "id": "checkout-01-buy",
+          "steps": [
+            {
+              "n": 1,
+              "verdict": "pass",
+              "observation": "cart shows three items",
+              "evidence": "shots/cart.png",
+              "heuristic": "none",
+              "severity": "none",
+              "externalEffect": false,
+              "staleJourney": false
+            },
+            {
+              "n": 2,
+              "verdict": "fail",
+              "observation": "the pay button is labelled Submit",
+              "evidence": "shots/pay.png",
+              "heuristic": "2",
+              "severity": "major",
+              "externalEffect": false,
+              "staleJourney": true
+            },
+            {
+              "n": 3,
+              "verdict": "pass",
+              "observation": "the order is created",
+              "evidence": "net/order.txt",
+              "heuristic": "none",
+              "severity": "none",
+              "externalEffect": true,
+              "staleJourney": false
+            }
+          ],
+          "variantsCovered": [
+            "390x844 light",
+            "1280x800 dark"
+          ],
+          "variantsNotCovered": []
+        },
+        {
+          "id": "checkout-02-refund",
+          "steps": [
+            {
+              "n": 1,
+              "verdict": "pass",
+              "observation": "order list opens",
+              "evidence": "shots/orders.png",
+              "heuristic": "none",
+              "severity": "none",
+              "externalEffect": false,
+              "staleJourney": false
+            },
+            {
+              "n": 2,
+              "verdict": "friction",
+              "observation": "refund needs three confirmations",
+              "evidence": "shots/refund.png",
+              "heuristic": "5",
+              "severity": "minor",
+              "externalEffect": false,
+              "staleJourney": false
+            }
+          ],
+          "variantsCovered": [
+            "390x844 light"
+          ],
+          "variantsNotCovered": [
+            "1280x800 dark"
+          ]
+        }
+      ]
+    },
+    "walk:checkout-01-buy": {
+      "journeys": [
+        {
+          "id": "checkout-01-buy",
+          "steps": [
+            {
+              "n": 1,
+              "verdict": "pass",
+              "observation": "cart shows three items",
+              "evidence": "shots/cart.png",
+              "heuristic": "none",
+              "severity": "none",
+              "externalEffect": false,
+              "staleJourney": false
+            },
+            {
+              "n": 2,
+              "verdict": "fail",
+              "observation": "the pay button is labelled Submit",
+              "evidence": "shots/pay.png",
+              "heuristic": "2",
+              "severity": "major",
+              "externalEffect": false,
+              "staleJourney": true
+            },
+            {
+              "n": 3,
+              "verdict": "pass",
+              "observation": "the order is created",
+              "evidence": "net/order.txt",
+              "heuristic": "none",
+              "severity": "none",
+              "externalEffect": true,
+              "staleJourney": false
+            }
+          ],
+          "variantsCovered": [
+            "390x844 light",
+            "1280x800 dark"
+          ],
+          "variantsNotCovered": []
+        }
+      ]
+    },
+    "walk:checkout-02-refund": {
+      "journeys": [
+        {
+          "id": "checkout-02-refund",
+          "steps": [
+            {
+              "n": 1,
+              "verdict": "pass",
+              "observation": "order list opens",
+              "evidence": "shots/orders.png",
+              "heuristic": "none",
+              "severity": "none",
+              "externalEffect": false,
+              "staleJourney": false
+            },
+            {
+              "n": 2,
+              "verdict": "friction",
+              "observation": "refund needs three confirmations",
+              "evidence": "shots/refund.png",
+              "heuristic": "5",
+              "severity": "minor",
+              "externalEffect": false,
+              "staleJourney": false
+            }
+          ],
+          "variantsCovered": [
+            "390x844 light"
+          ],
+          "variantsNotCovered": [
+            "1280x800 dark"
+          ]
+        }
+      ]
+    },
+    "verify:checkout-01-buy:a": {
+      "steps": [
+        {
+          "n": 2,
+          "verdict": "fail",
+          "reason": "the label is Submit on both variants"
+        }
+      ]
+    },
+    "verify:checkout-01-buy:b": {
+      "steps": [
+        {
+          "n": 2,
+          "verdict": "fail",
+          "reason": "refuted: no evidence of a different label"
+        }
+      ]
+    },
+    "verify:checkout-02-refund:a": {
+      "steps": [
+        {
+          "n": 2,
+          "verdict": "friction",
+          "reason": "three confirmations are shown in the screenshot"
+        }
+      ]
+    },
+    "verify:checkout-02-refund:b": {
+      "steps": [
+        {
+          "n": 2,
+          "verdict": "friction",
+          "reason": "confirmed"
+        }
+      ]
+    },
+    "update:checkout-01-buy": {
+      "path": "docs/journeys/checkout/01-buy.md",
+      "summary": "Step 2 now names the button as it is labelled.",
+      "edited": true
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "explorer-failed": {
+      "tier": 2,
+      "args": {
+        "journeys": [],
+        "diff": "a...b"
+      },
+      "agents": {
+        "select": null
+      },
+      "expect": {
+        "labels": [
+          "select"
+        ],
+        "return": {
+          "verified": false,
+          "pushed": false
+        }
+      }
+    },
+    "navigator-failed": {
+      "tier": 2,
+      "args": {
+        "journeys": [
+          "checkout-01-buy"
+        ]
+      },
+      "agents": {
+        "walk:checkout-01-buy": null
+      },
+      "expect": {
+        "labels": [
+          "walk:checkout-01-buy"
+        ],
+        "return": {
+          "verified": false,
+          "pushed": false
+        }
+      }
+    },
+    "verifier-failed": {
+      "tier": 2,
+      "args": {
+        "journeys": [
+          "checkout-01-buy"
+        ],
+        "update": false
+      },
+      "agents": {
+        "verify:checkout-01-buy:a": null
+      },
+      "expect": {
+        "labels": [
+          "walk:checkout-01-buy",
+          "verify:checkout-01-buy:a"
+        ],
+        "return": {
+          "verified": false
+        }
+      }
+    }
+  }
+}

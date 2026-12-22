@@ -1,0 +1,89 @@
+{
+  "name": "triage-ci",
+  "source": "workflows/triage-ci.js",
+  "description": "CI triage: one debugger per failing check classifies it as flake, infra, real or unknown, a refuting critic checks each classification, and a router groups the checks by shared cause; reruns and pushes nothing.",
+  "tiers": [1, 2, 3],
+  "phases": ["Classify", "Verify", "Route"],
+  "roles": {
+    "debugger": { "profile": "doctrine:debugger", "phases": ["Classify", "Route"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Verify"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "checks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "os": { "type": "string" },
+            "log": { "type": "string", "description": "log excerpt" },
+            "logPath": { "type": "string", "description": "path of a saved log" },
+            "url": { "type": "string", "description": "run URL to fetch the log from" }
+          },
+          "required": ["name"]
+        }
+      },
+      "repo": { "type": "string", "description": "absolute checkout path at the failing commit" },
+      "pr": { "type": "string", "description": "PR number or URL, context only" },
+      "register": { "type": "string", "description": "path of the flake or failure-signature register" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" }
+    },
+    "required": ["checks"]
+  },
+  "argsShorthand": "an array is read as checks",
+  "returns": {
+    "type": "object",
+    "properties": {
+      "checks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "os": { "type": ["string", "null"] },
+            "class": { "type": "string", "enum": ["flake", "infra", "real", "unknown"] },
+            "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+            "cause": { "type": "string" },
+            "signature": { "type": "string" },
+            "evidence": { "type": "string" },
+            "disputed": { "type": "boolean" }
+          },
+          "required": ["name", "class", "confidence", "cause", "signature", "evidence", "disputed"]
+        }
+      },
+      "groups": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "signature": { "type": "string" },
+            "class": { "type": "string", "enum": ["flake", "infra", "real", "unknown"] },
+            "checks": { "type": "array", "items": { "type": "string" } },
+            "route": {
+              "type": "object",
+              "properties": {
+                "action": { "type": "string" },
+                "profile": { "type": "string" },
+                "brief": { "type": "string" },
+                "test": { "type": "string" }
+              },
+              "required": ["action", "profile", "brief", "test"]
+            }
+          },
+          "required": ["signature", "class", "checks", "route"]
+        }
+      },
+      "failed": { "type": "array", "items": { "type": "string" } }
+    },
+    "required": ["checks", "groups"]
+  },
+  "tierRules": {
+    "1": "One debugger for every check, which classifies and routes them unverified: 1 agent.",
+    "2": "One debugger per failing check and one refuting critic per classification (a disagreement becomes unknown), then one router that groups the checks by shared cause.",
+    "3": "The same pattern as tier 2: this script has no tier 3 extension, so the trace is the same."
+  },
+  "maxAgents": { "1": 1 },
+  "effects": { "writes": "none", "pushes": false, "merges": false, "opensPrs": false }
+}

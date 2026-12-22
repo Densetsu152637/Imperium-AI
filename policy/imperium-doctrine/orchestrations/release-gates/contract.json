@@ -1,0 +1,287 @@
+{
+  "name": "release-gates",
+  "source": "workflows/release-gates.js",
+  "description": "Release gates: validators report facts for gates 1 to 4 per package before a release, or the clean install, smoke check and rollback facts after it, code decides every row, and a critic reads only the unverified rows; never publishes, pushes a tag or authorizes a release.",
+  "tiers": [
+    1,
+    2,
+    3
+  ],
+  "phases": [
+    "Gates",
+    "Install",
+    "Review"
+  ],
+  "roles": {
+    "validator": {
+      "profile": "doctrine:validator",
+      "phases": [
+        "Gates",
+        "Install"
+      ]
+    },
+    "critic": {
+      "profile": "doctrine:critic",
+      "phases": [
+        "Review"
+      ]
+    }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "packages": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string",
+              "description": "absolute checkout path"
+            },
+            "version": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string",
+              "description": "the planned tag name"
+            },
+            "branch": {
+              "type": "string",
+              "description": "the release branch"
+            },
+            "dependsOn": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "changelog": {
+              "type": "string"
+            },
+            "pins": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "dryRun": {
+              "type": "string",
+              "description": "the dry-run publish command"
+            },
+            "intended": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "install": {
+              "type": "string",
+              "description": "clean-directory install command, mode post"
+            },
+            "smoke": {
+              "type": "string",
+              "description": "smoke command, mode post"
+            }
+          },
+          "required": [
+            "name",
+            "repo",
+            "version",
+            "tag"
+          ]
+        }
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "pre",
+          "post"
+        ],
+        "description": "pre (gates 1 to 4, default) or post (gates 6 and 7)"
+      },
+      "cores": {
+        "type": "integer",
+        "description": "cores a dry run or an install needs, default 2"
+      },
+      "leaseWaitMin": {
+        "type": "integer",
+        "description": "minutes to wait for the lease, default 10"
+      },
+      "ceiling": {
+        "type": "string",
+        "enum": [
+          "haiku",
+          "sonnet",
+          "opus"
+        ]
+      },
+      "tier": {
+        "type": "integer",
+        "description": "intensity 1 to 3, default 2"
+      }
+    },
+    "required": [
+      "packages"
+    ]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "pre",
+          "post"
+        ]
+      },
+      "order": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "rows": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "package": {
+              "type": "string"
+            },
+            "gate": {
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pass",
+                "fail",
+                "unverified"
+              ]
+            },
+            "evidence": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "package",
+            "gate",
+            "name",
+            "status",
+            "evidence"
+          ]
+        }
+      },
+      "packages": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "ready": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "tag",
+            "ready"
+          ]
+        }
+      },
+      "advice": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "package": {
+              "type": "string"
+            },
+            "gate": {
+              "type": "number"
+            },
+            "missing": {
+              "type": "string"
+            },
+            "check": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "package",
+            "gate",
+            "missing",
+            "check"
+          ]
+        }
+      },
+      "problems": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "verified": {
+        "type": "boolean"
+      },
+      "remaining": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "published": {
+        "type": "boolean"
+      },
+      "pushed": {
+        "type": "boolean"
+      },
+      "authorizes": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "mode",
+      "order",
+      "rows",
+      "packages",
+      "advice",
+      "problems",
+      "verified",
+      "remaining",
+      "published",
+      "pushed",
+      "authorizes"
+    ]
+  },
+  "tierRules": {
+    "1": "One validator reports gates 1 to 4 for the first package in dependency order and code decides the four rows: 1 agent, verified false, the other packages remaining.",
+    "2": "Packages in dependency order, one validator per gate and package (mode post: one per package for gates 6 and 7), then one critic only when a row is unverified.",
+    "3": "The same pattern as tier 2: this script has no tier 3 extension, so the trace is the same."
+  },
+  "maxAgents": {
+    "1": 1
+  },
+  "effects": {
+    "writes": "none",
+    "pushes": false,
+    "merges": false,
+    "opensPrs": false
+  }
+}
