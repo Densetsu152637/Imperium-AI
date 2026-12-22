@@ -115,13 +115,23 @@ pub fn apply(folders: &[PathBuf]) -> Result<Vec<(PathBuf, Labelled)>, String> {
             .map(|folder| label_folder(folder, &closing).map(|done| (folder.clone(), done)))
             .collect::<Result<Vec<_>, String>>()
     });
+    record(result.as_ref().map(|_| ()).map_err(Clone::clone));
+    result
+}
+
+/// Records that folders which need their labels could not be given them because [`apply`] never
+/// ran (its thread did not start, say), so an earlier success for other folders does not stand
+/// for them. As a failure of [`apply`], it stays recorded until the daemon restarts.
+pub fn record_failure(reason: String) {
+    record(Err(reason));
+}
+
+fn record(outcome: Result<(), String>) {
     let mut status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
     // A failure stays recorded: the folder it names is still unlabelled.
     if !matches!(&*status, Some(Err(_))) {
-        *status = Some(result.as_ref().map(|_| ()).map_err(Clone::clone));
+        *status = Some(outcome);
     }
-    drop(status);
-    result
 }
 
 fn label_folder(folder: &Path, closing: &appcontainer::Closing) -> Result<Labelled, String> {
