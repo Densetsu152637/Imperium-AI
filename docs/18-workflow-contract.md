@@ -322,7 +322,9 @@ workflow, so it does not depend on the agent's own model.
   loaded yet gate it: a manifest on a later turn does not ask again for a reference the agent
   loaded earlier. A compaction keeps required context before all other loaded text; what it has
   no room for no longer counts as loaded, and a required reference among it holds the gate
-  again until it is loaded (a resumed session starts with nothing loaded). One function sets the gate,
+  again until it is loaded, also inside a Ratio turn whose request had to be shortened. A resumed
+  session starts with nothing loaded; a turn that a stop kept across the restart goes on with the
+  gate as it was ([context management](03-agent-engine.md#context-management)). One function sets the gate,
   `Agent::arm_gate` in the engine, which every path that resolves a manifest calls. A turn a
   Ratio harness drives (the `emperor` profile's root, a Ratio-profile subagent) is gated the
   same way, judged against the conversation the harness actually reads. Its message is built

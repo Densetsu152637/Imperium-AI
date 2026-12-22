@@ -31,6 +31,7 @@ impl Agent {
         let status = self.stopped_status(&stopped);
         for (index, message) in steering.into_iter().enumerate() {
             let text = steering_text(&message.text);
+            let author = self.author(message.user_typed);
             let with_status = index == 0 && !stopped.is_empty();
             let listed = if with_status {
                 paused.clone()
@@ -49,7 +50,7 @@ impl Agent {
             if !rendered.text.is_empty() {
                 parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
             }
-            parts.push((Category::User, self.defang_incoming(text)));
+            parts.push((author, self.defang_incoming(text)));
             if with_status {
                 // The engine's words and the subagents' reports, not the user's.
                 parts.push((Category::Notice, self.defang_incoming(status.clone())));
@@ -176,7 +177,8 @@ impl Agent {
         if capped_turn || self.shared.skill_limits.is_limited(&self.id) {
             self.shared.drop_held_turn();
         } else {
-            self.shared.keep_held_turn(messages);
+            self.shared
+                .keep_held_turn(messages, &self.spans, self.gate_record());
         }
     }
 

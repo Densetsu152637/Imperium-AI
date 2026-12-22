@@ -279,14 +279,20 @@ fn restore_root(
     let Restart { cut_off, held } = restart;
     let is_held = held.is_some();
     if let Some(held) = held {
-        root.restore(held.messages);
+        let (messages, parts) = crate::stored::load(held.messages);
+        root.restore_recorded(messages, parts);
+        // The turn goes on without a new manifest, so what it had loaded is told here.
+        shared
+            .emitter
+            .with_history(|history| root.restore_gate(held.gate, history));
     } else {
         shared.drop_held_turn();
         if let Some(messages) = std::fs::read_to_string(messages_path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
         {
-            root.restore(messages);
+            let (messages, parts) = crate::stored::load(messages);
+            root.restore_recorded(messages, parts);
         }
     }
     shared

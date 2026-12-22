@@ -560,7 +560,11 @@ impl Agent {
                     out.push_str(&loaded_block(reference, &text));
                     loaded.push(reference.clone());
                 }
-                Err(error) => out.push_str(&format!("could not load {reference}: {error}\n")),
+                // The model wrote the name: it may not read as a loaded reference.
+                Err(error) => out.push_str(&imperium_api::framing::escape_wrapper_tag(
+                    &format!("could not load {reference}: {error}\n"),
+                    "loaded",
+                )),
             }
         }
         let mut unloaded = lock(&self.unloaded);
@@ -1559,6 +1563,8 @@ impl Agent {
         if call.turn_appended {
             self.note_turn_appended();
         }
+        // What the request this call answers had to leave out closes the gate before it runs.
+        self.rules_left_out(&watch.take_left_out());
         // Arguments no repair could read, or a command or path with a control character: nothing
         // runs, and the model is told before the frame's scope may ask anybody. The loop watch
         // still counts the call, so a model that keeps sending it is stopped.

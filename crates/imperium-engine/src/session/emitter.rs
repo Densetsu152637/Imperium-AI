@@ -456,11 +456,22 @@ pub(super) enum CutOff {
 
 /// The root's conversation as a stop halted it in the middle of a turn, kept so the turn can go
 /// on after a daemon restart.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 pub(super) struct HeldTurn {
     /// The message the turn answers: the daemon holds some messages' turns to limits.
     pub(super) message_id: Option<String>,
-    pub(super) messages: Vec<imperium_api::ChatMessage>,
+    pub(super) messages: Vec<crate::stored::StoredMessage>,
+    /// What the workflow gate knew; `None` in a file of an earlier version.
+    #[serde(default)]
+    pub(super) gate: Option<crate::agent::GateRecord>,
+}
+
+/// [`HeldTurn`] as it is written.
+#[derive(serde::Serialize)]
+struct KeptTurn<'a> {
+    message_id: Option<String>,
+    messages: Vec<crate::stored::MessageToStore<'a>>,
+    gate: crate::agent::GateRecord,
 }
 
 /// The root's last turn as a restart left it. The default is a new session's: none.
@@ -484,10 +495,16 @@ fn read_held_turn(scopes_dir: &Path) -> Option<HeldTurn> {
 
 impl Shared {
     /// Keeps the running turn's conversation while the root waits out a stop.
-    pub(crate) fn keep_held_turn(&self, messages: &[imperium_api::ChatMessage]) {
-        let held = HeldTurn {
+    pub(crate) fn keep_held_turn(
+        &self,
+        messages: &[imperium_api::ChatMessage],
+        parts: &HashMap<usize, crate::breakdown::Spans>,
+        gate: crate::agent::GateRecord,
+    ) {
+        let held = KeptTurn {
             message_id: self.controls.turn_message(),
-            messages: messages.to_vec(),
+            messages: crate::stored::store(messages, parts),
+            gate,
         };
         let path = held_turn_path(&self.scopes_dir);
         let written = serde_json::to_vec(&held)
