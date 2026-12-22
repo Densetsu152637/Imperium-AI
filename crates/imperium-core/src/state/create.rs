@@ -1,5 +1,5 @@
 use super::*;
-use imperium_protocol::methods::SessionMode;
+use imperium_protocol::methods::{SessionMode, UNSORTED_ENVIRONMENT};
 
 /// A session's harness request as [`DaemonState::early_harness`] answers it.
 pub(super) struct EarlyHarness {
@@ -1282,6 +1282,8 @@ impl DaemonState {
                             .environment_id
                             .clone()
                             .filter(|environment| crate::workspaces::safe_id(environment))
+                            // Sessions outside every project share no memory.
+                            .filter(|environment| environment != UNSORTED_ENVIRONMENT)
                             .map(|environment| {
                                 let me = self.me.clone();
                                 let fallback = self.workspaces_root();
@@ -1438,6 +1440,7 @@ impl DaemonState {
                 "comparison_id": placement.comparison_id,
                 "subfolder": options.subfolder,
                 "read_only": placement.read_only,
+                "own_folder": options.own_folder,
                 "started_by": placement.started_by,
                 // Only its agent resumes such a session, never `resume_sessions`.
                 "persistent": placement.persistent,

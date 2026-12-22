@@ -18,6 +18,7 @@ Steps
 | 8 | Reorder folders and save | Remove or add a folder, click Save | Saved; sessions started afterwards use the new first folder |
 | 9 | Discard protection | Change the name, press Esc or click the X | Notice "Discard changes?" with "Keep editing" (focused) and Discard; Esc only dismisses the question, a click on X or backdrop while asking discards |
 | 10 | Pin | Row menu -> Pin | Its project moves up after Home (mark "Pinned") |
+| 11 | Fill it with a session you have | Open a session, then the project's row menu -> "Move the open session here…" | The dialog of SES-07 step 11 with this project chosen; after it the session is listed here |
 
 Success criteria
 
@@ -50,3 +51,4 @@ What changed
 - 2026-12-20 UX-REWORK/shell-1: with no environments the panel offers "Create an environment" (connected) or says where to reconnect (F-12, F-22). The one-time move to environments no longer adopts worktree folders or sessions that already have an environment (F-04).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: the move to environments now adopts only folders opened in this app before environments existed. It never adopts session folders: not data-dir session homes, not worktrees made outside Imperium, not sessions an agent or schedule started (F-04).
 - UX-PROJECTS: the Environments and Sessions panels are one Projects panel; each environment is a collapsible project row (chevron "Sessions in <name>") with its sessions under it. A folded project stays folded after a restart, also when it was folded with the panel in its own window.
+- UX-PROJECTS-MOVE: a project's row menu has "Move the open session here…" (step 11); off, with the reason, when no session is open or it is here already.

@@ -34,6 +34,7 @@ Edge and error branches
 | 4 | Session is read-only or capped | "Always…" and "Deny with a comment…" absent |
 | 4, 5 | Imperium Core refuses to save the rule or switch the mode | Failure toast; the request keeps its buttons |
 | any | Imperium Core older than the app | The card offers what that version takes: one suggested rule and the session allowance, no comment |
+| 5 | Session is in "Unsorted" after a move (SES-07 step 11) | "Always allow <pattern>" absent: there is no project to keep the rule in. Allow it once, or add a global rule in Settings -> Permissions |
 | 6 | Free text empty and no recommended answer | "Send answers" still sends the empty answer (check) or is blocked with a hint |
 | 6 | Turn stopped meanwhile | Questions remain, answers queue |
 | 7 | OS do-not-disturb or "Only when Imperium is in the background" on and window focused | No system notification, in-app indication only |
@@ -60,3 +61,4 @@ What changed
 - 2026-12-22 PP/4: the prompt is the shared approval card with the answers Imperium Core offers: saved rules per command, the session allowance for edits only, the switch to auto mode, a denial with a comment; a bare Deny stops the main agent's turn; one-time requests offer Allow and Deny only. Steps 1, 3, 4, 5 and 8 changed, 3a and 5a added; not yet walked.
 - 2026-12-22 PP/4/fix-r1: step 4: a web fetch and a media tool offer no session allowance either, and a web fetch no "Always allow"; not yet walked.
 - 2026-12-22 65/3b: step 10 added (withdrawn requests); not yet walked.
+- UX-PROJECTS-MOVE/fix-r1: a session moved to "Unsorted" is not offered "Always allow <pattern>"; edge branch added at step 5.

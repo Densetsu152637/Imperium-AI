@@ -90,7 +90,8 @@ function sessionScope(entry: PermissionEntry): string {
 
 /**
  * The ways to allow more than this once that the daemon offers for the request. One that predates
- * `options` takes a session allowance (unless capped) and the one rule it suggested.
+ * `options` takes a session allowance (unless capped) and the one rule it suggested. Without
+ * `onAlwaysAllow` the session has no project to keep a rule in, and none is offered.
  */
 function alwaysChoices(
   entry: PermissionEntry,
@@ -102,7 +103,7 @@ function alwaysChoices(
   const saves = (saved: readonly PermissionRule[]) =>
     `Adds to this environment's permissions (Settings → Permissions for global rules): ${saved.map(describeRule).join("; ")}`;
   const choices: AlwaysChoice[] = [];
-  if (options?.includes("allow_always") && rules.length > 0) {
+  if (options?.includes("allow_always") && rules.length > 0 && onAlwaysAllow) {
     choices.push({ label: `Always allow ${ruleNames(rules)}`, description: saves(rules), onSelect: () => onRespond(requestId, { allow_always: { rules } }) });
   } else if (!options && suggestedRule && onAlwaysAllow) {
     choices.push({ label: `Always allow ${ruleNames([suggestedRule])}`, description: saves([suggestedRule]), onSelect: () => onAlwaysAllow(requestId, suggestedRule) });
