@@ -175,8 +175,8 @@ impl DaemonState {
         });
     }
 
-    /// Watches a session's turns: when one ends in an orphaned session, the session is
-    /// released if that left it with nothing to do.
+    /// Watches a session's turns and its subagents' tasks: when one ends in an orphaned session,
+    /// the session is released if that left it with nothing to do.
     pub(super) fn watch_release(
         self: &Arc<Self>,
         id: String,
@@ -192,11 +192,14 @@ impl DaemonState {
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => return,
                 };
-                let ended = event.agent_id == ROOT_AGENT
-                    && matches!(
-                        event.event,
-                        SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
-                    );
+                let ended = match event.event {
+                    SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => {
+                        event.agent_id == ROOT_AGENT
+                    }
+                    // A subagent may outlive the root's turn.
+                    SessionEvent::TaskFinished { .. } | SessionEvent::TaskPaused { .. } => true,
+                    _ => false,
+                };
                 if !ended {
                     continue;
                 }

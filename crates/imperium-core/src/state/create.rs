@@ -443,11 +443,11 @@ impl DaemonState {
                 () = self.until_archived(session.id()) => Err("the session was archived".to_string()),
             }
         };
-        let outcome = tokio::time::timeout(timeout, ended).await;
+        let outcome = crate::autofix::review::in_time(session.id(), timeout, ended).await;
         match outcome {
-            Ok(Ok(())) => Ok(reply.trim().to_string()),
-            Ok(Err(message)) => Err(message),
-            Err(_) => Err(format!(
+            Some(Ok(())) => Ok(reply.trim().to_string()),
+            Some(Err(message)) => Err(message),
+            None => Err(format!(
                 "timed out after {} s (an approval may be waiting)",
                 timeout.as_secs()
             )),
@@ -1026,6 +1026,14 @@ impl DaemonState {
             daemon: self.me.clone(),
             session_id: id.clone(),
         }));
+        // Where the bundled pack's tools are, for every agent. Not where commands run elsewhere
+        // (a remote runtime or a container), which cannot see the pack.
+        if !remote
+            && !matches!(workspace.sandbox(), Sandbox::Container { .. })
+            && let Some(note) = context.as_deref().and_then(helpers::BundledTools::of)
+        {
+            tools.push(Arc::new(note));
+        }
         // An evaluation session offers its own tools: the engine's and the offline web tools.
         if let Some(eval) = &eval {
             tools = eval.tools.clone();

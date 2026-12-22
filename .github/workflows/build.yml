@@ -122,7 +122,9 @@ jobs:
       - name: Build desktop bundles
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          # The .msi and .rpm are built only for a version without a pre-release part, so the bundle
+          # check stamps one: otherwise a stable release would be the first to build and test them.
+          VERSION: ${{ inputs.channel == 'bundle-check' && '0.0.1' || inputs.version }}
           TAURI_TARGET: ${{ matrix.tauri_target }}
           BUNDLES: ${{ matrix.bundles }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -141,7 +143,7 @@ jobs:
         run: bash scripts/ci/check-linux-packages.sh
       # `imperium` resolves in a new shell after an install and is gone after an uninstall. x64 only:
       # the packages differ by target alone. The Linux test installs in a throwaway container; the
-      # Windows one installs on the runner and restores the user PATH.
+      # Windows ones install on the runner and restore the PATH they change.
       - name: Test that the Linux packages put imperium on the PATH
         if: matrix.id == 'linux-x64'
         shell: bash
@@ -149,6 +151,12 @@ jobs:
           for package in dist/*.deb dist/*.rpm; do
             if [ -e "$package" ]; then bash scripts/ci/test-installer-path.sh "$package"; fi
           done
+      # Before the -setup.exe test: the .msi installs into a folder a -setup.exe install recorded, and
+      # this tests its default one.
+      - name: Test that the Windows .msi puts imperium on the PATH
+        if: matrix.id == 'windows-x64' && (inputs.channel == 'bundle-check' || !contains(inputs.version, '-'))
+        shell: pwsh
+        run: ./scripts/ci/test-installer-path.ps1 -Installer (Get-Item dist/*.msi).FullName
       - name: Test that the Windows installer puts imperium on the PATH
         if: matrix.id == 'windows-x64'
         shell: pwsh
