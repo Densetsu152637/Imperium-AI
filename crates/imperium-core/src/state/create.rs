@@ -659,6 +659,25 @@ impl DaemonState {
                 )));
             }
         }
+        // The paths the user calls secret, while they have secrecy labels on: a command that
+        // names one asks every time, and is refused where nobody can answer.
+        if settings.ratio.secrets.enabled {
+            let roots: Vec<String> = workspace
+                .roots()
+                .iter()
+                .map(|root| imperium_tools::plain_path(root))
+                .collect();
+            let attended = eval.is_none() && session_attended(&options);
+            let permissions = workspace.permissions().clone().with_secrecy(
+                imperium_policy::permissions::Secrecy::new(
+                    &settings.ratio.secret_paths,
+                    &roots,
+                    None,
+                    attended,
+                ),
+            );
+            workspace = workspace.with_permissions(permissions);
+        }
         // A session bound to an agent is limited by the agent's profile, and fails closed.
         let bound = options.agent_id.as_deref().map(|agent_id| {
             self.agent_profile(

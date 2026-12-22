@@ -73,6 +73,9 @@ pub struct Entry {
     pub created: String,
     pub source: String,
     pub body: String,
+    /// `private: true` in the entry's file, which only the user writes: its text is a secret
+    /// source for Ratio harnesses, and it is never put into a prompt unasked.
+    pub private: bool,
     pub path: PathBuf,
 }
 
@@ -80,13 +83,14 @@ impl Entry {
     /// The entry as its file holds it.
     fn to_markdown(&self) -> String {
         format!(
-            "---\nname: {}\ndescription: {}\ntype: {}\nscope: {}\ncreated: {}\nsource: {}\n---\n\n{}\n",
+            "---\nname: {}\ndescription: {}\ntype: {}\nscope: {}\ncreated: {}\nsource: {}\n{}---\n\n{}\n",
             self.name,
             self.description.replace('\n', " "),
             self.kind,
             self.scope.as_str(),
             self.created,
             self.source,
+            if self.private { "private: true\n" } else { "" },
             self.body.trim()
         )
     }
@@ -194,7 +198,7 @@ impl Store {
     }
 
     /// Saves an entry, replacing one of the same name in the same scope, and rewrites the
-    /// scope's `INDEX.md`.
+    /// scope's `INDEX.md`. An entry the user marked private stays private.
     pub fn save(&self, new: NewEntry) -> Result<Entry, MemoryError> {
         validate(&new)?;
         let dir = self
@@ -202,7 +206,9 @@ impl Store {
             .ok_or(MemoryError::NoScope(new.scope.as_str()))?;
         std::fs::create_dir_all(dir).map_err(|error| io(dir, error))?;
         let path = dir.join(format!("{}.md", new.name));
-        let created = read_entry(&path, new.scope).map_or_else(today, |old| old.created);
+        let old = read_entry(&path, new.scope);
+        let private = old.as_ref().is_some_and(|old| old.private);
+        let created = old.map_or_else(today, |old| old.created);
         let entry = Entry {
             name: new.name,
             description: new.description.trim().to_string(),
@@ -211,6 +217,7 @@ impl Store {
             created,
             source: new.source,
             body: new.body,
+            private,
             path: path.clone(),
         };
         std::fs::write(&path, entry.to_markdown()).map_err(|error| io(&path, error))?;
@@ -299,10 +306,10 @@ impl Store {
         Ok(Some(target))
     }
 
-    /// The index lines agents always see, cut at `max_chars`.
+    /// The index lines agents always see, cut at `max_chars`. Private entries are left out.
     pub fn index(&self, max_chars: usize) -> String {
         let mut text = String::new();
-        for entry in self.list() {
+        for entry in self.list().into_iter().filter(|entry| !entry.private) {
             let line = format!(
                 "- {} ({}, {}): {}\n",
                 entry.name,
@@ -382,8 +389,18 @@ fn read_entry(path: &Path, scope: Scope) -> Option<Entry> {
         created: fields.get("created").cloned().unwrap_or_default(),
         source: fields.get("source").cloned().unwrap_or_default(),
         body: body.trim().to_string(),
+        private: fields.get("private").is_some_and(|v| is_private(v)),
         path: path.to_path_buf(),
     })
+}
+
+/// Whether a `private` field says so: anything but a plain no does, so a misspelt mark keeps the
+/// entry private.
+fn is_private(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "false" | "no"
+    )
 }
 
 fn validate(new: &NewEntry) -> Result<(), MemoryError> {
@@ -509,6 +526,31 @@ mod tests {
             .unwrap_err();
         store.edit("absent", "a", "b", "s").unwrap_err();
         assert_eq!(store.get("tools").unwrap().body, "Use bun.\nUse vitest.");
+    }
+
+    #[test]
+    fn a_private_entry_stays_private_and_out_of_the_index() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path());
+        let saved = store
+            .save(entry("pin", Scope::Global, "The door", "It is 0000."))
+            .unwrap();
+        assert!(!saved.private);
+        let text = std::fs::read_to_string(&saved.path).unwrap();
+        std::fs::write(
+            &saved.path,
+            text.replacen("---\n", "---\nprivate: true\n", 1),
+        )
+        .unwrap();
+        assert!(store.get("pin").unwrap().private);
+        assert!(!store.index(1000).contains("pin"));
+        // Neither an edit nor a replacement by an agent takes the mark off.
+        assert!(store.edit("pin", "0000", "1111", "s").unwrap().private);
+        assert!(store.get("pin").unwrap().private);
+        store
+            .save(entry("pin", Scope::Global, "The door", "It is 2222."))
+            .unwrap();
+        assert!(store.get("pin").unwrap().private);
     }
 
     #[test]

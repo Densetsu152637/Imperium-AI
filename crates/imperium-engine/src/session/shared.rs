@@ -484,7 +484,9 @@ impl Shared {
         let budget = memory.settings.max_recall_tokens * CHARS_PER_TOKEN;
         let mut block = String::new();
         let mut names = Vec::new();
-        for entry in memory.store.search(text, 5) {
+        // A private entry is read only when it is asked for by name.
+        let found = memory.store.search(text, 5).into_iter();
+        for entry in found.filter(|entry| !entry.private) {
             let item = format!(
                 "## {} ({})\n{}\n\n",
                 defuse_harness_tags(&entry.name),
