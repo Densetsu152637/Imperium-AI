@@ -2,7 +2,8 @@
 import { isMain, preToolDecision, runHook, str } from './lib/hook-io.mjs';
 import { readOwnerOverrides } from './lib/owner-overrides.mjs';
 import {
-  bindWriter, confirmResume, openReservations, releaseReservation, reserve, resumeWriter, stopWriter, withWriterRegistry,
+  bindWriter, completeNativeWriter, confirmResume, openReservations, releaseReservation, reserve, resumeWriter,
+  stopWriter, withWriterRegistry,
 } from './lib/writer-registry.mjs';
 
 const WRITER_PROFILES = new Set(['implementer', 'tester', 'local-fixer', 'mechanical-fixer', 'local-mechanical-fixer']);
@@ -10,7 +11,7 @@ const NATIVE = new Set(['Agent', 'Task']);
 const A_START = 'mcp__imperium__start_session';
 const A_SEND = 'mcp__imperium__send_message';
 
-function writerProfile(value) {
+export function writerProfile(value) {
   const name = str(value).trim().toLowerCase().replace(/^doctrine[:-]/, '');
   return WRITER_PROFILES.has(name) ? name : '';
 }
@@ -38,7 +39,7 @@ function remoteResponse(output) {
 function preToolOperation(tool, args, call) {
   if (tool === 'SendMessage' || tool === A_SEND) {
     const remote = tool === A_SEND;
-    const agent = str(remote ? args.session_id : args.to).trim();
+    const agent = remote ? str(args.session_id).trim() : str(args.to);
     if (!agent) return null;
     return call ? { apply: resumeWriter, agent, remote } : { reason: 'Writer resume has no tool-use ID.' };
   }
@@ -49,7 +50,23 @@ function preToolOperation(tool, args, call) {
   const repo = repository(args.prompt);
   if (!repo) return { reason: 'Writer brief is missing a usable repository. add repo: owner/repository on its own line.' };
   if (!call) return { reason: 'Writer dispatch has no tool-use ID.' };
-  return { apply: reserve, profile, repo };
+  return { apply: reserve, profile, repo, foregroundProofEligible: tool === 'Agent' && args.run_in_background !== true };
+}
+
+function exactHookId(value) {
+  const id = str(value);
+  return id === id.trim() ? id : '';
+}
+
+function nativeCompletionOperation(input, args) {
+  if (args.run_in_background === true) return null;
+  const output = input.tool_response;
+  if (!output || typeof output !== 'object' || Array.isArray(output) || output.isError) return null;
+  if (output.status !== 'completed') return null;
+  const agent = exactHookId(output.agentId);
+  const profile = writerProfile(args.subagent_type);
+  if (!agent || !profile || !exactHookId(input.session_id) || !exactHookId(input.tool_use_id)) return null;
+  return { apply: completeNativeWriter, profile, agent };
 }
 
 function lifecycleOperation(input, tool, args, call) {
@@ -70,6 +87,7 @@ function lifecycleOperation(input, tool, args, call) {
     return { apply: releaseReservation };
   }
   if (event !== 'PostToolUse') return null;
+  if (tool === 'Agent') return nativeCompletionOperation(input, args);
   if (tool === A_START && call) {
     const remote = str(remoteResponse(input.tool_response)?.session_id);
     if (remote) return { apply: bindWriter, profile: 'aedile', agent: remote };

@@ -40,7 +40,7 @@ pub fn resolve(
 }
 
 /// The packs the daemon would use for a session in `project`; `None` when the workflow is off.
-fn configured(project: &Path) -> anyhow::Result<Option<Arc<ContextIndex>>> {
+pub(crate) fn configured(project: &Path) -> anyhow::Result<Option<Arc<ContextIndex>>> {
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, Some(project), std::env::vars())?.settings()?;
     let workflow = &settings.workflow;

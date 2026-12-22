@@ -2,7 +2,7 @@
 // third-party code that may throw is wrapped with tryCatch, and an awaited promise with toResult.
 import fs from 'node:fs';
 import path from 'node:path';
-import { dataDir } from '../hooks/lib/hook-io.mjs';
+import { dataDir } from '../hooks/lib/data-dir.mjs';
 
 export const ok = (value) => ({ ok: true, value });
 export const err = (error) => ({ ok: false, error: String(error) });
