@@ -191,7 +191,9 @@ macOS included.
 
 `gate-any-os` therefore needs only `detect`, `lint`, `docs`, `workflows`, `web`, `python`, `harnesses` and
 `source`; `gate.sh` is given the others as `OS_FAMILIES` (judged by `gate-any-os.sh`) and `INFORMATIONAL`
-(not judged).
+(not judged). The gate's last step (`scripts/ci/gate-report.sh`) names in its job summary, and as
+warnings, every job of the run that failed, was cancelled or hit its time limit, and those that had not
+finished when the gate decided; it changes no result.
 
 **Windows legs on such a pull request.** `detect.sh` sets `windows=true` when the change touches
 `crates/imperium-{limits,pty,sandbox,tools,local,script-worker}/`, `apps/desktop/src-tauri/`, `Cargo.toml`,
@@ -286,7 +288,7 @@ another platform. The updater does not read the markers yet (a later node).
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |
 | `docs`      | Always               | markdownlint, relative-link check, and a report of lines of code (below) |
-| `workflows` | Always               | actionlint                                                    |
+| `workflows` | Always               | actionlint; the publish scripts' tests (`test-experimental-{publish,prepare,report}.sh`) on pushes, merge groups and pull requests that change `scripts/ci/` or `.github/workflows/` |
 | `lint`      | Pull requests, `Cargo.toml` exists | Fast-fail stage: `check-rust.sh lint` (fmt and clippy `-D warnings`) on Linux, before the long test legs, which wait for it; also runs on drafts |
 | `rust`      | `Cargo.toml` exists  | fmt, clippy (`-D warnings`), tests on Linux, Windows, macOS (a pull request into `experimental`: Linux, plus Windows when OS-specific code or the `security` label is involved; macOS only for `main` and tags) |
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
@@ -294,7 +296,7 @@ another platform. The updater does not read the markers yet (a later node).
 | `limits` | `Cargo.toml` exists | The resource-cap probes (`imperium-limits`) on Linux, Windows and macOS, Linux inside a delegated cgroup v2 subtree that `sudo` creates with a hard ceiling of its own (`scripts/ci/limits-cgroup.sh`); then, on Linux, the peak tasks and processes of a workspace build and a headless Chromium session (`scripts/ci/limits-measure.sh`). `MEASURE` lines go to the step summary |
 | `confine (ubuntu-24.04)` | `Cargo.toml` exists | The CAS confinement profile's tests (`imperium-tools --test confine`) on Ubuntu 24.04, where AppArmor may restrict unprivileged user namespaces: the profile must either work or report `Unavailable` with a reason, never run unconfined. The `rust` job runs the same tests with `IMPERIUM_REQUIRE_CONFINE=1` on Ubuntu 22.04 and macOS |
 | `server`    | `deploy/server/` or what it packages changes | Builds the server image and checks it (below) |
-| `web-e2e`   | As `web` | The end-to-end journeys (`scripts/check-web.sh e2e`) in Chromium and WebKit; informational on a pull request into `experimental` |
+| `web-e2e`   | As `web` | The end-to-end journeys (`scripts/check-web.sh e2e`) in Chromium and WebKit, in four parts (`--shard`); informational on a pull request into `experimental` |
 | `web`       | `package.json` exists; on a pull request only when `apps/desktop/`, `packages/`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `scripts/check-web.sh`, `scripts/ci/detect.sh` or `ci.yml` change | pnpm install (frozen), lint (ESLint from the root, `eslint.config.mjs`: `prefer-const`, `no-var`, `no-param-reassign`, `array-callback-return` and no module-level `let`), typecheck, test, build (`SKIP_E2E=1`; the end-to-end checks are `web-e2e`) |
 | `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked; the media sidecar, no PyTorch in the default group), ruff, pytest over its stdio protocol with the `fake` pipelines (`scripts/check-python.sh media`) |
 | `python-cas` | `sidecars/cas/pyproject.toml` exists; on a pull request only when `sidecars/cas/`, `scripts/check-python.sh`, `scripts/limited.sh`, `scripts/ci/detect.sh` or `ci.yml` change | uv sync (locked, no build), ruff check and format, pytest on Linux, Windows, macOS |
@@ -323,8 +325,8 @@ The end-to-end checks also run the UI touch-up's user journeys (J1 to J16 and J1
 `apps/desktop/e2e/journeys.spec.ts`; J18 under forced colours, Chromium only), an axe accessibility
 pass after each journey (`e2e/a11y.ts`; serious or critical violations fail unless listed as known
 with the stage that fixes them) and the reduced-transparency check (`e2e/transparency.spec.ts`).
-Each journey's end state is captured in the theme and size matrix and uploaded as the `e2e-matrix`
-artefact (`e2e-traces` excludes it). See `apps/desktop/e2e/README.md`.
+Each journey's end state is captured in the theme and size matrix and uploaded as the `e2e-matrix-<part>`
+artefacts (`e2e-traces-<part>` excludes it). See `apps/desktop/e2e/README.md`.
 
 On Linux the `rust` job's tests also exercise how the daemon identifies the desktop app for plugin
 approvals ([06](06-extensibility.md#plugin-marketplaces)): pidfds from the socket (`SO_PEERPIDFD`,
