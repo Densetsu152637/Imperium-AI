@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest};
+use imperium_api::{
+    AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest, ToolCheck, ToolContext,
+    ToolFuture, ToolProvider, ToolSpec,
+};
 use imperium_engine::ratio::{Harness, Keys, MemoryJournal, compile};
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
@@ -725,4 +728,162 @@ async fn a_stop_takes_a_turn_out_of_the_queue_for_a_slot() {
         "{turn:?}"
     );
     assert_eq!(fake.requests().len(), 1);
+}
+
+/// Two tools: `held` runs until it is released, `mark` counts its runs. With `stops` set, the
+/// session is stopped while a call of `mark` is judged, after the turn last looked for a stop.
+#[derive(Debug, Default)]
+struct Pair {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    marks: AtomicUsize,
+    stops: Mutex<Option<std::sync::Weak<Session>>>,
+}
+
+impl ToolProvider for Pair {
+    fn specs(&self) -> Vec<ToolSpec> {
+        ["held", "mark"]
+            .map(|name| ToolSpec {
+                name: name.into(),
+                description: "A test tool.".into(),
+                parameters: json!({"type": "object"}),
+            })
+            .into()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        ["held", "mark"].contains(&name)
+    }
+
+    fn check(&self, name: &str, _arguments: &str) -> Result<ToolCheck, String> {
+        if name == "mark"
+            && let Some(session) = self.stops.lock().unwrap().take()
+        {
+            session.upgrade().unwrap().stop();
+        }
+        Ok(ToolCheck {
+            summary: name.into(),
+            ask: false,
+            needs_context: false,
+            command: None,
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _context: &'a ToolContext<'a>,
+        name: &'a str,
+        _arguments: &'a str,
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            if name == "held" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            } else {
+                self.marks.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok("ran".to_string())
+        })
+    }
+}
+
+/// A session with the tools `pair`, on a model that answers a message with a call of each of
+/// `calls` at once and their results with `done`.
+async fn start_with_calls(
+    pair: &Arc<Pair>,
+    dir: &std::path::Path,
+    calls: &'static [&'static str],
+) -> Arc<Session> {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| async move {
+            let answer = if last_message(&body).0 == "user" {
+                let calls: Vec<Value> = calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        json!({"index": index, "id": name,
+                            "function": {"name": name, "arguments": "{}"}})
+                    })
+                    .collect();
+                stream(json!({"choices": [{"delta": {"tool_calls": calls}}]}))
+            } else {
+                text("done")
+            };
+            ([("content-type", "text/event-stream")], answer)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut config = config(&url, dir, false);
+    config.tools = vec![Arc::clone(pair) as Arc<dyn ToolProvider>];
+    Arc::new(Session::spawn(config).unwrap())
+}
+
+/// A stop during the first call of an answer holds the others: they run on resume.
+#[tokio::test]
+async fn a_stop_between_two_calls_of_an_answer_holds_the_second_until_the_resume() {
+    let pair = Arc::new(Pair::default());
+    let dir = tempfile::tempdir().unwrap();
+    let session = start_with_calls(&pair, dir.path(), &["held", "mark"]).await;
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    pair.entered.notified().await;
+
+    session.stop();
+    pair.release.notify_one();
+    until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::ToolFinished { .. })
+    })
+    .await;
+    let quiet = drain(&mut events, Duration::from_millis(500)).await;
+    assert!(
+        !quiet
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::ToolStarted { .. })),
+        "{quiet:?}"
+    );
+    assert_eq!(pair.marks.load(Ordering::SeqCst), 0);
+
+    session.resume_work();
+    let turn = until(&mut events, "root", root_turn_ended).await;
+    assert!(
+        matches!(
+            turn.last().unwrap().event,
+            SessionEvent::TurnCompleted { .. }
+        ),
+        "{turn:?}"
+    );
+    assert_eq!(pair.marks.load(Ordering::SeqCst), 1);
+}
+
+/// A stop that lands after a call was judged, just before it would start, still keeps it from
+/// running; the model reads that it did not run.
+#[tokio::test]
+async fn a_stop_just_before_a_call_starts_keeps_it_from_running() {
+    let pair = Arc::new(Pair::default());
+    let dir = tempfile::tempdir().unwrap();
+    let session = start_with_calls(&pair, dir.path(), &["mark"]).await;
+    *pair.stops.lock().unwrap() = Some(Arc::downgrade(&session));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::ToolFinished { .. })
+    })
+    .await;
+    assert!(session.is_stopped());
+    assert!(matches!(
+        seen.last().unwrap().event,
+        SessionEvent::ToolFinished { ok: false, .. }
+    ));
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::ToolStarted { .. })),
+        "{seen:?}"
+    );
+    session.resume_work();
+    until(&mut events, "root", root_turn_ended).await;
+    assert_eq!(pair.marks.load(Ordering::SeqCst), 0);
 }
