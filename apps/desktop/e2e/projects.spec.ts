@@ -153,3 +153,25 @@ test.describe("a layout saved with the two old panels", () => {
     await expect(panel(page, "Projects").getByRole("list", { name: "Sessions in demo" })).toBeVisible();
   });
 });
+
+test.describe("the merged list in its own window", () => {
+  // A browser preview: the panel window is a popup that talks to the main window.
+  test.use({ tauri: false });
+
+  test("a project folded there is saved, and is still folded once docked", async ({ page }) => {
+    await openApp(page);
+    const opened = page.waitForEvent("popup");
+    await panel(page, "Projects").getByRole("button", { name: "Projects options" }).click();
+    await page.getByRole("menuitem", { name: "Open in its own window" }).click();
+    const own = await opened;
+    const fold = panel(own, "Projects").getByRole("button", { name: "Sessions in demo", exact: true });
+    await fold.click();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    // Only the main window writes the layout, so the fold reaches the saved copy through it.
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("imperium.store.layout") ?? "{}").collapsedProjects))
+      .toEqual(["env-demo"]);
+    await panel(own, "Projects").getByRole("button", { name: "Dock", exact: true }).click();
+    await expect(panel(page, "Projects").getByRole("button", { name: "Sessions in demo", exact: true })).toHaveAttribute("aria-expanded", "false");
+  });
+});

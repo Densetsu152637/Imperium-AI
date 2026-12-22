@@ -9,7 +9,7 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Start | Launch; press Tab once | A visible focus ring lands on the first control; a "skip to content" or equivalent exists (record); the window title reads "Imperium" |
-| 2 | Landmarks | Screen reader landmark list | Regions: titlebar, Environments, Sessions, session conversation (live region polite), composer, footer "Session status" |
+| 2 | Landmarks | Screen reader landmark list | Regions: titlebar, Projects, session conversation (live region polite), composer, footer "Session status" |
 | 3 | Core loop | Ctrl+K "New session"; type; Enter; answer an approval with Tab+Enter; Ctrl+. stop; Ctrl+, open Settings; search "wrap"; toggle; Esc | Every step reachable and announced; focus is never lost to the body |
 | 4 | Dialog behaviour | Open Settings, the environment window, a confirm dialog, the tour | Focus moves in, is trapped, Esc closes (or dismisses a question), focus returns to the opener |
 | 5 | Menus and selects | Every Menu/Select | Enter/Space opens, arrows move, Esc closes, type-ahead where listed; selected value announced |

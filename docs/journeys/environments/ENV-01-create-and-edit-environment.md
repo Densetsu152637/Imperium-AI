@@ -49,4 +49,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: with no environments the panel offers "Create an environment" (connected) or says where to reconnect (F-12, F-22). The one-time move to environments no longer adopts worktree folders or sessions that already have an environment (F-04).
 - 2026-12-20 UX-REWORK/shell-1/fix-r1: the move to environments now adopts only folders opened in this app before environments existed. It never adopts session folders: not data-dir session homes, not worktrees made outside Imperium, not sessions an agent or schedule started (F-04).
-- UX-PROJECTS: the Environments and Sessions panels are one Projects panel; each environment is a collapsible project row (chevron "Sessions in <name>") with its sessions under it.
+- UX-PROJECTS: the Environments and Sessions panels are one Projects panel; each environment is a collapsible project row (chevron "Sessions in <name>") with its sessions under it. A folded project stays folded after a restart, also when it was folded with the panel in its own window.

@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | List panels | Settings -> "Panels" | One row per panel (Environments, Sessions, Approvals, Agents, Review, Models, Telemetry, Resources, Usage, Worktrees, Preview, Browser, Files, plus mod panels): description "Shown in the workspace. Close it from its x as well." or "In its own window." with a "Dock" button, and a switch named after the panel |
+| 1 | List panels | Settings -> "Panels" | One row per panel (Projects, Approvals, Agents, Review, Models, Telemetry, Resources, Usage, Worktrees, Preview, Browser, Files, plus mod panels): description "Shown in the workspace. Close it from its x as well." or "In its own window." with a "Dock" button, and a switch named after the panel |
 | 2 | Hide and show | Toggle a switch off then on | Panel leaves/returns to the workspace; the command palette shows "Open <panel>" / "Close <panel>" |
 | 3 | Toggle by key | Ctrl+Shift+E/D/M/U/F | Projects, Review, Models, Usage, Files toggle |
 | 4 | Panel menu | A panel's "<title> options" menu | Items: "Collapse/Expand all in this column", "Open in its own window", "Close panel" |
