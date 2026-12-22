@@ -1,8 +1,11 @@
-use super::quote;
+use super::{CONTAINER_VARIABLES, TreeLaunch, appcontainer, command_line, quote, spawn_tree};
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
-    os::windows::{io::AsRawHandle as _, process::CommandExt as _},
+    os::windows::{
+        io::{AsHandle as _, AsRawHandle as _},
+        process::CommandExt as _,
+    },
     path::PathBuf,
     ptr,
 };
@@ -10,6 +13,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+        HANDLE_FLAG_INHERIT, SetHandleInformation,
     },
     System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess},
 };
@@ -46,33 +50,96 @@ pub(super) fn before_create(handles: &[HANDLE]) {
         .expect("the unrelated child starts");
     let process = child.as_raw_handle();
     for handle in handles {
-        let mut copy: HANDLE = ptr::null_mut();
-        // SAFETY: `process` is the child's handle (full access), `copy` a valid out-pointer;
-        // a value the child does not hold fails harmlessly.
-        let held = unsafe {
-            DuplicateHandle(
-                process,
-                *handle,
-                GetCurrentProcess(),
-                &raw mut copy,
-                0,
-                0,
-                DUPLICATE_SAME_ACCESS,
-            )
-        } != 0;
-        if held {
-            // SAFETY: two open handles.
-            let same = unsafe { CompareObjectHandles(copy, *handle) } != 0;
-            // SAFETY: `copy` was just made here and is closed once.
-            unsafe { CloseHandle(copy) };
-            if same {
-                LEAKED.with_borrow_mut(|leaked| leaked.push(*handle as usize));
-            }
+        if holds(process, *handle) {
+            LEAKED.with_borrow_mut(|leaked| leaked.push(*handle as usize));
         }
         CHECKED.set(CHECKED.get() + 1);
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Whether `process` holds `handle` as a child that inherited it would: under the same value, for
+/// the same object.
+fn holds(process: HANDLE, handle: HANDLE) -> bool {
+    let mut copy: HANDLE = ptr::null_mut();
+    // SAFETY: `process` is a child's handle (full access), `copy` a valid out-pointer; a value the
+    // child does not hold fails harmlessly.
+    let held = unsafe {
+        DuplicateHandle(
+            process,
+            handle,
+            GetCurrentProcess(),
+            &raw mut copy,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } != 0;
+    if !held {
+        return false;
+    }
+    // SAFETY: two open handles.
+    let same = unsafe { CompareObjectHandles(copy, handle) } != 0;
+    // SAFETY: `copy` was just made here and is closed once.
+    unsafe { CloseHandle(copy) };
+    same
+}
+
+/// The throwaway sandbox's launch inherits its three streams through a handle list; an inheritable
+/// handle this process holds besides them does not reach the child.
+#[test]
+fn a_tree_inherits_only_its_standard_streams() {
+    let name = "Imperium.LaunchTest";
+    let container = appcontainer::make_profile(name, name).unwrap();
+    let own = appcontainer::capability_sid("Imperium.LaunchTest.run").unwrap();
+    let environment: Vec<(OsString, OsString)> = CONTAINER_VARIABLES
+        .iter()
+        .filter_map(|name| Some((OsString::from(name), std::env::var_os(name)?)))
+        .collect();
+    let canary = tempfile::tempfile().unwrap();
+    let handle = canary.as_raw_handle();
+    // SAFETY: a handle owned by `canary`, which outlives the call.
+    let set = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+
+    let program = cmd();
+    let (input, hold) = std::io::pipe().unwrap();
+    let null = std::fs::OpenOptions::new().write(true).open("NUL").unwrap();
+    let tree = spawn_tree(&TreeLaunch {
+        container: &container,
+        capabilities: std::slice::from_ref(&own),
+        own: &own,
+        program: &program,
+        // Waits for a line until its input closes.
+        command: &command_line(
+            &program,
+            &["/d", "/c", "set", "/p", "x="].map(OsString::from),
+        ),
+        folder: program.parent().unwrap(),
+        environment: &environment,
+        stdio: [input.as_handle(), null.as_handle(), null.as_handle()],
+    })
+    .expect("the command starts with a capability of its own");
+    let reached = holds(tree.process.0, handle);
+
+    // The control: a child with plain inheritance does hold it.
+    let mut plain = std::process::Command::new(cmd())
+        .args(["/c", "exit"])
+        .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let control = holds(plain.as_raw_handle(), handle);
+    let _ = plain.kill();
+    let _ = plain.wait();
+
+    drop(hold);
+    let code = tree.wait_blocking();
+    drop(tree);
+    let _ = appcontainer::delete_profile(name);
+    assert!(control, "the control child did not inherit the handle");
+    assert!(!reached, "the confined child inherited the handle");
+    assert!(code.is_some(), "the exit code was not read");
 }
 
 #[tokio::test]
