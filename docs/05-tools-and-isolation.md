@@ -2792,8 +2792,9 @@ environment folder and none of the launcher's environment.
   sets `DIE_ON_UNHANDLED_EXCEPTION` and the launcher sets `SEM_NOGPFAULTERRORBOX`, so a worker
   that dies of an unhandled exception leaves no Windows Error Reporting dump of its memory (which
   holds the request). The front and every worker are created with a process and primary-thread
-  access list of the launcher's user and the system only, and while each is still suspended the
-  launcher sets its token's default access list to the same two entries, so the threads it starts
+  access list of the launcher's user and the system only, with an `OWNER RIGHTS` entry that leaves
+  their shared owner no more than reading that list, and while each is still suspended the
+  launcher sets its token's default access list to the same entries, so the threads it starts
   later (the front's reply reader and run watchers) and the other objects it creates without a
   descriptor of their own get that list too. No AppContainer, the shared one included, can then
   open the front's process or any of its threads: a worker cannot take the front's handles (the
@@ -2878,7 +2879,8 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     label or still lets the worker's container in makes code mode unavailable, and the reason names
     the file. A folder already labelled and closed is only read, itself, so an entry added later
     to a file inside it is not noticed until the folder is set again. While the folders are being
-    labelled (after a move of the working folders, say), no worker starts.
+    labelled (after a move of the working folders, say), no worker starts. When the labelling
+    cannot start at all, code mode is unavailable until the daemon restarts.
   - **Residual: a file moved in keeps its old descriptor.** A file *moved* (renamed) into a
     labelled folder from elsewhere on the same volume keeps the security descriptor it had: no
     label, and the access list of where it came from. The worker can read it only if that old
@@ -2891,9 +2893,15 @@ wired into the engine. Every bundle and CLI package already carries the worker.
     folder (`%LOCALAPPDATA%\Packages\imperium.scriptworker\AC`, where the folder variables point)
     is writable by it and outlives each run, so an escaped program can leave files there for a
     later program to read. It holds only what escaped programs wrote.
+  - **Residual: the workers share one container identity.** All workers of a user run as the one
+    AppContainer, so programs that have escaped the interpreter in different sessions can exchange
+    or leave data through that container's folder, registry area and named objects, and use disk
+    space there. This gives no access to a worker that has not been escaped: a worker's process
+    and threads are open to the daemon's user and the system only, and their access lists hold an
+    `OWNER RIGHTS` entry, so another worker, which has the same owner, cannot change them.
   What remains after an escape from the interpreter on Windows (reading a file an access list
-  opens to every container, the shared container folder, CPU and memory up to the job's limits)
-  is an accepted risk.
+  opens to every container, the shared container folder, registry area and named objects, CPU and
+  memory up to the job's limits) is an accepted risk.
 - **The driver** is `crates/imperium-script`. It refuses a program that names `eval` or `exec`
   before any worker starts (hygiene, not a boundary: every host effect still passes through
   dispatch). It starts one worker per program, accepts only the events of its allowlist
