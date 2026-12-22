@@ -78,6 +78,8 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "memory.session_search_scope",
     // The workflow packs agents follow, and whether they are enforced.
     "workflow",
+    // Whether the pack's voice rules reach every session's personality.
+    "policy.voice_strength",
     // How long and how widely agents run.
     "agents.max_steps",
     "agents.loop_detection",

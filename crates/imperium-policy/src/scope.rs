@@ -29,6 +29,17 @@ pub struct CallScope {
     pub folders: Option<Vec<String>>,
 }
 
+impl CallScope {
+    /// Whether `absolute` (a path without `..`, `/` separators) lies in the frame's folders:
+    /// always, in a frame that sets none.
+    #[must_use]
+    pub fn holds(&self, absolute: &str) -> bool {
+        self.folders
+            .as_ref()
+            .is_none_or(|folders| folders.iter().any(|folder| within(absolute, folder)))
+    }
+}
+
 /// What the frame says of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeVerdict {
@@ -121,10 +132,10 @@ pub fn decide_scope(
     kind: CallKind,
     target: &Target,
 ) -> ScopeVerdict {
-    if let Some(folders) = &scope.folders {
+    if scope.folders.is_some() {
         match target {
             Target::Path { absolute, .. } => {
-                if !folders.iter().any(|folder| within(absolute, folder)) {
+                if !scope.holds(absolute) {
                     return ScopeVerdict::Refused(ScopeRefusal::Paths);
                 }
             }
@@ -288,6 +299,19 @@ mod tests {
             ),
             ScopeVerdict::Within
         );
+    }
+
+    #[test]
+    fn a_frame_holds_the_paths_in_its_folders_and_every_path_without_any() {
+        let mut s = scope(PermissionMode::Full);
+        assert!(s.holds("/anywhere/a.txt"));
+        s.folders = Some(vec!["/work".into(), "C:/Repo".into()]);
+        assert!(s.holds("/work/a.txt"));
+        assert!(s.holds("c:/repo/src/a.rs"));
+        assert!(!s.holds("/workshop/a.txt"));
+        assert!(!s.holds("a.txt"));
+        s.folders = Some(Vec::new());
+        assert!(!s.holds("/work/a.txt"), "no folder holds nothing");
     }
 
     #[test]
