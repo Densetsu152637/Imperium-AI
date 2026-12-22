@@ -378,9 +378,9 @@ async fn archiving_a_session_with_a_running_turn_stops_it_and_gives_up_its_call(
     assert!(!second.session(&id).unwrap().is_stopped());
 }
 
-#[tokio::test]
-async fn archiving_a_session_that_waits_on_a_permission_takes_the_request_back() {
-    let url = serve(Router::new().route(
+/// A model whose every answer is a call that writes `b.txt`.
+async fn serve_a_write() -> String {
+    serve(Router::new().route(
         "/v1/chat/completions",
         post(|| async {
             let arguments = serde_json::json!({"path": "b.txt", "content": "x"}).to_string();
@@ -393,7 +393,12 @@ async fn archiving_a_session_that_waits_on_a_permission_takes_the_request_back()
             )
         }),
     ))
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn archiving_a_session_that_waits_on_a_permission_takes_the_request_back() {
+    let url = serve_a_write().await;
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), &live(&url));
@@ -414,6 +419,73 @@ async fn archiving_a_session_that_waits_on_a_permission_takes_the_request_back()
     .await;
     assert!(state.session(&id).is_none());
     assert!(!project.path().join("b.txt").exists());
+}
+
+/// Archives an unattended session (as a scheduled run starts it) while the approval card of its
+/// write waits: the card goes, the run ends, and nothing keeps the session.
+async fn archive_with_a_card_waiting(stopped_by_the_user: bool) {
+    let url = serve_a_write().await;
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), &live(&url));
+    let (running, dir) = (Arc::clone(&state), project.path().display().to_string());
+    let run = tokio::spawn(async move {
+        running
+            .run_prompt(
+                &dir,
+                Some("live:m"),
+                "write".into(),
+                SessionOptions::default(),
+                Duration::from_secs(600),
+            )
+            .await
+    });
+    eventually("the approval card", || state.approvals().list().len() == 1).await;
+    let session = state.sessions().pop().unwrap();
+    let id = session.id().to_string();
+    if stopped_by_the_user {
+        session.stop();
+    }
+    let kept = Arc::downgrade(&session);
+    drop(session);
+
+    assert!(state.archive(&id).unwrap().archived);
+    assert!(state.approvals().list().is_empty(), "a stale card was left");
+    let (ok, message, _) = tokio::time::timeout(Duration::from_secs(15), run)
+        .await
+        .expect("the run ends with the archive")
+        .unwrap();
+    assert!(!ok);
+    assert_eq!(message, "the session was archived");
+    eventually("the session let go", || kept.upgrade().is_none()).await;
+    assert!(!project.path().join("b.txt").exists());
+}
+
+#[tokio::test]
+async fn archiving_a_scheduled_run_takes_its_approval_card_back_and_ends_the_run() {
+    archive_with_a_card_waiting(false).await;
+}
+
+#[tokio::test]
+async fn archiving_a_run_the_user_had_stopped_takes_its_approval_card_back() {
+    archive_with_a_card_waiting(true).await;
+}
+
+#[tokio::test]
+async fn a_request_that_arrives_after_the_archive_queues_no_card() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "");
+    let dir = project.path().display().to_string();
+    let (session, _) = state.create_session(&dir, None).unwrap();
+    let (other, _) = state.create_session(&dir, None).unwrap();
+    state.bridge_permission(&other, 1, "write_file", "b.txt".into());
+    state.archive(session.id()).unwrap();
+    state.bridge_permission(&session, 1, "write_file", "b.txt".into());
+    // Only the card of the session that still runs.
+    let cards = state.approvals().list();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].summary.contains(other.id()));
 }
 
 #[tokio::test]
