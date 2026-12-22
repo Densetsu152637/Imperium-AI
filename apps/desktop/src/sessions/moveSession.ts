@@ -46,9 +46,13 @@ export function whyNotHere(open: { summary: Pick<SessionSummary, "persistent" | 
   return null;
 }
 
-/** Puts the focus on a session's row when it is nowhere: the row a move began in is gone. */
+/**
+ * Puts the focus on a session's row when it has no place of its own: the row a move began in is
+ * gone, so the dialog left it on the page or on the window's focus home (@imperium/ui focusHome.ts).
+ */
 export function focusRow(sessionId: string): void {
-  if (document.activeElement && document.activeElement !== document.body) return;
+  const at = document.activeElement;
+  if (at && at !== document.body && !at.hasAttribute("data-focus-home")) return;
   document.querySelector<HTMLElement>(`[data-session-row="${CSS.escape(sessionId)}"]`)?.focus();
 }
 
