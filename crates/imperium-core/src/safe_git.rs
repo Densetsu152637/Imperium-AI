@@ -538,12 +538,16 @@ pub(crate) fn head(top: &Path) -> Option<String> {
         .filter(|sha| !sha.is_empty())
 }
 
-/// A path without Windows' `\\?\` prefix, which git does not take.
+/// A path without Windows' `\\?\` prefix, which git and Node do not take:
+/// `\\?\UNC\server\share` becomes `\\server\share`.
 pub(crate) fn plain(path: &Path) -> PathBuf {
     let shown = path.display().to_string();
+    if let Some(unc) = shown.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
     match shown.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
-        _ => path.to_path_buf(),
+        Some(rest) => PathBuf::from(rest),
+        None => path.to_path_buf(),
     }
 }
 
@@ -551,6 +555,17 @@ pub(crate) fn plain(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::checkpoints::{self, HashCache};
+
+    #[test]
+    fn plain_drops_the_verbatim_prefix() {
+        for (given, shown) in [
+            (r"\\?\C:\a b", r"C:\a b"),
+            (r"\\?\UNC\server\share\a", r"\\server\share\a"),
+            (r"C:\a", r"C:\a"),
+        ] {
+            assert_eq!(plain(Path::new(given)), PathBuf::from(shown));
+        }
+    }
 
     /// git as a person runs it, with every driver the repository names.
     fn plain_git(dir: &Path, args: &[&str]) -> std::process::Output {

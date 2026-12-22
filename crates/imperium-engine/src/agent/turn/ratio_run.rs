@@ -284,7 +284,10 @@ impl Agent {
             emit: Arc::new(move |event| shared.emitter.emit(&agent_id, event)),
             alias_models: self.alias_models(harness, model),
             local: model.local,
-            mode: self.shared.workspace.permissions().mode(),
+            mode: {
+                let shared = Arc::clone(&self.shared);
+                Arc::new(move || shared.workspace.permissions().mode())
+            },
             attended: self.shared.attended,
             gate: self.shared.budget_gate.clone(),
             changes: Some(Arc::new(crate::turn_changes::SessionChanges::new(

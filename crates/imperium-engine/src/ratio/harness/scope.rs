@@ -2,13 +2,12 @@
 
 use super::*;
 
-/// The session's scope for a harness turn: the agent's permission mode, its tools (none without
+/// The session's scope for a harness turn: the agent's tools (none without
 /// a dispatcher, but the turn's change set), the main conversation, whether anyone attends and
 /// the run's caps.
 /// For a subagent it is then narrowed to its parent's authority ([`subagent_scope`]).
 pub(super) fn scope(harness: &Harness, side: &AgentSide) -> Result<Scope, String> {
     let own = authority(
-        side.mode,
         side.dispatcher
             .as_ref()
             .map(|_| side.tools.iter().map(|t| t.name.as_str())),
@@ -23,10 +22,13 @@ pub(super) fn scope(harness: &Harness, side: &AgentSide) -> Result<Scope, String
     }
 }
 
-/// An agent's authority as a Ratio scope: its permission mode, the tools it may call (`None`:
-/// no tools), whether it has the turn's change set, whether anyone attends, and the caps.
+/// An agent's authority as a Ratio scope: the tools it may call (`None`: no tools), whether it has
+/// the turn's change set, whether anyone attends, and the caps.
+///
+/// The session's permission mode is not in it: the user may change the mode during the turn, and
+/// the session's judge reads it afresh for every call. So the scope's mode stays `full`, which
+/// limits nothing, and a narrower mode in a frame is always one that the program itself set.
 pub(crate) fn authority<'a>(
-    mode: PermissionMode,
     tools: Option<impl Iterator<Item = &'a str>>,
     changes: bool,
     attended: bool,
@@ -37,8 +39,6 @@ pub(crate) fn authority<'a>(
         commitments: Default::default(),
         ..Scope::session()
     };
-    // An unknown mode name falls to the strictest.
-    scope.mode = Mode::named(mode.as_str()).unwrap_or(Mode::Plan);
     let mut tools: Vec<&str> = match tools {
         Some(tools) => tools.collect(),
         None => Vec::new(),
