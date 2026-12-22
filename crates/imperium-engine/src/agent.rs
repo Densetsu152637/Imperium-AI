@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use imperium_api::framing::ToolOutput;
 use imperium_api::{ChatMessage, ToolCall, ToolSpec, Usage};
 use imperium_api::{
     Effort, Load, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest, ToolContext,
@@ -38,6 +39,7 @@ use imperium_protocol::methods::{Compaction, ContextFit};
 
 mod attachments;
 pub(crate) use attachments::describing_model_for;
+mod authority;
 mod auto;
 mod background;
 mod call_repair;
