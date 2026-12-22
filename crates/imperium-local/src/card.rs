@@ -165,7 +165,7 @@ fn build_line(model: &LocalModel) -> Option<String> {
         .map(|arch| format!("architecture {arch}"))
         .into_iter()
         .chain(
-            info.quantization()
+            info.quantization_label(&model.path)
                 .map(|quant| format!("quantisation {quant}")),
         )
         .chain(

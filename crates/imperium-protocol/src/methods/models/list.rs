@@ -175,9 +175,10 @@ pub struct LocalModelRow {
     #[serde(default)]
     pub tokens_per_s: Option<f64>,
     /// Most tokens one agent may use: what the model was trained for, its configured limit,
-    /// and what fits in memory, whichever is least. Compaction is planned against it.
+    /// and what fits in memory, whichever is least. Compaction is planned against it. `null`
+    /// when it is unknown: an `auto` context that was never sized.
     #[serde(default)]
-    pub context: u32,
+    pub context: Option<u32>,
     /// `context` is sized automatically (the `auto` setting) rather than configured.
     #[serde(default)]
     pub context_auto: bool,
