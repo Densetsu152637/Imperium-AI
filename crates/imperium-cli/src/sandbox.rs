@@ -155,8 +155,13 @@ fn caps(memory_mb: Option<u64>, processes: Option<u32>) -> Caps {
     }
 }
 
+/// Whether `sandbox exec` and `status` use the AppContainer on Windows. Off until the backend's
+/// tests have passed there; meanwhile no command runs in it.
+#[cfg(windows)]
+const APPCONTAINER_ON: bool = false;
+
 /// This machine's backend, and the bubblewrap program it runs, if it is that one. On Windows that is
-/// the AppContainer unless bubblewrap was asked for (which then says it is missing).
+/// the AppContainer when it is switched on ([`APPCONTAINER_ON`]) and bubblewrap was not asked for.
 struct Found {
     backend: Box<dyn Backend>,
     bubblewrap: Option<PathBuf>,
@@ -166,7 +171,7 @@ struct Found {
 
 fn discover(root: &RunRoot, choice: BackendChoice, untrusted: &[&Path]) -> anyhow::Result<Found> {
     #[cfg(windows)]
-    if matches!(choice, BackendChoice::Auto) {
+    if APPCONTAINER_ON && matches!(choice, BackendChoice::Auto) {
         // The launcher is this command again: `exec` hands its arguments over first thing.
         let launcher = (
             std::env::current_exe().context("finding this program")?,
@@ -191,7 +196,7 @@ fn discover(root: &RunRoot, choice: BackendChoice, untrusted: &[&Path]) -> anyho
 /// `imperium sandbox exec`. Returns the exit code to leave with.
 pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
     #[cfg(windows)]
-    if let Some(code) = imperium_sandbox::run_if_launcher(&args.command) {
+    if APPCONTAINER_ON && let Some(code) = imperium_sandbox::run_if_launcher(&args.command) {
         return Ok(code);
     }
     let paths = Paths::from_env()?;

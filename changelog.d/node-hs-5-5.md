@@ -2,8 +2,7 @@
 section: Added
 ---
 
-- Windows has a throwaway sandbox: `imperium sandbox exec` runs a program in an AppContainer at Low
-  integrity, in a copy of the folder that only that run can open. It cannot read the user's files or
-  the Credential Manager, open other processes or reach the network. A tool chain installed for one
-  user (Python, say) has to be opened to the sandbox once; the refusal shows the command. Headless
-  runs on Windows do not use it yet: their commands are still refused.
+- The throwaway sandbox has a Windows backend, an AppContainer at Low integrity: a command cannot
+  read the user's files or the Credential Manager, open other processes or reach the network, and
+  works in a copy of the folder that only that run can open. Nothing runs commands in it yet:
+  `imperium sandbox exec` and headless runs do not use it until its tests have passed on Windows.
