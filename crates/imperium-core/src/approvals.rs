@@ -221,7 +221,7 @@ impl Approvals {
     }
 
     /// Takes every request of `kind` that stands for `session_id` back unanswered and tells
-    /// every client why. Returns `false` for each id when it was already answered or gone.
+    /// every client why. Nothing is ever approved this way.
     pub fn withdraw_session(&self, daemon: &DaemonState, session_id: &str, kind: &str) {
         let ids: Vec<u64> = self
             .lock()
@@ -339,8 +339,8 @@ mod tests {
         // Withdraw session A.
         approvals.withdraw_session(&state, "A", "tool");
         // Both of session A's requests are gone.
-        assert!(a1.try_recv() != Ok(true), "nothing is approved");
-        assert!(a2.try_recv() != Ok(true), "nothing is approved");
+        assert_eq!(a1.try_recv(), Ok(false), "nothing is approved");
+        assert_eq!(a2.try_recv(), Ok(false), "nothing is approved");
         // And exactly two notices were sent.
         let notice1 = notices.try_recv().unwrap();
         assert_eq!(notice1.method, APPROVAL_WITHDRAWN);
