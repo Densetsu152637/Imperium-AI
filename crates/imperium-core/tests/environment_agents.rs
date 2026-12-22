@@ -1378,7 +1378,8 @@ fn model_asked(log: &Log, text: &str) -> Option<String> {
         let messages = body["messages"].as_array()?;
         let system = messages.first()?["content"].as_str()?;
         // The last user message only: a later turn repeats this one in its history.
-        let said = messages.iter().rfind(|m| m["role"] == "user")?["content"].as_str() == Some(text);
+        let last = messages.iter().rfind(|m| m["role"] == "user")?;
+        let said = last["content"].as_str() == Some(text);
         (system.contains("persistent agents") && said)
             .then(|| body["model"].as_str().map(str::to_string))?
     })
