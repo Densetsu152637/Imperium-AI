@@ -1,4 +1,5 @@
 use super::*;
+use crate::environments::FolderGuard;
 
 impl Connection {
     /// The `environments` methods: `None` for a method of another group.
@@ -45,6 +46,15 @@ impl Connection {
 }
 
 impl Connection {
+    /// The protected-folder check (`environment_access::protected_folder_guard`) for a caller
+    /// that is not the user, `None` for the user's own process.
+    pub(super) fn protected_folders_guard(
+        &self,
+    ) -> Option<impl Fn(&str, &str) -> Option<String> + use<>> {
+        (!self.is_the_user())
+            .then(|| crate::environment_access::protected_folder_guard(&self.state))
+    }
+
     /// The `environments.*` methods; every change is announced to all clients.
     pub(super) fn environment_call(
         &self,
@@ -55,6 +65,7 @@ impl Connection {
         let failed = |error: EnvironmentError| {
             let code = match error {
                 EnvironmentError::Save(_) | EnvironmentError::ReadOnly(_) => codes::INTERNAL_ERROR,
+                EnvironmentError::Refused(_) => codes::FORBIDDEN,
                 _ => codes::INVALID_PARAMS,
             };
             ErrorObject::new(code, error.to_string())
@@ -87,7 +98,15 @@ impl Connection {
                     if p.persistent_agent == Some(true) {
                         self.user_only_widening(false, "add a persistent agent")?;
                     }
-                    let env = envs.create(p).map_err(failed)?;
+                    // A caller that is not the user (the MCP harness's temporary environments,
+                    // an agent's command) may name only folders the daemon would hand out to
+                    // `environments.request_folder`: never a protected one.
+                    let guard = self
+                        .protected_folders_guard()
+                        .filter(|_| !p.folders.is_empty());
+                    let env = envs
+                        .create_guarded(p, guard.as_ref().map(|guard| guard as FolderGuard<'_>))
+                        .map_err(failed)?;
                     self.state.sync_environment_agent(&env.id);
                     Ok(envs.get(&env.id).unwrap_or(env))
                 })
@@ -274,6 +293,8 @@ impl Connection {
             }
             EnvironmentAgentDelete::NAME => {
                 call::<EnvironmentAgentDelete>(params, |p: EnvironmentAgentRef| {
+                    // Removing a persistent agent ends its work and forgets its initiative.
+                    self.user_only_widening(false, "remove a persistent agent")?;
                     envs.remove_agent(&p.environment_id, &p.agent_id)
                         .map_err(failed)?;
                     self.state.sync_environment_agent(&p.environment_id);
@@ -282,6 +303,8 @@ impl Connection {
                 })
             }
             EnvironmentDelete::NAME => call::<EnvironmentDelete>(params, |p: EnvironmentRef| {
+                // Deleting an environment takes its agents, rules and folders with it.
+                self.user_only_widening(false, "delete an environment")?;
                 let agents: Vec<String> = envs
                     .get(&p.id)
                     .map(|env| env.agents.iter().map(|agent| agent.id.clone()).collect())
@@ -295,7 +318,23 @@ impl Connection {
             }),
             EnvironmentAddFolder::NAME => {
                 call::<EnvironmentAddFolder>(params, |p: EnvironmentFolderParams| {
-                    let env = envs.add_folder(&p.id, &p.folder).map_err(failed)?;
+                    // A folder widens what every session in the environment may reach: the
+                    // user's own call. Anyone else asks with `environments.request_folder`,
+                    // which the user's rules or answer decide.
+                    self.user_only_widening(
+                        false,
+                        "add a folder to an environment (ask with environments.request_folder)",
+                    )?;
+                    // Where the gate stays open (a server), the protected folders are still
+                    // refused, by the store itself.
+                    let guard = self.protected_folders_guard();
+                    let (env, ..) = envs
+                        .add_folder_stored(
+                            &p.id,
+                            &p.folder,
+                            guard.as_ref().map(|guard| guard as FolderGuard<'_>),
+                        )
+                        .map_err(failed)?;
                     // An agent waiting for a first folder can start now.
                     self.state.sync_environment_agent(&p.id);
                     Ok(envs.get(&p.id).unwrap_or(env))
@@ -303,6 +342,7 @@ impl Connection {
             }
             EnvironmentRemoveFolder::NAME => {
                 call::<EnvironmentRemoveFolder>(params, |p: EnvironmentFolderParams| {
+                    self.user_only_widening(false, "remove a folder from an environment")?;
                     envs.remove_folder(&p.id, &p.folder).map_err(failed)
                 })
             }

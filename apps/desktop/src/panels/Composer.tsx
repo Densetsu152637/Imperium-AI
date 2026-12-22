@@ -29,6 +29,7 @@ import type {
   VoiceTranscribeResult,
 } from "@imperium/protocol";
 
+import { attachToSession } from "../daemon/userCall";
 import {
   addMention,
   addUploading,
@@ -267,7 +268,7 @@ export function Composer({
         return;
       }
       try {
-        const result = await client.call<SessionAttachResult>("session.attach", { session_id: sessionId, ...params });
+        const result = await attachToSession<SessionAttachResult>(client, { session_id: sessionId, ...params });
         const drawn = preview ?? (result.image_data ? await thumbnail(result.image_data) : undefined);
         setChips((all) => markReady(all, key, result, drawn));
       } catch (error) {

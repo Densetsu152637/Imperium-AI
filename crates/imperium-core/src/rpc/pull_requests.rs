@@ -99,8 +99,19 @@ impl Connection {
             PullRequestsSetMonitor::NAME => {
                 self.show_pull_requests();
                 call_later::<PullRequestsSetMonitor, _>(c.params.take(), c.later, |params| {
+                    // Acknowledging that a pull request's text is untrusted lets its monitor act
+                    // on it: the user's own call.
+                    let admitted = if params.ack_untrusted == Some(true) {
+                        self.user_only_widening(
+                            false,
+                            "acknowledge a pull request's untrusted content",
+                        )
+                    } else {
+                        Ok(())
+                    };
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         state
                             .pr_monitor()
                             .set_monitor(&state, &params)

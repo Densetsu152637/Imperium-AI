@@ -3,7 +3,7 @@
 
 import type { ResumePolicy, SessionControlParams, SessionControlResult } from "@imperium/protocol";
 
-import { userCaller } from "../../daemon/userCall";
+import { callGated, userCaller } from "../../daemon/userCall";
 import type { Effort, PermissionMode } from "../../panels/ModelSelect";
 import { notConnected, patchSummary, turnCaller, type SessionCtx } from "./context";
 
@@ -20,14 +20,16 @@ export const control = (ctx: SessionCtx) => (sessionId: string, params: Partial<
     model: null,
     ...params,
   };
-  // A permission mode change is the user's own call (the app's own connection), and so is
-  // resuming a session that reaches further than a plain one; the rest is not.
+  // A permission mode change is the user's own call (the app's own connection), and so are
+  // archiving and resuming a session that reaches further than a plain one; the rest is not.
   const resumes = full.action === "resume" || full.action === "resume_now" || full.action === "unarchive";
   return full.action === "set_permission_mode"
     ? userCaller.call<SessionControlResult>("session.control", full)
     : resumes
       ? turnCaller(ctx, sessionId, client).call<SessionControlResult>("session.control", full)
-      : client.call<SessionControlResult>("session.control", full);
+      : full.action === "archive"
+        ? callGated<SessionControlResult>(client, "session.control", full)
+        : client.call<SessionControlResult>("session.control", full);
 };
 
 /** Pins or unpins a session in the list; the row follows once the daemon has taken it. */

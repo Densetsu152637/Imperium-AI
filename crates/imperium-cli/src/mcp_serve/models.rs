@@ -567,7 +567,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "download_model",
-            "Download a model into the download folder (needs mcp-serve --allow-models and local models on; one download at a time). Returns a job to follow with wait_for_download.",
+            "Download a model into the download folder (needs mcp-serve --allow-models and local models on; one download at a time; a desktop daemon answers downloads only to the user's own process, so this tool works there only for a daemon in server mode). Returns a job to follow with wait_for_download.",
             json!({
                 "repo": repo,
                 "quant": {"type": "string", "description": "A quantisation such as Q4_K_M; the repository's default when left out."},
