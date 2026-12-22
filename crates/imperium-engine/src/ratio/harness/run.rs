@@ -292,7 +292,7 @@ fn setup_of(
         message: text.to_owned(),
         index,
         may_replace: may_replace(&harness.source),
-        mode: side.mode.as_str().to_owned(),
+        mode: (side.mode)().as_str().to_owned(),
         tools: side
             .dispatcher
             .as_ref()

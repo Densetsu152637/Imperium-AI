@@ -775,7 +775,6 @@ pub async fn replay_turn(
         .parse::<imperium_api::PermissionMode>()
         .map_err(|error| error.to_string())?;
     let scope = authority(
-        mode,
         setup
             .tools
             .as_ref()
@@ -789,6 +788,7 @@ pub async fn replay_turn(
     let mut config = HostConfig::new(tokio::runtime::Handle::current(), scope);
     config.entry_package.clone_from(&program.name);
     config.entry_may_replace = setup.may_replace;
+    config.mode = Some(Arc::new(move || mode));
     config.redact_key = Some(keys.redact());
     let host = RatioHost::new(config);
     let cards = setup
