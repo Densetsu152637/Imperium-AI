@@ -7,14 +7,22 @@
 //!
 //! - **A new file** is made in the held folder with `O_EXCL`, so a name taken meanwhile, a link
 //!   included, is a conflict.
-//! - **On Linux an existing file is replaced whole.** A temporary file beside it gets the bytes,
-//!   the group, the extended attributes (POSIX ACLs and the SELinux label are among them) and the
-//!   mode, and is renamed over it through the held folder: a crash leaves the old file or the
-//!   new one.
-//! - **It is written in place**, and the result says so, when a replacement would not be the same
-//!   file (another owner, a group or attribute that cannot be kept) and on Windows and macOS,
-//!   where nothing here can carry the access list and the named streams over to a new file.
-//!   The write goes to the file that was judged, whatever its name leads to by then.
+//! - **An existing file is replaced whole.** A new file beside it gets the bytes and what the old
+//!   one had besides them, is flushed, and is renamed over it through the held folder: a crash or
+//!   a full disk leaves the old file or the new one. Kept are, on Linux, the group, the extended
+//!   attributes (POSIX ACLs and the SELinux label are among them) and the mode; on macOS those,
+//!   the access list, the file flags and the creation time; on Windows the group, the access list,
+//!   the integrity label, the named streams, the attributes and the creation time.
+//! - **It is written in place**, and the result says so, when a new file would not be the same
+//!   file: it has another owner, a group or attribute that cannot be kept, or a state a new file
+//!   does not have (compressed, sparse, encrypted). So it is where a file system does not replace
+//!   a file in one step (FAT, exFAT and network shares on Windows; FAT, exFAT and SMB on macOS),
+//!   and on Windows when another program goes on holding the file without sharing it for deleting.
+//!   The write goes to the file that was judged, whatever its name leads to by then. A crash
+//!   during it can leave the file part old and part new.
+//!
+//! On Windows the rename is tried with POSIX semantics, then the older way, and then the file is
+//! written in place; each only when the one before is not supported.
 //!
 //! Just before either, the bytes are compared again (the save may have waited for another program
 //! or for the disk since), the held folder is judged again where it is now, and the name must
@@ -46,6 +54,16 @@ const LOCK_ATTEMPTS: usize = 3;
 const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Most entries of a folder looked through for leftovers.
 const SWEEP_ENTRIES: usize = 20_000;
+/// How long a file another program holds is waited for, try by try (a virus scanner holds a new
+/// file for a moment).
+#[cfg(windows)]
+const HELD_WAITS: [Duration; 5] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
 
 const TOO_LARGE: &str = "the text is over 4 MiB, the most a save writes";
 
@@ -177,7 +195,7 @@ impl Save {
             (Some(_), false) => return Err(deleted()),
             (None, true) => return Err(conflict(&read_now(&opened, &verdict)?)),
             (None, false) => self.create(dir, context, &opened)?,
-            (Some(base), true) => self.replace(dir, context, &opened, &verdict, base)?,
+            (Some(base), true) => self.replace(dir, context, opened, &verdict, base)?,
         };
         Ok(Some(saved))
     }
@@ -227,55 +245,169 @@ impl Save {
         &self,
         dir: &Dir,
         context: &Context<'_>,
-        opened: &Opened,
+        mut opened: Opened,
         verdict: &Verdict,
         base: &FilesWriteBase,
     ) -> Result<FilesWriteResult, FilesError> {
-        let found = unchanged_since(base, opened, verdict)?;
+        let found = unchanged_since(base, &opened, verdict)?;
         if !found.writable {
             return Err(FilesError::Refused(found.write_refusal.unwrap_or_default()));
         }
         let shown = self.shown(context);
         hooks::park_blocking("after_compare", &shown);
         // Opened before anything is made: a file the user may not write is not replaced either.
-        let mut target = open_for_writing(opened)?;
-        let staged = stage(opened, &self.bytes, &shown)?;
-        if matches!(staged, Staged::InPlace(_)) {
-            refuse_doubtful_links(&target)?;
-        }
+        // Closed again, because an open file cannot always be replaced on Windows.
+        drop(open_for_writing(&opened)?);
+        let staged = stage(&opened, &self.bytes, &shown)?;
         hooks::park_blocking("before_rename", &shown);
-        // Opening waits for a program that holds the file, which may be writing it, and staging
-        // waits for the disk: what was compared before them proves nothing now.
+        let why = match staged {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Staged::Beside(beside) => {
+                match self.take_the_name(beside, dir, context, &mut opened, verdict, base)? {
+                    Ok(file) => {
+                        flush_folder(&opened.parent);
+                        return saved(file, &self.bytes, None);
+                    }
+                    Err(why) => why,
+                }
+            }
+            Staged::InPlace(why) => why,
+        };
+        self.write_in_place(dir, context, &opened, verdict, base, &why)
+    }
+
+    /// Whether the judged file may still be changed, asked just before it is: opening it waits for
+    /// a program that holds it, which may be writing it, and making the new file waits for the
+    /// disk, so what was compared before them proves nothing now.
+    fn still_the_same(
+        &self,
+        dir: &Dir,
+        context: &Context<'_>,
+        opened: &Opened,
+        verdict: &Verdict,
+        base: &FilesWriteBase,
+    ) -> Result<(), FilesError> {
         unchanged_since(base, opened, verdict)?;
         self.permit(&opened.judge_again(dir, context)?)?;
+        if still_named(opened) {
+            Ok(())
+        } else {
+            Err(self.conflict_now(dir, context))
+        }
+    }
+
+    /// Renames the new file over the judged one; gives it, or why the save goes in place.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn take_the_name(
+        &self,
+        beside: beside::Beside,
+        dir: &Dir,
+        context: &Context<'_>,
+        opened: &mut Opened,
+        verdict: &Verdict,
+        base: &FilesWriteBase,
+    ) -> Result<Result<std::fs::File, String>, FilesError> {
+        self.still_the_same(dir, context, opened, verdict, base)?;
+        beside
+            .take_the_name_of(opened, &self.shown(context))
+            .map(Ok)
+    }
+
+    /// Renames the new file over the judged one; gives it, or why the save goes in place. A
+    /// program that holds the file is waited for, and everything is checked again before each try.
+    #[cfg(windows)]
+    fn take_the_name(
+        &self,
+        beside: beside::Beside,
+        dir: &Dir,
+        context: &Context<'_>,
+        opened: &mut Opened,
+        verdict: &Verdict,
+        base: &FilesWriteBase,
+    ) -> Result<Result<std::fs::File, String>, FilesError> {
+        use imperium_ipc::replace::{RenameError, Way};
+        let shown = self.shown(context);
+        let mut way = Way::Posix;
+        let mut waits = HELD_WAITS.into_iter();
+        let why = loop {
+            self.still_the_same(dir, context, opened, verdict, base)?;
+            if way == Way::Plain {
+                // This way is refused while anyone has the file open, this save included.
+                opened.file = None;
+            }
+            match beside.take_the_name_of(opened, way, &shown) {
+                Ok(()) => return beside.into_file().map(Ok),
+                Err(RenameError::Unsupported(_)) if way == Way::Posix => way = Way::Plain,
+                Err(RenameError::Unsupported(_)) => {
+                    break "its file system does not replace a file in one step".to_owned();
+                }
+                Err(RenameError::Held(error)) => match waits.next() {
+                    Some(wait) => std::thread::sleep(wait),
+                    None => {
+                        break format!(
+                            "another program holds it, or it may not be deleted ({error})"
+                        );
+                    }
+                },
+                Err(RenameError::Failed(error)) => {
+                    return Err(FilesError::Open(format!(
+                        "the file could not be replaced: {error}"
+                    )));
+                }
+            }
+            self.open_again(dir, context, opened)?;
+        };
+        drop(beside);
+        self.open_again(dir, context, opened)?;
+        Ok(Err(why))
+    }
+
+    /// Opens the target again when it was closed for a rename. It is compared with the base before
+    /// anything is done to it, as at first.
+    #[cfg(windows)]
+    fn open_again(
+        &self,
+        dir: &Dir,
+        context: &Context<'_>,
+        opened: &mut Opened,
+    ) -> Result<(), FilesError> {
+        if opened.file.is_none() {
+            *opened = self.open(dir, context)?;
+        }
+        if opened.file.is_none() {
+            return Err(deleted());
+        }
+        Ok(())
+    }
+
+    /// Writes the bytes over those of the judged file; the result's note says so, and `why`.
+    fn write_in_place(
+        &self,
+        dir: &Dir,
+        context: &Context<'_>,
+        opened: &Opened,
+        verdict: &Verdict,
+        base: &FilesWriteBase,
+        why: &str,
+    ) -> Result<FilesWriteResult, FilesError> {
+        let mut target = open_for_writing(opened)?;
+        refuse_doubtful_links(&target)?;
+        self.still_the_same(dir, context, opened, verdict, base)?;
+        hooks::park_blocking("before_in_place", &self.shown(context));
+        write_over(&mut target, &self.bytes).map_err(FilesError::Io)?;
+        // The bytes went to the file that was judged. When its name leads elsewhere by now, the
+        // user's file is not saved, and saying so is the answer.
         if !still_named(opened) {
             return Err(self.conflict_now(dir, context));
         }
-        match staged {
-            #[cfg(target_os = "linux")]
-            Staged::Beside(beside) => {
-                let file = beside.take_the_name_of(opened)?;
-                flush_folder(&opened.parent);
-                saved(file, &self.bytes, None)
-            }
-            Staged::InPlace(why) => {
-                hooks::park_blocking("before_in_place", &shown);
-                write_over(&mut target, &self.bytes).map_err(FilesError::Io)?;
-                // The bytes went to the file that was judged. When its name leads elsewhere by
-                // now, the user's file is not saved, and saying so is the answer.
-                if !still_named(opened) {
-                    return Err(self.conflict_now(dir, context));
-                }
-                saved(
-                    target,
-                    &self.bytes,
-                    Some(format!(
-                        "written in place, not replaced whole: {why}. A crash during such a save \
-                         can leave the file part old and part new."
-                    )),
-                )
-            }
-        }
+        saved(
+            target,
+            &self.bytes,
+            Some(format!(
+                "written in place, not replaced whole: {why}. A crash during such a save can \
+                 leave the file part old and part new."
+            )),
+        )
     }
 
     /// The conflict a file that changed during the save is answered with, as the file is now.
@@ -491,38 +623,49 @@ fn open_for_writing(opened: &Opened) -> Result<std::fs::File, FilesError> {
     const HELD: [i32; 2] = [32, 33];
     let judged = opened.file.as_ref().ok_or(FilesError::Missing)?;
     let judged = judged.try_clone().map_err(FilesError::Io)?.into_std();
-    for wait in [50, 100, 200, 400, 800, 0] {
-        match file_locks::reopen_for_write(&judged) {
+    let mut waits = HELD_WAITS.into_iter();
+    loop {
+        let error = match file_locks::reopen_for_write(&judged) {
             Ok(file) => return Ok(file),
-            Err(error)
-                if error
-                    .raw_os_error()
-                    .is_some_and(|code| HELD.contains(&code)) =>
-            {
-                std::thread::sleep(Duration::from_millis(wait));
-            }
-            Err(error) => return Err(not_writable(&error)),
+            Err(error) => error,
+        };
+        if !error
+            .raw_os_error()
+            .is_some_and(|code| HELD.contains(&code))
+        {
+            return Err(not_writable(&error));
+        }
+        match waits.next() {
+            Some(wait) => std::thread::sleep(wait),
+            None => return Err(FilesError::Busy),
         }
     }
-    Err(FilesError::Busy)
+}
+
+/// The name of the file system `file` is on, such as `apfs`.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn file_system(file: &std::fs::File) -> io::Result<String> {
+    Ok(rustix::fs::fstatfs(file)?
+        .f_fstypename
+        .iter()
+        .take_while(|letter| **letter != 0)
+        .map(|letter| char::from(*letter as u8))
+        .collect())
 }
 
 /// Network and FUSE file systems may count one link for every file, so the refusal of files with
 /// other names cannot be relied on there and nothing is written in place.
 #[cfg(unix)]
 fn refuse_doubtful_links(file: &std::fs::File) -> Result<(), FilesError> {
-    let found = rustix::fs::fstatfs(file).map_err(|error| FilesError::Io(error.into()))?;
     #[cfg(target_os = "linux")]
-    // NFS_SUPER_MAGIC, FUSE_SUPER_MAGIC
-    let doubtful = matches!(found.f_type as u32, 0x6969 | 0x6573_5546);
+    let doubtful = {
+        let found = rustix::fs::fstatfs(file).map_err(|error| FilesError::Io(error.into()))?;
+        // NFS_SUPER_MAGIC, FUSE_SUPER_MAGIC
+        matches!(found.f_type as u32, 0x6969 | 0x6573_5546)
+    };
     #[cfg(not(target_os = "linux"))]
     let doubtful = {
-        let name: String = found
-            .f_fstypename
-            .iter()
-            .take_while(|letter| **letter != 0)
-            .map(|letter| char::from(*letter as u8))
-            .collect();
+        let name = file_system(file).map_err(FilesError::Io)?;
         name == "nfs" || name.contains("fuse")
     };
     if doubtful {
@@ -544,7 +687,7 @@ fn refuse_doubtful_links(_file: &std::fs::File) -> Result<(), FilesError> {
 /// How an existing file will get its new bytes.
 enum Staged {
     /// They are in a file beside it, ready to take its name.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Beside(beside::Beside),
     /// They are written over the old ones; why.
     InPlace(String),
@@ -552,23 +695,197 @@ enum Staged {
 
 /// Writes the new bytes beside the target where a whole replacement keeps everything the file
 /// had, and otherwise says why the save goes in place. The target is not touched.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn stage(opened: &Opened, bytes: &[u8], shown: &Path) -> Result<Staged, FilesError> {
     sweep_leftovers(&opened.parent);
-    beside::stage(opened, bytes, shown)
+    let old = opened.file.as_ref().ok_or(FilesError::Missing)?;
+    let old = old.try_clone().map_err(FilesError::Io)?.into_std();
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|error| FilesError::Open(format!("no random name: {error}")))?;
+    let name = leftover_name(&opened.name, u64::from_ne_bytes(random));
+    beside::stage(opened, &old, name, bytes, shown)
 }
 
-/// Neither the access list nor (on Windows) the named streams of a file can be carried over to a
-/// new one here, so the file itself is kept and written.
-#[cfg(not(target_os = "linux"))]
+/// Nothing here can carry what a file has over to a new one on this system.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn stage(_opened: &Opened, _bytes: &[u8], _shown: &Path) -> Result<Staged, FilesError> {
     Ok(Staged::InPlace(
         "that is how the file keeps its permissions and attributes on this system".to_owned(),
     ))
 }
 
+/// Why a file is not replaced on the file system of this name, which may lose the old file's name
+/// in a crash before the new one has it; `None` when it is.
+#[cfg(any(target_os = "macos", windows))]
+fn no_one_step(file_system: &str) -> Option<String> {
+    let replaces = if cfg!(windows) {
+        matches!(file_system, "NTFS" | "ReFS")
+    } else {
+        !matches!(file_system, "exfat" | "msdos" | "smbfs")
+    };
+    (!replaces).then(|| format!("its file system ({file_system}) may not replace it in one step"))
+}
+
+/// The name the target is stored under, whose case the request may spell otherwise.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn stored_name(opened: &Opened) -> &str {
+    let stored = opened.final_path.file_name().and_then(|name| name.to_str());
+    stored.unwrap_or(&opened.name)
+}
+
+/// Why the new file cannot stand for the old one, when it cannot keep what that had.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn not_kept(kept: io::Result<()>) -> Result<Option<String>, FilesError> {
+    match kept {
+        Ok(()) => Ok(None),
+        // A full disk could stop a save in place half way too. (On Linux the same error says only
+        // that an attribute is too large for its file system.)
+        Err(error)
+            if !cfg!(target_os = "linux")
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                ) =>
+        {
+            Err(FilesError::Io(error))
+        }
+        Err(error) => Ok(Some(error.to_string())),
+    }
+}
+
+/// Puts the bytes in the new file. A test can make it stop half way, as on a full disk.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn fill(file: &mut std::fs::File, bytes: &[u8], shown: &Path) -> Result<(), FilesError> {
+    let written = if hooks::fails("stage_write", shown) {
+        file.write_all(&bytes[..bytes.len() / 2])
+            .and(Err(io::ErrorKind::StorageFull.into()))
+    } else {
+        file.write_all(bytes)
+    };
+    written.map_err(FilesError::Io)
+}
+
+/// Flushes the new file to the disk (on macOS past the disk's own cache, as `sync_all` does).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn flush(file: &std::fs::File, shown: &Path) -> Result<(), FilesError> {
+    let flushed = if hooks::fails("stage_flush", shown) {
+        Err(io::Error::other("the flush failed (a test)"))
+    } else {
+        file.sync_all()
+    };
+    flushed.map_err(FilesError::Io)
+}
+
+/// The error of a step a test made fail.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn made_to_fail() -> io::Error {
+    io::Error::other("a test made it fail")
+}
+
 /// The whole replacement: a temporary file in the target's folder that becomes the target.
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+mod beside {
+    use imperium_ipc::replace::{self, RenameError, Way};
+
+    use super::*;
+
+    /// The temporary file; removed when dropped unless it took the target's name.
+    #[derive(Debug)]
+    pub(super) struct Beside {
+        file: Option<std::fs::File>,
+    }
+
+    impl Drop for Beside {
+        fn drop(&mut self) {
+            // By its handle. One that stays is removed as a leftover later.
+            if let Some(file) = &self.file {
+                let _ = replace::discard(file);
+            }
+        }
+    }
+
+    impl Beside {
+        /// Renames it over the target, named in the held folder.
+        pub(super) fn take_the_name_of(
+            &self,
+            target: &Opened,
+            way: Way,
+            shown: &Path,
+        ) -> Result<(), RenameError> {
+            if hooks::fails("rename", shown) {
+                return Err(RenameError::Failed(made_to_fail()));
+            }
+            let unsupported = match way {
+                Way::Posix => "rename_posix",
+                Way::Plain => "rename_plain",
+            };
+            if hooks::fails(unsupported, shown) {
+                return Err(RenameError::Unsupported(made_to_fail()));
+            }
+            let folder = target.parent.try_clone().map_err(RenameError::Failed)?;
+            let file = self.file.as_ref();
+            let file = file.ok_or_else(|| RenameError::Failed(io::ErrorKind::NotFound.into()))?;
+            replace::rename_over(file, &folder.into_std_file(), stored_name(target), way)
+        }
+
+        /// The file, which has the target's name now.
+        pub(super) fn into_file(mut self) -> Result<std::fs::File, FilesError> {
+            let file = self.file.take().ok_or(FilesError::Missing)?;
+            // The rename lasts through a crash once the volume's log is written, which this does.
+            // The save itself is done, so a failure is only noted.
+            if let Err(error) = file.sync_all() {
+                tracing::debug!(%error, "a saved file's rename could not be flushed");
+            }
+            Ok(file)
+        }
+    }
+
+    pub(super) fn stage(
+        target: &Opened,
+        old: &std::fs::File,
+        name: String,
+        bytes: &[u8],
+        shown: &Path,
+    ) -> Result<Staged, FilesError> {
+        // A share may be anything behind the name its server gives, and does not take a rename
+        // relative to a held folder.
+        if target.final_path.to_string_lossy().starts_with(r"\\") {
+            return Ok(Staged::InPlace("it is on a network share".to_owned()));
+        }
+        let file_system = replace::file_system(old).map_err(FilesError::Io)?;
+        if let Some(why) = no_one_step(&file_system) {
+            return Ok(Staged::InPlace(why));
+        }
+        let folder = target.parent.try_clone().map_err(FilesError::Io)?;
+        let file = match replace::create_beside(&folder.into_std_file(), &name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(Staged::InPlace(
+                    "no file can be made in its folder".to_owned(),
+                ));
+            }
+            Err(error) => return Err(FilesError::Open(error.to_string())),
+        };
+        let mut beside = Beside { file: Some(file) };
+        let file = beside.file.as_mut().ok_or(FilesError::Missing)?;
+        // Before the bytes: nobody reads them whom the old file's access list keeps out.
+        let kept = if hooks::fails("metadata_copy", shown) {
+            Err(made_to_fail())
+        } else {
+            replace::keep_metadata(old, file)
+        };
+        if let Some(why) = not_kept(kept)? {
+            return Ok(Staged::InPlace(why));
+        }
+        fill(file, bytes, shown)?;
+        flush(file, shown)?;
+        Ok(Staged::Beside(beside))
+    }
+}
+
+/// The whole replacement: a temporary file in the target's folder that becomes the target.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod beside {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 
@@ -576,6 +893,9 @@ mod beside {
     use rustix::io::Errno;
 
     use super::*;
+
+    /// An attribute macOS itself puts on the files a program makes, and that cannot be set.
+    const SET_BY_THE_SYSTEM: &[u8] = b"com.apple.provenance";
 
     /// The temporary file; removed when dropped unless it took the target's name.
     #[derive(Debug)]
@@ -598,29 +918,38 @@ mod beside {
         pub(super) fn take_the_name_of(
             mut self,
             target: &Opened,
+            shown: &Path,
         ) -> Result<std::fs::File, FilesError> {
-            self.folder
-                .rename(&self.name, &target.parent, &target.name)
-                .map_err(|error| {
-                    FilesError::Open(format!("the file could not be replaced: {error}"))
-                })?;
+            let renamed = if hooks::fails("rename", shown) {
+                Err(made_to_fail())
+            } else {
+                self.folder
+                    .rename(&self.name, &target.parent, stored_name(target))
+            };
+            renamed.map_err(|error| {
+                FilesError::Open(format!("the file could not be replaced: {error}"))
+            })?;
             self.file.take().ok_or(FilesError::Missing)
         }
     }
 
-    pub(super) fn stage(target: &Opened, bytes: &[u8], shown: &Path) -> Result<Staged, FilesError> {
+    pub(super) fn stage(
+        target: &Opened,
+        old: &std::fs::File,
+        name: String,
+        bytes: &[u8],
+        shown: &Path,
+    ) -> Result<Staged, FilesError> {
         use cap_std::fs::OpenOptionsExt;
-        let old = target.file.as_ref().ok_or(FilesError::Missing)?;
-        let old = old.try_clone().map_err(FilesError::Io)?.into_std();
-        let mut random = [0u8; 8];
-        getrandom::fill(&mut random)
-            .map_err(|error| FilesError::Open(format!("no random name: {error}")))?;
-        let name = leftover_name(&target.name, u64::from_ne_bytes(random));
+        #[cfg(target_os = "macos")]
+        if let Some(why) = no_one_step(&file_system(old).map_err(FilesError::Io)?) {
+            return Ok(Staged::InPlace(why));
+        }
         let mut options = OpenOptions::new();
         // Nobody else reads it until it has the permissions of the file it stands for.
         options.write(true).create_new(true).mode(0o600);
         let folder = target.parent.try_clone().map_err(FilesError::Io)?;
-        let mut file = match folder.open_with(&name, &options) {
+        let file = match folder.open_with(&name, &options) {
             Ok(file) => file.into_std(),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 return Ok(Staged::InPlace(
@@ -629,44 +958,58 @@ mod beside {
             }
             Err(error) => return Err(FilesError::Open(error.to_string())),
         };
-        let written = file.write_all(bytes);
-        let kept = if hooks::fails("metadata_copy", shown) {
-            Err("its attributes could not be copied (a test)".to_owned())
-        } else {
-            keep_metadata(&old, &file)
-        };
-        let flushed = file.sync_all();
-        let beside = Beside {
+        let mut beside = Beside {
             folder,
             name,
             file: Some(file),
         };
-        written.and(flushed).map_err(FilesError::Io)?;
-        Ok(match kept {
-            Ok(()) => Staged::Beside(beside),
-            Err(why) => Staged::InPlace(why),
-        })
+        let file = beside.file.as_mut().ok_or(FilesError::Missing)?;
+        fill(file, bytes, shown)?;
+        let kept = if hooks::fails("metadata_copy", shown) {
+            Err(made_to_fail())
+        } else {
+            keep_metadata(old, file)
+        };
+        if let Some(why) = not_kept(kept)? {
+            return Ok(Staged::InPlace(why));
+        }
+        flush(file, shown)?;
+        Ok(Staged::Beside(beside))
     }
 
-    /// Gives `new` the group, extended attributes and mode of `old`, or says what it cannot have.
-    fn keep_metadata(old: &std::fs::File, new: &std::fs::File) -> Result<(), String> {
-        let read = |file: &std::fs::File| {
-            file.metadata()
-                .map_err(|error| format!("its owner could not be read ({error})"))
-        };
+    /// An error that says what could not be kept.
+    fn said(what: &str, error: impl Into<io::Error>) -> io::Error {
+        let error = error.into();
+        io::Error::new(error.kind(), format!("{what} could not be kept ({error})"))
+    }
+
+    /// Gives `new` the group, extended attributes and mode of `old`, and on macOS its access list,
+    /// flags and creation time, or says what it cannot have.
+    fn keep_metadata(old: &std::fs::File, new: &std::fs::File) -> io::Result<()> {
+        let read = |file: &std::fs::File| file.metadata().map_err(|error| said("its owner", error));
         let (had, has) = (read(old)?, read(new)?);
         if had.uid() != has.uid() {
-            return Err("it belongs to another user".to_owned());
+            return Err(io::Error::other("it belongs to another user"));
         }
         if had.gid() != has.gid() {
-            fchown(new, None, Some(had.gid()))
-                .map_err(|error| format!("its group could not be kept ({error})"))?;
+            fchown(new, None, Some(had.gid())).map_err(|error| said("its group", error))?;
         }
-        copy_attributes(old, new)
-            .map_err(|error| format!("its extended attributes could not be kept ({error})"))?;
-        // Last: a change of group clears set-id bits, and an access list sets the mode.
+        copy_attributes(old, new).map_err(|error| said("its extended attributes", error))?;
+        #[cfg(target_os = "macos")]
+        imperium_ipc::copy_access_list(old, new).map_err(|error| said("its access list", error))?;
+        // After those: a change of group clears set-id bits, and an access list sets the mode.
         new.set_permissions(std::fs::Permissions::from_mode(had.mode() & 0o7777))
-            .map_err(|error| format!("its permissions could not be kept ({error})"))
+            .map_err(|error| said("its permissions", error))?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::FileTimesExt;
+            had.created()
+                .and_then(|made| new.set_times(std::fs::FileTimes::new().set_created(made)))
+                .map_err(|error| said("its creation time", error))?;
+            // Last: a flag may forbid the other changes.
+            imperium_ipc::copy_flags(old, new).map_err(|error| said("its flags", error))?;
+        }
+        Ok(())
     }
 
     /// Leaves `new` with exactly the extended attributes of `old`: an access list `new` got from
@@ -678,6 +1021,10 @@ mod beside {
             // The same value is not written again: a label may be right and not ours to set.
             if attribute(new, name).as_ref() != Ok(&value) {
                 fsetxattr(new, name.as_slice(), &value, XattrFlags::empty())?;
+                // macOS lets some of its own be set and keeps what it had.
+                if cfg!(target_os = "macos") && attribute(new, name)? != value {
+                    return Err(Errno::PERM);
+                }
             }
         }
         for name in attribute_names(new)? {
@@ -700,7 +1047,7 @@ mod beside {
         };
         Ok(list[..length]
             .split(|byte| *byte == 0)
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && *name != SET_BY_THE_SYSTEM)
             .map(<[u8]>::to_vec)
             .collect())
     }
@@ -714,7 +1061,10 @@ mod beside {
 }
 
 /// The name of a save's temporary file: `.<name>.imperium-<16 hex digits>.tmp`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 fn leftover_name(target: &str, random: u64) -> String {
     // A long name is cut, so the whole stays within the 255 bytes a file system allows.
     let cut = target.floor_char_boundary(200);
@@ -768,6 +1118,22 @@ fn is_leftover(folder: &Dir, name: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn only_file_systems_that_replace_in_one_step_are_trusted_to() {
+        let (whole, in_place) = if cfg!(windows) {
+            (["NTFS", "ReFS"], ["exFAT", "FAT32", "CDFS"])
+        } else {
+            (["apfs", "hfs"], ["exfat", "msdos", "smbfs"])
+        };
+        for name in whole {
+            assert_eq!(no_one_step(name), None);
+        }
+        for name in in_place {
+            assert!(no_one_step(name).unwrap().contains(name));
+        }
+    }
 
     #[test]
     fn a_text_is_encoded_as_asked_with_its_mark() {

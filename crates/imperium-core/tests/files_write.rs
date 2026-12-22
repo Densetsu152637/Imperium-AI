@@ -880,16 +880,207 @@ async fn a_save_stopped_before_the_rename_leaves_the_old_file_whole() {
     hook.arrived().await;
     assert_eq!(f.bytes("stopped.txt"), b"old\n");
     let beside = leftovers(&f.project);
-    assert_eq!(beside.len(), usize::from(cfg!(target_os = "linux")));
+    assert_eq!(beside.len(), 1);
     for name in &beside {
         assert_eq!(f.bytes(name), b"new\n");
     }
     hook.release();
     let saved = save.await.unwrap().unwrap();
-    // Whole on Linux; in place, and saying so, elsewhere.
-    assert_eq!(saved.note.is_none(), cfg!(target_os = "linux"));
+    assert!(saved.note.is_none(), "{:?}", saved.note);
     assert_eq!(f.bytes("stopped.txt"), b"new\n");
     assert!(leftovers(&f.project).is_empty());
+}
+
+/// Whatever step of a whole replacement fails, the full disk half way through the new bytes
+/// included, the old file is as it was, nothing is left beside it and the next save works.
+#[tokio::test]
+async fn a_replacement_that_fails_at_any_step_leaves_the_old_file_whole() {
+    for step in ["stage_write", "stage_flush", "rename"] {
+        let f = fixture();
+        let name = format!("fails-at-{step}.txt");
+        f.put(&name, "the old text\n");
+        let base = f.base(&name).await;
+        let fails = hooks::install(step, &name);
+        let saved = f
+            .save(f.params(&name, Some(base.clone()), "the new text\n"))
+            .await;
+        assert!(
+            matches!(saved, Err(FilesError::Io(_) | FilesError::Open(_))),
+            "{step}: {saved:?}"
+        );
+        assert_eq!(f.bytes(&name), b"the old text\n", "{step}");
+        assert!(leftovers(&f.project).is_empty(), "{step}");
+        assert_eq!(f.base(&name).await.file_id, base.file_id, "{step}");
+        drop(fails);
+        let saved = f
+            .save(f.params(&name, Some(base), "the new text\n"))
+            .await
+            .unwrap();
+        assert!(saved.note.is_none(), "{step}: {:?}", saved.note);
+        assert_eq!(f.bytes(&name), b"the new text\n", "{step}");
+    }
+}
+
+/// The name on the disk keeps its case, however the request spells it.
+#[tokio::test]
+async fn a_replaced_file_keeps_the_case_of_its_name() {
+    let f = fixture();
+    f.put("Stored-Case.txt", "one\n");
+    if !f.project.join("stored-case.TXT").exists() {
+        return;
+    }
+    let base = f.base("stored-case.TXT").await;
+    f.save(f.params("stored-case.TXT", Some(base), "two\n"))
+        .await
+        .unwrap();
+    let names: Vec<_> = fs::read_dir(&f.project)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["Stored-Case.txt"]);
+}
+
+/// Where the first way to rename is not known the second one replaces the file whole; where
+/// neither is, the save goes in place and says so.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_windows_renames_are_tried_in_order() {
+    let f = fixture();
+    f.put("rename-order.txt", "one\n");
+    let base = f.base("rename-order.txt").await;
+    let _no_posix = hooks::install("rename_posix", "rename-order.txt");
+    let second = f
+        .save(f.params("rename-order.txt", Some(base.clone()), "two\n"))
+        .await
+        .unwrap();
+    assert!(second.note.is_none(), "{:?}", second.note);
+    assert_ne!(second.file_id, base.file_id);
+    assert_eq!(f.bytes("rename-order.txt"), b"two\n");
+
+    let _no_plain = hooks::install("rename_plain", "rename-order.txt");
+    let base = f.base("rename-order.txt").await;
+    let third = f
+        .save(f.params("rename-order.txt", Some(base.clone()), "3\n"))
+        .await
+        .unwrap();
+    assert!(third.note.unwrap().contains("in place"));
+    assert_eq!(third.file_id, base.file_id);
+    assert_eq!(f.bytes("rename-order.txt"), b"3\n");
+    assert!(leftovers(&f.project).is_empty());
+}
+
+/// While the rename waits for a program that holds the file, that program changes it: what it
+/// wrote stays.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_changed_while_its_rename_waits_is_a_conflict() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = fixture();
+    f.put("rename-waits.txt", "one\n");
+    let base = f.base("rename-waits.txt").await;
+    // FILE_SHARE_READ and FILE_SHARE_WRITE: it can be read and written, and not replaced.
+    let mut held = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(3)
+        .open(f.project.join("rename-waits.txt"))
+        .unwrap();
+    let hook = hooks::install("before_rename", "rename-waits.txt");
+    let save = f.save_later(f.params("rename-waits.txt", Some(base), "mine\n"));
+    hook.arrived().await;
+    hook.release();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!save.is_finished(), "the rename waits for the file");
+    held.write_all(b"theirs\n").unwrap();
+    drop(held);
+    assert_eq!(
+        conflict(save.await.unwrap()).hash,
+        Some(sha256(b"theirs\n"))
+    );
+    assert_eq!(f.bytes("rename-waits.txt"), b"theirs\n");
+    assert!(leftovers(&f.project).is_empty());
+}
+
+/// Saves a file in `folder`, on a file system that is only written in place, and checks that the
+/// result says so. False when the daemon cannot show the folder at all.
+#[cfg(windows)]
+async fn saves_in_place_in(folder: &Path) -> bool {
+    let f = fixture();
+    let path = folder.join("other-volume.txt");
+    fs::write(&path, "a longer old text\n").unwrap();
+    let Ok((session, _)) = f.daemon.create_session(&folder.display().to_string(), None) else {
+        return false;
+    };
+    let read = FilesReadParams {
+        session_id: session.id().to_string(),
+        root: 0,
+        path: "other-volume.txt".to_owned(),
+        offset: None,
+        length: None,
+    };
+    let Ok(read) = f.daemon.files_read(read).await else {
+        return false;
+    };
+    let mut params = f.params("other-volume.txt", Some(base_of(&read)), "new\n");
+    params.session_id = session.id().to_string();
+    let saved = f.save(params).await.unwrap();
+    assert!(saved.note.unwrap().contains("in place"));
+    assert_eq!(fs::read(&path).unwrap(), b"new\n");
+    assert!(leftovers(folder).is_empty());
+    true
+}
+
+/// A network share, here this machine's own administrative one, is written in place. Skipped
+/// where the user may not open it.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_on_a_network_share_is_written_in_place() {
+    let (_keep, folder) = folder();
+    let shown = folder.display().to_string();
+    let local = shown.trim_start_matches(r"\\?\");
+    let share = PathBuf::from(format!(r"\\localhost\{}", local.replacen(':', "$", 1)));
+    if fs::metadata(&share).is_err() || !saves_in_place_in(&share).await {
+        eprintln!("skipped: the administrative share could not be used here");
+    }
+}
+
+/// An exFAT volume is written in place. The volume is a virtual disk this test makes, so it runs
+/// only on a hosted runner.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_on_an_exfat_volume_is_written_in_place() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        eprintln!("skipped: not on a hosted runner");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("exfat.vhd").display().to_string();
+    let Some(letter) = ('P'..='Z').find(|letter| !Path::new(&format!(r"{letter}:\")).exists())
+    else {
+        eprintln!("skipped: no free drive letter");
+        return;
+    };
+    let script = dir.path().join("script.txt");
+    let diskpart = |lines: &str| {
+        fs::write(&script, lines).unwrap();
+        run("diskpart", &["/s", &script.display().to_string()])
+    };
+    let made = diskpart(&format!(
+        "create vdisk file=\"{disk}\" maximum=64 type=expandable\nattach vdisk\n\
+         create partition primary\nformat fs=exfat quick\nassign letter={letter}\n"
+    ));
+    let volume = PathBuf::from(format!(r"{letter}:\"));
+    let used = made && volume.exists() && {
+        let folder = volume.join("project");
+        fs::create_dir(&folder).unwrap();
+        // In a task of its own, so that the disk is detached when a check in it fails.
+        let saved = tokio::spawn(async move { saves_in_place_in(&folder).await }).await;
+        diskpart(&format!("select vdisk file=\"{disk}\"\ndetach vdisk\n"));
+        saved.unwrap()
+    };
+    if !used {
+        eprintln!("skipped: no exFAT volume could be used here");
+    }
 }
 
 #[tokio::test]
@@ -938,7 +1129,7 @@ async fn an_in_place_save_never_follows_a_swapped_name() {
     let victim = f.outside.join("victim.txt");
     fs::write(&victim, "untouched, and longer than the new text\n").unwrap();
     f.put("in-place.txt", "a much longer old text than the new one\n");
-    // On Linux only a file that cannot be replaced whole is written in place.
+    // Only a file that cannot be replaced whole is written in place.
     let _in_place = hooks::install("metadata_copy", "in-place.txt");
     let base = f.base("in-place.txt").await;
     let hook = hooks::install("before_in_place", "in-place.txt");
@@ -1120,36 +1311,55 @@ async fn another_users_file_is_written_in_place() {
     assert_eq!(f.bytes("theirs.txt"), b"two\n");
 }
 
-/// The quarantine attribute and an access list entry survive a save.
+/// The mode, a supplementary group, the quarantine and another attribute, an access list entry, the
+/// hidden flag and the creation time are all on the new file, and it is a new file.
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn a_saved_file_keeps_its_quarantine_and_access_list() {
+async fn a_replaced_file_keeps_its_mode_group_attributes_access_list_and_flags() {
+    use std::os::macos::fs::MetadataExt as _;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
     let f = fixture();
     f.put("kept.txt", "one\n");
-    let path = f.project.join("kept.txt").display().to_string();
+    let file = f.project.join("kept.txt");
+    let path = file.display().to_string();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    // Another group of the runner's user, when it has one.
+    let first = fs::metadata(&file).unwrap().gid();
+    let other = printed("id", &["-G"])
+        .split_whitespace()
+        .filter_map(|group| group.parse::<u32>().ok())
+        .find(|group| *group != first && chown(&file, None, Some(*group)).is_ok());
     let mark = "0081;00000000;Test;";
     assert!(run("xattr", &["-w", "com.apple.quarantine", mark, &path]));
+    assert!(run("xattr", &["-w", "user.test", "value", &path]));
     assert!(run("chmod", &["+a", "everyone allow read", &path]));
-    let listed = printed("ls", &["-le", &path]);
-    assert!(listed.contains("everyone allow read"), "{listed}");
-    let quarantine = printed("xattr", &["-p", "com.apple.quarantine", &path]);
+    assert!(run("chflags", &["hidden", &path]));
+    assert!(printed("ls", &["-le", &path]).contains("everyone allow read"));
+    let attribute = |name: &str| printed("xattr", &["-p", name, &path]);
+    let quarantine = attribute("com.apple.quarantine");
     assert!(!quarantine.trim().is_empty());
+    let before = fs::metadata(&file).unwrap();
+
     let base = f.base("kept.txt").await;
     let saved = f
-        .save(f.params("kept.txt", Some(base), "two\n"))
+        .save(f.params("kept.txt", Some(base.clone()), "two\n"))
         .await
         .unwrap();
-    assert!(saved.note.is_some());
+    assert!(saved.note.is_none(), "{:?}", saved.note);
+    assert_ne!(saved.file_id, base.file_id);
     assert_eq!(f.bytes("kept.txt"), b"two\n");
+    let now = fs::metadata(&file).unwrap();
+    assert_eq!(now.mode(), before.mode());
+    assert_eq!(now.gid(), other.unwrap_or(first));
+    assert_eq!(now.st_flags(), before.st_flags());
+    assert_eq!(now.created().unwrap(), before.created().unwrap());
     assert!(printed("ls", &["-le", &path]).contains("everyone allow read"));
-    assert_eq!(
-        printed("xattr", &["-p", "com.apple.quarantine", &path]),
-        quarantine
-    );
+    assert_eq!(attribute("com.apple.quarantine"), quarantine);
+    assert_eq!(attribute("user.test").trim(), "value");
 }
 
-/// An access list entry and the `Zone.Identifier` stream survive a save, and a compressed and a
-/// sparse file stay what they are.
+/// An access list entry and the `Zone.Identifier` stream are on the new file; a compressed and a
+/// sparse file are written in place and stay what they are.
 #[cfg(windows)]
 #[tokio::test]
 async fn a_saved_file_keeps_its_access_list_streams_and_attributes() {
@@ -1166,10 +1376,11 @@ async fn a_saved_file_keeps_its_access_list_streams_and_attributes() {
     let access = printed("icacls", &[&path]);
     let base = f.base("kept.txt").await;
     let saved = f
-        .save(f.params("kept.txt", Some(base), "two\n"))
+        .save(f.params("kept.txt", Some(base.clone()), "two\n"))
         .await
         .unwrap();
-    assert!(saved.note.is_some());
+    assert!(saved.note.is_none(), "{:?}", saved.note);
+    assert_ne!(saved.file_id, base.file_id);
     assert_eq!(f.bytes("kept.txt"), b"two\n");
     assert_eq!(printed("icacls", &[&path]), access);
     assert_eq!(fs::read_to_string(&stream).unwrap(), zone);
@@ -1222,7 +1433,7 @@ async fn a_file_held_by_another_program_is_busy() {
     assert!(matches!(saved, Err(FilesError::Busy)), "{saved:?}");
     assert_eq!(f.bytes("held-open.txt"), b"one\n");
     // Let go during the wait, the save goes through; so does one that is only not shared for
-    // deleting, since it is written in place.
+    // deleting, which cannot be replaced and is written in place.
     let save = f.save_later(f.params("held-open.txt", Some(base), "two\n"));
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(held);

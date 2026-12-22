@@ -402,13 +402,22 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
   `mixed` or `none`; a lone CR is `mixed`, and `eol_majority` says which ending most lines have) and
   `writable`, with `write_refusal` and `needs` (`secret` for the safety floor's secret files such as
   `.env`, `harness` for `.imperium/`, `.claude/`, `.mcp.json` and `.claude-plugin/`) saying what a
-  save of it (`files.write`, a later stage) would refuse or ask. A paged read (any `offset` or
+  save of it (`files.write`) would refuse or ask. A paged read (any `offset` or
   `length`) carries `file_id`, `size` and `modified_ms` on every page, so a viewer can tell a file
   changed between pages, and is never writable. A file is refused for a save, but still shown, when it
   is in a `.git` folder or a repository's git folder, in the daemon's own folders (`<data>` and
   `<config>` by identity, so a bind mount of them under a root is refused too; the folders of sessions
   under `workspaces.root` and the worktree folders are not), has more than one hard link, is over 4 MiB,
   is not a regular file, or does not decode losslessly (invalid UTF-8, UTF-16 without a mark).
+  A save writes a new file beside the old one, flushes it and renames it over the old one through the
+  held folder, after comparing and judging the target once more, so a crash or a full disk leaves the
+  old text or the new one. The new file gets the old one's group, permissions, access list,
+  attributes and, on Windows, named streams. **The fallback is a write in place**, and the result's
+  `note` says so and why: the file belongs to another user, is compressed, sparse or encrypted, or
+  has something that cannot be copied; it is on FAT, exFAT or a network share (Windows), or on FAT,
+  exFAT or SMB (macOS); or, on Windows, neither rename (with POSIX semantics, then the older one) is
+  supported or a program goes on holding the file. A crash during a write in place can leave the file
+  part old and part new.
   The open is judged on what it opened: the parent folder first, then the target relative to it without
   following its last component (a link inside the roots is read and the open starts again from its
   target), then a device check against the parent; the final path and the identity chain of the
@@ -447,7 +456,7 @@ Core method groups: `session.*`, `agent.*`, `task.*`, `model.*`, `runtime.*`, `t
 | --------------------- | ---------------------------------------------------------------------- |
 | `imperium-api`        | Shared types and traits: chat messages, tool specs, usage and pricing, the local-model and tool-provider interfaces, Markdown front matter (implemented) |
 | `imperium-client`     | The client of the daemon protocol, used by the CLI and the tests (implemented) |
-| `imperium-ipc`        | Same-user local sockets: Unix domain socket, Windows named pipe (`unsafe` for the pipe's ACL and the pipe client's process handle) |
+| `imperium-ipc`        | Same-user local sockets: Unix domain socket, Windows named pipe (`unsafe` for the pipe's ACL and the pipe client's process handle); the replacement of a saved file by handle (Windows) and the copy of its access list (macOS) |
 | `imperium-limits`     | Cap units for the processes Imperium starts: a Job Object per unit nested under session and total jobs (Windows), a cgroup v2 child of a delegated subtree or rlimits and a tree poll (Linux), a tree poll (macOS); the Linux launcher, and the code-mode worker's cgroup and watchdog; `unsafe` only in its Windows and macOS modules and the Linux inotify registration. Commands (foreground and background `run_command`, scheduled commands, environment runtimes) run in its units; the other spawn sites follow |
 | `imperium-sandbox`    | The core of the throwaway sandbox for headless runs, with no OS backend yet and no caller: a run folder (workspace copy, empty home and temporary folder, lock and stale-run sweep), the link-safe workspace copy and its manifest, result extraction (changes, refusals, apply with conflict detection, unified diff), the workspace and read-grant checks, the clean environment, the disk cap's size poll, and the `Backend` trait; no `unsafe` |
 | `imperium-phone-link` | The phone's link to a computer: the `Transport` trait, TLS 1.3 transports (`PinnedTls` trusts one SPKI SHA-256 and verifies the handshake signature; `SystemTls` uses the platform verifier for `*.ts.net`), device credentials, `system.handshake` with protocol-skew handling, reconnection with capped jittered backoff (network failures, timeouts and HTTP 408 or 429 are retried; any handshake-signature failure, other HTTP 4xx answers and refused tokens are not), pairing (the `imperium-pair:v1` URI, and `PinnedTls::pair`: `POST /pair` over the pinned connection for the device token), and an in-memory fake transport; no daemon or Tauri dependency outside its tests. On Android the app must initialise `rustls-platform-verifier` through JNI (and ship its Kotlin component) before the first `SystemTls` connect, or the verifier panics (implemented) |
