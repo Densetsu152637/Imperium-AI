@@ -81,6 +81,7 @@ read again, so such a save never brings an old value back.
 | `models.use` `{model}` | `imperium models use <id>` | Sets `models.default` from a local model id (`llamacpp:<id>`), a model-table id (its spec), or a spec |
 | `models.test` `{model, prompt?}` | `imperium models test <id>` | Loads the model if needed (as any session would, through the supervisor) and sends one short prompt; returns the reply, completion tokens, seconds, tokens per second (llama.cpp's own measurement when it reports one), and the load wait, or why it failed. Works for hosted models too |
 | `models.bench` `{model?, cold?}`, `models.bench_results` `{model?}`, `models.bench_cancel` `{run_id}` | `imperium models bench [<id>] [--results] [--warm]` | The [local model benchmark](#local-model-benchmark-implemented): starts a run (one run at a time), lists saved results and this session's runs, stops a run |
+| `models.tune`, `models.tune_status`, `models.tune_cancel` | `imperium models tune <model> [--minutes N]` | [Tunes a local model](#tuning-a-local-model-implemented) on this computer: starts the search, reports it and the kept profiles, stops it. Starting and stopping are the user's own calls |
 | `models.add_endpoint` `{id, base_url, api_key?, model?, make_default}` | — | Writes `[endpoints.<id>]` with the key as a keychain reference (`<id>-api-key`), optionally making `<id>:<model>` the default |
 | `runtime.status` | `imperium runtime status` | See [runtime readiness](#runtime-readiness); also `update_check` (the last daily check, [updates](#llamacpp-updates)) and `offers` (the downloads on offer, none started) |
 | `runtime.set_server` `{path}` | `imperium runtime use [<path>]` | Sets (or with null clears) `runtime.llamacpp.custom_path`; models loaded from then on use it. Answered only to a process of the user's own on the local socket ([who may call it](#llamacpp-updates)) |
@@ -2504,6 +2505,14 @@ is a separate, later item; the benchmark is how its gain will be judged.
   runtime now in use `(this machine)`. A paired phone's connection may
   not call the benchmark methods and is not sent `models.bench_progress` (it names models and
   carries error text).
+
+### Tuning a local model (implemented)
+
+`imperium models tune <model>` (or Tune in the Local models dialog) searches the server settings you
+have not set yourself and keeps the fastest that fits in memory. It loads the model many times, takes
+at most 30 minutes unless `--minutes` says otherwise, and can be cancelled. The profile is used until
+the model file, the runtime build or the hardware changes. `models.local.tuned_profiles = false`
+([10](10-configuration.md)) loads every model as your own settings say and keeps the profiles.
 
 ## Cost accounting
 

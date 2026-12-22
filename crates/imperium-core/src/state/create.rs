@@ -245,7 +245,9 @@ impl DaemonState {
             let name = &own.or(web.api_key.as_ref())?.secret;
             self.secrets.load(name).ok().flatten()
         };
+        let local = self.local_search();
         let config = SearchConfig {
+            local: Some(&local),
             searxng_url: &web.searxng_url,
             api_key: &key,
         };
@@ -1241,6 +1243,20 @@ impl DaemonState {
                 harness
             }
         };
+        // The harnesses subagents may run share the run's (or the session's) limits and caps.
+        let subagent_base = match &eval {
+            Some(eval) => eval.subagent_base(settings).map_err(CreateError::Harness)?,
+            None => crate::harnesses::HarnessBase::interactive(settings),
+        };
+        let run_subagents = match &eval {
+            Some(eval) => self.run_subagents(
+                eval,
+                settings,
+                Path::new(project_dir),
+                options.environment_id.as_deref(),
+            )?,
+            None => None,
+        };
         // The selected profile's tools and instructions apply to the root the way an agent file's
         // do to a subagent (narrowing only); an evaluation's own `--agent` file comes first.
         // A resumed session takes them from its record, not from the profile as it is now.
@@ -1426,10 +1442,9 @@ impl DaemonState {
                     enabled: settings.ratio.enabled,
                     offered: settings.harness.offered.clone(),
                     settings: self.settings().harness.settings.clone(),
-                    base: eval.as_ref().map_or_else(
-                        || crate::harnesses::HarnessBase::interactive(settings),
-                        |eval| eval.subagent_base(settings),
-                    ),
+                    base: subagent_base,
+                    run: run_subagents,
+                    trust: eval.as_ref().map(|eval| eval.trust(settings)),
                 })
                     as Arc<dyn imperium_engine::ratio::SubagentHarnesses>),
                 // An evaluation session is given no runner (code mode there waits for the
@@ -1992,6 +2007,16 @@ impl DaemonState {
         let crate::harnesses::Choice::Ratio(selection) = choice else {
             return Ok((None, agent));
         };
+        let trust_sites = eval
+            .trust(settings)
+            .check(
+                &selection.resolved,
+                self.paths.config_dir(),
+                &self.harness_sources(Some(project), settings, environment_id),
+            )
+            .map_err(|error| {
+                CreateError::Harness(format!("--harness {spec} was refused: {error}"))
+            })?;
         // Without the secret store the run's tape names labelled values under a key of its
         // own (as a key the store cannot keep would): the tape then replays only in this run.
         let tape_key = match crate::ratio_state::user_tape_key(self.secrets().as_ref()) {
@@ -2003,12 +2028,77 @@ impl DaemonState {
         };
         eval.harness_for(
             selection.resolved,
+            trust_sites,
             settings,
             selection.settings,
             tape_key.as_ref(),
         )
         .map(|harness| (Some(Arc::new(harness)), agent))
         .map_err(CreateError::Harness)
+    }
+
+    /// The harness a run chose for its subagents (`--subagent-harness`: a profile, a package, a
+    /// file or `native`), selected and checked as the root's is. A profile that also sets a
+    /// model, tools or instructions is refused: only its package and settings would apply, and a
+    /// narrowing is never dropped silently.
+    fn run_subagents(
+        &self,
+        eval: &crate::eval::Prepared,
+        settings: &imperium_config::Settings,
+        project: &Path,
+        environment_id: Option<&str>,
+    ) -> Result<Option<crate::eval::RunSubagents>, CreateError> {
+        use crate::harnesses::Choice;
+        let Some(spec) = &eval.subagent_harness else {
+            return Ok(None);
+        };
+        let refused = |error: String| {
+            CreateError::Harness(format!("--subagent-harness {spec} was refused: {error}"))
+        };
+        let force = eval.force_subagent_harness;
+        let choice = self
+            .select_harness(spec, settings, Some(project), environment_id)
+            .map_err(refused)?;
+        if let Some(agent) = choice.agent()
+            && let Some(what) = crate::harnesses::start_only(agent)
+        {
+            return Err(refused(format!(
+                "the profile {} sets {what}, which this does not apply; name its package instead",
+                agent.name
+            )));
+        }
+        let (harness, info) = match choice {
+            Choice::Native { .. } => (None, imperium_protocol::methods::HarnessInfo::native()),
+            Choice::Ratio(selection) => {
+                let resolved = &selection.resolved;
+                if !resolved.program.has_task() && resolved.program.turn_entry().is_none() {
+                    return Err(refused(format!(
+                        "{} has neither a `@task` nor a `@turn` entry",
+                        resolved.program.name
+                    )));
+                }
+                eval.trust(settings)
+                    .check(
+                        resolved,
+                        self.paths.config_dir(),
+                        &self.harness_sources(Some(project), settings, environment_id),
+                    )
+                    .map_err(refused)?;
+                let info = super::harness::info(&selection);
+                let harness = crate::eval::RunHarness {
+                    program: selection.resolved.program,
+                    source: selection.resolved.source,
+                    settings: selection.settings,
+                };
+                (Some(Box::new(harness)), info)
+            }
+        };
+        eval.run
+            .set_subagent_harness(imperium_protocol::methods::EvalSubagentHarness {
+                harness: info,
+                forced: force,
+            });
+        Ok(Some(crate::eval::RunSubagents { harness, force }))
     }
 }
 

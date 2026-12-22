@@ -117,4 +117,8 @@ pub use settings::{
     GITHUB_TOKEN_SECRET, GithubTokenSource, REMOTE_TOKEN_SECRET, RemoteSettings, RemoteTlsInfo,
     RemoteTlsSettings, SecretsSettings, SecretsStore,
 };
+pub use settings::{
+    LocalSearchSettings, check_local_search_engines, default_local_search_engines,
+    local_search_engines,
+};
 pub use settings::{SuggestionCandidate, check_llama_server, default_suggestions, is_local_spec};

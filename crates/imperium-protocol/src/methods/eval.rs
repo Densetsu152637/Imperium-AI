@@ -170,6 +170,15 @@ pub struct EvalOptions {
     /// Added in 0.117; the CLI refuses older daemons when the path is supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_pack_dir: Option<String>,
+    /// The harness every subagent of the run starts with (`imperium run --subagent-harness`): a
+    /// profile, a package, a `.ratio` file or `native`. A harness that the call or an agent file
+    /// names still wins, unless `force_subagent_harness`. Added in [`EVAL_COMPLETE_PROTOCOL`],
+    /// with that field; the CLI refuses an older daemon when either is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_harness: Option<String>,
+    /// `subagent_harness` replaces the harness a call or an agent file names, too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_subagent_harness: bool,
 }
 
 /// `--ratio-tape`: what the harness's turn does with a tape.
@@ -181,7 +190,7 @@ pub struct EvalRatioTape {
     pub tape: Option<String>,
 }
 
-/// Record or replay.
+/// What `--ratio-tape-mode` says. `Lenient` and `Full` were added in [`EVAL_COMPLETE_PROTOCOL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalTapeMode {
@@ -189,6 +198,18 @@ pub enum EvalTapeMode {
     Record,
     /// Every effect is answered from the tape and checked against it: no model is called.
     Replay,
+    /// As `Replay`, but an effect whose request differs from the tape's is made live, and its key
+    /// is listed in the result ([`EvalTapeReport::diverged`]).
+    Lenient,
+    /// As `Record`, with a digest-only entry for every output-only effect, which a replay checks.
+    Full,
+}
+
+impl EvalTapeMode {
+    /// Whether the turn writes a tape, which the result then carries.
+    pub fn records(self) -> bool {
+        matches!(self, EvalTapeMode::Record | EvalTapeMode::Full)
+    }
 }
 
 /// `--model-alias <name>=<target>` (see [`EvalOptions::model_aliases`]).
@@ -229,6 +250,73 @@ pub struct EvalHarness {
     pub ir_version: Option<u32>,
     #[serde(default)]
     pub tape_version: Option<u32>,
+    /// What it recorded with `eval.score` and `eval.expect`. This field and the ones after it
+    /// were added in [`EVAL_COMPLETE_PROTOCOL`].
+    #[serde(default)]
+    pub scores: Vec<EvalScore>,
+    #[serde(default)]
+    pub expectations: Vec<EvalExpectation>,
+    /// Every trust site the package can reach, whatever `ratio.trust` said of them.
+    #[serde(default)]
+    pub trust_sites: Vec<EvalTrustSite>,
+    /// The package versions written during the run: none until harnesses can be authored.
+    #[serde(default)]
+    pub authored: Vec<String>,
+    /// What the turn did with its tape.
+    #[serde(default)]
+    pub tape_report: Option<EvalTapeReport>,
+}
+
+/// One `eval.score` a harness gave its own result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalScore {
+    pub name: String,
+    /// From 0 to 1.
+    pub value: f64,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// One `eval.expect` a harness made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalExpectation {
+    pub name: String,
+    pub passed: bool,
+}
+
+/// A place where a package turns untrusted text into trusted text, or removes a secrecy label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalTrustSite {
+    pub package: String,
+    pub file: String,
+    pub line: u32,
+    /// `trust`, `as_task` or `declassify`.
+    pub kind: String,
+    /// The reason the package gives, when it is fixed text.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// What a harness's turn did with its tape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalTapeReport {
+    pub mode: String,
+    /// The effects the tape holds, and how many of them answered this turn.
+    pub entries: u64,
+    pub replayed: u64,
+    /// The keys of the effects the tape did not answer.
+    pub diverged: Vec<String>,
+    /// The bodies the tape names by a digest only, because they are labelled secret.
+    pub redacted: u64,
+}
+
+/// The harness a run chose for its subagents (`--subagent-harness`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalSubagentHarness {
+    /// The package it is, or `native`.
+    pub harness: super::HarnessInfo,
+    /// It replaced the harnesses calls and agent files named, too.
+    pub forced: bool,
 }
 
 /// One `eval.metric` a harness recorded.
@@ -442,6 +530,19 @@ pub const EVAL_TAPE_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
 /// Whether a daemon speaking `protocol` records and replays an evaluation's Ratio tape.
 pub fn records_eval_tapes(protocol: crate::ProtocolVersion) -> bool {
     protocol.major == EVAL_TAPE_PROTOCOL.major && protocol.minor >= EVAL_TAPE_PROTOCOL.minor
+}
+
+/// The first protocol whose daemon reads `EvalOptions::subagent_harness` and the tape modes
+/// `lenient` and `full`, and takes `ratio.*` loop flags.
+pub const EVAL_COMPLETE_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 124,
+};
+
+/// Whether a daemon speaking `protocol` has the complete harness evaluation options
+/// ([`EVAL_COMPLETE_PROTOCOL`]).
+pub fn completes_eval_harnesses(protocol: crate::ProtocolVersion) -> bool {
+    protocol.major == EVAL_COMPLETE_PROTOCOL.major && protocol.minor >= EVAL_COMPLETE_PROTOCOL.minor
 }
 
 /// The first protocol whose daemon reads `EvalOptions::plugin_dirs`.
@@ -671,6 +772,10 @@ pub struct EvalResult {
     /// older than 0.79).
     #[serde(default)]
     pub harness: Option<EvalHarness>,
+    /// The harness the run chose for its subagents; `None` when it chose none (and from a daemon
+    /// older than [`EVAL_COMPLETE_PROTOCOL`]).
+    #[serde(default)]
+    pub subagent_harness: Option<EvalSubagentHarness>,
 }
 
 /// Reactive tool loading in one run. Every name is the one the
@@ -826,6 +931,32 @@ mod tests {
         assert!(!keeps_eval_commands_off_the_host(ProtocolVersion {
             major: EVAL_SANDBOX_PROTOCOL.major,
             minor: EVAL_SANDBOX_PROTOCOL.minor - 1,
+        }));
+    }
+
+    #[test]
+    fn older_requests_name_no_subagent_harness_and_send_none() {
+        let options: EvalOptions = serde_json::from_value(serde_json::json!({
+            "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
+            "ratio_tape": {"mode": "lenient", "tape": "t"},
+        }))
+        .unwrap();
+        assert_eq!(options.subagent_harness, None);
+        assert!(!options.force_subagent_harness);
+        let mode = options.ratio_tape.as_ref().map(|tape| tape.mode);
+        assert_eq!(mode, Some(EvalTapeMode::Lenient));
+        assert!(!EvalTapeMode::Lenient.records() && EvalTapeMode::Full.records());
+        let encoded = serde_json::to_value(options).unwrap();
+        assert!(encoded.get("subagent_harness").is_none());
+        assert!(encoded.get("force_subagent_harness").is_none());
+    }
+
+    #[test]
+    fn the_complete_harness_options_need_their_own_protocol() {
+        assert!(completes_eval_harnesses(EVAL_COMPLETE_PROTOCOL));
+        assert!(!completes_eval_harnesses(ProtocolVersion {
+            major: EVAL_COMPLETE_PROTOCOL.major,
+            minor: EVAL_COMPLETE_PROTOCOL.minor - 1,
         }));
     }
 

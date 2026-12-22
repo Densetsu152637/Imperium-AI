@@ -18,7 +18,8 @@ Steps
 | 8 | Test | "Test" (tooltip "Load it and send one short prompt") | "Testing..." then a pass/fail line with timing or the error |
 | 9 | Unload | "Unload" (tooltip "Stop its server and free the memory it holds") | "loaded" badge clears; memory (Resources panel) drops. Disabled while an agent is mid-turn on it |
 | 10 | Settings | "Settings for <name>" (tooltip "Context, slots, GPU layers...") | The model configuration dialog on that model (MOD-04) |
-| 11 | Remove | "Remove <name>" (tooltip "Delete the downloaded files") | Confirm group "Confirm removing <name>": question text, "Delete files", "Cancel" |
+| 11 | Tune (llama.cpp models) | "Tune" on a row that says "Not tuned" | The row shows the configuration being measured and a Cancel button. When it ends the row shows the date and how much faster it is, with "Re-tune" |
+| 12 | Remove | "Remove <name>" (tooltip "Delete the downloaded files") | Confirm group "Confirm removing <name>": question text, "Delete files", "Cancel" |
 
 Success criteria
 
@@ -32,14 +33,14 @@ Edge and error branches
 | 6 | Model off or problem | Use disabled with the reason as title |
 | 8 | No runtime | Test fails with "no llama.cpp runtime" and points at the runtime card |
 | 9 | In use | Unload disabled, title "An agent is mid-turn on it, so it stays loaded" in Resources |
-| 11 | Model is the default | Removal asks to choose another default first (dialog "This is your default model for new sessions. Choose the one to use instead:" with select "New default model", option "choose a model...") or "No other model is on to take over." |
-| 11 | Files shared with another app (LM Studio cache) | Warning in the confirm text (record) |
+| 12 | Model is the default | Removal asks to choose another default first (dialog "This is your default model for new sessions. Choose the one to use instead:" with select "New default model", option "choose a model...") or "No other model is on to take over." |
+| 12 | Files shared with another app (LM Studio cache) | Warning in the confirm text (record) |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |
 | 2 | Space toggles; | "Enabled: local models, on" | n/a | stays |
 | 5 | Table uses real table roles with headers | Cell values read with headers; badges have text | badge text 4.5:1 | row actions reachable |
-| 11 | Confirm group focus trap not needed; Esc cancels | group named "Confirm removing <name>" | danger button 4.5:1 | initial focus on Cancel (verify) |
+| 12 | Confirm group focus trap not needed; Esc cancels | group named "Confirm removing <name>" | danger button 4.5:1 | initial focus on Cancel (verify) |
 
 Variants
 
@@ -54,3 +55,4 @@ What changed
 - 2026-12-22 UIX/5: the Models panel carries a "Local models" summary (state badge, count, one primary action "Open Local models") that opens this page; it fits a 280 px side column. While local models are off, or Imperium Core is not connected, "Add folder" and "Download" on the setup cards are disabled with the reason in words under the button ("Turn on local models first"). Not yet walked.
 - 2026-12-22 UIX/5: until the local models listing is read (start-up, Imperium Core away, a failed read) the summary shows no "on" or "off" badge, only "Not read yet". Not yet walked.
 - 2026-12-22 UIX/5/walk-fix-r2: with no model table the Models panel's empty state and the Local models summary share one element, so a stacked panel too low for the summary leaves it out whole (with UIX/3's rule) and no longer draws its card's top edge. Walked in chromium at 860 px on the two nodes merged.
+- 2026-12-23 RT-OPT/surface: a llama.cpp row shows its tuning state, with Tune, Re-tune and Cancel (step 11). Not yet walked.

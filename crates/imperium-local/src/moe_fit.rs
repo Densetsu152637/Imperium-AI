@@ -14,6 +14,9 @@
 //! the memory would allow with experts spilled; [`MoeContextPolicy::Context`] keeps that larger
 //! ceiling (the rule before this module) for an owner who wants context over speed.
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
 use crate::context::largest_fitting;
 use crate::planner::Placement;
 use imperium_config::ModelLaunch;
@@ -66,6 +69,54 @@ pub fn keeps_experts(launch: &ModelLaunch, expert_layers: u32) -> bool {
         && expert_layers > 0
         && launch.context_auto
         && !launch.pool_fixed
+}
+
+/// How often one expert of one layer was routed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertUse {
+    pub layer: u32,
+    pub expert: u32,
+    pub hits: u64,
+}
+
+/// The experts chosen for the GPU.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HotExperts {
+    /// `(layer, expert)`, the most used first.
+    pub on_gpu: Vec<(u32, u32)>,
+    /// The share of the recorded routings that land on them, from 0 to 1.
+    pub hit_rate: f64,
+}
+
+/// Places the most used experts of a recorded routing histogram in `gpu_bytes` of GPU memory,
+/// each taking `bytes_per_expert`. Entries of one expert are added up; an expert never routed to
+/// is not placed, and nothing is when the size is unknown (0).
+pub fn place_hot_experts(
+    histogram: &[ExpertUse],
+    bytes_per_expert: u64,
+    gpu_bytes: u64,
+) -> HotExperts {
+    let mut hits: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+    for used in histogram {
+        let entry = hits.entry((used.layer, used.expert)).or_default();
+        *entry = entry.saturating_add(used.hits);
+    }
+    let total: u128 = hits.values().map(|&hits| u128::from(hits)).sum();
+    let mut ranked: Vec<((u32, u32), u64)> =
+        hits.into_iter().filter(|(_, hits)| *hits > 0).collect();
+    // Stable: experts used equally often stay in layer and expert order.
+    ranked.sort_by_key(|(_, hits)| Reverse(*hits));
+    let room = gpu_bytes.checked_div(bytes_per_expert).unwrap_or(0);
+    ranked.truncate(usize::try_from(room).unwrap_or(usize::MAX));
+    let placed: u128 = ranked.iter().map(|(_, hits)| u128::from(*hits)).sum();
+    HotExperts {
+        on_gpu: ranked.into_iter().map(|(expert, _)| expert).collect(),
+        hit_rate: if total == 0 {
+            0.0
+        } else {
+            placed as f64 / total as f64
+        },
+    }
 }
 
 #[cfg(test)]
@@ -275,5 +326,28 @@ mod tests {
             fit_pool(MIN_FIT_TOKENS, hi, true, placed),
             fit_pool(MIN_FIT_TOKENS, hi, false, placed)
         );
+    }
+
+    #[test]
+    fn the_most_used_experts_go_on_the_gpu_and_the_hit_rate_is_reported() {
+        let used = |layer, expert, hits| ExpertUse {
+            layer,
+            expert,
+            hits,
+        };
+        let histogram = [
+            used(0, 0, 10),
+            used(0, 1, 50),
+            used(1, 0, 30),
+            used(1, 1, 0),
+            used(0, 0, 10),
+        ];
+        let hot = place_hot_experts(&histogram, GIB, 2 * GIB + 1);
+        assert_eq!(hot.on_gpu, [(0, 1), (1, 0)]);
+        assert_eq!(hot.hit_rate, 0.8);
+        let all = place_hot_experts(&histogram, GIB, 64 * GIB);
+        assert_eq!((all.on_gpu.len(), all.hit_rate), (3, 1.0));
+        assert_eq!(place_hot_experts(&histogram, 0, GIB), HotExperts::default());
+        assert_eq!(place_hot_experts(&[], GIB, GIB), HotExperts::default());
     }
 }

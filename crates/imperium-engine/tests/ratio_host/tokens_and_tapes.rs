@@ -169,3 +169,225 @@ fn a_labelled_event_argument_is_shown_by_its_k_redact_digest() {
     let other = shown(Keys::derive(&[4; 32]).redact());
     assert_ne!(other, first, "another session's key, another digest");
 }
+
+/// One reply on the main conversation, whose text is the turn's.
+const TALK: &str = r#"meta { name: "talk", version: "0.1.0", description: "RatioHost test probe: one reply on the main conversation" }
+
+const TALK_MODEL: ModelRef = "probe"
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: TALK_MODEL }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  let reply = model.chat(conv)
+  { text: reply.text, status: ReplyStatus.done }
+}
+"#;
+
+/// Every text a watch was told is secret.
+#[derive(Debug, Default)]
+struct Told(Mutex<Vec<String>>);
+
+impl imperium_engine::ratio::HarnessWatch for Told {
+    fn turn(&self, _: &imperium_engine::ratio::HarnessTurn) {}
+
+    fn labelled(&self, text: &str) {
+        lock(&self.0).push(text.to_owned());
+    }
+}
+
+const KEY: [u8; 32] = [7; 32];
+
+/// One turn of [`TALK`] with `message` on a local model that answers `answer`, after `history`.
+fn talk(
+    history: Vec<imperium_engine::ratio::ConvMessage>,
+    message: &str,
+    answer: &'static str,
+    tape: TapeMode,
+) -> (TurnOutcome, Vec<String>, Vec<String>) {
+    talk_in(TALK, history, message, answer, tape)
+}
+
+/// [`talk`] with the harness `source`.
+fn talk_in(
+    source: &str,
+    history: Vec<imperium_engine::ratio::ConvMessage>,
+    message: &str,
+    answer: &'static str,
+    tape: TapeMode,
+) -> (TurnOutcome, Vec<String>, Vec<String>) {
+    let rt = runtime();
+    let (client, seen) = scripted(move |_| answer.to_owned());
+    let told = Arc::new(Told::default());
+    let mut config = HostConfig::new(rt.handle().clone(), session_scope());
+    config.models = vec![entry("probe", client, Location::Local, local_card())];
+    config.history = history;
+    config.watch = Some(told.clone());
+    let host = RatioHost::new(config);
+    let outcome = ratio::block_on(run_turn_with(
+        &host,
+        &probe("talk", source),
+        &TurnInput {
+            message: message.to_owned(),
+            index: 0,
+            resumed: false,
+        },
+        Limits::default(),
+        CancelToken::new(),
+        TurnExtras {
+            store: None,
+            tape: Some(tape),
+        },
+    ))
+    .expect("the turn starts");
+    let (seen, told) = (lock(&seen).clone(), lock(&told.0).clone());
+    (outcome, seen, told)
+}
+
+fn text_of(outcome: &TurnOutcome) -> &str {
+    &outcome.reply.as_ref().expect("a reply").text
+}
+
+/// RatioHost stage 5: a conversation that holds a secret makes the reply to it one, and a
+/// headless tape names it by its digest only; the watch hears which text of the request it is.
+#[test]
+fn a_labelled_value_is_on_the_tape_by_its_digest_only() {
+    let secret = || {
+        vec![imperium_engine::ratio::ConvMessage::new(
+            "user",
+            "the key is hunter2",
+            Labels::source(0),
+        )]
+    };
+    let (recorded, seen, told) = talk(
+        secret(),
+        "Is it on?",
+        "hunter2, yes",
+        TapeMode::Record { key: KEY },
+    );
+    assert!(seen[0].contains("hunter2"), "the local model reads it");
+    assert_eq!(told, ["the key is hunter2"]);
+    assert!(!recorded.reply.as_ref().unwrap().labels.is_empty());
+    let tape = recorded.tape.expect("a tape");
+    assert!(!tape.contains("hunter2"), "{tape}");
+    assert!(tape.contains("{\"blob\":\"r:"), "{tape}");
+    let report = recorded.tape_report.expect("a report");
+    assert_eq!(report.mode, "record");
+    assert!(report.redacted >= 1 && report.entries >= 2, "{report:?}");
+
+    // What the tape does not hold is asked again, on a conversation that has the turn.
+    let lenient = TapeMode::Lenient { tape, key: KEY };
+    let (again, seen, _) = talk(secret(), "Is it on?", "hunter2, still", lenient);
+    assert_eq!(text_of(&again), "hunter2, still");
+    let report = again.tape_report.expect("a report");
+    assert_eq!(report.diverged.len(), 1, "{report:?}");
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].contains("hunter2") && seen[0].contains("Is it on?"),
+        "{}",
+        seen[0]
+    );
+}
+
+/// The digest of a `model.chat` request names its conversation, not what it holds: a lenient
+/// replay still asks the model when the conversation, or the one it was forked from, has another
+/// message than on the tape, and answers from the tape when it has the same.
+#[test]
+fn a_lenient_replay_never_answers_another_conversation_from_the_tape() {
+    let forked = TALK.replace("model.chat(conv)", "model.chat(context.fork(conv))");
+    for source in [TALK, &forked] {
+        let record = TapeMode::Record { key: KEY };
+        let (recorded, _, _) = talk_in(source, Vec::new(), "Is it on?", "yes, on", record);
+        assert_eq!(text_of(&recorded), "yes, on");
+        let tape = recorded.tape.expect("a tape");
+        let chat: serde_json::Value = tape
+            .lines()
+            .find(|line| line.starts_with("{\"e\":") && line.contains("yes, on"))
+            .and_then(|line| serde_json::from_str(line).ok())
+            .expect("the entry of the reply");
+        let lenient = |message: &str| {
+            let mode = TapeMode::Lenient {
+                tape: tape.clone(),
+                key: KEY,
+            };
+            let (outcome, seen, _) = talk_in(source, Vec::new(), message, "no, off", mode);
+            let report = outcome.tape_report.clone().expect("a report");
+            (text_of(&outcome).to_owned(), seen, report)
+        };
+
+        let (reply, seen, report) = lenient("Is it off?");
+        assert_eq!(reply, "no, off");
+        assert_eq!(seen.len(), 1, "one live call");
+        assert!(seen[0].contains("Is it off?"), "{}", seen[0]);
+        let key = chat["e"].as_str().expect("its key").to_owned();
+        assert!(report.diverged.contains(&key), "{key}: {report:?}");
+
+        let (reply, seen, report) = lenient("Is it on?");
+        assert_eq!(reply, "yes, on");
+        assert!(seen.is_empty(), "nothing differs, so nothing is asked");
+        assert_eq!(report.diverged, Vec::<String>::new());
+    }
+}
+
+/// A turn recorded with every output replays with no model behind it, from its setup alone; one
+/// with another message stops at the first effect that differs and says which.
+#[test]
+fn a_recorded_turn_replays_without_its_session() {
+    let (recorded, _, _) = talk(
+        Vec::new(),
+        "Is it on?",
+        "yes",
+        TapeMode::RecordFull { key: KEY },
+    );
+    assert_eq!(recorded.tape_report.as_ref().unwrap().mode, "full");
+    let tape = recorded.tape.clone().expect("a tape");
+    let model = SetupModel {
+        alias: "probe".into(),
+        name: "probe".into(),
+        location: "local".into(),
+        max_output: Some(4000),
+        window: Some(32_768),
+        prices: None,
+        local: true,
+        structured: "none".into(),
+        logprobs: false,
+    };
+    let setup = |message: &str| TurnSetup {
+        message: message.to_owned(),
+        index: 0,
+        may_replace: true,
+        mode: "default".into(),
+        tools: None,
+        changes: false,
+        attended: false,
+        cost_cap: None,
+        token_cap: None,
+        models: vec![model.clone()],
+        steps: Limits::default().steps,
+        heap: Limits::default().heap,
+        call_depth: Limits::default().call_depth,
+    };
+    let keys = Keys::derive(&[3; 32]);
+    let rt = runtime();
+    let replay = |message: &str| {
+        rt.block_on(replay_turn(
+            &probe("talk", TALK),
+            &setup(message),
+            &tape,
+            &keys,
+            CancelToken::new(),
+        ))
+        .expect("the replay starts")
+    };
+    let same = replay("Is it on?");
+    assert_eq!(same.reply.expect("a reply").text, text_of(&recorded));
+    assert_eq!(same.report.diverged, Vec::<String>::new());
+    assert_eq!(same.report.replayed, same.report.entries);
+    assert!(!same.events.is_empty());
+    let other = replay("Is it off?");
+    let (kind, _) = other.reply.expect_err("it differs from the tape");
+    assert_eq!(kind, "Replay");
+    assert_eq!(other.report.diverged.len(), 1, "{:?}", other.report);
+}

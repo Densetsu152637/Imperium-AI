@@ -1,7 +1,8 @@
 //! Ratio harnesses (RatioHost stage 4): listing, checking and reading the packages a session can
-//! run, read-only. No method installs, edits or deletes a package: those are files the user
-//! manages under `<config>/harnesses/`. Selection is `session.create`'s `harness` and
-//! `session.control` `set_harness`. Added in protocol 0.103.
+//! run, read-only, and running a recorded turn again from its tape (stage 5). No method installs,
+//! edits or deletes a package: those are files the user manages under `<config>/harnesses/`.
+//! Selection is `session.create`'s `harness` and `session.control` `set_harness`. Added in
+//! protocol 0.103.
 
 use super::*;
 
@@ -310,4 +311,71 @@ pub struct HarnessTestResult {
     pub kind: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+}
+
+/// The first protocol whose daemon has `harnesses.replay`.
+pub const HARNESS_REPLAY_PROTOCOL: ProtocolVersion = EVAL_COMPLETE_PROTOCOL;
+
+/// Whether a daemon speaking `protocol` replays a session's recorded harness turns.
+pub fn replays_harness_turns(protocol: ProtocolVersion) -> bool {
+    protocol.major == HARNESS_REPLAY_PROTOCOL.major
+        && protocol.minor >= HARNESS_REPLAY_PROTOCOL.minor
+}
+
+/// `harnesses.replay`: runs a recorded harness turn of a session again from its tape, with no
+/// live effect: no model is called, no tool runs, nobody is asked and the session does not
+/// change. The user's own call. Added in [`HARNESS_REPLAY_PROTOCOL`].
+#[derive(Debug)]
+pub struct HarnessesReplay;
+
+impl Method for HarnessesReplay {
+    const NAME: &'static str = "harnesses.replay";
+    type Params = HarnessesReplayParams;
+    type Result = HarnessesReplayResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesReplayParams {
+    pub session_id: String,
+    /// Which recorded harness turn of the session, from 1.
+    pub turn: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesReplayResult {
+    /// The pinned package that ran, then and now.
+    pub harness: HarnessInfo,
+    pub turn: u32,
+    /// Whether the turn went as it was recorded, to its end.
+    pub ok: bool,
+    /// The entry's reply and its status; `null` when it raised. A reply labelled secret is its
+    /// digest.
+    #[serde(default)]
+    pub reply: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    /// What the turn raised, or why the replay stopped.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// The effects the tape holds.
+    #[ts(type = "number")]
+    pub entries: u64,
+    /// The effects that answered from it.
+    #[ts(type = "number")]
+    pub replayed: u64,
+    /// The bodies the tape names by a digest only, because they are labelled secret.
+    #[ts(type = "number")]
+    pub redacted: u64,
+    /// The key of the effect the replay stopped at.
+    #[serde(default)]
+    pub diverged: Vec<String>,
+    /// The turn's scheduling events in order: keys and amounts, never a value.
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Events left out after the first ones.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub events_omitted: u64,
 }

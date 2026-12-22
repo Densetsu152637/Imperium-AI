@@ -2,7 +2,7 @@ use super::*;
 
 /// Applies a setting `config.set` just saved, for the settings this module applies live
 /// (`models.default`, `models.folders`, `runtime.llamacpp.custom_path`, `policy.personality`,
-/// `policy.voice_strength`); others are left for a restart. New folders are scanned in the
+/// `policy.voice_strength`, the search provider and `web.local.*`); others are left for a restart. New folders are scanned in the
 /// background.
 pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
     let applied = match key {
@@ -15,6 +15,15 @@ pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
         }),
         // Routing, selection and the listings read it at once; models are not started or
         // stopped here (turning it off stops new use; a loaded model is unloaded when idle).
+        "models.local.tuned_profiles" => {
+            let applied = apply_saved(state, |next, fresh| {
+                next.models.local.tuned_profiles = fresh.models.local.tuned_profiles;
+            });
+            if let Some(local) = state.local_runtime() {
+                local.apply_model_settings(&state.settings());
+            }
+            applied
+        }
         "models.local.enabled" => apply_saved(state, |next, fresh| {
             next.models.local.enabled = fresh.models.local.enabled;
         }),
@@ -35,6 +44,20 @@ pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
         "harness.code_mode" => apply_saved(state, |next, fresh| {
             next.harness.code_mode = fresh.harness.code_mode;
         }),
+        // Read when a session's tools are built, so new sessions use it at once.
+        "web.search" => apply_saved(state, |next, fresh| {
+            next.web.search.clone_from(&fresh.web.search);
+        }),
+        "web.search_fallback" => apply_saved(state, |next, fresh| {
+            next.web
+                .search_fallback
+                .clone_from(&fresh.web.search_fallback);
+        }),
+        // The next search starts the server again with them.
+        key if key.starts_with("web.local.") => apply_saved(state, |next, fresh| {
+            next.web.local.clone_from(&fresh.web.local);
+        })
+        .map(|()| state.local_search_settings_changed()),
         "runtime.llamacpp.custom_path" => apply_saved(state, |next, fresh| {
             next.runtime
                 .llamacpp

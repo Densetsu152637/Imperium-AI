@@ -50,6 +50,7 @@ mod models;
 mod observe;
 mod ops;
 mod program;
+mod replay;
 mod requests;
 mod store;
 mod turn;
@@ -89,12 +90,14 @@ pub(crate) use harness::{AgentSide, ROOT as HARNESS_ROOT, authority, run as run_
 pub(crate) use harness::{CancelEntry, HarnessRun, RunEntries, TurnCarve};
 pub use harness::{
     Carve, FrameLedger, Harness, HarnessNamer, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL,
-    RunFrame, SubagentHarness, SubagentHarnesses, scope_meet, subagent_scope, within_caller,
+    RunChoice, RunFrame, SubagentHarness, SubagentHarnesses, scope_meet, subagent_scope,
+    within_caller,
 };
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
 pub use observe::{CallDone, Observer, SafePoints, TextSink};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
 pub use program::{MainSystemText, Program, ProgramError, compile};
+pub use replay::{ReplayedTurn, SetupModel, TapeReport, TurnSetup, replay_turn};
 pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
 pub use turn::{
     EntryInput, Reply, TapeMode, TaskStart, TurnExtras, TurnInput, TurnOutcome, run_entry,
@@ -179,6 +182,11 @@ pub struct HostConfig {
     /// appends it (RATIO-CTX-GATE): the load manifest, recalled memories and attached files, as a
     /// native turn's message has them. Empty for a host no agent built.
     pub(crate) preamble: crate::turn_message::TurnPreamble,
+    /// Told of each text a model request carries that is labelled secret.
+    pub watch: Option<Arc<dyn HarnessWatch>>,
+    /// Whether the run's subagents are answered from recordings, which a replay asks before its
+    /// tape.
+    pub recorded_subagents: bool,
 }
 
 /// What `session.info` answers about the session the harness runs in.
@@ -226,6 +234,8 @@ impl HostConfig {
             mode: None,
             plan: None,
             preamble: crate::turn_message::TurnPreamble::default(),
+            watch: None,
+            recorded_subagents: false,
         }
     }
 }
@@ -275,6 +285,11 @@ pub struct RatioHost {
     mode: Option<ModeNow>,
     plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
     preamble: crate::turn_message::TurnPreamble,
+    watch: Option<Arc<dyn HarnessWatch>>,
+    recorded_subagents: bool,
+    /// The keys of the effects this host was asked for, while a replay watches
+    /// ([`replay`]): those its tape did not answer.
+    asked: Mutex<Option<std::collections::BTreeSet<String>>>,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -422,6 +437,9 @@ impl RatioHost {
             mode: config.mode,
             plan: config.plan,
             preamble: config.preamble,
+            watch: config.watch,
+            recorded_subagents: config.recorded_subagents,
+            asked: Mutex::new(None),
         })
     }
 
@@ -547,6 +565,26 @@ impl RatioHost {
             && lock(&self.announced).insert(conv)
         {
             observer.conversation_labelled(conv, message, labels.bits());
+        }
+    }
+
+    /// Tells the watch each text of a chat request that is labelled secret: the labelled
+    /// messages, or the whole conversation when the label is on it and on no message.
+    fn tell_labelled(&self, view: &ConvView) {
+        let Some(watch) = self.watch.as_ref().filter(|_| !view.labels.is_empty()) else {
+            return;
+        };
+        let whole = view.messages.iter().all(|m| m.labels.is_empty());
+        if whole {
+            watch.labelled(&view.system);
+        }
+        for message in &view.messages {
+            if whole || !message.labels.is_empty() {
+                watch.labelled(&message.text);
+                for call in &message.calls {
+                    watch.labelled(&call.arguments);
+                }
+            }
         }
     }
 
