@@ -522,11 +522,8 @@ impl Agent {
             let after_summary = kept::join(&[&notes, &loaded]);
             let written = kept::defang(&self.defang_incoming(summary.clone()));
             let block = compact::summary_block(&written, &after_summary);
-            let references = kept::fit_references(
-                &self.carried_context(cut),
-                shares.references,
-                &required,
-            );
+            let references =
+                kept::fit_references(&self.carried_context(cut), shares.references, &required);
             let compact::Rebuilt {
                 mut messages,
                 mut spans,
