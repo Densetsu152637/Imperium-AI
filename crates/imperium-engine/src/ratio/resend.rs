@@ -51,10 +51,12 @@ pub(super) fn at_reply_limit(req: &StreamRequest) -> bool {
 /// Whether a reply that was cut holds a tool call cut in its arguments, or before them: with none
 /// yet it would run as a call with no arguments.
 fn broken_call(reply: &Completion) -> bool {
-    reply
-        .tool_calls
-        .iter()
-        .any(|call| serde_json::from_str::<serde_json::Value>(&call.function.arguments).is_err())
+    for c in &reply.tool_calls {
+        if serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err() {
+            return true;
+        }
+    }
+    false
 }
 
 impl CallState {
