@@ -23,6 +23,10 @@ use serde_json::Value;
 
 use crate::tabs::one_line;
 
+mod secrets;
+
+pub(crate) use secrets::{Hidden, Reach};
+
 /// The most characters a tree or a page's text returns.
 pub(crate) const MAX_OUTPUT: usize = 50_000;
 /// The most nodes `browser_find` returns.
@@ -1670,6 +1674,8 @@ pub(crate) struct Page {
     pub url: String,
     pub title: String,
     pub nodes: Vec<Node>,
+    /// What an image of the page may not show.
+    pub hidden: Hidden,
     chunks: Vec<Chunk>,
 }
 
@@ -1717,6 +1723,7 @@ impl Page {
             document,
             url: dom.url.clone(),
             title: dom.title.clone(),
+            hidden: secrets::hidden_nodes(&dom, &tree, &nodes, snapshot),
             nodes,
             chunks: builder.chunks,
         })
@@ -2370,6 +2377,15 @@ fn card_separator(c: char) -> bool {
 /// Luhn check. Windows start and end at group boundaries, so `Qty 2 4111 1111 1111 1111` finds
 /// the card after the quantity.
 fn card_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    card_spans_where(chars, |_| true)
+}
+
+/// [`card_spans`], of only the windows whose digit groups (a character range each) `accept` takes.
+/// It is asked during the search, so a window it refuses does not use up the groups of another.
+fn card_spans_where(
+    chars: &[char],
+    accept: impl Fn(&[(usize, usize)]) -> bool,
+) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut at = 0;
     while at < chars.len() {
@@ -2408,7 +2424,7 @@ fn card_spans(chars: &[char]) -> Vec<(usize, usize)> {
                 if digits.len() > 19 {
                     break;
                 }
-                if digits.len() >= 13 && luhn(&digits) {
+                if digits.len() >= 13 && luhn(&digits) && accept(&groups[first..=last]) {
                     longest = Some(last);
                 }
             }
@@ -2437,6 +2453,56 @@ pub(crate) fn mask_card_numbers(text: &str) -> String {
     }
     out.extend(&chars[at..]);
     out
+}
+
+/// The card numbers written across `pieces` of text that stand side by side: for each, the piece
+/// every digit of it is in. The pieces are read three ways, as what is between them on the page is
+/// not known: with a space between, with nothing, and with a space only where neither side brings
+/// a separator of its own (`4111-` before `1111`).
+fn split_cards<T: AsRef<str>>(pieces: &[T]) -> Vec<Vec<usize>> {
+    split_cards_where(pieces, |_| true)
+}
+
+/// [`split_cards`], of only the numbers whose digit groups `accept` takes: for each group, the
+/// piece it is in and how many digits it has. A group ends where its piece does.
+fn split_cards_where<T: AsRef<str>>(
+    pieces: &[T],
+    accept: impl Fn(&[(usize, usize)]) -> bool,
+) -> Vec<Vec<usize>> {
+    let spaced: [fn(&str, &str) -> bool; 3] = [
+        |_, _| true,
+        |_, _| false,
+        |before, after| !before.ends_with(card_separator) && !after.starts_with(card_separator),
+    ];
+    let mut found = Vec::new();
+    for spaced in spaced {
+        let mut joined: Vec<char> = Vec::new();
+        let mut owners: Vec<usize> = Vec::new();
+        for (index, piece) in pieces.iter().enumerate() {
+            let piece = piece.as_ref();
+            if index > 0 && spaced(pieces[index - 1].as_ref(), piece) {
+                joined.push(' ');
+                owners.push(index);
+            }
+            joined.extend(piece.chars());
+            owners.resize(joined.len(), index);
+        }
+        let spans = card_spans_where(&joined, |groups| {
+            let groups: Vec<(usize, usize)> = groups
+                .iter()
+                .flat_map(|(from, to)| owners[*from..*to].chunk_by(|a, b| a == b))
+                .map(|digits| (digits[0], digits.len()))
+                .collect();
+            accept(&groups)
+        });
+        found.extend(spans.into_iter().map(|(from, to)| {
+            (from..to)
+                .filter(|at| joined[*at].is_ascii_digit())
+                .map(|at| owners[at])
+                .collect()
+        }));
+    }
+    found
 }
 
 /// Masks a card number split across text nodes that follow each other under one parent (a
@@ -2471,23 +2537,12 @@ fn mask_split_pieces(
             last += 1;
         }
         if last > first {
-            // The pieces side by side, a space between, and which node each character is from.
-            let mut joined: Vec<char> = Vec::new();
-            let mut owner: Vec<Option<usize>> = Vec::new();
-            for (index, node) in nodes.iter_mut().enumerate().take(last + 1).skip(first) {
-                if index > first {
-                    joined.push(' ');
-                    owner.push(None);
-                }
-                for c in text(node).chars() {
-                    joined.push(c);
-                    owner.push(Some(index));
-                }
-            }
-            for (from, to) in card_spans(&joined) {
-                for index in owner[from..to].iter().flatten() {
-                    *text(&mut nodes[*index]) = MASK.to_string();
-                }
+            let pieces: Vec<String> = nodes[first..=last]
+                .iter_mut()
+                .map(|node| text(node).clone())
+                .collect();
+            for piece in split_cards(&pieces).into_iter().flatten() {
+                *text(&mut nodes[first + piece]) = MASK.to_string();
             }
         }
         first = last + 1;
@@ -3274,6 +3329,27 @@ hidden words"
             framed.contains("nonce=\"0123456789012345678901ab\""),
             "{framed}"
         );
+    }
+
+    #[test]
+    fn a_card_number_split_at_its_separators_is_found_in_every_piece() {
+        for pieces in [
+            &["4111-", "1111-", "1111-", "1111"][..],
+            &["4111", "-1111", "-1111", "-1111"],
+            &["4111-", "1111", "-1111-1111"],
+            &["4111", "-", "1111", "-", "1111", "-", "1111"],
+            &["41", "11 1111 1111 11", "11"],
+            &["Qty 3", "4111-", "1111-", "1111-", "1111"],
+        ] {
+            let found: std::collections::BTreeSet<usize> =
+                split_cards(pieces).into_iter().flatten().collect();
+            for (index, piece) in pieces.iter().enumerate() {
+                let expected = *piece != "-" && !piece.starts_with("Qty");
+                assert!(!expected || found.contains(&index), "{piece} of {pieces:?}");
+            }
+        }
+        assert!(split_cards(&["4111-", "1111-", "1111-", "1112"]).is_empty());
+        assert!(split_cards(&["4111-", "Total", "1111-1111-1111"]).is_empty());
     }
 
     #[test]

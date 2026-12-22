@@ -14,6 +14,7 @@
 //! - [`page_model`]: the page as an agent reads it (the accessibility tree with refs, what is
 //!   visible, what is masked, how page content is framed as data), and [`find`], the model
 //!   `browser_find` falls back on;
+//! - [`shot`]: pictures of the page for a model that reads images, secrets blacked out;
 //! - [`service`]: which process a session's context goes in, and the bounds on them;
 //! - [`tools`]: the `browser_*` tools ([`BrowserTools`]) and the user's takeover.
 
@@ -32,6 +33,9 @@ mod proxy;
 mod read_tests;
 mod service;
 mod session;
+mod shot;
+#[cfg(test)]
+mod shot_tests;
 #[cfg(test)]
 mod testing;
 mod tools;

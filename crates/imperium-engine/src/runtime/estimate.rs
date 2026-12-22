@@ -15,10 +15,24 @@ const MESSAGE_OVERHEAD: f64 = 8.0;
 /// The tokens a whole prompt takes besides its messages and tools.
 const PROMPT_OVERHEAD: f64 = 64.0;
 
+/// The tokens one image is reserved: what a vision projector or a provider makes of one near the
+/// largest size sent (1568 pixels a side, 1.15 megapixels).
+const IMAGE_TOKENS: u64 = 1500;
+
+/// A message's text estimated, and its images by number: their base64 is not text the model reads.
+pub(crate) fn content_tokens(message: &ChatMessage) -> u64 {
+    match message {
+        ChatMessage::User { content, images } if !images.is_empty() => {
+            content_tokens(&ChatMessage::user(content.as_str()))
+                + IMAGE_TOKENS * images.len() as u64
+        }
+        message => estimate_tokens(&serde_json::to_string(message).unwrap_or_default()),
+    }
+}
+
 /// What one message is expected to take.
 pub(crate) fn message_tokens(message: &ChatMessage) -> f64 {
-    let text = serde_json::to_string(message).unwrap_or_default();
-    MESSAGE_OVERHEAD + estimate_tokens(&text) as f64 * MARGIN
+    MESSAGE_OVERHEAD + content_tokens(message) as f64 * MARGIN
 }
 
 /// What a prompt of `messages` and the tool specs `tools` (as text) is expected to take, as
@@ -46,6 +60,19 @@ pub(crate) fn text_tokens(text: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_is_counted_as_an_image_and_not_as_its_base64() {
+        let text = ChatMessage::user("look".to_owned());
+        let with_image = ChatMessage::User {
+            content: "look".into(),
+            images: vec![format!("data:image/jpeg;base64,{}", "A".repeat(400_000))],
+        };
+        assert_eq!(
+            content_tokens(&with_image),
+            content_tokens(&text) + IMAGE_TOKENS
+        );
+    }
 
     #[test]
     fn an_estimate_carries_the_margin_and_the_overheads() {

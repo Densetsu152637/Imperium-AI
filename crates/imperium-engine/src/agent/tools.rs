@@ -1283,9 +1283,13 @@ impl Agent {
         let Some(started) = self.tool_started(call, name, summary) else {
             return finish(false, WITHDRAWN.into());
         };
-        let emit = |event: ToolEvent| {
-            if let Some(event) = tool_event(event) {
-                self.emit(event);
+        let made = Mutex::new(Vec::new());
+        let emit = |event: ToolEvent| match event {
+            ToolEvent::ModelImage(image) => lock(&made).push(image),
+            event => {
+                if let Some(event) = tool_event(event) {
+                    self.emit(event);
+                }
             }
         };
         let sampler = McpSampler { agent: self };
@@ -1307,9 +1311,12 @@ impl Agent {
             Ok(output) => (true, output),
             Err(error) => (false, ToolOutput::unmarked(format!("error: {error}"))),
         };
-        // The mark vouches for the provider's text, so a hook's replacement does not carry it.
+        // The mark vouches for the provider's text, so a description of its images or a hook's
+        // replacement does not carry it.
         let vouched = output.authoritative.then(|| output.text.clone());
-        let text = self.after_tool(name, arguments, ok, output.text).await;
+        let images = std::mem::take(&mut *lock(&made));
+        let text = self.settle_tool_images(call, output.text, images).await;
+        let text = self.after_tool(name, arguments, ok, text).await;
         let output = ToolOutput {
             authoritative: vouched.is_some_and(|vouched| vouched == text),
             text,

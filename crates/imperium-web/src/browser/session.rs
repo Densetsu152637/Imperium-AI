@@ -964,7 +964,7 @@ impl Browser {
     /// any moment), or it is read again. After three tries without agreement it is read with no
     /// slot map, which the page model treats with its fail-safe backstop. The first read of a
     /// page with shadow roots only finds that out, so it can have its map from before.
-    async fn capture(&mut self) -> Result<Page, String> {
+    pub(super) async fn capture(&mut self) -> Result<Page, String> {
         // The slot map read since the last snapshot (`None` if the browser would not say), once
         // the page is known to have shadow roots.
         let mut slots_before: Option<Option<HashMap<i64, i64>>> = None;

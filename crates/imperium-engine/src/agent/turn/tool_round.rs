@@ -32,6 +32,7 @@ impl Agent {
         // Reads in a row run at the same time (`harness.parallel_reads`), up to the call
         // this index reaches; each call below still goes through `run_tool` in call order.
         let mut ahead_until = 0;
+        self.open_round_images();
         // A program whose call was dropped mid-way (a cancelled turn) left its state behind;
         // it is ended before anything of this round looks at it (`prefetch_reads` asks
         // whether a program is running).
@@ -48,6 +49,7 @@ impl Agent {
         }
         self.clear_prefetched();
         let before_files = self.messages.len();
+        self.take_round_images();
         self.load_instruction_files(&touched);
         self.scope_messages_from(before_files);
         // A plugin activated in this round offers its tools from the next call.
