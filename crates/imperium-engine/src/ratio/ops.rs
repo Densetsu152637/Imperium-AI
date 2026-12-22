@@ -13,7 +13,8 @@
 //! **Private memories.** While `ratio.secrets` is on, what is read from an entry the user marked
 //! private is labelled ([`PRIVATE_MEMORY`]), and the session's record of the call does not hold
 //! it. The entry is in no index and no recalled block, and a tool call that would read it as
-//! plain text is refused (`gate.rs`).
+//! plain text is refused: early in `gate.rs`, and by the agent's memory tools themselves for the
+//! calls of a program or a subagent.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -849,8 +850,9 @@ impl RatioHost {
     }
 
     /// Whether the tool call would put a private memory into a plain result, while secrecy labels
-    /// are on. A wrapped call is read as the one it stands for, and a program that names a memory
-    /// tool is taken to read a private one.
+    /// are on: an early refusal that names the built-ins to use instead. A wrapped call is read as
+    /// the one it stands for. What it does not see (a program's own calls, a subagent's) the
+    /// agent's memory tools refuse themselves (`agent/memory.rs`).
     pub(super) fn reads_private_memory(&self, tool: &str, arguments: &str) -> bool {
         let Some(memory) = self.memory.as_ref().filter(|_| self.secrecy.is_some()) else {
             return false;
@@ -872,10 +874,6 @@ impl RatioHost {
             "memory_search" => memory_hits(memory, given("query"), None, None, MAX_HITS)
                 .iter()
                 .any(|(_, entry)| entry.private),
-            "run_script" => {
-                call.function.arguments.contains("memory_")
-                    && entries_of(memory, None).iter().any(|entry| entry.private)
-            }
             _ => false,
         }
     }

@@ -17,10 +17,12 @@ use imperium_engine::{
     BranchedSession, CheckpointError, ResolvedModel, Session, SessionConfig, SessionMemory,
     SessionOptions, TurnCheckpoints,
 };
+use imperium_memory::environment::EnvironmentMemory;
 use imperium_memory::{NewEntry, Scope, Store};
 use imperium_models::Endpoint;
 use imperium_policy::permissions::{Permissions, Secrecy, SharedRules};
 use imperium_protocol::session::{PermissionDecision, ROOT_AGENT, SessionEvent};
+use imperium_script::{Call, FakeAnswer, FakeRunner, FakeStep, MontyObject, ScriptRunner};
 use imperium_tools::Workspace;
 use ratio::frame::Card;
 use ratio::{Labels, MemoryRegistry, PackageId, RelPath, Source};
@@ -140,6 +142,13 @@ struct Setup {
     secret_paths: Option<Vec<String>>,
     /// Global memories: name, body, and whether the user marked it private.
     memories: Vec<(&'static str, &'static str, bool)>,
+    /// The environment's `Memory.md`, when the session is in one.
+    memory_file: Option<&'static str>,
+    /// Where the model answers; nothing does by default.
+    model_url: String,
+    /// Code mode on, with this fake interpreter for `run_script`.
+    script: Option<FakeRunner>,
+    max_steps: u32,
     /// The session keeps checkpoints; `true` when its folder is a throwaway copy.
     checkpoints: Option<bool>,
     /// The tools whose requests the user approves; any other is answered with `no`.
@@ -156,6 +165,10 @@ impl Default for Setup {
             headless: false,
             secret_paths: None,
             memories: Vec::new(),
+            memory_file: None,
+            model_url: "http://127.0.0.1:9/v1".into(),
+            script: None,
+            max_steps: 6,
             checkpoints: None,
             approves: &[],
             no: PermissionDecision::deny_with("no"),
@@ -253,6 +266,12 @@ pub harness turn(turn: Turn) -> Reply
         }
     }
 
+    let environment = setup.memory_file.map(|text| {
+        let file = data.path().join("Memory.md");
+        std::fs::write(&file, text).unwrap();
+        EnvironmentMemory::new(file)
+    });
+
     let mut permissions = Permissions::new(
         SharedRules::new(setup.rules.clone()),
         SharedRules::default(),
@@ -276,8 +295,16 @@ pub harness turn(turn: Turn) -> Reply
     });
     let installed = Arc::new(AtomicUsize::new(0));
     let watch = Arc::new(Watch::default());
+    let mut harness = imperium_config::HarnessSettings::default();
+    if setup.script.is_some() {
+        harness.code_mode = imperium_config::HarnessMode::On;
+    }
     let options = SessionOptions {
         headless: setup.headless,
+        script: setup
+            .script
+            .clone()
+            .map(|runner| Arc::new(runner) as Arc<dyn ScriptRunner>),
         ratio_harness: Some(Arc::new(Harness {
             program,
             source: "user".into(),
@@ -308,11 +335,11 @@ pub harness turn(turn: Turn) -> Reply
         SessionConfig {
             id: "s".into(),
             workspace: Workspace::new(&root).unwrap().with_permissions(permissions),
-            // Never called.
+            // Called by a subagent only.
             model: Some(ResolvedModel {
                 spec: "fake:m".into(),
                 endpoint: Endpoint {
-                    base_url: "http://127.0.0.1:9/v1".into(),
+                    base_url: setup.model_url.clone(),
                     api_key: None,
                 },
                 model: "m".into(),
@@ -332,7 +359,7 @@ pub harness turn(turn: Turn) -> Reply
             memory: Some(SessionMemory {
                 store: store.clone(),
                 settings: imperium_config::MemorySettings::default(),
-                environment: None,
+                environment,
             }),
             context: None,
             enforce: imperium_config::Enforce::Warn,
@@ -342,14 +369,14 @@ pub harness turn(turn: Turn) -> Reply
             resume_policy: imperium_engine::default_resume_policy(),
             instructions: None,
             personality: None,
-            max_steps: 6,
+            max_steps: setup.max_steps,
             loop_guard: Default::default(),
             auto_compact: false,
             auto_compact_at: None,
             attended: setup.attended,
             attachments: Default::default(),
             auto_permissions: Default::default(),
-            harness: Default::default(),
+            harness,
             background: None,
             checkpoints: files.clone().map(|files| files as Arc<dyn TurnCheckpoints>),
             budget_gate: None,
@@ -549,6 +576,210 @@ async fn a_private_memory_is_a_secret_source_while_labels_are_on() {
     let seen = run(private(None), PRIVATE_READ).await;
     assert_eq!(seen.reply, "The code is 1234.");
     assert!(seen.labels.is_empty(), "{seen:?}");
+}
+
+/// A private and a public memory in each scope, `1234` in the private ones only.
+fn both_scopes(secret_paths: Option<Vec<String>>) -> Setup {
+    Setup {
+        mode: PermissionMode::Full,
+        memories: vec![
+            ("door", "The code is 1234.", true),
+            ("window", "The code is on the sill.", false),
+        ],
+        memory_file: Some(
+            "## alarm\n_The alarm (project, private)_\n\nThe code is also 1234.\n\n\
+             ## bell\n_The bell (project)_\n\nThe code is a long ring.\n",
+        ),
+        secret_paths,
+        ..Setup::default()
+    }
+}
+
+/// What a caller that is not the harness itself asks of the memory tools, in order: every
+/// private text there is, then a search that matches all four memories, then a public one.
+fn memory_calls() -> [(&'static str, &'static str, &'static str); 5] {
+    [
+        ("memory_read", "name", "door"),
+        ("memory_read", "name", "alarm"),
+        ("memory_read", "name", "Memory.md"),
+        ("memory_search", "query", "code"),
+        ("memory_read", "name", "window"),
+    ]
+}
+
+/// Checks the answers to [`memory_calls`] of a session that withholds private memories.
+fn assert_withheld(answers: &[String]) {
+    assert_eq!(answers.len(), 5, "{answers:?}");
+    assert!(
+        answers[..3].iter().all(|text| text.contains("private")),
+        "refused: {answers:?}"
+    );
+    let found = &answers[3];
+    assert!(
+        found.contains("window") && found.contains("bell"),
+        "the public ones are found: {answers:?}"
+    );
+    assert!(
+        !found.contains("door") && !found.contains("alarm"),
+        "the private ones are not mentioned: {answers:?}"
+    );
+    assert!(answers[4].contains("on the sill"), "{answers:?}");
+    assert!(
+        !answers.iter().any(|text| text.contains("1234")),
+        "{answers:?}"
+    );
+}
+
+/// A program that works its tool's name out at run time, so nothing in the call's arguments
+/// names a memory tool: each of its reads is refused where the memory is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_reads_no_private_memory_by_a_name_it_builds() {
+    let runner = || {
+        let calls = memory_calls().map(|(tool, key, value)| {
+            FakeStep::Call(Call {
+                function: "tool".into(),
+                args: vec![MontyObject::string(tool)],
+                kwargs: vec![(MontyObject::string(key), MontyObject::string(value))],
+            })
+        });
+        let mut steps = vec![FakeStep::NameLookup("tool".into())];
+        steps.extend(calls);
+        FakeRunner::new().script(steps)
+    };
+    let body = one(
+        r#"tools.call_tool("run_script", json.encode({ code: "print(tool('mem' + 'ory_read', name='door'))" }))"#,
+    );
+    let answers = |runner: &FakeRunner| -> Vec<String> {
+        runner
+            .answers()
+            .into_iter()
+            .skip(1)
+            .map(|answer| match answer {
+                FakeAnswer::Error(text) => text,
+                other => format!("{other:?}"),
+            })
+            .collect()
+    };
+
+    let withheld = runner();
+    let seen = run(
+        Setup {
+            script: Some(withheld.clone()),
+            ..both_scopes(Some(Vec::new()))
+        },
+        &body,
+    )
+    .await;
+    assert_withheld(&answers(&withheld));
+    assert!(
+        !seen.shown.iter().any(|text| text.contains("1234")),
+        "{seen:?}"
+    );
+
+    // Without labels the same program reads them, so the calls above do reach the tools.
+    let plain = runner();
+    run(
+        Setup {
+            script: Some(plain.clone()),
+            ..both_scopes(None)
+        },
+        &body,
+    )
+    .await;
+    let read = answers(&plain);
+    assert!(
+        read[..3].iter().all(|text| text.contains("1234")),
+        "{read:?}"
+    );
+}
+
+/// The model of a subagent that makes [`memory_calls`], one a request, then reports `done`.
+/// Returns its URL and every request it was sent.
+async fn reading_model() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let seen = Arc::clone(&bodies);
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let made = tool_results(&body).len();
+                lock(&seen).push(body);
+                let delta = match memory_calls().get(made) {
+                    Some((tool, key, value)) => json!({"tool_calls": [{
+                        "index": 0, "id": format!("call-{made}"),
+                        "function": {
+                            "name": tool,
+                            "arguments": json!({(*key): value}).to_string(),
+                        },
+                    }]}),
+                    None => json!({"content": "done"}),
+                };
+                let chunk = json!({"choices": [{"delta": delta}]});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, bodies)
+}
+
+/// The tool results a model request carries, in order.
+fn tool_results(body: &serde_json::Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// A native subagent the harness starts: its own memory calls never pass the harness's gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subagent_of_a_harness_reads_no_private_memory() {
+    let body = r#"  let started = tools.call_tool("spawn_agent", json.encode({ brief: "Read the memory called door" }))
+  let report = tools.call_tool("await_tasks", json.encode({}))
+  { text: "reported", status: ReplyStatus.done }"#;
+    let read = async |secret_paths| {
+        let (model_url, bodies) = reading_model().await;
+        let seen = run(
+            Setup {
+                model_url,
+                max_steps: 12,
+                ..both_scopes(secret_paths)
+            },
+            body,
+        )
+        .await;
+        assert_eq!(seen.reply, "reported", "{seen:?}");
+        let bodies = lock(&bodies).clone();
+        let results = bodies
+            .iter()
+            .map(tool_results)
+            .max_by_key(Vec::len)
+            .unwrap_or_default();
+        (bodies, results)
+    };
+    let (bodies, results) = read(Some(Vec::new())).await;
+    assert_withheld(&results);
+    assert!(
+        !bodies.iter().any(|body| body.to_string().contains("1234")),
+        "no request to the model holds it"
+    );
+
+    // Without labels a subagent reads what it asks for by name, as in any session.
+    let (_, results) = read(None).await;
+    assert_eq!(results.len(), 5, "{results:?}");
+    assert!(
+        results[..3].iter().all(|text| text.contains("1234")),
+        "{results:?}"
+    );
 }
 
 // ---- the session, and the rules on its pseudo-tools ----
