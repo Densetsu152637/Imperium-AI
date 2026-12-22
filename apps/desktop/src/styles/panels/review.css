@@ -1,6 +1,6 @@
-/* The review pane: changed files as quiet unified diffs. Hunk and file tools are row tools,
-   shown on hover or focus; added and removed lines are tinted, context stays plain. Every row
-   wraps instead of scrolling sideways; the panel is the container. */
+/* The review pane: changed files as quiet unified diffs. A file's Accept and Reject are always
+   shown; a change's are row tools, shown on hover or focus. Added and removed lines are tinted,
+   context stays plain. Every row wraps instead of scrolling sideways; the panel is the container. */
 .review {
   display: flex;
   flex-direction: column;
@@ -67,12 +67,47 @@
   gap: var(--sp-1);
 }
 
-.review-file summary {
+/* A file's row: the button that folds its hunks, then its Accept and Reject tools beside it. */
+.review-file-head {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  cursor: pointer;
+  min-width: 0;
+}
+
+/* The tooltip's anchor is the flex item that holds the fold button. */
+.review-file-head > .tooltip-anchor {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.review-file-head button.review-fold {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
   padding: var(--sp-1) 0;
+  background: transparent;
+  border-color: transparent;
+  border-radius: var(--radius-sm);
+  text-align: start;
+}
+
+.review-file-head button.review-fold:hover:not(:disabled) {
+  background: var(--state-hover);
+}
+
+.review-fold > .lucide {
+  flex: none;
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  color: var(--text-muted);
+}
+
+.review-file-body[hidden] {
+  display: none;
 }
 
 .review-path {
@@ -116,8 +151,8 @@
   gap: var(--sp-1);
 }
 
-.review-file summary:hover button.row-tool,
-.review-file summary:focus-within button.row-tool,
+/* A file's Accept and Reject are its main actions: always shown (`row-tool-shown`, icons.css).
+   A change's show with its header. */
 .review-hunk-header:hover button.row-tool,
 .review-hunk-header:focus-within button.row-tool {
   opacity: 1;
@@ -142,9 +177,7 @@
 
 .review-hunk-header code {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .review-lines {
@@ -202,4 +235,14 @@
   .review button.icon-only.row-tool {
     opacity: 1;
   }
+}
+
+/* Why the pane's actions cannot run now, in words beside them. The line keeps its height while
+   it is empty, so the rows and buttons around it do not move when it fills and empties. It holds
+   two lines: the longest reason (the session's own turn) wraps to two in a side column. */
+.review-reason {
+  min-height: calc(2em * var(--lh-ui));
+  margin: 0;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-ui);
 }

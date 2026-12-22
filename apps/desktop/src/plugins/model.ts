@@ -200,6 +200,35 @@ export async function uninstallSequence(api: Api, name: string, deleteSecrets: b
   return { changeId: result.change_id, name: plain(name), installed: await api.installed(scope) };
 }
 
+/**
+ * Claims for one shown value that several requests can answer: each claim says later whether it is
+ * still the newest, so a slow answer never replaces one asked for after it.
+ */
+export function newestClaim(): () => () => boolean {
+  let claimed = 0;
+  return () => {
+    const mine = ++claimed;
+    return () => mine === claimed;
+  };
+}
+
+/** The actions under way. Both calls answer the newest one still running, or null. */
+export function runningActions() {
+  const running: { what: string }[] = [];
+  const current = () => running.at(-1)?.what ?? null;
+  return {
+    start(what: string) {
+      const action = { what };
+      running.push(action);
+      const finish = () => {
+        running.splice(running.indexOf(action), 1);
+        return current();
+      };
+      return { busy: current(), finish };
+    },
+  };
+}
+
 export type Draft = { source: string; revision: string };
 export const EMPTY_DRAFT: Draft = { source: "", revision: "" };
 

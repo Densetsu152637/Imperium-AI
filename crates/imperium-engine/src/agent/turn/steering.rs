@@ -183,8 +183,22 @@ impl Agent {
     /// and a call the model makes again is asked again. Calls outside a native turn (a Ratio
     /// turn's, the bridge's) leave no such round, and nothing is kept for them.
     pub(in crate::agent) async fn hold_call_while_stopped(&self) {
+        self.hold_round(CALL_CUT_OFF).await;
+    }
+
+    /// Waits while the user has the session stopped, between the calls of one answer, as
+    /// [`Self::hold_call_while_stopped`] does: no call that has no result yet was started.
+    pub(in crate::agent) async fn wait_while_stopped(&self) {
+        if self.shared.controls.is_stopped() {
+            self.hold_round(CALL_NOT_REACHED).await;
+        }
+    }
+
+    /// Waits for the resume in the middle of a round, whose first call without a result is told
+    /// of with `first` in the copy of the turn that is kept.
+    async fn hold_round(&self, first: &str) {
         let round = (self.id == ROOT_AGENT && self.fork.is_none())
-            .then(|| close_round(&self.messages))
+            .then(|| close_round(&self.messages, first))
             .flatten();
         if let Some(messages) = &round {
             self.keep_turn(messages);
@@ -270,10 +284,10 @@ const CALL_CUT_OFF: &str = "This call did not finish: the session was stopped wh
 const CALL_NOT_REACHED: &str = "This call did not run: the daemon was restarted before its turn \
                                 came. Make it again if it is still needed.";
 
-/// `messages` with a result for every call of its last round that has none: the first is the one
-/// that was running, the others never started. `None` when the conversation does not end in such a
-/// round.
-fn close_round(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
+/// `messages` with a result for every call of its last round that has none: `first` for the first
+/// of them, and that they never started for the others. `None` when the conversation does not end in
+/// such a round.
+fn close_round(messages: &[ChatMessage], first: &str) -> Option<Vec<ChatMessage>> {
     let results = messages
         .iter()
         .rev()
@@ -285,7 +299,7 @@ fn close_round(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
         return None;
     };
     let open = tool_calls.get(results..).filter(|open| !open.is_empty())?;
-    let texts = std::iter::once(CALL_CUT_OFF).chain(std::iter::repeat(CALL_NOT_REACHED));
+    let texts = std::iter::once(first).chain(std::iter::repeat(CALL_NOT_REACHED));
     let closed = open
         .iter()
         .zip(texts)

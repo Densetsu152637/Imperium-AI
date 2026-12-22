@@ -1,7 +1,8 @@
-// Delegated tasks as a compact list: one line per subagent with its status, title, and how long
-// it has run (its task id, model, and cost on hover). Choosing one opens its log in the main
-// session panel (AgentView), where it can be messaged and steered. A subagent paused by a
-// steering message to the root offers Resume and Cancel in its menu too.
+// Delegated tasks as a compact list: one row per subagent with its status, title, and how long
+// it has run. Its model, cost and task id are a second line where the panel is wide enough, and
+// a tooltip on hover and keyboard focus at every width (never a native title). Choosing one opens
+// its log in the main session panel (AgentView), where it can be messaged and steered. A subagent
+// paused by a steering message to the root offers Resume and Cancel in its menu too.
 
 import { BookOpen, CircleX, PanelTop, Play } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -18,6 +19,7 @@ import {
 } from "@imperium/client";
 import { Badge, EmptyState } from "@imperium/ui";
 import { Menu, type MenuItem } from "../components/Menu";
+import { Tooltip } from "../components/Tooltip";
 import { modelName, useModelNames } from "../models/modelNames";
 import type { KnowledgeCard } from "@imperium/protocol";
 
@@ -103,17 +105,17 @@ function AgentRow({
   const elapsed = taskElapsed(task, now);
   const paused = task.status === "paused";
   const note = rowNote(card);
-  const hover = [
+  const halted = stopped && task.status === "running";
+  const model = modelName(aliases, task.model);
+  const cost = formatCost(task.costUsd);
+  // Everything about the row, a line each: the tooltip's text.
+  const details = [
     `${task.title} (${task.taskId})`,
-    `${status} · ${modelName(aliases, task.model)} · ${formatCost(task.costUsd)}`,
-    stopped && task.status === "running" ? "Halted while the session is stopped" : "",
+    `${status} · ${model} · ${cost}`,
+    halted ? "Halted while the session is stopped" : "",
     note ? `Knowledge agent: ${note.title}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
-  const items: MenuItem[] = [
-    { label: "Open log", icon: PanelTop, onSelect: () => onOpen?.(task.taskId), disabled: !onOpen },
-  ];
+  ].filter(Boolean);
+  const items: MenuItem[] = onOpen ? [{ label: "Open log", icon: PanelTop, onSelect: () => onOpen(task.taskId) }] : [];
   if (paused && onResume) {
     items.push({ label: "Resume", icon: Play, onSelect: () => void onResume(task.taskId, RESUME_TEXT).catch(() => {}) });
   }
@@ -126,27 +128,48 @@ function AgentRow({
   if (card && onRetire) {
     items.push({ label: "Retire knowledge agent", icon: CircleX, onSelect: () => void onRetire(task.taskId).catch(() => {}) });
   }
+  const line = (
+    <>
+      <span className={`status-dot task-${status}`} role="img" aria-label={status} />
+      <span className="name">{task.title}</span>
+      {note && (
+        // What it knows about is in the row's tooltip, so the badge needs none of its own.
+        <Badge tone="accent" className="knowledge" focusable={false}>
+          {note.badge}
+        </Badge>
+      )}
+      {elapsed !== null && <span className="agent-elapsed">{formatElapsed(elapsed)}</span>}
+      <span className="agent-row-sub">
+        {model} · {cost} · {task.taskId}
+        {halted && " · halted while the session is stopped"}
+      </span>
+    </>
+  );
   return (
     <li>
       <div className="row nav-row agent-row">
-        <button
-          type="button"
-          className={`row-main agent-row-main${open ? " selected" : ""}`}
-          aria-current={open ? "true" : undefined}
-          title={hover}
-          onClick={() => onOpen?.(task.taskId)}
-          disabled={!onOpen}
-        >
-          <span className={`status-dot task-${status}`} role="img" aria-label={status} />
-          <span className="name">{task.title}</span>
-          {note && (
-            <Badge tone="accent" className="knowledge" title={note.title} focusable={false}>
-              {note.badge}
-            </Badge>
-          )}
-          {elapsed !== null && <span className="agent-elapsed">{formatElapsed(elapsed)}</span>}
-        </button>
-        <Menu label={`More for ${task.title}`} items={items} />
+        {onOpen ? (
+          <Tooltip
+            text={details.map((detail, index) => (
+              <span key={index} className="agent-row-detail">
+                {detail}
+              </span>
+            ))}
+          >
+            <button
+              type="button"
+              className={`row-main agent-row-main${open ? " selected" : ""}`}
+              aria-current={open ? "true" : undefined}
+              onClick={() => onOpen(task.taskId)}
+            >
+              {line}
+            </button>
+          </Tooltip>
+        ) : (
+          // Nothing to open it in (no session panel): the row is text, not a dead button.
+          <div className="row-main agent-row-main">{line}</div>
+        )}
+        {items.length > 0 && <Menu label={`More for ${task.title}`} items={items} />}
       </div>
     </li>
   );

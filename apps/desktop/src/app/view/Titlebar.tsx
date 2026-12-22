@@ -3,7 +3,7 @@
 
 import { Cpu, PackageSearch, PanelLeft, PanelRight, Plug, Puzzle, Settings } from "lucide-react";
 
-import { Badge } from "@imperium/ui";
+import { Badge, COPY } from "@imperium/ui";
 
 import { formatShortcut } from "../../commands/registry";
 import { IconButton } from "../../components/IconButton";
@@ -32,9 +32,14 @@ export type TitlebarProps = {
 /** Why the panel editor cannot open in a narrow window, and what to do. */
 const NARROW_LAYOUT_REASON = "Editing the layout needs a window at least 600 px wide. Widen the window, then try again.";
 
-/** The daemon's name and version, or how the connection stands. */
-const connectionText = (status: Status): string =>
-  status.kind === "connected" ? `${status.client.daemon?.daemon.name} ${status.client.daemon?.daemon.version}` : status.kind === "connecting" ? "Connecting…" : "Disconnected";
+/**
+ * Imperium Core under the one name every view gives it (the copy table) with its version, or how
+ * the connection stands.
+ */
+const connectionText = (status: Status): string => {
+  if (status.kind === "connected") return [COPY.core, status.client.daemon?.daemon.version].filter(Boolean).join(" ");
+  return status.kind === "connecting" ? "Connecting…" : "Disconnected";
+};
 
 /** The buttons on the right: help, the model browser and dialog, connectors, plugins, the panel editor and Settings. */
 function TitlebarTools({ state, startTour }: Pick<TitlebarProps, "state" | "startTour">) {

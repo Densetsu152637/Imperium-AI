@@ -593,7 +593,7 @@ async fn an_always_allow_in_unsorted_is_refused_and_adds_no_global_rule() {
     let before = call(&mut connection, "permissions.get", json!({}))
         .await
         .unwrap();
-    let rule = json!({"tool": "run_command", "pattern": "cargo", "action": "allow"});
+    let rule = json!({"tool": "run_command", "pattern": "git status", "action": "allow"});
     let error = call(
         &mut connection,
         "permissions.add_rule",
