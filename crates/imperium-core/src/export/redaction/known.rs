@@ -245,15 +245,12 @@ fn names(
         .into_iter()
         .filter_map(|name| Some((name.clone(), name.parse().ok()?)))
         .collect();
-    let own = crate::ratio_state::key_names(session)
-        .map_err(|_| RedactionError::Unreadable("the session's Ratio key".into()))?;
     let listed = state
         .secrets()
         .stored_names()
         .map_err(|_| RedactionError::Unreadable("the list of stored secrets".into()))?;
     let internal = SecretName::internal(crate::openai::TOKEN_SECRET);
-    for name in own
-        .into_iter()
+    for name in crate::ratio_state::key_names(session)
         .chain([internal])
         .chain(listed.into_iter().flatten())
     {

@@ -38,9 +38,11 @@ fn key_name(session: &str) -> Result<SecretName, String> {
 }
 
 /// The secret keys a session's Ratio state uses: its own, and the user's tape key. They are named
-/// only, so nothing is read or made.
-pub(crate) fn key_names(session: &str) -> Result<[SecretName; 2], String> {
-    Ok([key_name(session)?, secret(TAPE_KEY.to_owned())?])
+/// only, so nothing is read or made. A session whose id makes no secret name has no key.
+pub(crate) fn key_names(session: &str) -> impl Iterator<Item = SecretName> {
+    [key_name(session), secret(TAPE_KEY.to_owned())]
+        .into_iter()
+        .flatten()
 }
 
 fn head_name(session: &str, agent: &str) -> Result<SecretName, String> {
