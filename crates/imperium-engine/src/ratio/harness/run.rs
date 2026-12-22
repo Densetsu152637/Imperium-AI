@@ -334,6 +334,7 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.plan = side.plan.clone();
     config.preamble = side.preamble.clone();
     config.safe_points = side.safe_points.clone();
+    config.effort = Some(Arc::clone(&side.effort));
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),

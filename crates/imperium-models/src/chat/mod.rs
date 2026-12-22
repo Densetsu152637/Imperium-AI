@@ -461,14 +461,8 @@ pub(crate) fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> s
     }
     if let Some(effort) = request.effort {
         style.apply(&mut body, effort);
-        // llama.cpp has no per-request thinking budget, but its chat template switches
-        // thinking with `enable_thinking`. Only `low` on a slot (a local llama.cpp model)
-        // sends it, as false; every other effort sends nothing, so those request bodies are
-        // as they were and the template's own default applies (also when adaptive effort
-        // returns from `low`). An explicit `extra_body` is merged over it (`merge_extra`).
-        if request.slot.is_some() && effort == Effort::Low {
-            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-        }
+        // No effort switches thinking off: `RequestSeam::thinking_off` does, on every local
+        // server, and the engine bounds how long a local model thinks at each effort.
     }
     body
 }

@@ -257,6 +257,7 @@ async fn interfere(supervisor: &Supervisor, model: &str) {
         priority: Priority::Interactive,
         prompt_tokens: Some(16),
         uncapped: false,
+        extra_reply: 0,
     };
     let first = supervisor
         .acquire_with(model, "session/x", small)
@@ -447,6 +448,7 @@ async fn a_fork_fits_only_when_a_slot_is_free_for_it() {
         priority: Priority::Interactive,
         prompt_tokens: Some(16),
         uncapped: false,
+        extra_reply: 0,
     };
     let busy = supervisor
         .acquire_with("emperor", "session/x", small)
@@ -485,6 +487,7 @@ async fn a_fork_saves_its_slot_under_its_last_lease_before_a_queued_call_takes_i
         priority: Priority::Interactive,
         prompt_tokens: Some(16),
         uncapped: false,
+        extra_reply: 0,
     };
     let _kept = supervisor.keep("emperor", HOLDER);
     // The fork holds one slot, another agent the other, and a third call is queued for a slot.

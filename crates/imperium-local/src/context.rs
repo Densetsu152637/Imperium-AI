@@ -30,10 +30,11 @@ const MAX_FIT_TOKENS: u32 = 1 << 24;
 /// Tokens of reply a call is assumed to need when replies are not capped.
 pub const UNCAPPED_REPLY_TOKENS: u32 = 8192;
 
-/// Tokens a call needs in the pool: its prompt and the reply it may generate. `None` when the
-/// prompt is unknown, so the need cannot be told.
-pub fn demand(prompt_tokens: Option<u32>, max_output_tokens: u32) -> Option<u32> {
-    let reply = reply_tokens(max_output_tokens);
+/// Tokens a call needs in the pool: its prompt, the reply it may generate, and what it may think
+/// beyond the reply cap (`extra_reply`). `None` when the prompt is unknown, so the need cannot be
+/// told.
+pub fn demand(prompt_tokens: Option<u32>, max_output_tokens: u32, extra_reply: u32) -> Option<u32> {
+    let reply = reply_tokens(max_output_tokens).saturating_add(extra_reply);
     prompt_tokens.map(|prompt| prompt.saturating_add(reply))
 }
 
@@ -563,9 +564,10 @@ mod tests {
 
     #[test]
     fn a_call_needs_its_prompt_and_its_reply() {
-        assert_eq!(demand(Some(1000), 512), Some(1512));
-        assert_eq!(demand(Some(1000), 0), Some(1000 + UNCAPPED_REPLY_TOKENS));
-        assert_eq!(demand(None, 512), None);
+        assert_eq!(demand(Some(1000), 512, 0), Some(1512));
+        assert_eq!(demand(Some(1000), 0, 0), Some(1000 + UNCAPPED_REPLY_TOKENS));
+        assert_eq!(demand(Some(1000), 512, 300), Some(1812));
+        assert_eq!(demand(None, 512, 300), None);
     }
 
     #[test]

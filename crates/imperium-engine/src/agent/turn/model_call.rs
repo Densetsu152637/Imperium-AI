@@ -10,7 +10,9 @@ use imperium_models::{Completion, ModelError};
 use super::run::TurnRun;
 use super::*;
 use crate::runtime::CallTicket;
-use crate::thinking::{ThinkingWatch, no_answer, resume_messages};
+use crate::thinking::{
+    ThinkingAllowance, ThinkingWatch, most_tokens, no_answer, repeats, resume_messages, side_call,
+};
 
 /// What a model call returned.
 pub(super) type ModelResult = Result<Completion, ModelError>;
@@ -49,6 +51,16 @@ struct Retries {
 struct Resume {
     /// The end of that reasoning; none when it only went round in circles.
     notes: Option<String>,
+}
+
+/// How one request may think and how much it reads, settled before it waits for its slot: an
+/// effort changed meanwhile applies to the next one.
+struct Plan {
+    /// The effort the request carries.
+    effort: Option<Effort>,
+    /// `None` is no limit.
+    allowance: Option<ThinkingAllowance>,
+    prompt_tokens: u32,
 }
 
 /// A request that got an answer.
@@ -113,11 +125,22 @@ impl Agent {
         let prompt_tokens = self
             .prompt_estimate(&run.tool_texts)
             .saturating_add(notes.map_or(0, notes_tokens));
+        let effort = self.call_effort();
+        let plan = Plan {
+            effort,
+            allowance: self.thinking_allowance(effort),
+            prompt_tokens,
+        };
+        // A resend does not think, so it needs no room for it.
+        let extra_reply = match (&plan.allowance, resume) {
+            (Some(allowance), None) => allowance.extra_reply(),
+            _ => 0,
+        };
         let mut stop = self.shared.controls.stop_signal();
         let opened = tokio::select! {
             biased;
             Ok(_) = stop.wait_for(|stopped| *stopped) => None,
-            opened = self.client(&run.holder, prompt_tokens, retries.uncapped) => Some(opened),
+            opened = self.client(&run.holder, prompt_tokens, retries.uncapped, extra_reply) => Some(opened),
         };
         let ticket = match opened {
             Some(Ok(ticket)) => ticket,
@@ -131,7 +154,9 @@ impl Agent {
             }
         };
         let queue_wait = ticket.queue_wait();
-        let streaming = self.stream_request(&ticket, &run.tools, resume).await;
+        let streaming = self
+            .stream_request(&ticket, &run.tools, &plan, resume)
+            .await;
         let client = ticket.client.clone();
         drop(ticket);
         // Thinking that no reply text followed (the call went on to tool calls, failed
@@ -172,11 +197,12 @@ impl Agent {
     /// Streams the request, emitting the model's reasoning and reply as they arrive. The
     /// request is cancelled when the user stops the session (it is sent again on resume) or,
     /// for a pausable subagent, steers the root. A local model's thinking is ended when it
-    /// passes its allowance or repeats itself; the result is then a reply cut with no answer.
+    /// passes its limit or repeats itself; the result is then a reply cut with no answer.
     async fn stream_request(
         &mut self,
         ticket: &CallTicket,
         tools: &[ToolSpec],
+        plan: &Plan,
         resume: Option<&Resume>,
     ) -> Streaming {
         // A variant's edits of the root's tools: what the model reads is renamed and
@@ -193,20 +219,27 @@ impl Agent {
             tools: shown_tools.as_deref().unwrap_or(tools),
             slot: ticket.slot(),
             max_tokens: ticket.max_tokens(),
-            // On a llama.cpp slot `low` is what turns thinking off.
+            // The least, for a server that cannot switch thinking off (`seam`).
             effort: if resume.is_some() {
                 Some(Effort::Low)
             } else {
-                self.call_effort()
+                plan.effort
             },
         };
+        // Off on every local server, whether or not it pins requests to slots.
+        let seam = side_call(resume.is_some());
         let capped = request.max_tokens.is_some();
         let reserved_output = request.max_tokens;
         let started = Instant::now();
         let mut first_text = None;
         let mut thinking_since: Option<Instant> = None;
         let mut thinking = if self.model.local {
-            ThinkingWatch::local(self.shared.runtime.thinking_allowance(&self.model))
+            let most = most_tokens(
+                request.max_tokens,
+                self.known_window(&self.model),
+                plan.prompt_tokens,
+            );
+            ThinkingWatch::local(plan.allowance.map(|allowance| allowance.within(most)))
         } else {
             ThinkingWatch::counting()
         };
@@ -242,7 +275,9 @@ impl Agent {
         };
         let mut stop = self.shared.controls.stop_signal();
         let streamed = tokio::select! {
-            result = ticket.client.stream_deltas(request, &mut on_delta) => Streamed::Done(result),
+            result = ticket.client.stream_seam(request, &seam, &mut on_delta) => {
+                Streamed::Done(result.map(|sent| sent.completion))
+            }
             // Dropping the request ends the generation, as a stop does.
             () = thought_out.notified() => Streamed::Done(Ok(no_answer())),
             () = maybe_signalled(self.pause.as_mut()) => Streamed::Paused,
@@ -281,6 +316,8 @@ impl Agent {
         retries.resume = Some(Resume {
             notes: thinking.notes(),
         });
+        // Also when the thinking came after a reply that was cut: the resend has a cap of its own.
+        retries.uncapped = false;
         ControlFlow::Continue(())
     }
 
@@ -306,7 +343,11 @@ impl Agent {
         // again with the whole context; one sent uncapped would only fail the same way.
         if self.model.local && !retries.uncapped && capped {
             let cut = match &result {
-                Ok(completion) => completion.finish_reason.as_deref() == Some("length"),
+                // One that went round in circles would only do so for longer.
+                Ok(completion) => {
+                    completion.finish_reason.as_deref() == Some("length")
+                        && !repeats(&completion.text)
+                }
                 // A prompt the server refused as too large fails the same way uncapped; it
                 // goes to the compaction below instead.
                 Err(error) => error.is_context_overflow() && !error.is_prompt_too_large(),

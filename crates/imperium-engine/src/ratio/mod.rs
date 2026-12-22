@@ -100,6 +100,7 @@ pub use observe::{CallDone, Observer, SafePoints, TextSink};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
 pub use program::{MainSystemText, Program, ProgramError, compile};
 pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
+pub(crate) use thinking::EffortNow;
 pub use turn::{
     EntryInput, Reply, TapeMode, TaskStart, TurnExtras, TurnInput, TurnOutcome, run_entry,
     run_turn, run_turn_with,
@@ -156,6 +157,8 @@ pub struct HostConfig {
     pub observer: Option<Arc<dyn Observer>>,
     /// What waits for the next safe point (steering, background notices).
     pub safe_points: Option<Arc<dyn SafePoints>>,
+    /// The effort a local model's calls have when the program sets none.
+    pub(crate) effort: Option<thinking::EffortNow>,
     /// Runs the program's tool calls through the engine's dispatch (the agent whose turn the
     /// harness runs). Without one, a tool call is checked and then answered `Unsupported`.
     pub dispatcher: Option<Arc<dyn Dispatcher>>,
@@ -216,6 +219,7 @@ impl HostConfig {
             text: None,
             observer: None,
             safe_points: None,
+            effort: None,
             dispatcher: None,
             classes: ClassTable::default(),
             redact_key: None,
@@ -258,6 +262,7 @@ pub struct RatioHost {
     text: Option<Arc<dyn TextSink>>,
     observer: Option<Arc<dyn Observer>>,
     safe_points: Option<Arc<dyn SafePoints>>,
+    effort: Option<thinking::EffortNow>,
     /// Conversations whose labelling the observer was told of.
     announced: Mutex<std::collections::BTreeSet<i64>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
@@ -408,6 +413,7 @@ impl RatioHost {
             text: config.text,
             observer: config.observer,
             safe_points: config.safe_points,
+            effort: config.effort,
             announced: Mutex::new(std::collections::BTreeSet::new()),
             prepared: Mutex::new(None),
             changes: config.changes,
