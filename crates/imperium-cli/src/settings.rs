@@ -175,11 +175,17 @@ fn value(def: &SettingDef, values: Vec<String>) -> anyhow::Result<Json> {
             text.parse::<f64>()
                 .map_err(|_| anyhow!("{} takes a number", def.key))?,
         ),
-        // `runtime.llamacpp.context` takes `auto` or a number; the registry reads both.
-        _ if def.key == "runtime.llamacpp.context" => match text.parse::<u64>() {
-            Ok(tokens) => Json::from(tokens),
-            Err(_) => Json::from(text),
-        },
+        // These take `auto` or a number; the registry reads both.
+        _ if matches!(
+            def.key,
+            "runtime.llamacpp.context" | "runtime.llamacpp.initial_pool"
+        ) =>
+        {
+            match text.parse::<u64>() {
+                Ok(tokens) => Json::from(tokens),
+                Err(_) => Json::from(text),
+            }
+        }
         _ => Json::from(text),
     })
 }
@@ -223,6 +229,10 @@ mod tests {
         assert_eq!(
             of("runtime.llamacpp.context", &["16384"]).unwrap(),
             Json::from(16384)
+        );
+        assert_eq!(
+            of("runtime.llamacpp.initial_pool", &["auto"]).unwrap(),
+            Json::from("auto")
         );
         assert!(of("pets.enabled", &["maybe"]).is_err());
         assert!(of("policy.personality", &["a", "b"]).is_err());

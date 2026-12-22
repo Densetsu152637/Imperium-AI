@@ -12,7 +12,7 @@
   height: calc(7 * var(--px));
   margin-right: var(--sp-2);
   border-radius: var(--radius-full);
-  background: var(--accent);
+  background: var(--accent-strong);
   vertical-align: 0.05em;
   animation: pulse var(--dur-pulse) var(--ease-standard) infinite;
 }

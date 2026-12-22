@@ -1,7 +1,6 @@
 //! What one pass owes one pull request: reads its state, decides which work is due (review
 //! feedback, a merge conflict or failing checks), takes it in the ledger and starts the wake.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use imperium_github::{Check, GitHub, PrStatus};
@@ -175,11 +174,15 @@ async fn choose_place(
     notice: &Notice<'_>,
 ) -> Option<Place> {
     let (repo, number) = (entry.repo.as_str(), entry.number);
-    let owner = entry
-        .owner
-        .as_deref()
-        .and_then(|id| state.load_session(id))
-        .filter(|session| owns(state, session, repo, number));
+    let mut owner = None;
+    if let Some(session) = entry.owner.as_deref().and_then(|id| state.load_session(id)) {
+        // The check walks folders and runs git: not on an async worker.
+        let (daemon, held, name) = (Arc::clone(state), Arc::clone(&session), repo.to_string());
+        let owned = tokio::task::spawn_blocking(move || owns(&daemon, &held, &name, number))
+            .await
+            .unwrap_or(false);
+        owner = owned.then_some(session);
+    }
     let Some(session) = owner else {
         return Some(Place::Replacement(
             "the session that owned this pull request was deleted or archived, or is no longer bound to it"
@@ -199,14 +202,20 @@ async fn choose_place(
         );
         return None;
     }
-    match checkout_problem(
-        Path::new(session.project_dir()),
-        repo,
-        &pr.head_ref,
-        &pr.head_sha,
+    // The checkout of the repository the session works in (its own folder, or the one under
+    // a parent folder the pull request's repository was found in).
+    // A checkout gone since the check is not owned: the work goes to a replacement session.
+    let dir = match crate::pr_monitor::work_folder(
+        Arc::clone(&session),
+        repo.to_string(),
+        Some(pr.head_ref.clone()),
     )
     .await
     {
+        Ok(dir) => std::path::PathBuf::from(dir),
+        Err(reason) => return Some(Place::Replacement(reason)),
+    };
+    match checkout_problem(&dir, repo, &pr.head_ref, &pr.head_sha).await {
         Some(problem) => Some(Place::Replacement(problem)),
         None => Some(Place::Owner(session)),
     }

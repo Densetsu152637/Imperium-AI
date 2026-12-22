@@ -1041,7 +1041,7 @@ count:
 - the same call (tool name and arguments, keys sorted and whitespace ignored) with the same
   result (compared by hash) that many times one right after the other, within the last
   `agents.loop_window` (12) calls;
-- a cycle of 2 to 4 calls, calls and results alike, that came round that many times with
+- a cycle of 2 to 8 calls, calls and results alike, that came round that many times with
   nothing between;
 - the same reply text in that many rounds in a row, none of which brought a result not seen before.
 
@@ -1053,9 +1053,9 @@ value (a timestamp, an elapsed time) is a new result each time, so such a loop i
 naming what repeated and telling it to change approach or finish, and shows the user a `notice`
 event. The counting starts again, and a second detection in the same turn ends it, unless
 `agents.loop_window` calls that did not repeat came in between (then the next is a first
-detection again): `turn_failed`
+detection again; only calls not seen lately count toward that, so a cycle that goes on after the warning is stopped): `turn_failed`
 with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
-attention and `wait_for_turn` reports it. Evaluation runs do not use the guard. The protocol has
+attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Evaluation runs do not use the guard. The protocol has
 no new field or value.
 
 ## Context management
@@ -1130,12 +1130,16 @@ turn. The desktop shows it in the session's *Context and outputs* section
 
 - **Mid-turn compaction (implemented):** each agent, the root and every subagent, checks before
   each model call whether the next request would reach `context.auto_compact_at` (default
-  `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window. The size is the latest call's reported
+  `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window, or earlier
+  for a local model when that share would leave less room than its reply's reserve (its reply
+  cap, `runtime.llamacpp.max_output_tokens` or its own; 8,192 tokens when uncapped): a local
+  model's KV pool cannot grow past its window, so the reply must fit; never below half the window.
+  A hosted model's trigger is the share alone. The size is the latest call's reported
   prompt tokens plus an estimate of the messages added since, or an estimate of the whole request
   before any call has reported. At or past it, the agent runs the [same
   compaction](#switching-models-and-compaction) a model switch uses, emits `compaction_started`
   and `context_compacted`, and carries on with the turn. It needs a known window (the model
-  table's, a local model's planned one); without one nothing happens. It never loops: another
+  table's; for a local model the one it is served or planned with, or the table's when smaller); without one nothing happens. It never loops: another
   attempt waits for at least two new messages, a compaction that did not shrink the conversation
   stops further attempts for that turn, and a failed one is a notice (not tried again until the
   conversation has grown) while the turn continues with the conversation as it is. A

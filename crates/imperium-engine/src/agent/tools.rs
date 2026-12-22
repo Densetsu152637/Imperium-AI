@@ -1184,7 +1184,11 @@ impl Agent {
     /// tool's validation, the session's rules and mode, the safety floor, hooks, approvals and
     /// events). The call starts through its gate; when the host drops the reply (an abort, a
     /// deadline, a withdrawal) the call is dropped where it is.
-    pub(super) async fn serve_dispatch(&mut self, job: crate::ratio::DispatchJob) {
+    pub(super) async fn serve_dispatch(
+        &mut self,
+        job: crate::ratio::DispatchJob,
+        watch: &RatioLoopWatch,
+    ) {
         let crate::ratio::DispatchJob { call, mut reply } = job;
         // The host already gave up on it (an abort, a deadline, a withdrawal) before it was
         // picked up: nothing of it starts.
@@ -1276,6 +1280,12 @@ impl Agent {
         self.dispatch_scope = None;
         self.dispatch_ledger = None;
         if let Some(done) = done {
+            let effective = effective_call(&tool_call);
+            watch.record(
+                &effective.function.name,
+                &effective.function.arguments,
+                &done.text,
+            );
             let _ = reply.send(done);
         }
     }

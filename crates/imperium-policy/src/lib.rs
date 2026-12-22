@@ -4,6 +4,7 @@
 
 #![warn(unreachable_pub)]
 
+pub mod auto_scope;
 mod floor;
 mod git_rules;
 #[cfg(test)]

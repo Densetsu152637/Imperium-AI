@@ -6,7 +6,7 @@ on:
     # label change re-runs it, so the `security` label (Windows and Linux both required) takes effect.
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   push:
-    branches: [main, experimental]
+    branches: [main, experimental, 'train/**']
   merge_group:
 
 permissions:
@@ -20,8 +20,7 @@ jobs:
   detect:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # checks and pull-requests: base-green.sh reads the CI gate of the commit a docs-only change
-    # branched from, or of the pull request that produced it (read only).
+    # Read the base commit's CI verdict (base-green.sh).
     permissions:
       contents: read
       checks: read
@@ -37,25 +36,24 @@ jobs:
       harnesses: ${{ steps.detect.outputs.harnesses }}
       docs_only: ${{ steps.detect.outputs.docs_only }}
       base_green: ${{ steps.detect.outputs.base_green }}
-      # false only for a docs-only change whose base passed CI; the build and test jobs gate on it.
-      code: ${{ steps.detect.outputs.code }}
-      # Whether the Windows legs of rust, limits and script-worker run: always, except on a pull
-      # request into experimental that touches no OS-specific code and has no `security` label.
-      windows: ${{ steps.detect.outputs.windows }}
+      full_train: ${{ steps.train.outputs.full }}
+      code: ${{ steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true' }}
+      train_push: ${{ github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/') }}
+      train_light: ${{ steps.train.outputs.light }}
+      train_security: ${{ steps.train.outputs.security }}
+      windows: ${{ steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || steps.detect.outputs.windows == 'true' }}
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
-      # code, and not a draft pull request: the build and test jobs gate on this too.
-      heavy: ${{ github.event.pull_request.draft != true && steps.detect.outputs.code }}
+      heavy: ${{ github.event.pull_request.draft != true && steps.train.outputs.light != 'true' && (steps.train.outputs.full == 'true' || steps.train.outputs.security == 'true' || (startsWith(github.base_ref, 'release/') && contains(github.event.pull_request.labels.*.name, 'security')) || steps.detect.outputs.code == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # detect.sh's change detection and its bootstrap, tested on scratch repositories, and the CI
-      # gate's verdict on hand-made results.
       - name: Test the change detection and the gate
         run: |
           bash scripts/ci/test-detect.sh
           bash scripts/ci/test-detect-bootstrap.sh
           bash scripts/ci/test-gate.sh
+          bash scripts/ci/test-ci-os-status.sh
           bash scripts/ci/test-gate-any-os.sh
           bash scripts/ci/test-stable-markers.sh
           bash scripts/ci/test-check-nsis-hooks.sh
@@ -70,10 +68,28 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           GH_TOKEN: ${{ github.token }}
-        # On a pull request or merge group the change's own detect.sh reports what exists and the
-        # presence answer, and the base commit's detect.sh and base-green.sh decide code, docs_only
-        # and base_green, so a change cannot rewrite its own classification (detect-bootstrap.sh).
+        # The base commit owns the docs fast-path decision.
         run: bash scripts/ci/detect-bootstrap.sh
+      - id: train
+        if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || ((github.base_ref == 'experimental' || github.base_ref == 'main') && startsWith(github.head_ref, 'release/')))
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+          SECURITY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
+        # The base commit decides whether the change requires security coverage. The train's own
+        # pull request gets the full suites whatever that says.
+        run: |
+          if [[ ( "$BASE_REF" == experimental || "$BASE_REF" == main ) && "$HEAD_REF" == release/* ]]; then
+            printf 'full=true\n' >> "$GITHUB_OUTPUT"
+          fi
+          policy="$(mktemp)"
+          trap 'rm -f "$policy"' EXIT
+          if git show "$DIFF_BASE:scripts/ci/detect-train.sh" > "$policy"; then
+            bash "$policy" >> "$GITHUB_OUTPUT"
+          else
+            printf 'light=false\nsecurity=true\n' >> "$GITHUB_OUTPUT"
+          fi
 
   docs:
     runs-on: ubuntu-latest
@@ -101,12 +117,10 @@ jobs:
         with:
           args: -color
 
-  # The fast-fail stage of a pull request: formatting and clippy of the workspace on Linux, a few
-  # minutes, before the long test legs start. A lint failure used to be found after the 30 minute
-  # Windows leg; now those legs are skipped and the gate fails here. Draft pull requests run it too.
+  # Rust format and clippy fail fast before the test legs start.
   lint:
     needs: detect
-    if: github.event_name == 'pull_request' && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: (github.event_name == 'pull_request' || needs.detect.outputs.train_push == 'true') && needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -135,9 +149,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only for main and tags (owner, 2026-12-16). Windows on a pull request into experimental
-        # only when detect says so (OS-specific paths or the `security` label, scripts/ci/detect.sh).
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
+        # Full train and main validation include macOS. Experimental PRs add Windows for
+        # OS-specific paths or the `security` label (scripts/ci/detect.sh).
+        os: ${{ fromJSON((needs.detect.outputs.train_push == 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 70
     steps:
@@ -180,13 +194,10 @@ jobs:
           IMPERIUM_REQUIRE_BROWSER: '1'
         run: bash scripts/check-rust.sh
 
-  # Lint, typecheck, unit tests and the build. The end-to-end journeys are web-e2e below: a standardised
-  # test of a pull request into experimental is this job, the journeys run beside it and report.
-  # Runs when the interface, the shared packages or the workspace's package files change (a pull
-  # request; a push runs it always).
+  # Ordinary release nodes run lint and typechecking only.
   web:
     needs: detect
-    if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
+    if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true' && (needs.detect.outputs.heavy == 'true' || needs.detect.outputs.train_light == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -199,14 +210,12 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: bash scripts/check-web.sh
+      - run: bash scripts/check-web.sh "$CHECK_MODE"
         env:
+          CHECK_MODE: ${{ needs.detect.outputs.train_light == 'true' && 'lint' || 'full' }}
           SKIP_E2E: '1'
 
-  # The interface's end-to-end journeys in Chromium AND WebKit (WebKit is the engine Tauri uses on
-  # Linux and macOS, so both browsers stay on every pull request that touches the interface). On a
-  # pull request into experimental it is informational (the owner's merge rule: e2e after the merge);
-  # on a push, a merge group and a pull request into main the `CI gate` requires it.
+  # Desktop journeys in Chromium and WebKit.
   web-e2e:
     needs: detect
     if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
@@ -240,14 +249,14 @@ jobs:
       - run: bash scripts/check-web.sh e2e
       # The journeys' end states in every theme and window size (apps/desktop/e2e/matrix.ts), for a
       # person and for browser verification; kept whether the checks passed or not.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && needs.detect.outputs.train_push != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-matrix
           path: apps/desktop/test-results/matrix
           if-no-files-found: ignore
           retention-days: 7
-      - if: failure()
+      - if: failure() && needs.detect.outputs.train_push != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-traces
@@ -276,8 +285,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only for main and tags (owner, 2026-12-16): PRs into experimental need Linux or Windows.
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
+        # Full train and main validation include macOS. Experimental runs use Linux and Windows.
+        os: ${{ fromJSON((needs.detect.outputs.train_push == 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -373,7 +382,7 @@ jobs:
           grep -q 'http://llamacpp:8080/v1' /tmp/explain
           docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml down --volumes --remove-orphans
 
-  # Plugin approval end to end with the OS presence check, only when the change touches it.
+  # Plugin approval end to end for merge-train pushes and changes touching the presence check.
   presence-e2e:
     needs: detect
     if: needs.detect.outputs.presence == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
@@ -390,28 +399,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Monty pin
-        run: bash scripts/ci/check-monty-pin.sh
-      # The SearXNG pin agreeing with its lock, and a commit change coming with a lock change.
-      - name: SearXNG pin
+      - name: Dependency pins
         env:
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci/check-searxng-pin.sh
-      # The lock pins every requirement of the pinned commit (fetches that commit's requirements.txt).
-      - name: SearXNG lock covers the pinned commit
-        run: bash scripts/searxng-spike.sh lock-check
-      # The pin script on recorded API answers: ancestry, merge-time age, the engine lists and the
-      # review section.
-      - name: SearXNG pin script
-        run: bash scripts/ci/test-searxng-pin.sh
-      # One Ratio pin for the harnesses and the daemon.
-      - name: Ratio pin
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          bash scripts/ci/test-check-ratio-pin.sh
-          bash scripts/ci/check-ratio-pin.sh
+        run: bash scripts/ci/check-pins.sh
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
@@ -446,7 +438,7 @@ jobs:
           FUZZ_SECONDS: '600'
         run: bash scripts/ci/fuzz-remote-proto.sh
       # The input that crashed, for reproducing with `cargo +nightly fuzz run decode <file>`.
-      - if: failure()
+      - if: failure() && needs.detect.outputs.train_push != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remote-proto-fuzz-artifacts
@@ -463,8 +455,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only for main and tags (owner, 2026-12-16). Windows as for `rust` above.
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","ubuntu-24.04-arm","macos-latest","windows-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-22.04","ubuntu-24.04-arm"]')) }}
+        # The same OS rules as the Rust matrix above, with a Linux ARM64 leg.
+        os: ${{ fromJSON((needs.detect.outputs.train_push == 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","ubuntu-24.04-arm","macos-latest","windows-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","ubuntu-24.04-arm","windows-latest"]' || '["ubuntu-22.04","ubuntu-24.04-arm"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -495,9 +487,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS only for main and tags (owner, 2026-12-16). Windows on a pull request into experimental
-        # only when detect says so (OS-specific paths or the `security` label, scripts/ci/detect.sh).
-        os: ${{ fromJSON((github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
+        # Full train and main validation include macOS. Experimental PRs add Windows for
+        # OS-specific paths or the `security` label (scripts/ci/detect.sh).
+        os: ${{ fromJSON((needs.detect.outputs.train_push == 'true' || github.base_ref == 'main' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) && '["ubuntu-22.04","windows-latest","macos-latest"]' || (needs.detect.outputs.windows == 'true' && '["ubuntu-22.04","windows-latest"]' || '["ubuntu-22.04"]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -660,8 +652,7 @@ jobs:
             exit 1
           fi
 
-  # The Emperor, Consul and worker harnesses (Ratio source): Ratio's checker and the
-  # scripted-host driver tests, at the Ratio commit pinned in harnesses/RATIO_REV.
+  # Ratio checker and scripted-host tests at the pinned revision.
   harnesses:
     needs: detect
     if: needs.detect.outputs.harnesses == 'true' && needs.detect.outputs.code == 'true' && needs.detect.outputs.heavy == 'true'
@@ -711,40 +702,37 @@ jobs:
         shell: bash
         run: RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh
 
-  # A pull request into `experimental` has its own gate below (`gate-any-os`, named `CI gate
-  # (experimental)`): this one is skipped there. The names differ so that the only check called
-  # `CI gate` (the one branch protection on main requires) is this gate: a skipped twin of the same
-  # name would read as success before this gate, which waits for every leg, has a check run at all.
+  # Keep staging evidence separate even if detect fails.
   gate:
-    name: CI gate
+    name: CI gate${{ (github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/')) && ' (staging)' || startsWith(github.base_ref, 'release/') && ' (release train)' || '' }}
     if: ${{ always() && !(github.event_name == 'pull_request' && github.base_ref == 'experimental') }}
     needs: [detect, docs, workflows, lint, rust, deny, remote-proto-fuzz, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, web-e2e, python, python-cas, presence-e2e, harnesses, server, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A failed or cancelled job fails it, and so does a skipped build or test job unless its
-      # code does not exist or detect chose the documentation fast path (scripts/ci/gate.sh).
       - name: Fail if any check failed or was skipped without a reason
         env:
           NEEDS: ${{ toJSON(needs) }}
+          TRAIN_PUSH: ${{ needs.detect.outputs.train_push }}
+          TRAIN_NODE: ${{ startsWith(github.base_ref, 'release/') }}
+          SECURITY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: bash scripts/ci/gate.sh
+      - name: Dependency pins for the release node
+        if: needs.detect.outputs.train_light == 'true'
+        env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/check-pins.sh
 
-  # The `CI gate` of a pull request into `experimental`, by the owner's merge rule (2026-12-20): a
-  # pull request merges once the STANDARDISED TESTS pass on one OS (normally Linux): lint, format,
-  # the unit and integration suites (rust, script-worker, the media and CAS sidecars, the web unit
-  # tests, the harness tests), docs and workflows. Everything else (the supply-chain checks, the
-  # limits, sandbox and D-Bus jobs, the end-to-end journeys, the relay fuzz, the server image and the
-  # bundle check) still runs and reports, but does not gate, and the gate does not wait for it.
-  # Each OS family of the standardised tests (rust, script-worker, python-cas) needs one green leg;
-  # they are not in `needs` (that waits for every leg): scripts/ci/gate-any-os.sh reads this run's
-  # job list through the API (actions: read) until each family has a green leg or has finished with
-  # none. A pull request labelled `security` (a security boundary) needs more: Windows AND Linux green
-  # for every family, plus limits, the Ubuntu 24.04 sandbox and confinement jobs, the D-Bus job and the
-  # Linux presence test. Merging experimental into main, pushes and merge groups use `gate`, which
-  # needs every job and every leg, macOS included.
+  # Experimental requires one green leg per family, or both OSes for security PRs.
   gate-any-os:
     name: CI gate (experimental)
     if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'experimental' }}
@@ -762,6 +750,7 @@ jobs:
       - name: Fail if a required check failed or was skipped without a reason
         env:
           NEEDS: ${{ toJSON(needs) }}
+          SECURITY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
           OS_FAMILIES: rust script-worker limits python-cas presence-e2e
           # Informational on a pull request into experimental: not in `needs`, not waited for.
           INFORMATIONAL: deny remote-proto-fuzz limits-dbus confine-24 sandbox-noble web-e2e server
@@ -773,8 +762,10 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           # The `security` label: Windows and Linux both required (also read live by the script).
-          SECURITY: ${{ contains(github.event.pull_request.labels.*.name, 'security') }}
+          SECURITY: ${{ needs.detect.outputs.train_security == 'true' || contains(github.event.pull_request.labels.*.name, 'security') }}
           BOTH_OS_FAMILIES: rust;script-worker;limits;python-cas
+          # A release train's pull request: Rust, deny, limits and sandbox jobs all gate.
+          FULL_TRAIN: ${{ needs.detect.outputs.full_train == 'true' && needs.detect.outputs.draft != 'true' }}
           # The families whose code exists and that detect did not skip (the documentation fast path,
           # a draft); limits only for a security pull request.
           FAMILIES: ${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && 'rust;script-worker;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.python_cas == 'true' && 'python-cas;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'limits;' || '' }}
@@ -782,17 +773,11 @@ jobs:
           REQUIRED_JOBS: ${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.rust == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'confine (ubuntu-24.04);sandbox-noble;limits-dbus;' || '' }}${{ needs.detect.outputs.heavy == 'true' && needs.detect.outputs.presence == 'true' && contains(github.event.pull_request.labels.*.name, 'security') && 'presence-e2e / presence e2e (linux);' || '' }}
         run: bash scripts/ci/gate-any-os.sh
 
-  # Per-platform stability markers (scripts/ci/stable-markers.sh): after a push to experimental
-  # (never a pull request, a fork or a self-hosted runner), the lightweight tag
-  # `experimental-stable-<os>` moves to this commit for each OS (windows, linux, macos) whose legs
-  # all passed; an OS that failed or did not run keeps its tag on the last commit that passed. The
-  # run summary tabulates it. Only this job holds `contents: write`; it checks out nothing but the
-  # script and runs on a GitHub-hosted runner. It cannot fail the run (continue-on-error): a tag
-  # ruleset that refuses the move shows as an error annotation.
+  # Update per-OS stability tags after experimental pushes.
   stable-markers:
     name: stable-markers
     needs: [gate]
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/experimental' && !github.event.repository.fork }}
+    if: ${{ always() && github.event_name == 'push' && github.event.ref == 'refs/heads/experimental' && !github.event.deleted && !github.event.repository.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true

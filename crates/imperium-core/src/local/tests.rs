@@ -182,13 +182,14 @@ async fn cpu_lane_listing_reports_the_lane_and_the_measured_speed() {
         "a model without settings gets the default slots, not `parallel`"
     );
     // The default context is `auto`: a model whose header does not say what it was trained
-    // for gets a modest ceiling, and the pool starts small.
+    // for gets a modest ceiling, and the default `initial_pool = "auto"` starts the pool at
+    // that ceiling, so one agent never makes it grow.
     assert!(coder.context_auto);
     assert_eq!(
         (coder.context, coder.pool_tokens, coder.pool_reserved_tokens),
         (
             imperium_local::context::UNKNOWN_TRAINED_CONTEXT,
-            settings.runtime.llamacpp.default_launch().pool_tokens,
+            imperium_local::context::UNKNOWN_TRAINED_CONTEXT,
             0
         )
     );

@@ -75,6 +75,19 @@ impl LocalModels for Supervisor {
         (context > 0).then_some(u64::from(context))
     }
 
+    fn reply_reserve(&self, id: &str) -> Option<u64> {
+        if !self.has_model(id) {
+            return None;
+        }
+        // A loaded server's reply cap (settings apply without a restart), else its launch's.
+        let loaded = lock(&self.state)
+            .loaded
+            .get(id)
+            .map(|loaded| loaded.pool.max_output_tokens.load(Ordering::SeqCst));
+        let cap = loaded.unwrap_or_else(|| self.launch(id).max_output_tokens);
+        Some(u64::from(context::reply_tokens(cap)))
+    }
+
     fn slots(&self, id: &str) -> Option<u32> {
         if !self.has_model(id) {
             return None;

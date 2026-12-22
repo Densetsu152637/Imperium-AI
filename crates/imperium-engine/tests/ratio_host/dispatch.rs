@@ -1,5 +1,20 @@
 use super::*;
 
+#[test]
+fn dispatch_refuses_unnegotiated_ratio_tool_answers() {
+    let rt = runtime();
+    let scope = session_scope();
+    let host = host_with(&rt, scope.clone(), Vec::new());
+    let mut invocation = call("dispatch", "tools.dispatch_all");
+    invocation.args.push((Arc::from("answered"), Value::unit()));
+    let result = ratio::block_on(host.call_tool(
+        root_frame(&scope),
+        effect(&CancelToken::new()),
+        invocation,
+    ));
+    assert!(matches!(result, Err(HostError::Unsupported { .. })));
+}
+
 /// Dispatch reads the frame's `CallScope` from Imperium's own record: a frame forged wider than
 /// what was opened (its tool set widened to every tool) is refused at dispatch as at
 /// `open_frame`; and a labelled argument is refused at a sink from the value itself, with the

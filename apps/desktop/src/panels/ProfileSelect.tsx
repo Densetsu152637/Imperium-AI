@@ -14,7 +14,11 @@ import { defaultOption, defaultUnavailable, profileChoices, profileLabel, type P
 export function useProfileChoices(client: DaemonClient | null): ProfileChoices {
   const [choices, setChoices] = useState<ProfileChoices>({ kind: "loading" });
   useEffect(() => {
-    if (!client) return;
+    // No daemon, no profiles to wait for: the picker steps aside instead of loading for good.
+    if (!client) {
+      setChoices({ kind: "unavailable" });
+      return;
+    }
     let live = true;
     setChoices({ kind: "loading" });
     client.call<HarnessesListResult>("harnesses.list", {}).then(

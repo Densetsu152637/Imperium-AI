@@ -82,7 +82,7 @@ export function ResourcesPanel({ client }: { client: DaemonClient | null }) {
       .finally(() => setUnloading(null));
   };
 
-  if (!client) return <EmptyState className="compact" title="Not connected" body="Resources appear once imperium-core is connected." />;
+  if (!client) return <EmptyState className="compact" title="Not connected" body="Resources appear once Imperium Core is connected." />;
   if (!snapshot) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState label="Reading resources…" />;
   const { cpu, memory } = snapshot;
   const daemon = snapshot.processes.find((process) => process.role === "daemon");

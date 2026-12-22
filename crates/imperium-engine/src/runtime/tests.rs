@@ -470,6 +470,24 @@ fn the_window_falls_back_to_the_reported_one_then_to_the_default() {
     assert_eq!(effective_window(Some(8_000), true, None), 8_000);
 }
 
+/// Guarding and compaction use one window rule for a local model: a table value larger than
+/// what the server holds is not believed, a smaller one is the user's limit.
+#[test]
+fn guarding_and_compaction_see_the_same_local_window() {
+    for (table, planned) in [
+        (Some(32_768), Some(188_370)),
+        (Some(262_144), Some(188_370)),
+        (None, Some(65_536)),
+        (Some(8_000), None),
+    ] {
+        assert_eq!(
+            effective_window(table, true, planned),
+            local_first_window(table, planned).unwrap_or(DEFAULT_WINDOW_TOKENS)
+        );
+    }
+    assert_eq!(effective_window(Some(32_768), true, Some(188_370)), 32_768);
+}
+
 #[tokio::test]
 async fn the_pools_saved_slots_are_dropped_once_when_the_session_ends() {
     let fake = Arc::new(Fake::default());

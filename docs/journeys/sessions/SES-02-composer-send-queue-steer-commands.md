@@ -10,7 +10,7 @@ Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Send a message | Type in "Message", press Enter | Message appears right-aligned (pending style until acknowledged); box clears; send button ("Send") turns busy; status badge "Working"; "Working..." line or WaitLine appears |
 | 2 | Insert a newline | Shift+Enter | New line in the box, nothing sent |
-| 3 | Queue while busy | While Working, type and press Enter | Button label is "Queue" (tooltip "Queue for after this turn (Enter)"); panel "Queued messages" lists it; it runs after the turn |
+| 3 | Queue while busy | While Working, type and press Enter | Button label is "Queue" (tooltip "Queue for after this turn (Enter)", or "(Ctrl+Enter)" when Settings -> Chat "Send with" is Ctrl+Enter); panel "Queued messages" lists it; it runs after the turn |
 | 4 | Steer | In the queue row click the steer button (aria "Steer the running turn with this message"; title "Steer: the agent reads it after its current step, instead of after the turn") or press Ctrl+Shift+Enter in the box | Entry moves into the conversation marked "Steered: joined the running turn here" |
 | 5 | Edit or remove queued | Queue row: "Edit queued message" / "Remove queued message" | Text becomes editable / row disappears |
 | 6 | Slash commands | Type "/" | Listbox "Commands, skills and MCP prompts" with /init, /code-review, /security-review (each with its description), then skills and MCP prompts (kinds shown as Skill, MCP prompt); Up/Down move; Tab or Enter completes; Esc dismisses |
@@ -26,7 +26,7 @@ Success criteria
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
-| 1 | Offline | Send disabled, tooltip "Not connected to imperium-core" |
+| 1 | Offline | Send disabled, tooltip "Imperium Core is not connected" |
 | 1 | Send fails | Draft and attachment chips are restored; failure toast |
 | 1 | Settings "Send with" = Ctrl+Enter | Enter inserts newline; Ctrl+Enter sends; placeholder follows (suspected S-03: send button tooltip still says "(Enter)") |
 | 3 | Session stopped | Message waits in the queue; banner "Stopped..." |
@@ -49,3 +49,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: the Send and Queue tooltips name the key chosen in Settings -> Chat (S-03); step 3 and the Offline branch changed.

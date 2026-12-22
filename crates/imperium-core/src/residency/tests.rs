@@ -284,6 +284,7 @@ fn settings(idle_unload_s: u64) -> LlamaCppSettings {
         cache_type: "f16".into(),
         slots: Some(2),
         pool_tokens: None,
+        initial_pool: imperium_config::ContextLimit::Tokens(imperium_config::INITIAL_POOL_TOKENS),
         flash_attn: "auto".into(),
         max_output_tokens: 8192,
         models: BTreeMap::new(),

@@ -92,6 +92,7 @@ fn request(model: &str) -> ModelRequest {
         logprobs: false,
         raw: false,
         secret: false,
+        thinking_cap: None,
         require_schema: false,
     }
 }
@@ -182,6 +183,7 @@ fn card(local: bool) -> Card {
         local,
         structured: Structured::None,
         logprobs: false,
+        thinking_cap: false,
     }
 }
 

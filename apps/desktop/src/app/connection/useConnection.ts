@@ -40,7 +40,7 @@ function listen(client: DaemonClient, sinks: ConnectionSinks, memory: Connection
   const handlers = notificationHandlers({ ...sinks, ...memory, client, live, onSessionEvent: events.push });
   client.onNotification((notification) => handlers.get(notification.method)?.(notification.params));
   client.onClose(() => {
-    if (live()) setStatus({ kind: "failed", message: "Lost the connection to imperium-core." });
+    if (live()) setStatus({ kind: "failed", message: "Lost the connection to Imperium Core." });
   });
   return events;
 }
@@ -82,11 +82,11 @@ export function useConnection(windowSinks: ConnectionSinks, setStatus: Dispatch<
       }
       current.current = client;
       // The app's own connection makes the user-only calls; it names this daemon on each one.
-      attachDaemon(target);
+      attachDaemon(target, client);
       if (connection) rememberDevConnection(connection);
       const sinks = latest.current;
       const restored = await loadDaemonState(client, sinks, known, live, listen(client, sinks, { known, announcedDownloads }, live, setStatus));
-      const envs = await listEnvironments(client, sinks, restored, migration);
+      const envs = await listEnvironments(client, sinks, migration);
       if (!live()) return;
       showEnvironments(client, sinks, envs, restored, live);
       setStatus({ kind: "connected", client });

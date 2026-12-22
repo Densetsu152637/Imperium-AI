@@ -224,10 +224,14 @@ fn to_toml(def: &SettingDef, value: &Json) -> Result<toml_edit::Value, String> {
                 .into(),
         });
     }
-    if def.key == "runtime.llamacpp.context" || def.key == "runtime.ncm.context" {
+    if def.key == "runtime.llamacpp.context"
+        || def.key == "runtime.ncm.context"
+        || def.key == "runtime.llamacpp.initial_pool"
+    {
         // `auto` or a whole number, written as the number.
+        let name = def.key.rsplit('.').next().unwrap_or(def.key);
         let limit = match value {
-            Json::String(text) => crate::ContextLimit::parse(text)?,
+            Json::String(text) => crate::ContextLimit::parse_setting(text, name)?,
             _ => crate::ContextLimit::Tokens(
                 value
                     .as_u64()

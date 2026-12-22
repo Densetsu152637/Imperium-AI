@@ -41,3 +41,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: in a browser preview (method B) the panel shows "Open the Imperium desktop app to do this: Imperium Core accepts it only from the app on this computer, not from a browser page." instead of the raw permission text (F-14, S-01).

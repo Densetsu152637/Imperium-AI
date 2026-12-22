@@ -44,3 +44,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: a panel body that clips its content is a Tab stop named by its panel (role group, e.g. "Agents"); arrow keys and Page Up/Down scroll it; a body that fits adds no stop. axe scrollable-region-focusable no longer fires (F-01). Off model rows read muted, not faded (F-05).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: at 1440x900 in the default arrangement, the empty-state hints of Agents, Models, Usage and Worktrees show whole: shorter hints and tighter compact empty states. Content beyond a panel's height scrolls by keyboard.
