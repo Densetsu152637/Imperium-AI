@@ -112,6 +112,7 @@ struct Setup {
     headless: bool,
     /// The outside tools the session offers, each with its answer.
     answers: &'static [(&'static str, &'static str)],
+    extensions: imperium_extensions::Extensions,
     /// The answers to the permission requests, in order; the last one goes for the rest.
     replies: Vec<PermissionDecision>,
 }
@@ -124,6 +125,7 @@ impl Default for Setup {
             attended: true,
             headless: false,
             answers: &[],
+            extensions: Default::default(),
             replies: vec![PermissionDecision::deny_with("no")],
         }
     }
@@ -244,7 +246,7 @@ async fn run_program(setup: Setup, program: Program) -> Seen {
             local: None,
             tools: vec![Arc::clone(&fixed) as Arc<dyn ToolProvider>],
             notices: Vec::new(),
-            extensions: Default::default(),
+            extensions: setup.extensions,
             memory: None,
             context: None,
             enforce: imperium_config::Enforce::Warn,
@@ -511,10 +513,8 @@ async fn what_cannot_be_answered_is_refused_before_anything_runs() {
         &said(r#"tools.web_search("q")"#),
         "\n  let shot = ",
         &said("tools.browser_screenshot()"),
-        "\n  let plugins = ",
-        &said("tools.plugins()"),
         "\n",
-        &done(r#""{search} | {shot} | {plugins}""#),
+        &done(r#""{search} | {shot}""#),
     ]
     .concat();
     let setup = Setup {
@@ -523,10 +523,9 @@ async fn what_cannot_be_answered_is_refused_before_anything_runs() {
     };
     let seen = run(setup, &body).await;
     let parts: Vec<&str> = seen.reply.split(" | ").collect();
-    assert_eq!(parts.len(), 3, "{seen:?}");
+    assert_eq!(parts.len(), 2, "{seen:?}");
     assert!(parts[0].contains("NotFound"), "{seen:?}");
     assert!(parts[1].contains("Unsupported"), "{seen:?}");
-    assert!(parts[2].contains("Unsupported"), "{seen:?}");
     assert!(seen.calls.is_empty(), "{seen:?}");
     assert_eq!(seen.finished, 0, "{seen:?}");
 }
@@ -553,6 +552,77 @@ async fn a_program_reads_what_the_session_offers() {
     let seen = run(setup, &body).await;
     assert_eq!(
         seen.reply, "1 web_search none web_fetch srv 4 true false 0",
+        "{seen:?}"
+    );
+}
+
+/// `tools.plugins` lists every plugin the user has, the ones that are off or withheld too, and
+/// `active` follows the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_reads_the_installed_plugins() {
+    let plugin = |name: &str| imperium_extensions::InstalledPlugin {
+        name: name.into(),
+        description: format!("About {name}"),
+        origin: "user",
+        enabled: true,
+        withheld: false,
+        has_harnesses: false,
+    };
+    // Activating a plugin with no server to start succeeds, so nothing is launched here.
+    let running = Arc::new(imperium_extensions::PluginTools::new(vec![
+        imperium_extensions::LazyPlugin {
+            name: "lint".into(),
+            description: String::new(),
+            servers: Vec::new(),
+            eager: false,
+        },
+    ]));
+    running.activate("lint").await.unwrap();
+    let extensions = imperium_extensions::Extensions {
+        plugins: running,
+        installed: vec![
+            plugin("lint"),
+            imperium_extensions::InstalledPlugin {
+                origin: "project",
+                enabled: false,
+                ..plugin("off")
+            },
+            imperium_extensions::InstalledPlugin {
+                withheld: true,
+                has_harnesses: true,
+                ..plugin("held")
+            },
+            // Withheld under the name of the one that runs: not active itself.
+            imperium_extensions::InstalledPlugin {
+                withheld: true,
+                ..plugin("lint")
+            },
+        ],
+        ..Default::default()
+    };
+    let setup = Setup {
+        extensions,
+        ..Setup::default()
+    };
+    let line = |at: usize| {
+        format!(
+            "{{p[{at}].name}} {{users[{at}]}} {{p[{at}].enabled}} \
+             {{p[{at}].active}} {{p[{at}].withheld}} {{p[{at}].has_harnesses}} \
+             {{p[{at}].description}}"
+        )
+    };
+    let shown = [0, 1, 2, 3].map(line).join(" | ");
+    let body = [
+        "  let p = tools.plugins()\n  let users = p.map(|x| x.origin == ExtensionOrigin.user)\n"
+            .to_owned(),
+        done(&format!("\"{shown}\"")),
+    ]
+    .concat();
+    let seen = run(setup, &body).await;
+    assert_eq!(
+        seen.reply,
+        "lint true true true false false About lint | off false false false false false About off | \
+         held true true false true true About held | lint true true false true false About lint",
         "{seen:?}"
     );
 }

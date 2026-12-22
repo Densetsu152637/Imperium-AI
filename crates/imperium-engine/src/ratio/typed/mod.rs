@@ -4,8 +4,7 @@
 //! ([`parse`], [`report`]).
 //!
 //! What a built-in cannot answer at the pinned library is refused before anything runs, naming
-//! why: `tools.browser_screenshot` (Ratio has no value for an `Image` yet) and `tools.plugins`
-//! (the engine is not told what the user installed).
+//! why: `tools.browser_screenshot` (Ratio has no value for an `Image` yet).
 //!
 //! **Installs.** `tools.install_extension` is an agent's install like any other: the tool asks the
 //! user every time, and what it installs is withheld until they approve it in the desktop app.
@@ -44,10 +43,30 @@ pub struct SkillFact {
     pub loaded: bool,
 }
 
+/// A plugin the user has (`tools.plugins`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginFact {
+    /// The name `activate_plugin` takes.
+    pub name: String,
+    pub description: String,
+    /// `builtin`, `user`, `plugin` or `project`.
+    pub origin: &'static str,
+    /// Not turned off in the session's settings.
+    pub enabled: bool,
+    /// Whether its servers run in this session. A plugin without servers is never activated.
+    pub active: bool,
+    /// Kept out of the session until the user approves it.
+    pub withheld: bool,
+    pub has_harnesses: bool,
+}
+
 /// What a host reads of the session its harness runs in, as it is when it is asked.
 pub trait SessionReads: Send + Sync {
     /// The skills the agent may load.
     fn skills(&self) -> Vec<SkillFact>;
+
+    /// The plugins the user has: loaded, turned off or withheld.
+    fn plugins(&self) -> Vec<PluginFact>;
 
     /// The connected MCP servers' tools: each one's server and the name it is called by.
     fn mcp_tools(&self) -> Vec<(String, String)>;
@@ -422,9 +441,27 @@ impl RatioHost {
                     .collect();
                 list(servers?)
             }
-            "tools.plugins" => Err(HostError::unsupported(
-                "`tools.plugins`: the engine is not told which plugins are installed or withheld",
-            )),
+            "tools.plugins" => {
+                let plugins = self.reads(op)?.plugins();
+                let plugins: Result<Vec<Value>, HostError> = plugins
+                    .into_iter()
+                    .map(|plugin| {
+                        let origin = self.enum_value("ExtensionOrigin", plugin.origin, None)?;
+                        with(
+                            &json!({
+                                "name": plugin.name,
+                                "description": plugin.description,
+                                "enabled": plugin.enabled,
+                                "active": plugin.active,
+                                "withheld": plugin.withheld,
+                                "has_harnesses": plugin.has_harnesses,
+                            }),
+                            vec![("origin", origin)],
+                        )
+                    })
+                    .collect();
+                list(plugins?)
+            }
             other => Err(HostError::unsupported(format!(
                 "`{other}` is not answered by RatioHost yet"
             ))),

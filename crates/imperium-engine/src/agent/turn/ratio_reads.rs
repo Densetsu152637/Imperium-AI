@@ -1,5 +1,5 @@
-//! What a Ratio harness's host reads of the session: its skills, MCP servers and artefacts, and
-//! the user's read-only marks on MCP tools.
+//! What a Ratio harness's host reads of the session: its skills, plugins, MCP servers and
+//! artefacts, and the user's read-only marks on MCP tools.
 
 use super::*;
 
@@ -33,6 +33,26 @@ impl crate::ratio::SessionReads for RatioReads {
                         _ => "user",
                     },
                 }
+            })
+            .collect()
+    }
+
+    fn plugins(&self) -> Vec<crate::ratio::PluginFact> {
+        let extensions = &self.shared.extensions;
+        extensions
+            .installed
+            .iter()
+            .map(|plugin| crate::ratio::PluginFact {
+                // Another plugin of the same name may be the active one.
+                active: plugin.enabled
+                    && !plugin.withheld
+                    && extensions.plugins.is_active(&plugin.name),
+                name: plugin.name.clone(),
+                description: plugin.description.clone(),
+                origin: plugin.origin,
+                enabled: plugin.enabled,
+                withheld: plugin.withheld,
+                has_harnesses: plugin.has_harnesses,
             })
             .collect()
     }

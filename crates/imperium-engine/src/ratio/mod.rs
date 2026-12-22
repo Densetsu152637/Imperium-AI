@@ -121,7 +121,7 @@ pub use turn::{
     EntryInput, Reply, TapeMode, TaskStart, TurnExtras, TurnInput, TurnOutcome, run_entry,
     run_turn, run_turn_with,
 };
-pub use typed::{SessionReads, SkillFact};
+pub use typed::{PluginFact, SessionReads, SkillFact};
 
 use approvals::Pending;
 use frames::FrameRecords;
@@ -215,7 +215,7 @@ pub struct HostConfig {
     pub(crate) aid_state: String,
     /// The messages waiting for later turns (`session.queued`).
     pub(crate) queued: Option<Arc<crate::queue::Inbox>>,
-    /// The session's skills, MCP servers, files and artefacts (`tools.skills`, `context.store`,
+    /// The session's skills, plugins, MCP servers, files and artefacts (`tools.skills`, `context.store`,
     /// ...); `None` answers them `Unsupported`.
     pub session: Option<Arc<dyn SessionReads>>,
     /// Whether the session's commands run in a throwaway sandbox: a headless run's
