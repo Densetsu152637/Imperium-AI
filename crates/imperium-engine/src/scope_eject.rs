@@ -271,7 +271,7 @@ fn label_name(label: Label) -> &'static str {
 /// Whether `c` can hide text: a control character other than a newline or tab, a bidirectional
 /// embedding, override or isolate, a zero-width or invisible character, the byte-order mark, or
 /// a tag character.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     (c.is_control() && c != '\n' && c != '\t')
         || matches!(
             c,
