@@ -5,9 +5,16 @@
 //! refuses then, as the daemon refuses such a caller of `runtime.install` (see
 //! `imperium_core::peer`). The ancestors are read too, so a command that clears its own
 //! environment is still seen; a process the agent starts detached from its tree is not, so this
-//! is a guard under the policy tier, not a boundary. A gap in the chain is never read as the
-//! user's: on Windows the chain usually tops out at an exited launcher (the desktop shell's own
-//! parent is gone), so a caller that fails closed on [`Verdict::Unknown`] refuses there too.
+//! is a guard under the policy tier, not a boundary. The walk never reads a gap in the chain as
+//! the user's.
+//!
+//! On Windows the chain usually tops out at an exited launcher (the desktop shell's own parent is
+//! gone), so the walk alone cannot name the user there. The daemon's agent job
+//! (`imperium_limits::windows::in_agent_job`) settles it: a process in the job is an agent's, and
+//! one outside it is the user's when the walk found no agent and every running daemon has its
+//! job. Without that the verdict is [`Verdict::Unknown`]. A process an agent asks a system
+//! service to start is in no job of ours, so a chain through the service host stays unknown too;
+//! one started through the user's own Explorer is not told apart.
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -26,10 +33,12 @@ const DAEMON_NAME: &str = "imperium-core";
 pub enum Verdict {
     /// The mark is set here or on an ancestor, or an ancestor is the daemon itself.
     Agent,
-    /// The walk reached the top of the tree without either.
+    /// The walk reached the top of the tree without either. On Windows: it found neither, and
+    /// this process is outside the agent job of every running daemon.
     User,
     /// The walk could not finish: an ancestor is gone or its id was reused, a process could
-    /// not be read, or the tree is too deep.
+    /// not be read, or the tree is too deep. On Windows: no agent was found, and the agent jobs
+    /// cannot vouch for the user (no daemon runs, one has no job, or a service started this).
     Unknown,
 }
 
@@ -87,7 +96,7 @@ fn walk() -> Verdict {
             .with_exe(UpdateKind::Always),
     );
     let mark = format!("{SPAWNED_MARK}=");
-    judge(pid, |pid| {
+    let entry = |pid| {
         system.process(pid).map(|process| Entry {
             marked: process
                 .environ()
@@ -97,7 +106,93 @@ fn walk() -> Verdict {
             parent: process.parent(),
             started: process.start_time(),
         })
-    })
+    };
+    #[cfg(not(windows))]
+    {
+        judge(pid, entry)
+    }
+    #[cfg(windows)]
+    {
+        let by_service = std::cell::Cell::new(false);
+        let walked = judge(pid, |pid| {
+            if system
+                .process(pid)
+                .is_some_and(|process| is_service_host(process.name()))
+            {
+                by_service.set(true);
+            }
+            entry(pid)
+        });
+        let daemons: Vec<u32> = system
+            .processes()
+            .iter()
+            .filter(|(_, process)| is_daemon(process.name(), process.exe()))
+            .map(|(pid, _)| pid.as_u32())
+            .collect();
+        let membership = membership(
+            pid.as_u32(),
+            &daemons,
+            imperium_limits::windows::in_agent_job,
+        );
+        settle(walked, by_service.get(), membership)
+    }
+}
+
+/// Where a process stands to the agent jobs of the running daemons (Windows).
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Membership {
+    /// In the job of one of them.
+    Inside,
+    /// In none, and every daemon's agents would be in one.
+    Outside,
+    /// In none that can be read, and an agent's process could be in none either: no daemon
+    /// runs, or one of them has no job.
+    NotEnforced,
+}
+
+/// Asks `in_job(daemon, process)` for every daemon. A process that bears the daemon's name but has
+/// no job of its own (a helper the daemon starts from its own program) is covered when it is in
+/// another daemon's job: whatever it starts is in that job too.
+#[cfg(any(windows, test))]
+fn membership(
+    process: u32,
+    daemons: &[u32],
+    in_job: impl Fn(u32, u32) -> std::io::Result<bool>,
+) -> Membership {
+    let inside = |daemon: u32, process: u32| in_job(daemon, process).unwrap_or(false);
+    if daemons.iter().any(|&daemon| inside(daemon, process)) {
+        return Membership::Inside;
+    }
+    let enforced = |daemon: u32| {
+        in_job(daemon, process).is_ok()
+            || daemons
+                .iter()
+                .any(|&other| other != daemon && inside(other, daemon))
+    };
+    if !daemons.is_empty() && daemons.iter().all(|&daemon| enforced(daemon)) {
+        Membership::Outside
+    } else {
+        Membership::NotEnforced
+    }
+}
+
+/// The Windows verdict from the ancestor walk and the agent jobs. `by_service` says the walk met
+/// the service host.
+#[cfg(any(windows, test))]
+fn settle(walked: Verdict, by_service: bool, membership: Membership) -> Verdict {
+    match (walked, membership) {
+        (Verdict::Agent, _) | (_, Membership::Inside) => Verdict::Agent,
+        (_, Membership::Outside) if !by_service => Verdict::User,
+        _ => Verdict::Unknown,
+    }
+}
+
+/// Whether `name` is the Windows service host: the Task Scheduler, WMI and COM servers start
+/// programs from it (or from a child of it) for whoever asked, an agent included.
+#[cfg(any(windows, test))]
+fn is_service_host(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case("svchost.exe")
 }
 
 /// Walks up from `pid` through `lookup`. It fails closed: a process missing from the table (on
@@ -253,5 +348,74 @@ mod tests {
             .map(|pid| (pid, Some(pid + 1), 1000 - pid as u64, false, false))
             .collect();
         assert_eq!(judge(Pid::from(1), table(&rows)), Verdict::Unknown);
+    }
+
+    /// The agent jobs of a machine for [`membership`]: `(daemon, the processes in its job)`; a
+    /// daemon not listed has no job.
+    fn jobs(rows: &[(u32, &[u32])]) -> impl Fn(u32, u32) -> std::io::Result<bool> {
+        move |daemon, process| {
+            rows.iter()
+                .find(|row| row.0 == daemon)
+                .map(|row| row.1.contains(&process))
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    #[test]
+    fn a_process_in_a_daemons_job_is_an_agents_whatever_the_walk_found() {
+        let one = membership(30, &[8], jobs(&[(8, &[30])]));
+        assert_eq!(one, Membership::Inside);
+        // Another daemon without a job does not hide it.
+        let beside = membership(30, &[4, 8], jobs(&[(8, &[30])]));
+        assert_eq!(beside, Membership::Inside);
+        for walked in [Verdict::Agent, Verdict::User, Verdict::Unknown] {
+            for by_service in [false, true] {
+                let verdict = settle(walked, by_service, Membership::Inside);
+                assert_eq!(verdict, Verdict::Agent);
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_outside_every_job_is_the_users_unless_the_walk_found_an_agent() {
+        let outside = membership(30, &[4, 8], jobs(&[(4, &[]), (8, &[31])]));
+        assert_eq!(outside, Membership::Outside);
+        for walked in [Verdict::User, Verdict::Unknown] {
+            assert_eq!(settle(walked, false, outside), Verdict::User);
+        }
+        assert_eq!(settle(Verdict::Agent, false, outside), Verdict::Agent);
+    }
+
+    #[test]
+    fn without_a_job_for_every_daemon_nothing_is_the_users() {
+        let no_daemon = membership(30, &[], jobs(&[]));
+        assert_eq!(no_daemon, Membership::NotEnforced);
+        let one_without = membership(30, &[4, 8], jobs(&[(8, &[31])]));
+        assert_eq!(one_without, Membership::NotEnforced);
+        // Not even a complete chain: the daemon's agents could be anywhere.
+        for walked in [Verdict::User, Verdict::Unknown] {
+            let verdict = settle(walked, false, Membership::NotEnforced);
+            assert_eq!(verdict, Verdict::Unknown);
+        }
+        let agent = settle(Verdict::Agent, false, Membership::NotEnforced);
+        assert_eq!(agent, Verdict::Agent);
+    }
+
+    #[test]
+    fn a_daemons_helper_in_its_job_needs_no_job_of_its_own() {
+        // 12 runs the daemon's program and has no job, but is in the job of 8.
+        let helper = membership(30, &[8, 12], jobs(&[(8, &[12])]));
+        assert_eq!(helper, Membership::Outside);
+    }
+
+    #[test]
+    fn a_process_a_service_started_stays_unknown_outside_the_job() {
+        assert!(is_service_host(OsStr::new("svchost.exe")));
+        assert!(is_service_host(OsStr::new("SvcHost.EXE")));
+        assert!(!is_service_host(OsStr::new("explorer.exe")));
+        for walked in [Verdict::User, Verdict::Unknown] {
+            let verdict = settle(walked, true, Membership::Outside);
+            assert_eq!(verdict, Verdict::Unknown);
+        }
     }
 }
