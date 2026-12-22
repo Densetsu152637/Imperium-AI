@@ -143,7 +143,8 @@ pub(crate) fn block(plan: &Plan) -> Option<String> {
     }
     Some(format!(
         "{PLAN_OPEN}\n{INTRO}\n{}\n{PLAN_CLOSE}",
-        json(&plan)
+        // Still the same JSON, but no text in it can close the block.
+        json(&plan).replace("</", "\\u003c/")
     ))
 }
 

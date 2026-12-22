@@ -41,6 +41,9 @@ const USEFUL_SUMMARY_SHARE: u64 = 50;
 /// takes, in tokens.
 const REQUEST_OVERHEAD: u64 = 4;
 const MARK_TOKENS: u64 = 24;
+/// What the held write, the load that follows it and the write again may take: one part in this
+/// many of the budget.
+const RELOAD_CALLS_SHARE: u64 = 16;
 /// The least room a shortened request is worth.
 const PIECE_TOKENS: u64 = 64;
 const MARK_START: &str = "\n[... ";
@@ -50,7 +53,9 @@ const MAX_PATH_CHARS: usize = 400;
 const MAX_NAMES: usize = 40;
 
 const SUMMARY_CLOSE: &str = "</conversation-summary>";
-const ATTACHMENTS_CLOSE: &str = "</attachments>";
+/// How the engine ends attached files (`imperium_media::attachments`). The user may write the
+/// last tag alone.
+const ATTACHMENTS_CLOSE: &str = "</attachment>\n</attachments>";
 const TASK_OPEN: &str = "<current-task>";
 const TASK_CLOSE: &str = "</current-task>";
 const TASK_INTRO: &str = "What the user asked for, in the user's own words, oldest first. The \
@@ -95,6 +100,19 @@ pub(crate) struct Shares {
     pub summary: u64,
     /// What the most recent messages may take.
     pub recent: u64,
+}
+
+impl Shares {
+    /// These shares with room for `reload` tokens of required reference text, which were left out
+    /// and are loaded again before the next write: the recent messages take only what `fixed`
+    /// (all that is kept besides), the summary, the reload and its calls leave of the budget.
+    pub(crate) fn leaving_room(mut self, budget: u64, fixed: u64, reload: u64) -> Self {
+        if reload > 0 {
+            let taken = fixed + self.summary + reload + budget / RELOAD_CALLS_SHARE;
+            self.recent = self.recent.min(budget.saturating_sub(taken));
+        }
+        self
+    }
 }
 
 /// The shares of a compaction to `budget` (started by `trigger`, mid-turn), when `fixed` tokens
@@ -160,6 +178,8 @@ fn requests(messages: &[ChatMessage], spans: &HashMap<usize, Spans>) -> Vec<Requ
             Some(spans) => parts(content, spans, Category::User).join("\n\n"),
             None => written_text(content).to_string(),
         };
+        // What a small model made of the message goes before it; only the message is the user's.
+        let own = crate::harness::original_message(&own);
         found.extend(
             carried_requests(summary_part(index, content, recorded))
                 .into_iter()
@@ -211,8 +231,13 @@ fn written_text(content: &str) -> &str {
         }
         text = &text[start..];
     }
-    match text.split_once(crate::queue::STOPPED_STATUS) {
-        Some((steering, _)) if is_steering(text) => steering,
+    // The last one: the reports after it cannot hold a steering tag, the user's text may.
+    let status = format!(
+        "</steering>{PART_SEPARATOR}{}",
+        crate::queue::STOPPED_STATUS
+    );
+    match text.rsplit_once(&status) {
+        Some((steering, _)) if is_steering(text) => &text[..steering.len() + "</steering>".len()],
         _ => text,
     }
 }

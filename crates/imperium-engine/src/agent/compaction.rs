@@ -34,8 +34,12 @@ impl Agent {
     /// a compaction that did not shrink the conversation stops them for the turn. A failure is
     /// a notice; the turn goes on with the conversation as it is. When it is skipped because the
     /// system prompt, tools, and current task alone take most of the trigger, one notice says
-    /// so, once for the agent's lifetime (`compact_skip_noticed`), not once per turn.
+    /// so, once for the agent's lifetime (`compact_skip_noticed`), not once per turn. Right after
+    /// a required reference was loaded it waits for one more call while the conversation is
+    /// within its budget: leaving the reference out again before the write it was loaded for
+    /// would hold that write for good.
     pub(super) async fn compact_near_limit(&mut self, tools: &[(Category, String)]) {
+        let reloaded = self.rules_reloaded.swap(false, Ordering::SeqCst);
         let Some(at) = self.shared.auto_compact_at.filter(|at| *at > 0.0) else {
             return;
         };
@@ -53,9 +57,13 @@ impl Agent {
         };
         let trigger = compact::trigger_tokens(window, at, self.reply_headroom());
         let tokens = self.context_tokens(tools);
-        if tokens < trigger {
+        if tokens < trigger || (reloaded && tokens <= compact::budget(window)) {
+            if reloaded {
+                self.rules_lost = 0;
+            }
             return;
         }
+        let missing = lock(&self.unloaded).len();
         // Old results of repeatable tools are cheaper to give up than the conversation is to
         // summarise: when stubbing them gets the conversation well under the trigger, that is
         // all that happens.
@@ -99,6 +107,12 @@ impl Agent {
                     // Only a compaction that ran and did not shrink the conversation stops
                     // the attempts for the turn.
                     self.compact_stalled = compaction.after_tokens >= compaction.before_tokens;
+                    if reloaded
+                        && lock(&self.unloaded).len() > missing
+                        && self.shared.enforce == Enforce::RequiredBeforeAction
+                    {
+                        self.rules_lost += 1;
+                    }
                     self.checkpoint();
                 }
             }
@@ -449,6 +463,20 @@ impl Agent {
                 budget,
             });
         };
+        // A required reference that does not fit now is loaded again before the next write, so
+        // the recent messages leave it room.
+        let carried = kept::fit_references(&pinned_all, shares.references, &required);
+        let again: Vec<String> = carried
+            .dropped_references
+            .iter()
+            .filter(|name| required.contains(name))
+            .cloned()
+            .collect();
+        let shares = shares.leaving_room(
+            budget,
+            base + carried.tokens(),
+            kept::required_tokens(&pinned_all, &again),
+        );
         let useful = kept::useful_summary(budget);
         let keep_from = if force {
             match compact::recent_turns_start(&self.messages, compact::KEEP_TURNS) {

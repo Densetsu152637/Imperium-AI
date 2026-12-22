@@ -1,6 +1,7 @@
 //! The state every agent of a session shares, and what it does for them.
 
 use super::*;
+use imperium_api::framing::defuse_harness_tags;
 
 /// State shared by every agent in a session.
 pub(crate) struct Shared {
@@ -484,9 +485,9 @@ impl Shared {
         for entry in memory.store.search(text, 5) {
             let item = format!(
                 "## {} ({})\n{}\n\n",
-                entry.name,
+                defuse_harness_tags(&entry.name),
                 entry.scope.as_str(),
-                entry.body
+                defuse_harness_tags(&entry.body)
             );
             if block.len() + item.len() > budget {
                 break;

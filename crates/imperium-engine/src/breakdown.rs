@@ -171,6 +171,9 @@ pub(crate) fn join_parts(parts: Vec<(Category, String)>) -> (String, Spans) {
 /// may hold manifests of their own, so it closes only at its own marker.
 pub(crate) const KEPT_OPEN: &str = "<context-manifest kept=\"true\">";
 pub(crate) const KEPT_CLOSE: &str = "\n[end of kept context]\n</context-manifest>";
+/// The part of a Ratio turn's message that holds the text of the references it requires.
+pub(crate) const INLINED_OPEN: &str = "<loaded-references>";
+pub(crate) const INLINED_CLOSE: &str = "</loaded-references>";
 
 /// The preamble of a user message the agent did not build in this process (a conversation
 /// restored after a restart): the summary, manifest, and recalled memories it wrote are
@@ -207,6 +210,7 @@ pub(crate) fn restored_spans(content: &str) -> Spans {
             "<context-manifest",
             "</context-manifest>",
         ),
+        (Category::Manifest, INLINED_OPEN, INLINED_CLOSE),
         (
             Category::Memories,
             "<relevant-memories>",
