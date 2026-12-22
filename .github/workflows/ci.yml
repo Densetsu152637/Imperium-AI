@@ -320,8 +320,8 @@ jobs:
         run: bash scripts/check-python.sh cas
 
   # The server image (deploy/server): each architecture builds its release binaries natively, builds
-  # the image from them and checks the image and the compose files. No QEMU. The stack itself is
-  # driven by the job's later stage (server-package.md, stage 8).
+  # the image from them, checks the image and the compose files, and starts the compose stack with
+  # the TLS override and the CI override until it is healthy. No QEMU.
   server:
     name: server image (${{ matrix.arch }})
     needs: detect
@@ -353,6 +353,9 @@ jobs:
           IMPERIUM_REQUIRE_DOCKER: '1'
         run: |
           python3 deploy/server/check-compose.py
+          # The files the job starts below, merged: an unsafe CI override fails here, before the build.
+          python3 deploy/server/check-compose.py -f deploy/server/docker-compose.yml \
+            -f deploy/server/docker-compose.tls.yml -f deploy/server/docker-compose.ci.yml
           uv run --no-project --with pytest==8.4.2 python -m pytest deploy/server -q
       - name: Lint the Dockerfile and the scripts
         if: matrix.arch == 'amd64'
@@ -403,6 +406,48 @@ jobs:
             run --rm --no-deps imperium imperium config explain endpoints.llamacpp.base_url | tee /tmp/explain
           grep -q 'http://llamacpp:8080/v1' /tmp/explain
           docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml down --volumes --remove-orphans
+      # The image built above, started as an operator starts it, with a token made for this run.
+      - name: Start the server stack
+        working-directory: deploy/server
+        env:
+          IMPERIUM_IMAGE_TAG: ci
+          COMPOSE_FILE: docker-compose.yml:docker-compose.tls.yml:docker-compose.ci.yml
+        run: |
+          set -euo pipefail
+          (umask 077 && head -c 32 /dev/urandom | base64 | tr -d '\n' > secrets/imperium-remote-token)
+          echo "::add-mask::$(cat secrets/imperium-remote-token)"
+          # The daemon runs as this account, so it can read the token and owns its socket folder.
+          IMPERIUM_UID="$(id -u)"
+          IMPERIUM_GID="$(id -g)"
+          export IMPERIUM_UID IMPERIUM_GID
+          docker compose up --detach --wait --wait-timeout 180
+          container="$(docker compose ps --quiet imperium)"
+          health="$(docker inspect --format '{{.State.Health.Status}}' "$container")"
+          if [ "$health" != healthy ]; then
+            echo "::error::the server is $health, not healthy"
+            exit 1
+          fi
+          if docker compose exec -T imperium touch /usr/x; then
+            echo "::error::/usr is writable in the running server"
+            exit 1
+          fi
+      - name: Server logs
+        if: failure()
+        working-directory: deploy/server
+        env:
+          IMPERIUM_IMAGE_TAG: ci
+          COMPOSE_FILE: docker-compose.yml:docker-compose.tls.yml:docker-compose.ci.yml
+        run: |
+          # Without the token file the stack was never started.
+          if [ -f secrets/imperium-remote-token ]; then docker compose logs --tail 200; fi
+      - name: Stop the server stack
+        if: always()
+        working-directory: deploy/server
+        env:
+          IMPERIUM_IMAGE_TAG: ci
+          COMPOSE_FILE: docker-compose.yml:docker-compose.tls.yml:docker-compose.ci.yml
+        run: |
+          if [ -f secrets/imperium-remote-token ]; then docker compose down --volumes --remove-orphans; fi
 
   # Plugin approval end to end for merge-train pushes and changes touching the presence check.
   presence-e2e:
