@@ -18,7 +18,7 @@ const SHAPE: LayoutShape = {
 };
 
 /** What importing makes of a shape that never placed the Files panel: it is closed. */
-const withFilesClosed = (shape: LayoutShape): LayoutShape => ({ ...shape, hidden: [...shape.hidden, "files"] });
+const withFilesClosed = (shape: LayoutShape): LayoutShape => ({ ...shape, hidden: [...shape.hidden, "files", "terminal"] });
 
 const valid = () => JSON.parse(presetText(makePreset(SHAPE, "Wide review"))) as Record<string, unknown>;
 const refused = (data: unknown) => {
@@ -136,9 +136,9 @@ test("a preset that never placed the Files panel leaves it closed; one that plac
     assert.ok(result.ok);
     return result.ok ? result.preset.shape.hidden : [];
   };
-  assert.deepEqual(closed(valid()), ["usage", "mod:clock:tick", "files"]);
-  assert.deepEqual(closed({ ...valid(), arrangement: null, hidden: [] }), ["files"]);
-  assert.deepEqual(closed({ ...valid(), hidden: ["files"] }), ["files"]);
-  const placed = { ...valid(), arrangement: [{ id: "main", panels: ["session", "files"] }], hidden: [] };
+  assert.deepEqual(closed(valid()), ["usage", "mod:clock:tick", "files", "terminal"]);
+  assert.deepEqual(closed({ ...valid(), arrangement: null, hidden: [] }), ["files", "terminal"]);
+  assert.deepEqual(closed({ ...valid(), hidden: ["files"] }), ["files", "terminal"]);
+  const placed = { ...valid(), arrangement: [{ id: "main", panels: ["session", "files", "terminal"] }], hidden: [] };
   assert.deepEqual(closed(placed), []);
 });
