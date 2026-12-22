@@ -299,8 +299,8 @@ fn lan_addresses(bound: SocketAddr) -> Vec<SocketAddr> {
     }
     let networks = sysinfo::Networks::new_with_refreshed_list();
     let mut ips: Vec<IpAddr> = networks
-        .iter()
-        .flat_map(|(_, network)| network.ip_networks())
+        .values()
+        .flat_map(sysinfo::NetworkData::ip_networks)
         .map(|network| network.addr)
         .filter(|ip| {
             let reachable = match ip {

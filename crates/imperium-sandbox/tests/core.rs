@@ -1398,7 +1398,14 @@ fn a_run_has_its_own_workspace_home_and_tmp() {
     for run in [&one, &two] {
         let paths = run.paths();
         assert!(paths.workspace.is_dir() && paths.home.is_dir() && paths.tmp.is_dir());
-        assert_eq!(fs::read_dir(&paths.home).unwrap().count(), 0);
+        // On Windows `home/` starts with the folders an AppContainer's `LOCALAPPDATA` and `TEMP`
+        // point at, and nothing else.
+        let in_home: Vec<_> = fs::read_dir(&paths.home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let expected: &[&str] = if cfg!(windows) { &["Packages"] } else { &[] };
+        assert_eq!(in_home, expected);
         assert_eq!(fs::read_dir(&paths.tmp).unwrap().count(), 0);
         assert_eq!(paths.workspace.parent(), Some(paths.folder.as_path()));
     }

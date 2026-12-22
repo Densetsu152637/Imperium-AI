@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 use super::PoolError;
 
+/// A peer as it was before rights were taken from it, and those rights.
+pub(super) type Cleared = (Peer, Vec<PoolRight>);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Peer {
     /// [`id_of`] its key.
@@ -141,7 +144,7 @@ impl Peers {
         &self,
         id: &str,
         right: Option<PoolRight>,
-    ) -> (Option<(Peer, Vec<PoolRight>)>, Result<(), PoolError>) {
+    ) -> (Option<Cleared>, Result<(), PoolError>) {
         let mut peers = self.lock();
         let Some(at) = peers.iter().position(|peer| peer.id == id) else {
             return (None, Ok(()));
