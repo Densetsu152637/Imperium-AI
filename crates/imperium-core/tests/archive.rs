@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use axum::Router;
 use axum::routing::post;
 use imperium_core::{DaemonState, SessionOptions};
-use imperium_engine::{LaunchFuture, SessionLauncher};
+use imperium_engine::{LaunchFuture, Session, SessionLauncher};
 use imperium_github::{FailingPr, GhFuture, GitHub, PrStatus};
 use imperium_protocol::session::{SessionEvent, SessionStatus};
 
@@ -336,7 +336,8 @@ async fn archiving_a_session_with_a_running_turn_stops_it_and_gives_up_its_call(
     // A model that never answers.
     let url = serve(Router::new().route(
         "/v1/chat/completions",
-        post(move || {
+        // Takes the body: the server does not see that a client left while one is unread.
+        post(move |_: String| {
             let held = CountDrop(Arc::clone(&ends));
             calls.fetch_add(1, Ordering::SeqCst);
             async move {
@@ -503,4 +504,331 @@ async fn archiving_an_idle_session_records_no_stop() {
         event,
         SessionEvent::WorkStopped {} | SessionEvent::WorkResumed {}
     )));
+}
+
+/// A model for a root that hands its work to a subagent and ends its turn at once. The
+/// subagent's first answer makes the tool calls `first`, if any; every other call of it is held
+/// open.
+struct Handover {
+    url: String,
+    /// The subagent's model calls so far, and how many of the held ones were given up.
+    asked: Arc<AtomicUsize>,
+    given_up: Arc<AtomicUsize>,
+}
+
+fn event_stream(delta: serde_json::Value) -> String {
+    let chunk = serde_json::json!({"choices": [{"delta": delta}]});
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+type Calls = Vec<(&'static str, serde_json::Value)>;
+
+/// One answer that makes `calls`.
+fn tool_calls(calls: &[(&str, serde_json::Value)]) -> String {
+    let calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| {
+            serde_json::json!({"index": index, "id": format!("call-{index}"),
+                "function": {"name": name, "arguments": arguments.to_string()}})
+        })
+        .collect();
+    event_stream(serde_json::json!({ "tool_calls": calls }))
+}
+
+async fn serve_a_handover(first: Calls) -> Handover {
+    let (asked, given_up) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let (calls, ends) = (Arc::clone(&asked), Arc::clone(&given_up));
+    let url = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let (calls, ends, first) = (Arc::clone(&calls), Arc::clone(&ends), first.clone());
+            async move {
+                let messages = body["messages"].as_array().cloned().unwrap_or_default();
+                let text = |message: Option<&serde_json::Value>| {
+                    message
+                        .and_then(|message| message["content"].as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let answer = if text(messages.first()).starts_with("You are an Imperium subagent") {
+                    let nth = calls.fetch_add(1, Ordering::SeqCst);
+                    if nth == 0 && !first.is_empty() {
+                        tool_calls(&first)
+                    } else {
+                        let _held = CountDrop(ends);
+                        std::future::pending::<String>().await
+                    }
+                } else if text(messages.last()).contains("hand over") {
+                    tool_calls(&[("spawn_agent", serde_json::json!({"brief": "sub work"}))])
+                } else {
+                    event_stream(serde_json::json!({"content": "done"}))
+                };
+                ([("content-type", "text/event-stream")], answer)
+            }
+        }),
+    ))
+    .await;
+    Handover {
+        url,
+        asked,
+        given_up,
+    }
+}
+
+/// Whether the live session's history holds an event of `agent` that `wanted` picks.
+fn seen(session: &Session, agent: &str, wanted: impl Fn(&SessionEvent) -> bool) -> bool {
+    session
+        .subscribe_with_history()
+        .0
+        .iter()
+        .any(|event| event.agent_id == agent && wanted(&event.event))
+}
+
+/// A session whose root's turn has ended while its subagent `t1` is still at work.
+async fn handed_over(state: &Arc<DaemonState>, project: &std::path::Path) -> Arc<Session> {
+    let (session, _) = state
+        .create_session(&project.display().to_string(), Some("live:m"))
+        .unwrap();
+    session.send("hand over".into()).unwrap();
+    eventually("the root's turn ended", || {
+        seen(&session, "root", |event| {
+            matches!(event, SessionEvent::TurnCompleted { .. })
+        })
+    })
+    .await;
+    assert!(!seen(&session, "root", |event| matches!(
+        event,
+        SessionEvent::TaskFinished { .. }
+    )));
+    session
+}
+
+/// Unarchives the session and runs a turn in it to its end, so that whatever the archived run
+/// had left to do had its chance; the subagent made no call since.
+async fn no_call_after(state: &DaemonState, id: &str, model: &Handover, calls: usize) {
+    state.unarchive(id).unwrap();
+    let session = state.session(id).unwrap();
+    assert!(!session.is_stopped());
+    let mut events = session.subscribe();
+    session.send("hello again".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !matches!(
+            events.recv().await.unwrap().event,
+            SessionEvent::TurnCompleted { .. }
+        ) {}
+    })
+    .await
+    .expect("the unarchived session answers");
+    assert_eq!(model.asked.load(Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
+async fn archiving_gives_up_the_model_call_of_a_subagent_that_outlived_its_parents_turn() {
+    let model = serve_a_handover(Vec::new()).await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let state = daemon(home.path(), &live(&model.url));
+    let session = handed_over(&state, project.path()).await;
+    let id = session.id().to_string();
+    eventually("the subagent's call", || {
+        model.asked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // The list shows that the session is not done.
+    assert_eq!(session.status().0, SessionStatus::Working);
+    drop(session);
+
+    state.archive(&id).unwrap();
+    eventually("the call given up", || {
+        model.given_up.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    no_call_after(&state, &id, &model, 1).await;
+}
+
+#[tokio::test]
+async fn stopping_gives_up_the_model_call_of_a_subagent_that_outlived_its_parents_turn() {
+    let model = serve_a_handover(Vec::new()).await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let state = daemon(home.path(), &live(&model.url));
+    let session = handed_over(&state, project.path()).await;
+    eventually("the subagent's call", || {
+        model.asked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    session.stop();
+    eventually("the call given up", || {
+        model.given_up.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(session.status().0, SessionStatus::Paused);
+    // Archived while stopped and unarchived, it is as the user left it, and nothing goes on.
+    let id = session.id().to_string();
+    drop(session);
+    state.archive(&id).unwrap();
+    state.unarchive(&id).unwrap();
+    assert!(state.session(&id).unwrap().is_stopped());
+    assert_eq!(model.asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn archiving_takes_back_the_request_of_a_subagent_that_outlived_its_parents_turn() {
+    let write = serde_json::json!({"path": "b.txt", "content": "x"});
+    let model = serve_a_handover(vec![("write_file", write)]).await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let state = daemon(home.path(), &live(&model.url));
+    let session = handed_over(&state, project.path()).await;
+    let id = session.id().to_string();
+    eventually("the subagent's request", || session.is_asking()).await;
+    assert_eq!(session.status().0, SessionStatus::NeedsAttention);
+    drop(session);
+
+    state.archive(&id).unwrap();
+    eventually("the request taken back", || {
+        journalled(&state, &id, |event| {
+            matches!(event, SessionEvent::PermissionWithdrawn { .. })
+        })
+    })
+    .await;
+    no_call_after(&state, &id, &model, 1).await;
+    assert!(!project.path().join("b.txt").exists());
+}
+
+/// A subagent whose one answer runs a long command, then writes `b.txt`, then starts another
+/// command. The write would follow the first command at once.
+async fn serve_a_command_then_more() -> Handover {
+    let command = if cfg!(windows) {
+        "ping -n 60 127.0.0.1"
+    } else {
+        "sleep 60"
+    };
+    serve_a_handover(vec![
+        ("run_command", serde_json::json!({ "command": command })),
+        (
+            "write_file",
+            serde_json::json!({"path": "b.txt", "content": "x"}),
+        ),
+        (
+            "run_command",
+            serde_json::json!({"command": "echo x > c.txt", "background": true}),
+        ),
+    ])
+    .await
+}
+
+/// The session of [`handed_over`] in full mode, once its subagent's command runs.
+async fn running_a_command(
+    model: &Handover,
+    home: &std::path::Path,
+    project: &std::path::Path,
+) -> (Arc<DaemonState>, Arc<Session>) {
+    let extra = live(&model.url).replace("\"ask\"", "\"full\"");
+    let state = daemon(home, &extra);
+    let session = handed_over(&state, project).await;
+    eventually("the subagent's command", || {
+        seen(&session, "t1", |event| {
+            matches!(event, SessionEvent::ToolStarted { .. })
+        })
+    })
+    .await;
+    (state, session)
+}
+
+/// Follows the subagent's events until its first call ended, then runs a turn of another session
+/// to its end, which gives a call that wrongly follows its chance; none did.
+async fn nothing_follows_the_first_call(
+    state: &Arc<DaemonState>,
+    mut events: tokio::sync::broadcast::Receiver<imperium_protocol::session::AgentEvent>,
+    project: &std::path::Path,
+) {
+    let mut after = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = events.recv().await.expect("the first call ends");
+            if event.agent_id == "t1" && matches!(event.event, SessionEvent::ToolFinished { .. }) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the command is ended");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (other, _) = state
+        .create_session(&elsewhere.path().display().to_string(), Some("live:m"))
+        .unwrap();
+    other.send("hello".into()).unwrap();
+    eventually("another session's turn", || {
+        seen(&other, "root", |event| {
+            matches!(event, SessionEvent::TurnCompleted { .. })
+        })
+    })
+    .await;
+    while let Ok(event) = events.try_recv() {
+        after.push(event);
+    }
+    assert!(
+        !after.iter().any(|event| matches!(
+            event.event,
+            SessionEvent::ToolStarted { .. } | SessionEvent::ToolFinished { .. }
+        )),
+        "{after:?}"
+    );
+    assert!(!project.join("b.txt").exists());
+    assert!(!project.join("c.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archiving_ends_a_subagents_command_and_the_calls_after_it_never_run() {
+    let model = serve_a_command_then_more().await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (state, session) = running_a_command(&model, home.path(), project.path()).await;
+    let (id, events) = (session.id().to_string(), session.subscribe());
+    drop(session);
+
+    state.archive(&id).unwrap();
+    assert!(journalled(&state, &id, |event| matches!(
+        event,
+        SessionEvent::WorkStopped {}
+    )));
+    nothing_follows_the_first_call(&state, events, project.path()).await;
+    no_call_after(&state, &id, &model, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_ends_a_subagents_command_and_the_calls_after_it_never_run() {
+    let model = serve_a_command_then_more().await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (state, session) = running_a_command(&model, home.path(), project.path()).await;
+    let (id, events) = (session.id().to_string(), session.subscribe());
+    drop(session);
+
+    // Whether every file could go at once is not what this is about.
+    let _ = state.delete_session(&id, false);
+    assert!(state.session(&id).is_none());
+    nothing_follows_the_first_call(&state, events, project.path()).await;
+    assert_eq!(model.asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn deleting_gives_up_the_model_call_of_a_subagent_that_outlived_its_parents_turn() {
+    let model = serve_a_handover(Vec::new()).await;
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let state = daemon(home.path(), &live(&model.url));
+    let session = handed_over(&state, project.path()).await;
+    let id = session.id().to_string();
+    drop(session);
+    eventually("the subagent's call", || {
+        model.asked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    // Whether every file could go at once is not what this is about.
+    let _ = state.delete_session(&id, false);
+    assert!(state.session(&id).is_none());
+    eventually("the call given up", || {
+        model.given_up.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(model.asked.load(Ordering::SeqCst), 1);
 }

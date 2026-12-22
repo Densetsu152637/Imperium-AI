@@ -174,13 +174,15 @@ impl Agent {
         let labels = ::ratio::Labels::from_bits(self.labelled);
         let mut messages = Vec::new();
         let mut spans = HashMap::new();
+        let no_text = String::new();
         for (index, message) in self.messages.iter().enumerate() {
             let (role, content) = match message {
                 ChatMessage::User { content, .. } => ("user", content),
+                // An empty answer keeps its place, so that the roles still alternate.
                 ChatMessage::Assistant {
-                    content: Some(text),
+                    content,
                     tool_calls,
-                } if tool_calls.is_empty() => ("assistant", text),
+                } if tool_calls.is_empty() => ("assistant", content.as_ref().unwrap_or(&no_text)),
                 _ => continue,
             };
             if let Some(parts) = self.spans.get(&index) {

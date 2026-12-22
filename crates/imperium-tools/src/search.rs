@@ -13,7 +13,7 @@ use regex::RegexBuilder;
 use crate::remote_files::{self, Engine, join_path, path_order};
 use crate::{ToolError, Workspace};
 use imperium_api::RuleAction;
-use imperium_policy::permissions::glob;
+use imperium_api::glob::exact;
 
 /// Default and largest number of results one call returns.
 pub(crate) const DEFAULT_RESULTS: usize = 100;
@@ -224,9 +224,9 @@ impl NamePattern {
         let name = relative.rsplit('/').next().unwrap_or(relative);
         self.0.iter().any(|pattern| {
             if pattern.contains('/') {
-                glob(pattern, relative, fold)
+                exact(pattern, relative, fold)
             } else {
-                glob(pattern, name, fold)
+                exact(pattern, name, fold)
             }
         })
     }
@@ -838,6 +838,11 @@ mod tests {
         assert_eq!(found, "no files match *.log");
         let found = glob_files(&workspace, "*.rs", &scope("src/nested")).unwrap();
         assert_eq!(found, "src/nested/deep.rs");
+        // A name after `**/` is the whole file name.
+        let found = glob_files(&workspace, "**/deep.rs", &scope(".")).unwrap();
+        assert_eq!(found, "src/nested/deep.rs");
+        let found = glob_files(&workspace, "**/eep.rs", &scope(".")).unwrap();
+        assert_eq!(found, "no files match **/eep.rs");
     }
 
     #[test]

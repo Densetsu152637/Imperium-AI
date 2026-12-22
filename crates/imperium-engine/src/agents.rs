@@ -52,6 +52,11 @@ struct Record {
     /// own call, so what the agent read through a program is found here (knowledge cards).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     program_calls: Vec<ProgramCall>,
+    /// Whether any run of it was under the permission limit of a turn (a review wake's). Such a
+    /// subagent is not continued once the limit is gone. `None` in a record written before this
+    /// was kept: its origin is unknown, so it is treated as limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_capped: Option<bool>,
 }
 
 /// Most calls of programs kept per agent; the oldest go first.
@@ -223,6 +228,7 @@ fn new_record(id: &str, parent: Option<String>, role: &str, task: &str, model: &
         turn_started_ms: 0,
         named: None,
         program_calls: Vec::new(),
+        turn_capped: None,
     }
 }
 
@@ -340,8 +346,9 @@ impl AgentStore {
         lock(&self.state).models.get(id).cloned()
     }
 
-    /// Notes an agent's role and model when it is created or switched.
-    pub(crate) fn register(&self, id: &str, role: &str, model: &ResolvedModel) {
+    /// Notes an agent's role and model when it is created or switched, and whether it runs
+    /// under a permission limit now (`capped`): one that ever did stays marked.
+    pub(crate) fn register(&self, id: &str, role: &str, model: &ResolvedModel, capped: bool) {
         let mut state = lock(&self.state);
         state.models.insert(id.to_string(), model.clone());
         let record = state.records.entry(id.to_string()).or_insert_with(|| {
@@ -351,6 +358,7 @@ impl AgentStore {
         record.summary.role = role.to_string();
         record.summary.model = model.spec.clone();
         record.summary.local = model.local;
+        record.turn_capped = Some(capped || record.turn_capped == Some(true));
         record.summary.updated_at_ms = unix_ms();
         self.write(record);
     }
@@ -389,7 +397,10 @@ impl AgentStore {
     /// Claims a finished subagent for a follow-up: it must have a kept conversation and not be
     /// working. Returns its state before the claim; it is marked running at once, so it cannot
     /// be resumed twice.
-    pub(crate) fn claim(&self, id: &str) -> Result<AgentSummary, String> {
+    ///
+    /// `capped` says whether the session's permissions are limited now. A subagent that ran
+    /// under such a limit, or whose record does not say, is continued only under one.
+    pub(crate) fn claim(&self, id: &str, capped: bool) -> Result<AgentSummary, String> {
         let mut state = lock(&self.state);
         if id == ROOT_AGENT {
             return Err(
@@ -410,6 +421,26 @@ impl AgentStore {
                 "{id}'s conversation was not kept (sessions.agent_state_keep is off), so it \
                  cannot be resumed"
             ));
+        }
+        if capped {
+            record.turn_capped = Some(true);
+        }
+        match record.turn_capped {
+            Some(true) if !capped => {
+                return Err(format!(
+                    "{id} worked in a turn with limited permissions (woken by review comments), \
+                     and that limit has ended, so it cannot be continued; start a new subagent \
+                     instead"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{id} was started by an earlier version, which did not record whether it \
+                     worked with limited permissions, so it cannot be continued; start a new \
+                     subagent instead"
+                ));
+            }
+            Some(_) => {}
         }
         let before = record.summary.clone();
         record.summary.status = AgentStatus::Running;
@@ -643,10 +674,11 @@ impl AgentStore {
                     record.summary.title = title.clone();
                 }
                 record.summary.status = AgentStatus::Running;
-                // A subagent registered before its spawn event keeps its role.
+                // A subagent registered before its spawn event keeps its role and its limit.
                 if let Some(earlier) = records.get(task_id) {
                     record.summary.role = earlier.summary.role.clone();
                     record.summary.local = earlier.summary.local;
+                    record.turn_capped = earlier.turn_capped;
                 }
                 records.insert(task_id.clone(), record);
                 Some(task_id.as_str())
@@ -801,6 +833,22 @@ mod tests {
         }
     }
 
+    fn model() -> crate::ResolvedModel {
+        crate::ResolvedModel {
+            spec: "fake:m".into(),
+            endpoint: imperium_models::Endpoint {
+                base_url: String::new(),
+                api_key: None,
+            },
+            model: "m".into(),
+            pricing: None,
+            local: false,
+            context_window: None,
+            kind: "openai".into(),
+            reasoning: None,
+        }
+    }
+
     fn event(agent: &str, event: SessionEvent) -> AgentEvent {
         AgentEvent {
             agent_id: agent.into(),
@@ -893,6 +941,69 @@ mod tests {
         assert!(live.turn_started_ms("t1") > 1_000_000_000_000);
     }
 
+    /// A finished subagent `t1` whose run was `capped` or not, in a store kept in `dir`.
+    fn finished(dir: &Path, capped: bool) -> AgentStore {
+        let store = AgentStore::open(Some(dir.to_path_buf()), &[], false);
+        store.register("t1", "leaf", &model(), capped);
+        // The spawn event arrives after the registration, and must not lose the mark.
+        for event in &journal()[..2] {
+            store.observe(event);
+        }
+        store.save_conversation("t1", &[ChatMessage::user("read it")]);
+        store
+    }
+
+    #[test]
+    fn a_subagent_of_a_capped_turn_is_continued_only_under_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = finished(dir.path(), true);
+        let restarted = AgentStore::open(Some(dir.path().to_path_buf()), &[], true);
+        for store in [&live, &restarted] {
+            let refused = store.claim("t1", false).unwrap_err();
+            assert!(refused.contains("limited permissions"), "{refused}");
+            // A refused claim changes nothing, and cancelling does not lift the limit.
+            assert_eq!(store.summary("t1").unwrap().status, AgentStatus::Idle);
+            store.cancel("t1").unwrap();
+            assert!(store.claim("t1", false).is_err());
+            store.claim("t1", true).unwrap();
+            store.release("t1", AgentStatus::Idle);
+            assert!(store.claim("t1", false).is_err());
+        }
+    }
+
+    #[test]
+    fn an_ordinary_subagent_is_continued_until_it_runs_under_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = finished(dir.path(), false);
+        live.claim("t1", false).unwrap();
+        live.release("t1", AgentStatus::Idle);
+        let restarted = AgentStore::open(Some(dir.path().to_path_buf()), &[], true);
+        restarted.claim("t1", false).unwrap();
+        restarted.release("t1", AgentStatus::Idle);
+        // Continued inside a capped turn, it read that turn's text: it is limited from then on.
+        restarted.claim("t1", true).unwrap();
+        restarted.release("t1", AgentStatus::Idle);
+        assert!(restarted.claim("t1", false).is_err());
+    }
+
+    #[test]
+    fn a_record_without_the_limit_loads_and_is_continued_only_under_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(finished(dir.path(), false));
+        let file = dir.path().join("t1.json");
+        let mut old: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("turn_capped").is_some());
+        std::fs::write(&file, old.to_string()).unwrap();
+
+        let store = AgentStore::open(Some(dir.path().to_path_buf()), &[], true);
+        assert!(store.summary("t1").unwrap().resumable);
+        assert_eq!(store.conversation("t1").len(), 1);
+        let refused = store.claim("t1", false).unwrap_err();
+        assert!(refused.contains("earlier version"), "{refused}");
+        store.claim("t1", true).unwrap();
+    }
+
     #[test]
     fn a_fork_of_a_journal_makes_no_agent_record() {
         let store = AgentStore::open(None, &journal(), true);
@@ -917,20 +1028,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let kept = dir.path().join("s.agents");
         let first = AgentStore::open(Some(kept.clone()), &[], false);
-        let model = crate::ResolvedModel {
-            spec: "fake:m".into(),
-            endpoint: imperium_models::Endpoint {
-                base_url: String::new(),
-                api_key: None,
-            },
-            model: "m".into(),
-            pricing: None,
-            local: false,
-            context_window: None,
-            kind: "openai".into(),
-            reasoning: None,
-        };
-        first.register("t1", "leaf", &model);
+        let model = model();
+        first.register("t1", "leaf", &model, false);
         first.save_conversation("t1", &[ChatMessage::user("read it")]);
         let frozen = Frozen {
             system: "system".into(),

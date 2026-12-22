@@ -15,7 +15,8 @@ use super::testing;
 use crate::DaemonState;
 use crate::budgets::SOURCE_AUTOFIX;
 
-const WAKE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// How long a wake turn may take.
+pub(super) const WAKE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// How the owner's turn ended.
 pub(super) enum Owned {
@@ -119,13 +120,24 @@ pub(super) fn deny_waiting(state: &DaemonState, session: &Session) {
     state.approvals().deny_session(session.id(), "tool");
 }
 
-/// How long a wake turn of `session` may take.
-pub(super) fn wake_timeout(_session: &str) -> Duration {
+/// Runs `work` for at most `timeout`; `None` when the time ran out first.
+pub(crate) async fn in_time<T>(
+    _session: &str,
+    timeout: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
     #[cfg(feature = "testing")]
-    if let Some(timeout) = testing::timeout_for(_session) {
-        return timeout;
-    }
-    WAKE_TIMEOUT
+    let work = async {
+        let expiry = testing::turn_expiry(_session);
+        tokio::select! {
+            biased;
+            output = work => Some(output),
+            () = expiry.notified() => None,
+        }
+    };
+    #[cfg(not(feature = "testing"))]
+    let work = async { Some(work.await) };
+    tokio::time::timeout(timeout, work).await.ok().flatten()
 }
 
 /// Tells clients the session's mode may have changed (the cap shows as `ask`). Not for an
@@ -225,14 +237,16 @@ pub(super) async fn owner_turn(
         announce_session(state, session);
         return Owned::NotStarted(stop.message);
     }
-    let id = session.reserve_message_id();
+    // The id marks the message as one that needs the cap: should it still wait in the queue when
+    // the daemon stops, the session does not restore it.
+    let id = imperium_engine::turn_capped_id(&session.reserve_message_id());
     if session.send_as(id.clone(), prompt.to_string()).is_err() {
         drop(hold);
         announce_session(state, session);
         return Owned::NotStarted("the session closed before it started".to_string());
     }
     let (mut started, mut reply) = (false, String::new());
-    let timeout = wake_timeout(session.id());
+    let timeout = WAKE_TIMEOUT;
     let ended = async {
         let turn = follow(
             Some(state),
@@ -250,14 +264,14 @@ pub(super) async fn owner_turn(
             () = state.until_archived(session.id()) => Err("the session was archived".to_string()),
         }
     };
-    let outcome = tokio::time::timeout(timeout, ended).await;
+    let outcome = in_time(session.id(), timeout, ended).await;
     match outcome {
-        Ok(Ok(true)) => {
+        Some(Ok(true)) => {
             drop(hold);
             announce_session(state, session);
             Owned::Raced
         }
-        Ok(result) => {
+        Some(result) => {
             // The root's turn ended; its subagents may still work under the same permissions.
             let settled = settle_agents(session, Some(timeout)).await;
             if !settled {
@@ -274,7 +288,7 @@ pub(super) async fn owner_turn(
                 Err(message) => Owned::Failed(message),
             }
         }
-        Err(_) => {
+        None => {
             // Stopping pauses the turn; it would go on uncapped if the cap were lifted now.
             stop_and_keep(state, session, hold, events, (&id, prompt), started);
             Owned::Failed(format!(

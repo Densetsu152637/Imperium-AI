@@ -5,7 +5,7 @@
 //   re-rendering) keeps the view pinned to the bottom.
 // - A scroll up by wheel, key, touch, or the scroll bar stops following at once, even mid-stream,
 //   and growth no longer moves the view (the browser's scroll anchoring keeps the reader's place).
-// - Scrolling back to within `FOLLOW_THRESHOLD` of the bottom, `jump()`, or `resume()` (a sent
+// - Scrolling back down to within `FOLLOW_THRESHOLD` of the bottom, `jump()`, or `resume()` (a sent
 //   message) follows again.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";

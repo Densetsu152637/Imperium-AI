@@ -42,9 +42,10 @@ Accessibility per step
 Variants
 
 - Width 560: chips wrap. Light/dark. Reduced motion: no pulsing dot (check).
-- Push-to-talk options: Ctrl+Space, Alt+Space, Ctrl+Shift+Space, F8, Off.
+- Push-to-talk key: the default (Ctrl+Space), a chosen combination such as Ctrl+Shift+J or F9 (SES-11), Off.
 
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-22 FU-a/ptt: the push-to-talk key is any free combination the user chooses; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: step 7 "no speech-to-text" branch: plain messages that name the next step (S-04). The mic button is still drawn when speech-to-text is off (open, see the shell-1 report).

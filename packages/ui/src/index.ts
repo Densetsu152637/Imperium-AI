@@ -36,6 +36,7 @@ export { WaitLine, type WaitHandlers, type WaitLineProps } from "./components/Wa
 
 // Motion started from script: a change of view cross-fades (docs/22, Motion).
 export { canTransition, motionReduced, viewTransition } from "./motion.ts";
+export { focusHomeWhenLost } from "./focusHome.ts";
 
 // The interface's names for things, one each (docs/22, Copy and tone).
 export { COPY } from "./copy.ts";

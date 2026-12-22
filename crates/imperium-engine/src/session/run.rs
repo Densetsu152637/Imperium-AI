@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// How a turn that was running when the daemon stopped is failed.
+const CUT_OFF_RUNNING: &str = "the daemon stopped during this turn";
+
+/// How a stopped turn that was not kept is failed.
+const CUT_OFF_STOPPED: &str =
+    "this stopped turn could not be kept across the restart; send the message again";
+
+/// Whether a turn's failure `message` says that a restart cut the turn off, rather than that the
+/// turn ran and failed.
+pub fn cut_off_by_restart(message: &str) -> bool {
+    [CUT_OFF_RUNNING, CUT_OFF_STOPPED].contains(&message)
+}
+
 /// What a session's task starts with besides its configuration.
 pub(super) struct Started {
     pub(super) bridge: Arc<BridgeResults>,
@@ -9,6 +22,8 @@ pub(super) struct Started {
     pub(super) inboxes: Arc<Inboxes>,
     pub(super) agents: Arc<AgentStore>,
     pub(super) slot: SharedSlot,
+    /// See [`Session::asked_before_start`].
+    pub(super) requests_before: u64,
     pub(super) effort: SessionEffort,
     pub(super) replay: Option<Arc<dyn crate::SubagentReplay>>,
     pub(super) report_inbox: Option<Arc<dyn crate::ReportInbox>>,
@@ -44,6 +59,7 @@ pub(super) async fn run(
         checkpoints: config.checkpoints.clone(),
     };
     let (shared, bridge, root_agent) = build_shared(config, started, loaded_skills);
+    shared.inboxes.announce_dropped();
     shared
         .hook(
             HookEvent::SessionStart,
@@ -134,7 +150,7 @@ fn build_shared(
         session_id: config.id.clone(),
         controls: Arc::clone(&emitter.controls),
         emitter,
-        broker: PermissionBroker::default(),
+        broker: PermissionBroker::starting_after(started.requests_before),
         runtime: Arc::new(crate::runtime::ModelRuntime::new(
             config.clients,
             reqwest::Client::new(),
@@ -186,7 +202,7 @@ fn build_shared(
         background: config.background,
         tokens: TokenCounter::default(),
         artefacts: Artefacts::default(),
-        questions: QuestionBroker::default(),
+        questions: QuestionBroker::starting_after(started.requests_before),
         chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
         chunk_agents: AtomicUsize::new(0),
         snapshot_ready: tokio::sync::watch::channel(true).0,
@@ -288,10 +304,8 @@ fn restore_root(
     // A turn the restart cut off never finished; say so, so clients stop waiting for it. A
     // stopped turn whose conversation was kept has not ended: it goes on.
     let failure = match cut_off {
-        CutOff::Running => Some("the daemon stopped during this turn"),
-        CutOff::Stopped if !is_held => {
-            Some("this stopped turn could not be kept across the restart; send the message again")
-        }
+        CutOff::Running => Some(CUT_OFF_RUNNING),
+        CutOff::Stopped if !is_held => Some(CUT_OFF_STOPPED),
         CutOff::Stopped | CutOff::No => None,
     };
     if let Some(message) = failure {
