@@ -491,9 +491,9 @@ const UNKNOWN = r"""{"status": "unknown", "citations": [], "reasons": "The quote
 /// Empty answers for every method, so a test can plant one finding and see it come through. The
 /// specific replies come first: the scripted host takes the first reply whose `when` occurs in the
 /// request, and every model-pass method's prompt also holds "one of Consul's reviewers".
-pub fn script_quiet() {
+pub fn script_quiet() -> [ScriptedReply] {
   let empty = json.parse(r"""{"findings": []}""")
-  eval.script_model([
+  [
     { when: "Copy out what can be re-checked", json: json.parse(r"""{"arithmetic": []}""") },
     { when: "Copy out each claim in the artifact that cites a URL", json: json.parse(r"""{"claims": []}""") },
     { when: "Name the strongest alternative", text: "none" },
@@ -507,8 +507,7 @@ pub fn script_quiet() {
     { when: "one of Consul's reviewers", json: empty },
     { when: "one of Consul's reviewers", json: empty },
     { when: "one of Consul's reviewers", json: empty },
-  ])
-  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
+  ]
 }
 
 fn fixture_request(name: Str) -> Request {
@@ -517,7 +516,8 @@ fn fixture_request(name: Str) -> Request {
 }
 
 test "a clean plan is accepted with no findings and no failed method" {
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   let req = fixture_request("h2-plan-clean")
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
   assert_eq(c.failed, [])
@@ -538,7 +538,8 @@ test "a planted defect found by one method reaches the critique" {
     },
     { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   let req = fixture_request("h2-plan")
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
   assert_eq(c.failed, [])
@@ -548,14 +549,16 @@ test "a planted defect found by one method reaches the critique" {
 
 test "a report's cited source followed by punctuation is not a grounding finding" {
   // The H2 generator writes "Source: <url>; config diff attached." (critic finding F1).
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   let req = fixture_request("h2-report")
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
   assert(not list.any(c.findings, _.method is grounding), "every cited URL is a given source")
 }
 
 test "a cited URL outside the sources is a grounding finding at its claim" {
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   let artifact = """
     Claim 1: Tuned the pool.
       Evidence: Source: https://docs.example/made-up; config attached.
@@ -578,7 +581,8 @@ test "a citation the model invents is dropped from its finding" {
     },
     { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   let req = fixture_request("h2-plan-clean")
   let c = consul(req.artifact, req.kind, req.goals, sources: req.sources)
   let f = ensure(list.find(c.findings, _.method is defeaters), "the finding is kept")
@@ -599,11 +603,13 @@ test "the persona slot reaches every model-pass method's prompt" {
     },
     { when: "careful assistant called by a program", json: json.parse(UNKNOWN) },
   ])
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   let req = fixture_request("h2-diff")
   let on = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: true)
   assert(list.any(on.findings, _.impact == "Marker."), "the persona text was in a request")
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   let off = consul(req.artifact, req.kind, req.goals, sources: req.sources, persona: false)
   assert(not list.any(off.findings, _.impact == "Marker."), "no request held the persona text")
 }
@@ -613,7 +619,8 @@ test "a delta review keeps standing findings and never reuses a resolved id" {
   eval.script_model([
     { when: "given your earlier critique", json: json.parse(r"""{"findings": [], "resolved": ["f1"]}""") },
   ])
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   let req = fixture_request("h2-plan-clean")
   let old: Finding = {
     id: "f1",

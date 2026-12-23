@@ -380,7 +380,8 @@ test "a plan batched with a write holds the write until Consul has reviewed the 
     { when: "EDIT-RAN", text: "WRONG: the edit ran before the review" },
     { when: "Consul accepts the plan. Re-issue any held calls", text: "SAW-THE-ACCEPTED-REVIEW" },
   ])
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   eval.script_tool("update_plan", [{ ok: true, text: "Plan updated." }])
   eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
   let r = turn(session.turn())
@@ -409,8 +410,10 @@ test "a status-only update holds nothing" {
     { when: "EDIT-RAN", text: "THE-EDIT-RAN" },
   ])
   // Twice: the plan review, then the final-diff gate's review of the edit.
-  script_quiet()
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   eval.script_tool("update_plan", [{ ok: true, text: "Plan updated." }, { ok: true, text: "Plan updated." }])
   eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
   let r = turn(session.turn())
@@ -419,7 +422,7 @@ test "a status-only update holds nothing" {
 
 test "a closed-book turn whose probe finds no lookup needed keeps its reply" {
   eval.script_model([{ text: "Paris is the capital of France." }])
-  script_agreeing_probe()
+  eval.script_model(script_agreeing_probe())
   let r = turn(session.turn())
   assert(r.status is done, "the turn finishes")
   assert_eq(r.text, "Paris is the capital of France.")
@@ -428,8 +431,8 @@ test "a closed-book turn whose probe finds no lookup needed keeps its reply" {
 // The next tests fail without the guard: the drafted reply is wrong, and only the guard changes it.
 test "a closed-book turn that needs a lookup gives the cascade's answer, not the drafted reply" {
   eval.script_model([{ text: LYON_REPLY }])
-  script_split_probe()
-  script_tier(PARIS, 0.0)
+  eval.script_model(script_split_probe())
+  eval.script_model(script_tier(PARIS, 0.0))
   let r = turn(session.turn())
   assert(r.status is done, "the turn finishes")
   assert_eq(r.text, "Paris")
@@ -437,9 +440,9 @@ test "a closed-book turn that needs a lookup gives the cascade's answer, not the
 
 test "a closed-book turn that needs a lookup and has no confident tier says unknown" {
   eval.script_model([{ text: LYON_REPLY }])
-  script_split_probe()
-  script_tier(LYON, -2.0)
-  script_tier(PARIS, -3.0)
+  eval.script_model(script_split_probe())
+  eval.script_model(script_tier(LYON, -2.0))
+  eval.script_model(script_tier(PARIS, -3.0))
   let r = turn(session.turn())
   assert(r.status is done, "the turn finishes")
   assert(text.starts_with(r.text, UNKNOWN), "the reply is the unknown line, not the drafted one")
@@ -480,7 +483,8 @@ test "a reply under a plan is not guarded" {
     { tool_calls: [{ id: "c1", name: "update_plan", arguments: plan }] },
     { when: "Consul accepts the plan", text: LYON_REPLY },
   ])
-  script_quiet()
+  eval.script_model(script_quiet())
+  eval.script_tool("web_search", [{ ok: true, text: "[]" }])
   eval.script_tool("update_plan", [{ ok: true, text: "Plan updated." }])
   let r = turn(session.turn())
   assert(r.status is done, "the turn finishes")

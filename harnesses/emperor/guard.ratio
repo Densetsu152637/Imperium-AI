@@ -221,43 +221,43 @@ const QUESTION = "What is the capital of France?"
 pub const LYON_REPLY = "I think Lyon is the capital of France."
 
 /// Scripts the closed-book probe's five samples so that they agree (no lookup needed).
-pub fn script_agreeing_probe() -> () {
-  eval.script_model([{ text: "Paris" }, { text: "paris." }, { text: "Paris" }, { text: "PARIS" }, { text: "Paris" }])
+pub fn script_agreeing_probe() -> [ScriptedReply] {
+  [{ text: "Paris" }, { text: "paris." }, { text: "Paris" }, { text: "PARIS" }, { text: "Paris" }]
 }
 
 /// Scripts the closed-book probe's five samples so that they spread (a lookup is needed).
-pub fn script_split_probe() -> () {
-  eval.script_model([{ text: "Paris" }, { text: "Lyon" }, { text: "Nice" }, { text: "Lille" }, { text: "Metz" }])
+pub fn script_split_probe() -> [ScriptedReply] {
+  [{ text: "Paris" }, { text: "Lyon" }, { text: "Nice" }, { text: "Lille" }, { text: "Metz" }]
 }
 
 /// A tier's reply with every token at `logprob`, so its confidence is `exp(logprob)`.
-pub fn script_tier(body: Str, logprob: Float) -> () {
-  eval.script_model([{ text: body, tokens: [{ token: body, logprob: logprob, top: [] }] }])
+pub fn script_tier(body: Str, logprob: Float) -> [ScriptedReply] {
+  [{ text: body, tokens: [{ token: body, logprob: logprob, top: [] }] }]
 }
 
 test "a probe that finds no lookup needed leaves the reply unchanged" {
-  script_agreeing_probe()
+  eval.script_model(script_agreeing_probe())
   let out = closed_book(QUESTION, "Paris is the capital of France.")
   assert_eq(out, "Paris is the capital of France.")
 }
 
 test "a lookup is needed and the first tier is confident: its answer replaces the reply" {
-  script_split_probe()
-  script_tier(PARIS, 0.0)
+  eval.script_model(script_split_probe())
+  eval.script_model(script_tier(PARIS, 0.0))
   assert_eq(closed_book(QUESTION, LYON_REPLY), "Paris")
 }
 
 test "a first tier that is not confident escalates to the strong tier" {
-  script_split_probe()
-  script_tier(LYON, -2.0)
-  script_tier(PARIS, 0.0)
+  eval.script_model(script_split_probe())
+  eval.script_model(script_tier(LYON, -2.0))
+  eval.script_model(script_tier(PARIS, 0.0))
   assert_eq(closed_book(QUESTION, LYON_REPLY), "Paris")
 }
 
 test "every tier unconfident gives unknown with the reason" {
-  script_split_probe()
-  script_tier(LYON, -2.0)
-  script_tier(PARIS, -3.0)
+  eval.script_model(script_split_probe())
+  eval.script_model(script_tier(LYON, -2.0))
+  eval.script_model(script_tier(PARIS, -3.0))
   let out = closed_book(QUESTION, LYON_REPLY)
   assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
   assert(text.contains(out, "tier 1: its confidence"), "and names tier 1's check")
@@ -265,14 +265,14 @@ test "every tier unconfident gives unknown with the reason" {
 }
 
 test "a tier that fails closed is not accepted and the next tier is tried" {
-  script_split_probe()
+  eval.script_model(script_split_probe())
   eval.script_model([{ error: ErrorKind.Denied { by: DeniedBy.secrecy } }])
-  script_tier(PARIS, 0.0)
+  eval.script_model(script_tier(PARIS, 0.0))
   assert_eq(closed_book(QUESTION, LYON_REPLY), "Paris")
 }
 
 test "every tier failing closed gives unknown, never an error" {
-  script_split_probe()
+  eval.script_model(script_split_probe())
   eval.script_model([{ error: ErrorKind.Denied { by: DeniedBy.secrecy } }, { error: ErrorKind.ModelFailed }])
   let out = closed_book(QUESTION, LYON_REPLY)
   assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
@@ -280,13 +280,13 @@ test "every tier failing closed gives unknown, never an error" {
 }
 
 test "with no logprobs, two agreeing samples are accepted" {
-  script_split_probe()
+  eval.script_model(script_split_probe())
   eval.script_model([{ text: PARIS }, { text: PARIS_DOT }])
   assert_eq(closed_book(QUESTION, LYON_REPLY), "Paris")
 }
 
 test "with no logprobs, samples that differ are not accepted" {
-  script_split_probe()
+  eval.script_model(script_split_probe())
   eval.script_model([{ text: PARIS }, { text: LYON }, { text: PARIS }, { text: LYON }])
   let out = closed_book(QUESTION, LYON_REPLY)
   assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
@@ -308,8 +308,8 @@ test "settle leaves the shown text in the history exactly once" {
   let conv = context.new()
   let before = context.mark(conv)
   context.append_assistant(conv, LYON_REPLY)
-  script_split_probe()
-  script_tier(PARIS, 0.0)
+  eval.script_model(script_split_probe())
+  eval.script_model(script_tier(PARIS, 0.0))
   assert_eq(settle(conv, before, QUESTION, LYON_REPLY), "Paris")
   let said = text.show(context.messages(conv))
   assert_eq(list.len(text.split(said, "Paris")), 2)
