@@ -631,6 +631,18 @@ impl Agent {
             .launcher
             .as_ref()
             .ok_or("this session cannot start sessions")?;
+        // A local session does not start a hosted one because the agent asks: the user chooses
+        // hosted models. (An ignored name is not refused: the daemon chooses.)
+        if let Some(model) = args.model.as_deref()
+            && !launcher.model_choice_ignored()
+            && self.shared.keeps_off(model)
+        {
+            return Err(format!(
+                "no session was started: {model} is hosted and this session is local. Leave \
+                 `model` out or name a local model; only your user can choose a hosted one (by \
+                 switching this session, or naming it in a routing rule)"
+            ));
+        }
         let id = launcher
             .launch_request(crate::LaunchRequest {
                 brief: &args.brief,

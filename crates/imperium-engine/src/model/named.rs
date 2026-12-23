@@ -25,6 +25,9 @@ pub(crate) struct NamedRule<'a> {
     /// The delegating agent's own model: naming it is allowed though no row has it.
     pub session: &'a ResolvedModel,
     pub local: Option<&'a dyn LocalModels>,
+    /// The model named is the user's own choice (an agent file's), so a local session may use
+    /// it though it is hosted.
+    pub users_choice: Option<&'a str>,
 }
 
 impl NamedRule<'_> {
@@ -96,7 +99,13 @@ impl NamedRule<'_> {
         if !local.is_empty() {
             available.push(format!("local: {}", local.join(", ")));
         }
-        if !hosted.is_empty() {
+        if is_in(self.catalog, self.session, Location::Local) {
+            available.push(
+                "no hosted model: this session is local, so a hosted model runs only when your user \
+                 names it in a routing rule or an agent file, or switches the session to it"
+                    .into(),
+            );
+        } else if !hosted.is_empty() {
             available.push(format!(
                 "hosted, so the task would leave this machine: {}",
                 hosted.join(", ")
@@ -134,14 +143,16 @@ impl NamedRule<'_> {
     }
 
     fn router<'b>(&'b self, request: TaskRequest<'b>) -> Router<'b> {
-        Router::new(
+        let mut router = Router::new(
             self.catalog,
             self.routing,
             self.session,
             request,
             request.tier,
             self.local,
-        )
+        );
+        router.users_choice = self.users_choice;
+        router
     }
 
     /// Why the local model `id` cannot run at all.
@@ -161,7 +172,13 @@ impl NamedRule<'_> {
                     cannot be used)"
                 .into();
         };
-        self.router(request).skip(row).unwrap_or_else(|| {
+        let router = self.router(request);
+        if !router.permitted(row) {
+            return "it is hosted and this session is local: only your user can choose a hosted \
+                    model"
+                .into();
+        }
+        router.skip(row).unwrap_or_else(|| {
             "the local runtime cannot run it now (it is stopped, or there is no room without \
              unloading a model in use)"
                 .into()

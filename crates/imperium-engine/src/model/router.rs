@@ -61,6 +61,39 @@ pub(crate) fn route_noted_floor(
     Router::new(catalog, routing, fallback, request, floor_tier, local).route()
 }
 
+/// [`route_noted_floor`] over one row alone, to tell whether it can take the task, whoever may
+/// choose it.
+pub(crate) fn route_fits(
+    row: CatalogModel,
+    routing: &RoutingSettings,
+    fallback: &ResolvedModel,
+    request: TaskRequest<'_>,
+    floor_tier: Tier,
+    local: Option<&dyn LocalModels>,
+) -> Routed {
+    let id = row.id.clone();
+    let catalog = [row];
+    let mut router = Router::new(&catalog, routing, fallback, request, floor_tier, local);
+    router.users_choice = Some(&id);
+    router.route()
+}
+
+/// [`route_noted`] for a model the user chose themselves (an agent file's, or one their
+/// `escalate` list names), which a local session may therefore use though it is hosted.
+pub(crate) fn route_users_choice(
+    catalog: &[CatalogModel],
+    routing: &RoutingSettings,
+    fallback: &ResolvedModel,
+    request: TaskRequest<'_>,
+    users_choice: Option<&str>,
+    local: Option<&dyn LocalModels>,
+) -> Routed {
+    let mut router = Router::new(catalog, routing, fallback, request, request.tier, local);
+    router.users_choice = users_choice;
+    router.route()
+}
+
+/// Whether a `[[routing.rules]]`-style rule applies to the request's tier and tags.
 fn rule_matches(rule: &RoutingRule, request: &TaskRequest<'_>) -> bool {
     rule.when_tier.is_none_or(|tier| tier == request.tier)
         && rule
@@ -156,6 +189,11 @@ pub(super) struct Router<'a> {
     /// A built-in rule's location is a preference: if no model fits its location and tier, its
     /// tier is tried in every allowed location, then the task's own tier.
     preferred_location: Option<Location>,
+    /// The session's model (`fallback`) is local, so work stays on this machine unless the
+    /// user chose a hosted model.
+    local_session: bool,
+    /// A model the user chose apart from the rules and settings; see [`route_users_choice`].
+    pub(super) users_choice: Option<&'a str>,
 }
 
 impl<'a> Router<'a> {
@@ -193,6 +231,8 @@ impl<'a> Router<'a> {
             preferred_tier,
             location,
             preferred_location,
+            local_session: is_in(catalog, fallback, Location::Local),
+            users_choice: None,
         }
     }
 
@@ -320,7 +360,29 @@ impl<'a> Router<'a> {
     }
 
     pub(super) fn usable(&self, c: &CatalogModel) -> bool {
-        self.availability(c) != Availability::Unavailable && self.skip(c).is_none()
+        self.permitted(c)
+            && self.availability(c) != Availability::Unavailable
+            && self.skip(c).is_none()
+    }
+
+    /// A local session uses a hosted row only when the user named it: an agent file or
+    /// `escalate` list (`users_choice`), the matching rule, or `knowledge_model`. Never for
+    /// what the delegating agent asked, a preference, a tier or a ranking.
+    pub(super) fn permitted(&self, c: &CatalogModel) -> bool {
+        if !self.local_session || c.location == Location::Local {
+            return true;
+        }
+        let is = |wanted: &str| c.id == wanted || c.model.spec == wanted;
+        if self.users_choice.is_some_and(is) {
+            return true;
+        }
+        match self.rules.user {
+            Some(rule) => rule.location == Some(Location::Cloud) || rule.use_models.contains(&c.id),
+            None => {
+                self.request.tags.iter().any(|tag| tag == "knowledge")
+                    && is(self.routing.knowledge_model.trim())
+            }
+        }
     }
 
     fn in_location(&self, c: &CatalogModel) -> bool {
@@ -572,15 +634,16 @@ impl<'a> Router<'a> {
         request: TaskRequest<'_>,
         floor_tier: Tier,
     ) -> Routed {
-        Router::new(
+        let mut router = Router::new(
             self.catalog,
             routing,
             self.fallback,
             request,
             floor_tier,
             self.local,
-        )
-        .route()
+        );
+        router.users_choice = self.users_choice;
+        router.route()
     }
 
     /// A task confined to one location (an explicit `location`, or a rule's) stays there: when

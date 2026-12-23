@@ -331,12 +331,16 @@ impl Agent {
         harness: &crate::ratio::Harness,
         run: &ResolvedModel,
     ) -> std::collections::BTreeMap<String, ResolvedModel> {
-        alias_models(
+        let mut models = alias_models(
             &self.shared.catalog,
             &harness.aliases,
             harness.headless,
             run,
-        )
+        );
+        // A harness package is not the user naming a model: in a local session an alias of a
+        // hosted row stays at the run's own endpoint.
+        models.retain(|_, model| !self.shared.keeps_off(&model.spec));
+        models
     }
 
     /// Runs the harness's turn, serving the tool calls its program sends back meanwhile. After

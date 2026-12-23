@@ -1946,8 +1946,21 @@ location = "local"                    # optional restriction
 use = ["qwen-local"]                  # optional ids, tried in order
 ```
 
-A task without a model, a rule or a location may run on any model routing picks, even from a
-local session, and `prefer = "local"` is a preference, not a limit. A task is confined to local
+**A local session stays local.** While the session's own model is local, a task goes to a
+hosted model only when you chose it: your matching rule names it in `use` (or says
+`location = "cloud"`), `knowledge_model` names it for a knowledge task, an `escalate` list names
+it for a retry, `attachments.describe_with` or `permissions.auto.model` names it, or an agent
+file of yours does. What the delegating agent asks for (`model`, `location`, `tier`), `prefer`,
+the ranking and the built-in rules never do. When no local model can take the task, it is
+refused with the reason. Switching the session to a hosted model makes it a hosted session, and
+switching back makes it local again: a subagent or knowledge agent that ran hosted in between is
+not continued, a harness alias of a hosted row stays on the session's model, `start_session`
+with a hosted `model` is refused, and a conversation that has to be compacted for the local
+window is summarised by the local model, never by the hosted one. Imperium does not know who
+wrote an agent file, so one an agent wrote counts as yours.
+
+**In a hosted session**, a task without a model, a rule or a location may run on any model
+routing picks, and `prefer = "local"` is a preference, not a limit. A task is confined to local
 models by `location: local` in the call, a matching rule with `location = "local"` or whose
 `use` list names no hosted model, or, for a knowledge task no user rule matches, a local
 `knowledge_model`. A confined task is refused rather than run elsewhere. The first matching

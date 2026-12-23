@@ -87,6 +87,9 @@ pub(crate) struct NamedAgent {
     /// The only tools it may use: what the file listed that its delegator also had. `None`
     /// when the file lists none (it has what any subagent of the session has).
     pub tools: Option<Vec<String>>,
+    /// The spec of the model the file named, when the subagent was started on it.
+    #[serde(default)]
+    pub users_model: Option<String>,
 }
 
 /// A subagent's structured report: what it must match, and what was submitted so far.

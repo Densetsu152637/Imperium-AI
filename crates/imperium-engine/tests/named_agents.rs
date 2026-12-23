@@ -10,8 +10,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::post;
 use imperium_api::{
-    AcquireFuture, Availability, LocalModels, PermissionMode, PermissionRule, RuleAction,
-    ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec,
+    AcquireFuture, Availability, LocalLease, LocalModels, PermissionMode, PermissionRule,
+    RuleAction, ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec,
 };
 use imperium_engine::{CatalogModel, ResolvedModel, Session, SessionConfig};
 use imperium_extensions::Sources;
@@ -135,6 +135,8 @@ struct Setup {
     project: tempfile::TempDir,
     session: Session,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// A hosted model of the session's endpoint, for a switch to it.
+    hosted: ResolvedModel,
 }
 
 /// A session in a new project folder whose user config holds `agents` (file name, text), with
@@ -179,6 +181,22 @@ struct Qwen {
     installed: bool,
     availability: Availability,
     problem: Option<&'static str>,
+    /// The session's own model is `qwen`, and it can be served.
+    session: bool,
+}
+
+/// A runtime that serves every model at the fake endpoint.
+#[derive(Debug)]
+struct Served(String);
+
+impl LocalModels for Served {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Loaded
+    }
+
+    fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
+        Box::pin(async move { Ok(LocalLease::new(self.0.clone(), Some(0), None, ())) })
+    }
 }
 
 impl LocalModels for Qwen {
@@ -298,14 +316,29 @@ async fn start_local(
             cpu_lane: false,
         });
     }
+    let own = local.filter(|qwen| qwen.session);
+    let session_model = own.map_or_else(
+        || resolved("fake:model"),
+        |_| {
+            let mut model = resolved("llamacpp:qwen");
+            model.model = "qwen".into();
+            model.local = true;
+            model
+        },
+    );
+    let runtime = local.map(|qwen| match own {
+        Some(_) => Arc::new(Served(url.clone())) as Arc<dyn LocalModels>,
+        None => Arc::new(qwen) as Arc<dyn LocalModels>,
+    });
+    let hosted = resolved("fake:model");
     let session = Session::spawn(SessionConfig {
         id: "named".into(),
         workspace,
-        model: Some(resolved("fake:model")),
+        model: Some(session_model),
         catalog,
         routing,
         clients: Default::default(),
-        local: local.map(|local| Arc::new(local) as Arc<dyn LocalModels>),
+        local: runtime,
         tools: vec![Arc::new(Fetcher)],
         notices: Vec::new(),
         extensions,
@@ -339,6 +372,7 @@ async fn start_local(
         project,
         session,
         seen,
+        hosted,
     }
 }
 
@@ -998,6 +1032,7 @@ async fn an_uninstalled_local_model_is_not_replaced_by_a_hosted_one() {
         installed: false,
         availability: Availability::Unavailable,
         problem: None,
+        session: false,
     };
     assert_local_model_is_not_replaced(state, "not found in the model folders").await;
 }
@@ -1008,6 +1043,7 @@ async fn an_unsupported_local_model_is_not_replaced_by_a_hosted_one() {
         installed: true,
         availability: Availability::Fits,
         problem: Some("needs a newer llama.cpp"),
+        session: false,
     };
     assert_local_model_is_not_replaced(state, "needs a newer llama.cpp").await;
 }
@@ -1018,6 +1054,7 @@ async fn a_stopped_local_model_is_not_replaced_by_a_hosted_one() {
         installed: true,
         availability: Availability::Unavailable,
         problem: None,
+        session: false,
     };
     assert_local_model_is_not_replaced(state, "cannot run it now").await;
 }
@@ -1175,10 +1212,18 @@ async fn a_model_named_in_the_call_overrides_a_files_tier() {
     assert_eq!(outcome.started_on[0], "small:model", "{outcome:?}");
 }
 
+const OWN: Qwen = Qwen {
+    installed: true,
+    availability: Availability::Loaded,
+    problem: None,
+    session: true,
+};
+
 const STOPPED: Qwen = Qwen {
     installed: true,
     availability: Availability::Unavailable,
     problem: None,
+    session: false,
 };
 
 fn delegate_call(arguments: Value) -> Step {
@@ -1232,7 +1277,11 @@ async fn a_task_confined_to_local_is_not_run_on_a_hosted_session_model() {
         Default::default(),
     )
     .await;
-    refused(&outcome, 0, &["confined to local"]);
+    refused(
+        &outcome,
+        0,
+        &["confined to local", "hosted, so the task would leave"],
+    );
     assert!(outcome.started_on.is_empty(), "{outcome:?}");
 }
 
@@ -1278,6 +1327,70 @@ async fn a_knowledge_task_under_a_local_knowledge_model_stays_local() {
     assert!(outcome.started_on.is_empty(), "{outcome:?}");
 }
 
+#[tokio::test]
+async fn a_local_session_is_refused_rather_than_given_a_hosted_model_that_alone_fits() {
+    let outcome = delegated(
+        OWN,
+        json!({"brief": "look", "tier": "frontier"}),
+        BIG,
+        Default::default(),
+    )
+    .await;
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+    refused(&outcome, 0, &["this session is local"]);
+}
+
+#[tokio::test]
+async fn an_agent_in_a_local_session_cannot_name_a_hosted_model() {
+    let outcome = delegated(
+        OWN,
+        json!({"brief": "look", "model": "rowx"}),
+        BIG,
+        Default::default(),
+    )
+    .await;
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+    refused(&outcome, 0, &["only your user"]);
+}
+
+#[tokio::test]
+async fn a_users_rule_can_send_a_local_sessions_task_to_a_hosted_model() {
+    let outcome = delegated(OWN, json!({"brief": "look"}), BIG, rule(&["rowx"])).await;
+    assert_eq!(outcome.started_on, ["rowx:model"], "{outcome:?}");
+}
+
+#[tokio::test]
+async fn switching_to_a_hosted_model_and_back_opens_and_closes_hosted_delegation() {
+    let step = || delegate_call(json!({"brief": "look", "tier": "frontier"}));
+    let collect = || Some(("await_tasks", json!({})));
+    let setup = start_local(
+        vec![step(), None, step(), collect(), None, step(), None],
+        Vec::new(),
+        &[],
+        Vec::new(),
+        ProfileRules::default(),
+        BIG,
+        Default::default(),
+        Some(OWN),
+        None,
+    )
+    .await;
+    let first = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
+    assert!(first.started_on.is_empty(), "{first:?}");
+    let own = setup.session.model();
+    assert_eq!(own.as_deref(), Some("llamacpp:qwen"));
+    setup.session.set_model(setup.hosted.clone()).await.unwrap();
+    let second = turn(&setup.session, "again", PermissionDecision::Deny).await;
+    assert_eq!(second.started_on, ["rowx:model"], "{second:?}");
+    let mut local = setup.hosted.clone();
+    local.spec = "llamacpp:qwen".into();
+    local.model = "qwen".into();
+    local.local = true;
+    setup.session.set_model(local).await.unwrap();
+    let third = turn(&setup.session, "once more", PermissionDecision::Deny).await;
+    assert!(third.started_on.is_empty(), "{third:?}");
+}
+
 /// A launcher like a project agent's: on an initiative turn it ignores the model named.
 #[derive(Debug)]
 struct Launcher {
@@ -1303,7 +1416,7 @@ impl imperium_engine::SessionLauncher for Launcher {
 }
 
 /// One `start_session` naming a hosted model.
-async fn start_named_session(launcher: Launcher) -> Outcome {
+async fn start_named_session(launcher: Launcher, qwen: Option<Qwen>) -> Outcome {
     let setup = start_local(
         vec![
             Some(("start_session", json!({"brief": "look", "model": "rowx"}))),
@@ -1315,7 +1428,7 @@ async fn start_named_session(launcher: Launcher) -> Outcome {
         ProfileRules::default(),
         BIG,
         Default::default(),
-        None,
+        qwen,
         Some(Arc::new(launcher)),
     )
     .await;
@@ -1324,11 +1437,18 @@ async fn start_named_session(launcher: Launcher) -> Outcome {
 
 #[tokio::test]
 async fn an_initiative_turn_says_that_the_named_model_was_ignored_and_which_runs() {
-    let outcome = start_named_session(Launcher { ignores: true }).await;
+    let outcome = start_named_session(Launcher { ignores: true }, None).await;
     let (ok, told) = &outcome.root[0];
     assert!(ok, "{outcome:?}");
     assert!(
         told.contains("rowx, was ignored") && told.contains("runs on fake:model"),
         "{told}"
     );
+}
+
+#[tokio::test]
+async fn a_local_session_does_not_start_a_hosted_one_the_agent_names() {
+    let outcome = start_named_session(Launcher { ignores: false }, Some(OWN)).await;
+    let (ok, told) = &outcome.root[0];
+    assert!(!ok && told.contains("this session is local"), "{outcome:?}");
 }

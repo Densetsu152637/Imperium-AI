@@ -646,6 +646,17 @@ impl Agent {
             candidates.push(target);
         }
         let mut failures = Vec::new();
+        // Once this agent is on a local model its conversation stays on this machine: the hosted
+        // model that read it before the switch is not asked.
+        let on = |model: &ResolvedModel, wanted| {
+            crate::model::is_in(&self.shared.catalog, model, wanted)
+        };
+        if on(&self.model, imperium_config::Location::Local) {
+            candidates.retain(|model| !on(model, imperium_config::Location::Cloud));
+        }
+        if candidates.is_empty() {
+            candidates.push(&self.model);
+        }
         for model in candidates {
             // A conversation holding labelled (secret) data is never read by a hosted model,
             // to summarise it included.
@@ -661,6 +672,13 @@ impl Agent {
                 Ok(summary) => return Ok((summary, model.spec.clone())),
                 Err(error) => failures.push(format!("{}: {error}", model.spec)),
             }
+        }
+        if first.spec != self.model.spec && !first.local && self.model.local {
+            failures.push(format!(
+                "{} was not asked, as the session is local now; to have it summarise, switch \
+                 back to it and compact, then switch again, or start a new session",
+                first.spec
+            ));
         }
         Err(SwitchError::Summary(failures.join("; ")))
     }

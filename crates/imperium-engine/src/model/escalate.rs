@@ -57,7 +57,7 @@ pub fn escalate(
             named: Some(id),
             ..request
         };
-        let routed = route_noted(&rest, routing, fallback, named, local);
+        let routed = route_users_choice(&rest, routing, fallback, named, Some(id), local);
         if acceptable(&routed, request.tier, written)
             && catalog
                 .iter()
