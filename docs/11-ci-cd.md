@@ -268,7 +268,10 @@ After a release train merges, nothing is tested again; these runs say which job 
   (`scripts/ci/failed-jobs.sh`). The `Experimental result` job (`scripts/ci/experimental-report.sh`) shows CI,
   build and publish per OS and **fails the run when a build or publish failed or was cancelled**. Each OS has its own verdict, build, publish and marker jobs, so it goes out as soon as its own and the
   shared jobs are decided. No workflow-wide concurrency group exists: publishing and markers are serialised per OS
-  (a newer waiting one replaces an older). A commit that
+  (a newer waiting one replaces an older). With
+  three publications overlapping, GitHub may drop a waiting one; the next merge or a start by hand makes up for it.
+  A draft's age appears to follow the commit date, so an older draft can be deleted at once; a repeated run creates it
+  again. A commit that
   changed Markdown under `docs/` only builds nothing (`experimental-prepare.sh`).
 - **Stable releases** (`release.yml`) require the same proof for the tagged commit, on every OS: the merged pull
   request from `experimental` into `main`, with an equal tree and its CI run passed. Pre-release tags (`v*-rc`, `v*-beta`)
