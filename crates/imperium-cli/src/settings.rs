@@ -94,11 +94,6 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
     }
     let remote = REMOTE.get().and_then(Option::as_deref).is_some();
     let through_daemon = block_on(async {
-        // With no daemon to be an agent of, a command nobody can tell apart writes the file
-        // itself: a daemon started for it would judge it again, and by other rules.
-        if caller.unknown_alone() && !remote {
-            return Ok(None);
-        }
         match connect().await {
             Ok((mut client, _)) => Ok(Some(client.call::<ConfigSet>(params).await?)),
             // Only a daemon that is not running leaves the file to this command; a daemon that

@@ -223,19 +223,30 @@ async fn secrets_and_frames_are_black_in_the_pixels() {
         assert!(text.contains("card numbers are blacked out"), "{at}");
         assert!(text.contains("1 embedded frame is blacked out"), "{at}");
         // The marker around the page's text holds the site's port and a random nonce, either of
-        // which can spell one of these numbers.
-        let said: Vec<_> = text
-            .lines()
-            .filter(|line| {
-                !line.starts_with("<page-content") && !line.starts_with("</page-content")
-            })
-            .collect();
+        // which can spell one of these numbers: only those two are taken out of it.
+        let said: Vec<_> = text.lines().map(without_port_and_nonce).collect();
         for secret in [
             "hunter2", "4111", "5500", "4012", "5555", "5200", "5105", "6011", "3782",
         ] {
             assert!(!said.join("\n").contains(secret), "{secret}: {at}");
         }
     }
+}
+
+/// A marker line of the page's text without the port in its address and without its nonce.
+fn without_port_and_nonce(line: &str) -> String {
+    if !line.starts_with("<page-content") && !line.starts_with("</page-content") {
+        return line.to_owned();
+    }
+    let mut line = line.to_owned();
+    for start in ["nonce=\"", "127.0.0.1:", "localhost:"] {
+        if let Some(at) = line.find(start).map(|at| at + start.len()) {
+            let value = line[at..].chars().take_while(char::is_ascii_alphanumeric);
+            let end = at + value.count();
+            line.replace_range(at..end, "");
+        }
+    }
+    line
 }
 
 #[tokio::test]

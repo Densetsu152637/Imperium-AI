@@ -1035,19 +1035,17 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
 
-**Telling an agent's command from yours.** `imperium` and the daemon judge a caller by one rule, from the processes above it. The first of these that holds decides:
+**Telling an agent's command from yours.** `imperium` and the daemon judge a caller by one rule, from the processes above it. **A caller is refused only on evidence that an agent is behind it:**
 
-1. The caller, or a process above it that still runs, carries the daemon's spawn mark, is a daemon, or belongs to an agent's unit (on Windows the agent job of any running daemon, on Linux a daemon's cgroups): it is an agent's.
-2. A service may have started it for somebody else (the Windows Management Instrumentation host or the Task Scheduler's host is on the way, or on Linux a transient `run-*` unit): Imperium cannot tell.
-3. The processes lead up to the system itself (`services.exe`, `wininit.exe` or `winlogon.exe` from the Windows system folder; process 1 on Linux and macOS): it is yours. A parent that has exited above those does not count.
-4. On Windows, where a program's parent has often exited, a caller outside the agent job of every running daemon is yours.
-5. Otherwise, or when the system does not answer, Imperium cannot tell.
+- it, or a process above it that still runs, carries the daemon's spawn mark;
+- a daemon is above it;
+- it is in an agent's unit: the agent job of any daemon whose job can be read (Windows), or a daemon's cgroups (Linux);
+- the Windows Management Instrumentation host is above it, or the Task Scheduler started it or a process above it;
+- for rights the daemon gives, it came through SSH (except the headless run described below).
 
-On Windows every command, hook and MCP server the daemon runs for an agent starts in a Job Object the daemon owns; its children join it, cannot leave it, and it ends with the daemon. If the daemon cannot make its job, it runs no agent commands, and nothing is taken for yours while a daemon's job cannot be read. A daemon that an agent started gives nobody rights that are yours alone. The installed desktop app, which the daemon recognises by its process, is refused those only when something shows an agent or SSH.
+What cannot be answered (a job that cannot be read, another account's process, a parent that is gone or has no start time, hidden process lists, a failed query) is no evidence: the call goes on and is recorded as `unknown`, never as yours. The installed desktop app, which the daemon recognises by its process, passes even when a service started it, unless it is itself in an agent's unit, carries the mark or has a daemon above it. A daemon that an agent started gives nobody rights that are yours alone. On Windows every command, hook and MCP server the daemon runs for an agent starts in a Job Object the daemon owns; its children join it, cannot leave it, and it ends with the daemon.
 
-While a daemon runs and Imperium cannot tell, a command that is yours alone (installing, updating, choosing or removing a model runtime or local search, approving an ncm build) is refused: run it from a normal terminal window, or use the app. With no daemon running those commands go on and the caller is recorded as unknown, so an offline machine is never locked. `imperium config set` of a setting that is yours alone is judged the same way, before it connects to or starts a daemon; with none running, a caller it cannot tell apart writes the file itself.
-
-This check is a guard, not a boundary: it stops mistakes and the plain case, not a command that sets out to evade it, so "yours" is not proof. It is weakest on macOS, and on Linux without cgroups, where a process that has left its parents and dropped the mark is not tracked.
+**What this guard does not catch.** It stops mistakes and the plain case, not a command that sets out to evade it, so passing is not proof that it was you. A process that has left its parents and dropped the mark is not caught where no agent's unit holds it: on macOS, on Linux without cgroups, and on Windows when the daemon that ran it has a job that cannot be read. On Linux, a command handed to the service manager (`systemd-run`) is not evidence either.
 
 **Who ran what.** Each of those commands adds a line to `commands-by-caller.jsonl` in the data folder: the time, the caller (`user`, `agent` or `unknown`), the command in words and whether it went on. No value of an argument is written. A command whose line cannot be written does not run and says why. The approval record of `ncm use` (`user.json`) keeps the same `caller`; a record from before it reads as unknown.
 

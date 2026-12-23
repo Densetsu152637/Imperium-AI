@@ -73,27 +73,19 @@ fn the_users_own_config_set_follows_the_verdict_of_its_tree() {
         Verdict::User,
         "the walk must reach the top of an unmarked tree here"
     );
-    // On Windows Unknown is expected with no daemon running: only a running daemon's agent job can
-    // show that a process is not an agent's (`imperium_local::caller`).
-    let daemon = imperium_local::caller::daemon_running();
+    // On Windows Unknown is expected with no daemon running (`imperium_local::caller`): it goes
+    // on, and is recorded as unknown.
     let home = tempfile::tempdir().unwrap();
     let output = config_set(home.path(), false);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let config = home.path().join("config").join("config.toml");
     let written = std::fs::read_to_string(&config).unwrap_or_default();
-    if verdict == Verdict::Unknown && daemon {
-        assert!(!output.status.success(), "{stderr}");
-        assert!(stderr.contains("cannot tell"), "{stderr}");
-        assert!(!written.contains("pets"), "{written}");
-        assert_eq!(recorded(home.path()), [("unknown".to_owned(), false)]);
+    assert!(output.status.success(), "{stderr}");
+    assert!(written.contains("pets"), "{written}");
+    let caller = if verdict == Verdict::User {
+        "user"
     } else {
-        assert!(output.status.success(), "{stderr}");
-        assert!(written.contains("pets"), "{written}");
-        let caller = if verdict == Verdict::User {
-            "user"
-        } else {
-            "unknown"
-        };
-        assert_eq!(recorded(home.path()), [(caller.to_owned(), true)]);
-    }
+        "unknown"
+    };
+    assert_eq!(recorded(home.path()), [(caller.to_owned(), true)]);
 }

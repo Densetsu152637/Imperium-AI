@@ -58,9 +58,15 @@ impl Connection {
                         |params: ModelSetConfigParams| {
                             let state = Arc::clone(&self.state);
                             let daemon_pid = self.daemon_pid;
+                            let identity = self.identity.clone();
                             async move {
-                                if !super::config::local_user(Arc::clone(&state), peer, daemon_pid)
-                                    .await
+                                if !super::config::local_user(
+                                    Arc::clone(&state),
+                                    identity,
+                                    peer,
+                                    daemon_pid,
+                                )
+                                .await
                                 {
                                     return Err(ErrorObject::new(
                                         codes::USER_ONLY_SETTING,
@@ -194,8 +200,16 @@ impl Connection {
                     let state = Arc::clone(&self.state);
                     let peer = self.peer;
                     let daemon_pid = self.daemon_pid;
+                    let identity = self.identity.clone();
                     async move {
-                        local_user(&state, peer, daemon_pid, "choosing a llama-server").await?;
+                        local_user(
+                            &state,
+                            identity,
+                            peer,
+                            daemon_pid,
+                            "choosing a llama-server",
+                        )
+                        .await?;
                         crate::onboarding::set_server(state, params).await
                     }
                 })
@@ -207,12 +221,14 @@ impl Connection {
                     let state = Arc::clone(&self.state);
                     let peer = self.peer;
                     let daemon_pid = self.daemon_pid;
+                    let identity = self.identity.clone();
                     async move {
                         crate::onboarding::require_local_on(
                             &state,
                             "installing the llama.cpp runtime",
                         )?;
-                        local_user(&state, peer, daemon_pid, "installing llama.cpp").await?;
+                        local_user(&state, identity, peer, daemon_pid, "installing llama.cpp")
+                            .await?;
                         crate::onboarding::install_runtime(
                             state,
                             params.release,
@@ -238,12 +254,14 @@ impl Connection {
                     let state = Arc::clone(&self.state);
                     let peer = self.peer;
                     let daemon_pid = self.daemon_pid;
+                    let identity = self.identity.clone();
                     async move {
                         crate::onboarding::require_local_on(
                             &state,
                             "updating the llama.cpp runtime",
                         )?;
-                        local_user(&state, peer, daemon_pid, "updating llama.cpp").await?;
+                        local_user(&state, identity, peer, daemon_pid, "updating llama.cpp")
+                            .await?;
                         crate::llama_runtime::update(state, params.release, params.exact).await
                     }
                 },
@@ -255,12 +273,14 @@ impl Connection {
                     let state = Arc::clone(&self.state);
                     let peer = self.peer;
                     let daemon_pid = self.daemon_pid;
+                    let identity = self.identity.clone();
                     async move {
                         crate::onboarding::require_local_on(
                             &state,
                             "updating the llama.cpp runtime",
                         )?;
-                        local_user(&state, peer, daemon_pid, "updating llama-server").await?;
+                        local_user(&state, identity, peer, daemon_pid, "updating llama-server")
+                            .await?;
                         crate::llama_runtime::update_external(state).await
                     }
                 })
@@ -356,11 +376,12 @@ impl Connection {
 /// or a paired phone.
 async fn local_user(
     state: &Arc<crate::DaemonState>,
+    identity: Option<Arc<crate::app_identity::Peer>>,
     peer: Option<(u32, u64)>,
     daemon_pid: u32,
     what: &str,
 ) -> Result<(), imperium_protocol::jsonrpc::ErrorObject> {
-    let may = super::config::local_user(Arc::clone(state), peer, daemon_pid).await;
+    let may = super::config::local_user(Arc::clone(state), identity, peer, daemon_pid).await;
     if may {
         return Ok(());
     }

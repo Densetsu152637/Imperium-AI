@@ -115,7 +115,7 @@ impl TerminalGate for DesktopGate {
         #[cfg(not(any(test, feature = "testing")))]
         let identify: &dyn crate::app_identity::Identify = &installed;
         desktop_verdict(identify, installed_build, caller, |pid, accepted_at| {
-            crate::peer::may_grant_app(caller.daemon, pid, accepted_at).is_ok()
+            crate::peer::may_grant(caller.daemon, caller.identity, pid, accepted_at).is_ok()
         })
     }
 }
@@ -228,8 +228,10 @@ fn build_verdict(
 }
 
 /// Why a peer that passed the app check still gets no terminal.
-pub(crate) const NOT_A_PERSON: &str = "the caller was started by the daemon or runs below a process it \
-     started (an agent's command, a hook, a terminal), or came through SSH";
+pub(crate) const NOT_A_PERSON: &str = "the caller was started by the daemon or an agent, or is not at this machine: it, \
+     or a process above it, carries the mark, is the daemon or is in an agent's job, it came \
+     through SSH, or a system service (WMI, the Task Scheduler) started it; use the desktop app \
+     or a terminal of your own";
 
 /// The desktop-app check (`identify`), then the check of its `build`, then the grant check
 /// (`may_grant`) of the peer.

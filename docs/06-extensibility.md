@@ -1523,16 +1523,14 @@ asking**, using what the operating system says about the caller.
   hook, in the OS sandbox and the container runner too, and which a child keeps when it detaches
   from its parent (an orphan has no daemon in its chain but keeps its environment). The mark is
   checked on the peer and on every ancestor walked.
-- **It fails closed.** The peer must still be in the process table, not a zombie or dead, and
+- **What is refused.** The peer must still be in the process table, not a zombie or dead, and
   must have started no later than the moment its connection was accepted (so a reused process
-  id is not mistaken for it); its environment must be readable and non-empty. An elevated
-  terminal's environment is not readable by the daemon, so a grant from it is refused: run the
-  command from a terminal of your own privilege. Who the chain above the peer shows it to be is
-  decided by the rule the command line uses too
-  ([05](05-tools-and-isolation.md), "Telling an agent's command from yours"), agent jobs and units
-  included. Any `sshd` among the peer and its ancestors is refused. The installed desktop app is
-  refused only for what shows an agent or SSH, and a daemon that an agent started makes no grant.
-  This is a guard, not a boundary.
+  id is not mistaken for it). Beyond that it is refused only on evidence that an agent is behind
+  it, by the rule the command line uses too
+  ([05](05-tools-and-isolation.md), "Telling an agent's command from yours"): what cannot be read
+  about it or its ancestors is no evidence. Any `sshd` among the peer and its ancestors is refused.
+  The installed desktop app passes a start by a system service, and a daemon that an agent started
+  makes no grant. This is a guard, not a boundary.
 - A connection over loopback TCP has no process to ask about and never makes a grant (the CLI
   tries the local socket first). A paired phone and a mod frame cannot call `mods.*` at all. A
   peer reported as PID 0 (a process outside the daemon's PID namespace, such as the host's

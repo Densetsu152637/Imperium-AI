@@ -686,10 +686,7 @@ fn open_with_system(path: &Path) -> Result<(), String> {
         command.arg(path);
         command
     };
-    // What this opens runs outside the agent job, so it carries the mark: whatever it starts
-    // is not taken for the user's.
     command
-        .env(imperium_tools::SPAWNED_MARK, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
