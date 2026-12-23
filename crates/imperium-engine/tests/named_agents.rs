@@ -10,8 +10,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::post;
 use imperium_api::{
-    PermissionMode, PermissionRule, RuleAction, ToolCheck, ToolContext, ToolFuture, ToolProvider,
-    ToolSpec,
+    AcquireFuture, Availability, LocalLease, LocalModels, PermissionMode, PermissionRule,
+    RuleAction, ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec,
 };
 use imperium_engine::{CatalogModel, ResolvedModel, Session, SessionConfig};
 use imperium_extensions::Sources;
@@ -135,6 +135,8 @@ struct Setup {
     project: tempfile::TempDir,
     session: Session,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// A hosted model of the session's endpoint, for a switch to it.
+    hosted: ResolvedModel,
 }
 
 /// A session in a new project folder whose user config holds `agents` (file name, text), with
@@ -173,6 +175,48 @@ async fn start_with_catalog(
     .await
 }
 
+/// A local runtime with one model, `qwen`, in the state given.
+#[derive(Debug, Clone, Copy)]
+struct Qwen {
+    installed: bool,
+    availability: Availability,
+    problem: Option<&'static str>,
+    /// The session's own model is `qwen`, and it can be served.
+    session: bool,
+}
+
+/// A runtime that serves every model at the fake endpoint.
+#[derive(Debug)]
+struct Served(String);
+
+impl LocalModels for Served {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Loaded
+    }
+
+    fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
+        Box::pin(async move { Ok(LocalLease::new(self.0.clone(), Some(0), None, ())) })
+    }
+}
+
+impl LocalModels for Qwen {
+    fn availability(&self, _model: &str) -> Availability {
+        self.availability
+    }
+
+    fn has_model(&self, _model: &str) -> bool {
+        self.installed
+    }
+
+    fn problem(&self, _model: &str) -> Option<String> {
+        self.problem.map(str::to_string)
+    }
+
+    fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
+        Box::pin(async { Err("not used".to_string()) })
+    }
+}
+
 /// [`start_with_catalog`] with these routing settings (user rules).
 async fn start_routed(
     root: Vec<Step>,
@@ -182,6 +226,22 @@ async fn start_routed(
     initial: ProfileRules,
     rows: &[Row<'_>],
     routing: imperium_config::RoutingSettings,
+) -> Setup {
+    start_local(root, sub, agents, rules, initial, rows, routing, None, None).await
+}
+
+/// [`start_routed`] with a local runtime, whose model `qwen` has a row too.
+#[allow(clippy::too_many_arguments)]
+async fn start_local(
+    root: Vec<Step>,
+    sub: Vec<Step>,
+    agents: &[(&str, &str)],
+    rules: Vec<PermissionRule>,
+    initial: ProfileRules,
+    rows: &[Row<'_>],
+    routing: imperium_config::RoutingSettings,
+    local: Option<Qwen>,
+    launcher: Option<Arc<dyn imperium_engine::SessionLauncher>>,
 ) -> Setup {
     let config = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -226,7 +286,7 @@ async fn start_routed(
         kind: "openai".into(),
         reasoning: None,
     };
-    let catalog = rows
+    let mut catalog: Vec<CatalogModel> = rows
         .iter()
         .map(|(id, tier, tags)| CatalogModel {
             id: (*id).into(),
@@ -242,14 +302,43 @@ async fn start_routed(
             cpu_lane: false,
         })
         .collect();
+    if local.is_some() {
+        let mut model = resolved("llamacpp:qwen");
+        model.model = "qwen".into();
+        model.local = true;
+        catalog.push(CatalogModel {
+            id: "qwen".into(),
+            model,
+            tier: imperium_config::Tier::Standard,
+            location: imperium_config::Location::Local,
+            tags: Vec::new(),
+            named_only: false,
+            cpu_lane: false,
+        });
+    }
+    let own = local.filter(|qwen| qwen.session);
+    let session_model = own.map_or_else(
+        || resolved("fake:model"),
+        |_| {
+            let mut model = resolved("llamacpp:qwen");
+            model.model = "qwen".into();
+            model.local = true;
+            model
+        },
+    );
+    let runtime = local.map(|qwen| match own {
+        Some(_) => Arc::new(Served(url.clone())) as Arc<dyn LocalModels>,
+        None => Arc::new(qwen) as Arc<dyn LocalModels>,
+    });
+    let hosted = resolved("fake:model");
     let session = Session::spawn(SessionConfig {
         id: "named".into(),
         workspace,
-        model: Some(resolved("fake:model")),
+        model: Some(session_model),
         catalog,
         routing,
         clients: Default::default(),
-        local: None,
+        local: runtime,
         tools: vec![Arc::new(Fetcher)],
         notices: Vec::new(),
         extensions,
@@ -257,7 +346,7 @@ async fn start_routed(
         context: None,
         enforce: imperium_config::Enforce::Warn,
         pre_approved: Vec::new(),
-        launcher: None,
+        launcher,
         resume: false,
         resume_policy: imperium_engine::default_resume_policy(),
         instructions: None,
@@ -283,6 +372,7 @@ async fn start_routed(
         project,
         session,
         seen,
+        hosted,
     }
 }
 
@@ -568,7 +658,7 @@ async fn a_name_that_is_not_defined_starts_nothing_and_lists_the_names() {
 }
 
 #[tokio::test]
-async fn a_model_that_is_not_available_falls_back_to_the_delegators_with_a_notice() {
+async fn a_files_model_that_is_not_available_fails_the_delegation() {
     let missing = agent_file(
         "far",
         "Wants a model.",
@@ -590,14 +680,9 @@ async fn a_model_that_is_not_available_falls_back_to_the_delegators_with_a_notic
     )
     .await;
     let outcome = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
-    assert!(outcome.root[0].0 && outcome.root[1].0, "{outcome:?}");
-    let told: Vec<&String> = outcome
-        .notices
-        .iter()
-        .filter(|notice| notice.contains("nowhere:no-such-model"))
-        .collect();
-    assert_eq!(told.len(), 1, "{:?}", outcome.notices);
-    assert!(told[0].contains("not available") && told[0].contains("routed normally"));
+    refused(&outcome, 0, &["the agent far", "nowhere:no-such-model"]);
+    assert!(outcome.root[1].0, "{outcome:?}");
+    assert_eq!(outcome.started_on.len(), 1, "{outcome:?}");
     // `inherit` needs no notice.
     assert!(!outcome.notices.iter().any(|notice| notice.contains("near")));
 }
@@ -674,59 +759,26 @@ async fn a_files_model_never_overrides_the_location_the_task_is_confined_to() {
     )
     .await;
     let outcome = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
-    assert_eq!(outcome.started_on.len(), 3, "{outcome:?}");
-    // Confined to local: the hosted row is not taken, and a hosted session model is not
-    // inherited; each says why.
-    assert_ne!(outcome.started_on[0], "rowx:model", "{outcome:?}");
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("rowx") && n.contains("location") && n.contains("routed normally")),
-        "{:?}",
-        outcome.notices
-    );
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("inherits") && n.contains("location")),
-        "{:?}",
-        outcome.notices
-    );
+    // Confined to local: the hosted row is refused, and the hosted session model is neither
+    // inherited nor routed to; each says why.
+    refused(&outcome, 0, &["rowx", "location"]);
+    refused(&outcome, 1, &["fake:model", "confined to local"]);
     // With no confinement the file's model is used.
-    assert_eq!(outcome.started_on[2], "rowx:model", "{outcome:?}");
+    assert_eq!(outcome.started_on, ["rowx:model"], "{outcome:?}");
 }
 
 #[tokio::test]
-async fn an_unavailable_files_model_keeps_the_routed_choice() {
+async fn an_unavailable_files_model_is_not_replaced_by_a_routed_one() {
     let file = agent_file("far", "Wants a model.", "model: nowhere:gone\n", "Far.");
-    let setup = start_with_catalog(
-        vec![
-            spawn_with(Some("far"), None),
-            spawn_with(None, None),
-            Some(("await_tasks", json!({}))),
-            None,
-        ],
-        Vec::new(),
+    let outcome = delegate_pair(
+        spawn("far"),
+        spawn_with(None, None),
         &[("far.md", &file)],
-        Vec::new(),
-        ProfileRules::default(),
         &[("rowx", Default::default(), "")],
     )
     .await;
-    let outcome = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
-    assert_eq!(outcome.started_on.len(), 2, "{outcome:?}");
-    // Routed as the same call without the agent is: not forced onto the session's model.
-    assert_eq!(outcome.started_on[0], outcome.started_on[1], "{outcome:?}");
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("nowhere:gone") && n.contains("routed normally")),
-        "{:?}",
-        outcome.notices
-    );
+    refused(&outcome, 0, &["nowhere:gone", "rowx"]);
+    assert_eq!(outcome.started_on.len(), 1, "{outcome:?}");
 }
 
 fn spawn_requiring(agent: &str, extra: Value) -> Step {
@@ -755,18 +807,9 @@ async fn a_files_model_never_overrides_the_tier_the_task_requires() {
     )
     .await;
     let outcome = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
-    assert_eq!(outcome.started_on.len(), 2, "{outcome:?}");
-    // Under a strong tier the basic row is passed over, with a notice; without one it is used.
-    assert_ne!(outcome.started_on[0], "rowx:model", "{outcome:?}");
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("rowx") && n.contains("tier") && n.contains("routed normally")),
-        "{:?}",
-        outcome.notices
-    );
-    assert_eq!(outcome.started_on[1], "rowx:model", "{outcome:?}");
+    // Under a strong tier the basic row is refused; without one it is used.
+    refused(&outcome, 0, &["rowx", "tier"]);
+    assert_eq!(outcome.started_on, ["rowx:model"], "{outcome:?}");
 }
 
 #[tokio::test]
@@ -837,24 +880,9 @@ async fn a_rule_for_the_default_tier_confines_a_file_model_when_the_call_sets_no
     )
     .await;
     let outcome = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
-    assert_eq!(outcome.started_on.len(), 2, "{outcome:?}");
-    assert_ne!(outcome.started_on[0], "rowx:model", "{outcome:?}");
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("rowx") && n.contains("location") && n.contains("routed normally")),
-        "{:?}",
-        outcome.notices
-    );
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("inherits") && n.contains("location")),
-        "{:?}",
-        outcome.notices
-    );
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+    refused(&outcome, 0, &["rowx", "location"]);
+    refused(&outcome, 1, &["fake:model", "confined to local"]);
 }
 
 #[tokio::test]
@@ -876,16 +904,8 @@ async fn a_rules_required_capabilities_apply_to_a_file_model() {
     )
     .await;
     let outcome = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
-    assert_eq!(outcome.started_on.len(), 1, "{outcome:?}");
-    assert_ne!(outcome.started_on[0], "rowx:model", "{outcome:?}");
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("rowx") && n.contains("routed normally")),
-        "{:?}",
-        outcome.notices
-    );
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+    refused(&outcome, 0, &["rowx", "reads no images"]);
 }
 
 /// Runs two delegations (`first`, then `second`) of agents defined by `files` over `rows`.
@@ -958,7 +978,7 @@ async fn a_tier_with_no_model_falls_back_to_normal_routing_with_a_notice() {
 }
 
 #[tokio::test]
-async fn an_unknown_file_model_falls_back_with_a_notice_and_still_starts() {
+async fn an_unknown_file_model_fails_the_delegation() {
     let odd = agent_file("odd", "Odd.", "model: sonnetish\n", "Odd.");
     let outcome = delegate_pair(
         spawn("odd"),
@@ -967,16 +987,76 @@ async fn an_unknown_file_model_falls_back_with_a_notice_and_still_starts() {
         &[("mid", imperium_config::Tier::Standard, "")],
     )
     .await;
-    assert_eq!(outcome.started_on.len(), 2, "{outcome:?}");
-    assert_eq!(outcome.started_on[0], outcome.started_on[1], "{outcome:?}");
-    assert!(
-        outcome
-            .notices
-            .iter()
-            .any(|n| n.contains("sonnetish") && n.contains("routed normally")),
-        "{:?}",
-        outcome.notices
-    );
+    refused(&outcome, 0, &["sonnetish", "mid"]);
+    assert_eq!(outcome.started_on.len(), 1, "{outcome:?}");
+}
+
+/// The root's `index`th tool call failed, naming each of `wanted`.
+fn refused(outcome: &Outcome, index: usize, wanted: &[&str]) {
+    let (ok, told) = &outcome.root[index];
+    assert!(!ok, "{outcome:?}");
+    for text in wanted.iter().chain(&["Available models"]) {
+        assert!(told.contains(text), "{text:?} not in {told:?}");
+    }
+}
+
+/// Delegates to the local model `qwen` in `state`, by the call or by an agent file, with a
+/// hosted model configured: nothing starts, and the root reads why.
+async fn assert_local_model_is_not_replaced(state: Qwen, reason: &str) {
+    let file = agent_file("near", "Wants a local model.", "model: qwen\n", "Near.");
+    let named = Some((
+        "spawn_agent",
+        json!({"brief": "look at note.txt", "model": "llamacpp:qwen"}),
+    ));
+    let setup = start_local(
+        vec![named, spawn("near"), None],
+        Vec::new(),
+        &[("near.md", &file)],
+        Vec::new(),
+        ProfileRules::default(),
+        &[("rowx", Default::default(), "")],
+        imperium_config::RoutingSettings::default(),
+        Some(state),
+        None,
+    )
+    .await;
+    let outcome = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+    refused(&outcome, 0, &["llamacpp:qwen", reason, "rowx"]);
+    refused(&outcome, 1, &["the agent near", "qwen", reason, "rowx"]);
+}
+
+#[tokio::test]
+async fn an_uninstalled_local_model_is_not_replaced_by_a_hosted_one() {
+    let state = Qwen {
+        installed: false,
+        availability: Availability::Unavailable,
+        problem: None,
+        session: false,
+    };
+    assert_local_model_is_not_replaced(state, "not found in the model folders").await;
+}
+
+#[tokio::test]
+async fn an_unsupported_local_model_is_not_replaced_by_a_hosted_one() {
+    let state = Qwen {
+        installed: true,
+        availability: Availability::Fits,
+        problem: Some("needs a newer llama.cpp"),
+        session: false,
+    };
+    assert_local_model_is_not_replaced(state, "needs a newer llama.cpp").await;
+}
+
+#[tokio::test]
+async fn a_stopped_local_model_is_not_replaced_by_a_hosted_one() {
+    let state = Qwen {
+        installed: true,
+        availability: Availability::Unavailable,
+        problem: None,
+        session: false,
+    };
+    assert_local_model_is_not_replaced(state, "cannot run it now").await;
 }
 
 #[tokio::test]
@@ -1130,4 +1210,311 @@ async fn a_model_named_in_the_call_overrides_a_files_tier() {
     )
     .await;
     assert_eq!(outcome.started_on[0], "small:model", "{outcome:?}");
+}
+
+const OWN: Qwen = Qwen {
+    installed: true,
+    availability: Availability::Loaded,
+    problem: None,
+    session: true,
+};
+
+const STOPPED: Qwen = Qwen {
+    installed: true,
+    availability: Availability::Unavailable,
+    problem: None,
+    session: false,
+};
+
+fn delegate_call(arguments: Value) -> Step {
+    Some(("spawn_agent", arguments))
+}
+
+/// One delegation in a session with the local model `qwen` and these hosted rows.
+async fn delegated(
+    qwen: Qwen,
+    arguments: Value,
+    rows: &[Row<'_>],
+    routing: imperium_config::RoutingSettings,
+) -> Outcome {
+    let setup = start_local(
+        vec![
+            delegate_call(arguments),
+            Some(("await_tasks", json!({}))),
+            None,
+        ],
+        Vec::new(),
+        &[],
+        Vec::new(),
+        ProfileRules::default(),
+        rows,
+        routing,
+        Some(qwen),
+        None,
+    )
+    .await;
+    turn(&setup.session, "delegate", PermissionDecision::Deny).await
+}
+
+fn rule(use_models: &[&str]) -> imperium_config::RoutingSettings {
+    imperium_config::RoutingSettings {
+        rules: vec![imperium_config::RoutingRule {
+            use_models: use_models.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+const BIG: &[Row<'_>] = &[("rowx", imperium_config::Tier::Frontier, "")];
+
+#[tokio::test]
+async fn a_task_confined_to_local_is_not_run_on_a_hosted_session_model() {
+    let outcome = delegated(
+        STOPPED,
+        json!({"brief": "look", "location": "local"}),
+        BIG,
+        Default::default(),
+    )
+    .await;
+    refused(
+        &outcome,
+        0,
+        &["confined to local", "hosted, so the task would leave"],
+    );
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_rule_that_uses_only_local_models_keeps_the_task_local() {
+    let outcome = delegated(STOPPED, json!({"brief": "look"}), BIG, rule(&["qwen"])).await;
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_rules_unavailable_models_are_named_when_it_goes_on_to_a_hosted_one() {
+    let outcome = delegated(
+        STOPPED,
+        json!({"brief": "look"}),
+        BIG,
+        rule(&["qwen", "rowx"]),
+    )
+    .await;
+    assert_eq!(outcome.started_on, ["rowx:model"], "{outcome:?}");
+    assert!(
+        outcome
+            .notices
+            .iter()
+            .any(|n| n.contains("qwen are not available")),
+        "{:?}",
+        outcome.notices
+    );
+}
+
+#[tokio::test]
+async fn a_knowledge_task_under_a_local_knowledge_model_stays_local() {
+    let routing = imperium_config::RoutingSettings {
+        knowledge_model: "qwen".into(),
+        ..Default::default()
+    };
+    let outcome = delegated(
+        STOPPED,
+        json!({"brief": "look", "tags": ["knowledge"]}),
+        BIG,
+        routing,
+    )
+    .await;
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_local_session_is_refused_rather_than_given_a_hosted_model_that_alone_fits() {
+    let outcome = delegated(
+        OWN,
+        json!({"brief": "look", "tier": "frontier"}),
+        BIG,
+        Default::default(),
+    )
+    .await;
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+    refused(&outcome, 0, &["this session is local"]);
+}
+
+#[tokio::test]
+async fn an_agent_in_a_local_session_cannot_name_a_hosted_model() {
+    let outcome = delegated(
+        OWN,
+        json!({"brief": "look", "model": "rowx"}),
+        BIG,
+        Default::default(),
+    )
+    .await;
+    assert!(outcome.started_on.is_empty(), "{outcome:?}");
+    refused(&outcome, 0, &["only your user"]);
+}
+
+#[tokio::test]
+async fn a_users_rule_can_send_a_local_sessions_task_to_a_hosted_model() {
+    let outcome = delegated(OWN, json!({"brief": "look"}), BIG, rule(&["rowx"])).await;
+    assert_eq!(outcome.started_on, ["rowx:model"], "{outcome:?}");
+}
+
+#[tokio::test]
+async fn switching_to_a_hosted_model_and_back_opens_and_closes_hosted_delegation() {
+    let step = || delegate_call(json!({"brief": "look", "tier": "frontier"}));
+    let collect = || Some(("await_tasks", json!({})));
+    let setup = start_local(
+        vec![step(), None, step(), collect(), None, step(), None],
+        Vec::new(),
+        &[],
+        Vec::new(),
+        ProfileRules::default(),
+        BIG,
+        Default::default(),
+        Some(OWN),
+        None,
+    )
+    .await;
+    let first = turn(&setup.session, "delegate", PermissionDecision::Deny).await;
+    assert!(first.started_on.is_empty(), "{first:?}");
+    let own = setup.session.model();
+    assert_eq!(own.as_deref(), Some("llamacpp:qwen"));
+    setup.session.set_model(setup.hosted.clone()).await.unwrap();
+    let second = turn(&setup.session, "again", PermissionDecision::Deny).await;
+    assert_eq!(second.started_on, ["rowx:model"], "{second:?}");
+    let mut local = setup.hosted.clone();
+    local.spec = "llamacpp:qwen".into();
+    local.model = "qwen".into();
+    local.local = true;
+    setup.session.set_model(local).await.unwrap();
+    let third = turn(&setup.session, "once more", PermissionDecision::Deny).await;
+    assert!(third.started_on.is_empty(), "{third:?}");
+}
+
+/// A launcher like a project agent's: on an initiative turn it ignores the model named.
+#[derive(Debug, Default)]
+struct Launcher {
+    ignores: bool,
+    /// The starting session's model, as it was passed on.
+    passed: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl imperium_engine::SessionLauncher for Launcher {
+    fn launch<'a>(
+        &'a self,
+        _brief: &'a str,
+        _model: Option<&'a str>,
+    ) -> imperium_engine::LaunchFuture<'a> {
+        Box::pin(async { Ok("s-2".to_string()) })
+    }
+
+    fn launch_request<'a>(
+        &'a self,
+        request: imperium_engine::LaunchRequest<'a>,
+    ) -> imperium_engine::LaunchFuture<'a> {
+        let own = request.session_model.map(str::to_string);
+        self.passed.lock().unwrap().push(own);
+        self.launch(request.brief, request.model)
+    }
+
+    fn model_choice_ignored(&self) -> bool {
+        self.ignores
+    }
+
+    fn started_model(&self, _session: &str) -> Option<String> {
+        Some("fake:model".to_string())
+    }
+}
+
+/// One `start_session` naming a hosted model.
+async fn start_named_session(launcher: Launcher, qwen: Option<Qwen>) -> Outcome {
+    let call = json!({"brief": "look", "model": "rowx"});
+    start_session_with(launcher, qwen, call, Default::default()).await
+}
+
+/// One `start_session` call.
+async fn start_session_with(
+    launcher: Launcher,
+    qwen: Option<Qwen>,
+    arguments: Value,
+    routing: imperium_config::RoutingSettings,
+) -> Outcome {
+    let setup = start_local(
+        vec![Some(("start_session", arguments)), None],
+        Vec::new(),
+        &[],
+        Vec::new(),
+        ProfileRules::default(),
+        BIG,
+        routing,
+        qwen,
+        Some(Arc::new(launcher)),
+    )
+    .await;
+    turn(&setup.session, "start one", PermissionDecision::Allow).await
+}
+
+#[tokio::test]
+async fn an_initiative_turn_says_that_the_named_model_was_ignored_and_which_runs() {
+    let outcome = start_named_session(
+        Launcher {
+            ignores: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let (ok, told) = &outcome.root[0];
+    assert!(ok, "{outcome:?}");
+    assert!(
+        told.contains("rowx, was ignored") && told.contains("runs on fake:model"),
+        "{told}"
+    );
+}
+
+#[tokio::test]
+async fn a_local_session_does_not_start_a_hosted_one_the_agent_names() {
+    let outcome = start_named_session(
+        Launcher {
+            ignores: false,
+            ..Default::default()
+        },
+        Some(OWN),
+    )
+    .await;
+    let (ok, told) = &outcome.root[0];
+    assert!(!ok && told.contains("this session is local"), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_session_started_without_a_model_is_given_the_starting_sessions() {
+    let launcher = Launcher::default();
+    let passed = Arc::clone(&launcher.passed);
+    let brief = json!({"brief": "look"});
+    let outcome = start_session_with(launcher, Some(OWN), brief, Default::default()).await;
+    assert!(outcome.root[0].0, "{outcome:?}");
+    assert_eq!(*passed.lock().unwrap(), [Some("llamacpp:qwen".to_string())]);
+}
+
+#[tokio::test]
+async fn a_cloud_rule_for_another_task_opens_no_hosted_session() {
+    let routing = imperium_config::RoutingSettings {
+        rules: vec![imperium_config::RoutingRule {
+            when_tag: Some("other".into()),
+            location: Some(imperium_config::Location::Cloud),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let call = json!({"brief": "look", "model": "rowx"});
+    let outcome = start_session_with(Launcher::default(), Some(OWN), call, routing).await;
+    let (ok, told) = &outcome.root[0];
+    assert!(!ok && told.contains("this session is local"), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_hosted_rule_whose_model_is_switched_off_does_not_confine_a_task_to_local() {
+    // `gone` has no row: it is switched off or lacks a key.
+    let outcome = delegated(STOPPED, json!({"brief": "look"}), BIG, rule(&["gone"])).await;
+    assert_eq!(outcome.started_on, ["rowx:model"], "{outcome:?}");
 }

@@ -5,7 +5,9 @@
 //! user-only setting, and any change written to the file here, is judged by who runs the command
 //! and recorded ([`crate::local::judge_caller`]): refused for an agent, and for a caller nobody
 //! can tell apart while a daemon runs. With no daemon such a caller's change is made, written
-//! here, and recorded as unknown.
+//! here, and recorded as unknown. The task-scope settings are the exception: an agent may narrow
+//! them, which only the daemon, holding the values in force, can tell, so with one running it
+//! judges those.
 
 use anyhow::{Context, anyhow, bail};
 use imperium_config::{Paths, SettingDef, SettingKind};
@@ -89,7 +91,9 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
     let caller = CallerSeen::read();
     let users = imperium_policy::settings::user_only(key);
     let what = change_of(key);
-    if users {
+    // A null (back to the default) narrows the defaults for exactly the task-scope keys.
+    let narrowable = imperium_config::HarnessSettings::default().narrows(key, &Json::Null);
+    if users && !narrowable {
         caller.judge(&what, "Settings")?;
     }
     let remote = REMOTE.get().and_then(Option::as_deref).is_some();
@@ -108,7 +112,7 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
             bail!("the remote daemon did not answer, so nothing was changed")
         }
         None => {
-            if !users {
+            if !users || narrowable {
                 caller.judge(&what, "Settings")?;
             }
             let paths = Paths::from_env()?;

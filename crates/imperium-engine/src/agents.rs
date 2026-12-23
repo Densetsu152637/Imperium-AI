@@ -47,6 +47,11 @@ struct Record {
     /// instructions and its narrowed tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     named: Option<NamedAgent>,
+    /// The hosted model the user chose for this subagent's task (a routing rule's,
+    /// `knowledge_model`'s, an `escalate` list's or an agent file's), recorded at its start.
+    /// Only a subagent so chosen goes on with that model once its session is local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chosen: Option<String>,
     /// The tool calls its `run_script` programs made, oldest first (at most
     /// [`MAX_PROGRAM_CALLS`]). They are not in the conversation, which holds only the program's
     /// own call, so what the agent read through a program is found here (knowledge cards).
@@ -249,6 +254,7 @@ fn new_record(id: &str, parent: Option<String>, role: &str, task: &str, model: &
         frozen: None,
         turn_started_ms: 0,
         named: None,
+        chosen: None,
         program_calls: Vec::new(),
         turn_capped: None,
         report: None,
@@ -547,6 +553,23 @@ impl AgentStore {
             record.named = Some(named);
             self.write(record);
         }
+    }
+
+    /// Records that the user chose the model `spec` for `id`'s task.
+    pub(crate) fn set_chosen(&self, id: &str, spec: &str) {
+        let mut state = lock(&self.state);
+        if let Some(record) = state.records.get_mut(id) {
+            record.chosen = Some(spec.to_string());
+            self.write(record);
+        }
+    }
+
+    /// Whether the user chose the model `spec` for `id`'s task.
+    pub(crate) fn chose(&self, id: &str, spec: &str) -> bool {
+        lock(&self.state)
+            .records
+            .get(id)
+            .is_some_and(|record| record.chosen.as_deref() == Some(spec))
     }
 
     /// Gives `id` its place on `board`, which it keeps when it is resumed.

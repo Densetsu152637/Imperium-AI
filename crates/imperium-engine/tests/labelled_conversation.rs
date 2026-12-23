@@ -97,12 +97,23 @@ fn spawn(
     local: Option<Arc<dyn LocalModels>>,
     resume: bool,
 ) -> Session {
+    spawn_routed(dir, root, catalog, local, resume, Default::default())
+}
+
+fn spawn_routed(
+    dir: &std::path::Path,
+    root: ResolvedModel,
+    catalog: Vec<CatalogModel>,
+    local: Option<Arc<dyn LocalModels>>,
+    resume: bool,
+    routing: imperium_config::RoutingSettings,
+) -> Session {
     Session::spawn(SessionConfig {
         id: "test".into(),
         workspace: Workspace::new(dir).unwrap(),
         model: Some(root),
         catalog,
-        routing: imperium_config::RoutingSettings::default(),
+        routing,
         clients: Default::default(),
         local,
         tools: Vec::new(),
@@ -295,7 +306,15 @@ async fn a_labelled_root_delegates_nothing_to_a_hosted_model() {
     let runtime: Arc<dyn LocalModels> = Arc::new(Runtime {
         url: root.base_url.clone(),
     });
-    let resumed = spawn(
+    // The user's own rule names the hosted model, so only the label stands in the way.
+    let routing = imperium_config::RoutingSettings {
+        rules: vec![imperium_config::RoutingRule {
+            use_models: vec!["strong".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let resumed = spawn_routed(
         dir.path(),
         model("local:root", &root, true),
         vec![CatalogModel {
@@ -309,6 +328,7 @@ async fn a_labelled_root_delegates_nothing_to_a_hosted_model() {
         }],
         Some(runtime),
         true,
+        routing,
     );
     let (result, events) = turn(&resumed, "delegate it").await;
     result.expect("the root's turn completes");

@@ -585,12 +585,13 @@ You review code. Report only problems you can point to ...
   `haiku`, `sonnet` or `opus` (or a `claude-` id with one of them in its name, such as
   `claude-sonnet-4-5` or the older `claude-3-5-sonnet-20241022`; any case) stands for the economy, specialist or frontier tier. A model table row with exactly
   that id still routes by name.
-- **`model`.** A preference, never an override. `inherit` is the delegating agent's model; a model
-  id or spec goes through the same routing as `spawn_agent`'s `model`. The file's choice applies
-  only when it satisfies the location the task is confined to (the call's `location`, else a
-  user routing rule's); otherwise, and when the model is not available, the task is routed
-  normally (tier, tags and rules) and a notice says why. `model` on the call overrides the file;
-  with neither, ordinary routing applies.
+- **`model`.** A named model is never replaced. `inherit` is the delegating agent's model; a model
+  id or spec is taken as `spawn_agent`'s `model` is. When it is not available, or does not meet
+  what the task requires (the call's or a rule's tier, location and capabilities), no subagent
+  starts: the delegating agent is told the model, the reason and which models are available.
+  `inherit` that does not meet them is routed normally with a notice, except that a local
+  session model is never swapped for a hosted one (the call fails in the same way). `model` on
+  the call overrides the file; with neither, ordinary routing applies.
 - **Clients.** `mcp.list` results carry `agents` (name, description, origin, path, tools, model)
   for the user's and enabled plugins' agents (protocol 0.42); a project's are loaded per session, for
   trusted projects only. `imperium agents list` prints them. The desktop's Connectors window has an
