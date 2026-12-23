@@ -203,7 +203,9 @@ compacted. A compaction keeps them as tool results after their own calls, within
 aims to free, and tells the user what did not fit. A pin by call id keeps every result with that id.
 After a restart a pinned scope is known by the calls it held; a dependency hold is not brought back,
 so a compaction may then summarise what it kept. A reference loaded with `context_load` inside a
-scope that is over is not carried through a compaction.
+scope that is over is not carried through a compaction, unless the workflow requires it: a required
+reference stays while it fits, and any reference a compaction does take out of the conversation
+counts as not loaded, so a required one holds the next write or command until it is loaded again.
 
 The full material of a scope has a place to live before anything uses it: the scope store,
 `<data>/sessions/<session id>.scopes/`, beside the results folder. Each agent of the session has a
@@ -2154,10 +2156,26 @@ model's own call id.
   `model.resolve` says what a model of the session is (its id, window, whether it reasons and whether
   it runs on this machine) without loading it, with `location` as text and no tier.
 - **A plain No.** After a plain No to the main agent's own request (not a subagent's or bridged call), no other call of that turn starts, even one the session's mode would run without asking. Parallel calls a Ratio profile still has queued are dropped, and a running `run_script` program ends at its next call. A No with a comment lets the turn go on.
-- **Not yet.** The typed tool built-ins (`tools.read_file`, `tools.run_command` and the rest)
-  answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
-  by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it
-  (Aedile) cannot run yet.
+- **Tools of a profile.** A package can declare `pub tool name(...)` harnesses. A `model.chat`
+  or `model.loop` whose `tools` names one offers it to the model as `ratio__<package>__<name>`,
+  beside Imperium's tools. A call to it runs in the profile, in a frame that never holds more
+  than the one that called it, and every tool it calls in turn is decided as usual.
+  `imperium harness check <name>` lists each declared tool with the built-ins with effects and
+  the Imperium tools it can reach; a tool the program picks at run time is not listed.
+- **Typed tool built-ins.** `tools.read_file`, `tools.run_command` and the rest are decided and
+  run as the tools they stand for
+  ([permissions](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)).
+  `tools.browser_screenshot` answers `Unsupported`: the pinned Ratio gives a host no way to
+  build its `Image`.
+- **Pins and artefacts.** `context.pin` marks messages for the length of the turn, within a
+  quarter of the context window; the pins are recorded, and shortening a request that no longer
+  fits does not yet keep what they mark. `context.store` keeps a text as a session artefact,
+  which `delegate_chunks` also takes; it is lost when the daemon restarts.
+- **Commitments.** A host with a commitment store answers `commitments.read`, `propose`, `cas`
+  and `supersede` from it: findings, decisions and questions, append-only, where the first author
+  of a decision on a key owns it, a status change must carry the key's current epoch, and what
+  rests on a changed source or a superseded entry becomes `stale`. Imperium's own harnesses grant
+  no commitment keys yet, so their programs cannot use these built-ins.
 
 ## Subagents on a Ratio harness (implemented in part)
 
@@ -2240,9 +2258,7 @@ loop, whatever the root agent runs.
   ends.
 - **Not yet.** `spawn_agent`'s `prompt` and `workflow` fields, a worker's `Question`
   reaching the dispatcher, and the headless
-  twins of writer subagents. Aedile, Apparitor and Quaestor are built on `model.loop`, which
-  Ratio v0.7.0 answers `Unsupported`; they run unchanged as subagents once the pin moves to the
-  Ratio release that has it.
+  twins of writer subagents.
 
 ## Running evals through the harness (implemented)
 
