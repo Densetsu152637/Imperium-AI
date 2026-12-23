@@ -1527,9 +1527,12 @@ asking**, using what the operating system says about the caller.
   must have started no later than the moment its connection was accepted (so a reused process
   id is not mistaken for it); its environment must be readable and non-empty. An elevated
   terminal's environment is not readable by the daemon, so a grant from it is refused: run the
-  command from a terminal of your own privilege. A missing parent ends the walk (on Windows a
-  parent that has exited is no longer linked, so a chain can end early; the mark in the peer's
-  own environment covers that). Any `sshd` among the peer and its ancestors is refused too.
+  command from a terminal of your own privilege. Who the chain above the peer shows it to be is
+  decided by the rule the command line uses too
+  ([05](05-tools-and-isolation.md), "Telling an agent's command from yours"), agent jobs and units
+  included. Any `sshd` among the peer and its ancestors is refused. The installed desktop app is
+  refused only for what shows an agent or SSH, and a daemon that an agent started makes no grant.
+  This is a guard, not a boundary.
 - A connection over loopback TCP has no process to ask about and never makes a grant (the CLI
   tries the local socket first). A paired phone and a mod frame cannot call `mods.*` at all. A
   peer reported as PID 0 (a process outside the daemon's PID namespace, such as the host's

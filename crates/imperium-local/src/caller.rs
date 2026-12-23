@@ -1,35 +1,38 @@
-//! Whether this process runs for one of the daemon's agents: it, or a process it descends
-//! from, carries the mark the daemon puts in the environment of every command it runs for an
-//! agent ([`SPAWNED_MARK`], the same as `imperium_tools::SPAWNED_MARK`). A command that
-//! installs or removes a runtime in its own process (`imperium runtime vllm setup|remove`)
-//! refuses then, as the daemon refuses such a caller of `runtime.install` (see
-//! `imperium_core::peer`). The ancestors are read too, so a command that clears its own
-//! environment is still seen; a process the agent starts detached from its tree is not, so this
-//! is a guard under the policy tier, not a boundary. The walk alone never reads a gap in the chain
-//! as the user's.
+//! Whether a process runs for one of the daemon's agents, or is the user's own: one rule for the
+//! command line (this process) and the daemon (a connection's peer, `imperium_core::peer`).
 //!
-//! On Windows the user's chain usually ends at Explorer, whose own parent exited at sign-in, so the
-//! walk alone cannot name the user there. The daemon's agent job
-//! (`imperium_limits::windows::in_agent_job`) settles that one gap: a process in the job is an
-//! agent's, and one outside it is the user's when every running daemon has its job and the walk
-//! reached the top, or the gap directly above Explorer, without finding an agent. Anything else
-//! is [`Verdict::Unknown`]: a process an agent has a service start for it (WMI, the Task
-//! Scheduler) is in no job of ours, and shows as an ancestor that cannot be read, as the service
-//! host, or as a gap above some other program.
+//! The climb goes up the process's ancestors, and the first of these that holds decides:
 //!
-//! Known gap on Windows: [`Verdict::User`] is not proof. An agent can get a process that is outside
-//! the job and has the user's own Explorer (or another of the user's programs) as its parent, by
-//! asking Explorer to start it, or by starting it itself with that program named as the parent
-//! (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`). Windows keeps no record here of who really started it,
-//! so with the mark removed it reads as the user's.
+//! 1. The process or a living ancestor carries the mark the daemon puts in the environment of
+//!    every command it runs for an agent ([`SPAWNED_MARK`], the same as
+//!    `imperium_tools::SPAWNED_MARK`), is a daemon, or is in an agent's unit (on Windows the agent
+//!    job of any running daemon, on Linux the daemon's cgroups): [`Verdict::Agent`].
+//! 2. A service can have started it for somebody else: the chain passes through the WMI provider
+//!    host, a process on it was started by the Task Scheduler's host, or (Linux) one is in a
+//!    transient `run-*` unit: [`Verdict::Unknown`].
+//! 3. The chain is complete: the climb reached a system root (Windows: `services.exe`,
+//!    `wininit.exe` or `winlogon.exe` run from the system folder; elsewhere process 1). Whatever
+//!    is gone above a root does not count: [`Verdict::User`].
+//! 4. Windows only, where most chains have a parent that exited: the agent job of every running
+//!    daemon can be read and the process is in none: [`Verdict::User`].
+//! 5. Anything else, or a query that fails: [`Verdict::Unknown`].
+//!
+//! On Windows row 3 also needs the agent jobs to be readable.
+//!
+//! **A guard, not a boundary.** It stops the mistake and the plain case. An agent that sets out to
+//! evade it is not certain to be caught, so [`Verdict::User`] is not proof; on Linux without
+//! cgroups and on macOS a detached process that drops the mark is not tracked here.
 
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+#[cfg(windows)]
+use std::cell::OnceCell;
+
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 /// Set in the environment of every command the daemon runs for an agent.
 pub const SPAWNED_MARK: &str = "IMPERIUM_SPAWNED_BY_DAEMON";
 
 /// How many ancestors are read at most.
-const MAX_DEPTH: usize = 64;
+const MAX_DEPTH: usize = 128;
 
 /// The daemon's program name (the extension is ignored), which every command it runs for an
 /// agent descends from.
@@ -41,14 +44,11 @@ const DAEMON_NAME: &str = "imperium-core";
 pub enum Verdict {
     /// The mark is set here or on an ancestor, or an ancestor is the daemon itself.
     Agent,
-    /// The walk reached the top of the tree without either. On Windows: it reached the top or the
-    /// gap above Explorer, and this process is outside the agent job of every running daemon. An
-    /// agent can still arrange that (the known gap in the module's text).
+    /// The climb reached a system root without either, or (Windows) a parent that exited, with
+    /// this process outside every agent job (rows 3 and 4 of the module's text).
     User,
-    /// The walk could not finish: an ancestor is gone or its id was reused, a process could
-    /// not be read, or the tree is too deep. On Windows also: a service started this, or the agent
-    /// jobs cannot vouch for the user (no daemon runs, or one has no job). Also what a record
-    /// with no caller in it reads as: never [`Self::User`].
+    /// Neither can be told (rows 2 and 5). Also what a record with no caller in it reads as:
+    /// never [`Self::User`].
     #[default]
     Unknown,
 }
@@ -92,88 +92,243 @@ fn is_daemon(name: &std::ffi::OsStr, exe: Option<&std::path::Path>) -> bool {
     stem(name) == wanted || exe.and_then(|exe| stem(exe.as_os_str())) == wanted
 }
 
-/// One process as the walk needs it.
-struct Entry {
+/// One process as the climb needs it.
+#[derive(Debug, Clone, Default)]
+pub struct Entry {
     /// Its environment carries [`SPAWNED_MARK`].
-    marked: bool,
+    pub marked: bool,
     /// Its program is the daemon's.
-    daemon: bool,
-    /// It is the user's Windows shell, Explorer.
-    shell: bool,
-    /// It is the Windows service host.
-    service: bool,
-    parent: Option<Pid>,
+    pub daemon: bool,
+    /// It is in an agent's cgroup (Linux).
+    pub agent_unit: bool,
+    /// A service can have started it for somebody else, or that cannot be told.
+    pub unsure: bool,
+    /// It is `sshd` or a part of it.
+    pub sshd: bool,
+    /// A system root: nothing above it matters.
+    pub root: bool,
+    /// Neither a zombie nor dead.
+    pub alive: bool,
+    /// Its environment could be read and is not empty.
+    pub environment_known: bool,
+    pub parent: Option<u32>,
     /// When it started, in seconds since the epoch; 0 when it could not be read.
-    started: u64,
+    pub started: u64,
 }
 
-/// How the climb up the ancestors ended.
+/// Where the climb up the ancestors ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Climb {
-    /// At an agent's process, or the daemon.
+pub enum End {
+    /// At an agent's process, or a daemon.
     Agent,
-    /// At the top of the tree, with no agent and no service host on the way.
-    Top,
-    /// At a parent of Explorer's that exited, with no agent on the way.
-    AboveShell,
-    /// Anywhere else: an agent could sit above.
+    /// At a system root or the top of the table.
+    Complete,
+    /// At a parent that exited, or whose id a newer process has.
+    Gap,
+    /// Nothing can be said: a service on the way, a process that cannot be read, too deep.
     Stopped,
+}
+
+/// What [`climb`] found.
+#[derive(Debug)]
+pub struct Climbed {
+    pub end: End,
+    /// The `sshd` processes passed, nearest first.
+    pub sshd: Vec<u32>,
+}
+
+/// Climbs from `pid` through `lookup`. A service on the way does not end the climb, since an
+/// agent's process further up still counts.
+pub fn climb(mut pid: u32, lookup: impl Fn(u32) -> Option<Entry>) -> Climbed {
+    let mut sshd = Vec::new();
+    let mut unsure = false;
+    let mut below: Option<u64> = None;
+    let end = 'climb: {
+        for depth in 0..MAX_DEPTH {
+            let Some(entry) = lookup(pid) else {
+                break 'climb if depth == 0 { End::Stopped } else { End::Gap };
+            };
+            if let Some(below) = below {
+                if entry.started != 0 && below != 0 {
+                    if entry.started > below {
+                        break 'climb End::Gap;
+                    }
+                } else if !entry.root {
+                    break 'climb End::Stopped;
+                }
+            }
+            // This process itself is never the daemon; only its ancestors are.
+            if entry.marked || entry.agent_unit || (depth > 0 && entry.daemon) {
+                break 'climb End::Agent;
+            }
+            unsure |= entry.unsure;
+            if entry.sshd {
+                sshd.push(pid);
+            }
+            if entry.root {
+                break 'climb End::Complete;
+            }
+            match entry.parent {
+                Some(parent) if parent != pid => {
+                    below = Some(entry.started);
+                    pid = parent;
+                }
+                _ => break 'climb End::Complete,
+            }
+        }
+        End::Stopped
+    };
+    let end = match end {
+        End::Agent => End::Agent,
+        _ if unsure => End::Stopped,
+        end => end,
+    };
+    Climbed { end, sshd }
+}
+
+/// The process table as it was when this was made.
+pub struct Table {
+    system: System,
+    /// The process of the Task Scheduler; `None` when it could not be asked.
+    #[cfg(windows)]
+    scheduler: OnceCell<Option<Option<u32>>>,
+}
+
+impl Table {
+    #[must_use]
+    pub fn now() -> Self {
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_environ(UpdateKind::Always)
+                .with_exe(UpdateKind::Always),
+        );
+        Table {
+            system,
+            #[cfg(windows)]
+            scheduler: OnceCell::new(),
+        }
+    }
+
+    /// The running daemons, whichever data folder each serves.
+    #[must_use]
+    pub fn daemons(&self) -> Vec<u32> {
+        self.system
+            .processes()
+            .iter()
+            .filter(|(_, process)| is_daemon(process.name(), process.exe()))
+            .map(|(pid, _)| pid.as_u32())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn entry(&self, pid: u32) -> Option<Entry> {
+        let process = self.system.process(Pid::from_u32(pid))?;
+        let mark = format!("{SPAWNED_MARK}=");
+        let name = process.name().to_string_lossy().to_ascii_lowercase();
+        let entry = Entry {
+            marked: process
+                .environ()
+                .iter()
+                .any(|entry| entry.to_string_lossy().starts_with(&mark)),
+            daemon: is_daemon(process.name(), process.exe()),
+            sshd: name.starts_with("sshd"),
+            alive: !matches!(
+                process.status(),
+                ProcessStatus::Zombie | ProcessStatus::Dead
+            ),
+            environment_known: !process.environ().is_empty(),
+            parent: process.parent().map(Pid::as_u32),
+            started: process.start_time(),
+            ..Entry::default()
+        };
+        #[cfg(windows)]
+        let entry = self.of_windows(pid, &name, entry);
+        #[cfg(not(windows))]
+        let entry = of_unix(pid, entry);
+        Some(entry)
+    }
+
+    /// What only Windows tells.
+    #[cfg(windows)]
+    fn of_windows(&self, pid: u32, name: &str, mut entry: Entry) -> Entry {
+        use imperium_limits::windows::{is_system_program, process_created, service_process};
+
+        if entry.started == 0 {
+            entry.started = process_created(pid).unwrap_or(0);
+        }
+        entry.root = matches!(name, "services.exe" | "wininit.exe" | "winlogon.exe")
+            && is_system_program(pid, name);
+        let scheduler = self
+            .scheduler
+            .get_or_init(|| service_process("Schedule").ok());
+        entry.unsure = name == "wmiprvse.exe"
+            || match scheduler {
+                Some(scheduler) => scheduler.is_some() && entry.parent == *scheduler,
+                None => true,
+            };
+        entry
+    }
+}
+
+/// What only Linux and macOS tell.
+#[cfg(not(windows))]
+fn of_unix(pid: u32, mut entry: Entry) -> Entry {
+    entry.root = pid == 1;
+    #[cfg(target_os = "linux")]
+    match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+        Ok(text) => (entry.agent_unit, entry.unsure) = units(&text),
+        Err(_) => entry.unsure = true,
+    }
+    entry
+}
+
+/// Whether the text of `/proc/<pid>/cgroup` puts the process in an agent's cgroup (a daemon's
+/// unit below `total`, or a code-mode worker's), and whether in a transient `run-*` unit, which
+/// anybody can have the user's service manager start.
+#[cfg(any(target_os = "linux", test))]
+fn units(cgroup: &str) -> (bool, bool) {
+    let mut agent = false;
+    let mut transient = false;
+    for line in cgroup.lines() {
+        let mut total = false;
+        for part in line.rsplit(':').next().unwrap_or_default().split('/') {
+            agent |= (total && part.starts_with("u-")) || part.starts_with("imperium-script-");
+            total |= part == "total";
+            transient |= part.starts_with("run-")
+                && (part.ends_with(".scope") || part.ends_with(".service"));
+        }
+    }
+    (agent, transient)
 }
 
 fn walk() -> Verdict {
     if std::env::var_os(SPAWNED_MARK).is_some() {
         return Verdict::Agent;
     }
-    let Ok(pid) = sysinfo::get_current_pid() else {
+    let pid = std::process::id();
+    let table = Table::now();
+    let climbed = climb(pid, |pid| table.entry(pid));
+    // Over SSH on Windows the command is not at the machine, as for the daemon.
+    if cfg!(windows) && !climbed.sshd.is_empty() && climbed.end != End::Agent {
         return Verdict::Unknown;
-    };
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_environ(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
-    );
-    let mark = format!("{SPAWNED_MARK}=");
-    let entry = |pid| {
-        system.process(pid).map(|process| Entry {
-            marked: process
-                .environ()
-                .iter()
-                .any(|entry| entry.to_string_lossy().starts_with(&mark)),
-            daemon: is_daemon(process.name(), process.exe()),
-            shell: is_shell(process.name(), pid),
-            service: cfg!(windows) && is_service_host(process.name()),
-            parent: process.parent(),
-            started: process.start_time(),
-        })
-    };
-    #[cfg(not(windows))]
-    {
-        judge(pid, entry)
     }
     #[cfg(windows)]
-    {
-        let daemons: Vec<u32> = system
-            .processes()
-            .iter()
-            .filter(|(_, process)| is_daemon(process.name(), process.exe()))
-            .map(|(pid, _)| pid.as_u32())
-            .collect();
-        let membership = membership(
-            pid.as_u32(),
-            &daemons,
-            imperium_limits::windows::in_agent_job,
-        );
-        settle(climb(pid, entry), membership)
-    }
+    let membership = membership(
+        pid,
+        &table.daemons(),
+        imperium_limits::windows::in_agent_job,
+    );
+    #[cfg(not(windows))]
+    let membership = Membership::Outside;
+    settle(climbed.end, membership, cfg!(windows))
 }
 
 /// Where a process stands to the agent jobs of the running daemons (Windows).
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Membership {
+pub enum Membership {
     /// In the job of one of them.
     Inside,
     /// In none, and every command a daemon starts for an agent would be in one.
@@ -186,8 +341,7 @@ enum Membership {
 /// Asks `in_job(daemon, process)` for every daemon. A process that bears the daemon's name but has
 /// no job of its own (a helper the daemon starts from its own program) is covered when it is in
 /// another daemon's job: whatever it starts is in that job too.
-#[cfg(any(windows, test))]
-fn membership(
+pub fn membership(
     process: u32,
     daemons: &[u32],
     in_job: impl Fn(u32, u32) -> std::io::Result<bool>,
@@ -209,97 +363,16 @@ fn membership(
     }
 }
 
-/// The Windows verdict from the climb and the agent jobs.
-#[cfg(any(windows, test))]
-fn settle(climbed: Climb, membership: Membership) -> Verdict {
-    match (climbed, membership) {
-        (Climb::Agent, _) | (_, Membership::Inside) => Verdict::Agent,
-        (Climb::Top | Climb::AboveShell, Membership::Outside) => Verdict::User,
+/// The verdict from the end of the climb and the agent jobs. `gaps_are_normal` on Windows,
+/// where a parent that exited leaves a gap in most chains.
+#[must_use]
+pub fn settle(end: End, membership: Membership, gaps_are_normal: bool) -> Verdict {
+    match (end, membership) {
+        (End::Agent, _) | (_, Membership::Inside) => Verdict::Agent,
+        (End::Complete, Membership::Outside) => Verdict::User,
+        (End::Gap, Membership::Outside) if gaps_are_normal => Verdict::User,
         _ => Verdict::Unknown,
     }
-}
-
-/// Whether `name` is the Windows service host: the Task Scheduler, WMI and COM servers start
-/// programs from it (or from a child of it) for whoever asked, an agent included.
-fn is_service_host(name: &std::ffi::OsStr) -> bool {
-    name.eq_ignore_ascii_case("svchost.exe")
-}
-
-/// Whether the process is the user's Windows shell: Explorer from the Windows folder, not another
-/// program under its name.
-#[cfg(windows)]
-fn is_shell(name: &std::ffi::OsStr, pid: Pid) -> bool {
-    name.eq_ignore_ascii_case("explorer.exe") && imperium_limits::windows::is_explorer(pid.as_u32())
-}
-
-#[cfg(not(windows))]
-fn is_shell(_: &std::ffi::OsStr, _: Pid) -> bool {
-    false
-}
-
-/// The verdict of the climb alone, where no agent job can settle a gap: only the top of the tree
-/// is the user's.
-#[cfg(any(not(windows), test))]
-fn judge(pid: Pid, lookup: impl Fn(Pid) -> Option<Entry>) -> Verdict {
-    match climb(pid, lookup) {
-        Climb::Agent => Verdict::Agent,
-        Climb::Top => Verdict::User,
-        Climb::AboveShell | Climb::Stopped => Verdict::Unknown,
-    }
-}
-
-/// Climbs from `pid` through `lookup`. It fails closed: a process missing from the table (on
-/// Windows an exited parent leaves its id behind, where Unix hands the orphan to PID 1), or a
-/// parent that cannot be shown to have started no later than its child (its id was reused by a
-/// newer process, or a start time could not be read), ends the climb, since an agent could sit
-/// above that gap. Only an exited parent directly above Explorer is reported apart
-/// ([`Climb::AboveShell`]); one that is there but cannot be read is not. Start times are whole
-/// seconds, so a reused id taken in the same second as the child started is still followed.
-fn climb(mut pid: Pid, lookup: impl Fn(Pid) -> Option<Entry>) -> Climb {
-    let mut child: Option<Entry> = None;
-    let mut by_service = false;
-    for depth in 0..MAX_DEPTH {
-        let Some(entry) = lookup(pid) else {
-            return exited_above(child.as_ref(), by_service);
-        };
-        // This process itself is never the daemon; only its ancestors are.
-        if entry.marked || (depth > 0 && entry.daemon) {
-            return Climb::Agent;
-        }
-        if let Some(below) = &child
-            && !started_no_later(entry.started, below.started)
-        {
-            return if entry.started == 0 {
-                Climb::Stopped
-            } else {
-                exited_above(child.as_ref(), by_service)
-            };
-        }
-        by_service |= entry.service;
-        match entry.parent {
-            Some(parent) if parent != pid => {
-                child = Some(entry);
-                pid = parent;
-            }
-            _ if by_service => return Climb::Stopped,
-            _ => return Climb::Top,
-        }
-    }
-    Climb::Stopped
-}
-
-/// How a climb ends when the parent of `child` exited.
-fn exited_above(child: Option<&Entry>, by_service: bool) -> Climb {
-    match child {
-        Some(child) if child.shell && child.started != 0 && !by_service => Climb::AboveShell,
-        _ => Climb::Stopped,
-    }
-}
-
-/// Whether a parent that started at `parent` can be the parent of a child that started at
-/// `child`: both times are known and the parent's is not the later.
-fn started_no_later(parent: u64, child: u64) -> bool {
-    parent != 0 && child != 0 && parent <= child
 }
 
 #[cfg(test)]
@@ -323,102 +396,99 @@ mod tests {
         assert!(!is_daemon(OsStr::new("imperium-core-helper"), None));
     }
 
-    /// A process table for [`judge`]: `(pid, parent, started, marked, daemon)`.
-    fn table(rows: &[(usize, Option<usize>, u64, bool, bool)]) -> impl Fn(Pid) -> Option<Entry> {
-        let rows = rows.to_vec();
+    /// A process table for [`climb`]: `(pid, parent, started, name)`. `services.exe` and pid 1
+    /// are system roots, `marked` carries the mark.
+    fn table(rows: &[(u32, Option<u32>, u64, &str)]) -> impl Fn(u32) -> Option<Entry> {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|&(pid, parent, started, name)| (pid, parent, started, name.to_owned()))
+            .collect();
         move |pid| {
-            rows.iter().find(|row| Pid::from(row.0) == pid).map(
-                |&(_, parent, started, marked, daemon)| Entry {
-                    marked,
-                    daemon,
-                    shell: false,
-                    service: false,
-                    parent: parent.map(Pid::from),
-                    started,
-                },
-            )
+            rows.iter()
+                .find(|row| row.0 == pid)
+                .map(|(pid, parent, started, name)| Entry {
+                    marked: name == "marked",
+                    daemon: is_daemon(OsStr::new(name), None),
+                    unsure: name == "WmiPrvSE.exe",
+                    root: *pid == 1 || name == "services.exe",
+                    parent: *parent,
+                    started: *started,
+                    ..Entry::default()
+                })
         }
     }
 
+    fn end(rows: &[(u32, Option<u32>, u64, &str)]) -> End {
+        climb(30, table(rows)).end
+    }
+
     #[test]
-    fn a_complete_chain_without_a_mark_is_the_users() {
-        let rows = table(&[
-            (30, Some(20), 300, false, false),
-            (20, Some(1), 200, false, false),
-            (1, None, 100, false, false),
-        ]);
-        assert_eq!(judge(Pid::from(30), rows), Verdict::User);
+    fn a_chain_is_complete_at_a_system_root_whatever_is_gone_above_it() {
+        let packaged = [
+            (30, Some(20), 500, "imperium.exe"),
+            (20, Some(15), 400, "app.exe"),
+            (15, Some(12), 300, "sihost.exe"),
+            (12, Some(10), 200, "svchost.exe"),
+            (10, Some(4), 0, "services.exe"),
+        ];
+        assert_eq!(end(&packaged), End::Complete);
+        let unix = [(30, Some(1), 300, "imperium"), (1, Some(0), 0, "init")];
+        assert_eq!(end(&unix), End::Complete);
     }
 
     #[test]
     fn a_marked_ancestor_or_the_daemon_above_is_an_agent() {
-        let marked = table(&[
-            (30, Some(20), 300, false, false),
-            (20, Some(1), 200, true, false),
-            (1, None, 100, false, false),
-        ]);
-        assert_eq!(judge(Pid::from(30), marked), Verdict::Agent);
-        let daemon = table(&[
-            (30, Some(20), 300, false, false),
-            (20, None, 200, false, true),
-        ]);
-        assert_eq!(judge(Pid::from(30), daemon), Verdict::Agent);
+        for above in ["marked", "imperium-core"] {
+            let rows = [(30, Some(20), 300, "imperium"), (20, None, 200, above)];
+            assert_eq!(end(&rows), End::Agent, "{above}");
+        }
+        // Even with a service between them.
+        let through = [
+            (30, Some(20), 300, "imperium"),
+            (20, Some(10), 200, "WmiPrvSE.exe"),
+            (10, None, 100, "marked"),
+        ];
+        assert_eq!(end(&through), End::Agent);
         // The process itself bearing the daemon's name is not the daemon above it.
-        let itself = table(&[(30, None, 300, false, true)]);
-        assert_eq!(judge(Pid::from(30), itself), Verdict::User);
+        assert_eq!(end(&[(30, None, 300, "imperium-core")]), End::Complete);
     }
 
     #[test]
-    fn an_ancestor_missing_from_the_table_stays_unknown() {
-        // 20's parent 10 exited (Windows keeps its id as the parent): whoever sat above the gap,
-        // an agent included, cannot be seen.
-        let rows = table(&[
-            (30, Some(20), 300, false, false),
-            (20, Some(10), 200, false, false),
-        ]);
-        assert_eq!(judge(Pid::from(30), rows), Verdict::Unknown);
-        // The process itself missing as well.
-        assert_eq!(judge(Pid::from(99), table(&[])), Verdict::Unknown);
-    }
-
-    #[test]
-    fn a_parent_id_reused_by_a_newer_process_stays_unknown() {
-        // 20's parent exited and a process started later took its id: that one is not the
-        // parent, and its own chain (here ending as the user's) says nothing about 20.
-        let rows = table(&[
-            (30, Some(20), 300, false, false),
-            (20, Some(10), 200, false, false),
-            (10, None, 250, false, false),
-        ]);
-        assert_eq!(judge(Pid::from(30), rows), Verdict::Unknown);
+    fn a_parent_that_exited_or_whose_id_was_taken_is_a_gap() {
+        let exited = [(30, Some(20), 300, "cmd.exe")];
+        assert_eq!(end(&exited), End::Gap);
+        let reused = [(30, Some(20), 300, "cmd.exe"), (20, None, 350, "other.exe")];
+        assert_eq!(end(&reused), End::Gap);
         // A parent started in the same second as its child is still the parent.
-        let same_second = table(&[
-            (30, Some(20), 200, false, false),
-            (20, None, 200, false, false),
-        ]);
-        assert_eq!(judge(Pid::from(30), same_second), Verdict::User);
+        let same_second = [(30, Some(20), 200, "cmd"), (20, None, 200, "init")];
+        assert_eq!(end(&same_second), End::Complete);
     }
 
     #[test]
-    fn an_unreadable_start_time_stays_unknown() {
-        let parent_unread = table(&[
-            (30, Some(20), 300, false, false),
-            (20, None, 0, false, false),
-        ]);
-        assert_eq!(judge(Pid::from(30), parent_unread), Verdict::Unknown);
-        let child_unread = table(&[
-            (30, Some(20), 0, false, false),
-            (20, None, 200, false, false),
-        ]);
-        assert_eq!(judge(Pid::from(30), child_unread), Verdict::Unknown);
-    }
-
-    #[test]
-    fn a_tree_deeper_than_the_limit_stays_unknown() {
-        let rows: Vec<_> = (1..=MAX_DEPTH + 1)
-            .map(|pid| (pid, Some(pid + 1), 1000 - pid as u64, false, false))
+    fn a_service_or_what_cannot_be_read_stops_the_climb() {
+        let by_wmi = [
+            (30, Some(20), 300, "cmd.exe"),
+            (20, Some(10), 200, "WmiPrvSE.exe"),
+            (10, Some(4), 100, "services.exe"),
+        ];
+        assert_eq!(end(&by_wmi), End::Stopped);
+        let unread = [(30, Some(20), 300, "cmd"), (20, None, 0, "other")];
+        assert_eq!(end(&unread), End::Stopped);
+        assert_eq!(climb(99, table(&[])).end, End::Stopped);
+        let deep: Vec<_> = (30..=30 + MAX_DEPTH as u32)
+            .map(|pid| (pid, Some(pid + 1), 1000 - u64::from(pid), "sh"))
             .collect();
-        assert_eq!(judge(Pid::from(1), table(&rows)), Verdict::Unknown);
+        assert_eq!(end(&deep), End::Stopped);
+    }
+
+    #[test]
+    fn an_agents_or_a_transient_cgroup_is_told_from_a_desktops() {
+        let unit = "0::/user.slice/x/imperium-core-7-a.scope/total/s-1/u-4\n";
+        assert_eq!(units(unit), (true, false));
+        assert_eq!(units("0::/a/imperium-script-7-1\n"), (true, false));
+        assert_eq!(units("0::/user.slice/a/run-u12.service\n"), (false, true));
+        let desktop = "0::/user.slice/user@1000.service/app.slice/app-gnome-t-9.scope\n";
+        assert_eq!(units(desktop), (false, false));
     }
 
     /// The agent jobs of a machine for [`membership`]: `(daemon, the processes in its job)`; a
@@ -439,34 +509,33 @@ mod tests {
         // Another daemon without a job does not hide it.
         let beside = membership(30, &[4, 8], jobs(&[(8, &[30])]));
         assert_eq!(beside, Membership::Inside);
-        for climbed in [Climb::Agent, Climb::Top, Climb::AboveShell, Climb::Stopped] {
-            assert_eq!(settle(climbed, Membership::Inside), Verdict::Agent);
+        for end in [End::Agent, End::Complete, End::Gap, End::Stopped] {
+            assert_eq!(settle(end, Membership::Inside, true), Verdict::Agent);
         }
     }
 
     #[test]
-    fn a_process_outside_every_job_is_the_users_only_when_the_climb_ended_well() {
+    fn a_process_outside_every_job_is_the_users_unless_the_climb_stopped() {
         let outside = membership(30, &[4, 8], jobs(&[(4, &[]), (8, &[31])]));
         assert_eq!(outside, Membership::Outside);
-        for climbed in [Climb::Top, Climb::AboveShell] {
-            assert_eq!(settle(climbed, outside), Verdict::User);
-        }
-        assert_eq!(settle(Climb::Stopped, outside), Verdict::Unknown);
-        assert_eq!(settle(Climb::Agent, outside), Verdict::Agent);
+        assert_eq!(settle(End::Complete, outside, true), Verdict::User);
+        assert_eq!(settle(End::Gap, outside, true), Verdict::User);
+        assert_eq!(settle(End::Gap, outside, false), Verdict::Unknown);
+        assert_eq!(settle(End::Stopped, outside, true), Verdict::Unknown);
+        assert_eq!(settle(End::Agent, outside, true), Verdict::Agent);
     }
 
     #[test]
-    fn without_a_job_for_every_daemon_nothing_is_the_users() {
+    fn where_an_agent_job_cannot_be_asked_nothing_is_the_users() {
         let no_daemon = membership(30, &[], jobs(&[]));
         assert_eq!(no_daemon, Membership::NotEnforced);
         let one_without = membership(30, &[4, 8], jobs(&[(8, &[31])]));
         assert_eq!(one_without, Membership::NotEnforced);
-        // Not even a complete chain: the daemon's agents could be anywhere.
-        for climbed in [Climb::Top, Climb::AboveShell, Climb::Stopped] {
-            let verdict = settle(climbed, Membership::NotEnforced);
+        for end in [End::Complete, End::Gap, End::Stopped] {
+            let verdict = settle(end, Membership::NotEnforced, true);
             assert_eq!(verdict, Verdict::Unknown);
         }
-        let agent = settle(Climb::Agent, Membership::NotEnforced);
+        let agent = settle(End::Agent, Membership::NotEnforced, true);
         assert_eq!(agent, Verdict::Agent);
     }
 
@@ -475,113 +544,5 @@ mod tests {
         // 12 runs the daemon's program and has no job, but is in the job of 8.
         let helper = membership(30, &[8, 12], jobs(&[(8, &[12])]));
         assert_eq!(helper, Membership::Outside);
-    }
-
-    /// The verdict on process 30, outside every running daemon's job, from the rows of a Windows
-    /// process table: `(pid, parent, started, name)`.
-    fn outside_the_jobs(rows: &[(usize, Option<usize>, u64, &str)]) -> Verdict {
-        let lookup = |pid: Pid| {
-            rows.iter()
-                .find(|row| Pid::from(row.0) == pid)
-                .map(|&(_, parent, started, name)| Entry {
-                    marked: false,
-                    daemon: is_daemon(OsStr::new(name), None),
-                    shell: name == "explorer.exe",
-                    service: is_service_host(OsStr::new(name)),
-                    parent: parent.map(Pid::from),
-                    started,
-                })
-        };
-        settle(climb(Pid::from(30), lookup), Membership::Outside)
-    }
-
-    #[test]
-    fn a_gap_directly_above_explorer_is_the_users() {
-        let exited = outside_the_jobs(&[
-            (30, Some(20), 300, "imperium.exe"),
-            (20, Some(10), 200, "cmd.exe"),
-            (10, Some(4), 100, "explorer.exe"),
-        ]);
-        assert_eq!(exited, Verdict::User);
-        let reused = outside_the_jobs(&[
-            (30, Some(10), 300, "imperium.exe"),
-            (10, Some(4), 100, "explorer.exe"),
-            (4, None, 150, "notepad.exe"),
-        ]);
-        assert_eq!(reused, Verdict::User);
-    }
-
-    /// The known gap in the module's text, pinned: a process that an agent started with Explorer
-    /// named as its parent is outside the job (`imperium_limits` tests that half), and its chain is
-    /// the same as that of a program the user started.
-    #[test]
-    fn a_process_an_agent_gave_to_explorer_reads_as_the_users() {
-        let verdict = outside_the_jobs(&[
-            (30, Some(10), 300, "imperium.exe"),
-            (10, Some(4), 100, "explorer.exe"),
-        ]);
-        assert_eq!(verdict, Verdict::User);
-    }
-
-    #[test]
-    fn a_gap_above_anything_else_stays_unknown_outside_the_job() {
-        // A helper of the Task Scheduler's or WMI's that started the command and exited.
-        let exited = outside_the_jobs(&[
-            (30, Some(20), 300, "imperium.exe"),
-            (20, Some(10), 200, "cmd.exe"),
-        ]);
-        assert_eq!(exited, Verdict::Unknown);
-        let reused = outside_the_jobs(&[
-            (30, Some(20), 300, "imperium.exe"),
-            (20, Some(10), 200, "cmd.exe"),
-            (10, None, 250, "explorer.exe"),
-        ]);
-        assert_eq!(reused, Verdict::Unknown);
-    }
-
-    #[test]
-    fn an_ancestor_that_cannot_be_read_stays_unknown_outside_the_job() {
-        // WMI's host runs under a service account, so its start time reads as 0.
-        let by_wmi = outside_the_jobs(&[
-            (30, Some(20), 300, "imperium.exe"),
-            (20, Some(10), 200, "cmd.exe"),
-            (10, Some(4), 0, "WmiPrvSE.exe"),
-            (4, None, 0, "svchost.exe"),
-        ]);
-        assert_eq!(by_wmi, Verdict::Unknown);
-        // There, not exited, so not the gap a sign-in leaves above Explorer.
-        let above_explorer = outside_the_jobs(&[
-            (30, Some(10), 300, "imperium.exe"),
-            (10, Some(4), 100, "explorer.exe"),
-            (4, None, 0, "WmiPrvSE.exe"),
-        ]);
-        assert_eq!(above_explorer, Verdict::Unknown);
-        let explorer_unread = outside_the_jobs(&[
-            (30, Some(10), 300, "imperium.exe"),
-            (10, Some(4), 0, "explorer.exe"),
-        ]);
-        assert_eq!(explorer_unread, Verdict::Unknown);
-    }
-
-    #[test]
-    fn a_tree_too_deep_to_read_stays_unknown_outside_the_job() {
-        let rows: Vec<_> = (30..=30 + MAX_DEPTH)
-            .map(|pid| (pid, Some(pid + 1), 1000 - pid as u64, "explorer.exe"))
-            .collect();
-        assert_eq!(outside_the_jobs(&rows), Verdict::Unknown);
-    }
-
-    #[test]
-    fn a_process_a_service_started_stays_unknown_outside_the_job() {
-        assert!(is_service_host(OsStr::new("svchost.exe")));
-        assert!(is_service_host(OsStr::new("SvcHost.EXE")));
-        assert!(!is_service_host(OsStr::new("explorer.exe")));
-        // Even when every ancestor can be read, as an administrator's process can.
-        let complete = outside_the_jobs(&[
-            (30, Some(20), 300, "imperium.exe"),
-            (20, Some(10), 200, "svchost.exe"),
-            (10, None, 100, "services.exe"),
-        ]);
-        assert_eq!(complete, Verdict::Unknown);
     }
 }

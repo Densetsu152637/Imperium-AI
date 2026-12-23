@@ -115,7 +115,7 @@ impl TerminalGate for DesktopGate {
         #[cfg(not(any(test, feature = "testing")))]
         let identify: &dyn crate::app_identity::Identify = &installed;
         desktop_verdict(identify, installed_build, caller, |pid, accepted_at| {
-            crate::peer::may_grant(caller.daemon, pid, accepted_at).is_ok()
+            crate::peer::may_grant_app(caller.daemon, pid, accepted_at).is_ok()
         })
     }
 }
@@ -905,8 +905,8 @@ mod tests {
 
     /// The grant check of a daemon that is some other process, so this test's own children are
     /// judged by their mark alone.
-    fn grant(pid: u32, _accepted_at: u64) -> bool {
-        crate::peer::may_grant_from(pid, u32::MAX - 1, None)
+    fn grant_under(daemon: u32) -> impl Fn(u32, u64) -> bool + Copy {
+        move |pid, _accepted_at| crate::peer::may_grant_from(pid, daemon, None)
     }
 
     /// Both halves of the gate are wired: the app check, then the grant check, which a process
@@ -914,6 +914,8 @@ mod tests {
     #[test]
     fn the_gate_needs_the_app_and_a_person_not_a_process_the_daemon_started() {
         let (state, _home) = daemon();
+        let other = crate::peer::testing::some_other_daemon();
+        let grant = grant_under(other.pid);
         let mut person = child(false);
         let mut agent = child(true);
         let daemon: &DaemonState = &state;
