@@ -263,6 +263,30 @@ impl Agent {
         true
     }
 
+    /// Tells the user of the subagents still running on a hosted model after a switch to a
+    /// local one: they were started before it, and nothing new is sent to them.
+    fn tell_still_hosted(&self) {
+        if self.id != ROOT_AGENT {
+            return;
+        }
+        for running in self.shared.agents.list() {
+            if running.agent_id != ROOT_AGENT
+                && running.status == AgentStatus::Running
+                && self
+                    .shared
+                    .keeps_agent_off(&running.agent_id, &running.model)
+            {
+                self.emit(SessionEvent::Notice {
+                    message: format!(
+                        "{} is still running on the hosted model {}. This session is local now, \
+                         so nothing new is sent to it; stopping the turn that awaits it stops it.",
+                        running.agent_id, running.model
+                    ),
+                });
+            }
+        }
+    }
+
     /// Switches this agent to `target` from its next turn, without loading or calling it: the
     /// switch is journalled now, and the conversation is measured against the target (and
     /// compacted if it does not fit) when the next turn starts ([`Agent::settle_model`]).
@@ -300,6 +324,7 @@ impl Agent {
             to: self.model.spec.clone(),
             compacted: false,
         });
+        self.tell_still_hosted();
         self.estimate_fit()
     }
 
@@ -552,6 +577,7 @@ impl Agent {
             let after_tokens = after.total();
             if after_tokens <= budget {
                 let summarised_messages = u32::try_from(cut - 1).unwrap_or(u32::MAX);
+                let in_view = self.references_in_view();
                 self.messages = messages;
                 self.spans = spans;
                 // The tags were by message index, which the rebuild moved.
@@ -572,7 +598,7 @@ impl Agent {
                     // A resumed session may load a skill again that was left out.
                     kept_context: !references.dropped_skill,
                 });
-                self.give_up(&references);
+                self.give_up(&references, &in_view);
                 return Ok(ContextFit {
                     tokens: after_tokens,
                     context_window: Some(window),
@@ -645,6 +671,17 @@ impl Agent {
             candidates.push(target);
         }
         let mut failures = Vec::new();
+        // Once this agent is on a local model its conversation stays on this machine: the hosted
+        // model that read it before the switch is not asked.
+        let on = |model: &ResolvedModel, wanted| {
+            crate::model::is_in(&self.shared.catalog, model, wanted)
+        };
+        if on(&self.model, imperium_config::Location::Local) {
+            candidates.retain(|model| !on(model, imperium_config::Location::Cloud));
+        }
+        if candidates.is_empty() {
+            candidates.push(&self.model);
+        }
         for model in candidates {
             // A conversation holding labelled (secret) data is never read by a hosted model,
             // to summarise it included.
@@ -660,6 +697,13 @@ impl Agent {
                 Ok(summary) => return Ok((summary, model.spec.clone())),
                 Err(error) => failures.push(format!("{}: {error}", model.spec)),
             }
+        }
+        if first.spec != self.model.spec && !first.local && self.model.local {
+            failures.push(format!(
+                "{} was not asked, as the session is local now; to have it summarise, switch \
+                 back to it and compact, then switch again, or start a new session",
+                first.spec
+            ));
         }
         Err(SwitchError::Summary(failures.join("; ")))
     }

@@ -84,8 +84,8 @@ pub struct LocalModelListResult {
     /// `models.default`: the model new sessions use, when set.
     #[serde(default)]
     pub default_model: Option<String>,
-    /// Why `models.default` was cleared, or should be changed: the installed llama.cpp cannot run
-    /// the model it named. Absent once another default is chosen.
+    /// Why `models.default` is skipped: the installed llama.cpp cannot run the model it names. The
+    /// setting is kept; absent once the model can run or another default is chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub default_notice: Option<String>,

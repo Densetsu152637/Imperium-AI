@@ -17,6 +17,7 @@ fn main() {}
 #[cfg(target_os = "linux")]
 fn a_held_descriptor_program_runs_through_a_unit() {
     use imperium_limits::{Caps, Class, Config, Ending, Launcher, Limits, UnitSpec};
+    use imperium_local::caller::Verdict;
     use imperium_local::ncm_runtime::{Probe, approve, exe_name, inspect, verify};
 
     let data = tempfile::tempdir().expect("data");
@@ -30,6 +31,7 @@ fn a_held_descriptor_program_runs_through_a_unit() {
         data.path(),
         &candidate,
         1,
+        Verdict::User,
         |_, _| Probe {
             version: Some("ncm-server 0.0.0".into()),
             cuda: Some(false),

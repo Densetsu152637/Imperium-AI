@@ -71,7 +71,7 @@ fn environment_overrides(paths: &Paths) -> Vec<EnvironmentInfo> {
 /// its version (and, when that does not say, the user whether it has CUDA), and sets
 /// `runtime.ncm.custom_path`.
 pub fn use_server(path: PathBuf) -> anyhow::Result<()> {
-    crate::local::refuse_for_agents("approving an ncm-server")?;
+    let caller = crate::local::refuse_for_agents("approving an ncm-server")?;
     refuse_unless_interactive(std::io::stdin().is_terminal())?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
@@ -99,6 +99,7 @@ pub fn use_server(path: PathBuf) -> anyhow::Result<()> {
         paths.data_dir(),
         &candidate,
         now,
+        caller,
         ncm_runtime::probe,
         |version| {
             let question = format!(

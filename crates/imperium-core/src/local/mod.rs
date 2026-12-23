@@ -379,7 +379,7 @@ impl LocalRuntime {
             .map(|folder| folder.display().to_string())
             .collect();
         listing.default_model.clone_from(&settings.models.default);
-        listing.default_notice = self.support.default_notice(settings);
+        listing.default_notice = self.support.default_notice(settings, &self.supervisor);
         let unsupported: HashSet<String> = self
             .supervisor
             .unsupported()

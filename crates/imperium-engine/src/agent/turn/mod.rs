@@ -8,7 +8,7 @@
 //! - [`access`]: clients, local slots, budgets and a call's accounting;
 //! - [`prompt`]: the harness state and the swappable tail of the system prompt;
 //! - [`dereference`]: the harness's rewrite step;
-//! - [`ratio_run`], [`ratio_events`]: a turn driven by a Ratio harness;
+//! - [`ratio_run`], [`ratio_events`], [`ratio_reads`]: a turn driven by a Ratio harness;
 //! - [`support`]: small helpers (wait reasons, usage and cost sums).
 
 use super::*;
@@ -19,6 +19,7 @@ mod model_call;
 mod prompt;
 mod ratio_events;
 mod ratio_loop;
+mod ratio_reads;
 mod ratio_run;
 mod run;
 mod steering;

@@ -36,7 +36,8 @@ const MAX_DEPTH: usize = 64;
 const DAEMON_NAME: &str = "imperium-core";
 
 /// What the ancestor walk found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Verdict {
     /// The mark is set here or on an ancestor, or an ancestor is the daemon itself.
     Agent,
@@ -46,13 +47,10 @@ pub enum Verdict {
     User,
     /// The walk could not finish: an ancestor is gone or its id was reused, a process could
     /// not be read, or the tree is too deep. On Windows also: a service started this, or the agent
-    /// jobs cannot vouch for the user (no daemon runs, or one has no job).
+    /// jobs cannot vouch for the user (no daemon runs, or one has no job). Also what a record
+    /// with no caller in it reads as: never [`Self::User`].
+    #[default]
     Unknown,
-}
-
-/// Whether this process, or one it descends from, carries [`SPAWNED_MARK`].
-pub fn run_for_an_agent() -> bool {
-    walk() == Verdict::Agent
 }
 
 /// What the ancestor walk found, for a caller that treats [`Verdict::Unknown`] on its own.
@@ -60,11 +58,28 @@ pub fn verdict() -> Verdict {
     walk()
 }
 
-/// Whether this process may be one run for an agent: [`run_for_an_agent`], or the walk could not
-/// tell, or an ancestor is the daemon (which runs agents' commands, so a command that scrubbed
-/// the mark from its own environment chain is still seen). For a caller that must fail closed.
+/// Whether this process may be one run for an agent: the walk found one, could not tell, or
+/// an ancestor is the daemon (which runs agents' commands, so a command that scrubbed the mark
+/// from its own environment chain is still seen). For a caller that must fail closed.
 pub fn may_be_run_for_an_agent() -> bool {
     walk() != Verdict::User
+}
+
+/// Whether an imperium-core runs on this machine, whichever data folder it serves: only a daemon
+/// has agents, so with none running a caller that cannot be told apart is not one of them. Read
+/// from the process list, so neither a moved data folder nor a daemon that does not answer makes
+/// it look absent.
+pub fn daemon_running() -> bool {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    system
+        .processes()
+        .values()
+        .any(|process| is_daemon(process.name(), process.exe()))
 }
 
 fn is_daemon(name: &std::ffi::OsStr, exe: Option<&std::path::Path>) -> bool {

@@ -958,7 +958,8 @@ impl Agent {
             needs_tools: false,
             deadline_s: None,
         };
-        let confined = crate::model::effective_location(&self.shared.routing, request);
+        let confined =
+            crate::model::effective_location(&self.shared.catalog, &self.shared.routing, request);
         let local_only = confined == Some(Location::Local);
         let configured = self
             .shared

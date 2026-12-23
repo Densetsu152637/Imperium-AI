@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
+use imperium_engine::CatalogModel;
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SwitchError, journalled_model};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{AgentEvent, SessionEvent, SessionStatus, TokenCountMethod};
@@ -127,11 +128,21 @@ fn start_with(
     resume: bool,
     auto_compact: bool,
 ) -> Session {
+    start_catalog(model, dir, resume, auto_compact, Vec::new())
+}
+
+fn start_catalog(
+    model: Option<ResolvedModel>,
+    dir: &std::path::Path,
+    resume: bool,
+    auto_compact: bool,
+    catalog: Vec<CatalogModel>,
+) -> Session {
     Session::spawn(SessionConfig {
         id: "s".into(),
         workspace: Workspace::new(dir).unwrap(),
         model,
-        catalog: Vec::new(),
+        catalog,
         routing: imperium_config::RoutingSettings::default(),
         clients: Default::default(),
         local: None,
@@ -764,4 +775,42 @@ async fn a_compaction_that_hangs_refuses_switches_and_stop_ends_it() {
     .await
     .expect("answered")
     .unwrap();
+}
+
+#[tokio::test]
+async fn after_a_switch_to_a_local_model_the_hosted_one_is_not_asked_to_summarise() {
+    let (a, b) = (Arc::new(Fake::default()), Arc::new(Fake::default()));
+    let (url_a, url_b) = (serve(Arc::clone(&a)).await, serve(Arc::clone(&b)).await);
+    let dir = tempfile::tempdir().unwrap();
+    // The table says where a model is: `b` runs on the user's machine.
+    let row = CatalogModel {
+        id: "mine".into(),
+        model: model("b:small", &url_b, None),
+        tier: imperium_config::Tier::Standard,
+        location: imperium_config::Location::Local,
+        tags: Vec::new(),
+        named_only: false,
+        cpu_lane: false,
+    };
+    let session = start_catalog(
+        Some(model("a:old", &url_a, None)),
+        dir.path(),
+        false,
+        false,
+        vec![row],
+    );
+    let report = "alpha ".repeat(8_000);
+    turn(&session, &format!("first report: {report}")).await;
+    turn(&session, &format!("second report: {report}")).await;
+    turn(&session, "short").await;
+    let sent_to_a = a.requests().len();
+
+    let fit = session
+        .set_model(model("b:small", &url_b, Some(24_000)))
+        .await
+        .unwrap();
+    assert!(fit.tokens > fit.budget.unwrap(), "{fit:?}");
+    turn(&session, "anything else?").await;
+    assert_eq!(a.requests().len(), sent_to_a, "the hosted model was asked");
+    assert_eq!(b.summaries().len(), 1);
 }

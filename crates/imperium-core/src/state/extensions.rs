@@ -315,7 +315,7 @@ impl DaemonState {
                 plugin_dirs: settings.extensions.plugin_dirs.clone(),
                 // The user's own folders, never what an environment's configuration merged in.
                 user_plugin_dirs: self.settings().extensions.plugin_dirs.clone(),
-                disabled_plugins,
+                disabled_plugins: disabled_plugins.clone(),
                 hooks: self
                     .settings()
                     .hooks
@@ -355,6 +355,17 @@ impl DaemonState {
             extensions
                 .notices
                 .push(format!("plugin {name} is withheld: {}", withheld.reason));
+            // Named to a Ratio profile (`tools.plugins`), and nothing of it loaded.
+            if let Some(plugin) = crate::plugin_records::parse(&withheld.folder) {
+                extensions
+                    .installed
+                    .push(imperium_extensions::InstalledPlugin::new(
+                        &plugin,
+                        "user",
+                        &disabled_plugins,
+                        true,
+                    ));
+            }
         }
         for withheld in &skill_gate.withheld {
             let name = withheld.folder.file_name().map_or_else(
@@ -430,12 +441,22 @@ mod tests {
                 .iter()
                 .any(|notice| notice.contains("not installed by Imperium: approve to load"))
         );
+        // It is still listed as installed, and says so.
+        let listed = |extensions: &Extensions| {
+            extensions
+                .installed
+                .iter()
+                .map(|plugin| (plugin.name.clone(), plugin.enabled, plugin.withheld))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&before), [("lint".to_string(), true, true)]);
 
         // Migration records it with a carried-over approval.
         state.migrate_plugins();
         let after = load();
         assert!(!after.hooks.is_empty());
         assert!(after.skills.iter().any(|skill| skill.name == "style"));
+        assert_eq!(listed(&after), [("lint".to_string(), true, false)]);
 
         // A second plugin with a hook, not in `disabled_plugins` and never recorded, stays out
         // while the first loads.

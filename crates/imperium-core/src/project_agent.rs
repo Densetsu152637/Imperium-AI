@@ -441,7 +441,7 @@ async fn answer_permissions(
             let (Some(daemon), Some(session)) = (daemon.upgrade(), session.upgrade()) else {
                 return;
             };
-            daemon.bridge_permission(&session, request_id, &tool, summary);
+            daemon.bridge_permission(&session, &event.agent_id, request_id, &tool, summary);
         } else if let SessionEvent::QuestionsAsked {
             request_id,
             questions,
@@ -817,6 +817,7 @@ impl SessionLauncher for Launcher {
             model,
             reason: None,
             source: None,
+            session_model: None,
         })
     }
 
@@ -841,6 +842,10 @@ impl SessionLauncher for Launcher {
             .is_some_and(|daemon| crate::initiative::initiative_turn(&daemon, agent))
     }
 
+    fn started_model(&self, session: &str) -> Option<String> {
+        self.daemon.upgrade()?.session(session)?.model()
+    }
+
     fn allows_start_in_plan_mode(&self) -> bool {
         let Target::Environment { agent, .. } = &self.target else {
             return false;
@@ -860,7 +865,7 @@ impl Launcher {
         Box::pin(async move {
             let daemon = self.daemon.upgrade().ok_or("the daemon is stopping")?;
             let mut brief = request.brief.to_string();
-            let mut model = request.model;
+            let mut model = request.model.or(request.session_model).map(str::to_string);
             let mut ticket = None;
             let mut started_by = None;
             let mut announce = None;
@@ -889,8 +894,13 @@ impl Launcher {
                         request.source,
                     )?);
                     brief = crate::initiative::with_source(&brief, request.source);
-                    // The agent does not choose the model of work it starts on its own.
-                    model = None;
+                    // The agent does not choose the model of work it starts on its own: it
+                    // runs on the one the user gave this agent.
+                    // An agent's model may be an alias or a bare local name.
+                    model = match definition.model.as_deref() {
+                        Some(name) => Some(model::usable(&daemon, Some(name))?.spec),
+                        None => request.session_model.map(str::to_string),
+                    };
                 }
                 started_by = Some(StartedBy {
                     environment_id: env.id.clone(),
@@ -935,10 +945,12 @@ impl Launcher {
                 ..SessionOptions::default()
             };
             let created = match &self.target {
-                Target::Folder(project) => daemon.create_session_with(project, model, options),
+                Target::Folder(project) => {
+                    daemon.create_session_with(project, model.as_deref(), options)
+                }
                 Target::Environment { environment, .. }
                 | Target::EnvironmentProject(environment) => {
-                    daemon.create_in_environment(environment, model, options)
+                    daemon.create_in_environment(environment, model.as_deref(), options)
                 }
             };
             let (session, events) = created.map_err(|error| error.to_string())?;

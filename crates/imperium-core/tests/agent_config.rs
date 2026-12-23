@@ -793,7 +793,15 @@ async fn run_in_mode(
     answers: &[PermissionDecision],
 ) -> Turn {
     let (session, mut events) = state
-        .create_session(&project.display().to_string(), None)
+        .create_session_with(
+            &project.display().to_string(),
+            None,
+            // A profile that `harness.select` names runs in code mode; chat keeps the native loop.
+            imperium_core::SessionOptions {
+                mode: Some(imperium_protocol::methods::SessionMode::Code),
+                ..Default::default()
+            },
+        )
         .unwrap();
     session.set_permission_mode(mode);
     session.send("manage the config".into()).unwrap();
@@ -949,6 +957,78 @@ async fn an_approval_of_one_install_does_not_carry_over_to_the_next() {
     assert!(config_dir.join("skills/notes/SKILL.md").is_file());
     assert!(!config_dir.join("skills/other").exists());
     // What was installed is withheld: no new session lists it until the desktop app approves it.
+    let mut connection = connect(&state);
+    let listed = rpc(&mut connection, "mcp.list", json!({})).unwrap();
+    let notes = listed["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == "notes")
+        .expect("the withheld skill is listed");
+    assert!(notes["withheld_reason"].is_string(), "{notes}");
+}
+
+/// A Ratio profile's typed install is an agent's install like any other: an allow rule and an
+/// answer for the session skip no question, and what it installs stays withheld until the user
+/// approves it in the desktop app.
+#[tokio::test]
+async fn a_profiles_install_asks_each_time_and_is_withheld() {
+    use imperium_api::PermissionMode;
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    let source = |name: &str| {
+        let folder = sources.path().join(name);
+        write(
+            &folder.join("SKILL.md"),
+            &format!("---\nname: {name}\ndescription: A skill.\n---\nbody\n"),
+        );
+        folder.display().to_string().replace('\\', "/")
+    };
+    let program = format!(
+        r#"meta {{ name: "installer", version: "0.1.0", description: "Installs two skills" }}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with {{ context: main }}
+{{
+  tools.install_extension(skill, "{}")
+  let second = match result(|| tools.install_extension(skill, "{}")) {{
+    Ok {{ value }} => "installed",
+    Err {{ error }} => "refused",
+  }}
+  {{ text: second, status: ReplyStatus.done }}
+}}
+"#,
+        source("notes"),
+        source("other")
+    );
+    let paths = imperium_config::Paths::under(home.path());
+    let config_dir = paths.config_dir().to_path_buf();
+    write(&config_dir.join("harnesses/installer/main.ratio"), &program);
+    // No model is called: the profile makes the calls itself.
+    let url = fake_model(Vec::new()).await;
+    let state = daemon(
+        home.path(),
+        &url,
+        "[ratio]\nenabled = true\n[harness]\nselect = \"user:installer\"\n[permissions]\nrules = \
+         [{ tool = \"install_extension\", action = \"allow\" }]\n",
+    );
+    let turn = run_in_mode(
+        &state,
+        project.path(),
+        PermissionMode::Full,
+        &[
+            PermissionDecision::AllowForSession,
+            PermissionDecision::Deny,
+        ],
+    )
+    .await;
+    assert_eq!(turn.asked.len(), 2, "{turn:?}");
+    assert!(turn.tools[0].1 && !turn.tools[1].1, "{turn:?}");
+    assert!(turn.tools[0].2.contains("withheld"), "{turn:?}");
+    assert!(config_dir.join("skills/notes/SKILL.md").is_file());
+    assert!(!config_dir.join("skills/other").exists());
     let mut connection = connect(&state);
     let listed = rpc(&mut connection, "mcp.list", json!({})).unwrap();
     let notes = listed["skills"]

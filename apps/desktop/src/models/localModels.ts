@@ -46,6 +46,15 @@ export function localSummary(
 /** Whether a model is off, either through the global switch or its own. */
 export const rowIsOff = (listing: LocalModelListResult, row: LocalModelRow): boolean => !localEnabled(listing) || !row.own_enabled;
 
+/**
+ * The default a new session is offered: undefined until the listing is read, and null when there is
+ * none or the daemon skips it (`default_notice`: llama.cpp cannot run it, the setting is kept).
+ */
+export function sessionDefault(listing: LocalModelListResult | null): string | null | undefined {
+  if (!listing) return undefined;
+  return listing.default_notice ? null : (listing.default_model ?? null);
+}
+
 /** Why a model is off, for its tooltip; null when it is on. */
 export function offReason(listing: LocalModelListResult, row: LocalModelRow): string | null {
   if (!localEnabled(listing)) return "Local models are off (turn them on in Local models): it is never routed to, offered or started";

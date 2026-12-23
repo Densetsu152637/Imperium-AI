@@ -853,6 +853,30 @@ mod tests {
         BrowserService::new(config)
     }
 
+    /// Prints what the browsers of a test wrote under `root` when the test fails, so that a race
+    /// can be told from a loaded machine.
+    struct PrintOnFailure(std::path::PathBuf);
+
+    impl Drop for PrintOnFailure {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let mut folders = vec![self.0.clone()];
+            while let Some(folder) = folders.pop() {
+                for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        folders.push(path);
+                    } else if entry.file_name() == "imperium-browser.log" {
+                        let log = std::fs::read(&path).unwrap_or_default();
+                        eprintln!("--- {}\n{}", path.display(), String::from_utf8_lossy(&log));
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_browser_that_cannot_start_says_so_and_a_bad_session_id_names_no_profile() {
         let root = tempfile::tempdir().unwrap();
@@ -884,6 +908,7 @@ mod tests {
         };
         let base = site().await;
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(program, root.path(), Bounds::default());
         let (first, second) = tokio::join!(
             service.open(ProfileMode::Shared, "first"),
@@ -956,6 +981,7 @@ mod tests {
         };
         let base = site().await;
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(program, root.path(), Bounds::default());
         let cookies = |text: String| text.contains("cookies=[sentinel=1]");
 
@@ -1043,6 +1069,7 @@ mod tests {
             return;
         };
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(
             program,
             root.path(),
@@ -1076,6 +1103,7 @@ mod tests {
             return;
         };
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(
             program,
             root.path(),
@@ -1124,6 +1152,7 @@ mod tests {
             return;
         };
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(program, root.path(), Bounds::default());
         let mine = service.open(ProfileMode::PerSession, "mine").await.unwrap();
         let theirs = service
@@ -1156,6 +1185,7 @@ mod tests {
             return;
         };
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(program, root.path(), Bounds::default());
         let browser = service.open(ProfileMode::Off, "s").await.unwrap();
         let pids = service.process_ids();
@@ -1290,6 +1320,7 @@ mod tests {
             return;
         };
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(program, root.path(), Bounds::default());
         let setup = service.session("s", ProfileMode::Shared);
         let browser = service.open(ProfileMode::Shared, "s").await.unwrap();
@@ -1324,6 +1355,7 @@ mod tests {
             return;
         };
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(program.clone(), root.path(), Bounds::default());
         let setup = service.session("s", ProfileMode::Shared);
         *setup.instance.lock().await = Some(service.open(ProfileMode::Shared, "s").await.unwrap());
@@ -1379,6 +1411,7 @@ mod tests {
         // A second site: another port, and another name for the same machine.
         let other = site().await.replace("127.0.0.1", "localhost");
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(program, root.path(), Bounds::default());
         let mut a = service.open(ProfileMode::Shared, "a").await.unwrap();
         let mut b = service.open(ProfileMode::Shared, "b").await.unwrap();
@@ -1417,6 +1450,7 @@ mod tests {
         };
         let base = site().await;
         let root = tempfile::tempdir().unwrap();
+        let _output = PrintOnFailure(root.path().to_path_buf());
         let service = service(program, root.path(), Bounds::default());
         let mut a = service.open(ProfileMode::Shared, "a").await.unwrap();
         let mut b = service.open(ProfileMode::Shared, "b").await.unwrap();

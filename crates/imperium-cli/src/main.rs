@@ -7,6 +7,7 @@ mod api;
 mod approvals;
 mod autostart;
 mod bench;
+mod caller_record;
 mod changes;
 mod chat;
 mod cli;

@@ -30,7 +30,13 @@ impl Connection {
                     if p.harness.trim().ends_with(".ratio") || p.test {
                         self.user_only("check a harness file or run its tests")?;
                     }
-                    Ok(self.state.harnesses_check(&p.harness, p.test))
+                    // A session's folder is the user's: what its packages hold is too.
+                    if p.session_id.is_some() {
+                        self.user_only("check a harness as a session sees it")?;
+                    }
+                    Ok(self
+                        .state
+                        .harnesses_check(&p.harness, p.test, p.session_id.as_deref()))
                 })
             }
             HarnessesSource::NAME => {
