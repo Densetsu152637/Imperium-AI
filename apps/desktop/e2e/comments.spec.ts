@@ -152,6 +152,38 @@ test("a failed send keeps the comments", async ({ page, daemon }) => {
   await expect(page.getByRole("list", { name: "Pending comments" })).toHaveCount(0);
 });
 
+// #853: on a slow machine the selection came in the moment the message appeared, before the layer
+// listened for selection changes, and the button never showed.
+test("a selection made the moment the message appears is offered for comment", async ({ page, daemon }) => {
+  conversation(daemon, []);
+  // Selects in the same task that adds the message: before any effect of that render has run.
+  await page.addInitScript(() => {
+    const watcher = new MutationObserver(() => {
+      for (const root of document.querySelectorAll(".message.assistant")) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const at = node.textContent!.indexOf("drops the last token");
+          if (at < 0) continue;
+          watcher.disconnect();
+          const range = document.createRange();
+          range.setStart(node, at);
+          range.setEnd(node, at + "drops the last token".length);
+          const selection = window.getSelection()!;
+          selection.removeAllRanges();
+          selection.addRange(range);
+          document.documentElement.setAttribute("data-selected-early", "");
+          return;
+        }
+      }
+    });
+    watcher.observe(document, { childList: true, subtree: true });
+  });
+  await page.goto("/");
+  await expect(page.locator("html")).toHaveAttribute("data-selected-early", "");
+  await page.getByRole("button", { name: "Comment", exact: true }).click();
+  await expect(page.getByLabel("Comment", { exact: true })).toBeFocused();
+});
+
 test("no Comment button for a user message, tool output, or a selection across messages", async ({ page, daemon }) => {
   conversation(daemon, []);
   await page.goto("/");
