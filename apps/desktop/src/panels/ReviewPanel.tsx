@@ -18,7 +18,7 @@ import { Menu, type MenuItem } from "../components/Menu";
 import { Select } from "../components/Select";
 import type { DaemonClient, SessionState } from "@imperium/client";
 import { onOpenRequest, openAt, takeDiffRequest } from "../files/openAt.ts";
-import { checkpointLabel, filesIn, reviewBlocked } from "../review/review";
+import { checkpointLabel, filesIn, revealOffset, reviewBlocked } from "../review/review";
 import { changedFileAt, firstChangedLine, linkResolver, onLinkResolver, reviewPath } from "../sessions/links.ts";
 import { ReviewCommit } from "./review/ReviewCommit";
 import { ReviewFileView } from "./review/ReviewFiles";
@@ -127,8 +127,9 @@ function OpenFileTool({ rows, index, file, onResult }: { rows: Rows; index: numb
 
 /**
  * Brings a changed file's first changed line into view, its row unfolded (a `details`, or a button
- * that says it is folded) and the keyboard on the row's name. The name stays in view above the line
- * when the panel has the height for both; nothing moves when both already show.
+ * that says it is folded) and the keyboard on the row's name. The name goes to the panel's top with
+ * the diff under it, unless the panel is too low to show the line then; nothing moves when both
+ * already show (`revealOffset`).
  */
 function showRow(row: Element | null | undefined): void {
   if (!row) return;
@@ -139,8 +140,10 @@ function showRow(row: Element | null | undefined): void {
   name?.focus({ preventScroll: true });
   // After the row is drawn unfolded. No smooth scrolling: the lines are there at once (reduced motion included).
   requestAnimationFrame(() => {
-    (name ?? row).scrollIntoView({ block: "nearest" });
-    row.querySelector(".review-line-add, .review-line-del")?.scrollIntoView({ block: "nearest" });
+    const scroller = row.closest(".panel-body");
+    if (!scroller) return;
+    const line = row.querySelector(".review-line-add, .review-line-del") ?? name ?? row;
+    scroller.scrollTop += revealOffset(scroller.getBoundingClientRect(), (name ?? row).getBoundingClientRect(), line.getBoundingClientRect());
   });
 }
 
