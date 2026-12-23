@@ -630,8 +630,11 @@ test.describe("the rail's rows (UIX/3)", () => {
     expect(covered, "the tooltip covers a neighbouring control").not.toBeNull();
 
     // The pointer over the tooltip keeps it (WCAG 1.4.13), past the grace period for leaving the row.
-    await page.mouse.move(covered!.x, covered!.y, { steps: 4 });
-    await page.waitForTimeout(250);
+    // One move, so no time passes between leaving the row and reaching the tooltip. The wait is longer
+    // than the hover delay of the control underneath plus the grace period: staying has no time limit,
+    // so a slow machine only makes it longer.
+    await page.mouse.move(covered!.x, covered!.y);
+    await page.waitForTimeout(700);
     await expect(tip.locator(".tooltip-line").first()).toHaveText("Fix the parser");
 
     // The press goes to the control underneath and closes the tooltip.
