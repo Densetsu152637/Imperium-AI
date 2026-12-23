@@ -59,6 +59,7 @@ export function Workspace({ app, view }: WorkspaceProps) {
       <Columns
         initial={layout.shape.arrangement === null && columns.length === 3 ? [0.2, 0.55, 0.25] : undefined}
         columns={columns}
+        led={app.state.fold.led}
         editing={editingLayout}
         away={fold.folded}
         sheet={sheetColumn}

@@ -56,3 +56,21 @@ export function reviewBlocked(busy: boolean, working: boolean): string | null {
   if (working) return "Working…";
   return null;
 }
+
+/** The top and bottom edge of something on screen, in pixels. */
+export type Edges = { top: number; bottom: number };
+
+/** The room kept between what was scrolled to and the edge of its panel, in pixels: a changed line is never flush with the edge or cut by a part of a pixel. */
+export const LINE_MARGIN = 8;
+
+/**
+ * How far a panel that shows `view` scrolls so that a file's first changed line shows whole: 0
+ * when the file's `name` and the `line` already do. Else the name goes to the top (LINE_MARGIN
+ * under the edge) with the diff under it, and when the panel is too low for both, further, until
+ * the line shows with LINE_MARGIN under it: the line comes before the name.
+ */
+export function revealOffset(view: Edges, name: Edges, line: Edges): number {
+  if (name.top >= view.top && line.bottom <= view.bottom) return 0;
+  const toName = name.top - LINE_MARGIN - view.top;
+  return toName + Math.max(0, line.bottom - toName + LINE_MARGIN - view.bottom);
+}

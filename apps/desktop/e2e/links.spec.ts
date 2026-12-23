@@ -1,7 +1,8 @@
 // Links between the panes (stage 8 of the terminal and file panes plan) on the fake daemon: a file
 // a reply names opens in the Files panel at its line; one outside the session's folders does not
 // open and says why, a link inside them that leads out included; a Review row opens its file at the
-// first changed line; and the Files panel's *Show diff* opens the Review panel at the file.
+// first changed line; and the Files panel's *Show diff* opens the Review panel at the file's first
+// changed line, in the stack of every default panel and at the smallest supported window.
 
 import type { Page } from "@playwright/test";
 
@@ -12,16 +13,14 @@ import { FakeFiles } from "./fake-files.ts";
 import { expect, LAYOUT, test } from "./fixtures.ts";
 import { openApp, panel } from "./journeys/journey.ts";
 
-const IDLE = ["agents", "models", "telemetry", "resources", "usage", "worktrees", "browser"];
+/** Files, Terminal and Review start closed, so a link has to open the panel it leads to; every other panel is open. */
+const CLOSED = { hidden: ["files", "terminal", "review"], introduced: ["files", "terminal"] };
 
 test.use({
   viewport: { width: 1440, height: 900 },
   colorScheme: "dark",
-  // Both panels start closed, so a link has to open the one it leads to.
-  // The panels no link leads to are closed: every unplaced one is stacked in one column, where Review
-  // then gets a few lines of height, and *Show diff* brings its row up with the changed lines still
-  // out of sight.
-  store: { layout: { ...LAYOUT, hidden: ["files", "terminal", "review", ...IDLE], introduced: ["files", "terminal"] } },
+  // Every panel this arrangement does not place is stacked in one column with the session.
+  store: { layout: { ...LAYOUT, ...CLOSED } },
 });
 
 const lines = (name: string): string => Array.from({ length: 60 }, (_, at) => `// ${name} line ${at + 1}\n`).join("");
@@ -112,7 +111,8 @@ test("a Review row opens the file at its first changed line", async ({ page, dae
   await expect(row.getByText("let last = tokens.len();")).toBeVisible();
 });
 
-test("Show diff opens the Review panel at the file", async ({ page, daemon }) => {
+/** From a link in the transcript to the Files panel, and from its *Show diff* to the changed line in the Review panel. */
+async function showDiff(page: Page, daemon: FakeDaemon): Promise<void> {
   seed(daemon);
   fakeReview(daemon, "s1");
   replies(daemon, "I wrote notes/scratch.md:1 and left src/lib.rs:12 alone.");
@@ -121,16 +121,72 @@ test("Show diff opens the Review panel at the file", async ({ page, daemon }) =>
   const files = panel(page, "Files");
   await expect(panel(page, "Review")).toHaveCount(0);
 
-  // The second changed file, so its row is not merely the first one.
-  await session.getByRole("button", { name: "notes/scratch.md:1", exact: true }).click();
+  // The second changed file, so its row is not merely the first one. By keyboard, so the link has
+  // focus in every browser and is what a sheet gives focus back to.
+  await session.getByRole("button", { name: "notes/scratch.md:1", exact: true }).press("Enter");
   await expect(files.getByText("Changed in this session")).toBeVisible();
   await files.getByRole("button", { name: "Show diff" }).click();
   const row = panel(page, "Review").getByRole("listitem").filter({ hasText: "notes/scratch.md" });
-  await expect(row.getByText("+scratch notes")).toBeInViewport();
+  // The changed line itself, whole, and the name of its file above it.
+  await expect(row.getByText("+scratch notes")).toBeInViewport({ ratio: 1 });
+  await expect(row.getByRole("button", { name: /notes\/scratch\.md/ })).toBeInViewport();
   await expect.poll(() => row.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+}
+
+test("Show diff opens the Review panel at the file's first changed line", async ({ page, daemon }) => {
+  await showDiff(page, daemon);
+  const session = panel(page, "Session");
+  const files = panel(page, "Files");
+  const review = panel(page, "Review");
+  const height = async (): Promise<number> => (await review.boundingBox())?.height ?? 0;
+
+  // Twelve panels share the column: the one the link led to keeps a usable height, the others the rest.
+  const led = await height();
+  expect(led).toBeGreaterThanOrEqual(190);
+  expect((await files.boundingBox())?.height ?? 0).toBeLessThan(led);
+
+  // A divider of the panel, dragged by 10 px to enlarge it, moves it by 10 px: nothing snaps when the floor ends.
+  const grip = await review.evaluate((element) => {
+    const cell = element.parentElement;
+    const below = cell?.querySelector(":scope > .divider");
+    const divider = below ?? cell?.previousElementSibling?.querySelector(":scope > .divider");
+    const box = divider?.getBoundingClientRect();
+    return box ? { x: box.x + box.width / 2, y: box.y + box.height / 2, by: below ? 10 : -10 } : null;
+  });
+  expect(grip).not.toBeNull();
+  await page.mouse.move(grip!.x, grip!.y);
+  await page.mouse.down();
+  await page.mouse.move(grip!.x, grip!.y + grip!.by, { steps: 5 });
+  await page.mouse.up();
+  expect(Math.abs((await height()) - led - 10)).toBeLessThanOrEqual(2);
+  // The sizes are the user's now: a link to another panel leaves them alone.
+  const set = await height();
 
   // A file the session left alone offers no diff.
   await session.getByRole("button", { name: "src/lib.rs:12", exact: true }).click();
   await expect(targetLine(page)).toHaveText("// lib line 12");
   await expect(files.getByRole("button", { name: "Show diff" })).toHaveCount(0);
+  expect(Math.abs((await height()) - set)).toBeLessThanOrEqual(1);
+});
+
+test.describe("at the smallest supported window", () => {
+  test.use({ viewport: { width: 560, height: 800 } });
+
+  test("Show diff shows the changed line in the stack of every panel", async ({ page, daemon }) => {
+    await showDiff(page, daemon);
+  });
+
+  test.describe("in the default arrangement", () => {
+    // The side column has no room there: a link opens the panel it leads to as a sheet.
+    test.use({ store: { layout: { environment: LAYOUT.environment, session: LAYOUT.session, ...CLOSED } } });
+
+    test("Show diff shows the changed line in a sheet", async ({ page, daemon }) => {
+      await showDiff(page, daemon);
+      await expect(page.getByRole("dialog", { name: "Review" })).toBeVisible();
+      // Esc closes the sheet, and focus goes back to the link that opened the first one, not to the page.
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog", { name: "Review" })).toHaveCount(0);
+      await expect(panel(page, "Session").getByRole("button", { name: "notes/scratch.md:1", exact: true })).toBeFocused();
+    });
+  });
 });
