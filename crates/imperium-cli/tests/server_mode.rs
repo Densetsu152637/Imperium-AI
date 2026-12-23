@@ -5,15 +5,11 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn a_server_refuses_to_set_up_vllm_in_docker() {
-    use imperium_local::caller::{Verdict, daemon_running, verdict};
-    // The command inherits this process's verdict. Where that is not the user's and a daemon
-    // runs on the machine, it is refused before the server check (`local::refuse_for_agents`).
-    match verdict() {
-        Verdict::Agent => return eprintln!("skipped: this test process runs under an agent"),
-        Verdict::Unknown if daemon_running() => {
-            return eprintln!("skipped: a daemon runs and the caller cannot be told apart");
-        }
-        Verdict::User | Verdict::Unknown => {}
+    use imperium_local::caller::{Verdict, verdict};
+    // The command inherits this process's verdict: an agent's is refused before the server check
+    // (`local::refuse_for_agents`).
+    if verdict() == Verdict::Agent {
+        return eprintln!("skipped: this test process runs under an agent");
     }
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_imperium"))

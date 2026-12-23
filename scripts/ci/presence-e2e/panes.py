@@ -1,11 +1,13 @@
 """The terminal and Files panes, end to end, run by run.sh after drive.py on the same display.
 
-The release daemon and the release desktop app, on a scratch home of their own: a terminal opened
-through the app's real relay takes keystrokes and shows what the shell answers, a file opens in the
-Files panel at a line, a file a reply names is a link that opens there, and a real mod frame and a real Preview page each try to open a terminal,
-through Tauri's bridge and by a direct request to its IPC address, and get none. The browser checks
-(apps/desktop/e2e) replace the app's native side, so this is where the whole chain runs. Uses
-drive.py's daemon, driver and helpers. Standard library only.
+The release daemon and the release desktop app, on a scratch home of their own. Under WebDriver: the
+Terminal panel says that terminals are off (WebKit's driver sets WEBKIT_INSPECTOR_SERVER, which the
+app refuses), a file opens in the Files panel at a line, and a file a reply names is a link that
+opens there. Then normal_start.py starts the app without a driver: a terminal opened through the
+app's real relay takes keystrokes and shows what the shell answers, and a real mod frame and a real
+Preview page each try to open one, through Tauri's bridge and by a direct request to its IPC
+address, and get none. The browser checks (apps/desktop/e2e) replace the app's native side, so this
+is where the whole chain runs. Uses drive.py's daemon, driver and helpers.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import drive
+import normal_start
 from drive import Driver, Failed, check, log, scenario, webdriver, write
 
 SCRATCH = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
@@ -34,7 +37,7 @@ ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 ENTER = "\ue007"
 
 # What a frame tries. `accepted` is the only bad answer: no bridge, a refusal and no answer at all
-# are each a terminal that was not opened, which the scenario then also checks in the relay's list.
+# are each a terminal that was not opened, which normal_start.py also checks in the daemon's shells.
 ATTEMPTS = """
 const args = { url: URL_JSON, sessionId: SESSION_JSON, cols: 80, rows: 24, onEvent: "__CHANNEL__:1" };
 const settled = (work) => Promise.race([
@@ -65,9 +68,9 @@ def attempts(url: str, session: str) -> str:
 # ---- The app's window ----
 
 
-def invoke(driver: Driver, command: str, args: Dict[str, Any]) -> Any:
-    """Calls one of the app's native commands from its main window; the answer."""
-    answer = webdriver(
+def ask(driver: Driver, command: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Calls one of the app's native commands from its main window: its `ok` or its `error`."""
+    return webdriver(
         "POST",
         f"/session/{driver.session}/execute/async",
         {
@@ -78,6 +81,11 @@ def invoke(driver: Driver, command: str, args: Dict[str, Any]) -> Any:
         },
         timeout=120,
     )
+
+
+def invoke(driver: Driver, command: str, args: Dict[str, Any]) -> Any:
+    """Calls one of the app's native commands, which must succeed; the answer."""
+    answer = ask(driver, command, args)
     check("ok" in answer, f"{command} failed: {answer}")
     return answer["ok"]
 
@@ -261,7 +269,8 @@ def make_layout(environment: str, session: str) -> None:
             {"id": "main", "panels": ["terminal", "files"]},
             {"id": "right", "panels": ["preview", "mod:pane-probe:probe"]},
         ],
-        "hidden": [],
+        # Every other panel would share the right column and leave Preview only its header.
+        "hidden": "agents review models telemetry resources usage worktrees browser".split(),
         "introduced": ["files", "terminal"],
         "environment": environment,
         "session": session,
@@ -270,7 +279,7 @@ def make_layout(environment: str, session: str) -> None:
 
 
 def main() -> None:
-    """Sets up a session, then runs the `panes` scenario."""
+    """Sets up a session, then runs the `panes` scenarios."""
     for folder in (drive.HOME, PROJECT):
         shutil.rmtree(folder, ignore_errors=True)
     drive.LOGS.mkdir(parents=True, exist_ok=True)
@@ -309,18 +318,11 @@ def main() -> None:
 
         driver = Driver("panes")
 
-        def terminals() -> List[Dict[str, Any]]:
-            """The session's terminals, as the app's relay lists them."""
-            return invoke(driver, "terminal_list", {"url": url, "sessionId": session})["terminals"]
-
-        def terminal() -> None:
-            """Opens a terminal, types into it and reads the shell's answer on screen."""
-            driver.ui_click('[data-panel="terminal"] button', "New terminal", limit=60)
-            focus(driver, '[data-panel="terminal"] .xterm-helper-textarea')
-            # The shell works the sum out, so the typed line alone cannot pass for its answer.
-            type_keys(driver, "echo pane-$((40+2))-sentinel" + ENTER)
-            driver.ui_wait("[data-terminal-host]", "pane-42-sentinel", limit=60)
-            check(len(terminals()) == 1, f"one terminal expected: {terminals()}")
+        def terminals_off() -> None:
+            """Under WebDriver the app refuses terminals: the panel and the relay both say why."""
+            driver.ui_wait('[data-panel="terminal"]', "WEBKIT_INSPECTOR_SERVER is set", limit=60)
+            told = ask(driver, "terminal_list", {"url": url, "sessionId": session})
+            check("WEBKIT_INSPECTOR_SERVER is set" in told.get("error", ""), f"not refused: {told}")
 
         def file_at_line() -> None:
             """Finds a file by name and line in the Files panel; it opens there."""
@@ -340,11 +342,11 @@ def main() -> None:
             driver.ui_wait('[data-panel="files"] .files-target-line', "// line 5")
 
         def refused(who: str, result: Dict[str, str]) -> None:
-            """No attempt was accepted, and the relay lists no new terminal."""
+            """No attempt was accepted. No proof of the frame's own limits: every terminal is refused
+            here (normal_start.py has that check)."""
             log(f"{who} tried: {json.dumps(result)}")
             check(set(result) == {"bridge", "ipc", "http"}, f"{who} did not make every attempt: {result}")
             check("accepted" not in result.values(), f"{who} opened a terminal: {result}")
-            check(len(terminals()) == 1, f"{who} left a terminal: {terminals()}")
 
         def mod_frame() -> None:
             """The mod's sandboxed frame gets no terminal."""
@@ -366,11 +368,14 @@ def main() -> None:
             check(bool(Page.results), "the Preview page reported nothing")
             refused("the Preview page", Page.results[0])
 
-        scenario("panes: a terminal through the real relay", terminal)
+        scenario("panes: WebDriver turns terminals off", terminals_off)
         scenario("panes: a file at a line in the Files panel", file_at_line)
         scenario("panes: a file a reply names", transcript_links)
-        scenario("panes: a mod frame opens no terminal", mod_frame)
-        scenario("panes: a Preview page opens no terminal", preview_page)
+        scenario("panes: a mod frame makes its attempts (no proof: all terminals are off)", mod_frame)
+        scenario("panes: a Preview page makes its attempts (no proof: all terminals are off)", preview_page)
+        driver.close()
+        driver = None
+        normal_start.run(daemon.pid, page, Page.results)
         log("all pane scenarios passed")
     finally:
         if shutil.which("import"):

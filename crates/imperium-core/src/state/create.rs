@@ -1348,7 +1348,26 @@ impl DaemonState {
                 clients: eval
                     .as_ref()
                     .map_or_else(ChatClients::default, |eval| eval.clients()),
-                routing: settings.routing.clone(),
+                routing: {
+                    let mut routing = settings.routing.clone();
+                    // As a spec, a local `knowledge_model` reads as local even while its row
+                    // cannot be used.
+                    routing.knowledge_model = settings
+                        .models
+                        .spec_of(&routing.knowledge_model)
+                        .to_string();
+                    for rule in &mut routing.rules {
+                        let local = |id: &String| {
+                            settings.models.catalog.iter().any(|entry| {
+                                &entry.id == id
+                                    && entry.location == imperium_config::Location::Local
+                            })
+                        };
+                        rule.local_only =
+                            !rule.use_models.is_empty() && rule.use_models.iter().all(local);
+                    }
+                    routing
+                },
                 local: self.local.get().filter(|_| eval.is_none()).map(|local| {
                     let supervisor: Arc<dyn LocalModels> = local.supervisor.clone();
                     supervisor

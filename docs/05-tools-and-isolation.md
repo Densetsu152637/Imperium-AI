@@ -1035,11 +1035,21 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
 
-**Telling an agent's command from yours (Windows).** Every command, hook and MCP server the daemon runs for an agent starts in a Windows Job Object the daemon owns. Its children join it and cannot break away from it, and it ends with the daemon. `imperium` checks that job when it must know who is calling: a process in the job is an agent's. A process outside it counts as yours only when every running daemon has its job and its parents lead back to Windows Explorer or the top of the process tree, with no agent, daemon or Windows service among them. Otherwise `imperium` cannot tell. While a daemon runs, a command that is yours alone (installing, updating, choosing or removing a model runtime or local search, approving an ncm build) is then refused: run it from a normal terminal window, or use the app. With no daemon running those commands go on and the caller is recorded as unknown, so an offline machine is never locked. `imperium config set` of a setting that is yours alone is judged the same way, before it connects to or starts a daemon; with none running, a caller it cannot tell apart writes the file itself. If the daemon cannot make its job, it does not run agents' commands. This check is a guard, not a boundary: a command that sets out to can still start a program outside the job, by asking Windows Explorer to start it or by naming one of your own programs as its parent, and `imperium` can then take that program for yours.
+**Telling an agent's command from yours.** `imperium` and the daemon judge a caller by one rule, from the processes above it. **A caller is refused only on evidence that an agent is behind it:**
 
-The daemon judges its local callers by the same rule. A parent that has exited, or whose process id a newer process took, leaves the caller unknown, and an unknown caller is never taken for you where only you may act: in the desktop app too, if the program that started it has exited (restart the app from the Start menu). The one gap that is expected is the one above Windows Explorer.
+- it, or a process above it that still runs, carries the daemon's spawn mark;
+- a daemon is above it;
+- it is in an agent's unit: the agent job of any daemon whose job can be read (Windows), or a daemon's cgroups (Linux);
+- the Windows Management Instrumentation host is above it, or the Task Scheduler started it or a process above it;
+- for rights the daemon gives, it came through SSH (except the headless run described below).
 
-**Who ran what.** Each of those commands adds a line to `commands-by-caller.jsonl` in the data folder: the time, the caller (`user`, `agent` or `unknown`), the command in words and whether it went on. No value of an argument is written. A command whose line cannot be written does not run and says why. The approval record of `ncm use` (`user.json`) keeps the same `caller`; a record from before it reads as unknown.
+What cannot be answered (a job that cannot be read, another account's process, a parent that is gone or has no start time, hidden process lists, a failed query) is no evidence: the call goes on and is recorded as `unknown`, never as yours. The installed desktop app, which the daemon recognises by its process, passes even when a service started it, unless it is itself in an agent's unit, carries the mark or has a daemon above it. A daemon that an agent started gives nobody rights that are yours alone. On Windows every command, hook and MCP server the daemon runs for an agent starts in a Job Object the daemon owns; its children join it, cannot leave it, and it ends with the daemon.
+
+On Windows a command of the command line that came through SSH is also refused while a background service runs, and is recorded as `unknown`; with none running it goes on.
+
+**What this guard does not catch.** It stops mistakes and the plain case, not a command that sets out to evade it, so passing is not proof that it was you. A process that has left its parents and dropped the mark is not caught where no agent's unit holds it: on macOS, on Linux without cgroups, and on Windows when the daemon that ran it has a job that cannot be read. On Linux, a command handed to the service manager (`systemd-run`) is not evidence either.
+
+**Who ran what.** Commands of the command line are recorded, not every call to the background service. Each of those commands adds a line to `commands-by-caller.jsonl` in the data folder: the time, the caller (`user`, `agent` or `unknown`), the command in words and whether it went on. No value of an argument is written. A command whose line cannot be written does not run and says why. The approval record of `ncm use` (`user.json`) keeps the same `caller`; a record from before it reads as unknown.
 
 ### Headless runs over SSH
 

@@ -585,12 +585,13 @@ You review code. Report only problems you can point to ...
   `haiku`, `sonnet` or `opus` (or a `claude-` id with one of them in its name, such as
   `claude-sonnet-4-5` or the older `claude-3-5-sonnet-20241022`; any case) stands for the economy, specialist or frontier tier. A model table row with exactly
   that id still routes by name.
-- **`model`.** A preference, never an override. `inherit` is the delegating agent's model; a model
-  id or spec goes through the same routing as `spawn_agent`'s `model`. The file's choice applies
-  only when it satisfies the location the task is confined to (the call's `location`, else a
-  user routing rule's); otherwise, and when the model is not available, the task is routed
-  normally (tier, tags and rules) and a notice says why. `model` on the call overrides the file;
-  with neither, ordinary routing applies.
+- **`model`.** A named model is never replaced. `inherit` is the delegating agent's model; a model
+  id or spec is taken as `spawn_agent`'s `model` is. When it is not available, or does not meet
+  what the task requires (the call's or a rule's tier, location and capabilities), no subagent
+  starts: the delegating agent is told the model, the reason and which models are available.
+  `inherit` that does not meet them is routed normally with a notice, except that a local
+  session model is never swapped for a hosted one (the call fails in the same way). `model` on
+  the call overrides the file; with neither, ordinary routing applies.
 - **Clients.** `mcp.list` results carry `agents` (name, description, origin, path, tools, model)
   for the user's and enabled plugins' agents (protocol 0.42); a project's are loaded per session, for
   trusted projects only. `imperium agents list` prints them. The desktop's Connectors window has an
@@ -1523,13 +1524,14 @@ asking**, using what the operating system says about the caller.
   hook, in the OS sandbox and the container runner too, and which a child keeps when it detaches
   from its parent (an orphan has no daemon in its chain but keeps its environment). The mark is
   checked on the peer and on every ancestor walked.
-- **It fails closed.** The peer must still be in the process table, not a zombie or dead, and
+- **What is refused.** The peer must still be in the process table, not a zombie or dead, and
   must have started no later than the moment its connection was accepted (so a reused process
-  id is not mistaken for it); its environment must be readable and non-empty. An elevated
-  terminal's environment is not readable by the daemon, so a grant from it is refused: run the
-  command from a terminal of your own privilege. A missing parent ends the walk (on Windows a
-  parent that has exited is no longer linked, so a chain can end early; the mark in the peer's
-  own environment covers that). Any `sshd` among the peer and its ancestors is refused too.
+  id is not mistaken for it). Beyond that it is refused only on evidence that an agent is behind
+  it, by the rule the command line uses too
+  ([05](05-tools-and-isolation.md), "Telling an agent's command from yours"): what cannot be read
+  about it or its ancestors is no evidence. Any `sshd` among the peer and its ancestors is refused.
+  The installed desktop app passes a start by a system service, and a daemon that an agent started
+  makes no grant. This is a guard, not a boundary.
 - A connection over loopback TCP has no process to ask about and never makes a grant (the CLI
   tries the local socket first). A paired phone and a mod frame cannot call `mods.*` at all. A
   peer reported as PID 0 (a process outside the daemon's PID namespace, such as the host's
