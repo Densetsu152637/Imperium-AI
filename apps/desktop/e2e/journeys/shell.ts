@@ -4,6 +4,7 @@ import type { Locator, Page } from "@playwright/test";
 
 import { fakeSession } from "../fake-daemon.ts";
 import { expect, SETTINGS, type NativeCommands } from "../fixtures.ts";
+import { reloadPage } from "../reload-errors.ts";
 import { COLUMN_MIN } from "../../src/layout/fold.ts";
 import { TOUR_STEPS } from "../../src/tour/tourSteps.ts";
 import { messageBox, openApp, panel, type Journey } from "./journey.ts";
@@ -149,7 +150,7 @@ export const J13: Journey = {
     await expect(panel(page, "Projects")).toBeVisible();
 
     // Reload: the window opens as it was left.
-    await page.reload();
+    await reloadPage(page);
     await expect(panel(page, "Session").getByRole("heading", { name: "Fix the parser" })).toBeVisible();
     await expect(panel(page, "Agents").getByRole("button", { name: "Expand Agents" })).toHaveAttribute("aria-expanded", "false");
     await expect(panel(page, "Models")).toBeVisible();
