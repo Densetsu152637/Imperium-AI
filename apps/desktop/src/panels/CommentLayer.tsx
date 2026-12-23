@@ -91,6 +91,8 @@ export function CommentLayer({ sessionId, container }: { sessionId: string; cont
       if (!writingNow.current) setOffer(commentableSelection(container.current));
     };
     document.addEventListener("selectionchange", update);
+    // A selection made before this effect ran has already had its event (#853): read what is selected now.
+    update();
     return () => document.removeEventListener("selectionchange", update);
   }, [container]);
 
