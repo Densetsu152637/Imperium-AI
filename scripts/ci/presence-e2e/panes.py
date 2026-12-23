@@ -273,7 +273,8 @@ def make_layout(environment: str, session: str) -> None:
             {"id": "main", "panels": ["terminal", "files"]},
             {"id": "right", "panels": ["preview", "mod:pane-probe:probe"]},
         ],
-        "hidden": [],
+        # Every other panel would share the right column and leave Preview only its header.
+        "hidden": "agents review models telemetry resources usage worktrees browser".split(),
         "introduced": ["files", "terminal"],
         "environment": environment,
         "session": session,
