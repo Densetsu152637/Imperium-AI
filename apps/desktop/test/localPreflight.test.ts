@@ -21,6 +21,6 @@ test("a model llama.cpp is too old for is never offered as the default", () => {
   assert.equal(defaultOffer(listing, false), null);
 });
 
-test("the page shows why the default model was cleared", () => {
+test("the page shows why the default model is skipped", () => {
   assert.match(overview, /listing\.default_notice && <Notice tone="warn">\{listing\.default_notice\}/);
 });

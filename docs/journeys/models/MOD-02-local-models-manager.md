@@ -21,7 +21,7 @@ Steps
 | 11 | Tune (llama.cpp models) | "Tune" on a row that says "Not tuned" | The row shows the configuration being measured and a Cancel button. When it ends the row shows the date and how much faster it is, with "Re-tune" |
 | 12 | Remove | "Remove <name>" (tooltip "Delete the downloaded files") | Confirm group "Confirm removing <name>": question text, "Delete files", "Cancel" |
 
-A model the installed llama.cpp is too old for shows "cannot run here", with the build it needs and the update command below its row; "Make default" and "Test" are unavailable. After an update the row is usable again. When such a model was the default, a warning above the model folders says that it no longer is, and why. A model with experts in RAM shows "experts of N layers in RAM" in its fit.
+A model the installed llama.cpp is too old for shows "cannot run here", with the build it needs and the update command below its row; "Make default" and "Test" are unavailable. If it is already the default it stays marked "default": the setting is kept, a notice says why, the new-session panel does not preselect it ("No model"), and it is used again once llama.cpp can run it. After an update the row is usable again. When such a model was the default, a warning above the model folders says that it no longer is, and why. A model with experts in RAM shows "experts of N layers in RAM" in its fit.
 
 Success criteria
 

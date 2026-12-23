@@ -1,8 +1,10 @@
 //! What the `llama-server` in use is too old for: its build is read once per version of its
 //! file, the models it cannot run get a problem that names the update
-//! ([`imperium_local::preflight`]), and one of them that is the default model is taken out of
-//! `models.default` with a notice.
+//! ([`imperium_local::preflight`]). One of them that is the default model stays in
+//! `models.default`, the user's setting: it is skipped, as an unset default is, until the server
+//! can run it, and the listing and the session that skipped it say why.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -28,21 +30,13 @@ struct Probed {
     build: Option<u64>,
 }
 
-/// What was said of a default model the runtime cannot run.
-#[derive(Debug, Clone)]
-struct Notice {
-    spec: String,
-    /// Whether it could not be taken out of `models.default`.
-    still_set: bool,
-    text: String,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct Support {
     /// Held while a server is asked for its build, so it is asked once.
     probing: tokio::sync::Mutex<()>,
     known: Mutex<Option<Probed>>,
-    notice: Mutex<Option<Notice>>,
+    /// The default models already reported as skipped since this daemon started.
+    told: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -86,33 +80,54 @@ impl Support {
         supervisor.mark_support(known.as_ref().and_then(|known| known.build));
     }
 
-    /// The notice to show beside `settings`' default model, while it is true of it: a model that
-    /// was cleared is not the default now, and one that could not be cleared still is.
-    pub(super) fn default_notice(&self, settings: &Settings) -> Option<String> {
-        let notice = lock(&self.notice).clone()?;
-        let applies = match settings.models.default.as_deref() {
-            None => !notice.still_set,
-            Some(default) => notice.still_set && settings.models.spec_of(default) == notice.spec,
+    /// The default model of `settings`, as `<endpoint>:<model>`, and why the server in use cannot
+    /// run it; `None` when it can, or there is none.
+    pub(crate) fn unsupported_default(
+        &self,
+        settings: &Settings,
+        supervisor: &Supervisor,
+    ) -> Option<(String, String)> {
+        let spec = settings.models.spec_of(settings.models.default.as_deref()?);
+        let (LLAMACPP_ENDPOINT, id) = spec.split_once(':')? else {
+            return None;
         };
-        applies.then_some(notice.text)
+        let (_, problem) = supervisor
+            .unsupported()
+            .into_iter()
+            .find(|(unsupported, _)| unsupported == id)?;
+        Some((spec.to_string(), problem))
     }
 
-    /// Drops the notice once its model is none of the `unsupported` ones, so the model can be
-    /// the default again, and be cleared again.
-    fn forget_outdated_notice(&self, unsupported: &[(String, String)]) {
-        let mut notice = lock(&self.notice);
-        let outdated = notice.as_ref().is_some_and(|notice| {
-            !unsupported
-                .iter()
-                .any(|(id, _)| notice.spec == format!("{LLAMACPP_ENDPOINT}:{id}"))
-        });
-        if outdated {
-            *notice = None;
-        }
+    /// The notice to show beside `settings`' default model while it cannot run.
+    pub(super) fn default_notice(
+        &self,
+        settings: &Settings,
+        supervisor: &Supervisor,
+    ) -> Option<String> {
+        let (spec, problem) = self.unsupported_default(settings, supervisor)?;
+        Some(format!(
+            "{spec} is your default model, but it cannot run: it {problem}. Your setting is kept, \
+             and new sessions wait for you to pick a model until it can run."
+        ))
+    }
+
+    /// Whether `spec` has not been reported since this daemon started; it then counts as told.
+    pub(crate) fn tell(&self, spec: &str) -> bool {
+        lock(&self.told).insert(spec.to_string())
     }
 }
 
 impl LocalRuntime {
+    /// [`Support::unsupported_default`] against the server in use.
+    pub(crate) fn unsupported_default(&self, settings: &Settings) -> Option<(String, String)> {
+        self.support.unsupported_default(settings, &self.supervisor)
+    }
+
+    /// [`Support::tell`].
+    pub(crate) fn tell(&self, spec: &str) -> bool {
+        self.support.tell(spec)
+    }
+
     /// Reads the build of the server in use in the background ([`Support::refresh`]).
     pub(super) fn read_support(&self) -> tokio::task::JoinHandle<()> {
         let support = Arc::clone(&self.support);
@@ -124,7 +139,7 @@ impl LocalRuntime {
 
 impl DaemonState {
     /// Brings the marks of the models llama.cpp cannot run up to date with the server in use,
-    /// and takes a default model that got one out of `models.default`. Nothing is run while
+    /// and reports a default model that got one. Nothing is run while
     /// local models are off.
     pub(crate) async fn check_runtime_support(&self) {
         if !self.settings().models.local.enabled {
@@ -135,68 +150,21 @@ impl DaemonState {
         };
         // Past the wait the reading goes on by itself.
         let _ = tokio::time::timeout(SUPPORT_WAIT, local.read_support()).await;
-        self.clear_unsupported_default();
+        self.report_unsupported_default();
     }
 
-    /// Takes the default model out of the user's settings when llama.cpp cannot run it, and
-    /// keeps a notice of it for the listing. A default that another layer sets (the
-    /// environment, a machine-wide file) stays, and the notice says so.
-    pub(crate) fn clear_unsupported_default(&self) {
+    /// Logs, once per model, that the default model cannot run. The user's setting stays as it
+    /// is ([`DaemonState::resolve_model`] skips it).
+    pub(crate) fn report_unsupported_default(&self) {
         let Some(local) = self.local_runtime() else {
             return;
         };
-        let unsupported = local.supervisor.unsupported();
-        local.support.forget_outdated_notice(&unsupported);
         let settings = self.settings();
-        let Some(default) = settings.models.default.as_deref() else {
-            return;
-        };
-        let spec = settings.models.spec_of(default);
-        let Some((LLAMACPP_ENDPOINT, id)) = spec.split_once(':') else {
-            return;
-        };
-        let Some((_, problem)) = unsupported
-            .iter()
-            .find(|(unsupported, _)| unsupported == id)
-        else {
-            return;
-        };
-        if local.support.default_notice(&settings).is_some() {
-            // Tried already, and it is still set.
-            return;
+        if let Some((spec, problem)) = local.unsupported_default(&settings)
+            && local.tell(&format!("log {spec}"))
+        {
+            tracing::warn!(%spec, "the default model is skipped: it {problem}");
         }
-        let written = imperium_config::set_user_setting(
-            self.paths(),
-            "models.default",
-            &Value::Null,
-            std::env::vars(),
-        )
-        .map_err(|error| error.to_string())
-        .and_then(|_| {
-            crate::onboarding::apply_saved(self, |next, fresh| {
-                next.models.default.clone_from(&fresh.models.default);
-            })
-            .map_err(|error| error.message)
-        });
-        let kept = match written {
-            Ok(()) if self.settings().models.default != settings.models.default => None,
-            Ok(()) => Some("it is set outside your own settings".to_string()),
-            Err(why) => Some(why),
-        };
-        let still_set = kept.is_some();
-        let text = match kept {
-            None => format!("{spec} is no longer the default model: it {problem}."),
-            Some(why) => format!(
-                "The default model {spec} {problem}. It could not be cleared ({why}): choose \
-                 another default."
-            ),
-        };
-        tracing::warn!(%spec, "{text}");
-        *lock(&local.support.notice) = Some(Notice {
-            spec: spec.to_string(),
-            still_set,
-            text,
-        });
     }
 }
 

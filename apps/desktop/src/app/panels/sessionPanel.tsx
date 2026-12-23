@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 import { sessionTitle, type SessionState } from "@imperium/client";
 
 import type { PanelSpec } from "../../layout/Columns";
-import { localEnabled } from "../../models/localModels";
+import { localEnabled, sessionDefault } from "../../models/localModels";
 import { AgentView } from "../../panels/AgentView";
 import { ComparePanel } from "../../panels/ComparePanel";
 import { NewSessionPanel } from "../../panels/NewSessionPanel";
@@ -137,7 +137,7 @@ const newSessionBody = ({ state, actions, workspace }: PanelCtx): ReactNode => {
       models={modelTable?.models ?? []}
       localModels={localModels?.models ?? []}
       localOn={localEnabled(localModels)}
-      defaultModel={localModels ? (localModels.default_model ?? null) : undefined}
+      defaultModel={sessionDefault(localModels)}
       modelsLoaded={modelTable !== null && localModels !== null}
       client={client}
       onCreate={actions.createSession}

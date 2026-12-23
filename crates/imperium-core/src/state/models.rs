@@ -5,6 +5,14 @@ impl DaemonState {
     /// `<endpoint>:<model>` spec, or `None` for `models.default`.
     pub fn resolve_model(&self, requested: Option<&str>) -> Result<ResolvedModel, ModelError> {
         let settings = self.settings();
+        // A default the installed server cannot run counts as no default: nothing else is picked
+        // in its place, and the error says why.
+        if requested.is_none()
+            && let Some(local) = self.local_runtime()
+            && let Some((spec, problem)) = local.unsupported_default(&settings)
+        {
+            return Err(ModelError::UnsupportedDefault(spec, problem));
+        }
         let spec = requested.map(|requested| settings.models.spec_of(requested));
         resolve_model(&settings, spec, |name| self.endpoint_secret(name))
     }

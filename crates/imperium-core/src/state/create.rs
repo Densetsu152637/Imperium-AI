@@ -842,6 +842,18 @@ impl DaemonState {
             }
             Ok(model) => Some(model),
             Err(ModelError::NoDefault) if options.may_wait_for_model => None,
+            // The same wait, and the user is told why once for each model.
+            Err(error @ ModelError::UnsupportedDefault(..)) if options.may_wait_for_model => {
+                if let ModelError::UnsupportedDefault(spec, problem) = &error
+                    && self.local_runtime().is_some_and(|local| local.tell(spec))
+                {
+                    notices.push(format!(
+                        "Your default model {spec} cannot run: it {problem}. Your setting is kept. \
+                         This session has no model until you pick one."
+                    ));
+                }
+                None
+            }
             // No model named and the default is off: the session waits for a model as it does
             // with no default.
             Err(ModelError::Disabled(_)) if model.is_none() && options.may_wait_for_model => None,
@@ -1689,7 +1701,8 @@ impl DaemonState {
             };
             match resolved {
                 Ok(_) => {}
-                Err(ModelError::NoDefault) if options.may_wait_for_model => {}
+                Err(ModelError::NoDefault | ModelError::UnsupportedDefault(..))
+                    if options.may_wait_for_model => {}
                 Err(ModelError::Disabled(_)) if model.is_none() && options.may_wait_for_model => {}
                 Err(error) => return Err(error.into()),
             }

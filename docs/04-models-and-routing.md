@@ -331,8 +331,12 @@ desktop shows a card ([07](07-desktop-ui.md)); `imperium chat` prints the sugges
 
 Before a GGUF model loads, Imperium compares its pre-tokenizer (`tokenizer.ggml.pre`) and
 architecture with the installed llama.cpp build. A model that needs a newer build is listed with
-that build and `imperium runtime update`, is off, and cannot be the default; if it was the default,
-`models.default` is cleared and the model list says why. The tables are in
+that build and `imperium runtime update`, is off, and cannot be made the default. If it already is,
+`models.default` stays as you set it and is skipped as an unset default is: a session that names no
+model waits for one (or is refused, if it cannot wait) with the reason, and no other model, local or
+cloud, takes its place. The model list marks it as the default and says why; a session is told once
+per daemon start and model. It is used again as soon as llama.cpp can run it. A model you name for a
+session is not replaced. The tables are in
 `crates/imperium-local/src/preflight.rs`: add a row when llama.cpp learns a type after the pinned
 release. A type that is not listed is tried, and a refusal by the server gives the model the same
 problem until the runtime changes. `imperium runtime status` lists the models the build is too old
