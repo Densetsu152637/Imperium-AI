@@ -471,6 +471,7 @@ fn ask(host: &Arc<RatioHost>, builtin: &str, args: Vec<(&str, Value)>) -> Result
         },
         cancel: CancelToken::new(),
         deadline: None,
+        compactor: Default::default(),
     };
     let op = Operation {
         family: OpFamily::of(builtin),
