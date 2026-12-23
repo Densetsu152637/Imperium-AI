@@ -15,6 +15,10 @@ import { viewTransition } from "@imperium/ui";
 
 import { IconButton } from "../components/IconButton";
 import { MODAL_SELECTOR } from "../tour/tourSteps";
+import { sheetOpener, sheetReturn } from "./sheetFocus.ts";
+
+/** Connected and drawn: an element in a hidden column cannot take focus. */
+const onScreen = (element: HTMLElement): boolean => element.isConnected && element.getClientRects().length > 0;
 
 const FOCUSABLE = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [tabindex]:not([tabindex="-1"])';
 
@@ -66,7 +70,8 @@ export function useSheet(open: boolean, onClose: () => void, returnFocus?: RefOb
     const active = document.activeElement;
     // Taken now: by the time the sheet closes the trigger's ref may already be cleared.
     const asked = active instanceof HTMLElement && active !== document.body && !root?.contains(active) ? active : null;
-    opener.current = returnRef.current?.current ?? asked ?? opener.current;
+    // A control in the sheet this one replaced is hidden with it: the first opener stays (sheetFocus.ts).
+    opener.current = sheetOpener(returnRef.current?.current, asked, onScreen, opener.current);
     if (root && !root.contains(active)) {
       const reachable = focusable(root);
       // The first control after the close button is the content's own.
@@ -88,7 +93,7 @@ export function useSheet(open: boolean, onClose: () => void, returnFocus?: RefOb
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
-      const target = opener.current?.isConnected ? opener.current : document.querySelector<HTMLElement>(".app");
+      const target = sheetReturn(opener.current, onScreen, document.querySelector<HTMLElement>(".app"));
       opener.current = null;
       target?.focus();
     };

@@ -19,9 +19,9 @@ export type WiringInputs = Omit<CommandCtx, "openPanel" | "goToApprovals">;
 
 /**
  * `openAt` and `openDiff` (files/openAt.ts) show the Files or the Review panel, which then takes the
- * request; one made with no session open is dropped, not kept for the next one. In a window too
- * narrow for the panel's column the panel opens as a sheet (a sheet for a column that is shown is
- * dropped by App).
+ * request; one made with no session open is dropped, not kept for the next one. The panel's stack
+ * makes room for it (layout/led.ts), and in a window too narrow for the panel's column the panel
+ * opens as a sheet (a sheet for a column that is shown is dropped by App).
  */
 function useFileRequests(isDetached: boolean, hasSession: boolean, showPanel: (id: string) => void): void {
   const openRequested = useRef(showPanel);
@@ -92,6 +92,7 @@ export function useWorkspaceWiring(inputs: WiringInputs): void {
   const showPanel = openPanel(layout, panels);
   useFileRequests(isDetached, Boolean(state.store.selected), (id) => {
     showPanel(id);
+    state.fold.setLed(id);
     if (!layout.detached[id]) state.fold.setSheet({ kind: "panel", id });
   });
   // The command palette's commands, run with the handlers the panels use.

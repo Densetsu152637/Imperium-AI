@@ -121,8 +121,9 @@ async function showDiff(page: Page, daemon: FakeDaemon): Promise<void> {
   const files = panel(page, "Files");
   await expect(panel(page, "Review")).toHaveCount(0);
 
-  // The second changed file, so its row is not merely the first one.
-  await session.getByRole("button", { name: "notes/scratch.md:1", exact: true }).click();
+  // The second changed file, so its row is not merely the first one. By keyboard, so the link has
+  // focus in every browser and is what a sheet gives focus back to.
+  await session.getByRole("button", { name: "notes/scratch.md:1", exact: true }).press("Enter");
   await expect(files.getByText("Changed in this session")).toBeVisible();
   await files.getByRole("button", { name: "Show diff" }).click();
   const row = panel(page, "Review").getByRole("listitem").filter({ hasText: "notes/scratch.md" });
@@ -136,11 +137,36 @@ test("Show diff opens the Review panel at the file's first changed line", async 
   await showDiff(page, daemon);
   const session = panel(page, "Session");
   const files = panel(page, "Files");
+  const review = panel(page, "Review");
+  const height = async (): Promise<number> => (await review.boundingBox())?.height ?? 0;
+
+  // Twelve panels share the column: the one the link led to keeps a usable height, the others the rest.
+  const led = await height();
+  expect(led).toBeGreaterThanOrEqual(190);
+  expect((await files.boundingBox())?.height ?? 0).toBeLessThan(led);
+
+  // A divider of the panel, dragged by 10 px to enlarge it, moves it by 10 px: nothing snaps when the floor ends.
+  const grip = await review.evaluate((element) => {
+    const cell = element.parentElement;
+    const below = cell?.querySelector(":scope > .divider");
+    const divider = below ?? cell?.previousElementSibling?.querySelector(":scope > .divider");
+    const box = divider?.getBoundingClientRect();
+    return box ? { x: box.x + box.width / 2, y: box.y + box.height / 2, by: below ? 10 : -10 } : null;
+  });
+  expect(grip).not.toBeNull();
+  await page.mouse.move(grip!.x, grip!.y);
+  await page.mouse.down();
+  await page.mouse.move(grip!.x, grip!.y + grip!.by, { steps: 5 });
+  await page.mouse.up();
+  expect(Math.abs((await height()) - led - 10)).toBeLessThanOrEqual(2);
+  // The sizes are the user's now: a link to another panel leaves them alone.
+  const set = await height();
 
   // A file the session left alone offers no diff.
   await session.getByRole("button", { name: "src/lib.rs:12", exact: true }).click();
   await expect(targetLine(page)).toHaveText("// lib line 12");
   await expect(files.getByRole("button", { name: "Show diff" })).toHaveCount(0);
+  expect(Math.abs((await height()) - set)).toBeLessThanOrEqual(1);
 });
 
 test.describe("at the smallest supported window", () => {
@@ -157,6 +183,10 @@ test.describe("at the smallest supported window", () => {
     test("Show diff shows the changed line in a sheet", async ({ page, daemon }) => {
       await showDiff(page, daemon);
       await expect(page.getByRole("dialog", { name: "Review" })).toBeVisible();
+      // Esc closes the sheet, and focus goes back to the link that opened the first one, not to the page.
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog", { name: "Review" })).toHaveCount(0);
+      await expect(panel(page, "Session").getByRole("button", { name: "notes/scratch.md:1", exact: true })).toBeFocused();
     });
   });
 });

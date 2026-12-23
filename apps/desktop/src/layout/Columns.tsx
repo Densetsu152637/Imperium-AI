@@ -23,13 +23,13 @@
 // the first and the last are marked, because the gutter at the window's edge is theirs alone.
 
 import { ChevronDown, ChevronsDownUp, ChevronsUpDown, ExternalLink, GripVertical, MoveRight, X } from "lucide-react";
-import { useEffect, useState, useRef, type MouseEvent, type ReactNode, type PointerEvent as ReactPointerEvent } from "react";
+import { useState, useRef, type MouseEvent, type ReactNode, type PointerEvent as ReactPointerEvent } from "react";
 
 import { IconButton } from "../components/IconButton";
 import { Menu, type MenuItem } from "../components/Menu";
-import { onOpenRequest } from "../files/openAt.ts";
 import type { DropTarget } from "./arrangement";
 import { classifyColumns, dragShares } from "./fold";
+import { drawnFloor, drawnShares, ledCell } from "./led.ts";
 import { SheetBar } from "./Sheet";
 import { scrollStopProps, useScrollStop } from "./scrollStop";
 import { panelMenuEntries } from "./panelMenu";
@@ -96,10 +96,7 @@ function Split({
   collapsed?: boolean[];
   /** Children the window has no room for: they draw nothing and give their share to the others, but keep it in the saved sizes. */
   away?: boolean[];
-  /**
-   * The child a link led to (stacks only). It keeps a usable height (styles/shell/columns.css) for as
-   * long as the user has not moved a divider of this stack; sizes the user has set are left as they are.
-   */
+  /** The child a link led to (stacks only): it keeps a usable height while the stack has no sizes the user set (led.ts). */
   led?: number;
   /** What each child is (a column's kind, fold.ts), for its minimum width in styles/shell.css. */
   kinds?: (string | undefined)[];
@@ -118,7 +115,7 @@ function Split({
   const container = useRef<HTMLDivElement>(null);
   const gone = (index: number) => away?.[index] ?? false;
   const folded = (index: number) => (collapsed?.[index] ?? false) || gone(index);
-  const roomFor = led !== undefined && !getLayout().sizes[storageKey] ? led : -1;
+  const roomFor = ledCell(led, Boolean(getLayout().sizes[storageKey]), folded);
   // The columns the window shows, for the gutter: the first and the last of them meet its edge.
   const shown = axis === "row" ? children.map((_, index) => index).filter((index) => !gone(index)) : [];
   const edge = (index: number): string | undefined =>
@@ -140,9 +137,14 @@ function Split({
     const [a, b] = pair;
     // Only the open cells share the room, so a delta is measured against their share of it.
     const open = sizes.reduce((sum, size, index) => (folded(index) ? sum : sum + size), 0);
-    const total = (axis === "row" ? box.width : box.height) / (open || 1);
+    // While a led cell keeps its floor the cells are not drawn at their shares: the drag starts from
+    // the heights as drawn, so the floor ends (the first move saves sizes) with the divider under the pointer.
+    const heights = roomFor >= 0 ? [...(container.current?.children ?? [])].map((cell) => cell.getBoundingClientRect().height) : null;
+    const room = heights ? heights.reduce((sum, height, index) => (folded(index) ? sum : sum + height), 0) : axis === "row" ? box.width : box.height;
+    const total = room / (open || 1);
     const origin = axis === "row" ? event.clientX : event.clientY;
-    const startSizes = sizes;
+    const startSizes = heights ? drawnShares(sizes, heights, folded) : sizes;
+    const floor = heights ? drawnFloor(startSizes[a], startSizes[b]) : undefined;
     // A column cannot go below its minimum width: its floor as a share, so a drag past it moves nothing.
     const minShare = (index: number) => {
       const cell = container.current?.children[index];
@@ -153,7 +155,7 @@ function Split({
     container.current?.classList.add("dragging");
     const move = (moveEvent: PointerEvent) => {
       const delta = ((axis === "row" ? moveEvent.clientX : moveEvent.clientY) - origin) / total;
-      const [first, second] = dragShares([startSizes[a], startSizes[b]], delta, [minShare(a), minShare(b)]);
+      const [first, second] = dragShares([startSizes[a], startSizes[b]], delta, [minShare(a), minShare(b)], floor);
       const next = [...startSizes];
       next[a] = first;
       next[b] = second;
@@ -378,6 +380,7 @@ function dropTargetAt(x: number, y: number, dragged: { id: string; module: boole
 export function Columns({
   columns,
   initial,
+  led = null,
   editing = false,
   windows = [],
   away = [],
@@ -388,6 +391,8 @@ export function Columns({
 }: {
   columns: ColumnSpec[];
   initial?: number[];
+  /** The panel a link last led to (*Open file*, *Show diff*); its stack makes room for it (led.ts). */
+  led?: string | null;
   /** The panel editor: panels are dragged by their headers between and into columns. */
   editing?: boolean;
   /** Panels in windows of their own, shown in the editor as chips to drag back into a column (or press to dock). */
@@ -405,9 +410,6 @@ export function Columns({
 }) {
   const [collapsed, setCollapsed] = useState<string[]>(() => getLayout().collapsed ?? []);
   const [drag, setDrag] = useState<Drag | null>(null);
-  // The panel a link last led to (*Open file*, *Show diff*: files/openAt.ts); its stack makes room for it.
-  const [led, setLed] = useState<string | null>(null);
-  useEffect(() => onOpenRequest(setLed), []);
   // A sheet draws a folded column's panels in a second Columns; what either changed is read back
   // from the layout when the other next shows those columns, and every write starts from the layout.
   const awayKey = away.join(",");
