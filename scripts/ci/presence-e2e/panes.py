@@ -1,11 +1,13 @@
 """The terminal and Files panes, end to end, run by run.sh after drive.py on the same display.
 
-The release daemon and the release desktop app, on a scratch home of their own: a terminal opened
-through the app's real relay takes keystrokes and shows what the shell answers, a file opens in the
-Files panel at a line, a file a reply names is a link that opens there, and a real mod frame and a real Preview page each try to open a terminal,
-through Tauri's bridge and by a direct request to its IPC address, and get none. The browser checks
-(apps/desktop/e2e) replace the app's native side, so this is where the whole chain runs. Uses
-drive.py's daemon, driver and helpers. Standard library only.
+The release daemon and the release desktop app, on a scratch home of their own. Under WebDriver: the
+Terminal panel says that terminals are off (WebKit's driver sets WEBKIT_INSPECTOR_SERVER, which the
+app refuses), a file opens in the Files panel at a line, and a file a reply names is a link that
+opens there. Then normal_start.py starts the app without a driver: a terminal opened through the
+app's real relay takes keystrokes and shows what the shell answers, and a real mod frame and a real
+Preview page each try to open one, through Tauri's bridge and by a direct request to its IPC
+address, and get none. The browser checks (apps/desktop/e2e) replace the app's native side, so this
+is where the whole chain runs. Uses drive.py's daemon, driver and helpers.
 """
 
 from __future__ import annotations
@@ -19,9 +21,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+from unittest.mock import patch
 
 import drive
+import normal_start
 from drive import Driver, Failed, check, log, scenario, webdriver, write
 
 SCRATCH = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
@@ -34,7 +38,7 @@ ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 ENTER = "\ue007"
 
 # What a frame tries. `accepted` is the only bad answer: no bridge, a refusal and no answer at all
-# are each a terminal that was not opened, which the scenario then also checks in the relay's list.
+# are each a terminal that was not opened, which normal_start.py also checks in the daemon's shells.
 ATTEMPTS = """
 const args = { url: URL_JSON, sessionId: SESSION_JSON, cols: 80, rows: 24, onEvent: "__CHANNEL__:1" };
 const settled = (work) => Promise.race([
@@ -65,9 +69,9 @@ def attempts(url: str, session: str) -> str:
 # ---- The app's window ----
 
 
-def invoke(driver: Driver, command: str, args: Dict[str, Any]) -> Any:
-    """Calls one of the app's native commands from its main window; the answer."""
-    answer = webdriver(
+def ask(driver: Driver, command: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Calls one of the app's native commands from its main window: its `ok` or its `error`."""
+    return webdriver(
         "POST",
         f"/session/{driver.session}/execute/async",
         {
@@ -78,6 +82,11 @@ def invoke(driver: Driver, command: str, args: Dict[str, Any]) -> Any:
         },
         timeout=120,
     )
+
+
+def invoke(driver: Driver, command: str, args: Dict[str, Any]) -> Any:
+    """Calls one of the app's native commands, which must succeed; the answer."""
+    answer = ask(driver, command, args)
     check("ok" in answer, f"{command} failed: {answer}")
     return answer["ok"]
 
@@ -192,6 +201,9 @@ class Model(BaseHTTPRequestHandler):
         """Requests are not logged to the job's output."""
 
 
+MODEL = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+
+
 def wait_for_reply(session: str) -> None:
     """Waits until the session's journal holds the reply."""
     journal = drive.HOME / "data/sessions" / f"{session}.jsonl"
@@ -269,24 +281,34 @@ def make_layout(environment: str, session: str) -> None:
     write(desktop / "layout.json", json.dumps(layout))
 
 
-def main() -> None:
-    """Sets up a session, then runs the `panes` scenario."""
+class LostConnection(Exception):
+    """The WebDriver connection of a setup was lost while the app still ran."""
+
+
+def set_up() -> Tuple[subprocess.Popen, str, str, str]:
+    """On a fresh home, a first run of the app makes the project and the session, as its user: the
+    daemon, its address, the environment and the session."""
     for folder in (drive.HOME, PROJECT):
         shutil.rmtree(folder, ignore_errors=True)
-    drive.LOGS.mkdir(parents=True, exist_ok=True)
     make_project()
-    model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
-    threading.Thread(target=model.serve_forever, daemon=True).start()
+    # The driver reaps the app, so a shell between them keeps the app's exit status. The app dies
+    # with that shell, which is what the driver ends.
+    status = drive.HOME / "app-status"
+    started = drive.HOME / "app-with-status.sh"
+    write(
+        started,
+        f'#!/bin/sh\nsetpriv --pdeathsig KILL "{drive.APP}" "$@"\necho $? >"{status}"\n',
+    )
+    started.chmod(0o755)
     daemon = drive.start_daemon(
         '[models]\ndefault = "fake:m"\n'
-        f'[endpoints.fake]\nbase_url = "http://127.0.0.1:{model.server_address[1]}/v1"\n'
+        f'[endpoints.fake]\nbase_url = "http://127.0.0.1:{MODEL.server_address[1]}/v1"\n'
         "[workflow]\nenabled = false\n[memory]\nenabled = false\n"
     )
     driver = None
-    server = None
     try:
-        # A first run of the app makes the project and the session, as its user.
-        driver = Driver("setup")
+        with patch.object(drive, "APP", started):
+            driver = Driver("setup")
         environment = user_call(
             driver,
             "environments.create",
@@ -297,8 +319,55 @@ def main() -> None:
         wait_for_reply(session)
         url = invoke(driver, "daemon_endpoint", {"autostart": False})["url"]
         driver.close()
-        driver = None
+        return daemon, url, environment, session
+    except BaseException as error:
+        lost = isinstance(error, ConnectionResetError)
+        if lost:
+            time.sleep(2)
+            exited = status.read_text().strip() if status.exists() else None
+            ended = driver.process.poll() if driver else None
+            log(f"setup lost its WebDriver connection: {error!r}")
+            log(f"  imperium-desktop: {'alive' if exited is None else f'exited with {exited}'}")
+            log(f"  tauri-driver: {'alive' if ended is None else f'exited with {ended}'}")
+            log((drive.LOGS / "tauri-driver-setup.log").read_text(errors="replace")[-4000:])
+        if driver:
+            driver.close()
+        stop(daemon)
+        # Starting a driver already asks again by itself, so only a later loss gets a new setup.
+        if lost and driver and exited is None:
+            raise LostConnection() from error
+        if lost and exited is not None:
+            raise Failed(f"the app exited with {exited} during setup") from error
+        raise
 
+
+def stop(daemon: subprocess.Popen) -> None:
+    """Ends the daemon."""
+    daemon.terminate()
+    try:
+        daemon.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        daemon.kill()
+        daemon.wait()
+
+
+def main() -> None:
+    """Sets up a session, then runs the `panes` scenarios."""
+    drive.LOGS.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=MODEL.serve_forever, daemon=True).start()
+    try:
+        daemon, url, environment, session = set_up()
+    except LostConnection:
+        # Never the lost call alone: it may have been carried out. One whole setup more, on a
+        # fresh home, and it shows on the run's page.
+        log("::warning::presence e2e: setup 2 of 2, the first lost its WebDriver connection")
+        try:
+            daemon, url, environment, session = set_up()
+        except LostConnection:
+            raise Failed("both setups lost their WebDriver connection") from None
+    driver = None
+    server = None
+    try:
         script = attempts(url, session)
         make_mod(script)
         make_layout(environment, session)
@@ -309,18 +378,11 @@ def main() -> None:
 
         driver = Driver("panes")
 
-        def terminals() -> List[Dict[str, Any]]:
-            """The session's terminals, as the app's relay lists them."""
-            return invoke(driver, "terminal_list", {"url": url, "sessionId": session})["terminals"]
-
-        def terminal() -> None:
-            """Opens a terminal, types into it and reads the shell's answer on screen."""
-            driver.ui_click('[data-panel="terminal"] button', "New terminal", limit=60)
-            focus(driver, '[data-panel="terminal"] .xterm-helper-textarea')
-            # The shell works the sum out, so the typed line alone cannot pass for its answer.
-            type_keys(driver, "echo pane-$((40+2))-sentinel" + ENTER)
-            driver.ui_wait("[data-terminal-host]", "pane-42-sentinel", limit=60)
-            check(len(terminals()) == 1, f"one terminal expected: {terminals()}")
+        def terminals_off() -> None:
+            """Under WebDriver the app refuses terminals: the panel and the relay both say why."""
+            driver.ui_wait('[data-panel="terminal"]', "WEBKIT_INSPECTOR_SERVER is set", limit=60)
+            told = ask(driver, "terminal_list", {"url": url, "sessionId": session})
+            check("WEBKIT_INSPECTOR_SERVER is set" in told.get("error", ""), f"not refused: {told}")
 
         def file_at_line() -> None:
             """Finds a file by name and line in the Files panel; it opens there."""
@@ -340,11 +402,11 @@ def main() -> None:
             driver.ui_wait('[data-panel="files"] .files-target-line', "// line 5")
 
         def refused(who: str, result: Dict[str, str]) -> None:
-            """No attempt was accepted, and the relay lists no new terminal."""
+            """No attempt was accepted. No proof of the frame's own limits: every terminal is refused
+            here (normal_start.py has that check)."""
             log(f"{who} tried: {json.dumps(result)}")
             check(set(result) == {"bridge", "ipc", "http"}, f"{who} did not make every attempt: {result}")
             check("accepted" not in result.values(), f"{who} opened a terminal: {result}")
-            check(len(terminals()) == 1, f"{who} left a terminal: {terminals()}")
 
         def mod_frame() -> None:
             """The mod's sandboxed frame gets no terminal."""
@@ -366,11 +428,14 @@ def main() -> None:
             check(bool(Page.results), "the Preview page reported nothing")
             refused("the Preview page", Page.results[0])
 
-        scenario("panes: a terminal through the real relay", terminal)
+        scenario("panes: WebDriver turns terminals off", terminals_off)
         scenario("panes: a file at a line in the Files panel", file_at_line)
         scenario("panes: a file a reply names", transcript_links)
-        scenario("panes: a mod frame opens no terminal", mod_frame)
-        scenario("panes: a Preview page opens no terminal", preview_page)
+        scenario("panes: a mod frame makes its attempts (no proof: all terminals are off)", mod_frame)
+        scenario("panes: a Preview page makes its attempts (no proof: all terminals are off)", preview_page)
+        driver.close()
+        driver = None
+        normal_start.run(daemon.pid, page, Page.results)
         log("all pane scenarios passed")
     finally:
         if shutil.which("import"):
@@ -379,12 +444,8 @@ def main() -> None:
             driver.close()
         if server:
             server.shutdown()
-        model.shutdown()
-        daemon.terminate()
-        try:
-            daemon.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            daemon.kill()
+        MODEL.shutdown()
+        stop(daemon)
 
 
 if __name__ == "__main__":
