@@ -20,10 +20,10 @@
 #![allow(unsafe_code)]
 
 mod agent;
-mod explorer;
+mod system;
 
 pub use agent::{agent_job_unavailable, in_agent_job, spawn_in_agent_job};
-pub use explorer::is_explorer;
+pub use system::{is_system_program, process_created, service_process};
 
 use std::{
     collections::HashMap,
