@@ -324,6 +324,35 @@ async fn a_resumed_session_keeps_the_mode_it_recorded() {
     assert_eq!(summary(&mut user, &chat).await["mode"], "chat");
 }
 
+/// A session that pinned another hash of its harness (an older Imperium's `std` packages) is not
+/// resumed on the new one: it runs the native loop until a harness is selected again.
+#[tokio::test]
+async fn a_session_that_pinned_another_harness_hash_resumes_native() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let work = {
+        let state = daemon(home.path(), RATIO_ON);
+        let mut user = connect(&state);
+        create(&mut user, project.path(), json!({})).await.unwrap()
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    touch_journal(home.path(), &work);
+    let meta = imperium_config::Paths::under(home.path())
+        .data_dir()
+        .join("sessions")
+        .join(format!("{work}.meta.json"));
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    assert!(record["harness"]["hash"].is_string(), "{record}");
+    record["harness"]["hash"] = json!("0".repeat(64));
+    std::fs::write(&meta, record.to_string()).unwrap();
+    let restarted = daemon(home.path(), RATIO_ON);
+    assert_eq!(restarted.resume_sessions(), 1);
+    let mut user = connect(&restarted);
+    let shown = summary(&mut user, &work).await;
+    assert_eq!(shown["harness"]["name"], "native", "{shown}");
+    assert_eq!(shown["mode"], "chat", "{shown}");
+}
+
 fn touch_journal(home: &Path, id: &str) {
     let path = imperium_config::Paths::under(home)
         .data_dir()

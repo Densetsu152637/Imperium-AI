@@ -115,6 +115,7 @@ impl Collected {
                     .collect()
             }),
             finish: self.end.finish,
+            loop_signal: None,
             // Each call is labelled as the reply is: the model wrote it.
             tool_calls: self
                 .tool_calls
