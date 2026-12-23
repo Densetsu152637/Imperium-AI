@@ -896,10 +896,11 @@ impl Launcher {
                     brief = crate::initiative::with_source(&brief, request.source);
                     // The agent does not choose the model of work it starts on its own: it
                     // runs on the one the user gave this agent.
-                    model = definition
-                        .model
-                        .clone()
-                        .or_else(|| request.session_model.map(str::to_string));
+                    // An agent's model may be an alias or a bare local name.
+                    model = match definition.model.as_deref() {
+                        Some(name) => Some(model::usable(&daemon, Some(name))?.spec),
+                        None => request.session_model.map(str::to_string),
+                    };
                 }
                 started_by = Some(StartedBy {
                     environment_id: env.id.clone(),

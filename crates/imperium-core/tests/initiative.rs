@@ -2452,17 +2452,14 @@ idle_min = 0
 async fn an_initiative_turn_starts_sessions_on_the_agents_own_model_not_the_default() {
     let fixture = fixture(
         Initiative::Act,
-        "[initiative]\nmax_sessions_per_day = 2\nmax_concurrent = 5\nidle_min = 0\n",
+        "[initiative]\nmax_sessions_per_day = 2\nmax_concurrent = 5\nidle_min = 0\n\
+         [[models.catalog]]\nid = \"other-row\"\nalias = \"nick\"\nspec = \"fake:other\"\ntier = \"strong\"\nlocation = \"cloud\"\n",
     )
     .await;
     fixture
         .daemon
         .environments()
-        .set_agent_model(
-            &fixture.env.id,
-            &fixture.agent.id,
-            Some("fake:other".into()),
-        )
+        .set_agent_model(&fixture.env.id, &fixture.agent.id, Some("nick".into()))
         .unwrap();
     assert_eq!(fixture.daemon.initiative_tick().await.len(), 1);
     fixture.wait_until_idle().await;
