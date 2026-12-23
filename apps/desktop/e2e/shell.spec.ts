@@ -600,6 +600,47 @@ test.describe("the rail's rows (UIX/3)", () => {
     await expect(lines.first()).toHaveText("Fix the parser");
   });
 
+  // #848: the tooltip of the row under a resting pointer covered the next row and took its click.
+  test("a session row's tooltip never takes the click on the control it covers, and stays while the pointer is over it", async ({ page }) => {
+    await openApp(page);
+    const rows = panel(page, "Projects").locator("button.session-row-main");
+    await rows.filter({ hasText: "Fix the parser" }).hover();
+    const tip = page.getByRole("tooltip");
+    await expect(tip.locator(".tooltip-line").first()).toHaveText("Fix the parser");
+    await tip.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
+
+    // A point of another control that the tooltip covers. There must be one, or this test proves nothing.
+    const covered = await panel(page, "Projects")
+      .getByRole("button")
+      .evaluateAll((buttons) => {
+        const tipBox = document.querySelector('[role="tooltip"]')!.getBoundingClientRect();
+        for (const button of buttons) {
+          const box = button.getBoundingClientRect();
+          const left = Math.max(box.left, tipBox.left);
+          const right = Math.min(box.right, tipBox.right);
+          const top = Math.max(box.top, tipBox.top);
+          const bottom = Math.min(box.bottom, tipBox.bottom);
+          if (button.matches(".session-row-main") || right - left < 4 || bottom - top < 4) continue;
+          button.addEventListener("click", () => button.setAttribute("data-covered-clicks", "1"));
+          button.setAttribute("data-covered", "");
+          return { x: (left + right) / 2, y: (top + bottom) / 2 };
+        }
+        return null;
+      });
+    expect(covered, "the tooltip covers a neighbouring control").not.toBeNull();
+
+    // The pointer over the tooltip keeps it (WCAG 1.4.13), past the grace period for leaving the row.
+    await page.mouse.move(covered!.x, covered!.y, { steps: 4 });
+    await page.waitForTimeout(250);
+    await expect(tip.locator(".tooltip-line").first()).toHaveText("Fix the parser");
+
+    // The press goes to the control underneath and closes the tooltip.
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(page.locator("[data-covered]")).toHaveAttribute("data-covered-clicks", "1");
+    await expect(tip.locator(".tooltip-line").filter({ hasText: "Fix the parser" })).toHaveCount(0);
+  });
+
   test("in a narrow rail a session's row gives the time's place to its title, and the tooltip says the time", async ({ page, daemon }) => {
     daemon.sessions = [fakeSession("s1", "Fix the parser"), fakeSession("s2", "Write the changelog")];
     await page.setViewportSize({ width: 860, height: 900 });
