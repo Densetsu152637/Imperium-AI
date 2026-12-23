@@ -237,6 +237,12 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn has_model(&self, _model: &str) -> bool {
         true
     }
+    /// Why the runtime cannot serve a model it has, however much room there is (a server too
+    /// old for it, no runtime for its format), to follow "it"; `None` when it can, or cannot
+    /// tell.
+    fn problem(&self, _model: &str) -> Option<String> {
+        None
+    }
     /// The context window a session would get on the model once it is loaded, from its launch
     /// settings and file metadata, without loading it; `None` when unknown. Only an estimate:
     /// the loaded server's own report replaces it.

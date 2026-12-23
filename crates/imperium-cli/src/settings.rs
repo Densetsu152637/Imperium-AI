@@ -5,7 +5,9 @@
 //! user-only setting, and any change written to the file here, is judged by who runs the command
 //! and recorded ([`crate::local::judge_caller`]): refused for an agent, and for a caller nobody
 //! can tell apart while a daemon runs. With no daemon such a caller's change is made, written
-//! here, and recorded as unknown.
+//! here, and recorded as unknown. The task-scope settings are the exception: an agent may narrow
+//! them, which only the daemon, holding the values in force, can tell, so with one running it
+//! judges those.
 
 use anyhow::{Context, anyhow, bail};
 use imperium_config::{Paths, SettingDef, SettingKind};
@@ -89,16 +91,13 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
     let caller = CallerSeen::read();
     let users = imperium_policy::settings::user_only(key);
     let what = change_of(key);
-    if users {
+    // A null (back to the default) narrows the defaults for exactly the task-scope keys.
+    let narrowable = imperium_config::HarnessSettings::default().narrows(key, &Json::Null);
+    if users && !narrowable {
         caller.judge(&what, "Settings")?;
     }
     let remote = REMOTE.get().and_then(Option::as_deref).is_some();
     let through_daemon = block_on(async {
-        // With no daemon to be an agent of, a command nobody can tell apart writes the file
-        // itself: a daemon started for it would judge it again, and by other rules.
-        if caller.unknown_alone() && !remote {
-            return Ok(None);
-        }
         match connect().await {
             Ok((mut client, _)) => Ok(Some(client.call::<ConfigSet>(params).await?)),
             // Only a daemon that is not running leaves the file to this command; a daemon that
@@ -113,7 +112,7 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
             bail!("the remote daemon did not answer, so nothing was changed")
         }
         None => {
-            if !users {
+            if !users || narrowable {
                 caller.judge(&what, "Settings")?;
             }
             let paths = Paths::from_env()?;
@@ -154,14 +153,13 @@ fn daemon_not_running(error: &anyhow::Error) -> bool {
     )
 }
 
-/// What is recorded and said of a change to `key`: the key alone, never its value.
+/// What is recorded and said of a change to `key`. Only text this program holds is used: a
+/// local model's id, a server's name or a path typed in a key is never written.
 fn change_of(key: &str) -> String {
-    // A key that holds a path keeps only the table it is in.
-    let shown = match key.find(['/', '\\']) {
-        Some(at) => key[..at]
-            .rsplit_once('.')
-            .map_or("a setting", |(table, _)| table),
-        None => key,
+    let shown = if imperium_config::local_model_key(key).is_some() {
+        "a local model's setting"
+    } else {
+        imperium_config::setting(key).map_or("a setting", |def| def.key)
     };
     format!("changing {shown}")
 }
@@ -292,8 +290,19 @@ mod tests {
     #[test]
     fn what_is_recorded_of_a_change_names_no_value_and_no_path() {
         assert_eq!(change_of("pets.enabled"), "changing pets.enabled");
-        let key = "mcp.servers./home/someone/tool.command";
-        assert_eq!(change_of(key), "changing mcp");
+        for key in [
+            "mcp.servers./home/someone/tool.command",
+            "mcp.servers.secret-server.command",
+            "secret-table.secret-name",
+        ] {
+            assert_eq!(change_of(key), "changing a setting", "{key}");
+        }
+        for key in [
+            "runtime.llamacpp.models.\"secret-model\".context",
+            "runtime.llamacpp.models.\"/home/someone/m.gguf\".secret",
+        ] {
+            assert_eq!(change_of(key), "changing a local model's setting", "{key}");
+        }
     }
 
     #[test]

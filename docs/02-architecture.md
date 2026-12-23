@@ -354,7 +354,7 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
   `terminal` is answered only to the installed desktop app:** on its first such call a
   connection must have come in on the local socket, be the `imperium-desktop` installed beside
   `imperium-core` (`app_identity::InstalledApp`, as for plugin approvals) and pass
-  `peer::may_grant` (no daemon, `sshd` or spawn mark above it); the verdict is kept for the
+  `peer::may_grant_app` (nothing showing an agent or SSH, [05](05-tools-and-isolation.md)); the verdict is kept for the
   connection. Anyone else (loopback TCP, so every page and mod frame; any holder of the token,
   so an agent's command, an MCP server, a hook, a plugin or an `imperium` command an agent
   runs, even one calling itself the desktop app and holding a `desktop` lease; a paired phone,

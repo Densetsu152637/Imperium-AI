@@ -562,30 +562,26 @@ pub(crate) fn judge_caller(what: &str, in_app: &str) -> anyhow::Result<Verdict> 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CallerSeen {
     verdict: Verdict,
-    /// Looked for only when the walk could not tell.
+    /// An `sshd` is above the command on Windows.
+    ssh: bool,
+    /// Looked for only over SSH.
     daemon_running: bool,
 }
 
 impl CallerSeen {
     pub(crate) fn read() -> Self {
-        let verdict = imperium_local::caller::verdict();
-        let daemon_running =
-            verdict == Verdict::Unknown && imperium_local::caller::daemon_running();
+        let (verdict, ssh) = imperium_local::caller::verdict_and_ssh();
         Self {
             verdict,
-            daemon_running,
+            ssh,
+            daemon_running: ssh && imperium_local::caller::daemon_running(),
         }
-    }
-
-    /// Whether nobody can tell who this is and no daemon runs to be an agent of.
-    pub(crate) fn unknown_alone(self) -> bool {
-        self.verdict == Verdict::Unknown && !self.daemon_running
     }
 
     /// See [`judge_caller`].
     pub(crate) fn judge(self, what: &str, in_app: &str) -> anyhow::Result<Verdict> {
         let data_dir = imperium_config::Paths::from_env()?.data_dir().to_owned();
-        let note = judge_at(&data_dir, what, in_app, self.verdict, self.daemon_running)?;
+        let note = judge_at(&data_dir, what, in_app, self)?;
         if let Some(note) = note {
             eprintln!("{note}");
         }
@@ -599,11 +595,10 @@ fn judge_at(
     data_dir: &std::path::Path,
     what: &str,
     in_app: &str,
-    verdict: Verdict,
-    daemon_running: bool,
+    seen: CallerSeen,
 ) -> anyhow::Result<Option<String>> {
-    let rule = caller_rule(what, in_app, verdict, daemon_running);
-    let written = crate::caller_record::append(data_dir, verdict, what, rule.is_ok());
+    let rule = caller_rule(what, in_app, seen);
+    let written = crate::caller_record::append(data_dir, seen.verdict, what, rule.is_ok());
     let note = rule?;
     written.with_context(|| {
         format!("{what} did not run: who ran it could not be recorded, so nothing was changed")
@@ -612,25 +607,22 @@ fn judge_at(
 }
 
 /// [`judge_caller`] on what was found: the refusal, or the note to print before going on.
-fn caller_rule(
-    what: &str,
-    in_app: &str,
-    verdict: Verdict,
-    daemon_running: bool,
-) -> anyhow::Result<Option<String>> {
-    match verdict {
+fn caller_rule(what: &str, in_app: &str, seen: CallerSeen) -> anyhow::Result<Option<String>> {
+    match seen.verdict {
         Verdict::User => Ok(None),
         Verdict::Agent => anyhow::bail!(
-            "{what} is the user's own call, and this command runs for an agent of the daemon: run \
-             it from your own terminal, or use {in_app} in the app. Nothing was changed."
-        ),
-        Verdict::Unknown if daemon_running => anyhow::bail!(
-            "{what} is the user's own call, and this command cannot tell whether it runs for an \
-             agent of the running daemon: run it from a normal terminal window, or use {in_app} \
+            "{what} is the user's own call, and an agent is behind this command: it, or a process \
+             above it, carries the daemon's mark, is the daemon or an agent's, or a system service \
+             (WMI, the Task Scheduler) started it. Run it from your own terminal, or use {in_app} \
              in the app. Nothing was changed."
         ),
+        Verdict::Unknown if seen.ssh && seen.daemon_running => anyhow::bail!(
+            "{what} is the user's own call, and this command came through SSH while the \
+             background service runs. Run it at this machine's own terminal, or use {in_app} in \
+             the app. Nothing was changed."
+        ),
         Verdict::Unknown => Ok(Some(format!(
-            "note: who runs this command is unknown; no daemon is running, so {what} goes on."
+            "note: who runs this command is unknown; nothing shows an agent, so {what} goes on."
         ))),
     }
 }
@@ -1123,46 +1115,62 @@ mod tests {
 
 #[cfg(test)]
 mod caller_rule_tests {
-    use super::{Verdict, caller_rule, judge_at};
+    use super::{CallerSeen, Verdict, caller_rule, judge_at};
 
-    fn refusal(verdict: Verdict, daemon: bool) -> String {
-        caller_rule("installing", "Local models", verdict, daemon)
-            .unwrap_err()
-            .to_string()
+    fn seen(verdict: Verdict) -> CallerSeen {
+        CallerSeen {
+            verdict,
+            ssh: false,
+            daemon_running: false,
+        }
     }
 
     #[test]
-    fn with_a_daemon_running_only_the_user_goes_on() {
-        assert_eq!(
-            caller_rule("installing", "Local models", Verdict::User, true).unwrap(),
-            None
-        );
-        assert!(refusal(Verdict::Agent, true).contains("runs for an agent"));
-        let unknown = refusal(Verdict::Unknown, true);
-        assert!(unknown.contains("cannot tell"), "{unknown}");
-        assert!(unknown.contains("normal terminal window"), "{unknown}");
-        assert!(unknown.contains("Local models in the app"), "{unknown}");
+    fn over_ssh_only_a_running_daemon_refuses() {
+        let rule = |ssh, daemon_running| {
+            let caller = CallerSeen {
+                ssh,
+                daemon_running,
+                ..seen(Verdict::Unknown)
+            };
+            caller_rule("installing", "Local models", caller)
+        };
+        let refused = rule(true, true).unwrap_err().to_string();
+        assert!(refused.contains("came through SSH"), "{refused}");
+        assert!(rule(true, false).unwrap().is_some());
+        assert!(rule(false, true).unwrap().is_some());
+
+        let data = tempfile::tempdir().unwrap();
+        let caller = CallerSeen {
+            ssh: true,
+            daemon_running: true,
+            ..seen(Verdict::Unknown)
+        };
+        assert!(judge_at(data.path(), "approving a thing", "the app", caller).is_err());
+        let written =
+            std::fs::read_to_string(data.path().join(crate::caller_record::FILE)).unwrap();
+        let line: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(line["caller"], "unknown");
+        assert_eq!(line["allowed"], false);
     }
 
     #[test]
-    fn without_a_daemon_an_unknown_caller_goes_on_as_unknown_and_an_agent_does_not() {
-        let note = caller_rule("installing", "Local models", Verdict::Unknown, false)
-            .unwrap()
-            .expect("a note");
-        assert!(note.contains("unknown"), "{note}");
-        assert!(refusal(Verdict::Agent, false).contains("runs for an agent"));
+    fn only_evidence_of_an_agent_refuses() {
+        let rule = |verdict| caller_rule("installing", "Local models", seen(verdict));
+        assert_eq!(rule(Verdict::User).unwrap(), None);
+        assert!(rule(Verdict::Unknown).unwrap().unwrap().contains("unknown"));
+        let agent = rule(Verdict::Agent).unwrap_err().to_string();
+        assert!(agent.contains("an agent is behind"), "{agent}");
+        assert!(agent.contains("Local models in the app"), "{agent}");
     }
 
     #[test]
     fn who_ran_a_command_is_recorded_and_refusals_too() {
         let data = tempfile::tempdir().unwrap();
-        let judge = |verdict, daemon| {
-            judge_at(data.path(), "approving a thing", "the app", verdict, daemon)
-        };
-        assert!(judge(Verdict::User, false).is_ok());
-        assert!(judge(Verdict::Agent, true).is_err());
-        assert!(judge(Verdict::Unknown, true).is_err());
-        assert!(judge(Verdict::Unknown, false).unwrap().is_some());
+        let judge = |verdict| judge_at(data.path(), "approving a thing", "the app", seen(verdict));
+        assert!(judge(Verdict::User).is_ok());
+        assert!(judge(Verdict::Agent).is_err());
+        assert!(judge(Verdict::Unknown).unwrap().is_some());
         let written =
             std::fs::read_to_string(data.path().join(crate::caller_record::FILE)).unwrap();
         let lines: Vec<serde_json::Value> = written
@@ -1178,15 +1186,7 @@ mod caller_rule_tests {
                 )
             })
             .collect();
-        assert_eq!(
-            seen,
-            [
-                ("user", true),
-                ("agent", false),
-                ("unknown", false),
-                ("unknown", true)
-            ]
-        );
+        assert_eq!(seen, [("user", true), ("agent", false), ("unknown", true)]);
         assert_eq!(lines[0]["command"], "approving a thing");
         assert!(lines[0]["time"].as_u64().unwrap() > 0);
     }
@@ -1198,7 +1198,7 @@ mod caller_rule_tests {
         std::fs::create_dir(data.path().join(crate::caller_record::FILE)).unwrap();
         for verdict in [Verdict::User, Verdict::Unknown] {
             let error =
-                judge_at(data.path(), "approving a thing", "the app", verdict, false).unwrap_err();
+                judge_at(data.path(), "approving a thing", "the app", seen(verdict)).unwrap_err();
             let error = format!("{error:#}");
             assert!(error.contains("did not run"), "{error}");
             assert!(error.contains(crate::caller_record::FILE), "{error}");

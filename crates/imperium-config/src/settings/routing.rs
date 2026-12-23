@@ -204,6 +204,10 @@ pub struct RoutingRule {
     /// they run out the next tier up is used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escalate: Vec<String>,
+    /// Not written: set by the daemon when the model table says every `use` model is local,
+    /// which it still says of a model that is switched off.
+    #[serde(skip)]
+    pub local_only: bool,
 }
 
 /// What a model must be able to do for a task to be sent to it.
