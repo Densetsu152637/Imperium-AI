@@ -1045,9 +1045,11 @@ sent.
 
 What cannot be answered (a job that cannot be read, another account's process, a parent that is gone or has no start time, hidden process lists, a failed query) is no evidence: the call goes on and is recorded as `unknown`, never as yours. The installed desktop app, which the daemon recognises by its process, passes even when a service started it, unless it is itself in an agent's unit, carries the mark or has a daemon above it. A daemon that an agent started gives nobody rights that are yours alone. On Windows every command, hook and MCP server the daemon runs for an agent starts in a Job Object the daemon owns; its children join it, cannot leave it, and it ends with the daemon.
 
+On Windows a command of the command line that came through SSH is also refused while a background service runs, and is recorded as `unknown`; with none running it goes on.
+
 **What this guard does not catch.** It stops mistakes and the plain case, not a command that sets out to evade it, so passing is not proof that it was you. A process that has left its parents and dropped the mark is not caught where no agent's unit holds it: on macOS, on Linux without cgroups, and on Windows when the daemon that ran it has a job that cannot be read. On Linux, a command handed to the service manager (`systemd-run`) is not evidence either.
 
-**Who ran what.** Each of those commands adds a line to `commands-by-caller.jsonl` in the data folder: the time, the caller (`user`, `agent` or `unknown`), the command in words and whether it went on. No value of an argument is written. A command whose line cannot be written does not run and says why. The approval record of `ncm use` (`user.json`) keeps the same `caller`; a record from before it reads as unknown.
+**Who ran what.** Commands of the command line are recorded, not every call to the background service. Each of those commands adds a line to `commands-by-caller.jsonl` in the data folder: the time, the caller (`user`, `agent` or `unknown`), the command in words and whether it went on. No value of an argument is written. A command whose line cannot be written does not run and says why. The approval record of `ncm use` (`user.json`) keeps the same `caller`; a record from before it reads as unknown.
 
 ### Headless runs over SSH
 

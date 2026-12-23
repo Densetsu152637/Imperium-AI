@@ -562,19 +562,26 @@ pub(crate) fn judge_caller(what: &str, in_app: &str) -> anyhow::Result<Verdict> 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CallerSeen {
     verdict: Verdict,
+    /// An `sshd` is above the command on Windows.
+    ssh: bool,
+    /// Looked for only over SSH.
+    daemon_running: bool,
 }
 
 impl CallerSeen {
     pub(crate) fn read() -> Self {
+        let (verdict, ssh) = imperium_local::caller::verdict_and_ssh();
         Self {
-            verdict: imperium_local::caller::verdict(),
+            verdict,
+            ssh,
+            daemon_running: ssh && imperium_local::caller::daemon_running(),
         }
     }
 
     /// See [`judge_caller`].
     pub(crate) fn judge(self, what: &str, in_app: &str) -> anyhow::Result<Verdict> {
         let data_dir = imperium_config::Paths::from_env()?.data_dir().to_owned();
-        let note = judge_at(&data_dir, what, in_app, self.verdict)?;
+        let note = judge_at(&data_dir, what, in_app, self)?;
         if let Some(note) = note {
             eprintln!("{note}");
         }
@@ -588,10 +595,10 @@ fn judge_at(
     data_dir: &std::path::Path,
     what: &str,
     in_app: &str,
-    verdict: Verdict,
+    seen: CallerSeen,
 ) -> anyhow::Result<Option<String>> {
-    let rule = caller_rule(what, in_app, verdict);
-    let written = crate::caller_record::append(data_dir, verdict, what, rule.is_ok());
+    let rule = caller_rule(what, in_app, seen);
+    let written = crate::caller_record::append(data_dir, seen.verdict, what, rule.is_ok());
     let note = rule?;
     written.with_context(|| {
         format!("{what} did not run: who ran it could not be recorded, so nothing was changed")
@@ -600,14 +607,19 @@ fn judge_at(
 }
 
 /// [`judge_caller`] on what was found: the refusal, or the note to print before going on.
-fn caller_rule(what: &str, in_app: &str, verdict: Verdict) -> anyhow::Result<Option<String>> {
-    match verdict {
+fn caller_rule(what: &str, in_app: &str, seen: CallerSeen) -> anyhow::Result<Option<String>> {
+    match seen.verdict {
         Verdict::User => Ok(None),
         Verdict::Agent => anyhow::bail!(
             "{what} is the user's own call, and an agent is behind this command: it, or a process \
              above it, carries the daemon's mark, is the daemon or an agent's, or a system service \
              (WMI, the Task Scheduler) started it. Run it from your own terminal, or use {in_app} \
              in the app. Nothing was changed."
+        ),
+        Verdict::Unknown if seen.ssh && seen.daemon_running => anyhow::bail!(
+            "{what} is the user's own call, and this command came through SSH while the \
+             background service runs. Run it at this machine's own terminal, or use {in_app} in \
+             the app. Nothing was changed."
         ),
         Verdict::Unknown => Ok(Some(format!(
             "note: who runs this command is unknown; nothing shows an agent, so {what} goes on."
@@ -1103,11 +1115,48 @@ mod tests {
 
 #[cfg(test)]
 mod caller_rule_tests {
-    use super::{Verdict, caller_rule, judge_at};
+    use super::{CallerSeen, Verdict, caller_rule, judge_at};
+
+    fn seen(verdict: Verdict) -> CallerSeen {
+        CallerSeen {
+            verdict,
+            ssh: false,
+            daemon_running: false,
+        }
+    }
+
+    #[test]
+    fn over_ssh_only_a_running_daemon_refuses() {
+        let rule = |ssh, daemon_running| {
+            let caller = CallerSeen {
+                ssh,
+                daemon_running,
+                ..seen(Verdict::Unknown)
+            };
+            caller_rule("installing", "Local models", caller)
+        };
+        let refused = rule(true, true).unwrap_err().to_string();
+        assert!(refused.contains("came through SSH"), "{refused}");
+        assert!(rule(true, false).unwrap().is_some());
+        assert!(rule(false, true).unwrap().is_some());
+
+        let data = tempfile::tempdir().unwrap();
+        let caller = CallerSeen {
+            ssh: true,
+            daemon_running: true,
+            ..seen(Verdict::Unknown)
+        };
+        assert!(judge_at(data.path(), "approving a thing", "the app", caller).is_err());
+        let written =
+            std::fs::read_to_string(data.path().join(crate::caller_record::FILE)).unwrap();
+        let line: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(line["caller"], "unknown");
+        assert_eq!(line["allowed"], false);
+    }
 
     #[test]
     fn only_evidence_of_an_agent_refuses() {
-        let rule = |verdict| caller_rule("installing", "Local models", verdict);
+        let rule = |verdict| caller_rule("installing", "Local models", seen(verdict));
         assert_eq!(rule(Verdict::User).unwrap(), None);
         assert!(rule(Verdict::Unknown).unwrap().unwrap().contains("unknown"));
         let agent = rule(Verdict::Agent).unwrap_err().to_string();
@@ -1118,7 +1167,7 @@ mod caller_rule_tests {
     #[test]
     fn who_ran_a_command_is_recorded_and_refusals_too() {
         let data = tempfile::tempdir().unwrap();
-        let judge = |verdict| judge_at(data.path(), "approving a thing", "the app", verdict);
+        let judge = |verdict| judge_at(data.path(), "approving a thing", "the app", seen(verdict));
         assert!(judge(Verdict::User).is_ok());
         assert!(judge(Verdict::Agent).is_err());
         assert!(judge(Verdict::Unknown).unwrap().is_some());
@@ -1148,7 +1197,8 @@ mod caller_rule_tests {
         // A folder where the file should be.
         std::fs::create_dir(data.path().join(crate::caller_record::FILE)).unwrap();
         for verdict in [Verdict::User, Verdict::Unknown] {
-            let error = judge_at(data.path(), "approving a thing", "the app", verdict).unwrap_err();
+            let error =
+                judge_at(data.path(), "approving a thing", "the app", seen(verdict)).unwrap_err();
             let error = format!("{error:#}");
             assert!(error.contains("did not run"), "{error}");
             assert!(error.contains(crate::caller_record::FILE), "{error}");

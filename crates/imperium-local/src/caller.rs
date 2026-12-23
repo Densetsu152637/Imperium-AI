@@ -21,6 +21,7 @@
 //! **A guard, not a boundary.** An orphan that dropped the mark is not caught where no unit holds
 //! it: on macOS, and on Linux without cgroups.
 
+#[cfg(windows)]
 use std::cell::OnceCell;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
@@ -51,7 +52,29 @@ pub enum Verdict {
 
 /// What the ancestor walk found. An [`Verdict::Agent`] caller is to be refused; any other goes on.
 pub fn verdict() -> Verdict {
+    walk().0
+}
+
+/// [`verdict`], and whether an `sshd` is above this process on Windows, where such a command is
+/// not at the machine.
+pub fn verdict_and_ssh() -> (Verdict, bool) {
     walk()
+}
+
+/// Whether an imperium-core runs on this machine, whichever data folder it serves. Read from the
+/// process list, so neither a moved data folder nor a daemon that does not answer makes it look
+/// absent.
+pub fn daemon_running() -> bool {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    system
+        .processes()
+        .values()
+        .any(|process| is_daemon(process.name(), process.exe()))
 }
 
 fn is_daemon(name: &std::ffi::OsStr, exe: Option<&std::path::Path>) -> bool {
@@ -258,16 +281,17 @@ fn in_agents_unit(cgroup: &str) -> bool {
     })
 }
 
-fn walk() -> Verdict {
+fn walk() -> (Verdict, bool) {
     if std::env::var_os(SPAWNED_MARK).is_some() {
-        return Verdict::Agent;
+        return (Verdict::Agent, false);
     }
     let pid = std::process::id();
     let table = Table::now();
     let climbed = climb(pid, |pid| table.entry(pid));
     // Over SSH on Windows the command is not at the machine, as for the daemon.
-    if cfg!(windows) && !climbed.sshd.is_empty() && !(climbed.agent || climbed.brokered) {
-        return Verdict::Unknown;
+    let ssh = cfg!(windows) && !climbed.sshd.is_empty();
+    if ssh && !(climbed.agent || climbed.brokered) {
+        return (Verdict::Unknown, ssh);
     }
     #[cfg(windows)]
     let membership = membership(
@@ -277,7 +301,7 @@ fn walk() -> Verdict {
     );
     #[cfg(not(windows))]
     let membership = Membership::Outside;
-    settle(&climbed, membership)
+    (settle(&climbed, membership), ssh)
 }
 
 /// Where a process stands to the agent jobs of the running daemons (Windows).
