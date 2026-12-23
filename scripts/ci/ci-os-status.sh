@@ -5,7 +5,7 @@
 # one merged pull request of this repository with that base, this merge commit and a head of
 # `release/*` (into experimental) or `experimental` (into main); the commit's tree equal to that
 # head's, so what was tested is what is published; and the latest pull_request run of ci.yml on the
-# head. Anything else passes nothing. Reads through the GitHub API (actions, pull requests: read).
+# head. Anything else is no proof: the script fails. Reads through the GitHub API (actions, pull requests: read).
 # Inputs, so that another repository can use it unchanged: GITHUB_REPOSITORY, RELEASE_BASE,
 # RELEASE_HEAD (extended regex the head branch must match; default ^release/, or ^experimental$
 # into main) and CI_WORKFLOW (default .github/workflows/ci.yml), checked out here.
@@ -43,11 +43,10 @@ head_pattern="${RELEASE_HEAD:-$default_head}"
 advice="Publish through a pull request into $base from a branch matching $head_pattern, up to date with it, with its CI run finished."
 expected="$(bash "$here/ci-expected-jobs.sh" "$workflow" | jq -R . | jq -s .)"
 
-refuse() { # refuse <reason>: this OS is not published
-  echo "passed=false" >> "$out"
-  echo "::warning::$os is not published for this build: $1. $advice"
-  echo "- $os: **not published**: $1. $advice Its installs stay on their last good build." >> "$summary"
-  exit 0
+no_proof() { # no_proof <reason>: nothing proves this commit, so the run fails
+  echo "::error::Nothing is published: $1. $advice" >&2
+  echo "- **Nothing is published**: $1. $advice" >> "$summary"
+  exit 1
 }
 
 tree() { gh api "repos/$repo/git/commits/$1" | jq -r .tree.sha; }
@@ -61,20 +60,20 @@ for attempt in 1 2 3; do
   sleep "${PULL_RETRY_SECONDS:-20}"
 done
 [ "$(jq length <<< "$merged")" = 1 ] ||
-  refuse "no single merged pull request into $base made commit $sha (a direct push publishes nothing)"
+  no_proof "no single merged pull request into $base made commit $sha (a direct push publishes nothing)"
 head_repo="$(jq -r '.[0].head.repo.full_name // ""' <<< "$merged")"
 branch="$(jq -r '.[0].head.ref' <<< "$merged")"
 head="$(jq -r '.[0].head.sha' <<< "$merged")"
 number="$(jq -r '.[0].number' <<< "$merged")"
-[ "$head_repo" = "$repo" ] || refuse "pull request #$number comes from a fork"
-[[ "$branch" =~ $head_pattern ]] || refuse "pull request #$number comes from '$branch'"
+[ "$head_repo" = "$repo" ] || no_proof "pull request #$number comes from a fork"
+[[ "$branch" =~ $head_pattern ]] || no_proof "pull request #$number comes from '$branch'"
 [ "$(tree "$sha")" = "$(tree "$head")" ] ||
-  refuse "commit $sha differs from the head of pull request #$number, so it was not tested"
+  no_proof "commit $sha differs from the head of pull request #$number, so it was not tested"
 # A run does not say which base it ran for. The same head in a pull request into another base
 # could supply a lighter run, so it proves nothing.
 others="$(gh api "repos/$repo/pulls?state=all&head=${repo%%/*}:$branch&per_page=100" |
   jq --arg head "$head" --arg base "$base" '[.[] | select(.head.sha == $head and .base.ref != $base)] | length')"
-[ "$others" = 0 ] || refuse "the head of pull request #$number is also in a pull request into another base"
+[ "$others" = 0 ] || no_proof "the head of pull request #$number is also in a pull request into another base"
 
 find_run() {
   gh api "repos/$repo/actions/workflows/${workflow##*/}/runs?head_sha=$head&event=pull_request&per_page=100" |
@@ -87,7 +86,7 @@ find_run() {
 
 while :; do
   run="$(find_run)"
-  [ "$run" != null ] || refuse "pull request #$number has no CI run on its final head"
+  [ "$run" != null ] || no_proof "pull request #$number has no CI run on its final head"
   id="$(jq -r .id <<< "$run")"
   jobs="$(gh api --paginate "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" \
     --jq '.jobs[] | {name, status, conclusion}' | jq -s .)"

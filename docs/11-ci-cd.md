@@ -259,23 +259,30 @@ After a release train merges, nothing is tested again; these runs say which job 
   one merged pull request of this repository, `release/*` into `experimental`, that made this commit; the commit's
   tree equal to the pull request's final head; and the latest `pull_request` run of `ci.yml` on that head, waited
   for (150 minutes at most) when it was merged early. A direct push, a fork, another branch, a different tree or no
-  run publishes nothing, and the run summary says why and what to do. Only the OSes that passed are built and
-  published. Its `stable-markers` job moves the per-OS tags on the same proof and names the failed jobs
+  run publishes nothing and fails the Experimental run with one error saying why and what to do.
+  An OS passes only with a successful job of its own and every job of the run successful (a skipped suite is not
+  passed), so a release pull request into `experimental` or into `main` runs every suite, whatever it changed.
+  After an early merge with a red job, repeat that job in the train's CI run; once green, start `experimental.yml`
+  by hand on `experimental` and it publishes that commit. Only the OSes that passed are built and
+  published. Its `marker-<os>` jobs move the per-OS tags on the same proof and names the failed jobs
   (`scripts/ci/failed-jobs.sh`). The `Experimental result` job (`scripts/ci/experimental-report.sh`) shows CI,
-  build and publish per OS and **fails the run when a build or publish failed or was cancelled**. A commit that
+  build and publish per OS and **fails the run when a build or publish failed or was cancelled**. Each OS has its own verdict, build, publish and marker jobs, so it goes out as soon as its own and the
+  shared jobs are decided. No workflow-wide concurrency group exists: publishing and markers are serialised per OS
+  (a newer waiting one replaces an older). A commit that
   changed Markdown under `docs/` only builds nothing (`experimental-prepare.sh`).
 - **Stable releases** (`release.yml`) require the same proof for the tagged commit, on every OS: the merged pull
-  request from `experimental` into `main`, with an equal tree and its CI run passed. Pre-release tags are not checked.
+  request from `experimental` into `main`, with an equal tree and its CI run passed. Pre-release tags (`v*-rc`, `v*-beta`)
+  carry no proof: nothing checks their commit.
 - **Nightly** (above).
 
 The bundle check (`bundle-check.yml`) on a pull request into `experimental` builds Linux x64 and Windows x64 only (arm
 and macOS bundles are built by the Experimental push run, macOS only for `main`); into `main`, or by hand, it
 builds the full set.
 
-### Stability markers (`stable-markers` job)
+### Stability markers (`marker-<os>` jobs)
 
-After a push to `experimental` (never a fork, always a GitHub-hosted runner), the `stable-markers` job of
-`experimental.yml` asks `ci-os-status.sh` for each OS (`windows`, `linux`, `macos`) and hands the passed ones to
+After a push to `experimental` (never a fork, always a GitHub-hosted runner), the `marker-<os>` jobs of
+`experimental.yml` takes the publication's verdict for each OS (it waits for nothing of its own) and hands the passed ones to
 `scripts/ci/stable-markers.sh` (`PASSED`). For each it moves the lightweight tag
 `experimental-stable-<os>` to the commit (a forced `PATCH` of `git/refs/tags/...`, a `POST` when the
 tag is missing), and only forward: the commit a marker holds must be an ancestor of the new one (the compare API says `ahead` or `identical`), so rerunning an old run cannot move it back. An OS that failed or did not run keeps its tag on the last commit that passed, and
@@ -547,7 +554,7 @@ commit. The job applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI
 
 An OS that did not pass is not published for that version (the run summary says why), and its
 installs stay on their last good build. The stability markers (`experimental-stable-<os>`, the
-`stable-markers` job of `experimental.yml`) use the same verdicts, so a marker and a publish never disagree.
+`marker-<os>` jobs of `experimental.yml`) use the same verdicts, so a marker and a publish never disagree.
 
 **Creating and joining the release.** The OSes of one version can publish at the same time, and
 a job can be rerun. The job that creates the version's tag (an atomic API call, so exactly one

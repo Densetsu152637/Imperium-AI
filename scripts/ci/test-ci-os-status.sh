@@ -37,10 +37,11 @@ STUB
 chmod +x "$work/gh"
 
 jobs() { # jobs <linux conclusion> <windows conclusion>; `running` is not finished
-  jq -n --arg l "$1" --arg w "$2" '
+  jq -n --arg l "$1" --arg w "$2" --arg all "$(bash scripts/ci/ci-expected-jobs.sh)" '
     def job($n; $c): if $c == "running" then {name: $n, status: "in_progress", conclusion: null}
       else {name: $n, status: "completed", conclusion: $c} end;
-    {jobs: [job("detect"; "success"), job("rust (ubuntu-22.04)"; $l), job("rust (windows-latest)"; $w)]}'
+    {jobs: ([$all | split("\n")[] | select(. != "" and . != "rust") | job(.; "success")]
+      + [job("rust (ubuntu-22.04)"; $l), job("rust (windows-latest)"; $w)])}' 
 }
 
 reset() {
@@ -76,16 +77,31 @@ expect() { # expect <what> <linux> <windows>
   rm -f "$work/jobs-41.json.next"
 }
 
+expect_no_proof() { # the script itself fails, with one error sentence
+  local out status=0
+  out="$(bash scripts/ci/ci-os-status.sh "$sha" linux 2>&1)" || status=$?
+  if [ "$status" = 0 ] || ! grep -q '^::error::' <<< "$out"; then
+    printf 'FAIL %s: expected a red run, got status %s\n' "$1" "$status" >&2
+    exit 1
+  fi
+}
+
 reset; expect "green release pull request" true true
-reset; change merged.json '[]'; expect "direct push" false false
-reset; change merged.json '.[0].head.repo.full_name = "other/repo"'; expect "fork" false false
-reset; change merged.json '.[0].head.ref = "fix/x"'; expect "not a release branch" false false
-reset; change merged.json '. + .'; expect "two merged pull requests" false false
-reset; change trees.json ".[\"$head\"] = \"t2\""; expect "different tree" false false
-reset; change heads.json '. + [.[0] | .base.ref = "release/9"]'; expect "head shared with another base" false false
-reset; change runs.json '.workflow_runs = []'; expect "no run" false false
-reset; change runs.json '.workflow_runs[0].event = "push"'; expect "a push run proves nothing" false false
+reset; change merged.json '[]'; expect_no_proof "direct push"
+reset; change merged.json '.[0].head.repo.full_name = "other/repo"'; expect_no_proof "fork"
+reset; change merged.json '.[0].head.ref = "fix/x"'; expect_no_proof "not a release branch"
+reset; change merged.json '. + .'; expect_no_proof "two merged pull requests"
+reset; change trees.json ".[\"$head\"] = \"t2\""; expect_no_proof "different tree"
+reset; change heads.json '. + [.[0] | .base.ref = "release/9"]'; expect_no_proof "head shared with another base"
+reset; change runs.json '.workflow_runs = []'; expect_no_proof "no run"
+reset; change runs.json '.workflow_runs[0].event = "push"'; expect_no_proof "a push run proves nothing"
 reset; jobs success failure > "$work/jobs-41.json"; expect "red on one OS" true false
+# Each system on its own jobs: a red macOS holds up neither of the others (a waiting one is
+# covered by the verdict tests of test-experimental-publish.sh).
+reset; change jobs-41.json '.jobs += [{name: "rust (macos-latest)", status: "completed", conclusion: "failure"}]'
+expect "macOS red" true true
+# Merged early with a red job: once it is repeated and green, the same commit passes.
+jobs success success > "$work/jobs-41.json"; expect "repeated job now green" true true
 reset; change runs.json '.workflow_runs[0].status = "in_progress"'
 jobs running running > "$work/jobs-41.json"; jobs success success > "$work/jobs-41.json.next"
 expect "run still going, then green" true true
@@ -97,4 +113,4 @@ change merged.json '.[0].base.ref = "main" | .[0].head.ref = "experimental"'
 cp "$work/merged.json" "$work/heads.json"
 change runs.json '.workflow_runs[0].head_branch = "experimental"'
 RELEASE_BASE=main expect "promotion into main" true true
-expect "a promotion into main is no experimental proof" false false
+expect_no_proof "a promotion into main is no experimental proof"

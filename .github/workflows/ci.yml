@@ -34,24 +34,24 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.detect.outputs.rust }}
-      web: ${{ steps.detect.outputs.web }}
+      web: ${{ steps.train.outputs.full == 'true' || github.base_ref == 'main' || steps.detect.outputs.web == 'true' }}
       python: ${{ steps.detect.outputs.python }}
-      python_cas: ${{ steps.detect.outputs.python_cas }}
-      presence: ${{ steps.detect.outputs.presence }}
-      server: ${{ steps.detect.outputs.server }}
-      remote_proto: ${{ steps.detect.outputs.remote_proto }}
+      python_cas: ${{ steps.train.outputs.full == 'true' || github.base_ref == 'main' || steps.detect.outputs.python_cas == 'true' }}
+      presence: ${{ steps.train.outputs.full == 'true' || github.base_ref == 'main' || steps.detect.outputs.presence == 'true' }}
+      server: ${{ steps.train.outputs.full == 'true' || github.base_ref == 'main' || steps.detect.outputs.server == 'true' }}
+      remote_proto: ${{ steps.train.outputs.full == 'true' || github.base_ref == 'main' || steps.detect.outputs.remote_proto == 'true' }}
       harnesses: ${{ steps.detect.outputs.harnesses }}
       docs_only: ${{ steps.detect.outputs.docs_only }}
       base_green: ${{ steps.detect.outputs.base_green }}
       full_train: ${{ steps.train.outputs.full }}
-      code: ${{ steps.train.outputs.full == 'true' || steps.detect.outputs.code == 'true' }}
+      code: ${{ steps.train.outputs.full == 'true' || github.base_ref == 'main' || steps.detect.outputs.code == 'true' }}
       train_push: ${{ github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/') }}
       train_light: ${{ steps.train.outputs.light }}
       train_security: ${{ steps.train.outputs.security }}
       protocol: ${{ steps.train.outputs.protocol }}
       windows: ${{ steps.train.outputs.full == 'true' || steps.detect.outputs.windows == 'true' }}
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
-      heavy: ${{ github.event.pull_request.draft != true && steps.train.outputs.light != 'true' && (steps.train.outputs.full == 'true' || steps.detect.outputs.code == 'true') }}
+      heavy: ${{ github.event.pull_request.draft != true && steps.train.outputs.light != 'true' && (steps.train.outputs.full == 'true' || github.base_ref == 'main' || steps.detect.outputs.code == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
