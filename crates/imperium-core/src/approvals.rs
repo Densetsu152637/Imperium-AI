@@ -170,7 +170,7 @@ impl Approvals {
         // The pet is told the request's id, or the session it stands for, and nothing it says.
         let pet = daemon
             .pets()
-            .map(|pets| pets.wait_for_approval(id, session_id.as_deref()));
+            .map(|pets| pets.wait_for_approval(id, info.session_id.as_deref()));
         self.lock().insert(
             id,
             Pending {
@@ -345,7 +345,7 @@ impl Approvals {
         let ids: Vec<u64> = self
             .lock()
             .iter()
-            .filter(|(_, p)| p.info.kind == kind && p.session_id.as_deref() == Some(session_id))
+            .filter(|(_, p)| p.info.kind == kind && p.info.session_id.as_deref() == Some(session_id))
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -502,11 +502,11 @@ mod tests {
         let approvals = Approvals::load(home.path());
         // Queue two requests for session A and one for session B.
         let (id_a1, mut a1) =
-            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+            approvals.request_for_session(&state, "tool", "A", ROOT_AGENT, "run_command".into());
         let (id_a2, mut a2) =
-            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+            approvals.request_for_session(&state, "tool", "A", ROOT_AGENT, "run_command".into());
         let (id_b, mut b) =
-            approvals.request_for_session(&state, "tool", "B", "run_command".into());
+            approvals.request_for_session(&state, "tool", "B", ROOT_AGENT, "run_command".into());
         let mut notices = state.announcements();
         // Withdraw session A.
         approvals.withdraw_session(&state, "A", "tool");

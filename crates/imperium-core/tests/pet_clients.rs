@@ -271,7 +271,7 @@ async fn the_answer_to_a_scheduled_sessions_request_releases_the_pet() {
     let (card, _answer) =
         daemon
             .approvals()
-            .request_for_session(&daemon, "tool", "s", "run_command".into());
+            .request_for_session(&daemon, "tool", "s", imperium_protocol::session::ROOT_AGENT, "run_command".into());
     assert_eq!(next_animation(&mut notices).await, "waiting");
     assert!(daemon.approvals().respond(card, true));
     assert_eq!(next_animation(&mut notices).await, "working");

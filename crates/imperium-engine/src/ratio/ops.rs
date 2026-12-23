@@ -39,7 +39,7 @@ use serde_json::json;
 
 use super::{
     Commitment, CommitmentKind, CommitmentStatus, ConvMessage, HostToolKind, MAIN_CONVERSATION,
-    Proposal, RatioHost, ready,
+    ModelEntry, Proposal, RatioHost, ready,
 };
 use crate::{CheckpointError, SessionMemory, TurnCheckpoints};
 
