@@ -302,24 +302,32 @@ impl Agent {
             )
         };
         let request = |named| request_by(named, deadline_s);
-        let mut routed = route_noted(
-            &self.shared.catalog,
-            &self.shared.routing,
-            // Only the root delegates, so this is the session's current model.
-            &self.model,
-            // Only a model named in the call is exempt from the deadline. The agent file's model
-            // is the user's choice too, but a preference: it is routed to without the deadline,
-            // then warned about when it would miss it (below), and kept.
-            match (args.model.as_deref(), file_model) {
-                (None, Some(file)) => request_by(Some(file), None),
-                (call, _) => request(call),
-            },
-            self.shared.local.as_deref(),
-        );
-        // The file's model is a preference: it never overrides what the call or the user's
-        // routing rules require of the model: its tier, its location, and the capabilities the
-        // task needs (tools, vision, long context). The location in force is the call's, else a
-        // rule's. A miss is treated alike for `inherit` and a named model: route normally.
+        // A model somebody named (the call, else the agent file) is used as named or refused.
+        // Only the root delegates, so `self.model` is the session's current model.
+        let named_rule = crate::model::NamedRule {
+            catalog: &self.shared.catalog,
+            routing: &self.shared.routing,
+            session: &self.model,
+            local: self.shared.local.as_deref(),
+        };
+        let agent_name = named_def.as_ref().map_or("", |def| def.name.as_str());
+        let from_file = |why: crate::model::NamedUnavailable| {
+            format!("the agent {agent_name} asks for a model in its file: {why}")
+        };
+        // Only a model named in the call is exempt from the deadline. The agent file's model
+        // is routed to without the deadline, then warned about when it would miss it (below).
+        let mut routed = match (args.model.as_deref(), file_model) {
+            (None, Some(file)) => named_rule
+                .route(request_by(Some(file), None))
+                .map_err(from_file)?,
+            (call, _) => named_rule
+                .route(request(call))
+                .map_err(|why| why.to_string())?,
+        };
+        // The file's model never overrides what the call or the user's routing rules require of
+        // the model: its tier, its location, and the capabilities the task needs (tools, vision,
+        // long context). The location in force is the call's, else a rule's. On a miss a named
+        // model is refused; `inherit` routes normally, never from a local model to a hosted one.
         let confined = crate::model::effective_location(&self.shared.routing, request(None));
         let location_ok =
             |local: bool| confined.is_none_or(|wanted| (wanted == Location::Local) == local);
@@ -364,6 +372,15 @@ impl Agent {
                 if fits {
                     routed.model = self.model.clone();
                     deadline_note(&routed.model.spec, &def.name, &mut file_notes);
+                } else if self.model.local && !routed.model.local {
+                    return Err(from_file(named_rule.refusal(
+                        &self.model.spec,
+                        "it is the session's local model, which the file inherits and which does \
+                         not meet what this task requires (its tier, location or capabilities); \
+                         a hosted model is not taken in its place unasked"
+                            .into(),
+                        request(None),
+                    )));
                 } else {
                     file_notes.push(format!(
                         "the agent {} inherits the session's model, which does not meet what \
@@ -394,45 +411,22 @@ impl Agent {
                     ));
                 }
             } else if let Some(wanted) = file_model {
-                // The file's model must be one routing found and can use now.
-                let found = self.shared.catalog.iter().any(|row| {
-                    (row.id == wanted || row.model.spec == wanted)
-                        && row.model.spec == routed.model.spec
-                });
-                if !found {
-                    file_notes.push(format!(
-                        "the agent {} asks for the model {wanted}, which is not available, so \
-                         the task was routed normally",
-                        def.name
-                    ));
-                    // That route ran without the deadline: run it again with the deadline.
-                    routed = route_noted(
-                        &self.shared.catalog,
-                        &self.shared.routing,
-                        &self.model,
-                        request(None),
-                        self.shared.local.as_deref(),
-                    );
-                } else if location_ok(routed.model.local)
+                if location_ok(routed.model.local)
                     && self
                         .row_fits(&routed.model.spec, request_by(None, None), floor)
                         .unwrap_or(true)
                 {
                     deadline_note(&routed.model.spec, &def.name, &mut file_notes);
                 } else {
-                    file_notes.push(format!(
-                        "the agent {} asks for the model {wanted}, which does not meet what \
-                         this task requires (its tier, location or capabilities), so the task \
-                         was routed normally",
-                        def.name
+                    return Err(from_file(
+                        named_rule.refusal(
+                            wanted,
+                            "it does not meet what this task requires (its tier, location or \
+                             capabilities)"
+                                .into(),
+                            request(None),
+                        ),
                     ));
-                    routed = route_noted(
-                        &self.shared.catalog,
-                        &self.shared.routing,
-                        &self.model,
-                        request(None),
-                        self.shared.local.as_deref(),
-                    );
                 }
             }
         }

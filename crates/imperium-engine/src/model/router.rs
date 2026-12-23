@@ -139,7 +139,7 @@ fn required_capabilities(request: &TaskRequest<'_>, rule: Option<&RoutingRule>) 
 /// location they settle. Its methods are the questions routing asks of a catalog row (is it
 /// available, does it lack a capability, is it backed up, can it make the deadline) and the
 /// steps that choose a row, tried in order by [`Router::route`].
-struct Router<'a> {
+pub(super) struct Router<'a> {
     catalog: &'a [CatalogModel],
     routing: &'a RoutingSettings,
     fallback: &'a ResolvedModel,
@@ -160,7 +160,7 @@ struct Router<'a> {
 }
 
 impl<'a> Router<'a> {
-    fn new(
+    pub(super) fn new(
         catalog: &'a [CatalogModel],
         routing: &'a RoutingSettings,
         fallback: &'a ResolvedModel,
@@ -306,7 +306,7 @@ impl<'a> Router<'a> {
 
     /// Why the router passes over a row that could otherwise take the task. Rows reached only
     /// by a rule or a name (the CPU lane) are slow on purpose and never skipped for their queue.
-    fn skip(&self, c: &CatalogModel) -> Option<String> {
+    pub(super) fn skip(&self, c: &CatalogModel) -> Option<String> {
         if let Some(reason) = self.missing(c) {
             return Some(reason);
         }
@@ -322,7 +322,7 @@ impl<'a> Router<'a> {
         self.misses_deadline(c)
     }
 
-    fn usable(&self, c: &CatalogModel) -> bool {
+    pub(super) fn usable(&self, c: &CatalogModel) -> bool {
         self.availability(c) != Availability::Unavailable && self.skip(c).is_none()
     }
 

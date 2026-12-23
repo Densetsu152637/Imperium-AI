@@ -1948,7 +1948,10 @@ use = ["qwen-local"]                  # optional ids, tried in order
 
 A subagent's model is chosen as follows:
 
-1. A model the agent named (`spawn_agent`'s `model`, by id or spec), if it is in the table, or
+1. A model the agent named (`spawn_agent`'s `model`, by id or spec, also from a Ratio
+   program). A named model is never replaced: when it cannot take the task, no subagent starts
+   and the agent is told the model, the reason and which models are available, and the steps
+   below are not tried. It can be named if it is in the table, or
    a local model found in the model folders that the table does not name and the user did not
    hide (by its spec, `llamacpp:<id>`; see [model awareness](#model-awareness-and-model-cards-implemented)).
    Such a local model is reached by name only, never by the ranking below.
