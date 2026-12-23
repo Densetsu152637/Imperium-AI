@@ -36,30 +36,30 @@ expect() {
 
 expect "a code commit builds, with the run number in the version" \
   "version=0.3.7-experimental docs_only=false" \
-  "$(prepare workflow_run | sed -n 's/^\(version\|docs_only\)=/\1=/p' | sort -r | tr '\n' ' ' | sed 's/ $//')"
-expect "the commit is the checked-out one" "$(git rev-parse HEAD)" "$(prepare workflow_run | sed -n 's/^sha=//p')"
+  "$(prepare push | sed -n 's/^\(version\|docs_only\)=/\1=/p' | sort -r | tr '\n' ' ' | sed 's/ $//')"
+expect "the commit is the checked-out one" "$(git rev-parse HEAD)" "$(prepare push | sed -n 's/^sha=//p')"
 
 printf 'b\n' >> docs/a.md
 printf 'new\n' > docs/guides/b.md
 git add -A
 git commit -qm "docs"
-expect "a docs-only commit skips the build" "true" "$(prepare workflow_run | sed -n 's/^docs_only=//p')"
+expect "a docs-only commit skips the build" "true" "$(prepare push | sed -n 's/^docs_only=//p')"
 expect "a manual run builds a docs-only commit" "false" "$(prepare workflow_dispatch | sed -n 's/^docs_only=//p')"
 
 printf 'x\n' >> crates/core/lib.rs
 printf 'c\n' >> docs/a.md
 git add -A
 git commit -qm "code and docs"
-expect "docs with code builds" "false" "$(prepare workflow_run | sed -n 's/^docs_only=//p')"
+expect "docs with code builds" "false" "$(prepare push | sed -n 's/^docs_only=//p')"
 
 git rm -q docs/guides/b.md
 git commit -qm "delete a doc"
-expect "a deleted doc builds" "false" "$(prepare workflow_run | sed -n 's/^docs_only=//p')"
+expect "a deleted doc builds" "false" "$(prepare push | sed -n 's/^docs_only=//p')"
 
 printf 'notes\n' > docs/notes.txt
 git add -A
 git commit -qm "a non-Markdown file under docs"
-expect "a non-Markdown file under docs builds" "false" "$(prepare workflow_run | sed -n 's/^docs_only=//p')"
+expect "a non-Markdown file under docs builds" "false" "$(prepare push | sed -n 's/^docs_only=//p')"
 
 git checkout -q -b side
 printf 'd\n' >> docs/a.md
@@ -68,7 +68,7 @@ git checkout -q experimental
 printf 'e\n' >> crates/core/lib.rs
 git commit -qam "main code"
 git merge -q --no-ff side -m merge
-expect "a merge commit builds" "false" "$(prepare workflow_run | sed -n 's/^docs_only=//p')"
+expect "a merge commit builds" "false" "$(prepare push | sed -n 's/^docs_only=//p')"
 
 if GITHUB_OUTPUT=/dev/null GITHUB_REF_NAME=main GITHUB_RUN_NUMBER=1 bash "$script" > /dev/null 2>&1; then
   echo "FAILED: a build from another branch was accepted" >&2

@@ -8,10 +8,10 @@ updates.
 
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
-| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main`, `experimental` and `train/**`, merge queue | Required checks; `CI gate`, `CI gate (experimental)`, `CI gate (release train)` or `CI gate (staging)`, depending on the event |
+| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `train/**`, merge queue, nightly on `experimental`; no push to `main` or `experimental` | Required checks; `CI gate`, `CI gate (experimental)`, `CI gate (release train)` or `CI gate (staging)`, depending on the event |
 | `build.yml`         | Called by release workflows and `bundle-check.yml` only | Builds desktop bundles and CLI archives (all OSes, or the ones its `os` input names; `arch: x64` limits it to the x86-64 bundles) |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
-| `experimental.yml`  | CI finishing a push to `experimental` (`workflow_run`; docs-only commits build nothing), manual run on it | Experimental-channel GitHub pre-release, each OS built and published on its own after CI passed it; per-OS result report |
+| `experimental.yml`  | A push to `experimental` (docs-only commits build nothing), manual run on it | Experimental-channel GitHub pre-release, each OS built and published on its own once the release pull request's CI passed it; the stability markers |
 | `nightly.yml`       | Daily, manual run | The resource-cap and script-worker measurements and the relay protocol fuzz run (informational) |
 | `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes and on temporary merge-train pushes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
@@ -84,8 +84,7 @@ tests code must gate on `needs.detect.outputs.code == 'true'` and be added to th
 **Standardised tests on one OS gate a pull request into `experimental`** (owner decisions 2026-12-15 and
 2026-12-20; the experimental line iterates faster). See "Merge rule on a pull request into `experimental`" below.
 
-**One OS leg suffices on a pull request into `experimental`.** Merging `experimental` into `main`, pushes (to `main` and
-`experimental`) and the merge queue need every leg of every OS green, as before. The OS-specific job
+**One OS leg suffices on a pull request into `experimental`.** Merging `experimental` into `main`, the nightly run and the merge queue need every leg of every OS green, as before. The OS-specific job
 families are `rust`, `script-worker`, `limits`, `python-cas` and `presence-e2e`; every other job
 (`docs`, `web`, `python`, `deny`, `workflows`, `harnesses`, `server`, ...) is OS-independent. On a pull request
 into `experimental` only some of them gate (below); on every other event all of them must pass.
@@ -230,7 +229,7 @@ failure is reported in minutes and the long legs are skipped. It is the fast-fai
 (`ci/speed-merge-queue`) without its affected-crate detection, sccache, nextest or local-runner routing; the
 owner's PC takes no jobs.
 
-**Path filters on a pull request into `experimental`** (pushes, merge groups, pull requests into `main` and tags run every job whose code exists):
+**Path filters on a pull request into `experimental`** (merge groups, the nightly run and pull requests into `main` run every job whose code exists):
 `python-cas` runs only for `sidecars/cas/`, `scripts/check-python.sh`, `scripts/limited.sh`, `scripts/ci/detect.sh` and
 `ci.yml`; `web` and `web-e2e` only for `apps/desktop/`, `packages/`, `package.json`, `pnpm-lock.yaml`,
 `pnpm-workspace.yaml`, `scripts/check-web.sh`, `scripts/ci/detect.sh` and `ci.yml`, with Chromium **and** WebKit
@@ -240,7 +239,8 @@ in `detect.sh` and are tested in `test-detect.sh`; keep them complete when a scr
 
 **Cache writes.** Every `Swatinem/rust-cache` step has `save-if` for `experimental` and `main` only, so pull requests
 restore the shared cache and never write one (the repository's cache quota is 10 GB and pull-request caches evicted
-the ones every run reads).
+the ones every run reads). With no CI on pushes, the scheduled nightly run of `ci.yml` on `experimental` (the default
+branch) writes the caches of the CI jobs; the Experimental builds write their own.
 
 ### Nightly (`nightly.yml`)
 
@@ -252,33 +252,44 @@ default branch and by hand; a failing job is a red run.
 
 ### Post-merge checks and where a failure shows
 
-After a pull request merges, three runs cover what the pull request skipped, and each says which job failed:
+After a release train merges, nothing is tested again; these runs say which job failed:
 
-- **CI on the push** runs every job on every OS (`gate` needs all). Its `stable-markers` job moves the per-OS
-  markers and ends with `scripts/ci/failed-jobs.sh`, which writes a table to the run summary and an error annotation
-  per failed job naming the job, its OS and the commit.
-- **Experimental** (`experimental.yml`) starts when that CI run finishes (`workflow_run`), so it never polls. It
-  checks out CI's commit, reads CI's verdict for each OS once (`ci-os-status.sh`; the old `CI result` pollers held
-  runners up to 170 minutes), builds only the OSes CI passed, and publishes each. Its last job, `Experimental
-  result` (`scripts/ci/experimental-report.sh`), shows CI, build and publish per OS in the summary and **fails the
-  run, with an annotation naming the stage, OS and commit, when a build or publish failed or was cancelled**. An OS CI
-  did not pass is shown as not built and does not redden this run (CI's own run is red). A commit that changed
-  Markdown under `docs/` only builds nothing (`experimental-prepare.sh`). The price is that a build starts when CI
-  ends, about one build time later than before; publishing still needs CI green for that OS on that commit.
+- **No CI runs on a push** to `experimental` or `main`, so anything published went through a release pull request.
+- **Experimental** (`experimental.yml`) starts on the push. `ci-os-status.sh` finds the proof for each OS: exactly
+  one merged pull request of this repository, `release/*` into `experimental`, that made this commit; the commit's
+  tree equal to the pull request's final head; and the latest `pull_request` run of `ci.yml` on that head, waited
+  for (150 minutes at most) when it was merged early. A direct push, a fork, another branch, a different tree or no
+  run publishes nothing and fails the Experimental run with one error saying why and what to do.
+  An OS passes only with a successful job of its own and every job of the run successful (a skipped suite is not
+  passed), so a release pull request into `experimental` or into `main` runs every suite, whatever it changed.
+  After an early merge with a red job, repeat that job in the train's CI run; once green, start `experimental.yml`
+  by hand on `experimental` and it publishes that commit. Only the OSes that passed are built and
+  published. Its `marker-<os>` jobs move the per-OS tags on the same proof and names the failed jobs
+  (`scripts/ci/failed-jobs.sh`). The `Experimental result` job (`scripts/ci/experimental-report.sh`) shows CI,
+  build and publish per OS and **fails the run when a build or publish failed or was cancelled**. Each OS has its own verdict, build, publish and marker jobs, so it goes out as soon as its own and the
+  shared jobs are decided. No workflow-wide concurrency group exists: publishing and markers are serialised per OS
+  (a newer waiting one replaces an older). With
+  three publications overlapping, GitHub may drop a waiting one; the next merge or a start by hand makes up for it.
+  A draft's age appears to follow the commit date, so an older draft can be deleted at once; a repeated run creates it
+  again. A commit that
+  changed Markdown under `docs/` only builds nothing (`experimental-prepare.sh`).
+- **Stable releases** (`release.yml`) require the same proof for the tagged commit, on every OS: the merged pull
+  request from `experimental` into `main`, with an equal tree and its CI run passed. Pre-release tags (`v*-rc`, `v*-beta`)
+  carry no proof: nothing checks their commit.
 - **Nightly** (above).
 
 The bundle check (`bundle-check.yml`) on a pull request into `experimental` builds Linux x64 and Windows x64 only (arm
 and macOS bundles are built by the Experimental push run, macOS only for `main`); into `main`, or by hand, it
 builds the full set.
 
-### Stability markers (`stable-markers` job)
+### Stability markers (`marker-<os>` jobs)
 
-After a push to `experimental` (never a pull request, never a fork, always a GitHub-hosted runner), the
-`stable-markers` job of `ci.yml` runs `scripts/ci/stable-markers.sh`. For each OS (`windows`, `linux`,
-`macos`) whose legs all passed for that commit it moves the lightweight tag
+After a push to `experimental` (never a fork, always a GitHub-hosted runner), the `marker-<os>` jobs of
+`experimental.yml` takes the publication's verdict for each OS (it waits for nothing of its own) and hands the passed ones to
+`scripts/ci/stable-markers.sh` (`PASSED`). For each it moves the lightweight tag
 `experimental-stable-<os>` to the commit (a forced `PATCH` of `git/refs/tags/...`, a `POST` when the
 tag is missing), and only forward: the commit a marker holds must be an ancestor of the new one (the compare API says `ahead` or `identical`), so rerunning an old run cannot move it back. An OS that failed or did not run keeps its tag on the last commit that passed, and
-nothing moves while an OS-independent job failed. The run summary has a table per platform: passed,
+nothing moves while a shared job of that CI run failed. The run summary has a table per platform: passed,
 failed, not run or not finished, with the commit each tag points at. Only this job holds
 `contents: write`; it is `continue-on-error`, so a tag ruleset that refuses the move shows as an error
 annotation and does not redden the run (this repository has no ruleset). **A client that tracks
@@ -288,7 +299,7 @@ another platform. The updater does not read the markers yet (a later node).
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |
 | `docs`      | Always               | markdownlint, relative-link check, and a report of lines of code (below) |
-| `workflows` | Always               | actionlint; the publish scripts' tests (`test-experimental-{publish,prepare,report}.sh`) on pushes, merge groups and pull requests that change `scripts/ci/` or `.github/workflows/` |
+| `workflows` | Always               | actionlint; the publish scripts' tests (`test-experimental-{publish,prepare,report}.sh`) on merge groups, nightly runs and pull requests that change `scripts/ci/` or `.github/workflows/` |
 | `lint`      | Pull requests, `Cargo.toml` exists | Fast-fail stage: `check-rust.sh lint` (fmt and clippy `-D warnings`) on Linux, before the long test legs, which wait for it; also runs on drafts |
 | `rust`      | `Cargo.toml` exists  | fmt, clippy (`-D warnings`), tests on Linux, Windows, macOS (a pull request into `experimental`: Linux, plus Windows when OS-specific code or the `security` label is involved; macOS only for `main` and tags) |
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
@@ -522,7 +533,7 @@ below) after its single-architecture build.
 
 **macOS experimental builds are paused and macOS ships from main.**
 
-**CI per OS.** The `ci-verdict` job reads, per OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
+**CI per OS.** Each `verdict-<os>` job reads its OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
 read-only, `actions: read`), the triggering `CI` run of the push to `experimental`. Manual runs
 are available on the `experimental` branch and wait up to 60 minutes for its push CI at the same
 commit. The job applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
@@ -538,7 +549,7 @@ commit. The job applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI
   finished, or when every job of `ci.yml` (`scripts/ci/ci-expected-jobs.sh` lists them) has been
   created, since each needs only `detect`. A slow macOS leg therefore holds back neither Windows
   nor Linux. A finished run with no job for an OS fails it, and an OS still undecided after the wait
-  (2 minutes for a `workflow_run`, whose CI has finished; 60 for a manual run) counts as failed. The early
+  (150 minutes) counts as failed. The early
   pass relies on every job of `ci.yml`, and of the workflows it calls (`presence-e2e.yml`), needing only
   `detect`, or `detect` and `lint` (which needs only `detect`), or nothing, which
   `test-experimental-publish.sh` checks; a job list that is empty or lacks `detect` allows no
@@ -546,8 +557,7 @@ commit. The job applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI
 
 An OS that did not pass is not published for that version (the run summary says why), and its
 installs stay on their last good build. The stability markers (`experimental-stable-<os>`, the
-`stable-markers` job on branch `ci/macos-nonblocking-experimental`) should apply this same rule
-by calling `ci-os-verdict.sh`, so a marker and a publish never disagree.
+`marker-<os>` jobs of `experimental.yml`) use the same verdicts, so a marker and a publish never disagree.
 
 **Creating and joining the release.** The OSes of one version can publish at the same time, and
 a job can be rerun. The job that creates the version's tag (an atomic API call, so exactly one
@@ -820,7 +830,8 @@ no update feed).
 merge into it publishes an experimental release. `main` only takes `experimental`: the
 `source branch` job (part of `CI gate`) fails any pull request into `main` from another branch.
 Promoting is a pull request from `experimental` into `main`, then a `vX.Y.Z` tag on `main` for a
-main release.
+main release. Each step is proved by that pull request's CI run, so keep the branch up to date with its base: a
+merge commit whose tree differs from the tested head publishes nothing.
 
 ### SearXNG live check (`searxng-live.yml`)
 

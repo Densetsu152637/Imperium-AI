@@ -6,7 +6,8 @@
 # Prints `release <tag>` for each published experimental release to delete (with its tag) and
 # `draft <id>` for each leftover draft: one of a tag that already has a published release (a
 # publisher that lost the race to publish it), or of a version older than <tag to keep> (a
-# creator that stopped). Drafts are deleted by id, so a published release's tag stays. A draft of
+# creator that stopped), in both cases only past the stale limit: publications of other commits and
+# systems run at the same time. Drafts are deleted by id, so a published release's tag stays. A draft of
 # a published tag younger than the stale limit is kept: its job may still be running (a creator
 # overtaken by a takeover is uploading into it, and joins the published release once it fails to
 # publish it); publish-experimental.sh takes over only drafts older than the same limit.
@@ -38,7 +39,7 @@ jq -r --arg keep "$keep" --argjson stale "$stale" '
         | first($published[] | select(families | index($os)) | .tag_name) // empty]) as $kept
   | ([$published[] | .tag_name | select(. as $t | $kept | index($t) | not)] | map("release " + .)[]),
     ($experimental[] | select(.draft)
-      | select(((.tag_name as $t | $published | map(.tag_name) | index($t)) and (.age // 0) >= $stale)
-          or (order < $keep_order))
+      | select((.age // 0) >= $stale
+          and ((.tag_name as $t | $published | map(.tag_name) | index($t)) or (order < $keep_order)))
       | "draft \(.id)")
 '
