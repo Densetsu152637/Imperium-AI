@@ -1402,6 +1402,9 @@ print('procargs', r, ctypes.get_errno() if r else size.value)
     }
 }
 
+#[cfg(windows)]
+mod closed;
+
 /// What only Windows has: the AppContainer, its access lists, the Credential Manager and `cmd`.
 /// Python is the machine's own, opened to the sandbox once (`allow_read`), which changes that
 /// folder's access list, so it is done only where the suite is required.
@@ -1416,6 +1419,7 @@ mod windows {
     use imperium_sandbox::allow_read;
     use imperium_script::windows::{appcontainer, current_user_sid, labels};
 
+    use super::closed;
     use super::*;
 
     /// How Windows writes the built-in administrator's SID in an access list.
@@ -2270,7 +2274,7 @@ assert api.SetFileSecurityW('shut', ctypes.c_ulong(0x80000004), descriptor('D:P(
                 .await;
             assert_eq!(done.outcome, Outcome::Exited(0), "{}", all_text(&done));
             let folder = prepared.run.paths().folder.clone();
-            assert!(fs::read_dir(prepared.run.paths().workspace.join("shut")).is_err());
+            closed::assert_only_system(&prepared.run.paths().workspace.join("shut"));
             if crashed {
                 prepared.run.keep().unwrap();
                 fs::remove_file(folder.with_extension("keep")).unwrap();

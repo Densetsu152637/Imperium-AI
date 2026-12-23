@@ -76,8 +76,15 @@ function Test-NewShell($dir) {
         cmd /d /c 'imperium --version'
         if ($LASTEXITCODE -ne 0) { throw 'imperium --version failed' }
 
-        cmd /d /c 'imperium config set daemon.port 4567'
-        if ($LASTEXITCODE -ne 0) { throw 'config set failed' }
+        # Written as a file: `config set` is the user's own call, and it is refused on a hosted
+        # runner, whose processes a system service started.
+        $configDir = Join-Path $env:IMPERIUM_HOME 'config'
+        $null = New-Item -ItemType Directory -Force $configDir
+        [IO.File]::WriteAllText((Join-Path $configDir 'config.toml'), "[daemon]`nport = 4567`n")
+        $port = @(cmd /d /c 'imperium config get daemon.port 2>&1') -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $port -notmatch '4567') {
+            throw "config get did not read the config file: '$port'"
+        }
         # Set, unset and unknown.
         foreach ($key in 'daemon.port', 'policy.personality', 'no.such.key') {
             $get = @(cmd /d /c "imperium config get $key 2>&1") -join "`n"
