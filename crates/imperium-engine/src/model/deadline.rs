@@ -63,22 +63,66 @@ pub(crate) fn deadline_miss(
     deadline_miss_reason(row, routing, limit, session, local)
 }
 
-/// The location a task is confined to: the call's, else the first matching rule of the user's.
+/// The location a task is confined to: the call's, else the first matching user rule's. A rule
+/// with no location whose `use` list names no hosted row of the table is confined to local, as is
+/// a knowledge task under a local `routing.knowledge_model` when no user rule matches. A row that
+/// cannot be used (switched off, no key) is not in the table, so it counts as local here.
 pub(crate) fn effective_location(
+    catalog: &[CatalogModel],
     routing: &RoutingSettings,
     request: TaskRequest<'_>,
 ) -> Option<Location> {
-    request.location.or_else(|| {
-        routing
-            .rules
-            .iter()
-            .find(|rule| {
-                rule.when_tier.is_none_or(|tier| tier == request.tier)
-                    && rule
-                        .when_tag
-                        .as_ref()
-                        .is_none_or(|tag| request.tags.contains(tag))
-            })
-            .and_then(|rule| rule.location)
+    if request.location.is_some() {
+        return request.location;
+    }
+    match matching_rule(routing, request) {
+        Some(rule) => rule.location.or_else(|| {
+            let hosted = |id: &String| {
+                catalog
+                    .iter()
+                    .any(|row| &row.id == id && row.location == Location::Cloud)
+            };
+            (!rule.use_models.is_empty() && !rule.use_models.iter().any(hosted))
+                .then_some(Location::Local)
+        }),
+        None => {
+            let wanted = routing.knowledge_model.trim();
+            let local = catalog
+                .iter()
+                .find(|row| row.id == wanted || row.model.spec == wanted)
+                .map_or_else(
+                    || {
+                        wanted.split_once(':').is_some_and(|(endpoint, _)| {
+                            imperium_config::is_local_endpoint(endpoint)
+                        })
+                    },
+                    |row| row.location == Location::Local,
+                );
+            (local && request.tags.iter().any(|tag| tag == "knowledge")).then_some(Location::Local)
+        }
+    }
+}
+
+/// The first user rule matching the task.
+pub(crate) fn matching_rule<'a>(
+    routing: &'a RoutingSettings,
+    request: TaskRequest<'_>,
+) -> Option<&'a RoutingRule> {
+    routing.rules.iter().find(|rule| {
+        rule.when_tier.is_none_or(|tier| tier == request.tier)
+            && rule
+                .when_tag
+                .as_ref()
+                .is_none_or(|tag| request.tags.contains(tag))
     })
+}
+
+/// Whether `model` is in `wanted`: its table row says where it is, else the model itself.
+pub(crate) fn is_in(catalog: &[CatalogModel], model: &ResolvedModel, wanted: Location) -> bool {
+    catalog
+        .iter()
+        .find(|row| row.model.spec == model.spec)
+        .map_or(model.local == (wanted == Location::Local), |row| {
+            row.location == wanted
+        })
 }

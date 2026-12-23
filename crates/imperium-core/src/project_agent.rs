@@ -841,6 +841,10 @@ impl SessionLauncher for Launcher {
             .is_some_and(|daemon| crate::initiative::initiative_turn(&daemon, agent))
     }
 
+    fn started_model(&self, session: &str) -> Option<String> {
+        self.daemon.upgrade()?.session(session)?.model()
+    }
+
     fn allows_start_in_plan_mode(&self) -> bool {
         let Target::Environment { agent, .. } = &self.target else {
             return false;

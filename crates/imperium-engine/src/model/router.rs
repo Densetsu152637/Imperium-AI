@@ -61,7 +61,6 @@ pub(crate) fn route_noted_floor(
     Router::new(catalog, routing, fallback, request, floor_tier, local).route()
 }
 
-/// Whether a `[[routing.rules]]`-style rule applies to the request's tier and tags.
 fn rule_matches(rule: &RoutingRule, request: &TaskRequest<'_>) -> bool {
     rule.when_tier.is_none_or(|tier| tier == request.tier)
         && rule
@@ -179,9 +178,7 @@ impl<'a> Router<'a> {
             .as_ref()
             .and_then(|rule| rule.tier)
             .map_or(tier, |floor| floor.max(tier));
-        let location = request
-            .location
-            .or_else(|| rules.user.and_then(|rule| rule.location));
+        let location = effective_location(catalog, routing, request);
         let preferred_location = rules.builtin.as_ref().and_then(|rule| rule.location);
         Self {
             catalog,
@@ -200,7 +197,7 @@ impl<'a> Router<'a> {
     }
 
     /// The choice, trying each step in turn; the session's model when none picks a row.
-    fn route(&self) -> Routed {
+    pub(super) fn route(&self) -> Routed {
         if let Some(routed) = self.named() {
             return routed;
         }
@@ -378,6 +375,27 @@ impl<'a> Router<'a> {
         if !listed.is_empty() {
             notes.push(format!("routing skipped {}", listed.join("; ")));
         }
+        // A rule's own models that could not run at all are named, not passed over in silence.
+        if self.request.named.is_none()
+            && let Some(rule) = self.rules.user
+        {
+            let row = |id: &str| self.catalog.iter().find(|c| c.id == id);
+            let gone: Vec<&str> = rule
+                .use_models
+                .iter()
+                .map(String::as_str)
+                .take_while(|id| row(id).is_none_or(|c| c.model.spec != model.spec))
+                .filter(|id| {
+                    row(id).is_none_or(|c| self.availability(c) == Availability::Unavailable)
+                })
+                .collect();
+            if !gone.is_empty() {
+                notes.push(format!(
+                    "the rule's models {} are not available, so they were passed over",
+                    gone.join(", ")
+                ));
+            }
+        }
         if by_deadline && !model.local {
             notes.push(self.deadline_note(&model));
         }
@@ -547,6 +565,24 @@ impl<'a> Router<'a> {
         Some(self.finish(chosen.model.clone(), note, false))
     }
 
+    /// Routing once more with something relaxed.
+    fn again(
+        &self,
+        routing: &RoutingSettings,
+        request: TaskRequest<'_>,
+        floor_tier: Tier,
+    ) -> Routed {
+        Router::new(
+            self.catalog,
+            routing,
+            self.fallback,
+            request,
+            floor_tier,
+            self.local,
+        )
+        .route()
+    }
+
     /// A task confined to one location (an explicit `location`, or a rule's) stays there: when
     /// only the deadline left nothing in it, drop the deadline.
     fn without_deadline(&self) -> Option<Routed> {
@@ -556,14 +592,7 @@ impl<'a> Router<'a> {
             deadline_s: None,
             ..self.request
         };
-        let mut routed = route_noted_floor(
-            self.catalog,
-            self.routing,
-            self.fallback,
-            open,
-            self.floor_tier,
-            self.local,
-        );
+        let mut routed = self.again(self.routing, open, self.floor_tier);
         if routed.fell_back {
             return None;
         }
@@ -591,7 +620,7 @@ impl<'a> Router<'a> {
             deadline_s: None,
             ..self.request
         };
-        let mut routed = route_noted(self.catalog, &relaxed, self.fallback, open, self.local);
+        let mut routed = self.again(&relaxed, open, open.tier);
         if routed.fell_back {
             return None;
         }

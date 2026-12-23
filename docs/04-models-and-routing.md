@@ -1946,6 +1946,15 @@ location = "local"                    # optional restriction
 use = ["qwen-local"]                  # optional ids, tried in order
 ```
 
+A task without a model, a rule or a location may run on any model routing picks, even from a
+local session, and `prefer = "local"` is a preference, not a limit. A task is confined to local
+models by `location: local` in the call, a matching rule with `location = "local"` or whose
+`use` list names no hosted model, or, for a knowledge task no user rule matches, a local
+`knowledge_model`. A confined task is refused rather than run elsewhere. The first matching
+rule's unavailable `use` models are named in a notice when routing goes on to another model. On
+an initiative turn the daemon chooses the model of a started session; the answer says that the
+named one was ignored and which runs.
+
 A subagent's model is chosen as follows:
 
 1. A model the agent named (`spawn_agent`'s `model`, by id or spec, also from a Ratio
@@ -2185,7 +2194,8 @@ permissions as before.
   never the session's model that routing falls back to when nothing fits (a real row that
   happens to be the session's model does qualify), never a row outside the task's location (the
   call's, or a rule's), never one below the requested tier; at the top tier, or with no such row, the failure is reported. An
-  unsure (not failed) local model is never retried on a hosted one, so a task kept on the
+  local model, unsure or failed, is never retried on a hosted one unless the rule's `escalate`
+  list names that hosted model for that attempt, so a task kept on the
   machine stays there. A model whose budget blocks is not tried; a budget that is waiting for
   your approval at the model that just ran stops the escalation instead of asking again, and
   a budget that asks at the stronger model asks you at its first call, as for any subagent.

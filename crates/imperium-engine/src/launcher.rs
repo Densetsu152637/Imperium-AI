@@ -49,4 +49,10 @@ pub trait SessionLauncher: Send + Sync + fmt::Debug {
     fn model_choice_ignored(&self) -> bool {
         false
     }
+
+    /// The model a session this launcher started runs on, to tell an agent whose choice was
+    /// ignored; `None` when the launcher cannot say.
+    fn started_model(&self, _session: &str) -> Option<String> {
+        None
+    }
 }

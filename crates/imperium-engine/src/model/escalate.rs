@@ -36,8 +36,8 @@ pub fn escalate(
     // A route is acceptable only when it is a table row (never what the router falls back to
     // when nothing fits; a real row that happens to be the session's model is fine), in the
     // task's location (the call's, else the user's matching rule's), at or above `floor`.
-    let location = effective_location(routing, request);
-    let acceptable = |routed: &Routed, floor: Tier| {
+    let location = effective_location(catalog, routing, request);
+    let acceptable = |routed: &Routed, floor: Tier, location: Option<Location>| {
         !routed.fell_back
             && rest
                 .iter()
@@ -46,30 +46,22 @@ pub fn escalate(
                     c.tier >= floor && location.is_none_or(|wanted| c.location == wanted)
                 })
     };
-    let listed = routing
-        .rules
-        .iter()
-        .find(|rule| {
-            rule.when_tier.is_none_or(|tier| tier == request.tier)
-                && rule
-                    .when_tag
-                    .as_ref()
-                    .is_none_or(|tag| request.tags.contains(tag))
-        })
-        .and_then(|rule| {
-            let index = usize::try_from(attempt.saturating_sub(1)).ok()?;
-            rule.escalate.get(index)
-        });
+    let listed = listed_escalation(routing, request, attempt);
+    // A model the user listed to escalate to is held to the location the user wrote (the call's
+    // or the rule's), not to one only read from the rule's `use` list.
+    let written = request
+        .location
+        .or_else(|| matching_rule(routing, request).and_then(|rule| rule.location));
     if let Some(id) = listed {
         let named = TaskRequest {
-            named: Some(id.as_str()),
+            named: Some(id),
             ..request
         };
         let routed = route_noted(&rest, routing, fallback, named, local);
-        if acceptable(&routed, request.tier)
+        if acceptable(&routed, request.tier, written)
             && catalog
                 .iter()
-                .any(|c| &c.id == id && c.model.spec == routed.model.spec)
+                .any(|c| c.id == id && c.model.spec == routed.model.spec)
         {
             return Some(routed);
         }
@@ -81,9 +73,23 @@ pub fn escalate(
     let above = tier_above(failed_tier)?;
     let stronger = TaskRequest {
         named: None,
+        location,
         tier: above,
         ..request
     };
     let routed = route_noted(&rest, routing, fallback, stronger, local);
-    acceptable(&routed, above).then_some(routed)
+    acceptable(&routed, above, location).then_some(routed)
+}
+
+/// The model the user's `escalate` list names for this attempt (1 for the first retry).
+pub(crate) fn listed_escalation<'a>(
+    routing: &'a RoutingSettings,
+    request: TaskRequest<'_>,
+    attempt: u32,
+) -> Option<&'a str> {
+    let index = usize::try_from(attempt.saturating_sub(1)).ok()?;
+    matching_rule(routing, request)?
+        .escalate
+        .get(index)
+        .map(String::as_str)
 }

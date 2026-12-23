@@ -30,13 +30,7 @@ pub(crate) struct NamedRule<'a> {
 impl NamedRule<'_> {
     /// [`route_noted`] for a request that names a model: that model, or why not.
     pub(crate) fn route(&self, request: TaskRequest<'_>) -> Result<Routed, NamedUnavailable> {
-        let routed = route_noted(
-            self.catalog,
-            self.routing,
-            self.session,
-            request,
-            self.local,
-        );
+        let routed = self.router(request).route();
         let Some(named) = request.named else {
             return Ok(routed);
         };
@@ -83,25 +77,60 @@ impl NamedRule<'_> {
             ..request
         };
         let router = self.router(open);
-        let available: Vec<String> = self
+        // Hosted models are listed apart: naming one takes the work off this machine.
+        let mut local = Vec::new();
+        let mut hosted = Vec::new();
+        for row in self
             .catalog
             .iter()
             .filter(|c| c.model.spec != named && c.id != named && router.usable(c))
-            .filter(|c| !c.model.local || self.broken(&c.model.model).is_none())
-            .map(|c| {
-                let place = if c.model.local { "local" } else { "hosted" };
-                format!("{} ({}, {place})", c.id, c.model.spec)
-            })
-            .collect();
+        {
+            let entry = format!("{} ({})", row.id, row.model.spec);
+            if row.location == Location::Cloud {
+                hosted.push(entry);
+            } else if !row.model.local || self.broken(&row.model.model).is_none() {
+                local.push(entry);
+            }
+        }
+        let mut available = Vec::new();
+        if !local.is_empty() {
+            available.push(format!("local: {}", local.join(", ")));
+        }
+        if !hosted.is_empty() {
+            available.push(format!(
+                "hosted, so the task would leave this machine: {}",
+                hosted.join(", ")
+            ));
+        }
         NamedUnavailable {
             named: named.into(),
             reason,
             available: if available.is_empty() {
                 "none".into()
             } else {
-                available.join(", ")
+                available.join("; ")
             },
         }
+    }
+
+    /// The refusal for a task confined to `wanted` that `routed` would have taken out of it,
+    /// if it would.
+    pub(crate) fn left_location(
+        &self,
+        routed: &Routed,
+        wanted: Option<Location>,
+        request: TaskRequest<'_>,
+    ) -> Option<NamedUnavailable> {
+        let wanted = wanted.filter(|w| !is_in(self.catalog, &routed.model, *w))?;
+        let mut reason = format!(
+            "the task is confined to {} models, none of which can take it",
+            wanted.as_str()
+        );
+        for note in &routed.notes {
+            reason.push_str("; ");
+            reason.push_str(note);
+        }
+        Some(self.refusal(&routed.model.spec, reason, request))
     }
 
     fn router<'b>(&'b self, request: TaskRequest<'b>) -> Router<'b> {

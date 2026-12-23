@@ -110,6 +110,7 @@ impl BudgetGate for AsksAfterFirst {
 #[derive(Debug)]
 struct Runtime {
     url: String,
+    fails: bool,
 }
 
 impl LocalModels for Runtime {
@@ -118,7 +119,12 @@ impl LocalModels for Runtime {
     }
 
     fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
-        Box::pin(async move { Ok(LocalLease::new(self.url.clone(), Some(0), None, ())) })
+        Box::pin(async move {
+            if self.fails {
+                return Err("the model could not be loaded".into());
+            }
+            Ok(LocalLease::new(self.url.clone(), Some(0), None, ()))
+        })
     }
 }
 
@@ -156,6 +162,10 @@ struct Scenario {
     gate: Gate,
     /// The session runs an initiative turn.
     initiative: bool,
+    /// The local runtime cannot load the weak model, so its run fails.
+    weak_fails: bool,
+    /// A user rule's `escalate` list names the strong model.
+    listed: bool,
 }
 
 /// Runs one delegation to the weak model, which answers `CONFIDENCE: LOW`; returns how many
@@ -205,6 +215,7 @@ async fn run(scenario: Scenario) -> (usize, usize, Vec<String>) {
     let local: Option<Arc<dyn LocalModels>> = scenario.weak_local.then(|| {
         Arc::new(Runtime {
             url: weak.base_url.clone(),
+            fails: scenario.weak_fails,
         }) as Arc<dyn LocalModels>
     });
     let launcher: Option<Arc<dyn SessionLauncher>> = scenario
@@ -233,6 +244,14 @@ async fn run(scenario: Scenario) -> (usize, usize, Vec<String>) {
         ],
         routing: imperium_config::RoutingSettings {
             escalation_attempts: scenario.attempts,
+            rules: scenario
+                .listed
+                .then(|| imperium_config::RoutingRule {
+                    escalate: vec!["strong".into()],
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
             ..imperium_config::RoutingSettings::default()
         },
         clients: Default::default(),
@@ -287,7 +306,11 @@ async fn run(scenario: Scenario) -> (usize, usize, Vec<String>) {
             {
                 break;
             }
-            SessionEvent::TurnFailed { message } => panic!("the turn failed: {message}"),
+            SessionEvent::TurnFailed { message }
+                if event.agent_id == imperium_protocol::session::ROOT_AGENT =>
+            {
+                panic!("the turn failed: {message}")
+            }
             _ => {}
         }
     }
@@ -396,4 +419,36 @@ async fn nothing_is_escalated_on_an_initiative_turn() {
         !notices.iter().any(|n| n.contains("retrying")),
         "{notices:?}"
     );
+}
+
+#[tokio::test]
+async fn a_local_model_that_fails_is_never_retried_on_a_hosted_one() {
+    let (_, strong, notices) = run(Scenario {
+        attempts: 1,
+        access: "read",
+        weak_local: true,
+        weak_fails: true,
+        ..Scenario::default()
+    })
+    .await;
+    assert_eq!(strong, 0, "{notices:?}");
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("failed, but the stronger route")),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_hosted_model_the_users_escalate_list_names_takes_over_from_a_local_one() {
+    let (weak, strong, notices) = run(Scenario {
+        attempts: 1,
+        access: "read",
+        weak_local: true,
+        listed: true,
+        ..Scenario::default()
+    })
+    .await;
+    assert_eq!((weak, strong), (1, 1), "{notices:?}");
 }

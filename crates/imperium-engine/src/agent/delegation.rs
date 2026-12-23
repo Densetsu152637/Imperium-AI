@@ -328,9 +328,14 @@ impl Agent {
         // the model: its tier, its location, and the capabilities the task needs (tools, vision,
         // long context). The location in force is the call's, else a rule's. On a miss a named
         // model is refused; `inherit` routes normally, never from a local model to a hosted one.
-        let confined = crate::model::effective_location(&self.shared.routing, request(None));
-        let location_ok =
-            |local: bool| confined.is_none_or(|wanted| (wanted == Location::Local) == local);
+        let confined = crate::model::effective_location(
+            &self.shared.catalog,
+            &self.shared.routing,
+            request(None),
+        );
+        let location_ok = |model: &ResolvedModel| {
+            confined.is_none_or(|wanted| crate::model::is_in(&self.shared.catalog, model, wanted))
+        };
         // The tier is a floor only when the call (or a rule) sets one: the default is not a
         // requirement the file's model must meet, though rules written for it still match.
         let floor = if args.tier.is_some() {
@@ -365,7 +370,7 @@ impl Agent {
         };
         if let Some(def) = &named_def {
             if inherit_model {
-                let fits = location_ok(self.model.local)
+                let fits = location_ok(&self.model)
                     && self
                         .row_fits(&self.model.spec, request_by(None, None), floor)
                         .unwrap_or(true);
@@ -400,7 +405,7 @@ impl Agent {
                     floor.max(alias),
                     self.shared.local.as_deref(),
                 );
-                if !tiered.fell_back && location_ok(tiered.model.local) {
+                if !tiered.fell_back && location_ok(&tiered.model) {
                     routed = tiered;
                 } else {
                     file_notes.push(format!(
@@ -411,7 +416,7 @@ impl Agent {
                     ));
                 }
             } else if let Some(wanted) = file_model {
-                if location_ok(routed.model.local)
+                if location_ok(&routed.model)
                     && self
                         .row_fits(&routed.model.spec, request_by(None, None), floor)
                         .unwrap_or(true)
@@ -429,6 +434,11 @@ impl Agent {
                     ));
                 }
             }
+        }
+        // A task confined to a location never runs outside it: routing's last resort is the
+        // session's model, wherever that is.
+        if let Some(why) = named_rule.left_location(&routed, confined, request(None)) {
+            return Err(why.to_string());
         }
         let mut route_notes = routed.notes;
         let model = routed.model;
@@ -518,15 +528,7 @@ impl Agent {
         let retry = (!isolated && !writes && sub_harness.is_none()).then(|| Retry {
             tier,
             // Where the task was confined (the call's location, else a rule's) stays so.
-            location: crate::model::effective_location(
-                &self.shared.routing,
-                TaskRequest {
-                    tier,
-                    location,
-                    tags: &tags,
-                    ..TaskRequest::default()
-                },
-            ),
+            location,
             tags: tags.clone(),
             role: role.clone(),
             workspace: workspace.clone(),
@@ -1023,22 +1025,29 @@ impl Agent {
                 args.artefact_id
             ));
         };
-        let model = route(
-            &self.shared.catalog,
-            &self.shared.routing,
+        let named_rule = crate::model::NamedRule {
+            catalog: &self.shared.catalog,
+            routing: &self.shared.routing,
             // Only the root delegates, so this is the session's current model.
-            &self.model,
-            TaskRequest {
-                named: None,
-                tier: Tier::default(),
-                location: None,
-                tags: &[],
-                session: Some(&self.shared.session_id),
-                needs_tools: false,
-                deadline_s: None,
-            },
-            self.shared.local.as_deref(),
-        );
+            session: &self.model,
+            local: self.shared.local.as_deref(),
+        };
+        let request = TaskRequest {
+            named: None,
+            tier: Tier::default(),
+            location: None,
+            tags: &[],
+            session: Some(&self.shared.session_id),
+            needs_tools: false,
+            deadline_s: None,
+        };
+        let routed = named_rule.route(request).map_err(|why| why.to_string())?;
+        let confined =
+            crate::model::effective_location(&self.shared.catalog, &self.shared.routing, request);
+        if let Some(why) = named_rule.left_location(&routed, confined, request) {
+            return Err(why.to_string());
+        }
+        let model = routed.model;
         self.refuse_hosted_if_labelled(&model)?;
         let window = self.known_window(&model);
         // A chunk must leave the chunk agent room for its brief and its answer.
@@ -1928,10 +1937,19 @@ fn route_retry(
              holds labelled (secret) data, so it is not retried"
         ));
     }
-    // An unsure answer from a local model never sends the task off the machine.
-    if unsure && failed_local && !routed.model.local {
+    // Work that ran on a local model, failed or unsure, never leaves the machine unless the
+    // user's own `escalate` list names that hosted model for this attempt.
+    let listed =
+        crate::model::listed_escalation(&shared.routing, request, attempt).is_some_and(|wanted| {
+            shared
+                .catalog
+                .iter()
+                .any(|row| row.id == wanted && row.model.spec == spec)
+        });
+    if failed_local && !routed.model.local && !listed {
+        let how = if unsure { "was unsure" } else { "failed" };
         return Err(format!(
-            "{id} on {failed_spec} was unsure, but the stronger route {spec} is hosted, so it is not retried"
+            "{id} on {failed_spec} {how}, but the stronger route {spec} is hosted, so it is not retried (a rule's `escalate` list can name it)"
         ));
     }
     if let Some(gate) = &shared.budget_gate

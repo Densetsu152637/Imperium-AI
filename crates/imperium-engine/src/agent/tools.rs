@@ -645,9 +645,20 @@ impl Agent {
                     .filter(|text| !text.trim().is_empty()),
             })
             .await?;
-        Ok(format!(
-            "started session {id}; its report will arrive as a message when it finishes"
-        ))
+        let mut answer =
+            format!("started session {id}; its report will arrive as a message when it finishes");
+        if let Some(model) = args.model.as_deref()
+            && launcher.model_choice_ignored()
+        {
+            let runs_on = launcher
+                .started_model(&id)
+                .unwrap_or_else(|| "the default model".into());
+            answer.push_str(&format!(
+                ". The model you named, {model}, was ignored: on an initiative turn the daemon \
+                 chooses it. The session runs on {runs_on}"
+            ));
+        }
+        Ok(answer)
     }
 
     pub(super) fn load_skill(&self, arguments: &str) -> Result<String, String> {

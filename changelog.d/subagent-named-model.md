@@ -2,4 +2,4 @@
 section: Fixed
 ---
 
-- A subagent asked to use a model that is not available (not installed, too old a llama.cpp, stopped, or switched off) now fails with the model, the reason and the available models, so the delegating agent can choose again; before, the task could be routed to another model, a hosted one included. The same holds for a model named in an agent file, which is no longer passed over when the task requires something it lacks. `imperium config set` lets an agent narrow a task-scope setting again.
+- A named model that is not available now fails the task with the reason and the available models instead of routing it elsewhere, also for a model named in an agent file. A task confined to local models (by the call, a rule or a local `knowledge_model`) is refused rather than run on a hosted session model, and a failed local subagent is not retried on a hosted one unless your `escalate` list names it. `imperium config set` lets an agent narrow a task-scope setting again.
