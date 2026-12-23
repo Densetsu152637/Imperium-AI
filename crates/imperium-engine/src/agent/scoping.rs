@@ -12,6 +12,7 @@ use super::Agent;
 use crate::breakdown::Category;
 use crate::plan::PlanIds;
 use crate::scope::{self, PlanStepView, ScopeBook, ScopeChange, ScopeEvent, ScopeId};
+use crate::session::lock;
 
 /// The tool results that stay in the conversation, by message index.
 #[derive(Debug, Default)]
@@ -183,18 +184,24 @@ impl Agent {
 
     /// The workflow context in the messages before `cut` that a compaction carries
     /// ([`crate::compact::pinned_context`]); with task scopes on, without the references loaded
-    /// for a piece of work that is over.
+    /// for a piece of work that is over. A result that holds a required reference is never one of
+    /// those: the gate counts it as loaded, so only the fit to the window may leave it out.
     pub(super) fn carried_context(&self, cut: usize) -> String {
         if !self.scopes.enabled() {
             return crate::compact::pinned_context(&self.messages, &self.spans, cut);
         }
+        let required = lock(&self.required).clone();
         crate::compact::pinned_context_without(&self.messages, &self.spans, cut, &|index| {
-            let tool_call = match self.messages.get(index) {
-                Some(ChatMessage::Tool { tool_call_id, .. }) => tool_call_id.as_str(),
+            let (tool_call, content) = match self.messages.get(index) {
+                Some(ChatMessage::Tool {
+                    tool_call_id,
+                    content,
+                }) => (tool_call_id.as_str(), content.as_str()),
                 _ => return false,
             };
             self.scopes.is_over(self.scopes.scope_of(index))
                 && !self.scopes.is_pinned_call(tool_call)
+                && !crate::compact::kept::holds_any(content, &required)
         })
     }
 

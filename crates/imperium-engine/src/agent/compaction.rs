@@ -552,6 +552,7 @@ impl Agent {
             let after_tokens = after.total();
             if after_tokens <= budget {
                 let summarised_messages = u32::try_from(cut - 1).unwrap_or(u32::MAX);
+                let in_view = self.references_in_view();
                 self.messages = messages;
                 self.spans = spans;
                 // The tags were by message index, which the rebuild moved.
@@ -572,7 +573,7 @@ impl Agent {
                     // A resumed session may load a skill again that was left out.
                     kept_context: !references.dropped_skill,
                 });
-                self.give_up(&references);
+                self.give_up(&references, &in_view);
                 return Ok(ContextFit {
                     tokens: after_tokens,
                     context_window: Some(window),
