@@ -180,7 +180,8 @@ impl DaemonState {
                 model: resolved,
                 tier: Tier::default(),
                 location: Location::Local,
-                tags: Vec::new(),
+                // A projector beside the model lets it read images, as `model_has_vision` says.
+                tags: model.mmproj.iter().map(|_| "vision".to_string()).collect(),
                 named_only: true,
                 cpu_lane: false,
             });

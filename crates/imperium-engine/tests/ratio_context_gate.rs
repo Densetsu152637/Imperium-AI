@@ -16,7 +16,8 @@ use imperium_engine::ratio::{
     Harness, HarnessNamer, Keys, MemoryJournal, Program, SubagentHarness, SubagentHarnesses,
     compile,
 };
-use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
+use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionMemory, SessionOptions};
+use imperium_memory::{NewEntry, Scope, Store};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
     AgentEvent, Attachment, AttachmentKind, ContextCategory, PermissionDecision, ROOT_AGENT,
@@ -230,6 +231,7 @@ struct Setup {
     instructions: Option<String>,
     extensions: imperium_extensions::Extensions,
     report_inbox: Option<Arc<dyn imperium_engine::ReportInbox>>,
+    memory: Option<SessionMemory>,
 }
 
 impl Setup {
@@ -245,6 +247,7 @@ impl Setup {
             instructions: None,
             extensions: Default::default(),
             report_inbox: None,
+            memory: None,
         }
     }
 
@@ -294,7 +297,7 @@ impl Setup {
             tools: Vec::new(),
             notices: Vec::new(),
             extensions: self.extensions.clone(),
-            memory: None,
+            memory: self.memory.clone(),
             context: Some(Arc::new(context)),
             enforce: Enforce::RequiredBeforeAction,
             pre_approved: Vec::new(),
@@ -478,6 +481,91 @@ async fn append_turn_matches_native() {
         "{:?}",
         seen.notices
     );
+}
+
+/// `path`, a PNG, attached for a model that reads images.
+fn image_attachment(path: &Path) -> Attachment {
+    Attachment {
+        id: "a-shot".into(),
+        kind: AttachmentKind::Image,
+        mime: "image/png".into(),
+        vision: true,
+        ..attachment(path)
+    }
+}
+
+/// A turn with a file, an image and a recalled memory carries all three to the model, the image
+/// as an image part beside the message's text; the next turn's request still holds it.
+#[tokio::test]
+async fn a_ratio_turn_carries_attached_files_images_and_recalled_memories() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::new(data.path());
+    store
+        .save(NewEntry {
+            name: "launch-notes".into(),
+            description: "How launch notes are summarised".into(),
+            kind: "project".into(),
+            scope: Scope::Global,
+            body: "Summaries of launch notes are one line long.".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+    let setup = Setup {
+        memory: Some(SessionMemory {
+            store,
+            settings: Default::default(),
+            environment: None,
+        }),
+        ..Setup::new()
+    };
+    let notes = setup.root().join("notes.txt");
+    std::fs::write(&notes, "the launch code is 4242").unwrap();
+    let shot = setup.root().join("shot.png");
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\nfake").unwrap();
+    let (url, bodies) = serve(|_| text("done")).await;
+    let session = setup.session(&url, Some(harness(model_loop())));
+    let mut events = session.subscribe();
+    session
+        .send_with_attachments(
+            "summarise the launch notes".into(),
+            vec![attachment(&notes), image_attachment(&shot)],
+            SendMode::Queue,
+            None,
+            true,
+        )
+        .unwrap();
+    let seen = turn(&session, &mut events).await;
+    session.send("and again".into()).unwrap();
+    turn(&session, &mut events).await;
+    session.stop();
+
+    assert!(
+        !seen
+            .notices
+            .iter()
+            .any(|n| n.contains("not given to a Ratio harness")),
+        "{:?}",
+        seen.notices
+    );
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 2);
+    for body in bodies.iter() {
+        let messages = body["messages"].as_array().unwrap();
+        let first = messages.iter().find(|m| m["role"] == "user").unwrap();
+        let parts = first["content"].as_array().expect("content parts");
+        assert_eq!(parts.len(), 2, "{first}");
+        let sent = parts[0]["text"].as_str().unwrap();
+        for part in [
+            "the launch code is 4242",
+            "Summaries of launch notes are one line long.",
+            "summarise the launch notes",
+        ] {
+            assert!(sent.contains(part), "the message lacks {part:?}: {sent}");
+        }
+        assert_eq!(parts[1]["type"], "image_url");
+        let url = parts[1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/png;base64,"), "{url}");
+    }
 }
 
 #[tokio::test]
@@ -1227,4 +1315,205 @@ async fn a_doctrine_root_delegates_to_a_native_leaf_and_the_aedile_harness() {
             .iter()
             .all(|body| !body.to_string().contains("Claude-only sentinel"))
     );
+}
+
+/// A profile whose `@turn` frame has the tools `tools`: it never appends the turn's message (so
+/// nothing placed there opens the gate), calls `context_load` for `reference` itself, then
+/// writes `a.txt`. The reply says how the load ended.
+fn load_then_write_probe(tools: &str, reference: &str) -> Program {
+    let source = format!(
+        r#"meta {{ name: "ctx_load_probe", version: "0.1.0", description: "DCT-LANES/I5 test probe" }}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with {{ context: main, tools: [{tools}] }}
+{{
+  let l = result(|| tools.call_tool("context_load", json.encode({{ references: ["{reference}"] }})))
+  let w = result(|| tools.call_tool("write_file", json.encode({{ path: "a.txt", content: "x" }})))
+  let loaded = match l {{
+    Ok {{ value }} => "ok: {{value.text}}",
+    Err {{ error }} => "err: {{text.show(error)}}",
+  }}
+  let wrote = match w {{
+    Ok {{ value }} => "ok: {{value.text}}",
+    Err {{ error }} => "err: {{text.show(error)}}",
+  }}
+  {{ text: "load {{loaded}}; write {{wrote}}", status: ReplyStatus.done }}
+}}
+"#
+    );
+    compile_one("ctx_load_probe", source)
+}
+
+/// DCT-LANES/I5: a profile's tool set may name `context_load`, and the call then opens the gate
+/// for the profile's write. A set that leaves it out still refuses it and the gate stays closed:
+/// it reads project files, so no frame gets it unasked.
+#[tokio::test]
+async fn a_profile_whose_tool_set_names_context_load_opens_the_gate_with_it() {
+    for (tools, named) in [("context_load, write_file", true), ("write_file", false)] {
+        let setup = Setup::new();
+        let pack = setup.pack.path().file_name().unwrap().to_string_lossy();
+        let program = load_then_write_probe(tools, &format!("{pack}:AGENTS.md"));
+        let (url, _) = serve(|_| text("done")).await;
+        let session = setup.session(&url, Some(harness(program)));
+        let mut events = session.subscribe();
+        session.send("write a.txt".into()).unwrap();
+        let seen = turn(&session, &mut events).await;
+        session.stop();
+        assert_eq!(
+            setup.root().join("a.txt").is_file(),
+            named,
+            "tools: [{tools}]: {seen:?}"
+        );
+        if named {
+            assert!(
+                seen.finished.len() == 2 && seen.finished.iter().all(|(ok, _)| *ok),
+                "{seen:?}"
+            );
+        } else {
+            // The frame refuses the load before the agent sees it; the agent refuses the write.
+            assert!(
+                matches!(seen.finished.as_slice(), [(false, why)] if why.contains("workflow gate")),
+                "{seen:?}"
+            );
+        }
+    }
+}
+
+/// DCT-LANES/I5: the model of a profile whose tool set names `context_load` is offered it, and
+/// its call runs. A set that leaves it out does not offer it.
+#[tokio::test]
+async fn a_profiles_model_is_offered_context_load_when_its_tool_set_names_it() {
+    for (tools, offered) in [
+        (
+            ", tools: [context_load, write_file]",
+            vec!["context_load", "write_file"],
+        ),
+        (", tools: [write_file]", vec!["write_file"]),
+    ] {
+        let named = offered.contains(&"context_load");
+        let setup = Setup::new();
+        let (url, bodies) = serve(|body| match step(body) {
+            0 => call("context_load", json!({"references": required_refs(body)})),
+            _ => text("done"),
+        })
+        .await;
+        let session = setup.session(&url, Some(harness(model_loop_with_system(tools))));
+        let mut events = session.subscribe();
+        session.send("read the rules".into()).unwrap();
+        let seen = turn(&session, &mut events).await;
+        session.stop();
+        let first = lock(&bodies).first().cloned().unwrap();
+        let mut names: Vec<&str> = first["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, offered);
+        assert_eq!(
+            seen.finished.iter().any(|(ok, _)| *ok),
+            named,
+            "{tools}: {seen:?}"
+        );
+    }
+}
+
+/// DCT-LANES/I5: the turn input of a subagent a Ratio profile runs (the shipped Aedile, through
+/// its `@task` entry) carries every item its role's manifest requires, listed and with its text,
+/// before the brief, in the first request the profile makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_run_subagents_turn_input_carries_the_required_items() {
+    const BRIEF: &str = "Look at the lanes and report.";
+    let setup = Setup::new();
+    let pack = setup.pack.path();
+    std::fs::create_dir_all(pack.join("workflows")).unwrap();
+    for (file, content) in [
+        (
+            "imperium-workflow.toml",
+            "iwc = '1.2'\nname = 'lane-test'\n[hosts]\nimperium = 'IMPERIUM.md'\n[roles]\nleaf = ['workflows/AGENTS.leaf.md']\n",
+        ),
+        ("AGENTS.md", "Core sentinel"),
+        ("IMPERIUM.md", "Imperium host sentinel"),
+        ("workflows/AGENTS.leaf.md", "Leaf sentinel"),
+    ] {
+        std::fs::write(pack.join(file), content).unwrap();
+    }
+    let (url, bodies) = serve(|body| {
+        if body.to_string().contains("You are Aedile") {
+            return text(&doctrine_result("t1"));
+        }
+        match step(body) {
+            0 => call(
+                "spawn_agent",
+                json!({"brief": BRIEF, "harness": "user:aedile"}),
+            ),
+            1 => call("await_tasks", json!({})),
+            _ => text("root done"),
+        }
+    })
+    .await;
+    let session = setup.session_with(
+        &url,
+        None,
+        HarnessSettings::default(),
+        Some(Arc::new(Aedile)),
+    );
+    let mut events = session.subscribe();
+    session.send("delegate it".into()).unwrap();
+    let mut required = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(60), events.recv())
+            .await
+            .expect("an event within 60 s")
+            .unwrap();
+        match event.event {
+            SessionEvent::PermissionRequested { request_id, .. } => {
+                let _ = session.respond(request_id, PermissionDecision::Allow);
+            }
+            SessionEvent::ContextManifest { role, items, .. } if event.agent_id != ROOT_AGENT => {
+                assert_eq!(role, "leaf");
+                required.extend(
+                    items
+                        .into_iter()
+                        .filter(|item| item.required)
+                        .map(|item| item.reference),
+                );
+            }
+            SessionEvent::TurnCompleted { .. } if event.agent_id == ROOT_AGENT => break,
+            SessionEvent::TurnFailed { message } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    session.stop();
+
+    for file in ["AGENTS.md", "IMPERIUM.md", "workflows/AGENTS.leaf.md"] {
+        let reference = format!("lane-test:{file}");
+        assert!(required.contains(&reference), "{reference}: {required:?}");
+    }
+    let bodies = lock(&bodies);
+    let first = bodies
+        .iter()
+        .find(|body| body.to_string().contains("You are Aedile"))
+        .expect("the profile made a model call");
+    let input = first["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .find(|content| content.contains(BRIEF))
+        .expect("the brief is in the profile's conversation");
+    let (before, _) = input.split_once(BRIEF).unwrap();
+    for reference in &required {
+        assert!(
+            before.contains(&format!("- {reference} (required"))
+                && before.contains(&format!("<loaded reference=\"{reference}\">")),
+            "{reference} is not carried: {input}"
+        );
+    }
+    for sentinel in ["Core sentinel", "Imperium host sentinel", "Leaf sentinel"] {
+        assert!(before.contains(sentinel), "{sentinel}: {input}");
+    }
 }

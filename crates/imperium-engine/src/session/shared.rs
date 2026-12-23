@@ -517,10 +517,11 @@ pub(super) fn save_messages(
     journal: &std::path::Path,
     path: &std::path::Path,
     messages: &[imperium_api::ChatMessage],
+    parts: &HashMap<usize, crate::breakdown::Spans>,
     compacted: bool,
 ) {
     shared.agents.save_conversation(ROOT_AGENT, messages);
-    match serde_json::to_vec(messages) {
+    match serde_json::to_vec(&crate::stored::store(messages, parts)) {
         Ok(bytes) => {
             if let Err(error) = std::fs::write(path, bytes) {
                 tracing::warn!(path = %path.display(), %error, "could not save the conversation");

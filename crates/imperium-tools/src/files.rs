@@ -6,6 +6,7 @@ use tokio::io::AsyncReadExt;
 use crate::edit_match::replace_matches;
 use crate::edit_result::{MAX_DIFF_BYTES, changed_lines, changed_regions};
 use crate::file_locks::{self, FileGuard, hooks};
+use crate::syntax_note::syntax_note;
 use crate::{ToolError, Workspace, remote_files};
 
 /// Largest text returned to the model from one read, in characters (the line numbers and
@@ -378,6 +379,8 @@ pub(crate) async fn write_file(
     }
     let mut file = open_checked(workspace, path, &full, true).await?;
     let mut changed = None;
+    // What the syntax check compares with: nothing for a new file, unknown for one too large.
+    let mut before = (!existed).then(String::new);
     // The size first: a large old file is not read only to be found too large to compare.
     let comparable = file
         .metadata()
@@ -389,18 +392,19 @@ pub(crate) async fn write_file(
             .await
             .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
         changed = changed_lines(&old, content);
+        before = String::from_utf8(old).ok();
     }
     replace_contents(&mut file, content.as_bytes(), path).await?;
-    let mut out = format!(
-        "wrote {} bytes to {}",
-        content.len(),
-        workspace.display(&full)
-    );
+    let shown = workspace.display(&full);
+    let mut out = format!("wrote {} bytes to {shown}", content.len());
     if let Some(changed) = changed {
         let lines = if changed == 1 { "line" } else { "lines" };
         out.push_str(&format!(" ({changed} {lines} changed)"));
     }
-    Ok(out)
+    match before {
+        Some(before) => Ok(with_syntax_note(out, &shown, &before, content)),
+        None => Ok(out),
+    }
 }
 
 pub(crate) async fn edit_file(
@@ -417,7 +421,8 @@ pub(crate) async fn edit_file(
         let text = remote_files::read_text(workspace, path).await?;
         let (replaced, places) = replace_matches(&text, old, new, path, replace_all)?;
         let shown = remote_files::write(workspace, path, replaced.as_bytes()).await?;
-        return Ok(edited(&shown, &replaced, &places, replace_all));
+        let out = edited(&shown, &replaced, &places, replace_all);
+        return Ok(with_syntax_note(out, &shown, &text, &replaced));
     }
     let (full, _lock) = lock_target(workspace, path).await?;
     let mut file = open_checked(workspace, path, &full, false).await?;
@@ -430,7 +435,21 @@ pub(crate) async fn edit_file(
     let (replaced, places) = replace_matches(&text, old, new, path, replace_all)?;
     replace_contents(&mut file, replaced.as_bytes(), path).await?;
     let shown = workspace.display(&full);
-    Ok(edited(&shown, &replaced, &places, replace_all))
+    let out = edited(&shown, &replaced, &places, replace_all);
+    Ok(with_syntax_note(out, &shown, &text, &replaced))
+}
+
+/// `out` with a last line saying so when the change from `before` to `after` broke the file's
+/// syntax. It is below the first line, so [`without_content`] leaves it out.
+fn with_syntax_note(mut out: String, shown: &str, before: &str, after: &str) -> String {
+    if let Some(note) = syntax_note(shown, before, after) {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&note);
+        out.push('\n');
+    }
+    out
 }
 
 /// What a result of `edit_file` or `write_file` says without anything read from the file: the

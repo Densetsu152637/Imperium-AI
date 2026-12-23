@@ -48,8 +48,18 @@ export const FOLLOWING: FollowState = { following: true, leftAt: null, fresh: fa
 export type FollowEvent =
   /** The reader scrolled up (wheel, key, touch, or dragging the scroll bar): stop following now. */
   | { type: "up"; count: number }
-  /** The view scrolled: coming back to the bottom resumes following, moving up stops it. */
-  | { type: "scrolled"; metrics: ScrollMetrics; previousTop: number; count: number; threshold?: number }
+  /**
+   * The view scrolled: coming back to the bottom resumes following, moving up stops it. `previous` is
+   * the position before this one; `held` says the reader is holding the scroll bar.
+   */
+  | {
+      type: "scrolled";
+      metrics: ScrollMetrics;
+      previous: ScrollMetrics;
+      count: number;
+      held?: boolean;
+      threshold?: number;
+    }
   /** The transcript gained output (an entry or streamed text). */
   | { type: "output" }
   /** Jump to latest, a sent message, or another transcript: follow again. */
@@ -60,12 +70,21 @@ function leave(state: FollowState, count: number): FollowState {
 }
 
 /**
- * Whether a scroll that ended near the bottom means the reader came back to it: the view moved down,
- * or it sits at the very end because the content got shorter. A view that moved up is on its way
- * out: browsers scroll in steps, and the first ones are still within the threshold.
+ * Whether a scroll that ended near the bottom means the reader came back to it: the view moved down
+ * and got closer to the end, or it sits at the very end. Content that grows above the view moves the
+ * position down without bringing the end closer. A view that moved up is on its way out: browsers
+ * scroll in steps, and the first ones are still within the threshold.
  */
-const cameBack = (metrics: ScrollMetrics, previousTop: number): boolean =>
-  metrics.scrollTop > previousTop || (metrics.scrollTop < previousTop && distanceFromBottom(metrics) < 1);
+function cameBack(metrics: ScrollMetrics, previous: ScrollMetrics): boolean {
+  const distance = distanceFromBottom(metrics);
+  if (metrics.scrollTop === previous.scrollTop) return false;
+  // Half a pixel of give: browsers round the position they move along with content above.
+  return distance < 1 || (metrics.scrollTop > previous.scrollTop && distanceFromBottom(previous) - distance > 0.5);
+}
+
+/** Whether the reader, holding the scroll bar, moved the view up and off the very end, however little. */
+const draggedUp = (metrics: ScrollMetrics, previous: ScrollMetrics): boolean =>
+  metrics.scrollTop < previous.scrollTop && distanceFromBottom(metrics) >= 1;
 
 /** The next follow state after an event. */
 export function nextFollow(state: FollowState, event: FollowEvent): FollowState {
@@ -73,12 +92,13 @@ export function nextFollow(state: FollowState, event: FollowEvent): FollowState 
     case "up":
       return leave(state, event.count);
     case "scrolled":
+      if (event.held && draggedUp(event.metrics, event.previous)) return leave(state, event.count);
       if (atBottom(event.metrics, event.threshold)) {
-        return !state.following && cameBack(event.metrics, event.previousTop) ? FOLLOWING : state;
+        return !state.following && cameBack(event.metrics, event.previous) ? FOLLOWING : state;
       }
       // A view that moved up without reaching the bottom was scrolled by the reader (or to a
       // search hit); growth while following never moves it up, since it is pinned to the end.
-      return event.metrics.scrollTop < event.previousTop - 1 ? leave(state, event.count) : state;
+      return event.metrics.scrollTop < event.previous.scrollTop - 1 ? leave(state, event.count) : state;
     case "output":
       return state.following || state.fresh ? state : { ...state, fresh: true };
     case "resume":

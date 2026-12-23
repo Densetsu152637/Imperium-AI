@@ -82,7 +82,14 @@ impl DaemonState {
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
         // A remote runtime's folders are reached only through its client, a process on this
         // machine, so every tool would fail mid-run: refused before anything is copied.
-        let named = environment_id.and_then(|id| self.environments().get(id));
+        // A run that names only a folder takes the environment that already has it, as
+        // `claim_for_run` does below, so that environment's runtime is looked at here too. A
+        // folder that cannot be resolved here is refused further down.
+        let named = match environment_id {
+            Some(id) => self.environments().get(id),
+            None => project_dir
+                .and_then(|dir| self.environments().existing_for_folder(dir).ok().flatten()),
+        };
         if named.as_ref().is_some_and(|env| env.runtime.is_remote()) {
             return Err(CreateError::Runtime(
                 "an evaluation session starts no process on this machine, and this \

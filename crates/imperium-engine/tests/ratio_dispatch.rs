@@ -1080,7 +1080,8 @@ async fn a_headless_command_is_denied_without_a_throwaway_sandbox() {
         "headless",
         "run_command",
         json!({"command": "echo twin"}),
-        "err",
+        // Refused, not run and failed: a program must not take it for a change.
+        "floor",
     );
     c.mode = PermissionMode::Full;
     c.host_processes = false;

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use imperium_api::{ChatMessage, truncate_chars};
 
-use super::{REQUEST_OVERHEAD, carried, escape, parts, pieces, reference, summary_part};
-use crate::breakdown::{Category, INLINED_OPEN, Spans, estimate_tokens, restored_spans};
+use super::{REQUEST_OVERHEAD, carried, escape, parts, summary_part};
+use crate::breakdown::{Category, Spans, estimate_tokens, restored_spans};
 
 pub(super) const NOTICES_OPEN: &str = "<app-notices>";
 pub(super) const NOTICES_CLOSE: &str = "</app-notices>";
@@ -87,21 +87,6 @@ pub(crate) fn notices_block(
         .map(|text| format!("{NOTICE}{text}"))
         .collect();
     format!("{NOTICES_OPEN}\n{NOTICES_INTRO}{note}{texts}\n{NOTICES_CLOSE}")
-}
-
-/// The references whose text a turn's message carries because the turn requires them.
-pub(crate) fn inlined_references<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<String> {
-    messages
-        .flat_map(|content| {
-            parts(content, &restored_spans(content), Category::Manifest)
-                .into_iter()
-                .filter(|part| part.starts_with(INLINED_OPEN))
-                .flat_map(pieces)
-                .filter_map(reference)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .collect()
 }
 
 #[cfg(test)]

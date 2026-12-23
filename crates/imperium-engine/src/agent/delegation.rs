@@ -1,5 +1,7 @@
 use super::*;
 
+mod report;
+
 impl Agent {
     pub(super) async fn spawn_agent(&mut self, arguments: &str) -> Result<String, String> {
         #[derive(Deserialize)]
@@ -34,8 +36,14 @@ impl Agent {
             harness: Option<String>,
             #[serde(default)]
             budget: Option<SpawnBudget>,
+            #[serde(default)]
+            report_schema: Option<serde_json::Value>,
+            #[serde(default)]
+            repairs: Option<u32>,
         }
-        let args: Args = parse(arguments)?;
+        let mut args: Args = parse(arguments)?;
+        // The structured report the task must end with, checked before anything starts.
+        let report = crate::agents::ReportTask::asked(args.report_schema.take(), args.repairs)?;
         if args.brief.trim().is_empty() {
             return Err("brief must not be empty".into());
         }
@@ -183,6 +191,14 @@ impl Agent {
             knowledge.is_some(),
             args.budget.as_ref(),
         )?;
+        if report.is_some() && (args.single_call || knowledge.is_some() || sub_harness.is_some()) {
+            return Err(
+                "report_schema needs an ordinary subagent: a single_call one has no tools to \
+                 submit a report with, a knowledge agent answers questions, and a harness \
+                 subagent's harness decides its report"
+                    .into(),
+            );
+        }
         let mut tags = args.tags.clone();
         if knowledge.is_some() && !tags.iter().any(|tag| tag == "knowledge") {
             tags.push("knowledge".into());
@@ -542,6 +558,10 @@ impl Agent {
             // Kept with the subagent's record, so a resumed one is the same agent.
             self.shared.agents.set_named(&task_id, named.clone());
             agent = agent.with_named(named.clone());
+        }
+        if let Some(report) = report {
+            // Kept with the subagent's record, as its named agent is.
+            self.shared.agents.set_report(&task_id, report);
         }
         if isolated {
             agent = agent.writing();
@@ -1129,6 +1149,139 @@ impl Agent {
         ))
     }
 
+    /// `run_board`: gives one task to several peer agents on this agent's model, each with a slot
+    /// of its own, that share a board; waits for all of them and returns their answers. This agent
+    /// starts and collects them and has no place on the board.
+    pub(super) async fn run_board(&mut self, arguments: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Args {
+            task: String,
+            #[serde(default)]
+            agents: Option<u32>,
+        }
+        let args: Args = parse(arguments)?;
+        let task = args.task.trim();
+        if task.is_empty() {
+            return Err("task must not be empty".into());
+        }
+        let slots = self
+            .shared
+            .local
+            .as_deref()
+            .filter(|_| self.model.local)
+            .and_then(|local| local.slots(&self.model.model));
+        let count = crate::board::admit(
+            args.agents,
+            self.shared.harness.peer_board,
+            slots,
+            &self.model.spec,
+        )?;
+        if let Some(gate) = &self.shared.budget_gate
+            && let crate::BudgetVerdict::Blocked(message) = gate.check(&self.model.spec)
+        {
+            return Err(message);
+        }
+        let ids: Vec<String> = (0..count).map(|_| self.shared.next_task_id()).collect();
+        let board = Arc::new(crate::board::Board::new(&ids));
+        self.emit(SessionEvent::Notice {
+            message: format!(
+                "{}: {count} agents start on {} ({})",
+                board.id(),
+                self.model.spec,
+                ids.join(", ")
+            ),
+        });
+        // Every agent has its place before the first one runs.
+        for id in &ids {
+            self.shared.agents.set_board(id, Arc::clone(&board));
+        }
+        for (index, id) in ids.iter().enumerate() {
+            let brief = crate::board::brief(index + 1, ids.len(), task);
+            self.start_peer(id, brief, task);
+        }
+        // Asleep until they finish, so this agent's own slot is free for one of them.
+        let _waiting = self
+            .local_models()
+            .map(|local| local.waiting(&self.model.model, &self.holder()));
+        let mut reports = Vec::new();
+        for id in &ids {
+            // Kept in `tasks` while it runs: if this call is dropped, `await_tasks` still finds it.
+            // A steering message from the user pauses the agents, which ends the wait.
+            let Some(handle) = self.tasks.get_mut(id) else {
+                continue;
+            };
+            let joined = handle.await;
+            self.tasks.remove(id);
+            self.pausable_tasks.remove(id);
+            reports.push(match joined {
+                Ok(report) => report.render(REPORT_CHARS),
+                Err(error) => format!("## {id}\nthe subagent crashed: {error}"),
+            });
+        }
+        let summary = board.summary();
+        self.emit(SessionEvent::Notice {
+            message: summary.clone(),
+        });
+        Ok(format!("{summary}\n\n{}", reports.join("\n\n")))
+    }
+
+    /// Starts one agent of a board run on this agent's model, in this agent's folders and under
+    /// its permissions: an ordinary subagent that is not retried on another model.
+    fn start_peer(&mut self, id: &str, brief: String, task: &str) {
+        self.emit(SessionEvent::TaskSpawned {
+            task_id: id.to_string(),
+            brief: brief.clone(),
+            model: self.model.spec.clone(),
+            title: crate::title::task_title(None, task),
+            at_ms: Some(imperium_api::time::unix_ms()),
+        });
+        let mut agent = Agent::new_in(
+            id.to_string(),
+            Arc::clone(&self.shared),
+            self.model.clone(),
+            false,
+            "leaf".into(),
+            self.workspace.clone(),
+            None,
+        );
+        agent.labelled = self.labelled;
+        agent.inherit_loaded(&self.loaded_names());
+        self.launch_subagent(agent.pausable(), brief, id, None);
+    }
+
+    /// `board_post`: a note for the other agents of this agent's board.
+    pub(super) fn board_post(&self, arguments: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Args {
+            text: String,
+        }
+        let args: Args = parse(arguments)?;
+        let labels = self.labelled | self.shared.labels_of(&self.id);
+        self.own_board()?.post(&self.id, &args.text, labels)
+    }
+
+    /// `board_read`: what the other agents posted. A reader takes on the labels of what it read,
+    /// as it does those of a message from a labelled conversation.
+    pub(super) fn board_read(&self, arguments: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Args {
+            #[serde(default)]
+            from: Option<usize>,
+        }
+        let args: Args = parse(arguments)?;
+        let page = self.own_board()?.read(&self.id, args.from)?;
+        self.shared
+            .label_agent(&self.id, page.labels & !self.labelled);
+        Ok(page.text)
+    }
+
+    fn own_board(&self) -> Result<Arc<crate::board::Board>, String> {
+        self.shared
+            .agents
+            .board(&self.id)
+            .ok_or_else(|| "you have no place on a shared board".into())
+    }
+
     /// Pauses the agent, with no model calls, until the user answers the batch from any client.
     pub(super) async fn ask_user(&self, arguments: &str) -> Result<String, String> {
         #[derive(Deserialize)]
@@ -1480,7 +1633,7 @@ impl Agent {
                     if !task.paused {
                         self.finished_tasks.push(task.task_id.clone());
                     }
-                    let mut text = task.render(usize::MAX);
+                    let mut text = self.with_reports(task.render(usize::MAX), [&task]);
                     // A subagent that read a lot may be worth keeping for the tasks after it.
                     if task.ok
                         && !task.paused
@@ -1933,7 +2086,8 @@ pub(super) async fn run_escalating(
     }
     let max = shared.routing.escalation_attempts;
     let mut attempt = 0;
-    while needs_escalation(&report) && attempt < max {
+    // A report that never matched its schema is final: repairs, not routes, are its retries.
+    while needs_escalation(&report) && !report::mismatched(&shared, &id) && attempt < max {
         attempt += 1;
         let notice = |message: String| {
             shared.emitter.emit(&id, SessionEvent::Notice { message });
@@ -2107,6 +2261,10 @@ pub(super) async fn run_subagent(
         text.push_str("\n\n");
         text.push_str(&guidance);
     }
+    if let Some(guidance) = report::begin(&agent) {
+        text.push_str("\n\n");
+        text.push_str(&guidance);
+    }
     let mut outcome = agent.run_turn(text, None).await;
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.
@@ -2160,8 +2318,11 @@ pub(super) async fn run_subagent(
         .as_ref()
         .map(|sub| sub.harness.program.name.clone());
     outcome = stopped_on_cancel(outcome, harness.as_deref(), cancelled, queued);
+    // A report the task owes is asked for until it is accepted or its repairs are used up.
+    report::collect(&mut agent, &mut outcome).await;
     // A structured result the final message ends with is read, and asked for again while broken.
     let result = super::result::settle(&mut agent, &mut outcome, wants_result).await;
+    report::conclude(&agent, &mut outcome);
     if outcome.paused {
         // Paused for the user's steering message to the root: what still waited for it goes
         // back to the root in its status, and its state is kept to resume from.

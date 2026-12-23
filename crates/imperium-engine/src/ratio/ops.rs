@@ -25,10 +25,10 @@ use ::ratio::host::{
 };
 use ::ratio::{Labels, Value};
 use imperium_api::framing::ratio::frame_data;
-use imperium_memory::{Entry, Scope as MemoryScope, environment};
+use imperium_memory::{Confidence, Entry, Scope as MemoryScope, Share, environment};
 use serde_json::json;
 
-use super::{HostToolKind, MAIN_CONVERSATION, ModelEntry, RatioHost, ready};
+use super::{ConvMessage, HostToolKind, MAIN_CONVERSATION, ModelEntry, RatioHost, ready};
 use crate::{CheckpointError, SessionMemory, TurnCheckpoints};
 
 /// The label source of a memory the user marked private.
@@ -193,7 +193,11 @@ impl RatioHost {
                 self.once_per_turn(op)?;
                 let (message, data) = turn_parts(turn);
                 let (text, spans) = self.preamble.message_with_data(message, &data);
-                self.convs.append_turn_message(text, turn.scan(), spans)?;
+                self.convs.append_turn_message(
+                    ConvMessage::new("user", text, turn.scan())
+                        .with_images(self.preamble.images.clone()),
+                    spans,
+                )?;
                 self.note_labelled(id);
                 debug_assert_eq!(id, MAIN_CONVERSATION);
                 Ok(Value::unit())
@@ -209,7 +213,11 @@ impl RatioHost {
                 let (text, spans) = self
                     .preamble
                     .message(imperium_api::framing::ratio::frame_task(&brief));
-                self.convs.append_turn_message(text, task.scan(), spans)?;
+                self.convs.append_turn_message(
+                    ConvMessage::new("user", text, task.scan())
+                        .with_images(self.preamble.images.clone()),
+                    spans,
+                )?;
                 self.note_labelled(id);
                 Ok(Value::unit())
             }
@@ -1360,6 +1368,12 @@ fn named_memory(memory: &SessionMemory, name: &str, scope: Option<MemoryScope>) 
     if name.eq_ignore_ascii_case(environment::FILE_NAME) && scope != Some(MemoryScope::Global) {
         let file = memory.environment.as_ref()?;
         let text = file.read();
+        let sections = environment::sections(&text);
+        // The file as a whole is as private, as local and as unsure as any section of it.
+        let local = sections.iter().any(|s| s.share == Share::LocalOnly);
+        let inferred = sections
+            .iter()
+            .any(|s| s.confidence == Confidence::Inferred);
         return Some(Entry {
             name: environment::FILE_NAME.to_owned(),
             description: "The environment's memory".to_owned(),
@@ -1368,7 +1382,17 @@ fn named_memory(memory: &SessionMemory, name: &str, scope: Option<MemoryScope>) 
             created: String::new(),
             source: environment::FILE_NAME.to_owned(),
             body: environment::for_reading(&text),
-            private: environment::sections(&text).iter().any(|s| s.private),
+            private: sections.iter().any(|s| s.private),
+            share: if local {
+                Share::LocalOnly
+            } else {
+                Share::Default
+            },
+            confidence: if inferred {
+                Confidence::Inferred
+            } else {
+                Confidence::Confirmed
+            },
             path: std::path::PathBuf::new(),
         });
     }
@@ -1410,8 +1434,8 @@ fn hit_value(score: f64, entry: &Entry, query: &str, labels: Labels) -> Result<V
     .map_err(too_large)
 }
 
-/// A `MemoryEntry`, every field of it under `labels`. The store keeps no confidence, so it is
-/// the lower one.
+/// A `MemoryEntry`, every field of it under `labels`. Its confidence is always given as the lower
+/// one: most stored entries say nothing of theirs.
 fn entry_value(entry: &Entry, labels: Labels) -> Result<Value, HostError> {
     let text = |text: &str| Value::text(text).with_labels(labels);
     let micros = chrono::NaiveDate::parse_from_str(&entry.created, "%Y-%m-%d")

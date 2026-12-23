@@ -55,8 +55,8 @@ fn the_users_own_config_set_follows_the_verdict_of_its_tree() {
         Verdict::User,
         "the walk must reach the top of an unmarked tree here"
     );
-    // On Windows Unknown is expected until the daemon marks agents' commands with Job objects
-    // (follow-up node: positive agent identification on Windows).
+    // On Windows Unknown is expected with no daemon running: only a running daemon's agent job can
+    // show that a process is not an agent's (`imperium_local::caller`).
     let home = tempfile::tempdir().unwrap();
     let output = config_set(home.path(), false);
     let stderr = String::from_utf8_lossy(&output.stderr);

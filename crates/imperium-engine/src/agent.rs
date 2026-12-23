@@ -52,6 +52,7 @@ mod ejection;
 mod fork;
 mod left_out;
 mod marks;
+pub(crate) use left_out::GateRecord;
 mod memory;
 mod parallel;
 mod prompts;
@@ -249,6 +250,8 @@ pub(crate) struct Agent {
     loaded: Mutex<HashSet<String>>,
     /// The references the latest manifest requires, in its order.
     required: Mutex<Vec<String>>,
+    /// The app or another agent wrote the message of the root's running turn, not the user.
+    turn_from_app: bool,
     /// Whether the conversation was given the list of the workflow's other rules since it was last
     /// compacted ([`imperium_workflow::ContextIndex::catalogue`]).
     catalogue_given: std::sync::atomic::AtomicBool,
@@ -309,6 +312,9 @@ pub(crate) struct Agent {
     /// The gate of the harness call this agent is running for its Ratio harness, if any: the
     /// call starts through it, and a pending approval registers its withdrawal with it.
     dispatch_gate: Mutex<Option<Arc<crate::ratio::CallGate>>>,
+    /// The images the calls of the running tool round made for this agent's model, which take
+    /// their place after the round's results; `None` outside a round, where nothing would.
+    round_images: Mutex<Option<attachments::RoundImages>>,
     /// What refused the call running now before it ran, for a harness call's outcome.
     refused_by: Mutex<Option<crate::ratio::CallOutcome>>,
     /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
@@ -671,6 +677,7 @@ impl Agent {
             unloaded: Mutex::new(Vec::new()),
             loaded: Mutex::new(HashSet::new()),
             required: Mutex::new(Vec::new()),
+            turn_from_app: false,
             catalogue_given: std::sync::atomic::AtomicBool::new(false),
             skills_left_out: Mutex::new(HashSet::new()),
             small_context: Mutex::new(None),
@@ -692,6 +699,7 @@ impl Agent {
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
             dispatch_gate: Mutex::new(None),
+            round_images: Mutex::new(None),
             refused_by: Mutex::new(None),
             budget_stopped: false,
             declined_turn: Arc::default(),
@@ -917,21 +925,56 @@ impl Agent {
         &self.messages
     }
 
+    /// The recorded parts of its messages, by index.
+    pub(crate) fn spans(&self) -> &HashMap<usize, Spans> {
+        &self.spans
+    }
+
+    /// Who the text of a message counts as written by. Only the root is written to by the user and
+    /// by the app alike: a subagent's messages keep the user's category.
+    fn author(&self, user_typed: bool) -> Category {
+        if user_typed || self.id != ROOT_AGENT {
+            Category::User
+        } else {
+            Category::App
+        }
+    }
+
+    /// Notes whether the user typed the message the next turn answers.
+    pub(crate) fn set_turn_author(&mut self, user_typed: bool) {
+        self.turn_from_app = self.author(user_typed) == Category::App;
+    }
+
     /// The labels a resumed conversation holds, from the journal: every
     /// `conversation_labelled` event on this agent's main conversation.
     pub(crate) fn restore_labels(&mut self, history: &[AgentEvent]) {
         self.labelled |= journalled_labels(history, &[&self.id]);
     }
 
-    /// Continues an earlier conversation: its messages after the instructions, which stay
-    /// this agent's current ones.
+    /// [`Self::restore_recorded`] for a conversation stored as text alone.
     pub(crate) fn restore(&mut self, messages: Vec<ChatMessage>) {
-        let earlier = messages
-            .into_iter()
-            .skip_while(|message| matches!(message, ChatMessage::System { .. }));
+        self.restore_recorded(messages, HashMap::new());
+    }
+
+    /// Continues an earlier conversation: its messages after the instructions, which stay
+    /// this agent's current ones, with the parts stored for them (by index in `messages`).
+    pub(crate) fn restore_recorded(
+        &mut self,
+        messages: Vec<ChatMessage>,
+        parts: HashMap<usize, Spans>,
+    ) {
+        let skipped = messages
+            .iter()
+            .take_while(|message| matches!(message, ChatMessage::System { .. }))
+            .count();
         self.messages.truncate(1);
-        self.messages.extend(earlier);
+        self.messages.extend(messages.into_iter().skip(skipped));
         self.spans.retain(|index, _| *index == 0);
+        self.spans.extend(
+            parts
+                .into_iter()
+                .filter_map(|(index, parts)| Some((index.checked_sub(skipped)? + 1, parts))),
+        );
         self.last_reported = None;
         self.last_call = None;
         if self.can_delegate {

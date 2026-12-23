@@ -28,6 +28,11 @@
 //! agent decides it under the tool's or pseudo-tool's name, as it decides a provider's tool, and
 //! calls back what the host gave it only once it may run. No model can name one: a pseudo-tool is
 //! refused in a model's calls and in `tools.call_tool`.
+//!
+//! **Renamed tools.** An evaluation variant can give a tool another tool's name, and only the
+//! agent knows the variant's names. The checks above read the name a call carries, so in a frame
+//! that holds a call to less than the session does (`holds_less`) the agent refuses a call
+//! whose name stands for another of the engine's tools.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -185,6 +190,8 @@ enum GateState {
 /// One call's start-or-withdraw decision, made once under one lock.
 pub struct CallGate {
     state: Mutex<GateState>,
+    /// The call's frame has fewer tools than the session.
+    tools_narrowed: bool,
 }
 
 impl fmt::Debug for CallGate {
@@ -202,11 +209,25 @@ impl Default for CallGate {
     fn default() -> Self {
         CallGate {
             state: Mutex::new(GateState::Waiting(Vec::new())),
+            tools_narrowed: false,
         }
     }
 }
 
 impl CallGate {
+    /// The gate of a call from a frame; `tools_narrowed`: it has fewer tools than the session.
+    fn in_frame(tools_narrowed: bool) -> CallGate {
+        CallGate {
+            tools_narrowed,
+            ..CallGate::default()
+        }
+    }
+
+    /// Whether the call's frame has fewer tools than the session.
+    pub(crate) fn tools_narrowed(&self) -> bool {
+        self.tools_narrowed
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -550,6 +571,17 @@ pub fn call_scope(scope: &Scope) -> CallScope {
     }
 }
 
+/// Whether a frame holds a call to less than a session in `session` mode does: fewer tools
+/// (`tools_narrowed`), a deny or ask rule, folders, or another mode. A mode looser than the
+/// session's counts too, so the doubt falls on the side of refusing.
+pub(crate) fn holds_less(scope: &Scope, tools_narrowed: bool, session: PermissionMode) -> bool {
+    tools_narrowed
+        || !scope.rules.deny.is_empty()
+        || !scope.rules.ask.is_empty()
+        || scope.paths != Paths::Any
+        || call_scope(scope).mode != session
+}
+
 /// The frame's own check, before every other: the tool must be in the frame's tool set.
 ///
 /// # Errors
@@ -845,7 +877,7 @@ impl super::RatioHost {
                 node: frame.node,
                 width,
             },
-            gate: Arc::new(CallGate::default()),
+            gate: Arc::new(CallGate::in_frame(tools_narrowed)),
             desk: Arc::clone(&self.desk),
             tools_narrowed,
             turn_appended: *super::lock(&self.turn_appended),
@@ -1179,7 +1211,7 @@ impl super::RatioHost {
                         node: frame.node,
                         width: scope.width,
                     },
-                    gate: Arc::new(CallGate::default()),
+                    gate: Arc::new(CallGate::in_frame(tools_narrowed)),
                     desk: Arc::clone(&self.desk),
                     tools_narrowed,
                     turn_appended: *super::lock(&self.turn_appended),
@@ -1560,6 +1592,25 @@ mod tests {
         assert!(kept.truncated);
         // Without a working folder a relative path cannot be placed.
         assert!(within_folders(report(), None, &scope).changes.is_empty());
+    }
+
+    #[test]
+    fn a_frame_holds_less_than_the_session_when_anything_narrows_it() {
+        let full = PermissionMode::Full;
+        let mut session = Scope::session();
+        session.mode = Mode::Full;
+        assert!(!holds_less(&session, false, full));
+        assert!(holds_less(&session, true, full), "fewer tools");
+        assert!(holds_less(&session, false, PermissionMode::Plan), "a mode");
+        let mut folders = in_folder("/work");
+        folders.mode = Mode::Full;
+        assert!(holds_less(&folders, false, full), "folders");
+        let mut deny = session.clone();
+        deny.rules.deny.insert(Arc::from("write_file"));
+        assert!(holds_less(&deny, false, full), "a deny rule");
+        let mut ask = session;
+        ask.rules.ask.insert(Arc::from("write_file"));
+        assert!(holds_less(&ask, false, full), "an ask rule");
     }
 
     #[test]

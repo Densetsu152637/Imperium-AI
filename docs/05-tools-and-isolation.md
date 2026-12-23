@@ -340,10 +340,15 @@ sees trusted pointer, mouse, focus and key events in the order a person makes th
 styles and menus work. An element is named by the `ref_N` a read gave it (`ref`), which is
 scrolled into view (`DOM.scrollIntoViewIfNeeded`) and resolved to the centre of the part of its
 box that is in the viewport (`DOM.getContentQuads`), or a point of the viewport is named with
-`x` and `y` (CSS pixels from its top left corner; a point outside the viewport is refused). There
+`x` and `y` (pixels of `browser_screenshot`'s image, from its top left corner; a point outside the viewport is refused). There
 are no CSS selectors: a call that passes a `selector` fails before anything is asked, with an
 error naming `ref` and `x` and `y`. The tools:
 
+- `browser_screenshot { tab? }` shows the model the tab's viewport as an image. `browser_zoom { region: [left, top, right, bottom], tab? }` shows part of it, enlarged up to 4 times; `region` is in the screenshot's pixels.
+- An image is at most 1568 pixels a side, 1.152 megapixels and 2,000,000 characters of base64. One call hands over at most 8 images.
+- `x` and `y` of the input tools are pixels of the screenshot. They are CSS pixels unless the window is larger than an image may be; then the screenshot is scaled down and the tools scale the point back.
+- Credential fields, card numbers and Imperium keys are black in the image, and so is every embedded frame, since what is inside cannot be checked. The result says so. The boxes are painted in the browser before the image is scaled or returned. If the page keeps changing what has to be hidden, or text its styles draw has to be hidden and has no box, the call fails and no image is returned. A secret drawn as a picture (an `<img>`, a canvas, a video) is not recognised.
+- A model that reads images is shown them after the round's tool results. For another model, a Ratio harness or the MCP bridge, the model that describes attachments writes a description into the result, under the same `[attachments]` settings. If nothing can describe the image, the result and a notice say it was not seen.
 - `browser_navigate { url }`: an http or https URL in the active tab (returns the page like
   `browser_open`), or `back` or `forward` through the tab's history (an error at either end);
   `browser_tab_new { url? }` opens a blank tab or one on a URL. `browser_open` stays as an alias
@@ -1024,6 +1029,8 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 `browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
+
+**Telling an agent's command from yours (Windows).** Every command, hook and MCP server the daemon runs for an agent starts in a Windows Job Object the daemon owns. Its children join it and cannot break away from it, and it ends with the daemon. `imperium` checks that job when it must know who is calling: a process in the job is an agent's. A process outside it counts as yours only when every running daemon has its job and its parents lead back to Windows Explorer or the top of the process tree, with no agent, daemon or Windows service among them. Otherwise `imperium` cannot tell and refuses. With no daemon running it cannot tell either, so `imperium config set` still asks you to start the daemon first. If the daemon cannot make its job, it does not run agents' commands. This check is a guard, not a boundary: a command that sets out to can still start a program outside the job, by asking Windows Explorer to start it or by naming one of your own programs as its parent, and `imperium` can then take that program for yours.
 
 ### Headless runs over SSH
 
@@ -2537,10 +2544,26 @@ keys masked. It shows at most 20 lines (a longer change loses its middle, with a
 characters of a line, so about 1,000 tokens at most; with `replace_all` the first places, and a
 count of the ones left out. `write_file` over an existing local file of at most 1 MiB says how many
 lines changed.
+When the change left the file with broken syntax that it did not have before, the result of either
+ends with one more line, such as ``syntax check: this change left the `{` on line 2 without its
+closing `}` ``. The check covers Rust, TypeScript, JavaScript, Python, JSON and TOML files and
+looks only for brackets, strings and comments that do not close: it is not a parser, so a missing
+comma, keyword or indentation goes unnoticed, and in a `.tsx` or `.jsx` file (or a `.js` file with
+tags) only braces are counted, and a line is given only when a second reading, which takes every
+quote as text and reads no regular expression, finds a problem too. It gives no line for a file
+that was already broken, a text over 512 KiB, a line over 5,000 bytes, a header marked
+`@generated` or `DO NOT EDIT`, a `node_modules`, `target`, `dist` or `vendor` folder, `*.min.js`,
+`package-lock.json`, or a `write_file` on a remote workspace or over an existing file over 1 MiB.
+It reads only the text
+before and after the change, runs no program, and its words hold nothing from the file.
 Both show this only when a `read_file` of the path would run with nobody asked, both before and
 after the write; the question is the one asked of reads run ahead (rules, mode, safety floor, tool
 lists, skill limits, withheld workflow files, the harness frame, and any `tool.before` or
-`tool.after` hook for reads). Otherwise the result is the first line alone. `tool.before` and
+`tool.after` hook for reads). Otherwise the result is the first line alone. A built-in call at its
+turn, a read run ahead and this question make their checks in one function
+(`Agent::builtin_check`), so a rule added there holds for all three; only the hooks and the
+harness frame are applied to a call at its turn elsewhere (the hooks run, the frame answers at
+dispatch). `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every

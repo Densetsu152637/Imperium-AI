@@ -318,6 +318,9 @@ fn about(peer: &Peer, right: PoolRight) -> About<'_> {
 mod tests {
     use super::*;
     use imperium_config::MemorySecrets;
+    use imperium_remote_proto::keys::PairingSecret;
+    use imperium_remote_proto::noise::{Initiator, Mode, Responder};
+    use tokio::sync::mpsc;
 
     #[test]
     fn only_local_addresses_are_on_the_lan() {
@@ -371,5 +374,70 @@ mod tests {
             Err(PoolError::Key(_))
         ));
         assert_eq!(secrets.load(&name).unwrap().as_deref(), Some("not a key"));
+    }
+
+    /// One end of a connection in memory.
+    struct Pipe {
+        out: mpsc::UnboundedSender<Vec<u8>>,
+        from: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    impl channel::Frames for Pipe {
+        async fn send_frame(&mut self, frame: Vec<u8>) -> bool {
+            self.out.send(frame).is_ok()
+        }
+
+        async fn next_frame(&mut self) -> Option<Vec<u8>> {
+            self.from.recv().await
+        }
+    }
+
+    /// Both ends of a paired channel: the handshake is done.
+    fn links() -> (channel::Link<Pipe>, channel::Link<Pipe>) {
+        let (ours, theirs) = (NoiseKeypair::generate(), NoiseKeypair::generate());
+        let psk = PairingSecret::generate().derive_direct();
+        let (handshake, first) =
+            Initiator::start(Mode::Pairing(&psk), &ours, &theirs.public(), None).unwrap();
+        let (noise, reply) = Responder::read(Mode::Pairing(&psk), &theirs, None, &first)
+            .unwrap()
+            .accept()
+            .unwrap();
+        let ((to_them, from_us), (to_us, from_them)) =
+            (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let link = |out, from, noise| channel::Link {
+            socket: Pipe { out, from },
+            noise,
+        };
+        (
+            link(to_them, from_them, handshake.finish(&reply).unwrap()),
+            link(to_us, from_us, noise),
+        )
+    }
+
+    /// On a runtime of one thread the channel's task has not started when the revocation takes
+    /// the right, so it finds the right gone: the other computer is still told, and the
+    /// revocation waits for its answer.
+    #[tokio::test]
+    async fn a_revocation_before_the_channels_task_starts_still_tells_the_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorded = serde_json::json!([{
+            "id": "peer", "key": "00", "name": "other", "serves": true, "uses": false,
+            "paired_at": "2026-01-01T00:00:00Z",
+        }]);
+        std::fs::write(dir.path().join("peers.json"), recorded.to_string()).unwrap();
+        let pool = Arc::new(pool(dir.path()));
+        let peer: Peer = serde_json::from_value(recorded[0].clone()).unwrap();
+        let (ours, mut theirs) = links();
+        let other = tokio::spawn(async move {
+            let heard = theirs.hear().await;
+            theirs.say(&channel::Message::Dropped).await;
+            matches!(heard, Some(channel::Message::Revoked))
+        });
+
+        pool.open_channel(peer, PoolRight::Serves, ours);
+        let revoked = pool.revoke("peer", Some(PoolRight::Serves)).await.unwrap();
+
+        assert!(revoked.found && revoked.peer_told);
+        assert!(other.await.unwrap(), "the other computer heard it");
     }
 }

@@ -213,6 +213,29 @@ impl DaemonState {
         })
     }
 
+    /// What a new session says when chat is its environment's default while `harness.select`
+    /// names a Ratio harness, which such a session ran before session modes. `None` when nothing
+    /// is replaced: no selection, one that is the native loop, or one that cannot run now
+    /// (`/mode code` would not start it).
+    pub(super) fn chat_default_notice(
+        &self,
+        settings: &imperium_config::Settings,
+        project: Option<&Path>,
+        environment_id: Option<&str>,
+    ) -> Option<String> {
+        let spec = self.selected_harness_spec()?;
+        let choice = self
+            .select_harness(&spec, settings, project, environment_id)
+            .ok()?;
+        matches!(choice, Choice::Ratio(_)).then(|| {
+            format!(
+                "This session starts in chat, not in the profile harness.select names ({spec}). \
+                 The mode control under the conversation (/mode code in imperium chat) starts that \
+                 profile."
+            )
+        })
+    }
+
     /// The mode a new session starts in when nothing names one (D-mode, decided by the owner):
     /// chat in the Home environment; in a custom environment, code. No environment (a headless
     /// `imperium run` names none) counts as Home: chat. Code needs Ratio, so while

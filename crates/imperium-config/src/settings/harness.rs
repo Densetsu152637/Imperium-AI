@@ -94,6 +94,10 @@ pub struct HarnessSettings {
     /// run at the same time; 0 or 1 runs every call one after another. Results always go back
     /// in call order. Capped at 8.
     pub parallel_reads: u32,
+    /// Most agents one `run_board` call may put on a shared board, each on its own slot of the
+    /// session's local model; also the number used when the call names none. 0 (the default)
+    /// leaves the tool out. More than the runtime grants slots for is refused.
+    pub peer_board: u32,
     /// Offer the agent `run_script`: a short Python program whose functions are the agent's
     /// own tools, so it counts, filters and computes in a sandbox and only what it prints
     /// comes back. `auto` is on for an agent whose own model runs on this machine; a hosted
@@ -158,6 +162,7 @@ impl Default for HarnessSettings {
             clear_stale_results: true,
             clear_after_turns: 2,
             parallel_reads: 4,
+            peer_board: 0,
             code_mode: HarnessMode::Off,
             script_calls: 40,
             script_suspensions: 200,

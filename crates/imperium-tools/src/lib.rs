@@ -24,6 +24,7 @@ pub mod runtime;
 mod sandbox;
 mod sandbox_landlock;
 mod search;
+mod syntax_note;
 mod workspace;
 mod writer_trees;
 

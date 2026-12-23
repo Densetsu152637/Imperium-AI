@@ -63,25 +63,27 @@ impl Browser {
         clicks: u32,
     ) -> Result<String, String> {
         let point = self.locate(at).await?;
+        let shown = self.in_screenshot(point).await?;
         self.click_at(point, button, clicks).await?;
         self.settle().await;
         Ok(format!(
             "Clicked {} at ({}, {}).",
             at.label(),
-            point.0.round(),
-            point.1.round()
+            shown.0.round(),
+            shown.1.round()
         ))
     }
 
     async fn hover(&mut self, at: &Spot) -> Result<String, String> {
         let point = self.locate(at).await?;
+        let shown = self.in_screenshot(point).await?;
         self.mouse("mouseMoved", point, None, 0, 0).await?;
         tokio::time::sleep(Duration::from_millis(120)).await;
         Ok(format!(
             "Hovered over {} at ({}, {}).",
             at.label(),
-            point.0.round(),
-            point.1.round()
+            shown.0.round(),
+            shown.1.round()
         ))
     }
 
@@ -225,23 +227,31 @@ impl Browser {
         })
     }
 
-    /// The point to click for a spot: for a ref, the centre of the part of the element that is
-    /// in the viewport (scrolling it into view first); for a point, itself, which must be in
-    /// the viewport.
+    /// A point of the page as the agent names points: in the pixels of a screenshot.
+    async fn in_screenshot(&mut self, point: Point) -> Result<Point, String> {
+        let scale = self.window().await?.scale();
+        Ok((point.0 * scale, point.1 * scale))
+    }
+
+    /// The point to click for a spot, in CSS pixels: for a ref, the centre of the part of the
+    /// element that is in the viewport (scrolling it into view first); for a point, the place on
+    /// the page that pixel of a screenshot shows, which must be in the viewport.
     pub(super) async fn locate(&mut self, spot: &Spot) -> Result<Point, String> {
         let (width, height) = self.viewport_size().await?;
         match spot {
             Spot::At(x, y) => {
-                if *x >= width || *y >= height {
+                let scale = self.window().await?.scale();
+                let point = (x / scale, y / scale);
+                if point.0 >= width || point.1 >= height {
                     return Err(format!(
                         "({}, {}) is outside the viewport, which is {} by {} pixels; scroll first",
                         x.round(),
                         y.round(),
-                        width.round(),
-                        height.round()
+                        (width * scale).round(),
+                        (height * scale).round()
                     ));
                 }
-                Ok((*x, *y))
+                Ok(point)
             }
             Spot::Ref(reference) => {
                 let backend = self.node_of(reference).await?;

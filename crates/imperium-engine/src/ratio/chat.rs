@@ -7,7 +7,7 @@ use super::thinking::caps_itself;
 use super::*;
 
 /// A conversation's message as the chat request sends it: an assistant message with its calls,
-/// a tool result paired with its call by id.
+/// a tool result paired with its call by id, a user message with its images.
 pub(super) fn chat_message(m: &ConvMessage) -> ChatMessage {
     match m.role {
         "assistant" => ChatMessage::Assistant {
@@ -32,7 +32,10 @@ pub(super) fn chat_message(m: &ConvMessage) -> ChatMessage {
         "system" => ChatMessage::System {
             content: m.text.clone(),
         },
-        _ => ChatMessage::user(m.text.clone()),
+        _ => ChatMessage::User {
+            content: m.text.clone(),
+            images: m.images.clone(),
+        },
     }
 }
 
@@ -358,9 +361,27 @@ fn chat_labels(
     Ok(labels)
 }
 
+/// What the token estimates count of `messages`: them without their images, whose `data:` URLs are
+/// base64 that no model reads as text, and the tokens those images are counted as instead.
+pub(super) fn countable(messages: &[ChatMessage]) -> (Vec<ChatMessage>, u64) {
+    let mut images_seen = 0;
+    let texts = messages
+        .iter()
+        .map(|message| match message {
+            ChatMessage::User { content, images } => {
+                images_seen += images.len() as u64;
+                ChatMessage::user(content.clone())
+            }
+            other => other.clone(),
+        })
+        .collect();
+    (texts, images_seen * crate::breakdown::IMAGE_TOKENS)
+}
+
 /// Imperium's estimate of a request's input, for the usage of a reply that reports none.
 fn input_estimate(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) -> u64 {
-    let messages: u64 = messages
+    let (texts, image_tokens) = countable(messages);
+    let messages: u64 = texts
         .iter()
         .map(|m| estimate_tokens(&m.to_wire().to_string()))
         .sum();
@@ -368,16 +389,15 @@ fn input_estimate(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) ->
         .iter()
         .map(|t| estimate_tokens(&t.to_wire().to_string()))
         .sum();
-    messages + tools
+    messages + image_tokens + tools
 }
 
 /// The tokens a local model's slot reserves for a request.
 fn prompt_tokens(messages: &[ChatMessage], tools: &[imperium_api::ToolSpec]) -> u32 {
     let tools: Vec<String> = tools.iter().map(|t| t.to_wire().to_string()).collect();
-    crate::runtime::whole(crate::runtime::prompt_tokens(
-        messages,
-        tools.iter().map(String::as_str),
-    ))
+    let (texts, image_tokens) = countable(messages);
+    let text_tokens = crate::runtime::prompt_tokens(&texts, tools.iter().map(String::as_str));
+    crate::runtime::whole(text_tokens + image_tokens as f64)
 }
 
 impl RatioHost {
@@ -553,5 +573,27 @@ impl RatioHost {
             );
         }
         (steering, notices.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image is sent as an image part and counted as one image, not as its base64 text.
+    #[test]
+    fn an_image_is_sent_as_a_part_and_counted_by_the_image() {
+        let url = format!("data:image/png;base64,{}", "A".repeat(400_000));
+        let message = ConvMessage::new("user", "look", Labels::NONE);
+        let plain = input_estimate(&[chat_message(&message)], &[]);
+        let sent = [chat_message(&message.with_images(vec![url.clone()]))];
+        let wire = sent[0].to_wire();
+        assert_eq!(wire["content"][0]["text"], "look");
+        assert_eq!(wire["content"][1]["type"], "image_url");
+        assert_eq!(wire["content"][1]["image_url"]["url"], url.as_str());
+        assert_eq!(
+            input_estimate(&sent, &[]),
+            plain + crate::breakdown::IMAGE_TOKENS
+        );
     }
 }

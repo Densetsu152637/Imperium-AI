@@ -14,7 +14,7 @@ use crate::browser::page_model::parse_ref;
 pub(crate) enum Spot {
     /// An element, by the ref a read gave it.
     Ref(String),
-    /// A point of the viewport, in CSS pixels.
+    /// A point of the viewport, in screenshot pixels.
     At(f64, f64),
 }
 

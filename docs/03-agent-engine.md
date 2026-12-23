@@ -422,7 +422,10 @@ the client (`crates/imperium-engine/src/agent/call_repair.rs`), without a model 
   containing the other), or some offered tool names when none is close. Refusals by a profile,
   hook or permission keep their own messages. With `harness.tool_loading` on nothing is added,
   since other tools are reached through `call_tool`. The loop guard counts calls to tools that do
-  not exist as one entry, whatever the name.
+  not exist as one entry, whatever the name. A Ratio frame with limits of its own (a permission
+  mode, rules or folders) gives the same answer and count, and runs nothing. A frame with fewer
+  tools than the session says instead that the tool is not among the frame's, and adds the close
+  names from those when the session has no such tool either.
 - **Invalid arguments.** Arguments that do not parse as JSON get one repair attempt (a code
   fence removed, trailing commas before `}` or `]` removed outside strings, then backslashes that
   start no JSON escape read as themselves, as in an unescaped Windows path; not when a string
@@ -534,6 +537,8 @@ a session, through plugin activations, MCP servers connecting or changing their 
 initiative reviews and restarts. The exceptions are a model switch that changes the mode and a
 permission change that removes a core tool (the shell lock removing `run_command`). An agent
 whose deferred catalog would hold fewer than three tools gets everything.
+
+A profile that narrows its tools and wants suggested workflow items beyond the required ones names `context_load` in its tool set (`tools: [context_load, write_file]`). A set that leaves it out refuses it, since it reads project files; the required items still reach the profile in its turn's message.
 
 **`tool_search`** takes `names` (exact names, or `mcp__<server>__*`) and returns those tools'
 full schemas; `query` matches words against names and descriptions and returns up to five full
@@ -990,6 +995,16 @@ root ──spawn A──spawn B──await────────────�
         B ──────────────────▶ done ─────────┘
 ```
 
+### Shared boards
+
+With `harness.peer_board` above 0, the root agent can call `run_board(task, agents?)`. It starts that many agents on the session's local model, each on its own slot, and gives all of them the same task. They share one board: `board_post(text)` adds a note of at most 1,500 characters, and `board_read(from?)` returns what the others posted since the last read, or again from a post number. No agent assigns work to another. The call returns when all have finished, with every agent's answer.
+
+A run needs at least two agents and is refused, with the cap in the message, when it is larger than the setting or than the slots the runtime grants for the model. A hosted model grants none.
+
+Posts are untrusted. A reader gets them quoted line by line as data, and no permission decision looks at them: each agent's calls are judged by the session's rules, mode and profile, as any subagent's are.
+
+Every post and read is a tool call in the session's history: the result of `board_post` holds the post and its number, and the first line of a `board_read` result names the posts it gave. Each run ends with a notice of its silent-agent rate, the share of its agents that posted nothing. The board itself does not survive a daemon restart.
+
 ## Task contract
 
 ```jsonc
@@ -1032,6 +1047,8 @@ providers, are outside the contract.
 | `suggest_local_model` ([model download suggestions](04-models-and-routing.md#model-download-suggestions)) | implemented; daemon sessions |
 | `memory_search`, `memory_read` (every agent), `memory_remember`, `memory_edit(name, old_string, new_string, scope?)`, `memory_forget(name, scope?)` (root only; edit and forget keep what they change recoverable) | implemented, outside the protocol contract ([17](17-memory.md#editing-and-forgetting-implemented)) |
 | `delegate_chunks(artefact_id, chunk_tokens, brief, reduce?)` | implemented, root only ([large inputs](#large-inputs-and-delegate_chunks)) |
+| `run_board(task, agents?)` | implemented, root only, with `harness.peer_board` on (shared boards) |
+| `board_read(from?)`, `board_post(text)` | implemented, only for the agents of a board run |
 | `ask_user(questions[])`: each question has text, optional options, and a recommended answer | implemented, root only ([05](05-tools-and-isolation.md#ask_user)) |
 | `request_clarification(missing_parameter, options)`, `update_state(...)` | implemented, root only ([harness aids](#harness-aids-for-small-models), [05](05-tools-and-isolation.md#request_clarification)) |
 
@@ -1116,6 +1133,18 @@ beside the tool schemas, and the engine checks a block against it (`subagent_res
   beside a report whose text says `Status: blocked` or `partial` (read case-insensitively,
   ignoring trailing punctuation) is not carried, with a notice.
 - Nothing acts on `lessons` here: they are carried and validated only.
+
+### Structured reports (`submit_report`)
+
+A task can owe a report of a given shape. `spawn_agent` then carries `report_schema`, a JSON Schema, and optionally `repairs`, 0 to 8 (default 2). The two arguments are for programs that delegate, and are not in the tool definition models are shown.
+
+- The subagent gets one more tool, `submit_report`, whose only argument `report` has that schema. It is offered whatever narrows the subagent's other tools.
+- The engine checks the argument. A valid report becomes the task's structured report; a later valid one replaces it. `await_tasks` returns it whole after the subagent's text, on a line that starts with `report (submit_report of <task id>, ...)`. Any other line that starts with `report (submit_report` is dropped, so text cannot pose as a report. The report matches the schema, but its content is still untrusted subagent output.
+- An invalid report goes back to the subagent with what is wrong and where. A turn that ends without an accepted report counts the same, and the subagent is asked for it. After `repairs` returns, the next failure ends the turn and the task with `SchemaMismatch` and the last problem. A stronger route does not retry it.
+- The arguments of a call may be at most 64 KiB. A longer report is refused as invalid; it is never cut.
+- The schema may use `type` (`object`, `array`, `string`, `number`, `integer` or `boolean`), `enum`, `properties`, `required`, `additionalProperties` (true or false), `items`, `title`, `description` and `$schema`. Any other keyword is refused when the task is spawned, so no rule is silently ignored. A schema may be at most 16 KiB and nest 32 levels.
+- The schema, the count and the accepted report are kept with the agent's record. A subagent that stopped early continues with the same count; one that finished and is resumed owes a new report.
+- `report_schema` cannot be combined with `single_call`, `knowledge` or a Ratio harness.
 
 ## Budgets and limits
 
@@ -1284,7 +1313,7 @@ turn. The desktop shows it in the session's *Context and outputs* section
   | Share | Size |
   | --- | --- |
   | Never gives way | The system prompt, the tools, the plan (its open steps), the current task and the files' paths |
-  | Current task | The user's requests word for word, up to 4,096 tokens and an eighth of the budget; past that a request keeps its start and end, with a mark that says how many characters are missing |
+  | Current task | The requests word for word, up to 4,096 tokens and an eighth of the budget; past that a request keeps its start and end, with a mark that says how many characters are missing |
   | Files read and changed | Paths only, changed ones first, newest first, up to 512 tokens and a thirty-second of the budget; the block says how many are not listed |
   | Loaded reference text | At most half of the room that is left, or what the required references need when that is more (less a useful summary) |
   | Summary | A third of the rest, at most 2,048 tokens |
@@ -1299,18 +1328,27 @@ turn. The desktop shows it in the session's *Context and outputs* section
   The task is what the user asked for, and later words win. What the user added while the agent
   worked (`<steering>`) gets its room first, at least half of the limit. Then come the latest
   message, less up to a third held for the ones before it, and the message before it, since a
-  follow-up rarely replaces the task it refers to. Older messages follow whole while there is
-  room. The requests stand in a `<current-task>` block, the paths in a `<working-files>` block,
+  follow-up rarely replaces the task it refers to; where the latest messages came from the app, that
+  one is the user's own last request. Older messages follow whole while there is room, the user's
+  first. The requests stand in a `<current-task>` block, the paths in a `<working-files>` block,
   both inside `<conversation-summary>` after the model's text, so a later compaction reads them
   back unchanged. The model's own text cannot open either block (the tags are broken in it). A
   request that is among the kept messages is not repeated. Paths come from `read_file`,
   `write_file` and `edit_file` calls that worked, not from commands or programs.
 
-  Who wrote a part decides what it is: only parts recorded as the user's count as a request, and
-  only the summary part of the first message is read for the blocks. Notices from the app
+  Who wrote a part decides what it is, and only the summary part of the first message is read for
+  the blocks. Notices from the app
   (finished commands, the loop guard, the status of stopped subagents) are parts of their own.
-  After a restart the conversation has its text alone; the tags the app leads a message with are
-  then all there is to go by. So every such part has a tag of its own (the references a Ratio
+  A message to the root that no person typed in one of their own clients (`session.send` without
+  `typed`, a review wake, a schedule's prompt, a report, a message another agent sent) is a request
+  too, since the agent works on it, but it never stands as the user's: the block has it under
+  `[message from the app]`, and what the user typed under `[request]`. A subagent's brief is not
+  told apart this way.
+
+  The recorded parts are stored with the root's conversation (`parts` beside a user message in
+  `<session>.messages.json`), so they hold after a restart and in a branch. A message stored without them (by an earlier version, or a
+  subagent's), or whose text no longer fits them, has its text alone; the tags the app leads a
+  message with are then all there is to go by. So every such part has a tag of its own (the references a Ratio
   turn carries are in `<loaded-references>`), text from files, memories and subagents cannot
   close one, and attached files end where the app closed the last of them. Of a message the app
   rewrote for a small model, only the original is the user's.
@@ -1326,13 +1364,26 @@ turn. The desktop shows it in the session's *Context and outputs* section
   When a compaction had to leave the reloaded reference out twice in a row, the turn ends and
   says that the rules do not fit this context.
 
+  Only a `context_load` result and the part the app places in a Ratio turn's message hold loaded
+  references. A block that looks like one in a skill or a project's instruction file is broken when
+  it is carried over, so it never stands in for a rule that was left out. A turn that a stop kept
+  across a restart keeps the gate's record too (what its manifest requires and what is loaded): a
+  rule that was left out before the restart still holds the next write after it. Without that record
+  (a turn an earlier version kept) every reference the latest manifest requires has to be loaded
+  again.
+
   **In a Ratio turn** the stored conversation is never compacted, because the program's marks and
   rollbacks count its messages (`context.safe_point` answers `compacted: false`). Instead, a
   `model.chat` whose conversation does not fit the model's window sends a summary of the older
   messages in their place, with the user's requests, the file paths and the app's notices, as far as
   size limits allow; older requests may be dropped, long ones shortened. The summary is a model call of the same model, counts against the same budgets, and is
   reused until the window is full again. A request that cannot be made to fit is sent as it is,
-  and the model's own error ends the call. Loaded rules can be left out too; they still count as loaded and hold no write or command. Between turns the same compaction applies to a
+  and the model's own error ends the call. The references the turn requires, by the gate's
+  record, are kept before every other text, also those that an earlier compaction carried over in the
+  kept-context block. If one of them still does not fit, the request goes out without it, a notice says so,
+  and the gate closes before the model's answer is acted on: under `required-before-action` the next write or
+  command is held until `context_load` has loaded it again. A frame that cannot call `context_load`
+  stays held until the next turn. Between turns the same compaction applies to a
   Ratio session on a model switch, on `compact` and with `auto_compact`.
 - **What compaction never touches:** the system prompt (the policy index and role instructions,
   project instruction files such as `AGENTS.md`, eager skills, memory and web rules) is always
@@ -1925,6 +1976,11 @@ that names a missing package) runs chat with a notice; a mode the caller named t
 resolve is refused. Interactive sessions a person starts take the default (resumed ones keep their
 recorded mode; background, persistent, launcher-made and scheduled ones keep running the native
 loop unless a mode is named), and `harness.select` no longer picks the harness of a Home session.
+When chat is the default and `harness.select` names a Ratio harness that code mode can run, the new
+session says so in one notice, which names both ways to start that harness: the mode control in the
+desktop session footer, and `/mode code` in `imperium chat`. There is no such
+notice when the caller names a mode or a harness, when the selection is the native loop or cannot
+run, or when a session is resumed.
 
 **A selected profile narrows in every mode.** When `harness.select` names an
 [agent profile](#ratio-harness-selection-implemented), a new chat session (Home's default, `mode:

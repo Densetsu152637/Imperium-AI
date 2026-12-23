@@ -206,6 +206,9 @@ pub(crate) struct PermissionBroker {
     /// The latest requests taken back unanswered ([`PermissionBroker::cancel`]), oldest first and
     /// at most [`WITHDRAWN_KEPT`]: an answer to one is expired.
     pub(super) withdrawn: Mutex<std::collections::VecDeque<u64>>,
+    /// Requests the program that started the session answers, not the user
+    /// ([`PermissionBroker::note_program`]).
+    pub(super) by_program: Mutex<std::collections::HashSet<u64>>,
 }
 
 /// How many withdrawn requests the broker remembers, to refuse a late answer as expired. An
@@ -253,6 +256,20 @@ impl PermissionBroker {
             pending.insert(id, answer);
         }
         (id, receiver)
+    }
+
+    /// Notes that the answer about to come for a pending request is a program's. Called before the
+    /// answer is sent, so it is never taken for the user's; one of theirs that is on its way at
+    /// that moment counts as the program's.
+    pub(super) fn note_program(&self, id: u64) {
+        if self.is_pending(id) {
+            lock(&self.by_program).insert(id);
+        }
+    }
+
+    /// Whether a program answered the request; forgets it.
+    pub(crate) fn take_by_program(&self, id: u64) -> bool {
+        lock(&self.by_program).remove(&id)
     }
 
     pub(super) fn resolve(&self, id: u64, decision: PermissionDecision) -> Resolved {
@@ -456,11 +473,22 @@ pub(super) enum CutOff {
 
 /// The root's conversation as a stop halted it in the middle of a turn, kept so the turn can go
 /// on after a daemon restart.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 pub(super) struct HeldTurn {
     /// The message the turn answers: the daemon holds some messages' turns to limits.
     pub(super) message_id: Option<String>,
-    pub(super) messages: Vec<imperium_api::ChatMessage>,
+    pub(super) messages: Vec<crate::stored::StoredMessage>,
+    /// What the workflow gate knew; `None` in a file of an earlier version.
+    #[serde(default)]
+    pub(super) gate: Option<crate::agent::GateRecord>,
+}
+
+/// [`HeldTurn`] as it is written.
+#[derive(serde::Serialize)]
+struct KeptTurn<'a> {
+    message_id: Option<String>,
+    messages: Vec<crate::stored::MessageToStore<'a>>,
+    gate: crate::agent::GateRecord,
 }
 
 /// The root's last turn as a restart left it. The default is a new session's: none.
@@ -484,10 +512,16 @@ fn read_held_turn(scopes_dir: &Path) -> Option<HeldTurn> {
 
 impl Shared {
     /// Keeps the running turn's conversation while the root waits out a stop.
-    pub(crate) fn keep_held_turn(&self, messages: &[imperium_api::ChatMessage]) {
-        let held = HeldTurn {
+    pub(crate) fn keep_held_turn(
+        &self,
+        messages: &[imperium_api::ChatMessage],
+        parts: &HashMap<usize, crate::breakdown::Spans>,
+        gate: crate::agent::GateRecord,
+    ) {
+        let held = KeptTurn {
             message_id: self.controls.turn_message(),
-            messages: messages.to_vec(),
+            messages: crate::stored::store(messages, parts),
+            gate,
         };
         let path = held_turn_path(&self.scopes_dir);
         let written = serde_json::to_vec(&held)

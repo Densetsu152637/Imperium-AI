@@ -5,6 +5,8 @@
 //   re-rendering) keeps the view pinned to the bottom.
 // - A scroll up by wheel, key, touch, or the scroll bar stops following at once, even mid-stream,
 //   and growth no longer moves the view (the browser's scroll anchoring keeps the reader's place).
+//   A gesture that cannot move the transcript (it is short, or a scrolling area inside it takes the
+//   gesture) changes nothing.
 // - Scrolling back down to within `FOLLOW_THRESHOLD` of the bottom, `jump()`, or `resume()` (a sent
 //   message) follows again.
 
@@ -61,6 +63,23 @@ const isEditable = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || target.closest("input, textarea, select, [role=listbox], [role=menu]") !== null);
 
+/**
+ * Whether an upward gesture on `target` moves the transcript: the transcript has somewhere to go
+ * (`lastTop` covers a browser that already scrolled before the listener ran), and no scrolling area
+ * between the two takes the gesture.
+ */
+function movesUp(transcript: HTMLElement, target: EventTarget | null, lastTop: number): boolean {
+  if (Math.max(transcript.scrollTop, lastTop) <= 0) return false;
+  let node = target instanceof Element ? target : null;
+  for (; node && node !== transcript; node = node.parentElement) {
+    if (node.scrollHeight <= node.clientHeight) continue;
+    const style = getComputedStyle(node);
+    if (!/auto|scroll/.test(style.overflowY)) continue;
+    if (node.scrollTop > 0 || style.overscrollBehaviorY !== "auto") return false;
+  }
+  return true;
+}
+
 export function useFollowScroll({ count, activity, enabled, resetKey }: Options): FollowScroll {
   const ref = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<FollowState>(FOLLOWING);
@@ -69,7 +88,8 @@ export function useFollowScroll({ count, activity, enabled, resetKey }: Options)
   const follow = useRef(state);
   const live = useRef({ count, enabled });
   live.current = { count, enabled };
-  const lastTop = useRef(0);
+  // The position last seen, which the next scroll is compared with.
+  const last = useRef<ScrollMetrics>({ scrollTop: 0, scrollHeight: 0, clientHeight: 0 });
   const dragging = useRef(false);
 
   const dispatch = useCallback((event: FollowEvent) => {
@@ -85,15 +105,21 @@ export function useFollowScroll({ count, activity, enabled, resetKey }: Options)
     const element = ref.current;
     if (!element) return;
     element.scrollTop = element.scrollHeight;
-    lastTop.current = element.scrollTop;
+    last.current = metricsOf(element);
     setBottom(true);
   }, []);
 
   const settle = useCallback(() => {
     const element = ref.current;
     if (!element) return;
-    if (pinned()) snap();
-    else setBottom(atBottom(metricsOf(element)));
+    if (pinned()) {
+      snap();
+      return;
+    }
+    const metrics = metricsOf(element);
+    // Growth without a scroll is the new baseline. A moved view still has its scroll event to come.
+    if (metrics.scrollTop === last.current.scrollTop) last.current = metrics;
+    setBottom(atBottom(metrics));
   }, [snap]);
 
   // Another transcript starts followed, at its end.
@@ -117,19 +143,22 @@ export function useFollowScroll({ count, activity, enabled, resetKey }: Options)
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
-    const up = () => dispatch({ type: "up", count: live.current.count });
+    const up = (target: EventTarget | null) => {
+      if (movesUp(element, target, last.current.scrollTop)) dispatch({ type: "up", count: live.current.count });
+    };
 
     const onScroll = () => {
       const metrics = metricsOf(element);
-      dispatch({ type: "scrolled", metrics, previousTop: lastTop.current, count: live.current.count });
-      lastTop.current = metrics.scrollTop;
+      const { count } = live.current;
+      dispatch({ type: "scrolled", metrics, previous: last.current, count, held: dragging.current });
+      last.current = metrics;
       setBottom(atBottom(metrics));
     };
     const onWheel = (event: WheelEvent) => {
-      if (!event.ctrlKey && wheelScrollsUp(event.deltaY)) up();
+      if (!event.ctrlKey && wheelScrollsUp(event.deltaY)) up(event.target);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (!isEditable(event.target) && keyScrollsUp(event.key, event.shiftKey)) up();
+      if (!isEditable(event.target) && keyScrollsUp(event.key, event.shiftKey)) up(event.target);
     };
     let touchY: number | null = null;
     const onTouchStart = (event: TouchEvent) => {
@@ -137,7 +166,7 @@ export function useFollowScroll({ count, activity, enabled, resetKey }: Options)
     };
     const onTouchMove = (event: TouchEvent) => {
       const y = event.touches[0]?.clientY;
-      if (touchY !== null && y !== undefined && touchScrollsUp(touchY, y)) up();
+      if (touchY !== null && y !== undefined && touchScrollsUp(touchY, y)) up(event.target);
     };
     // A press on the element itself (not its content) is on the scroll bar or the padding: while
     // it is held the view is not pinned, so a drag up is not pulled back down.
@@ -146,6 +175,8 @@ export function useFollowScroll({ count, activity, enabled, resetKey }: Options)
     };
     const onPointerUp = () => {
       if (!dragging.current) return;
+      // The release can come before the last move's scroll event: look before letting go.
+      onScroll();
       dragging.current = false;
       settle();
     };

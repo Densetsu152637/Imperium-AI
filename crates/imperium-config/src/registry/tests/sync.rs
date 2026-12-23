@@ -45,6 +45,7 @@ const UNCLASSIFIED_KEYS: &[&str] = &[
     "media.image.comfyui_url",
     "media.image.endpoint",
     "media.image.model",
+    "memory.cloud",
     "memory.embedding_model",
     "memory.enabled",
     "memory.max_index_tokens",

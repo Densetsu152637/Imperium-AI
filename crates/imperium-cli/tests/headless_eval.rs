@@ -2274,6 +2274,44 @@ async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
     }
 }
 
+/// A run that names only a folder takes the environment that has it: a remote one is refused all
+/// the same. The folder is under Cargo's scratch folder, on the drive the tests run from, so that
+/// its path without the drive names it too.
+#[tokio::test]
+async fn a_folder_of_a_remote_environment_is_refused_before_it_is_copied() {
+    let daemon = Daemon::start("").await;
+    let mut client = daemon.client().await;
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let written = folder.path().to_str().unwrap().replace('\\', "/");
+    let posix = written
+        .split_once(':')
+        .map_or(written.as_str(), |(_, rest)| rest);
+    client
+        .call::<EnvironmentCreate>(EnvironmentCreateParams {
+            name: "Box".into(),
+            folders: vec![posix.into()],
+            runtime: Some(EnvironmentRuntime::Ssh {
+                host: "me@box".into(),
+            }),
+            ..EnvironmentCreateParams::default()
+        })
+        .await
+        .unwrap();
+    let params = eval_params(folder.path());
+    match client.call::<SessionEvalCreate>(params).await.unwrap_err() {
+        imperium_cli::client::ClientError::Rpc(error) => {
+            assert!(
+                error
+                    .message
+                    .contains("an evaluation session starts no process on this machine"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("expected an RPC error, got {other:?}"),
+    }
+}
+
 // ---- Ratio harnesses ----
 
 /// The user's configuration that lets a run take a Ratio harness.
@@ -2366,14 +2404,10 @@ async fn ratio_emperor_runs_a_real_loop_headless() {
         .iter()
         .filter(|b| b["tools"].as_array().is_some_and(|t| !t.is_empty()))
         .collect();
-    // The refused command reaches the harness as a failed call, which Emperor counts as one that
-    // may have changed files: it says so and asks for one more reply.
-    assert_eq!(main.len(), 4, "four model calls on the main conversation");
-    let notice = main[3].to_string();
-    assert!(
-        notice.contains("Changes made by run_command were not reviewed."),
-        "{notice}"
-    );
+    // The refused command is a denial, not a failed call: nothing ran, so Emperor reports no
+    // unreviewed change and asks for no further reply.
+    assert_eq!(main.len(), 3, "three model calls on the main conversation");
+    assert!(!reply.contains("not reviewed"), "{reply}");
     let offered = tool_names(main[0]);
     assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
     let results = paired_results(main[2]);

@@ -266,10 +266,21 @@ fn escape_item(text: &str) -> String {
 }
 
 /// The tools whose results are workflow context: loaded workflow companions and skills.
-const PINNED_TOOLS: [&str; 2] = ["context_load", "load_skill"];
+const PINNED_TOOLS: [&str; 2] = [CONTEXT_LOAD, "load_skill"];
 /// The one of them that can be loaded again at any time, so that with task scopes on a load made
 /// for one piece of work is let go with it. A skill is loaded once a session, so it always stays.
-const RELOADABLE_TOOL: &str = "context_load";
+const CONTEXT_LOAD: &str = "context_load";
+
+/// Where a text of the kept context comes from.
+#[derive(Clone, Copy)]
+enum Source {
+    /// A part of a user message the engine recorded as workflow context.
+    Part,
+    /// A `context_load` result.
+    References,
+    /// A `load_skill` result.
+    Skill,
+}
 
 /// The workflow context in `messages[1..cut]`, which a compaction keeps verbatim instead of
 /// summarising: the latest context manifest, the references `context_load` returned, and
@@ -277,8 +288,9 @@ const RELOADABLE_TOOL: &str = "context_load";
 /// project instruction files, and eager skills, is never summarised at all). Context carried
 /// over by an earlier compaction is carried again, each item once ([`kept::fit_references`] then
 /// leaves out what a small window has no room for): a manifest replaces the
-/// one before it, and a result that holds an earlier one replaces it. Empty when there is
-/// none.
+/// one before it, and a result that holds an earlier one replaces it. Only what the engine loaded
+/// as a reference reads as one: a block that imitates it in a skill or an instruction file is
+/// broken ([`kept::without_references`]). Empty when there is none.
 pub(crate) fn pinned_context(
     messages: &[ChatMessage],
     spans: &HashMap<usize, Spans>,
@@ -319,7 +331,12 @@ pub(crate) fn pinned_context_without(
         }
         items.push(item.to_string());
     };
-    let mut keep = |text: &str| {
+    let mut keep = |text: &str, source: Source| {
+        match source {
+            Source::Part => {}
+            Source::References => return add(text, false),
+            Source::Skill => return add(&kept::without_references(text), false),
+        }
         if let Some(inner) = text
             .strip_prefix(PINNED_HEAD)
             .and_then(|inner| inner.strip_suffix(PINNED_CLOSE))
@@ -328,7 +345,7 @@ pub(crate) fn pinned_context_without(
         } else if text.starts_with(instructions::OPEN) {
             // Instruction files met while exploring travel here too, one item per file.
             for (_, block) in instructions::blocks_in(text) {
-                add(&block, false);
+                add(&kept::without_references(&block), false);
             }
         } else {
             add(text, false);
@@ -350,7 +367,7 @@ pub(crate) fn pinned_context_without(
                     if category == Category::Manifest
                         && let Some(text) = content.get(range)
                     {
-                        keep(text);
+                        keep(text, Source::Part);
                     }
                 }
             }
@@ -358,15 +375,21 @@ pub(crate) fn pinned_context_without(
                 tool_call_id,
                 content,
             } => {
-                let pinned = names.get(tool_call_id.as_str()).is_some_and(|name| {
-                    PINNED_TOOLS.contains(&name.as_str())
-                        && !(name == RELOADABLE_TOOL && over(index))
-                });
-                if pinned
+                let source = names
+                    .get(tool_call_id.as_str())
+                    .filter(|name| {
+                        PINNED_TOOLS.contains(&name.as_str())
+                            && !(name.as_str() == CONTEXT_LOAD && over(index))
+                    })
+                    .map(|name| match name.as_str() {
+                        CONTEXT_LOAD => Source::References,
+                        _ => Source::Skill,
+                    });
+                if let Some(source) = source
                     && !content.starts_with("error")
                     && !content.contains("skill is already loaded")
                 {
-                    keep(content);
+                    keep(content, source);
                 }
             }
             ChatMessage::System { .. } => {}
