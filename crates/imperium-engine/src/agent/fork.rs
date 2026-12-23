@@ -520,6 +520,16 @@ impl Agent {
                 target.agent_id
             ));
         }
+        // A knowledge agent kept from before the session became local answers on its own model.
+        if let Some(model) = &fork_model
+            && self.shared.keeps_agent_off(&target.agent_id, &model.spec)
+        {
+            return Err(format!(
+                "{} answers on the hosted model {}, and this session is local, so the question \
+                 was not asked",
+                target.agent_id, model.spec
+            ));
+        }
         let mut pending =
             crate::knowledge::start_question(&self.shared, asker, target, question.to_string());
         // Asleep until the answer arrives, so the local runtime may swap this agent's model out

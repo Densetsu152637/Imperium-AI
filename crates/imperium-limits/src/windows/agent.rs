@@ -69,7 +69,7 @@ fn job_name(daemon: u32) -> String {
     format!(r"Local\ImperiumAgentCommands-{daemon}")
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 

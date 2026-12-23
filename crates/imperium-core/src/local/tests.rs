@@ -6,6 +6,7 @@ use imperium_local::gguf::GgufInfo;
 use imperium_local::hardware::Gpu;
 use imperium_local::scan::LocalModel;
 use imperium_local::supervisor::{LaunchFuture, LaunchSpec, Launcher, Server};
+use imperium_protocol::session::SessionEvent;
 
 use super::*;
 
@@ -376,81 +377,123 @@ fn daemon_defaulting_to_qwen4(home: &Path) -> Arc<crate::DaemonState> {
     crate::DaemonState::new(paths, settings, Some(runtime))
 }
 
-#[tokio::test]
-async fn a_default_that_becomes_unsupported_is_cleared_with_a_notice() {
-    let home = tempfile::tempdir().unwrap();
-    let state = daemon_defaulting_to_qwen4(home.path());
-    let supervisor = Arc::clone(&state.local_runtime().unwrap().supervisor);
-
-    supervisor.mark_support(Some(12_969));
-    state.clear_unsupported_default();
-    let listing = state.local_models();
-    assert_eq!(listing.default_model.as_deref(), Some("llamacpp:qwen4"));
-    assert_eq!(listing.default_notice, None);
-
-    // A rollback to an older llama.cpp.
-    supervisor.mark_support(Some(12_180));
-    state.clear_unsupported_default();
-    let listing = state.local_models();
-    assert_eq!(listing.default_model, None);
-    let notice = listing.default_notice.unwrap();
-    assert!(notice.contains("llamacpp:qwen4"), "{notice}");
-    assert!(notice.contains("b12969"), "{notice}");
-    assert!(notice.contains("imperium runtime update"), "{notice}");
-    // It is gone from the user's file too.
-    let saved = imperium_config::load(&Paths::under(home.path()), None, [])
+fn saved_default(home: &Path) -> Option<String> {
+    imperium_config::load(&Paths::under(home), None, [])
         .unwrap()
         .settings()
-        .unwrap();
-    assert_eq!(saved.models.default, None);
+        .unwrap()
+        .models
+        .default
 }
 
 #[tokio::test]
-async fn a_default_supported_again_has_no_notice_and_can_be_cleared_again() {
+async fn an_unsupported_default_stays_set_and_is_skipped_until_it_can_run() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon_defaulting_to_qwen4(home.path());
     let supervisor = Arc::clone(&state.local_runtime().unwrap().supervisor);
-    let make_default = || {
-        let paths = Paths::under(home.path());
-        let default = serde_json::json!("llamacpp:qwen4");
-        imperium_config::set_user_setting(&paths, "models.default", &default, []).unwrap();
-        crate::onboarding::apply_saved(&state, |next, fresh| {
-            next.models.default.clone_from(&fresh.models.default);
-        })
-        .unwrap();
+    let check = |state: &Arc<crate::DaemonState>| {
+        state.report_unsupported_default();
+        let listing = state.local_models();
+        assert_eq!(listing.default_model.as_deref(), Some("llamacpp:qwen4"));
         assert_eq!(
-            state.local_models().default_model.as_deref(),
+            saved_default(home.path()).as_deref(),
             Some("llamacpp:qwen4")
         );
+        listing.default_notice
     };
-    let assert_cleared = || {
-        state.clear_unsupported_default();
-        let listing = state.local_models();
-        assert_eq!(listing.default_model, None);
-        assert!(listing.default_notice.is_some());
-    };
-    supervisor.mark_support(Some(12_180));
-    assert_cleared();
+    let resolved = |state: &Arc<crate::DaemonState>| state.resolve_model(None).map(|m| m.spec);
 
-    // Set again by hand while it is still unsupported: the notice does not say it is not the
-    // default, and it is cleared again.
-    make_default();
-    assert_eq!(state.local_models().default_notice, None);
-    assert_cleared();
-
-    // The runtime is updated, and the model is made the default again.
     supervisor.mark_support(Some(12_969));
-    state.clear_unsupported_default();
-    assert_eq!(state.local_models().default_notice, None);
-    make_default();
-    state.clear_unsupported_default();
-    let listing = state.local_models();
-    assert_eq!(listing.default_model.as_deref(), Some("llamacpp:qwen4"));
-    assert_eq!(listing.default_notice, None);
+    assert_eq!(check(&state), None);
+    assert_eq!(resolved(&state).unwrap(), "llamacpp:qwen4");
 
-    // A rollback clears it again.
+    // A rollback to an older llama.cpp.
     supervisor.mark_support(Some(12_180));
-    assert_cleared();
+    let notice = check(&state).unwrap();
+    assert!(notice.contains("llamacpp:qwen4"), "{notice}");
+    assert!(notice.contains("b12969"), "{notice}");
+    assert!(notice.contains("setting is kept"), "{notice}");
+    let error = resolved(&state).unwrap_err().to_string();
+    assert!(error.contains("llamacpp:qwen4"), "{error}");
+    assert!(error.contains("b12969"), "{error}");
+    // A model named for the session is not replaced.
+    let named = state.resolve_model(Some("llamacpp:qwen4")).unwrap();
+    assert_eq!(named.spec, "llamacpp:qwen4");
+
+    // After a restart: a new daemon on the same files.
+    let restarted = daemon_defaulting_to_qwen4(home.path());
+    let fresh = Arc::clone(&restarted.local_runtime().unwrap().supervisor);
+    fresh.mark_support(Some(12_180));
+    assert!(check(&restarted).is_some());
+    assert!(resolved(&restarted).is_err());
+
+    // The runtime is updated: the default is used again, with nothing done.
+    fresh.mark_support(Some(12_969));
+    assert_eq!(check(&restarted), None);
+    assert_eq!(resolved(&restarted).unwrap(), "llamacpp:qwen4");
+}
+
+#[tokio::test]
+async fn a_session_skips_an_unsupported_default_and_never_takes_a_cloud_model() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let settings = settings(
+        "[models]\ndefault = \"llamacpp:qwen4\"\n[models.local]\nenabled = true\n\
+         [endpoints.cloud]\nbase_url = \"http://127.0.0.1:9\"\n\
+         [[models.catalog]]\nid = \"big\"\nspec = \"cloud:big\"\ntier = \"strong\"\nlocation = \"cloud\"\n",
+    );
+    let runtime = runtime_of(vec![qwen4("qwen4"), model("coder", 6)]);
+    let state = crate::DaemonState::new(paths, settings, Some(runtime));
+    state
+        .local_runtime()
+        .unwrap()
+        .supervisor
+        .mark_support(Some(12_180));
+    let project = tempfile::tempdir().unwrap();
+    let wait = || crate::SessionOptions {
+        may_wait_for_model: true,
+        ..crate::SessionOptions::default()
+    };
+    let told = |mut events: tokio::sync::broadcast::Receiver<
+        imperium_protocol::session::AgentEvent,
+    >| async move {
+        let mut seen = Vec::new();
+        while let Ok(Ok(event)) =
+            tokio::time::timeout(Duration::from_millis(500), events.recv()).await
+        {
+            if let SessionEvent::Notice { message } = event.event
+                && message.contains("default model")
+            {
+                seen.push(message);
+            }
+        }
+        seen
+    };
+
+    let (first, events) = state
+        .create_session_with(project.path().to_str().unwrap(), None, wait())
+        .unwrap();
+    assert_eq!(first.model(), None);
+    let notices = told(events).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("llamacpp:qwen4"), "{notices:?}");
+    assert!(notices[0].contains("b12969"), "{notices:?}");
+
+    // Told once since this daemon started.
+    let (second, events) = state
+        .create_session_with(project.path().to_str().unwrap(), None, wait())
+        .unwrap();
+    assert_eq!(second.model(), None);
+    assert_eq!(told(events).await, Vec::<String>::new());
+
+    // A session that cannot wait is refused with the reason.
+    let path = project.path().to_str().unwrap();
+    let Err(refused) = state.create_session_with(path, None, crate::SessionOptions::default())
+    else {
+        panic!("no session without a model");
+    };
+    let refused = refused.to_string();
+    assert!(refused.contains("b12969"), "{refused}");
 }
 
 #[tokio::test]

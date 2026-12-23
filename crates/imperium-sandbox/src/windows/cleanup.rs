@@ -162,5 +162,7 @@ mod tests {
         assert!(!open("D:NO_ACCESS_CONTROL"));
         // The built-in administrator is written by its alias.
         assert!(is_open_to("D:P(A;OICI;FA;;;LA)", "S-1-5-21-1-2-3-500"));
+        // So an elevated run of that account still reopens a folder closed to it.
+        assert!(!is_open_to("D:P(A;OICI;FA;;;SY)", "S-1-5-21-1-2-3-500"));
     }
 }

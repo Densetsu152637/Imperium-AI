@@ -1,4 +1,5 @@
-//! A harness agent's persistent store and its journal.
+//! A harness agent's persistent store and its journal, and the session's commitments
+//! ([`CommitmentStore`], at the end of this file).
 //!
 //! Every agent that runs a harness has one Ratio [`SessionStore`] for the life of its session,
 //! given to every turn. After every turn, completed or not, the records it took
@@ -16,12 +17,17 @@
 //! empty, on a new chain, with a notice. So a journal rolled back on its own loses entries; it
 //! never brings back an older value, or a value without its labels.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ::ratio::SessionStore;
+use ::ratio::host::{DeniedBy, HostError};
+use ::ratio::interp::commitments::KeySet;
 use ::ratio::tape::redaction_digest;
+use imperium_api::framing::ratio::frame_data;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 /// The notice of a store that was discarded on resume.
 pub const DISCARDED: &str = "harness state was discarded: the journal does not match its record";
@@ -385,5 +391,542 @@ impl AgentStore {
         self.epoch = epoch;
         self.last = mac;
         Ok(Some(batch))
+    }
+}
+
+// ---- commitments ----
+
+/// The most characters of a commitment's statement.
+pub const MAX_STATEMENT_CHARS: usize = 400;
+
+/// The most sources a commitment's basis names.
+pub const MAX_BASIS: usize = 64;
+
+/// The most bytes of one source in a basis.
+const MAX_BASIS_BYTES: usize = 1024;
+
+/// The most records after which a commitment store takes no more writes from programs. The
+/// host's own `stale` records are never refused.
+const MAX_COMMITMENT_RECORDS: usize = 10_000;
+
+/// The author of the records the host writes itself.
+const HOST_AUTHOR: &str = "host";
+
+/// What a commitment is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitmentKind {
+    Finding,
+    Decision,
+    Question,
+}
+
+impl CommitmentKind {
+    /// The kind Ratio names `name`.
+    pub fn parse(name: &str) -> Option<CommitmentKind> {
+        [Self::Finding, Self::Decision, Self::Question]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+    }
+
+    /// Its name in Ratio's `CommitmentKind`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Finding => "finding",
+            Self::Decision => "decision",
+            Self::Question => "question",
+        }
+    }
+}
+
+/// Where a commitment stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitmentStatus {
+    Proposed,
+    Accepted,
+    Contested,
+    Superseded,
+    Stale,
+}
+
+impl CommitmentStatus {
+    /// The status Ratio names `name`.
+    pub fn parse(name: &str) -> Option<CommitmentStatus> {
+        [
+            Self::Proposed,
+            Self::Accepted,
+            Self::Contested,
+            Self::Superseded,
+            Self::Stale,
+        ]
+        .into_iter()
+        .find(|status| status.name() == name)
+    }
+
+    /// Its name in Ratio's `CommitmentStatus`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Accepted => "accepted",
+            Self::Contested => "contested",
+            Self::Superseded => "superseded",
+            Self::Stale => "stale",
+        }
+    }
+
+    /// Whether an entry in this state can no longer be the basis of another.
+    fn gone(self) -> bool {
+        matches!(self, Self::Superseded | Self::Stale)
+    }
+}
+
+/// A commitment as it was written. Its statement and basis are data, whoever wrote them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitmentEntry {
+    /// `commitment:<n>`: never the id of a chunk, so a basis names one or the other.
+    pub id: Arc<str>,
+    /// The key the interpreter derived from a declared target.
+    pub key: Arc<str>,
+    pub kind: CommitmentKind,
+    pub statement: Arc<str>,
+    /// What the conclusion rests on: chunk ids, or the ids of other commitments.
+    pub basis: Vec<Arc<str>>,
+    pub author: Arc<str>,
+    pub supersedes: Option<Arc<str>>,
+}
+
+/// One record of a commitment store's journal, which only grows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitmentRecord {
+    Entry(CommitmentEntry),
+    Status {
+        id: Arc<str>,
+        status: CommitmentStatus,
+        author: Arc<str>,
+    },
+}
+
+/// A commitment as it stands: the entry, its status and its key's epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commitment {
+    pub entry: CommitmentEntry,
+    pub status: CommitmentStatus,
+    pub epoch: i64,
+}
+
+/// What an author proposes on a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    pub key: Arc<str>,
+    pub kind: CommitmentKind,
+    pub statement: String,
+    pub basis: Vec<String>,
+}
+
+/// The commitments a job's brief carries (C1): the current ones on the keys it may touch, so it
+/// decides with the others' decisions in view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BriefSlice {
+    /// Every entry on the keys but the superseded ones, oldest first. A `stale` or `contested`
+    /// one is kept, with its status.
+    pub entries: Vec<Commitment>,
+    /// Each key's epoch as the slice was taken (0: nothing written), for a later `cas`.
+    pub epochs: BTreeMap<Arc<str>, i64>,
+}
+
+impl BriefSlice {
+    /// The slice as a brief shows it: one framed data block (C9), a JSON object a line, so no
+    /// statement can pass for another entry or for an instruction. `None` without an entry.
+    pub fn text(&self) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = self
+            .entries
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": &*c.entry.id,
+                    "key": &*c.entry.key,
+                    "kind": c.entry.kind.name(),
+                    "status": c.status.name(),
+                    "epoch": c.epoch,
+                    "author": &*c.entry.author,
+                    "statement": &*c.entry.statement,
+                    "basis": c.entry.basis.iter().map(|b| &**b).collect::<Vec<&str>>(),
+                    "untrusted": true,
+                })
+                .to_string()
+            })
+            .collect();
+        Some(frame_data("commitments", &lines.join("\n")))
+    }
+}
+
+/// The findings, decisions and questions the agents of a session share (Ratio chapter 06,
+/// `commitments`; the rules are the context-chunking design's).
+///
+/// - **Brief slices (C1).** [`brief`](Self::brief) gives the current entries on a job's keys.
+/// - **One owner per decision key (C2).** The first author of a `decision` on a key owns it.
+///   Another may add findings and questions there, and change nothing.
+/// - **Compare and set (C3).** Every write on a key raises its epoch; a status change carries
+///   the epoch its author read, and any other is refused.
+/// - **Stale basis (C4).** When a source is superseded, every entry that rests on it, directly or
+///   through another entry, becomes `stale`. Nothing new may rest on it, and an entry that does
+///   takes no other status.
+///
+/// The journal is append-only and lives in memory, for the life of the session. Each method takes
+/// the store's lock once, so its check and its write are one step.
+#[derive(Debug, Default)]
+pub struct CommitmentStore {
+    ledger: Mutex<Ledger>,
+}
+
+#[derive(Debug, Default)]
+struct Ledger {
+    journal: Vec<CommitmentRecord>,
+    /// Each entry's current status.
+    statuses: HashMap<Arc<str>, CommitmentStatus>,
+    epochs: BTreeMap<Arc<str>, i64>,
+    /// Who owns each decision key.
+    owners: HashMap<Arc<str>, Arc<str>>,
+    /// The sources the host was told are superseded.
+    retired: HashSet<Arc<str>>,
+}
+
+fn attenuated(message: String) -> HostError {
+    HostError::Denied {
+        by: DeniedBy::Attenuation,
+        message,
+    }
+}
+
+fn refused(message: String) -> HostError {
+    HostError::Invalid { message }
+}
+
+fn check_statement(statement: &str) -> Result<(), HostError> {
+    if statement.chars().count() > MAX_STATEMENT_CHARS {
+        return Err(refused(format!(
+            "a commitment's statement is at most {MAX_STATEMENT_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+impl CommitmentStore {
+    fn lock(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every entry on `keys`, oldest first, the superseded ones included.
+    pub fn read(&self, keys: &KeySet) -> Vec<Commitment> {
+        let ledger = self.lock();
+        ledger.on(keys).map(|e| ledger.view(e)).collect()
+    }
+
+    /// The brief slice of a job that may touch `keys` (C1).
+    pub fn brief(&self, keys: &KeySet) -> BriefSlice {
+        let ledger = self.lock();
+        let entries = ledger
+            .on(keys)
+            .map(|e| ledger.view(e))
+            .filter(|c| c.status != CommitmentStatus::Superseded)
+            .collect();
+        let epochs = match keys {
+            KeySet::All => ledger.epochs.clone(),
+            KeySet::Keys(keys) => keys
+                .iter()
+                .map(|key| (Arc::clone(key), ledger.epoch(key)))
+                .collect(),
+        };
+        BriefSlice { entries, epochs }
+    }
+
+    /// The journal, oldest first.
+    pub fn journal(&self) -> Vec<CommitmentRecord> {
+        self.lock().journal.clone()
+    }
+
+    /// Appends a proposal. A `decision` claims its key for the author.
+    ///
+    /// # Errors
+    ///
+    /// `Denied { by: attenuation }` for a decision on another author's key (C2); `Invalid` for a
+    /// stale basis (C4), a statement or basis over its limit, or a full store.
+    pub fn propose(&self, author: &str, proposal: Proposal) -> Result<Commitment, HostError> {
+        check_statement(&proposal.statement)?;
+        if proposal.basis.len() > MAX_BASIS
+            || proposal.basis.iter().any(|b| b.len() > MAX_BASIS_BYTES)
+        {
+            return Err(refused(format!(
+                "a commitment's basis is at most {MAX_BASIS} sources of at most \
+                 {MAX_BASIS_BYTES} bytes"
+            )));
+        }
+        let mut ledger = self.lock();
+        ledger.check_room()?;
+        let basis: Vec<Arc<str>> = proposal.basis.into_iter().map(Arc::from).collect();
+        ledger.check_basis(&basis)?;
+        if proposal.kind == CommitmentKind::Decision {
+            match ledger.owners.get(&proposal.key) {
+                Some(owner) if &**owner != author => {
+                    return Err(attenuated(format!(
+                        "the decision key `{}` is owned by `{owner}`: another author may add only \
+                         findings and questions there (C2)",
+                        proposal.key
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    ledger
+                        .owners
+                        .insert(Arc::clone(&proposal.key), Arc::from(author));
+                }
+            }
+        }
+        let id = ledger.next_id();
+        Ok(ledger.append(CommitmentEntry {
+            id,
+            key: proposal.key,
+            kind: proposal.kind,
+            statement: Arc::from(proposal.statement),
+            basis,
+            author: Arc::from(author),
+            supersedes: None,
+        }))
+    }
+
+    /// Sets an entry's status when its key is still at `expect_epoch` (C3). `writable` is the
+    /// keys the author may write.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound`; `Denied { by: attenuation }` for a key outside `writable` or another author's;
+    /// `Invalid` for another epoch (C3), a basis that is stale (C4, unless the status is
+    /// `stale`), a superseded entry, `superseded` itself (which only
+    /// [`supersede`](Self::supersede) sets), or a full store.
+    pub fn cas(
+        &self,
+        author: &str,
+        id: &str,
+        expect_epoch: i64,
+        status: CommitmentStatus,
+        writable: &KeySet,
+    ) -> Result<Commitment, HostError> {
+        if status == CommitmentStatus::Superseded {
+            return Err(refused(
+                "`cas` does not set `superseded`: `supersede` does".to_owned(),
+            ));
+        }
+        let mut ledger = self.lock();
+        ledger.check_room()?;
+        let entry = ledger.changeable(author, id, writable)?;
+        let at = ledger.epoch(&entry.key);
+        if at != expect_epoch {
+            return Err(refused(format!(
+                "stale epoch (C3): `{}` is at epoch {at}, not {expect_epoch}; read it again",
+                entry.key
+            )));
+        }
+        if status != CommitmentStatus::Stale {
+            ledger.check_basis(&entry.basis)?;
+        }
+        ledger.set_status(&entry, status, author);
+        if status == CommitmentStatus::Stale {
+            ledger.mark_dependents(&entry.id);
+        }
+        Ok(ledger.view(&entry))
+    }
+
+    /// Appends a replacement for an entry, on its key and of its kind. The old entry becomes
+    /// `superseded`, and what rests on it `stale` (C4).
+    ///
+    /// # Errors
+    ///
+    /// As [`cas`](Self::cas), but for the epoch and the basis: a replacement rests on nothing.
+    pub fn supersede(
+        &self,
+        author: &str,
+        id: &str,
+        new: String,
+        writable: &KeySet,
+    ) -> Result<Commitment, HostError> {
+        check_statement(&new)?;
+        let mut ledger = self.lock();
+        ledger.check_room()?;
+        let old = ledger.changeable(author, id, writable)?;
+        ledger.set_status(&old, CommitmentStatus::Superseded, author);
+        ledger.mark_dependents(&old.id);
+        let id = ledger.next_id();
+        Ok(ledger.append(CommitmentEntry {
+            id,
+            key: old.key,
+            kind: old.kind,
+            statement: Arc::from(new),
+            basis: Vec::new(),
+            author: Arc::from(author),
+            supersedes: Some(old.id),
+        }))
+    }
+
+    /// Tells the store that the source `basis` (a chunk's id) is superseded: the file it came
+    /// from changed. Every entry that rests on it becomes `stale` (C4), and the ids of those are
+    /// returned, so that the jobs that used them can run again.
+    pub fn basis_changed(&self, basis: &str) -> Vec<Arc<str>> {
+        let mut ledger = self.lock();
+        ledger.retired.insert(Arc::from(basis));
+        ledger.mark_dependents(basis)
+    }
+}
+
+impl Ledger {
+    fn entries(&self) -> impl Iterator<Item = &CommitmentEntry> {
+        self.journal.iter().filter_map(|record| match record {
+            CommitmentRecord::Entry(entry) => Some(entry),
+            CommitmentRecord::Status { .. } => None,
+        })
+    }
+
+    fn on<'a>(&'a self, keys: &'a KeySet) -> impl Iterator<Item = &'a CommitmentEntry> {
+        self.entries().filter(move |entry| keys.has(&entry.key))
+    }
+
+    fn epoch(&self, key: &str) -> i64 {
+        self.epochs.get(key).copied().unwrap_or(0)
+    }
+
+    fn status(&self, id: &str) -> CommitmentStatus {
+        self.statuses
+            .get(id)
+            .copied()
+            .unwrap_or(CommitmentStatus::Proposed)
+    }
+
+    fn view(&self, entry: &CommitmentEntry) -> Commitment {
+        Commitment {
+            entry: entry.clone(),
+            status: self.status(&entry.id),
+            epoch: self.epoch(&entry.key),
+        }
+    }
+
+    fn next_id(&self) -> Arc<str> {
+        Arc::from(format!("commitment:{}", self.journal.len() + 1))
+    }
+
+    fn check_room(&self) -> Result<(), HostError> {
+        if self.journal.len() >= MAX_COMMITMENT_RECORDS {
+            return Err(refused(format!(
+                "this session's commitments are full ({MAX_COMMITMENT_RECORDS} records)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuses a basis that names a superseded source, or a superseded or stale entry (C4).
+    fn check_basis(&self, basis: &[Arc<str>]) -> Result<(), HostError> {
+        let gone = basis.iter().find(|source| {
+            self.retired.contains(*source) || self.statuses.get(*source).is_some_and(|s| s.gone())
+        });
+        match gone {
+            Some(source) => Err(refused(format!(
+                "stale basis (C4): `{source}` was superseded or is stale; conclude again from what \
+                 is current"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The entry `id`, when `author` may change it: on a key in `writable`, which the author
+    /// owns (or, on an unowned key, whose entry the author wrote), and not superseded.
+    fn changeable(
+        &self,
+        author: &str,
+        id: &str,
+        writable: &KeySet,
+    ) -> Result<CommitmentEntry, HostError> {
+        let entry = self
+            .entries()
+            .find(|entry| &*entry.id == id)
+            .ok_or_else(|| HostError::NotFound {
+                message: format!("no commitment `{id}`"),
+            })?;
+        if !writable.has(&entry.key) {
+            return Err(attenuated(format!(
+                "this frame may not write the commitment key `{}`",
+                entry.key
+            )));
+        }
+        let holder = self.owners.get(&entry.key).unwrap_or(&entry.author);
+        if &**holder != author {
+            return Err(attenuated(format!(
+                "`{id}` on `{}` is `{holder}`'s to change (C2)",
+                entry.key
+            )));
+        }
+        if self.status(id) == CommitmentStatus::Superseded {
+            return Err(refused(format!("`{id}` is already superseded")));
+        }
+        Ok(entry.clone())
+    }
+
+    fn bump(&mut self, key: &Arc<str>) {
+        *self.epochs.entry(Arc::clone(key)).or_insert(0) += 1;
+    }
+
+    fn append(&mut self, entry: CommitmentEntry) -> Commitment {
+        self.bump(&entry.key);
+        self.statuses
+            .insert(Arc::clone(&entry.id), CommitmentStatus::Proposed);
+        let view = self.view(&entry);
+        self.journal.push(CommitmentRecord::Entry(entry));
+        view
+    }
+
+    fn set_status(&mut self, entry: &CommitmentEntry, status: CommitmentStatus, author: &str) {
+        self.bump(&entry.key);
+        self.statuses.insert(Arc::clone(&entry.id), status);
+        self.journal.push(CommitmentRecord::Status {
+            id: Arc::clone(&entry.id),
+            status,
+            author: Arc::from(author),
+        });
+    }
+
+    /// Marks `stale` every entry that rests on `source`, then those that rest on them. An entry
+    /// already superseded or stale is left as it is, so each is marked at most once.
+    fn mark_dependents(&mut self, source: &str) -> Vec<Arc<str>> {
+        let mut marked = Vec::new();
+        let mut sources: Vec<Arc<str>> = vec![Arc::from(source)];
+        while let Some(source) = sources.pop() {
+            let dependents: Vec<CommitmentEntry> = self
+                .entries()
+                .filter(|entry| entry.basis.contains(&source) && !self.status(&entry.id).gone())
+                .cloned()
+                .collect();
+            for entry in dependents {
+                self.set_status(&entry, CommitmentStatus::Stale, HOST_AUTHOR);
+                sources.push(Arc::clone(&entry.id));
+                marked.push(entry.id);
+            }
+        }
+        marked
+    }
+}
+
+/// A session's commitments as one agent's host writes them.
+#[derive(Debug, Clone)]
+pub struct AgentCommitments {
+    /// The session's store, one for all its agents.
+    pub store: Arc<CommitmentStore>,
+    /// The agent, by the host's own record. Every agent's frames start at the same path, so an
+    /// author is the agent and the frame.
+    pub agent: String,
+}
+
+impl AgentCommitments {
+    /// The author a write of the frame at `path` has.
+    pub(super) fn author(&self, path: &str) -> String {
+        format!("{}:{path}", self.agent)
     }
 }

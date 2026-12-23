@@ -434,6 +434,7 @@ async fn a_mark_claimed_by_an_mcp_server_is_ignored() {
         allow: vec!["plain".into(), "claim".into()],
         timeout: Duration::from_secs(5),
         sampling: false,
+        read_only: Vec::new(),
     }]);
     let dir = tempfile::tempdir().unwrap();
     let read = turn(

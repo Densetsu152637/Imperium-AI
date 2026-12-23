@@ -51,6 +51,8 @@ pub async fn serve_ipc(
     daemon: Arc<DaemonState>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    // Asked now, while what started the daemon is still there.
+    crate::peer::note_how_started();
     let state = Arc::new(ServerState { token, daemon });
     let app = Router::new()
         .route("/rpc", get(upgrade_local))

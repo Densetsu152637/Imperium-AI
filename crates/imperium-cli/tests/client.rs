@@ -306,3 +306,24 @@ fn a_missing_endpoint_file_means_the_daemon_is_not_running() {
         "{error}"
     );
 }
+
+/// An agent may turn task scopes down through a running daemon: the daemon judges that change,
+/// since only it holds the values in force, so the command does not refuse it first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_config_set_may_narrow_a_task_scope_setting_through_the_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with("", home.path())).await;
+    let file = Paths::under(home.path()).daemon_endpoint_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, serde_json::to_vec(&endpoint).unwrap()).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_imperium"))
+        .args(["config", "set", "harness.task_scope", "off"])
+        .env("IMPERIUM_HOME", home.path())
+        .env("IMPERIUM_SPAWNED_BY_DAEMON", "1")
+        .env("IMPERIUM_NO_DAEMON_SPAWN", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("the imperium binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+}

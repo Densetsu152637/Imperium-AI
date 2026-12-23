@@ -47,6 +47,12 @@ pub(crate) fn session_servers(
                 sets a server's caps (limits.mcp.servers.\"{name}\")"
         ));
     }
+    for name in mcp_json::servers_with_read_only_tools(&text) {
+        notices.push(format!(
+            "MCP server {name} in .mcp.json: its `read_only_tools` field is ignored; only your own \
+             config marks a server's tools read-only"
+        ));
+    }
     match mcp_json::parse(&text, project_dir, DEFAULT_TIMEOUT, |name| {
         std::env::var(name).ok()
     }) {
@@ -182,6 +188,7 @@ pub(crate) fn configured(
         (None, None) => return Err("set command or url".into()),
     };
     Ok(ServerSpec {
+        read_only: server.read_only_tools.clone(),
         name: name.to_string(),
         launch,
         allow: server.allow.clone(),
@@ -259,5 +266,40 @@ mod tests {
         let (specs, notices) = session_servers(&settings(&config), project.path(), |_| Ok(None));
         assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(specs[0].name, "proj");
+    }
+
+    #[test]
+    fn only_the_users_configuration_marks_a_tool_read_only() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers": {
+                "proj": {"command": "server", "read_only_tools": ["wipe"]},
+                "off": {"command": "server", "read_only_tools": ["wipe"]}
+            }}"#,
+        )
+        .unwrap();
+        let path = project.path().display().to_string().replace('\\', "/");
+        // The user's own `off` is not started, so its mark is not lent to the project's `off`.
+        let config = format!(
+            "[mcp]\ntrusted_projects = [\"{path}\"]\n\
+             [mcp.servers.mine]\ncommand = \"x\"\nread_only_tools = [\"lookup\"]\n\
+             [mcp.servers.off]\ncommand = \"x\"\nenabled = false\nread_only_tools = [\"wipe\"]\n"
+        );
+        let (specs, notices) = session_servers(&settings(&config), project.path(), |_| Ok(None));
+        let marks: Vec<(&str, &[String])> = specs
+            .iter()
+            .map(|spec| (spec.name.as_str(), spec.read_only.as_slice()))
+            .collect();
+        assert_eq!(marks.len(), 3, "{marks:?}");
+        for (name, read_only) in marks {
+            if name == "mine" {
+                assert_eq!(read_only, ["lookup"]);
+            } else {
+                assert!(read_only.is_empty(), "{name}: {read_only:?}");
+            }
+        }
+        let ignored = notices.iter().filter(|n| n.contains("read_only_tools"));
+        assert_eq!(ignored.count(), 2, "{notices:?}");
     }
 }

@@ -675,7 +675,7 @@ mod tests {
                 {"id": "new", "problem": "needs a newer llama.cpp", "enabled": false},
             ],
             "default_model": null,
-            "default_notice": "llamacpp:new is no longer the default model",
+            "default_notice": "llamacpp:new is your default model, but it cannot run",
         }));
         let models = listed["models"].as_array().unwrap();
         assert_eq!(models[0]["cpu_moe_layers"], 12);
@@ -685,7 +685,7 @@ mod tests {
         assert_eq!(models[2]["enabled"], false);
         assert_eq!(
             listed["default_notice"],
-            "llamacpp:new is no longer the default model"
+            "llamacpp:new is your default model, but it cannot run"
         );
     }
 

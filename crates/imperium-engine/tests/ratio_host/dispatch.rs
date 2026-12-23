@@ -1,18 +1,33 @@
 use super::*;
 
+/// The host takes the results of routed Ratio tool calls, so what comes as one is checked: a
+/// value that is no typed answer is refused, and nothing runs.
 #[test]
-fn dispatch_refuses_unnegotiated_ratio_tool_answers() {
+fn dispatch_refuses_answers_that_are_not_typed_results() {
     let rt = runtime();
     let scope = session_scope();
     let host = host_with(&rt, scope.clone(), Vec::new());
     let mut invocation = call("dispatch", "tools.dispatch_all");
-    invocation.args.push((Arc::from("answered"), Value::unit()));
+    let asked = Value::record(vec![
+        ("id", Value::text("c1")),
+        ("name", Value::text("ratio__probe__look")),
+        ("arguments", Value::none()),
+    ])
+    .unwrap();
+    invocation.args = vec![
+        (Arc::from("conv"), Value::int(1)),
+        (Arc::from("calls"), Value::list(vec![asked]).unwrap()),
+        (Arc::from("answered"), Value::unit()),
+    ];
     let result = ratio::block_on(host.call_tool(
         root_frame(&scope),
         effect(&CancelToken::new()),
         invocation,
     ));
-    assert!(matches!(result, Err(HostError::Unsupported { .. })));
+    assert!(
+        matches!(&result, Err(HostError::Invalid { message }) if message.contains("answered")),
+        "{result:?}"
+    );
 }
 
 /// Dispatch reads the frame's `CallScope` from Imperium's own record: a frame forged wider than

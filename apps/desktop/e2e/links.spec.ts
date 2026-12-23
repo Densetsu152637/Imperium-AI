@@ -12,11 +12,16 @@ import { FakeFiles } from "./fake-files.ts";
 import { expect, LAYOUT, test } from "./fixtures.ts";
 import { openApp, panel } from "./journeys/journey.ts";
 
+const IDLE = ["agents", "models", "telemetry", "resources", "usage", "worktrees", "browser"];
+
 test.use({
   viewport: { width: 1440, height: 900 },
   colorScheme: "dark",
   // Both panels start closed, so a link has to open the one it leads to.
-  store: { layout: { ...LAYOUT, hidden: ["files", "terminal", "review"], introduced: ["files", "terminal"] } },
+  // The panels no link leads to are closed: every unplaced one is stacked in one column, where Review
+  // then gets a few lines of height, and *Show diff* brings its row up with the changed lines still
+  // out of sight.
+  store: { layout: { ...LAYOUT, hidden: ["files", "terminal", "review", ...IDLE], introduced: ["files", "terminal"] } },
 });
 
 const lines = (name: string): string => Array.from({ length: 60 }, (_, at) => `// ${name} line ${at + 1}\n`).join("");

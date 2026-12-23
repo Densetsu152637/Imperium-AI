@@ -9,8 +9,8 @@ use imperium_engine::ratio::{
 };
 use imperium_protocol::methods::{
     HarnessConstant, HarnessInfo, HarnessPackage, HarnessProfile, HarnessPromptPreview,
-    HarnessSourceFile, HarnessesCheckResult, HarnessesListResult, HarnessesReplayResult,
-    HarnessesSourceResult,
+    HarnessSourceFile, HarnessTool, HarnessesCheckResult, HarnessesListResult,
+    HarnessesReplayResult, HarnessesSourceResult,
 };
 
 use std::collections::BTreeMap;
@@ -134,6 +134,20 @@ fn package_info(resolved: &crate::harnesses::Resolved) -> HarnessInfo {
         source: Some(resolved.source.clone()),
         profile: None,
     }
+}
+
+/// The harnesses `program` declares with `tool`, as clients see them.
+fn tools_of(program: &Program) -> Vec<HarnessTool> {
+    program
+        .tools
+        .iter()
+        .map(|tool| HarnessTool {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            effects: tool.effects.iter().cloned().collect(),
+            named_tools: tool.named_tools.iter().cloned().collect(),
+        })
+        .collect()
 }
 
 /// The harness code mode runs when `harness.select` names none.
@@ -739,9 +753,16 @@ impl DaemonState {
     }
 
     /// `harnesses.check`: whatever `ratio.enabled` says, a package can be checked; with
-    /// `test`, its `test` blocks run against Ratio's testing host.
-    pub(crate) fn harnesses_check(&self, spec: &str, test: bool) -> HarnessesCheckResult {
-        let mut result = self.harnesses_check_only(spec);
+    /// `test`, its `test` blocks run against Ratio's testing host. With `session`, the package
+    /// is looked up where that session's harness is.
+    pub(crate) fn harnesses_check(
+        &self,
+        spec: &str,
+        test: bool,
+        session: Option<&str>,
+    ) -> HarnessesCheckResult {
+        let sources = self.check_sources(session);
+        let mut result = self.harnesses_check_only(spec, &sources);
         // A package that compiles but cannot be selected (its entry cannot run) still has
         // tests: they run against the package `spec` names.
         let selected = result.harness.as_ref().map(|h| h.name.clone());
@@ -750,11 +771,7 @@ impl DaemonState {
                 Some(name) if !spec.trim().ends_with(".ratio") => name,
                 _ => spec.trim().to_owned(),
             };
-            match crate::harnesses::test(
-                &target,
-                self.paths.config_dir(),
-                &self.harness_sources(None, &self.settings(), None),
-            ) {
+            match crate::harnesses::test(&target, self.paths.config_dir(), &sources) {
                 Ok(report) => {
                     result.tests = Some(imperium_protocol::methods::HarnessTestReport {
                         build_hash: report.build_hash.clone(),
@@ -778,13 +795,36 @@ impl DaemonState {
         result
     }
 
-    fn harnesses_check_only(&self, spec: &str) -> HarnessesCheckResult {
+    /// The plugins' and the project's packages a check may reach: the user's own, or those of
+    /// `session` while it is open.
+    fn check_sources(&self, session: Option<&str>) -> crate::harnesses::Sources {
+        let Some(session) = session.and_then(|id| self.session(id)) else {
+            return self.harness_sources(None, &self.settings(), None);
+        };
+        let environment_id = self
+            .placements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session.id())
+            .and_then(|p| p.environment_id.clone());
+        self.harness_sources(
+            Some(Path::new(session.project_dir())),
+            &self.session_settings(session.id()),
+            environment_id.as_deref(),
+        )
+    }
+
+    fn harnesses_check_only(
+        &self,
+        spec: &str,
+        sources: &crate::harnesses::Sources,
+    ) -> HarnessesCheckResult {
         match crate::harnesses::select(
             spec,
             &self.harness_profiles(),
             &self.settings().harness.settings,
             self.paths.config_dir(),
-            &self.harness_sources(None, &self.settings(), None),
+            sources,
             &self.settings().harness.offered,
         ) {
             Ok(Choice::Native { profile, .. }) => HarnessesCheckResult {
@@ -800,6 +840,7 @@ impl DaemonState {
                 ok: true,
                 has_turn: selection.resolved.program.turn_entry().is_some(),
                 effects: selection.resolved.program.effects.iter().cloned().collect(),
+                tools: tools_of(&selection.resolved.program),
                 harness: Some(info(&selection)),
                 notices: selection.notices.clone(),
                 diagnostics: None,

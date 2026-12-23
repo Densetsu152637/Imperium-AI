@@ -388,7 +388,7 @@ impl Connection {
             return Err(forbidden(format!("a paired device cannot {WHAT}")));
         }
         if let Some((pid, accepted_at)) = self.peer
-            && crate::peer::may_grant(&self.state, pid, accepted_at)
+            && crate::peer::may_grant(&self.state, self.identity.as_deref(), pid, accepted_at)
                 == Err(crate::peer::Refused::NotAPerson)
         {
             return Err(forbidden(format!(
@@ -456,17 +456,20 @@ impl Connection {
                  is not on it (loopback TCP or a forwarded client): {USE_YOUR_OWN}"
             )));
         };
-        crate::peer::may_grant(&self.state, pid, accepted_at).map_err(|refused| {
-            forbidden(match refused {
-                crate::peer::Refused::Server => {
-                    format!("nobody may {what} on a daemon in server mode")
-                }
-                crate::peer::Refused::NotAPerson => format!(
-                    "only a process of your own may {what}, not one an agent ran (a command, a \
-                     hook, an MCP server) or one over SSH: {USE_YOUR_OWN}"
-                ),
-            })
-        })
+        crate::peer::may_grant(&self.state, self.identity.as_deref(), pid, accepted_at).map_err(
+            |refused| {
+                forbidden(match refused {
+                    crate::peer::Refused::Server => {
+                        format!("nobody may {what} on a daemon in server mode")
+                    }
+                    crate::peer::Refused::NotAPerson => format!(
+                        "only you at this machine may {what}, and this caller is not: {}. \
+                     {USE_YOUR_OWN}",
+                        crate::peer::EVIDENCE
+                    ),
+                })
+            },
+        )
     }
 }
 
