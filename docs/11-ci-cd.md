@@ -402,10 +402,10 @@ its Linux job builds the release daemon, CLI and desktop app.
   then starts the app without a driver, reads its window through the accessibility bus and gives it
   real clicks and keys: a terminal opened through the real relay answers a typed command, and a mod
   frame and a Preview page each try `terminal_open` through Tauri's bridge and by a direct request
-  to its IPC address. None may be accepted, and the daemon must run no second terminal. A WebDriver
-  connection lost during setup fails the job if the app has exited; if the app still runs, the whole
-  setup is made once more on a fresh home, with a warning on the run. A failed run on a `train/`
-  branch keeps its logs too.
+  to its IPC address. None may be accepted, and the daemon must run no second terminal. tauri-driver
+  only creates and ends the WebDriver session; the other calls go straight to WebKitWebDriver, and
+  a lost one fails the job and says whether the app runs. A failed run on a `train/` branch keeps
+  its logs too.
 - **macOS and Windows** (`headless`): runs `imperium-ipc`'s presence tests with their output
   shown, so the log records what LocalAuthentication and Windows Hello answer on a runner with
   nobody at it; neither may pass, and Windows must say Hello is unavailable.

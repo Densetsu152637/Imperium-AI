@@ -21,8 +21,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
-from unittest.mock import patch
+from typing import Any, Dict, List
 
 import drive
 import normal_start
@@ -201,9 +200,6 @@ class Model(BaseHTTPRequestHandler):
         """Requests are not logged to the job's output."""
 
 
-MODEL = ThreadingHTTPServer(("127.0.0.1", 0), Model)
-
-
 def wait_for_reply(session: str) -> None:
     """Waits until the session's journal holds the reply."""
     journal = drive.HOME / "data/sessions" / f"{session}.jsonl"
@@ -282,42 +278,24 @@ def make_layout(environment: str, session: str) -> None:
     write(desktop / "layout.json", json.dumps(layout))
 
 
-class LostConnection(Exception):
-    """The WebDriver connection of a setup was lost while the app still ran."""
-
-
-def still_answers(driver: Driver) -> bool:
-    """Whether the app's page still runs a script: no exit status alone may be a slow crash."""
-    try:
-        return driver.js("return 1") == 1
-    except (OSError, Failed):
-        return False
-
-
-def set_up() -> Tuple[subprocess.Popen, str, str, str]:
-    """On a fresh home, a first run of the app makes the project and the session, as its user: the
-    daemon, its address, the environment and the session."""
+def main() -> None:
+    """Sets up a session, then runs the `panes` scenarios."""
     for folder in (drive.HOME, PROJECT):
         shutil.rmtree(folder, ignore_errors=True)
+    drive.LOGS.mkdir(parents=True, exist_ok=True)
     make_project()
-    # The driver reaps the app, so a shell between them keeps the app's exit status. The app dies
-    # with that shell, which is what the driver ends.
-    status = drive.HOME / "app-status"
-    started = drive.HOME / "app-with-status.sh"
-    write(
-        started,
-        f'#!/bin/sh\nsetpriv --pdeathsig KILL "{drive.APP}" "$@"\necho $? >"{status}"\n',
-    )
-    started.chmod(0o755)
+    model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
     daemon = drive.start_daemon(
         '[models]\ndefault = "fake:m"\n'
-        f'[endpoints.fake]\nbase_url = "http://127.0.0.1:{MODEL.server_address[1]}/v1"\n'
+        f'[endpoints.fake]\nbase_url = "http://127.0.0.1:{model.server_address[1]}/v1"\n'
         "[workflow]\nenabled = false\n[memory]\nenabled = false\n"
     )
     driver = None
+    server = None
     try:
-        with patch.object(drive, "APP", started):
-            driver = Driver("setup")
+        # A first run of the app makes the project and the session, as its user.
+        driver = Driver("setup")
         environment = user_call(
             driver,
             "environments.create",
@@ -328,56 +306,8 @@ def set_up() -> Tuple[subprocess.Popen, str, str, str]:
         wait_for_reply(session)
         url = invoke(driver, "daemon_endpoint", {"autostart": False})["url"]
         driver.close()
-        return daemon, url, environment, session
-    except BaseException as error:
-        lost = isinstance(error, ConnectionResetError)
-        if lost:
-            time.sleep(2)
-            answers = driver is not None and still_answers(driver)
-            exited = status.read_text().strip() if status.exists() else None
-            state = "alive, its page answers" if answers else "running, but its page does not answer"
-            ended = driver.process.poll() if driver else None
-            log(f"setup lost its WebDriver connection: {error!r}")
-            log(f"  imperium-desktop: {state if exited is None else f'exited with {exited}'}")
-            log(f"  tauri-driver: {'alive' if ended is None else f'exited with {ended}'}")
-            log((drive.LOGS / "tauri-driver-setup.log").read_text(errors="replace")[-4000:])
-        if driver:
-            driver.close()
-        stop(daemon)
-        if lost and answers and exited is None:
-            raise LostConnection() from error
-        if lost:
-            raise Failed(f"the app did not outlive its setup (exit status {exited})") from error
-        raise
+        driver = None
 
-
-def stop(daemon: subprocess.Popen) -> None:
-    """Ends the daemon."""
-    daemon.terminate()
-    try:
-        daemon.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        daemon.kill()
-        daemon.wait()
-
-
-def main() -> None:
-    """Sets up a session, then runs the `panes` scenarios."""
-    drive.LOGS.mkdir(parents=True, exist_ok=True)
-    threading.Thread(target=MODEL.serve_forever, daemon=True).start()
-    try:
-        daemon, url, environment, session = set_up()
-    except LostConnection:
-        # Never the lost call alone: it may have been carried out. One whole setup more, on a
-        # fresh home, and it shows on the run's page.
-        log("::warning::presence e2e: setup 2 of 2, the first lost its WebDriver connection")
-        try:
-            daemon, url, environment, session = set_up()
-        except LostConnection:
-            raise Failed("both setups lost their WebDriver connection") from None
-    driver = None
-    server = None
-    try:
         script = attempts(url, session)
         make_mod(script)
         make_layout(environment, session)
@@ -454,8 +384,12 @@ def main() -> None:
             driver.close()
         if server:
             server.shutdown()
-        MODEL.shutdown()
-        stop(daemon)
+        model.shutdown()
+        daemon.terminate()
+        try:
+            daemon.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
 
 
 if __name__ == "__main__":
