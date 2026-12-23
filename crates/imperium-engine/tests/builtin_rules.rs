@@ -390,6 +390,7 @@ fn harness(program: Program, watch: &Arc<Watch>) -> Arc<Harness> {
             structured: ratio::host::Structured::None,
             logprobs: false,
             thinking_cap: false,
+            reasoning_stream: false,
         },
         watch: Some(Arc::clone(watch) as Arc<dyn HarnessWatch>),
         keys: Keys::derive(&[7; 32]),

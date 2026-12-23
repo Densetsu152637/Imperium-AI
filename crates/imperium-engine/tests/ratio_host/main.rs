@@ -140,6 +140,7 @@ fn local_card() -> Card {
         structured: ratio::host::Structured::None,
         logprobs: false,
         thinking_cap: false,
+        reasoning_stream: false,
     }
 }
 
@@ -225,6 +226,7 @@ fn effect(cancel: &CancelToken) -> EffectCtx {
         },
         cancel: cancel.clone(),
         deadline: None,
+        compactor: Default::default(),
     }
 }
 

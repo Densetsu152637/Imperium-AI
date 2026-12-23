@@ -253,7 +253,6 @@ impl ChatCall {
             let answer = got.tool_calls.is_empty() && !got.text.trim().is_empty();
             self.host.answered.store(answer, Ordering::SeqCst);
         }
-        self.host.fits.settle(self.conv, &mut got.end.usage);
         Ok(got)
     }
 

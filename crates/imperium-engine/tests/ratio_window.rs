@@ -178,6 +178,7 @@ fn entry(client: &Arc<Endpoint>) -> ModelEntry {
         structured: Structured::None,
         logprobs: false,
         thinking_cap: false,
+        reasoning_stream: false,
     };
     let mut entry = ModelEntry::new("default", model, runtime, card);
     entry.location = Location::Local;
@@ -219,6 +220,7 @@ fn effect() -> EffectCtx {
         },
         cancel: CancelToken::new(),
         deadline: None,
+        compactor: Default::default(),
     }
 }
 

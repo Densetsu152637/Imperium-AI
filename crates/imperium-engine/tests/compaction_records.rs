@@ -557,6 +557,7 @@ pub harness turn(turn: Turn) -> Reply
             structured: ratio::host::Structured::None,
             logprobs: false,
             thinking_cap: false,
+            reasoning_stream: false,
         },
         watch: None,
         keys: Keys::derive(&[7; 32]),
