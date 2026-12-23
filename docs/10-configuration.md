@@ -62,10 +62,12 @@ them.
   With a daemon running they go through `config.set`, so settings it applies at once take
   effect; otherwise they write the user file directly, except when the command runs for one of
   the daemon's agents (it, or a process it descends from, carries the daemon's spawned mark, or
-  an ancestor is the daemon), since only the daemon judges such a caller's change. An offline
-  change is also refused when the command cannot read its process tree to the top, and so
-  cannot tell whether an agent runs it. This is usual on Windows, even in your own terminal.
-  In either case nothing is written; start the daemon, or edit `config.toml` by hand.
+  an ancestor is the daemon). A command that cannot read its process tree to the top cannot
+  tell whether an agent runs it, which is common on Windows: it is refused while a daemon runs,
+  and with none running it writes the file and is recorded as unknown. A change to a
+  user-only setting is judged this way before any daemon is connected to or started, and every
+  judged change is recorded in `commands-by-caller.jsonl`
+  ([05](05-tools-and-isolation.md#user-only-settings)).
 
 ### Editing settings from the app
 

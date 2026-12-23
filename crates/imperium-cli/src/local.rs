@@ -543,21 +543,72 @@ pub fn list() -> anyhow::Result<()> {
 /// switching or removing a runtime is the user's own call. The daemon refuses the RPCs behind
 /// `install`, `update` and `use` to such a caller as well; `vllm setup|remove` run here, so this
 /// is their check.
-pub fn refuse_for_agents(what: &str) -> anyhow::Result<()> {
+pub fn refuse_for_agents(what: &str) -> anyhow::Result<Verdict> {
     judge_caller(what, "Local models")
 }
 
-/// The rule of every command that is the user's own call; `in_app` names where the app does it.
-/// While a daemon runs, a caller that cannot be told apart is refused as an agent is. With none
-/// running there are no agents of ours, so it goes on and is named as unknown, never as the
-/// user: nobody is locked out of a machine whose daemon cannot run.
-pub(crate) fn judge_caller(what: &str, in_app: &str) -> anyhow::Result<()> {
-    let verdict = imperium_local::caller::verdict();
-    let daemon = verdict == Verdict::Unknown && imperium_local::caller::daemon_running();
-    if let Some(note) = caller_rule(what, in_app, verdict, daemon)? {
-        eprintln!("{note}");
+/// Refuses `what` for an agent's command, and for a command that cannot be told apart from one
+/// while a daemon runs, then records who ran it ([`crate::caller_record`]). `in_app` is where the
+/// app does the same. Returns who it is, to keep with what the command saves.
+///
+/// # Errors
+/// When the command is refused, or who ran it cannot be recorded: it then does not run.
+pub(crate) fn judge_caller(what: &str, in_app: &str) -> anyhow::Result<Verdict> {
+    CallerSeen::read().judge(what, in_app)
+}
+
+/// Who runs this command, as found before the command does anything: a daemon it starts itself
+/// does not change the answer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallerSeen {
+    verdict: Verdict,
+    /// Looked for only when the walk could not tell.
+    daemon_running: bool,
+}
+
+impl CallerSeen {
+    pub(crate) fn read() -> Self {
+        let verdict = imperium_local::caller::verdict();
+        let daemon_running =
+            verdict == Verdict::Unknown && imperium_local::caller::daemon_running();
+        Self {
+            verdict,
+            daemon_running,
+        }
     }
-    Ok(())
+
+    /// Whether nobody can tell who this is and no daemon runs to be an agent of.
+    pub(crate) fn unknown_alone(self) -> bool {
+        self.verdict == Verdict::Unknown && !self.daemon_running
+    }
+
+    /// See [`judge_caller`].
+    pub(crate) fn judge(self, what: &str, in_app: &str) -> anyhow::Result<Verdict> {
+        let data_dir = imperium_config::Paths::from_env()?.data_dir().to_owned();
+        let note = judge_at(&data_dir, what, in_app, self.verdict, self.daemon_running)?;
+        if let Some(note) = note {
+            eprintln!("{note}");
+        }
+        Ok(self.verdict)
+    }
+}
+
+/// [`caller_rule`], recorded under `data_dir`: a refusal is recorded too, and nothing that
+/// cannot be recorded runs.
+fn judge_at(
+    data_dir: &std::path::Path,
+    what: &str,
+    in_app: &str,
+    verdict: Verdict,
+    daemon_running: bool,
+) -> anyhow::Result<Option<String>> {
+    let rule = caller_rule(what, in_app, verdict, daemon_running);
+    let written = crate::caller_record::append(data_dir, verdict, what, rule.is_ok());
+    let note = rule?;
+    written.with_context(|| {
+        format!("{what} did not run: who ran it could not be recorded, so nothing was changed")
+    })?;
+    Ok(note)
 }
 
 /// [`judge_caller`] on what was found: the refusal, or the note to print before going on.
@@ -1072,7 +1123,7 @@ mod tests {
 
 #[cfg(test)]
 mod caller_rule_tests {
-    use super::{Verdict, caller_rule};
+    use super::{Verdict, caller_rule, judge_at};
 
     fn refusal(verdict: Verdict, daemon: bool) -> String {
         caller_rule("installing", "Local models", verdict, daemon)
@@ -1100,5 +1151,57 @@ mod caller_rule_tests {
             .expect("a note");
         assert!(note.contains("unknown"), "{note}");
         assert!(refusal(Verdict::Agent, false).contains("runs for an agent"));
+    }
+
+    #[test]
+    fn who_ran_a_command_is_recorded_and_refusals_too() {
+        let data = tempfile::tempdir().unwrap();
+        let judge = |verdict, daemon| {
+            judge_at(data.path(), "approving a thing", "the app", verdict, daemon)
+        };
+        assert!(judge(Verdict::User, false).is_ok());
+        assert!(judge(Verdict::Agent, true).is_err());
+        assert!(judge(Verdict::Unknown, true).is_err());
+        assert!(judge(Verdict::Unknown, false).unwrap().is_some());
+        let written =
+            std::fs::read_to_string(data.path().join(crate::caller_record::FILE)).unwrap();
+        let lines: Vec<serde_json::Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seen: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                (
+                    line["caller"].as_str().unwrap(),
+                    line["allowed"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("user", true),
+                ("agent", false),
+                ("unknown", false),
+                ("unknown", true)
+            ]
+        );
+        assert_eq!(lines[0]["command"], "approving a thing");
+        assert!(lines[0]["time"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_recorded_does_not_run() {
+        let data = tempfile::tempdir().unwrap();
+        // A folder where the file should be.
+        std::fs::create_dir(data.path().join(crate::caller_record::FILE)).unwrap();
+        for verdict in [Verdict::User, Verdict::Unknown] {
+            let error =
+                judge_at(data.path(), "approving a thing", "the app", verdict, false).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("did not run"), "{error}");
+            assert!(error.contains(crate::caller_record::FILE), "{error}");
+        }
     }
 }

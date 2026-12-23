@@ -10,7 +10,7 @@
 //! - **Labels.** A conversation is labelled while it holds a labelled message, and every reply
 //!   produced after one is labelled too ([`Conversations::append_reply`]), so removing messages
 //!   never unlabels what depends on a secret.
-//! - **Pins.** A pin names messages of one conversation that a compaction must carry as they are
+//! - **Pins.** A pin names messages of one conversation (no compaction reads pins yet)
 //!   ([`Conversations::pins`]). It lasts as long as the conversation's handle: for the turn. A
 //!   rollback ends a pin at the mark, or removes it; a copy of a conversation has none.
 //! - **Marks.** A mark is a length; a rollback never goes past the start of the turn on the
@@ -130,7 +130,8 @@ pub fn chain(messages: &[ConvMessage]) -> Digest {
         .fold(Digest([0; 32]), |prev, m| link(&prev, &message_digest(m)))
 }
 
-/// Messages of a conversation to be carried verbatim through a compaction (`context.pin`).
+/// Messages of a conversation marked with `context.pin`. The pin is recorded and listed; fitting a
+/// request and compacting do not read it yet, so it does not keep a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pinned {
     /// The pin's handle.
@@ -769,8 +770,8 @@ impl Conversations {
         Ok(conv.view())
     }
 
-    /// `context.pin`: the messages from `from` up to `to` (the end, when it gives none) are to be
-    /// carried verbatim through a compaction. `budget` is the most tokens the conversation's pins
+    /// `context.pin`: records a pin on the messages from `from` up to `to` (the end, when it gives
+    /// none). Fitting and compaction do not honour pins yet. `budget` is the most tokens the conversation's pins
     /// may hold together, a message in two pins counted in both.
     ///
     /// # Errors

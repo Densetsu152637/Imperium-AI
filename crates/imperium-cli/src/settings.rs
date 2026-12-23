@@ -1,17 +1,18 @@
 //! `imperium config set` and `imperium config unset`: change one setting from the settings
 //! registry (the same table the desktop Settings window uses). With a daemon running the change
 //! goes through it, so settings it applies at once (such as `policy.personality`) take effect
-//! for new sessions; otherwise the user's `config.toml` is written directly. A command run for
-//! one of the daemon's agents, or one that cannot tell whether it is (usual on Windows), never
-//! writes the file itself: the daemon judges such a caller's change, and with no daemon to ask
-//! nothing is written ([`refuse_offline_for_agents`]).
+//! for new sessions; otherwise the user's `config.toml` is written directly. A change to a
+//! user-only setting, and any change written to the file here, is judged by who runs the command
+//! and recorded ([`crate::local::judge_caller`]): refused for an agent, and for a caller nobody
+//! can tell apart while a daemon runs. With no daemon such a caller's change is made, written
+//! here, and recorded as unknown.
 
 use anyhow::{Context, anyhow, bail};
 use imperium_config::{Paths, SettingDef, SettingKind};
-use imperium_local::caller::Verdict;
 use imperium_protocol::methods::{ConfigSet, ConfigSetParams};
 use serde_json::Value as Json;
 
+use crate::local::CallerSeen;
 use crate::rpc::{REMOTE, block_on, connect};
 
 /// Sets `key` to `values` (several only for a list setting).
@@ -39,6 +40,8 @@ fn apply_local_model(key: &str, value: Json) -> anyhow::Result<()> {
         key: key.into(),
         value,
     };
+    // Before connecting, which may start the daemon (see [`apply`]).
+    CallerSeen::read().judge(&change_of(key), "Settings")?;
     let result = block_on(async {
         let Ok((mut client, _)) = connect().await else {
             return Ok(None);
@@ -81,7 +84,21 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
         key: key.into(),
         value: value.clone(),
     };
+    // Who runs this is found before anything is connected to: a daemon this command starts must
+    // not change the answer.
+    let caller = CallerSeen::read();
+    let users = imperium_policy::settings::user_only(key);
+    let what = change_of(key);
+    if users {
+        caller.judge(&what, "Settings")?;
+    }
+    let remote = REMOTE.get().and_then(Option::as_deref).is_some();
     let through_daemon = block_on(async {
+        // With no daemon to be an agent of, a command nobody can tell apart writes the file
+        // itself: a daemon started for it would judge it again, and by other rules.
+        if caller.unknown_alone() && !remote {
+            return Ok(None);
+        }
         match connect().await {
             Ok((mut client, _)) => Ok(Some(client.call::<ConfigSet>(params).await?)),
             // Only a daemon that is not running leaves the file to this command; a daemon that
@@ -92,11 +109,13 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
     })?;
     let (shown, restart) = match through_daemon {
         Some(result) => (result.entry.value, result.restart),
-        None if REMOTE.get().and_then(Option::as_deref).is_some() => {
+        None if remote => {
             bail!("the remote daemon did not answer, so nothing was changed")
         }
         None => {
-            refuse_offline_for_agents(key, imperium_local::caller::verdict())?;
+            if !users {
+                caller.judge(&what, "Settings")?;
+            }
             let paths = Paths::from_env()?;
             let value = &offline_default(&paths, key, value)?;
             let state = imperium_config::set_user_setting(&paths, key, value, std::env::vars())
@@ -135,26 +154,16 @@ fn daemon_not_running(error: &anyhow::Error) -> bool {
     )
 }
 
-/// Refuses the offline write for a command that may be run for one of the daemon's agents (it,
-/// or a process it descends from, carries the daemon's spawned mark, or an ancestor is the daemon,
-/// or the walk could not tell): without the daemon nobody judges the
-/// change, and a setting can widen what agents may do, so the file is the user's to edit. Fails
-/// closed for every key: which settings widen access is the daemon's to know, not this command's.
-fn refuse_offline_for_agents(key: &str, verdict: Verdict) -> anyhow::Result<()> {
-    match verdict {
-        Verdict::User => {}
-        Verdict::Agent => bail!(
-            "{key} was not changed: the daemon did not answer, and this command runs for an \
-             agent of the daemon, so it does not write config.toml itself; set it from your own \
-             terminal or in the app's Settings"
-        ),
-        Verdict::Unknown => bail!(
-            "{key} was not changed: the daemon did not answer, and this command cannot tell \
-             whether it runs for an agent; start imperium-core (or use the app's Settings) to \
-             change settings, or, if it cannot start, edit config.toml by hand"
-        ),
-    }
-    Ok(())
+/// What is recorded and said of a change to `key`: the key alone, never its value.
+fn change_of(key: &str) -> String {
+    // A key that holds a path keeps only the table it is in.
+    let shown = match key.find(['/', '\\']) {
+        Some(at) => key[..at]
+            .rsplit_once('.')
+            .map_or("a setting", |(table, _)| table),
+        None => key,
+    };
+    format!("changing {shown}")
 }
 
 /// The value to save offline: `models.default` as a spec (a table id becomes its spec), or an
@@ -246,24 +255,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_caller_is_refused_with_its_own_message() {
-        assert!(refuse_offline_for_agents("k", Verdict::User).is_ok());
-        let agent = refuse_offline_for_agents("k", Verdict::Agent)
-            .unwrap_err()
-            .to_string();
-        let unknown = refuse_offline_for_agents("k", Verdict::Unknown)
-            .unwrap_err()
-            .to_string();
-        assert!(agent.contains("runs for an agent"), "{agent}");
-        assert!(unknown.contains("cannot tell"), "{unknown}");
-        assert!(unknown.contains("edit config.toml by hand"), "{unknown}");
-        assert!(
-            !agent.contains("  ") && !unknown.contains("  "),
-            "{agent} / {unknown}"
-        );
-    }
-
-    #[test]
     fn only_a_daemon_that_is_not_running_leaves_the_file_to_the_command() {
         use imperium_cli::client::ClientError;
         use imperium_protocol::discovery::EndpointError;
@@ -299,14 +290,10 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_run_command_never_writes_the_config_file_offline() {
-        for key in ["policy.personality", "pets.enabled", "models.default"] {
-            let error = refuse_offline_for_agents(key, Verdict::Agent)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("not changed"), "{error}");
-        }
-        assert!(refuse_offline_for_agents("pets.enabled", Verdict::User).is_ok());
+    fn what_is_recorded_of_a_change_names_no_value_and_no_path() {
+        assert_eq!(change_of("pets.enabled"), "changing pets.enabled");
+        let key = "mcp.servers./home/someone/tool.command";
+        assert_eq!(change_of(key), "changing mcp");
     }
 
     #[test]

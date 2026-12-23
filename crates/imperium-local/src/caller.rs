@@ -36,7 +36,8 @@ const MAX_DEPTH: usize = 64;
 const DAEMON_NAME: &str = "imperium-core";
 
 /// What the ancestor walk found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Verdict {
     /// The mark is set here or on an ancestor, or an ancestor is the daemon itself.
     Agent,
@@ -46,7 +47,9 @@ pub enum Verdict {
     User,
     /// The walk could not finish: an ancestor is gone or its id was reused, a process could
     /// not be read, or the tree is too deep. On Windows also: a service started this, or the agent
-    /// jobs cannot vouch for the user (no daemon runs, or one has no job).
+    /// jobs cannot vouch for the user (no daemon runs, or one has no job). Also what a record
+    /// with no caller in it reads as: never [`Self::User`].
+    #[default]
     Unknown,
 }
 

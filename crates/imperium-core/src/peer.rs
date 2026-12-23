@@ -121,6 +121,9 @@ pub(crate) fn is_remote_ssh(daemon: &crate::DaemonState, peer: u32, accepted_at:
 /// What the checks ask of the machine: [`ThisMachine`], or a test's own.
 trait Machine {
     fn process(&self, pid: u32) -> Option<Process>;
+    /// Whether `pid` is certainly in the job the daemon `daemon` puts agents' commands in
+    /// (Windows).
+    fn in_agent_job(&self, daemon: u32, pid: u32) -> bool;
     /// The clients that a session under the processes `sshd` (nearest first) may come from;
     /// `None` when that cannot be established.
     fn ssh_clients(&self, sshd: &[u32]) -> Option<Vec<IpAddr>>;
@@ -141,6 +144,8 @@ struct Process {
     environment_known: bool,
     /// It carries [`SPAWNED_MARK`].
     marked: bool,
+    /// The Windows shell (Explorer), whose own starter exits at logon.
+    shell: bool,
 }
 
 /// The process table as it was when this was made, and the system's own networking.
@@ -177,7 +182,20 @@ impl Machine for ThisMachine {
                 .environ()
                 .iter()
                 .any(|entry| entry.to_string_lossy().starts_with(&mark)),
+            shell: is_shell(process.name(), pid),
         })
+    }
+
+    fn in_agent_job(&self, daemon: u32, pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            imperium_limits::windows::in_agent_job(daemon, pid).unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (daemon, pid);
+            false
+        }
     }
 
     fn ssh_clients(&self, sshd: &[u32]) -> Option<Vec<IpAddr>> {
@@ -187,6 +205,17 @@ impl Machine for ThisMachine {
     fn is_another_machine(&self, client: IpAddr) -> bool {
         ssh::is_another_machine(client)
     }
+}
+
+/// Whether the process is the user's Windows shell: Explorer from the Windows folder.
+#[cfg(windows)]
+fn is_shell(name: &std::ffi::OsStr, pid: u32) -> bool {
+    name.eq_ignore_ascii_case("explorer.exe") && imperium_limits::windows::is_explorer(pid)
+}
+
+#[cfg(not(windows))]
+fn is_shell(_: &std::ffi::OsStr, _: u32) -> bool {
+    false
 }
 
 /// Runs `ask` on this machine, or on the one a test put in its place (`testing::pretend`).
@@ -206,6 +235,23 @@ enum Caller {
     /// One that passes every check but for running under these `sshd` processes, nearest first.
     OverSsh(Vec<u32>),
     NotAPerson,
+    /// The climb to the top of the process tree could not finish: nobody to vouch for.
+    Unknown,
+}
+
+/// What a climb that reached a parent that is gone, or whose id a newer process has, ends as.
+/// `below` is the process whose parent that was. Only the gap every desktop has, above Explorer,
+/// leaves a person; an SSH login on Windows ends above `wininit.exe`, whose starter exits at boot.
+fn above_gap(below: Option<&Process>, sshd: Vec<u32>) -> Caller {
+    let below_is = |test: fn(&Process) -> bool| below.is_some_and(test);
+    if sshd.is_empty() {
+        if below_is(|below| below.shell) {
+            return Caller::Person;
+        }
+    } else if below_is(|below| below.name.eq_ignore_ascii_case("wininit.exe")) {
+        return Caller::OverSsh(sshd);
+    }
+    Caller::Unknown
 }
 
 fn caller(machine: &dyn Machine, peer: u32, daemon: u32, accepted_at: Option<u64>) -> Caller {
@@ -226,23 +272,39 @@ fn caller(machine: &dyn Machine, peer: u32, daemon: u32, accepted_at: Option<u64
     {
         return Caller::NotAPerson;
     }
+    // A command of an agent, however its parents have gone.
+    if machine.in_agent_job(daemon, peer) {
+        return Caller::NotAPerson;
+    }
     let mut pid = peer;
     let mut sshd = Vec::new();
+    let mut below: Option<Process> = None;
     for _ in 0..MAX_DEPTH {
         if pid == daemon {
             return Caller::NotAPerson;
         }
-        let process = machine.process(pid);
-        if let Some(process) = &process {
-            if process.marked {
-                return Caller::NotAPerson;
-            }
-            if is_sshd(process) {
-                sshd.push(pid);
-            }
+        let Some(process) = machine.process(pid) else {
+            return above_gap(below.as_ref(), sshd);
+        };
+        if process.marked {
+            return Caller::NotAPerson;
         }
-        match process.and_then(|process| process.parent) {
-            Some(parent) if parent != pid => pid = parent,
+        // Started after its child: the parent exited and its id was taken again. A start time
+        // that could not be read says nothing.
+        if below
+            .as_ref()
+            .is_some_and(|below| below.started != 0 && process.started > below.started)
+        {
+            return above_gap(below.as_ref(), sshd);
+        }
+        if is_sshd(&process) {
+            sshd.push(pid);
+        }
+        match process.parent {
+            Some(parent) if parent != pid => {
+                pid = parent;
+                below = Some(process);
+            }
             _ if sshd.is_empty() => return Caller::Person,
             _ => return Caller::OverSsh(sshd),
         }
@@ -271,12 +333,17 @@ pub(crate) mod testing {
     const SSHD: u32 = 4_000_000_007;
     /// Another daemon, in the SSH session.
     const ENGINE: u32 = 4_000_000_006;
+    /// A process that is in no table.
+    const GONE: u32 = 4_000_000_005;
+    const TOP: u32 = 4_000_000_004;
 
     #[derive(Debug, Clone)]
     pub(crate) struct FakeMachine {
         processes: HashMap<u32, Process>,
         clients: Option<Vec<IpAddr>>,
         own: Vec<IpAddr>,
+        /// The process the daemon's agent job holds.
+        jobbed: Option<u32>,
     }
 
     impl FakeMachine {
@@ -286,6 +353,7 @@ pub(crate) mod testing {
                 processes: HashMap::new(),
                 clients: None,
                 own: vec!["192.0.2.1".parse().unwrap()],
+                jobbed: None,
             };
             machine.add(COMMAND, "imperium", Some(SHELL));
             machine.add(SHELL, "bash", None);
@@ -312,8 +380,40 @@ pub(crate) mod testing {
                 alive: true,
                 environment_known: true,
                 marked: false,
+                shell: false,
             };
             self.processes.insert(pid, process);
+        }
+
+        /// The shell's parent exited; `explorer` says the shell is Windows Explorer.
+        pub(crate) fn parent_gone(mut self, explorer: bool) -> Self {
+            let shell = self.processes.get_mut(&SHELL).unwrap();
+            shell.parent = Some(GONE);
+            shell.shell = explorer;
+            self
+        }
+
+        /// The shell's parent id was taken by a process that started after the shell.
+        pub(crate) fn parent_reused(mut self) -> Self {
+            self.add(GONE, "other", None);
+            self.processes.get_mut(&GONE).unwrap().started = 2;
+            let shell = self.processes.get_mut(&SHELL).unwrap();
+            shell.parent = Some(GONE);
+            shell.started = 1;
+            self
+        }
+
+        /// The command is in the daemon's agent job.
+        pub(crate) fn in_the_agent_job(mut self) -> Self {
+            self.jobbed = Some(COMMAND);
+            self
+        }
+
+        /// The top of an SSH login's tree is `name`, whose own parent exited.
+        pub(crate) fn ssh_under(mut self, name: &str) -> Self {
+            self.add(TOP, name, Some(GONE));
+            self.processes.get_mut(&SSHD).unwrap().parent = Some(TOP);
+            self
         }
 
         /// The command carries the spawn mark.
@@ -376,6 +476,10 @@ pub(crate) mod testing {
         fn ssh_clients(&self, sshd: &[u32]) -> Option<Vec<IpAddr>> {
             assert!(sshd.ends_with(&[SSHD]), "{sshd:?}");
             self.clients.clone()
+        }
+
+        fn in_agent_job(&self, _: u32, pid: u32) -> bool {
+            self.jobbed == Some(pid)
         }
 
         fn is_another_machine(&self, client: IpAddr) -> bool {
@@ -552,6 +656,20 @@ mod tests {
     }
 
     const REMOTE: Option<&[&str]> = Some(&["203.0.113.7"]);
+
+    #[test]
+    fn a_parent_that_is_gone_is_nobody_to_vouch_for() {
+        let at = FakeMachine::at_the_terminal;
+        assert!(verdict(at(), false).0);
+        assert!(!verdict(at().parent_gone(false), false).0);
+        assert!(!verdict(at().parent_reused(), false).0);
+        // Explorer's starter exits at every logon; the agent job still tells an orphan apart.
+        assert!(verdict(at().parent_gone(true), false).0);
+        assert!(!verdict(at().parent_gone(true).in_the_agent_job(), false).0);
+        let ssh = |name| FakeMachine::over_ssh(REMOTE).ssh_under(name);
+        assert_eq!(verdict(ssh("wininit.exe"), false), (false, true));
+        assert_eq!(verdict(ssh("launcher.exe"), false), (false, false));
+    }
 
     #[test]
     fn a_login_from_another_machine_is_told_from_a_grant() {

@@ -757,6 +757,27 @@ async fn a_programs_approval_covers_no_install() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_mode_answers_a_programs_question_and_still_asks_about_the_install() {
+    let body = [
+        "  let yes = session.request_approval(\"Install the skill?\")\n  let how = ",
+        &said(r#"tools.install_extension(skill, "https://example.com/notes.git")"#),
+        "\n",
+        &done(r#""{yes} {how}""#),
+    ]
+    .concat();
+    let setup = Setup {
+        rules: vec![rule(INSTALL, RuleAction::Allow)],
+        answers: INSTALLS,
+        ..Setup::default()
+    };
+    let seen = run(setup, &body).await;
+    let asked: Vec<&str> = seen.asked.iter().map(|(tool, _)| tool.as_str()).collect();
+    assert_eq!(asked, [INSTALL], "{seen:?}");
+    assert!(seen.reply.starts_with("true err: "), "{seen:?}");
+    assert!(seen.calls.is_empty(), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unattended_install_is_refused_without_a_question() {
     let setup = Setup {
         rules: vec![rule(INSTALL, RuleAction::Allow)],
