@@ -398,6 +398,7 @@ impl Prepared {
             structured: Structured::None,
             logprobs: false,
             thinking_cap: false,
+            reasoning_stream: false,
         };
         let subagent_replay = replay
             .clone()

@@ -178,6 +178,7 @@ fn model(client: Arc<Scripted>) -> ModelEntry {
         structured: Structured::None,
         logprobs: false,
         thinking_cap: false,
+        reasoning_stream: false,
     };
     let mut entry = ModelEntry::new("default", resolved, runtime, card);
     entry.location = Location::Local;
@@ -320,12 +321,15 @@ fn a_ratio_tool_does_no_more_than_the_frame_that_called_it() {
 
 #[test]
 fn a_ratio_tool_the_last_chat_did_not_offer_is_not_run() {
-    // `helper` is declared, and no chat of this turn names it.
+    // `helper` is declared, and no chat of this turn names it: Ratio refuses the whole reply.
     let calls = vec![call("c1", "ratio__tooled__helper", &json!({}))];
-    let (_, client, _) = run(", tools: [read_file]", calls, None);
+    let (outcome, client, engine) = run(", tools: [read_file]", calls, None);
     let asked = lock(&client.asked).clone();
     assert!(!asked[0].names().contains(&"ratio__tooled__helper"));
-    assert_eq!(asked.len(), 2, "the tool made no model call of its own");
+    let refused = format!("{:?}", outcome.reply.expect_err("the reply is refused"));
+    assert!(refused.contains("offers only some tools"), "{refused}");
+    assert_eq!(asked.len(), 1, "the tool made no model call of its own");
+    assert!(lock(&engine.ran).is_empty());
 }
 
 #[test]

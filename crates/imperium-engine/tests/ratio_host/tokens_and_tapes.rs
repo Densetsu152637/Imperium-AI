@@ -79,6 +79,7 @@ fn a_rendered_request_is_only_ever_estimated() {
             text: "one two three".to_owned(),
             trusted: true,
             labels: Labels::NONE,
+            image: None,
         }],
         messages: Vec::new(),
     }));

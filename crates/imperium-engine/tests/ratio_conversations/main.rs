@@ -143,6 +143,7 @@ fn card(structured: Structured, logprobs: bool, local: bool) -> Card {
         structured,
         logprobs,
         thinking_cap: false,
+        reasoning_stream: false,
     }
 }
 
@@ -225,6 +226,7 @@ fn effect(deadline: Option<Instant>) -> EffectCtx {
         },
         cancel: CancelToken::new(),
         deadline,
+        compactor: Default::default(),
     }
 }
 

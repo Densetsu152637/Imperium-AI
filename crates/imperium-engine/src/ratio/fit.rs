@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ::ratio::Labels;
-use ::ratio::host::{Digest, Finish, HostError, Labelled, Usage};
+use ::ratio::host::{Digest, Finish, HostError, Labelled};
 use imperium_api::framing::ratio::{DATA_LINE, frame_data};
 use imperium_api::{ChatMessage, ToolSpec};
 use imperium_protocol::session::TokenCountMethod;
@@ -65,8 +65,6 @@ struct Memory {
     prefixes: HashMap<Digest, Arc<Prefix>>,
     /// By model spec: reported prompt tokens for one estimated token, where that is more.
     factors: HashMap<String, f64>,
-    /// By conversation: what summaries used that no reply has carried to the frame's ledger yet.
-    owed: HashMap<i64, Usage>,
     /// By conversation: how many messages it held when it could not be fitted.
     stalled: HashMap<i64, usize>,
 }
@@ -113,17 +111,6 @@ impl Fits {
             .map_or(base, |seen| base.max(*seen))
     }
 
-    fn owe(&self, conv: i64, usage: &Usage) {
-        add(lock(&self.0).owed.entry(conv).or_default(), usage);
-    }
-
-    /// Adds what the summaries of `conv` used to the usage of its reply.
-    pub(super) fn settle(&self, conv: i64, usage: &mut Usage) {
-        if let Some(owed) = lock(&self.0).owed.remove(&conv) {
-            add(usage, &owed);
-        }
-    }
-
     fn stall(&self, conv: i64, messages: usize) {
         lock(&self.0).stalled.insert(conv, messages);
     }
@@ -135,12 +122,6 @@ impl Fits {
             .get(&conv)
             .is_some_and(|then| (*then..then + RETRY_AFTER).contains(&messages))
     }
-}
-
-fn add(total: &mut Usage, more: &Usage) {
-    total.input_tokens = total.input_tokens.saturating_add(more.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(more.output_tokens);
-    total.cost = total.cost.saturating_add(more.cost);
 }
 
 /// The tokens a request may take, in the units of [`measure`].
@@ -595,7 +576,7 @@ async fn summarise(
     let mut stream = call.start_summary(request);
     let failed = match collect(&mut stream, None).await {
         Ok(got) => {
-            call.host.fits.owe(call.conv, &got.end.usage);
+            call.cx.compactor.record(got.end.usage);
             if got.end.finish == Finish::Cancelled {
                 return Err(call.cancelled());
             }

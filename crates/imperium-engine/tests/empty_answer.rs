@@ -227,6 +227,7 @@ fn start_with(url: &str, dir: &Path, ratio: bool, resume: bool, limits: Limits) 
                     structured: ::ratio::host::Structured::None,
                     logprobs: false,
                     thinking_cap: false,
+                    reasoning_stream: false,
                 },
                 watch: None,
                 keys: Keys::derive(&[7; 32]),

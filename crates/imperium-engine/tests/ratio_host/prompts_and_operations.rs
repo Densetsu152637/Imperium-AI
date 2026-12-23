@@ -31,6 +31,7 @@ fn a_hosted_model_without_a_price_is_refused_under_a_cost_cap() {
         structured: ratio::host::Structured::None,
         logprobs: false,
         thinking_cap: false,
+        reasoning_stream: false,
     };
     let (client, seen) = scripted(|_| "yes".to_owned());
     let host = host_with(

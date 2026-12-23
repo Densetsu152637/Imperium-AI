@@ -113,6 +113,7 @@ fn run_scripted(func: &str, replies: Vec<Scripted>) -> Ran {
                 structured: Structured::None,
                 logprobs: false,
                 thinking_cap: false,
+                reasoning_stream: false,
             },
         });
     }

@@ -69,6 +69,7 @@ fn effect(cancel: &CancelToken) -> EffectCtx {
         },
         cancel: cancel.clone(),
         deadline: None,
+        compactor: Default::default(),
     }
 }
 
@@ -78,6 +79,7 @@ fn request(model: &str) -> ModelRequest {
         text: text.to_owned(),
         trusted,
         labels: Labels::NONE,
+        image: None,
     };
     ModelRequest {
         builtin: Arc::from("model.stream"),
@@ -99,6 +101,7 @@ fn request(model: &str) -> ModelRequest {
         secret: false,
         thinking_cap: None,
         require_schema: false,
+        loop_watch: None,
     }
 }
 
@@ -216,6 +219,7 @@ fn card(local: bool) -> Card {
         structured: Structured::None,
         logprobs: false,
         thinking_cap: false,
+        reasoning_stream: false,
     }
 }
 

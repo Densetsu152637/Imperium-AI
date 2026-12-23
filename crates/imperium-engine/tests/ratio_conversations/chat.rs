@@ -324,6 +324,7 @@ fn instructions_answer_unsupported_with_no_model_call_and_no_change() {
         text: text.to_owned(),
         trusted: false,
         labels: Labels::NONE,
+        image: None,
     };
     let mut req = chat_request();
     req.builtin = Arc::from("model.chat_as");

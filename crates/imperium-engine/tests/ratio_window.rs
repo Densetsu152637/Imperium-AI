@@ -55,6 +55,8 @@ struct Endpoint {
     stopped: Option<CancelToken>,
     /// The reply cap of every summary asked for.
     caps: Mutex<Vec<Option<u32>>>,
+    /// The prompt tokens of every summary asked for.
+    summary_input: Mutex<u64>,
 }
 
 impl Endpoint {
@@ -108,6 +110,7 @@ impl ChatClient for Endpoint {
             let summary = text.contains(SUMMARY_PROMPT);
             if summary {
                 lock(&self.caps).push(max_tokens);
+                *lock(&self.summary_input) += tokens;
                 if let Some(stopped) = &self.stopped {
                     stopped.cancel();
                 }
@@ -178,6 +181,7 @@ fn entry(client: &Arc<Endpoint>) -> ModelEntry {
         structured: Structured::None,
         logprobs: false,
         thinking_cap: false,
+        reasoning_stream: false,
     };
     let mut entry = ModelEntry::new("default", model, runtime, card);
     entry.location = Location::Local;
@@ -219,6 +223,7 @@ fn effect() -> EffectCtx {
         },
         cancel: CancelToken::new(),
         deadline: None,
+        compactor: Default::default(),
     }
 }
 
@@ -715,11 +720,14 @@ fn a_summary_counts_against_the_budgets_of_the_session_and_the_frame() {
     assert!(summaries > 0);
     let charges = charged.charges();
     assert_eq!(charges.len(), 16 + summaries);
+    // The session is charged for every call. A reply carries its own only: Ratio charges the
+    // summaries to the frame from the call's compactor meter.
+    let summary_input = *lock(&fixture.client.summary_input);
     assert_eq!(
-        input,
+        input + summary_input,
         charges.iter().map(|(_, u)| u.input_tokens).sum::<u64>()
     );
-    assert_eq!(output, OUTPUT * charges.len() as u64);
+    assert_eq!(output, OUTPUT * 16);
 }
 
 /// A budget that is used up once a call to the endpoint was a summary.

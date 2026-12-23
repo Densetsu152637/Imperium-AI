@@ -1481,6 +1481,7 @@ impl HarnessBase {
                 structured: imperium_engine::ratio::lang::frame::Structured::None,
                 logprobs: false,
                 thinking_cap: false,
+                reasoning_stream: false,
             },
             limits: limits(&settings.ratio.limits),
         }

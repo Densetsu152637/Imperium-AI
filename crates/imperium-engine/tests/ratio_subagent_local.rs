@@ -234,6 +234,7 @@ fn harness(program: Program, token_cap: Option<u64>) -> Harness {
             structured: ratio::host::Structured::None,
             logprobs: false,
             thinking_cap: false,
+            reasoning_stream: false,
         },
         watch: None,
         keys: Keys::derive(&[9; 32]),

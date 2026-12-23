@@ -50,7 +50,7 @@
 //! awaits it.
 
 // The host this module is written for (Ratio chapter 10, "Versions").
-const _: () = assert!(::ratio::HOST_API_VERSION == 8);
+const _: () = assert!(::ratio::HOST_API_VERSION == 12);
 
 mod accounting;
 mod approvals;

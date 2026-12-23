@@ -730,6 +730,7 @@ impl SetupModel {
                 structured: Structured::named(&self.structured).unwrap_or_default(),
                 logprobs: self.logprobs,
                 thinking_cap: false,
+                reasoning_stream: false,
             },
         }
     }

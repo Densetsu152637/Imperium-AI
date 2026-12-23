@@ -493,6 +493,7 @@ impl DaemonState {
                 structured: imperium_engine::ratio::lang::frame::Structured::None,
                 logprobs: false,
                 thinking_cap: false,
+                reasoning_stream: false,
             },
             tape: keeper.is_some().then_some(HarnessTape::Record),
             watch: keeper,

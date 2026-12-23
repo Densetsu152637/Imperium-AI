@@ -115,6 +115,7 @@ impl Collected {
                     .collect()
             }),
             finish: self.end.finish,
+            loop_signal: None,
             // Each call is labelled as the reply is: the model wrote it.
             tool_calls: self
                 .tool_calls
@@ -252,7 +253,6 @@ impl ChatCall {
             let answer = got.tool_calls.is_empty() && !got.text.trim().is_empty();
             self.host.answered.store(answer, Ordering::SeqCst);
         }
-        self.host.fits.settle(self.conv, &mut got.end.usage);
         Ok(got)
     }
 
