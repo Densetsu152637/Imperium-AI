@@ -530,7 +530,7 @@ below) after its single-architecture build.
 
 **macOS experimental builds are paused and macOS ships from main.**
 
-**CI per OS.** The `ci-verdict` job reads, per OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
+**CI per OS.** Each `verdict-<os>` job reads its OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
 read-only, `actions: read`), the triggering `CI` run of the push to `experimental`. Manual runs
 are available on the `experimental` branch and wait up to 60 minutes for its push CI at the same
 commit. The job applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
