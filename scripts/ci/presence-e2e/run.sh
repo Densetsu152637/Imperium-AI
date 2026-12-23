@@ -55,6 +55,8 @@ done
 
 export DISPLAY=:99
 export E2E_ROOT="$root" E2E_LOGS="$logs" E2E_PASSWORD="$password"
+# The port tauri-driver gives WebKitWebDriver, which drive.py calls directly.
+export E2E_NATIVE_PORT=4445
 export E2E_ACTION_FILE="$action_file" E2E_INSTALLED_ACTION="$installed_action"
 # GTK's accessibility bridge, so drive.py can find and press the dialog's buttons.
 export GNOME_ACCESSIBILITY=1

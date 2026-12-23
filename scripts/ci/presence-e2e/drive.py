@@ -23,6 +23,7 @@ import pty
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -52,6 +53,8 @@ MARKET_NAME = "e2e"
 # The environment the app selects on a fresh home: the daemon's default one.
 ENV_NAME = "Home"
 DRIVER = "http://127.0.0.1:4444"
+NATIVE_PORT = os.environ["E2E_NATIVE_PORT"]
+NATIVE_DRIVER = f"http://127.0.0.1:{NATIVE_PORT}"
 DIALOG_TITLE = "Approve plugin"
 
 
@@ -241,25 +244,35 @@ class Agent:
 
 
 def webdriver(method: str, path: str, body: Optional[Any] = None, timeout: int = 60) -> Any:
-    """Makes a WebDriver request and returns the response value."""
+    """Makes a WebDriver request and returns the response value. tauri-driver only creates and ends
+    the session; every other call goes straight to WebKitWebDriver. Through tauri-driver, which
+    reuses its connections, 24 of 900 calls were lost, and straight to WebKitWebDriver 0 of 900
+    (measured on a hosted runner, 2026-12-23)."""
     data = None if body is None else json.dumps(body).encode()
+    proxied = method == "DELETE" or path == "/session"
     request = urllib.request.Request(
-        DRIVER + path, data=data, method=method, headers={"Content-Type": "application/json"}
+        (DRIVER if proxied else NATIVE_DRIVER) + path,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
     )
-    # tauri-driver reuses its connection to WebKitWebDriver, which drops idle ones: the first
-    # request after a quiet spell can be refused before it is read, and asking again works. A
-    # long `execute/async` (an approval) is never repeated.
-    attempts = 1 if "execute/async" in path else 4
-    for attempt in range(attempts):
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.load(response)["value"]
-        except urllib.error.HTTPError as error:
-            raise Failed(f"WebDriver {method} {path}: {error.code} {error.read().decode()}") from None
-        except (http.client.RemoteDisconnected, ConnectionResetError):
-            if attempt + 1 == attempts:
-                raise
-            time.sleep(1)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)["value"]
+    except urllib.error.HTTPError as error:
+        raise Failed(f"WebDriver {method} {path}: {error.code} {error.read().decode()}") from None
+    except (http.client.RemoteDisconnected, ConnectionResetError) as error:
+        # Never asked again: the call may have been carried out.
+        raise Failed(f"WebDriver {method} {path} was lost: {error}\n{running()}") from None
+
+
+def running() -> str:
+    """The app's and the drivers' processes, for a failure message."""
+    listed = subprocess.run(["ps", "-eo", "pid,stat,etimes,args"], capture_output=True, text=True)
+    names = (str(APP), "WebKitWebDriver", "tauri-driver")
+    found = [line for line in listed.stdout.splitlines() if any(name in line for name in names)]
+    app = "runs" if any(str(APP) in line for line in found) else "does not run"
+    return "\n".join([f"the app {app}:", *found])
 
 
 class Driver:
@@ -271,7 +284,7 @@ class Driver:
         driver_env.update(extra or {})
         self.log = open(LOGS / f"tauri-driver-{name}.log", "w")
         self.process = subprocess.Popen(
-            ["tauri-driver", "--port", "4444"],
+            ["tauri-driver", "--port", "4444", "--native-port", NATIVE_PORT],
             env=driver_env,
             stdout=self.log,
             stderr=subprocess.STDOUT,
@@ -280,6 +293,7 @@ class Driver:
         for _ in range(100):
             try:
                 webdriver("GET", "/status", timeout=2)
+                socket.create_connection(("127.0.0.1", 4444), timeout=2).close()
                 break
             except (OSError, Failed):
                 time.sleep(0.2)
