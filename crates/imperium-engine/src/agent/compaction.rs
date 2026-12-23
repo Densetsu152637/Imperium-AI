@@ -263,6 +263,30 @@ impl Agent {
         true
     }
 
+    /// Tells the user of the subagents still running on a hosted model after a switch to a
+    /// local one: they were started before it, and nothing new is sent to them.
+    fn tell_still_hosted(&self) {
+        if self.id != ROOT_AGENT {
+            return;
+        }
+        for running in self.shared.agents.list() {
+            if running.agent_id != ROOT_AGENT
+                && running.status == AgentStatus::Running
+                && self
+                    .shared
+                    .keeps_agent_off(&running.agent_id, &running.model)
+            {
+                self.emit(SessionEvent::Notice {
+                    message: format!(
+                        "{} is still running on the hosted model {}. This session is local now, \
+                         so nothing new is sent to it; stopping the turn that awaits it stops it.",
+                        running.agent_id, running.model
+                    ),
+                });
+            }
+        }
+    }
+
     /// Switches this agent to `target` from its next turn, without loading or calling it: the
     /// switch is journalled now, and the conversation is measured against the target (and
     /// compacted if it does not fit) when the next turn starts ([`Agent::settle_model`]).
@@ -300,6 +324,7 @@ impl Agent {
             to: self.model.spec.clone(),
             compacted: false,
         });
+        self.tell_still_hosted();
         self.estimate_fit()
     }
 

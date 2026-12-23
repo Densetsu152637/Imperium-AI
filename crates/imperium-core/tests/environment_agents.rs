@@ -1558,3 +1558,28 @@ async fn an_agent_with_an_unavailable_model_does_not_start_and_says_which() {
     assert_eq!(again["session_id"], session_id.as_str());
     on_model(&state, &session_id, "fake:m").await;
 }
+
+#[tokio::test]
+async fn a_session_an_agent_starts_takes_its_model_not_the_default() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let state = daemon(home.path(), &fake_model(Arc::clone(&log)).await);
+    let mut connection = connect(&state);
+    let id = new_environment(&mut connection, folder.path());
+    let agent = call(
+        &mut connection,
+        "environments.agent_create",
+        json!({"environment_id": id, "name": "Planner", "model": "fake:other"}),
+    );
+    let session_id = agent["session_id"].as_str().unwrap().to_string();
+    say(&state, &session_id, "please start a session now").await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while model_asked(&log, "slow job now").is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the started session asks a model");
+    assert_eq!(model_asked(&log, "slow job now").as_deref(), Some("other"));
+}

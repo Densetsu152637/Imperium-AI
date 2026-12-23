@@ -1392,9 +1392,11 @@ async fn switching_to_a_hosted_model_and_back_opens_and_closes_hosted_delegation
 }
 
 /// A launcher like a project agent's: on an initiative turn it ignores the model named.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Launcher {
     ignores: bool,
+    /// The starting session's model, as it was passed on.
+    passed: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl imperium_engine::SessionLauncher for Launcher {
@@ -1404,6 +1406,15 @@ impl imperium_engine::SessionLauncher for Launcher {
         _model: Option<&'a str>,
     ) -> imperium_engine::LaunchFuture<'a> {
         Box::pin(async { Ok("s-2".to_string()) })
+    }
+
+    fn launch_request<'a>(
+        &'a self,
+        request: imperium_engine::LaunchRequest<'a>,
+    ) -> imperium_engine::LaunchFuture<'a> {
+        let own = request.session_model.map(str::to_string);
+        self.passed.lock().unwrap().push(own);
+        self.launch(request.brief, request.model)
     }
 
     fn model_choice_ignored(&self) -> bool {
@@ -1417,17 +1428,25 @@ impl imperium_engine::SessionLauncher for Launcher {
 
 /// One `start_session` naming a hosted model.
 async fn start_named_session(launcher: Launcher, qwen: Option<Qwen>) -> Outcome {
+    let call = json!({"brief": "look", "model": "rowx"});
+    start_session_with(launcher, qwen, call, Default::default()).await
+}
+
+/// One `start_session` call.
+async fn start_session_with(
+    launcher: Launcher,
+    qwen: Option<Qwen>,
+    arguments: Value,
+    routing: imperium_config::RoutingSettings,
+) -> Outcome {
     let setup = start_local(
-        vec![
-            Some(("start_session", json!({"brief": "look", "model": "rowx"}))),
-            None,
-        ],
+        vec![Some(("start_session", arguments)), None],
         Vec::new(),
         &[],
         Vec::new(),
         ProfileRules::default(),
         BIG,
-        Default::default(),
+        routing,
         qwen,
         Some(Arc::new(launcher)),
     )
@@ -1437,7 +1456,14 @@ async fn start_named_session(launcher: Launcher, qwen: Option<Qwen>) -> Outcome 
 
 #[tokio::test]
 async fn an_initiative_turn_says_that_the_named_model_was_ignored_and_which_runs() {
-    let outcome = start_named_session(Launcher { ignores: true }, None).await;
+    let outcome = start_named_session(
+        Launcher {
+            ignores: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
     let (ok, told) = &outcome.root[0];
     assert!(ok, "{outcome:?}");
     assert!(
@@ -1448,7 +1474,47 @@ async fn an_initiative_turn_says_that_the_named_model_was_ignored_and_which_runs
 
 #[tokio::test]
 async fn a_local_session_does_not_start_a_hosted_one_the_agent_names() {
-    let outcome = start_named_session(Launcher { ignores: false }, Some(OWN)).await;
+    let outcome = start_named_session(
+        Launcher {
+            ignores: false,
+            ..Default::default()
+        },
+        Some(OWN),
+    )
+    .await;
     let (ok, told) = &outcome.root[0];
     assert!(!ok && told.contains("this session is local"), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_session_started_without_a_model_is_given_the_starting_sessions() {
+    let launcher = Launcher::default();
+    let passed = Arc::clone(&launcher.passed);
+    let brief = json!({"brief": "look"});
+    let outcome = start_session_with(launcher, Some(OWN), brief, Default::default()).await;
+    assert!(outcome.root[0].0, "{outcome:?}");
+    assert_eq!(*passed.lock().unwrap(), [Some("llamacpp:qwen".to_string())]);
+}
+
+#[tokio::test]
+async fn a_cloud_rule_for_another_task_opens_no_hosted_session() {
+    let routing = imperium_config::RoutingSettings {
+        rules: vec![imperium_config::RoutingRule {
+            when_tag: Some("other".into()),
+            location: Some(imperium_config::Location::Cloud),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let call = json!({"brief": "look", "model": "rowx"});
+    let outcome = start_session_with(Launcher::default(), Some(OWN), call, routing).await;
+    let (ok, told) = &outcome.root[0];
+    assert!(!ok && told.contains("this session is local"), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_hosted_rule_whose_model_is_switched_off_does_not_confine_a_task_to_local() {
+    // `gone` has no row: it is switched off or lacks a key.
+    let outcome = delegated(STOPPED, json!({"brief": "look"}), BIG, rule(&["gone"])).await;
+    assert_eq!(outcome.started_on, ["rowx:model"], "{outcome:?}");
 }

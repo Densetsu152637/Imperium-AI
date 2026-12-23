@@ -16,6 +16,9 @@ pub struct LaunchRequest<'a> {
     pub reason: Option<&'a str>,
     /// What the agent read to decide it (a file and section, an issue, a session).
     pub source: Option<&'a str>,
+    /// The starting session's own model, which the new session takes when nothing names one
+    /// (never `models.default` in its place).
+    pub session_model: Option<&'a str>,
 }
 
 /// Starts sessions on an agent's behalf; returns the new session's id.

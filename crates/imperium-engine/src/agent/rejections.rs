@@ -189,7 +189,6 @@ impl Agent {
                 name: profile.name.clone(),
                 prompt: String::new(),
                 tools: Some(tools),
-                users_model: None,
             },
         };
         self.shared.agents.set_named(&self.id, named.clone());

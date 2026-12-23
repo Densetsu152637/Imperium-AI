@@ -1947,22 +1947,32 @@ use = ["qwen-local"]                  # optional ids, tried in order
 ```
 
 **A local session stays local.** While the session's own model is local, a task goes to a
-hosted model only when you chose it: your matching rule names it in `use` (or says
+hosted model only when you chose it for that task: the matching rule names it in `use` (or says
 `location = "cloud"`), `knowledge_model` names it for a knowledge task, an `escalate` list names
-it for a retry, `attachments.describe_with` or `permissions.auto.model` names it, or an agent
-file of yours does. What the delegating agent asks for (`model`, `location`, `tier`), `prefer`,
-the ranking and the built-in rules never do. When no local model can take the task, it is
-refused with the reason. Switching the session to a hosted model makes it a hosted session, and
-switching back makes it local again: a subagent or knowledge agent that ran hosted in between is
-not continued, a harness alias of a hosted row stays on the session's model, `start_session`
-with a hosted `model` is refused, and a conversation that has to be compacted for the local
-window is summarised by the local model, never by the hosted one. Imperium does not know who
-wrote an agent file, so one an agent wrote counts as yours.
+it for a retry, `attachments.describe_with` or `permissions.auto.model` names it, or the agent
+file the task runs as does. A rule for other tasks opens nothing. What the delegating agent asks
+for (`model`, `location`, `tier`), `prefer`, the ranking and the built-in rules never do. When no
+local model can take the task, it is refused with the reason.
+
+A session started with `start_session` takes the starting session's model unless it names one, and
+fails to start when that model cannot run; a hosted `model` is refused from a local session. A
+session an agent starts on an initiative turn runs on the model you gave that agent, if any.
+
+Switching the session to a hosted model makes it a hosted session, and switching back makes it
+local again: a subagent or knowledge agent on a hosted model that you did not choose for its task
+is not continued or asked, one still running is named in a notice and sent nothing more, and a
+retry counts the session as it is then. A conversation that has to be compacted for the local
+window is summarised by the local model, never by the hosted one. A Ratio harness alias of a
+hosted row is not used in a local session: the call then asks the session's own endpoint for a
+model of that name, and fails. Imperium knows a model is local by its endpoint or its table row:
+an Ollama or other server under `[endpoints]` with no `[[models.catalog]]` row marked
+`location = "local"` counts as hosted, so a session on it gets none of this. Imperium does not
+know who wrote an agent file, so one an agent wrote counts as yours.
 
 **In a hosted session**, a task without a model, a rule or a location may run on any model
 routing picks, and `prefer = "local"` is a preference, not a limit. A task is confined to local
 models by `location: local` in the call, a matching rule with `location = "local"` or whose
-`use` list names no hosted model, or, for a knowledge task no user rule matches, a local
+`use` list names only local models, or, for a knowledge task no user rule matches, a local
 `knowledge_model`. A confined task is refused rather than run elsewhere. The first matching
 rule's unavailable `use` models are named in a notice when routing goes on to another model. On
 an initiative turn the daemon chooses the model of a started session; the answer says that the

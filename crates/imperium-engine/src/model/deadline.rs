@@ -64,9 +64,8 @@ pub(crate) fn deadline_miss(
 }
 
 /// The location a task is confined to: the call's, else the first matching user rule's. A rule
-/// with no location whose `use` list names no hosted row of the table is confined to local, as is
-/// a knowledge task under a local `routing.knowledge_model` when no user rule matches. A row that
-/// cannot be used (switched off, no key) is not in the table, so it counts as local here.
+/// with no location whose `use` list names only local models is confined to local, as is
+/// a knowledge task under a local `routing.knowledge_model` when no user rule matches.
 pub(crate) fn effective_location(
     catalog: &[CatalogModel],
     routing: &RoutingSettings,
@@ -77,12 +76,14 @@ pub(crate) fn effective_location(
     }
     match matching_rule(routing, request) {
         Some(rule) => rule.location.or_else(|| {
-            let hosted = |id: &String| {
+            // Local when the settings say so (`local_only`), or every listed row is here and
+            // local. A row that is missing says nothing about where it is.
+            let local = |id: &String| {
                 catalog
                     .iter()
-                    .any(|row| &row.id == id && row.location == Location::Cloud)
+                    .any(|row| &row.id == id && row.location == Location::Local)
             };
-            (!rule.use_models.is_empty() && !rule.use_models.iter().any(hosted))
+            (rule.local_only || !rule.use_models.is_empty() && rule.use_models.iter().all(local))
                 .then_some(Location::Local)
         }),
         None => {

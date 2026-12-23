@@ -522,7 +522,7 @@ impl Agent {
         }
         // A knowledge agent kept from before the session became local answers on its own model.
         if let Some(model) = &fork_model
-            && self.shared.keeps_off(&model.spec)
+            && self.shared.keeps_agent_off(&target.agent_id, &model.spec)
         {
             return Err(format!(
                 "{} answers on the hosted model {}, and this session is local, so the question \

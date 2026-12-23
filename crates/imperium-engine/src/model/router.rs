@@ -61,6 +61,22 @@ pub(crate) fn route_noted_floor(
     Router::new(catalog, routing, fallback, request, floor_tier, local).route()
 }
 
+/// Whether the user chose the model `spec` for `request`'s task (see [`Router::chosen`]).
+pub(crate) fn chosen_by_user(
+    catalog: &[CatalogModel],
+    routing: &RoutingSettings,
+    fallback: &ResolvedModel,
+    request: TaskRequest<'_>,
+    users_choice: Option<&str>,
+    spec: &str,
+) -> bool {
+    let mut router = Router::new(catalog, routing, fallback, request, request.tier, None);
+    router.users_choice = users_choice;
+    catalog
+        .iter()
+        .any(|row| row.model.spec == spec && router.chosen(row))
+}
+
 /// [`route_noted_floor`] over one row alone, to tell whether it can take the task, whoever may
 /// choose it.
 pub(crate) fn route_fits(
@@ -372,6 +388,12 @@ impl<'a> Router<'a> {
         if !self.local_session || c.location == Location::Local {
             return true;
         }
+        self.chosen(c)
+    }
+
+    /// Whether the user chose `c` for this task: by the file or `escalate` list
+    /// (`users_choice`), the matching rule, or `knowledge_model`.
+    pub(super) fn chosen(&self, c: &CatalogModel) -> bool {
         let is = |wanted: &str| c.id == wanted || c.model.spec == wanted;
         if self.users_choice.is_some_and(is) {
             return true;
