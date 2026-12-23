@@ -1574,12 +1574,14 @@ async fn a_session_an_agent_starts_takes_its_model_not_the_default() {
     );
     let session_id = agent["session_id"].as_str().unwrap().to_string();
     say(&state, &session_id, "please start a session now").await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while model_asked(&log, "slow job now").is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the started session asks a model");
-    assert_eq!(model_asked(&log, "slow job now").as_deref(), Some("other"));
+    // The started session is an ordinary one, so `model_asked` does not see it.
+    tools_offered_after(&log, "slow job now").await;
+    let bodies = log.lock().unwrap().clone();
+    let asked = bodies.iter().find(|body| {
+        body["messages"].as_array().is_some_and(|messages| {
+            let last = messages.iter().rfind(|m| m["role"] == "user");
+            last.is_some_and(|m| m["content"] == "slow job now")
+        })
+    });
+    assert_eq!(asked.expect("its request")["model"], "other");
 }
