@@ -154,14 +154,13 @@ fn daemon_not_running(error: &anyhow::Error) -> bool {
     )
 }
 
-/// What is recorded and said of a change to `key`: the key alone, never its value.
+/// What is recorded and said of a change to `key`. Only text this program holds is used: a
+/// local model's id, a server's name or a path typed in a key is never written.
 fn change_of(key: &str) -> String {
-    // A key that holds a path keeps only the table it is in.
-    let shown = match key.find(['/', '\\']) {
-        Some(at) => key[..at]
-            .rsplit_once('.')
-            .map_or("a setting", |(table, _)| table),
-        None => key,
+    let shown = if imperium_config::local_model_key(key).is_some() {
+        "a local model's setting"
+    } else {
+        imperium_config::setting(key).map_or("a setting", |def| def.key)
     };
     format!("changing {shown}")
 }
@@ -292,8 +291,19 @@ mod tests {
     #[test]
     fn what_is_recorded_of_a_change_names_no_value_and_no_path() {
         assert_eq!(change_of("pets.enabled"), "changing pets.enabled");
-        let key = "mcp.servers./home/someone/tool.command";
-        assert_eq!(change_of(key), "changing mcp");
+        for key in [
+            "mcp.servers./home/someone/tool.command",
+            "mcp.servers.secret-server.command",
+            "secret-table.secret-name",
+        ] {
+            assert_eq!(change_of(key), "changing a setting", "{key}");
+        }
+        for key in [
+            "runtime.llamacpp.models.\"secret-model\".context",
+            "runtime.llamacpp.models.\"/home/someone/m.gguf\".secret",
+        ] {
+            assert_eq!(change_of(key), "changing a local model's setting", "{key}");
+        }
     }
 
     #[test]
