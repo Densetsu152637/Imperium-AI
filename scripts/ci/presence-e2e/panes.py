@@ -286,6 +286,14 @@ class LostConnection(Exception):
     """The WebDriver connection of a setup was lost while the app still ran."""
 
 
+def still_answers(driver: Driver) -> bool:
+    """Whether the app's page still runs a script: no exit status alone may be a slow crash."""
+    try:
+        return driver.js("return 1") == 1
+    except (OSError, Failed):
+        return False
+
+
 def set_up() -> Tuple[subprocess.Popen, str, str, str]:
     """On a fresh home, a first run of the app makes the project and the session, as its user: the
     daemon, its address, the environment and the session."""
@@ -325,20 +333,21 @@ def set_up() -> Tuple[subprocess.Popen, str, str, str]:
         lost = isinstance(error, ConnectionResetError)
         if lost:
             time.sleep(2)
+            answers = driver is not None and still_answers(driver)
             exited = status.read_text().strip() if status.exists() else None
+            state = "alive, its page answers" if answers else "running, but its page does not answer"
             ended = driver.process.poll() if driver else None
             log(f"setup lost its WebDriver connection: {error!r}")
-            log(f"  imperium-desktop: {'alive' if exited is None else f'exited with {exited}'}")
+            log(f"  imperium-desktop: {state if exited is None else f'exited with {exited}'}")
             log(f"  tauri-driver: {'alive' if ended is None else f'exited with {ended}'}")
             log((drive.LOGS / "tauri-driver-setup.log").read_text(errors="replace")[-4000:])
         if driver:
             driver.close()
         stop(daemon)
-        # Starting a driver already asks again by itself, so only a later loss gets a new setup.
-        if lost and driver and exited is None:
+        if lost and answers and exited is None:
             raise LostConnection() from error
-        if lost and exited is not None:
-            raise Failed(f"the app exited with {exited} during setup") from error
+        if lost:
+            raise Failed(f"the app did not outlive its setup (exit status {exited})") from error
         raise
 
 
