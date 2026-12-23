@@ -10,6 +10,9 @@
 //! - **Labels.** A conversation is labelled while it holds a labelled message, and every reply
 //!   produced after one is labelled too ([`Conversations::append_reply`]), so removing messages
 //!   never unlabels what depends on a secret.
+//! - **Pins.** A pin names messages of one conversation (no compaction reads pins yet)
+//!   ([`Conversations::pins`]). It lasts as long as the conversation's handle: for the turn. A
+//!   rollback ends a pin at the mark, or removes it; a copy of a conversation has none.
 //! - **Marks.** A mark is a length; a rollback never goes past the start of the turn on the
 //!   main conversation (earlier turns are the journal's record).
 
@@ -37,11 +40,13 @@ pub struct ConvCall {
 }
 
 /// One message of a conversation. An assistant message may carry the tool calls its model made
-/// (`calls`); a `tool` message answers one of them (`answers`, the call's id).
+/// (`calls`); a `tool` message answers one of them (`answers`, the call's id); a user message may
+/// carry `images` (`data:` URLs) beside its text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConvMessage {
     pub role: &'static str,
     pub text: String,
+    pub images: Vec<String>,
     pub labels: Labels,
     pub calls: Vec<ConvCall>,
     pub answers: Option<String>,
@@ -52,10 +57,17 @@ impl ConvMessage {
         ConvMessage {
             role,
             text: text.into(),
+            images: Vec::new(),
             labels,
             calls: Vec::new(),
             answers: None,
         }
+    }
+
+    /// The message with `images` (`data:` URLs) beside its text.
+    #[must_use]
+    pub fn with_images(self, images: Vec<String>) -> ConvMessage {
+        ConvMessage { images, ..self }
     }
 
     /// A `tool` message: the result of the call `id`.
@@ -67,11 +79,15 @@ impl ConvMessage {
     }
 }
 
-/// The digest of one message, with its labels, its calls and the call it answers. Only a
-/// message with calls or an answer adds to the text digested, so a plain message's digest is
-/// unchanged.
+/// The digest of one message, with its labels, its images, its calls and the call it answers.
+/// Only a message with images, calls or an answer adds to the text digested, so a plain message's
+/// digest is unchanged.
 fn message_digest(m: &ConvMessage) -> Digest {
     let mut text = format!("{}\n{:08x}\n{}", m.role, m.labels.bits(), m.text);
+    for image in &m.images {
+        let digest = ::ratio::tape::value_digest(&Value::text(image));
+        text.push_str(&format!("\n\u{1f}image {}", digest.hex()));
+    }
     for c in &m.calls {
         // Lengths first, so no id, name or arguments can pass for another split.
         text.push_str(&format!(
@@ -114,6 +130,34 @@ pub fn chain(messages: &[ConvMessage]) -> Digest {
         .fold(Digest([0; 32]), |prev, m| link(&prev, &message_digest(m)))
 }
 
+/// Messages of a conversation marked with `context.pin`. The pin is recorded and listed; fitting a
+/// request and compacting do not read it yet, so it does not keep a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pinned {
+    /// The pin's handle.
+    pub id: i64,
+    /// The messages, by index.
+    pub messages: std::ops::Range<usize>,
+    /// Why, in the program's words.
+    pub reason: String,
+    /// Their size, estimated.
+    pub tokens: u64,
+}
+
+fn tokens_of(messages: &[ConvMessage]) -> u64 {
+    messages
+        .iter()
+        .map(|m| {
+            let calls: u64 = m
+                .calls
+                .iter()
+                .map(|c| super::estimate_tokens(&c.name) + super::estimate_tokens(&c.arguments))
+                .sum();
+            super::estimate_tokens(&m.text) + calls
+        })
+        .sum()
+}
+
 struct Conversation {
     /// The frame that made it; `None` for the main conversation.
     owner: Option<String>,
@@ -128,6 +172,8 @@ struct Conversation {
     labels: Vec<Labels>,
     /// The length a rollback may not go below (the main conversation's start of turn).
     floor: usize,
+    /// In the order they were made.
+    pins: Vec<Pinned>,
     /// Whether it may hold something else than on the tape a replay answers from
     /// ([`Conversations::depart`]).
     departed: bool,
@@ -144,6 +190,7 @@ impl Conversation {
             heads: Vec::new(),
             labels: Vec::new(),
             floor: 0,
+            pins: Vec::new(),
             departed: false,
         }
     }
@@ -161,6 +208,14 @@ impl Conversation {
         self.spans.retain(|index, _| *index < len);
         self.heads.truncate(len);
         self.labels.truncate(len);
+        self.pins.retain_mut(|pin| {
+            pin.messages.end = pin.messages.end.min(len);
+            if pin.messages.is_empty() {
+                return false;
+            }
+            pin.tokens = tokens_of(&self.messages[pin.messages.clone()]);
+            true
+        });
     }
 
     fn labels(&self) -> Labels {
@@ -224,6 +279,9 @@ struct FrameConv {
 #[derive(Default)]
 struct Table {
     next: i64,
+    /// The last pin's handle: pins of every conversation are numbered together, so a handle
+    /// names one pin only.
+    last_pin: i64,
     convs: BTreeMap<i64, Conversation>,
     /// A frame's own conversation (`context: fresh` or `fork`), by the owning frame's path.
     current: HashMap<String, i64>,
@@ -605,14 +663,13 @@ impl Conversations {
     /// Appends a turn's user message and its categories in the same conversation update.
     pub(super) fn append_turn_message(
         &self,
-        text: String,
-        labels: Labels,
+        message: ConvMessage,
         spans: Spans,
     ) -> Result<(), HostError> {
         let mut table = self.table();
         let main = Self::writable(&mut table, "", MAIN_CONVERSATION)?;
         main.spans.insert(main.messages.len(), spans);
-        main.push(ConvMessage::new("user", text, labels));
+        main.push(message);
         Ok(())
     }
 
@@ -713,6 +770,103 @@ impl Conversations {
         Ok(conv.view())
     }
 
+    /// `context.pin`: records a pin on the messages from `from` up to `to` (the end, when it gives
+    /// none). Fitting and compaction do not honour pins yet. `budget` is the most tokens the conversation's pins
+    /// may hold together, a message in two pins counted in both.
+    ///
+    /// # Errors
+    ///
+    /// Another frame's conversation, marks that hold no message or lie past the end, a tool call
+    /// separated from its result, or pins over the budget.
+    pub fn pin(
+        &self,
+        frame: &str,
+        id: i64,
+        (from, to): (i64, Option<i64>),
+        reason: String,
+        budget: Option<u64>,
+    ) -> Result<i64, HostError> {
+        let mut table = self.table();
+        let pin = table.last_pin + 1;
+        let conv = Self::writable(&mut table, frame, id)?;
+        let mark = |mark: i64| usize::try_from(mark).map_err(|_| invalid("a negative mark"));
+        let messages = mark(from)?..to.map_or(Ok(conv.messages.len()), mark)?;
+        if messages.end > conv.messages.len() {
+            return Err(invalid("a mark past the end of the conversation"));
+        }
+        if messages.is_empty() {
+            return Err(invalid("there is no message between the two marks"));
+        }
+        // A call and its result stay together, or a request with the pinned messages alone would
+        // hold an unpaired one.
+        let open = pending_in(&conv.messages[..messages.start]);
+        let pinned = &conv.messages[messages.clone()];
+        let answers_outside = pinned
+            .iter()
+            .filter_map(|m| m.answers.as_ref())
+            .any(|answered| open.iter().any(|call| call.id == *answered));
+        let open = pending_in(pinned);
+        let answered_after = conv.messages[messages.end..]
+            .iter()
+            .filter_map(|m| m.answers.as_ref())
+            .any(|answered| open.iter().any(|call| call.id == *answered));
+        if answers_outside || answered_after {
+            return Err(invalid("a pin cannot separate a tool call from its result"));
+        }
+        let tokens = tokens_of(pinned);
+        let held: u64 = conv.pins.iter().map(|pin| pin.tokens).sum();
+        if let Some(budget) = budget.filter(|budget| held + tokens > *budget) {
+            return Err(invalid(format!(
+                "the pins would hold {} tokens, over the budget of {budget} (a quarter of the \
+                 context window)",
+                held + tokens
+            )));
+        }
+        conv.pins.push(Pinned {
+            id: pin,
+            messages,
+            reason,
+            tokens,
+        });
+        table.last_pin = pin;
+        Ok(pin)
+    }
+
+    /// `context.unpin`.
+    ///
+    /// # Errors
+    ///
+    /// No pin `pin` on a conversation `frame` may write to.
+    pub fn unpin(&self, frame: &str, pin: i64) -> Result<(), HostError> {
+        let mut table = self.table();
+        let missing = || HostError::NotFound {
+            message: format!("no pin {pin}"),
+        };
+        let id = table
+            .convs
+            .iter()
+            .find(|(_, conv)| conv.pins.iter().any(|held| held.id == pin))
+            .map(|(id, _)| *id)
+            .ok_or_else(missing)?;
+        // The main conversation is the entry's, which writes to it as the frame "".
+        let owner = if id == MAIN_CONVERSATION { "" } else { frame };
+        Self::writable(&mut table, owner, id)?
+            .pins
+            .retain(|held| held.id != pin);
+        Ok(())
+    }
+
+    /// `context.pins`: the conversation's pins, in the order they were made.
+    ///
+    /// # Errors
+    ///
+    /// An unknown conversation.
+    pub fn pins(&self, id: i64) -> Result<Vec<Pinned>, HostError> {
+        let table = self.table();
+        let conv = table.convs.get(&id).ok_or_else(|| not_found(id))?;
+        Ok(conv.pins.clone())
+    }
+
     /// The head of the chained digest, in O(1).
     pub fn digest(&self, id: i64) -> Result<Digest, HostError> {
         let table = self.table();
@@ -802,6 +956,30 @@ mod tests {
         );
     }
 
+    /// An image is part of what a conversation's digest names; a message without one digests as
+    /// it did, and a copy carries the image.
+    #[test]
+    fn a_messages_images_are_in_the_digest_and_in_a_fork() {
+        let plain = ConvMessage::new("user", "look", Labels::NONE);
+        let with = |url: &str| plain.clone().with_images(vec![url.to_owned()]);
+        let one = with("data:image/png;base64,AA==");
+        let other = with("data:image/png;base64,AQ==");
+        let digests = [&plain, &one, &other].map(|m| chain(std::slice::from_ref(m)));
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[1], digests[2]);
+        assert_eq!(
+            digests[0],
+            chain(&[plain.clone().with_images(Vec::new())]),
+            "no image adds nothing"
+        );
+
+        let convs = Conversations::new(String::new());
+        convs.append("", MAIN_CONVERSATION, one.clone()).unwrap();
+        let fork = convs.fork("f", MAIN_CONVERSATION, None).unwrap();
+        assert_eq!(convs.digest(fork).unwrap(), digests[1]);
+        assert_eq!(convs.table().convs[&fork].messages, [one]);
+    }
+
     /// Every way to copy a departed conversation gives a departed one; the others stay as they are.
     #[test]
     fn a_copy_of_a_departed_conversation_has_departed_too() {
@@ -824,5 +1002,76 @@ mod tests {
         }
         let made = convs.create("f", String::new());
         assert!(!convs.departed(before) && !convs.departed(made));
+    }
+
+    #[test]
+    fn a_pin_holds_its_messages_within_the_budget_until_a_rollback_passes_it() {
+        let convs = Conversations::new(String::new());
+        let conv = convs.create("f", String::new());
+        for text in ["aaaa", "bbbb", "cccc"] {
+            convs
+                .append("f", conv, ConvMessage::new("user", text, Labels::NONE))
+                .unwrap();
+        }
+        let first = convs
+            .pin("f", conv, (0, Some(2)), "why".to_owned(), None)
+            .unwrap();
+        let held = convs.pins(conv).unwrap();
+        assert_eq!((held[0].id, held[0].messages.clone()), (first, 0..2));
+        // Over the budget, empty, past the end, or another frame's: refused, and nothing changes.
+        for (frame, marks, budget) in [
+            ("f", (2, None), Some(held[0].tokens)),
+            ("f", (3, None), None),
+            ("f", (0, Some(4)), None),
+            ("g", (0, None), None),
+        ] {
+            let refused = convs.pin(frame, conv, marks, String::new(), budget);
+            assert!(
+                matches!(refused, Err(HostError::Invalid { .. })),
+                "{marks:?}: {refused:?}"
+            );
+        }
+        let last = convs
+            .pin("f", conv, (2, None), "end".to_owned(), None)
+            .unwrap();
+        assert_ne!(first, last);
+        assert!(convs.unpin("g", first).is_err());
+        let copy = convs.fork("f", conv, None).unwrap();
+        assert!(convs.pins(copy).unwrap().is_empty());
+
+        convs.rollback("f", conv, 1).unwrap();
+        let held = convs.pins(conv).unwrap();
+        assert_eq!(held.len(), 1, "the pin past the mark is gone");
+        assert_eq!(held[0].messages, 0..1);
+        convs.unpin("f", first).unwrap();
+        assert!(convs.pins(conv).unwrap().is_empty());
+        assert!(matches!(
+            convs.unpin("f", first),
+            Err(HostError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_pin_never_separates_a_tool_call_from_its_result() {
+        let convs = Conversations::new(String::new());
+        let conv = convs.create("f", String::new());
+        let call = ConvCall {
+            id: "c1".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        convs
+            .append_reply("f", conv, String::new(), vec![call], Labels::NONE)
+            .unwrap();
+        convs
+            .answer_call("f", conv, "c1", "text".to_owned(), Labels::NONE)
+            .unwrap();
+        for marks in [(0, Some(1)), (1, None)] {
+            assert!(
+                convs.pin("f", conv, marks, String::new(), None).is_err(),
+                "{marks:?}"
+            );
+        }
+        assert!(convs.pin("f", conv, (0, None), String::new(), None).is_ok());
     }
 }

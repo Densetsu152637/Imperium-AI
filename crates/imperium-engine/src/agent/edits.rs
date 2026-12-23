@@ -3,6 +3,8 @@
 //! reply arrives (`crate::tool_edits`), and an evaluation's watcher is told what the root was
 //! offered and reached.
 
+use ::ratio::host::DeniedBy;
+
 use super::*;
 use crate::tool_edits::{Resolved, ToolEditing, ToolWatch};
 
@@ -65,6 +67,32 @@ impl Agent {
         let renames = self.tool_renames()?;
         let engine = renames.engine(name);
         (engine != name).then(|| engine.to_string())
+    }
+
+    /// The harness frame's check of a renamed tool. The frame's tool set, mode, rules and
+    /// folders were read against the name the call carries, so in a frame that holds a call to
+    /// less than the session does, a name that stands for another of the engine's tools is
+    /// refused: what would run is not what the frame checked. A call outside a harness's frame,
+    /// and one whose name is the engine's own, pass.
+    pub(super) fn check_frame_name(&self, name: &str) -> Result<(), String> {
+        let Some(scope) = &self.dispatch_scope else {
+            return Ok(());
+        };
+        let Some(engine) = self.engine_name(name) else {
+            return Ok(());
+        };
+        let tools_narrowed = lock(&self.dispatch_gate)
+            .as_ref()
+            .is_none_or(|gate| gate.tools_narrowed());
+        let session = self.workspace.permissions().mode();
+        if !crate::ratio::holds_less(scope, tools_narrowed, session) {
+            return Ok(());
+        }
+        let why = format!(
+            "{name} was refused by the harness's frame, which checks tools by the engine's \
+             names: here {name} stands for {engine}; it did not run"
+        );
+        Err(self.denied(DeniedBy::Attenuation, why))
     }
 
     /// The name the model sees for the engine's `name`.

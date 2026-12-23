@@ -15,6 +15,7 @@ Commands:
   memory       Your global memories. (An environment's notes are its Memory.md.)
   api          The OpenAI-compatible API other tools use your models through
   phone        Paired phones
+  pool         The machine pool: pair your own computers on your local network, list them and revoke them
   cloud        Imperium Cloud: one key and one prepaid balance for hosted models (optional)
   remote       Remote hosts: over SSH, or a server's TLS listener
   server       The server package: facts about this machine's server daemon
@@ -38,6 +39,7 @@ Commands:
   harness      Ratio harnesses: list the packages and profiles a session can run, check one, run its tests, or replay a session's recorded turn. Read-only: packages are files under your configuration's harnesses folder
   run          Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
   resources    CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
+  pet          Show the daemon's pet in this terminal, in step with the desktop: `p` pats it, `h` hides or shows it, `q` leaves (where keys are read a line at a time, press Enter after each). When the output is not a terminal, one line is printed for each change
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1881,6 +1883,109 @@ Print this message or the help of the given subcommand(s)
 
 Usage: imperium phone help help
 
+===== imperium pool =====
+The machine pool: pair your own computers on your local network, list them and revoke them
+
+Usage: imperium pool [OPTIONS] <COMMAND>
+
+Commands:
+  pair    Without a code: show one, on the computer that will take work, and wait for it to be used. With the code: enter it, on the computer that will send work
+  peers   List paired computers
+  revoke  Take back a pairing: both directions, or the one named with --right
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium pool pair =====
+Without a code: show one, on the computer that will take work, and wait for it to be used. With the code: enter it, on the computer that will send work.
+
+A pairing goes one way. For the other direction, pair again the other way round. Both computers must be on the same local network.
+
+Usage: imperium pool pair [OPTIONS] [CODE]
+
+Arguments:
+  [CODE]
+          The code the other computer shows; `-` reads it from standard input
+
+Options:
+      --listen <LISTEN>
+          The address and port to wait on (default: every network interface, a free port)
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+===== imperium pool peers =====
+List paired computers
+
+Usage: imperium pool peers [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium pool revoke =====
+Take back a pairing: both directions, or the one named with --right
+
+Usage: imperium pool revoke [OPTIONS] <ID>
+
+Arguments:
+  <ID>
+          The computer's id, as `imperium pool peers` lists it
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --right <RIGHT>
+          Possible values:
+          - serves: This computer takes work from the other one
+          - uses:   This computer sends work to the other one
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+===== imperium pool help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium pool help [COMMAND]
+
+Commands:
+  pair    Without a code: show one, on the computer that will take work, and wait for it to be used. With the code: enter it, on the computer that will send work
+  peers   List paired computers
+  revoke  Take back a pairing: both directions, or the one named with --right
+  help    Print this message or the help of the given subcommand(s)
+
+===== imperium pool help pair =====
+Without a code: show one, on the computer that will take work, and wait for it to be used. With the code: enter it, on the computer that will send work
+
+Usage: imperium pool help pair
+
+===== imperium pool help peers =====
+List paired computers
+
+Usage: imperium pool help peers
+
+===== imperium pool help revoke =====
+Take back a pairing: both directions, or the one named with --right
+
+Usage: imperium pool help revoke
+
+===== imperium pool help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium pool help help
+
 ===== imperium cloud =====
 Imperium Cloud: one key and one prepaid balance for hosted models (optional)
 
@@ -2411,7 +2516,7 @@ The throwaway sandbox: run one command in a disposable copy of a folder
 Usage: imperium sandbox [OPTIONS] <COMMAND>
 
 Commands:
-  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
   status  Which sandbox backend this machine has, and why not when it has none
   help    Print this message or the help of the given subcommand(s)
 
@@ -2423,7 +2528,7 @@ Options:
           Print help
 
 ===== imperium sandbox exec =====
-Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
 
 Usage: imperium sandbox exec [OPTIONS] -- <COMMAND>...
 
@@ -2510,12 +2615,12 @@ Print this message or the help of the given subcommand(s)
 Usage: imperium sandbox help [COMMAND]
 
 Commands:
-  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
   status  Which sandbox backend this machine has, and why not when it has none
   help    Print this message or the help of the given subcommand(s)
 
 ===== imperium sandbox help exec =====
-Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
 
 Usage: imperium sandbox help exec
 
@@ -4828,12 +4933,12 @@ Options:
           Price of a million completion tokens in US dollars, for the cost ledger
 
       --permission-mode <PERMISSION_MODE>
-          How the agent's tool calls are checked, on top of the user's permission rules and the isolation tier. A call that would ask is always denied: nobody answers. `full` runs everything the rules and the safety floor do not stop, except commands: a headless run never starts a process on this machine (see `--sandbox`)
+          How the agent's tool calls are checked, on top of the user's permission rules and the isolation tier. A call that would ask is always denied: nobody answers. `default` is the most a run gets: `accept_edits` and `full` are lowered to it with a warning
           
           [default: default]
 
       --sandbox <SANDBOX>
-          Where the agent's commands run. A headless run never runs a command on this machine, in any permission mode: `auto` runs them in a throwaway sandbox when there is one and refuses them otherwise; `require` refuses the run before any model call when there is none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every command. The sandbox works on a copy of `--workspace` (secret files left out) that is deleted when the run ends; bubblewrap on Linux is the only backend so far
+          Where the agent's commands run. A headless run never runs a command on this machine, in any permission mode: `auto` runs them in a throwaway sandbox when there is one and refuses them otherwise; `require` refuses the run before any model call when there is none (exit code 4, `sandbox_unavailable`); `none` makes no copy, refuses every command and leaves the folder read-only. The run works in a copy of `--workspace` (secret files left out) that is deleted when the run ends; bubblewrap on Linux is the only backend for commands so far
           
           [default: auto]
           [possible values: auto, require, none]
@@ -4897,6 +5002,68 @@ Options:
   -h, --help
           Print help
 
+===== imperium pet =====
+Show the daemon's pet in this terminal, in step with the desktop: `p` pats it, `h` hides or shows it, `q` leaves (where keys are read a line at a time, press Enter after each). When the output is not a terminal, one line is printed for each change
+
+Usage: imperium pet [OPTIONS] [COMMAND]
+
+Commands:
+  list  List the installed pets; `*` marks the one shown
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --graphics <GRAPHICS>
+          How to draw the pet. `auto` asks the terminal and uses the best it has; `text` prints a line for each change instead
+
+          Possible values:
+          - auto:   Kitty graphics or Sixel where the terminal has them, else half blocks
+          - kitty:  The Kitty graphics protocol
+          - sixel:  Sixel graphics
+          - blocks: Coloured half-block characters
+          - text:   No picture: one line for each change
+          
+          [default: auto]
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+      --scale <SCALE>
+          How many times larger than its pixels to draw the pet (default: 1 for `blocks`, 4 for `kitty` and `sixel`)
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+===== imperium pet list =====
+List the installed pets; `*` marks the one shown
+
+Usage: imperium pet list [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium pet help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium pet help [COMMAND]
+
+Commands:
+  list  List the installed pets; `*` marks the one shown
+  help  Print this message or the help of the given subcommand(s)
+
+===== imperium pet help list =====
+List the installed pets; `*` marks the one shown
+
+Usage: imperium pet help list
+
+===== imperium pet help help =====
+Print this message or the help of the given subcommand(s)
+
+Usage: imperium pet help help
+
 ===== imperium help =====
 Print this message or the help of the given subcommand(s)
 
@@ -4914,6 +5081,7 @@ Commands:
   memory       Your global memories. (An environment's notes are its Memory.md.)
   api          The OpenAI-compatible API other tools use your models through
   phone        Paired phones
+  pool         The machine pool: pair your own computers on your local network, list them and revoke them
   cloud        Imperium Cloud: one key and one prepaid balance for hosted models (optional)
   remote       Remote hosts: over SSH, or a server's TLS listener
   server       The server package: facts about this machine's server daemon
@@ -4937,6 +5105,7 @@ Commands:
   harness      Ratio harnesses: list the packages and profiles a session can run, check one, run its tests, or replay a session's recorded turn. Read-only: packages are files under your configuration's harnesses folder
   run          Run one task through the real agent loop without the daemon or the desktop, against any OpenAI-compatible model endpoint, and print the result (transcript, plan, token and cost ledger, exit reason) as JSON: the harness evaluations run through. With `--print-prompt` it prints the resolved system prompt and tool schemas instead, without calling a model. Exit code 0 when the agent finished its turn, 3 when the run stopped early (a ceiling, the step limit, a timeout or a model error), 4 when `--sandbox require` found no throwaway sandbox, 1 when it could not run. A headless run never starts a command on this machine
   resources    CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
+  pet          Show the daemon's pet in this terminal, in step with the desktop: `p` pats it, `h` hides or shows it, `q` leaves (where keys are read a line at a time, press Enter after each). When the output is not a terminal, one line is printed for each change
   help         Print this message or the help of the given subcommand(s)
 
 ===== imperium help ping =====
@@ -5368,6 +5537,31 @@ Unpair a phone
 
 Usage: imperium help phone revoke
 
+===== imperium help pool =====
+The machine pool: pair your own computers on your local network, list them and revoke them
+
+Usage: imperium help pool [COMMAND]
+
+Commands:
+  pair    Without a code: show one, on the computer that will take work, and wait for it to be used. With the code: enter it, on the computer that will send work
+  peers   List paired computers
+  revoke  Take back a pairing: both directions, or the one named with --right
+
+===== imperium help pool pair =====
+Without a code: show one, on the computer that will take work, and wait for it to be used. With the code: enter it, on the computer that will send work
+
+Usage: imperium help pool pair
+
+===== imperium help pool peers =====
+List paired computers
+
+Usage: imperium help pool peers
+
+===== imperium help pool revoke =====
+Take back a pairing: both directions, or the one named with --right
+
+Usage: imperium help pool revoke
+
 ===== imperium help cloud =====
 Imperium Cloud: one key and one prepaid balance for hosted models (optional)
 
@@ -5512,11 +5706,11 @@ The throwaway sandbox: run one command in a disposable copy of a folder
 Usage: imperium help sandbox [COMMAND]
 
 Commands:
-  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+  exec    Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
   status  Which sandbox backend this machine has, and why not when it has none
 
 ===== imperium help sandbox exec =====
-Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright
+Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean environment, caps and a timeout. The copy is deleted afterwards; the exit code is the program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken only from /usr/bin, /bin or /usr/local/bin; `IMPERIUM_SANDBOX_BWRAP` names it outright
 
 Usage: imperium help sandbox exec
 
@@ -6030,6 +6224,19 @@ Usage: imperium help run
 CPU, GPU, RAM, and VRAM usage, the local models loaded, and the endpoints sessions use
 
 Usage: imperium help resources
+
+===== imperium help pet =====
+Show the daemon's pet in this terminal, in step with the desktop: `p` pats it, `h` hides or shows it, `q` leaves (where keys are read a line at a time, press Enter after each). When the output is not a terminal, one line is printed for each change
+
+Usage: imperium help pet [COMMAND]
+
+Commands:
+  list  List the installed pets; `*` marks the one shown
+
+===== imperium help pet list =====
+List the installed pets; `*` marks the one shown
+
+Usage: imperium help pet list
 
 ===== imperium help help =====
 Print this message or the help of the given subcommand(s)

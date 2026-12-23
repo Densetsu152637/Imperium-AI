@@ -32,6 +32,8 @@ fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRunti
         structured,
         logprobs,
         thinking_cap: model.local,
+        // No host side of `model.generate_watched`: Ratio refuses it as unsupported.
+        reasoning_stream: false,
         prices: model.pricing.as_ref().map(|p| ::ratio::frame::Prices {
             input: micros(p.input_usd_per_mtok),
             output: micros(p.output_usd_per_mtok),
@@ -395,6 +397,10 @@ pub(crate) async fn run(harness: &Harness, side: AgentSide, text: &str, index: i
     config.checkpoints = side.checkpoints.clone();
     config.aid_state.clone_from(&side.aid_state);
     config.queued = side.queued.clone();
+    config.session = Some(Arc::clone(&side.session));
+    config.classes = side.classes.clone();
+    config.throwaway_commands = side.throwaway_commands;
+    config.hooked = side.hooked;
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),

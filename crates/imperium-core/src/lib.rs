@@ -56,6 +56,8 @@ mod phone;
 mod plugin_install;
 mod plugin_records;
 mod plugin_suggestions;
+#[cfg(feature = "pool")]
+pub mod pool;
 mod pr_monitor;
 mod project_agent;
 pub mod ratio_state;

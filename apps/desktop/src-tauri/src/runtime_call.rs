@@ -37,8 +37,10 @@
 //!   already allow (`session.review_commit`, `session.review_pull_request` with `confirmed`), and the
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
 //! - moving a session to another project (`session.move`), whose folders and rules it then has;
-//! - the file pane's reads of session roots (`files.roots`, `files.read`; first use: the project
-//!   layout file), which the daemon answers only to the user's own process;
+//! - the file pane's reads (`files.roots`, `files.read`, `files.list`, and `files.locate` and
+//!   `files.stat`, which also place the links of a transcript), which the daemon answers only to
+//!   the user's own process, never to the window's loopback connection. Saving (`files.write`) is
+//!   not one of them;
 //! - the model dialog's other saved model settings (its Local models page included)
 //!   (`models.set_config`: hidden and switched-off models, a row's settings), and moving the
 //!   working folders (`workspaces.move`);
@@ -52,7 +54,8 @@
 //! - what else the daemon keeps for the user (the webview's `GATED_METHODS`): an environment's
 //!   folders, its deletion and its agents', plugins and marketplaces, downloading, testing,
 //!   benchmarking and unloading models, an agent's review, attaching a plain path, archiving,
-//!   rewinding files, rejecting a hunk and acknowledging a pull request's untrusted text;
+//!   rewinding files, rejecting a hunk, acknowledging a pull request's untrusted text, and
+//!   checking a session's harness as that session finds it (`harnesses.check`, which only reads);
 //! - `config.set` of every setting that is not one an agent may set ([`AGENT_SETTABLE`]): the
 //!   phone, API, terminal and runtime settings, the ones that widen what agents may do, where
 //!   files are kept, which model runs, and any setting added later, and of no other key.
@@ -67,7 +70,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 83] = [
+const METHODS: [&str; 87] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -120,6 +123,9 @@ const METHODS: [&str; 83] = [
     "cloud.add_model",
     "files.roots",
     "files.read",
+    "files.list",
+    "files.locate",
+    "files.stat",
     "workspaces.move",
     "models.use",
     "models.add_folder",
@@ -151,6 +157,7 @@ const METHODS: [&str; 83] = [
     "session.rewind",
     "session.review_hunk",
     "pull_requests.set_monitor",
+    "harnesses.check",
 ];
 /// How long the daemon may take to answer (it starts the work and answers at once).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -527,6 +534,9 @@ mod tests {
             "mods.install",
             "files.roots",
             "files.read",
+            "files.list",
+            "files.locate",
+            "files.stat",
             "worktrees.list",
             "worktrees.remove",
             "worktrees.merge",
@@ -580,8 +590,8 @@ mod tests {
             "runtime.check_update",
             "mods.inspect",
             "mods.load_trusted",
-            "files.list",
-            "files.locate",
+            "files.write",
+            "files.baseline",
             "",
         ] {
             assert!(!allowed(method, &serde_json::json!({})), "{method}");

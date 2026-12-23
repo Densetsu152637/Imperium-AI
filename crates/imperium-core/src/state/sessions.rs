@@ -752,8 +752,14 @@ impl DaemonState {
     }
 
     /// Sets a session's permission mode from its agents' next calls on, records it with the
-    /// session so it survives a restart, and tells every client.
+    /// session so it survives a restart, and tells every client. An evaluation session is held to
+    /// `default` for its whole life, not only when it is made: a wider mode becomes `default`.
     pub fn set_permission_mode(&self, session: &Session, mode: imperium_api::PermissionMode) {
+        let mode = if self.eval_run(session.id()).is_some() {
+            crate::eval::at_most_default(mode)
+        } else {
+            mode
+        };
         session.set_permission_mode(mode);
         self.update_meta(session.id(), |meta| {
             meta.insert("permission_mode".into(), mode.as_str().into());

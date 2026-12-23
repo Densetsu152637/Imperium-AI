@@ -141,6 +141,12 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: PhoneCommand,
     },
+    /// The machine pool: pair your own computers on your local network, list them and revoke them.
+    #[cfg(feature = "pool")]
+    Pool {
+        #[command(subcommand)]
+        command: crate::pool::PoolCommand,
+    },
     /// Imperium Cloud: one key and one prepaid balance for hosted models (optional).
     Cloud {
         #[command(subcommand)]
@@ -294,4 +300,8 @@ pub(crate) enum Command {
         #[arg(long)]
         watch: bool,
     },
+    /// Show the daemon's pet in this terminal, in step with the desktop: `p` pats it, `h` hides
+    /// or shows it, `q` leaves (where keys are read a line at a time, press Enter after each).
+    /// When the output is not a terminal, one line is printed for each change.
+    Pet(imperium_cli::pet::PetArgs),
 }

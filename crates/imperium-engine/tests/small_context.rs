@@ -269,6 +269,10 @@ struct Gated {
     calls: Mutex<usize>,
     /// The step at which the first summary was seen; 0 before.
     summarised: Mutex<usize>,
+    /// Loads the rules inside a task, ends it, and writes once after the first summary.
+    scoped: bool,
+    /// Whether the request that asked for that write still held the rules' text.
+    wrote_with_rules: Arc<Mutex<Option<bool>>>,
 }
 
 impl ChatClient for Gated {
@@ -298,6 +302,29 @@ impl ChatClient for Gated {
                 "write_file",
                 json!({"path": "out.txt", "content": "ported ".repeat(words)}),
             );
+            if self.scoped {
+                let call = match (*calls, *summarised) {
+                    (1, _) => ("begin_task", json!({"title": "read the rules"})),
+                    (2, _) => load,
+                    (3, _) => ("end_task", json!({})),
+                    (step, 0) if step < 34 => (
+                        "read_file",
+                        json!({"path": format!("src/part_{}.rs", step - 4)}),
+                    ),
+                    (step, at) if step == at + 1 => {
+                        let held = messages
+                            .to_string()
+                            .contains(&format!("<loaded reference=\\\"{}", self.rules));
+                        *self.wrote_with_rules.lock().unwrap() = Some(held);
+                        write
+                    }
+                    _ => return Ok(completion("Done.", None)),
+                };
+                return Ok(completion(
+                    "",
+                    Some((format!("call-{calls}"), call.0, call.1)),
+                ));
+            }
             let call = match (*calls, *summarised) {
                 (1, _) => load,
                 (step, 0) if step < 30 => {
@@ -332,6 +359,7 @@ fn gated_session(
     at: f64,
     sentences: usize,
     stubborn: bool,
+    scoped: Option<Arc<Mutex<Option<bool>>>>,
 ) -> (Session, String, tempfile::TempDir) {
     let pack = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -346,22 +374,31 @@ fn gated_session(
     }
     let pack_name = pack.path().file_name().unwrap().to_string_lossy();
     let rules = format!("{pack_name}:AGENTS.md");
+    let task_scope = if scoped.is_some() {
+        HarnessMode::On
+    } else {
+        HarnessMode::Off
+    };
     let gated = Gated {
         stubborn,
         rules: rules.clone(),
+        scoped: scoped.is_some(),
+        wrote_with_rules: scoped.unwrap_or_default(),
         ..Gated::default()
     };
     let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], dir);
+    let mut settings = config(
+        dir,
+        Arc::new(gated) as Arc<dyn ChatClient>,
+        model(false, Some(window)),
+        HarnessMode::Off,
+    );
+    settings.harness.task_scope = task_scope;
     let session = Session::spawn(SessionConfig {
         context: Some(Arc::new(index)),
         enforce: Enforce::RequiredBeforeAction,
         auto_compact_at: Some(at),
-        ..config(
-            dir,
-            Arc::new(gated) as Arc<dyn ChatClient>,
-            model(false, Some(window)),
-            HarnessMode::Off,
-        )
+        ..settings
     })
     .unwrap();
     session
@@ -371,12 +408,45 @@ fn gated_session(
     (session, rules, pack)
 }
 
+/// A required rule loaded inside a task that has ended does not leave with the task: either the
+/// request still holds it, or the next write is held until it is loaded again.
+#[tokio::test]
+async fn a_required_rule_loaded_inside_a_finished_task_is_kept_or_holds_the_next_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(Mutex::new(None));
+    let (session, _, _pack) = gated_session(
+        dir.path(),
+        17_500,
+        0.75,
+        320,
+        false,
+        Some(Arc::clone(&held)),
+    );
+
+    let events = turn(&session, TASK).await;
+
+    let write = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::ToolFinished {
+                tool, ok, output, ..
+            } if tool.as_deref() == Some("write_file") => Some((*ok, output.clone())),
+            _ => None,
+        })
+        .expect("the write after the compaction");
+    let held = held.lock().unwrap().expect("a summary was made");
+    assert!(
+        held || (!write.0 && write.1.contains("load the required context first")),
+        "the rules left the conversation and the write went through: {write:?}"
+    );
+}
+
 /// The rules take about a quarter of the window: more than fits beside the task after a
 /// compaction, and loading them again passes the trigger while the budget still holds them.
 #[tokio::test]
 async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_loaded_again() {
     let dir = tempfile::tempdir().unwrap();
-    let (session, rules, _pack) = gated_session(dir.path(), 17_500, 0.75, 320, false);
+    let (session, rules, _pack) = gated_session(dir.path(), 17_500, 0.75, 320, false, None);
 
     let events = turn(&session, TASK).await;
 
@@ -402,7 +472,7 @@ async fn required_rules_a_compaction_dropped_hold_the_next_write_until_they_are_
 #[tokio::test]
 async fn a_turn_whose_required_rules_never_fit_ends_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
-    let (session, _, _pack) = gated_session(dir.path(), 16_000, 0.85, 315, true);
+    let (session, _, _pack) = gated_session(dir.path(), 16_000, 0.85, 315, true, None);
     let mut events = session.subscribe();
     session.send(TASK.into()).unwrap();
     let message = loop {
@@ -631,8 +701,10 @@ async fn a_small_context_requires_only_the_core_rules_and_names_the_rest_once() 
 
     // The user's text cannot stand for the list: only what the session was given counts.
     let quote = format!("What does this line mean?\n{head}");
-    let [quoted, _] = two_manifests_for(43_008, default, &quote).await;
+    let [quoted, again] = two_manifests_for(43_008, default, &quote).await;
     assert_eq!(quoted.matches(head).count(), 2, "{quoted}");
+    // In a second turn only the quote is left: the list is still the one given before.
+    assert_eq!(again.matches(head).count(), 1, "{again}");
 
     // A large context, or the user's `off`, gets the full files as before; `on` gets the core.
     for (window, mode, core) in [

@@ -4,8 +4,9 @@
 //! events in order, focus, `isTrusted` events, hover styles.
 //!
 //! An element is named by the ref a read gave it (`ref_12`), which is resolved to the point the
-//! element is drawn at, or by a point of the viewport (`x` and `y`, in CSS pixels from its top
-//! left corner). There are no CSS selectors: a selector is page-controlled script input, and
+//! element is drawn at, or by a point of the viewport (`x` and `y`, in pixels of the image
+//! `browser_screenshot` makes of it, which are CSS pixels unless the window is larger than an
+//! image may be; see [`super::shot`]). There are no CSS selectors: a selector is page-controlled script input, and
 //! an agent that has read the page does not need one.
 //!
 //! - [`keys`]: the key table and chords. It serves the agent's `browser_key` and
@@ -48,4 +49,5 @@ const SHIFT: u32 = 8;
 
 /// What `selector` was, and what to pass instead.
 const NO_SELECTOR: &str = "browser tools no longer take a selector: name the element with ref \
-(from browser_read_page or browser_find) or with x and y (a point of the viewport in CSS pixels)";
+(from browser_read_page or browser_find) or with x and y (a point of the viewport, in pixels of \
+browser_screenshot's image)";

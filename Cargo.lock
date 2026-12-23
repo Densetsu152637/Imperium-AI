@@ -3066,6 +3066,7 @@ dependencies = [
  "chrono",
  "clap",
  "imperium-api",
+ "imperium-cli",
  "imperium-client",
  "imperium-config",
  "imperium-core",
@@ -3075,6 +3076,7 @@ dependencies = [
  "imperium-limits",
  "imperium-local",
  "imperium-memory",
+ "imperium-pets",
  "imperium-phone-link",
  "imperium-policy",
  "imperium-protocol",
@@ -3201,6 +3203,7 @@ dependencies = [
  "imperium-policy",
  "imperium-protocol",
  "imperium-pty",
+ "imperium-remote-proto",
  "imperium-sandbox",
  "imperium-script",
  "imperium-tools",
@@ -3512,9 +3515,18 @@ name = "imperium-phone"
 version = "0.2.0"
 dependencies = [
  "android_logger",
+ "futures-util",
+ "imperium-phone-link",
+ "imperium-protocol",
  "log",
+ "security-framework 3.7.0",
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
+ "tauri-plugin-opener",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3618,6 +3630,7 @@ dependencies = [
  "imperium-limits",
  "imperium-policy",
  "imperium-sandbox",
+ "imperium-script",
  "rustix",
  "serde",
  "sha2 0.11.3",
@@ -3809,6 +3822,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
+name = "is-docker"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "928bae27f42bc99b60d9ac7334e3a21d10ad8f1835a4e12ec3ec0464765ed1b3"
+dependencies = [
+ "once_cell",
+]
+
+[[package]]
 name = "is-macro"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3818,6 +3840,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "is-wsl"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173609498df190136aa7dea1a91db051746d339e18476eed5ca40521f02d7aa5"
+dependencies = [
+ "is-docker",
+ "once_cell",
 ]
 
 [[package]]
@@ -5034,6 +5066,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "open"
+version = "5.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d8c8b8e725ad26404d6896eb2f064294a0a7b4f1d9120210d85544684c4ca95"
+dependencies = [
+ "dunce",
+ "is-wsl",
+ "libc",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5960,8 +6003,8 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 
 [[package]]
 name = "ratio-check"
-version = "0.8.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.8.0#f44a55c800060109cf24e6ea23e711cade094f37"
+version = "0.10.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.10.0#694384d324858c212b5753ce1b83d2ec0718858e"
 dependencies = [
  "ratio-names",
  "ratio-syntax",
@@ -5969,17 +6012,19 @@ dependencies = [
 
 [[package]]
 name = "ratio-eval"
-version = "0.8.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.8.0#f44a55c800060109cf24e6ea23e711cade094f37"
+version = "0.10.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.10.0#694384d324858c212b5753ce1b83d2ec0718858e"
 dependencies = [
  "ratio-check",
  "ratio-ir",
+ "ratio-names",
+ "ratio-syntax",
 ]
 
 [[package]]
 name = "ratio-ir"
-version = "0.8.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.8.0#f44a55c800060109cf24e6ea23e711cade094f37"
+version = "0.10.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.10.0#694384d324858c212b5753ce1b83d2ec0718858e"
 dependencies = [
  "ratio-check",
  "ratio-names",
@@ -5988,8 +6033,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-lang"
-version = "0.8.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.8.0#f44a55c800060109cf24e6ea23e711cade094f37"
+version = "0.10.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.10.0#694384d324858c212b5753ce1b83d2ec0718858e"
 dependencies = [
  "ratio-check",
  "ratio-eval",
@@ -6001,8 +6046,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-lint"
-version = "0.8.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.8.0#f44a55c800060109cf24e6ea23e711cade094f37"
+version = "0.10.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.10.0#694384d324858c212b5753ce1b83d2ec0718858e"
 dependencies = [
  "ratio-check",
  "ratio-names",
@@ -6011,16 +6056,16 @@ dependencies = [
 
 [[package]]
 name = "ratio-names"
-version = "0.8.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.8.0#f44a55c800060109cf24e6ea23e711cade094f37"
+version = "0.10.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.10.0#694384d324858c212b5753ce1b83d2ec0718858e"
 dependencies = [
  "ratio-syntax",
 ]
 
 [[package]]
 name = "ratio-syntax"
-version = "0.8.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.8.0#f44a55c800060109cf24e6ea23e711cade094f37"
+version = "0.10.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.10.0#694384d324858c212b5753ce1b83d2ec0718858e"
 
 [[package]]
 name = "raw-window-handle"
@@ -7673,6 +7718,28 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "url",
+]
+
+[[package]]
+name = "tauri-plugin-opener"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60d60366174b745b4ef5824b8bbc1c457fd08f0ce101ff643c0a49181a9f4e91"
+dependencies = [
+ "dunce",
+ "glob",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "open",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 2.0.21",
+ "url",
+ "windows 0.61.3",
+ "zbus 5.19.0",
 ]
 
 [[package]]

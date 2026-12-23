@@ -3,7 +3,8 @@
 //! The hierarchy is `total → session → unit` (a unit with no session sits under the total, and
 //! terminal and model units under nothing of ours). A job is nested by the first process
 //! assigned to it, under the job that process is in at that moment, so every spawn assigns in
-//! that order. The process is created suspended, assigned, and only then is its one thread
+//! that order. Units under the total go in the daemon's agent job first (`agent.rs`), so the total
+//! nests in it. The process is created suspended, assigned, and only then is its one thread
 //! (found with a Toolhelp thread snapshot) resumed. Any failure ends it before it
 //! runs.
 //!
@@ -12,9 +13,17 @@
 //! active-process limit) the unit's job is terminated and the unit reported as limited. A session
 //! or total limit stops that group's largest unit, not whichever process allocated last.
 //!
-//! Every Win32 call here is unsafe, so this module, and only this one on Windows, allows it.
+//! Every Win32 call here is unsafe, so this module (with `agent.rs` and
+//! `explorer.rs`), and only this one on Windows,
+//! allows it.
 //! Each block says why it is sound.
 #![allow(unsafe_code)]
+
+mod agent;
+mod system;
+
+pub use agent::{agent_job_unavailable, in_agent_job, spawn_in_agent_job};
+pub use system::{is_system_program, process_created, service_process};
 
 use std::{
     collections::HashMap,
@@ -357,6 +366,7 @@ pub(crate) struct Limits {
 
 impl Limits {
     pub(crate) fn new(config: Config) -> Result<Self, LimitError> {
+        agent::prepare();
         // SAFETY: a new port, not associated with any file.
         let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1) };
         if port.is_null() {
@@ -504,6 +514,7 @@ impl Limits {
         let handle = os.handle.0;
         let assigned = (|| -> Result<(), LimitError> {
             if in_total {
+                agent::enter(handle)?;
                 self.inner
                     .total
                     .job
@@ -777,6 +788,7 @@ impl Prepared {
         let process = os.handle.0;
         let started = (|| -> Result<Duration, LimitError> {
             if in_total {
+                agent::enter(process)?;
                 inner
                     .total
                     .job

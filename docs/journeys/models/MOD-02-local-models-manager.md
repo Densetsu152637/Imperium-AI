@@ -13,13 +13,15 @@ Steps
 | 3 | Add a folder | "Add folder" in "Model folders" | Native picker (browser preview: text prompt); folder listed as code with "Stop scanning <folder>" (tooltip "Stop scanning this folder (its files stay)"); models appear |
 | 4 | Rescan | "Rescan" (tooltip "Scan the model folders and the download folder again. Turns nothing on.") | "Scanning..." then rows refresh; files left out show in a details group "Left out N item(s) that are not usable chat models" with reasons |
 | 5 | Read the table | Table columns Model, Quant, Size, Context, On this machine, (Actions) | Badges: "vision", "default", "refusals removed" (its tooltip says why, such as a tag of the repository it was downloaded from, or that the tags could not be read; the model still works, and does not decide auto-mode permissions unless allowed), "loaded", off reasons; the "On this machine" column explains fit ("needs 6.2 GiB") |
-| 6 | Make it the default | Row "Use" (tooltip "Use for new sessions: <description>") | "default" badge moves; Settings -> Models "Default model" shows it; new sessions start on it |
-| 7 | Per-model switch | Switch "Enabled: <name>" | Off: Use disabled with "Off: <reason>"; the model disappears from pickers (SES-05) |
+| 6 | Make it the default | Row "Make default" (tooltip "Use for new sessions: <description>"); unavailable, with the reason, for a model with a problem, a model that is off, and a model without refusals named in "Auto-mode classifier without refusals" | "default" badge moves; Settings -> Models "Default model" shows it; new sessions start on it. A default the llama.cpp in use later cannot run stays the setting: it keeps the badge, a notice says why, and new sessions wait for a model to be picked instead of taking another |
+| 7 | Per-model switch | Switch "Enabled: <name>" | Off: "Make default" unavailable with "Off: <reason>"; the model disappears from pickers (SES-05) |
 | 8 | Test | "Test" (tooltip "Load it and send one short prompt") | "Testing..." then a pass/fail line with timing or the error |
 | 9 | Unload | "Unload" (tooltip "Stop its server and free the memory it holds") | "loaded" badge clears; memory (Resources panel) drops. Disabled while an agent is mid-turn on it |
 | 10 | Settings | "Settings for <name>" (tooltip "Context, slots, GPU layers...") | The model configuration dialog on that model (MOD-04) |
 | 11 | Tune (llama.cpp models) | "Tune" on a row that says "Not tuned" | The row shows the configuration being measured and a Cancel button. When it ends the row shows the date and how much faster it is, with "Re-tune" |
 | 12 | Remove | "Remove <name>" (tooltip "Delete the downloaded files") | Confirm group "Confirm removing <name>": question text, "Delete files", "Cancel" |
+
+A model the installed llama.cpp is too old for shows "cannot run here", with the build it needs and the update command below its row; "Make default" and "Test" are unavailable. If it is already the default it stays marked "default": the setting is kept, a notice says why, the new-session panel does not preselect it ("No model"), and it is used again once llama.cpp can run it. After an update the row is usable again. When such a model was the default, a warning above the model folders says that it no longer is, and why. A model with experts in RAM shows "experts of N layers in RAM" in its fit.
 
 Success criteria
 
@@ -30,7 +32,7 @@ Edge and error branches
 | 2 | Daemon refuses (user-only key in browser preview) | Notice: userCaller needs the desktop app (see README suspected issue S-01) |
 | 3 | Folder missing/unreadable | Notice and the folder is not added |
 | 4 | Corrupt GGUF | Row shows a problem message and is unusable |
-| 6 | Model off or problem | Use disabled with the reason as title |
+| 6 | Model off or problem | "Make default" unavailable with the reason |
 | 8 | No runtime | Test fails with "no llama.cpp runtime" and points at the runtime card |
 | 9 | In use | Unload disabled, title "An agent is mid-turn on it, so it stays loaded" in Resources |
 | 12 | Model is the default | Removal asks to choose another default first (dialog "This is your default model for new sessions. Choose the one to use instead:" with select "New default model", option "choose a model...") or "No other model is on to take over." |
@@ -57,3 +59,4 @@ What changed
 - 2026-12-22 UIX/5/walk-fix-r2: with no model table the Models panel's empty state and the Local models summary share one element, so a stacked panel too low for the summary leaves it out whole (with UIX/3's rule) and no longer draws its card's top edge. Walked in chromium at 860 px on the two nodes merged.
 - 2026-12-22 AUTO-NOABLIT: step 5: the "refusals removed" badge, also from the repository's tags. Not yet walked.
 - 2026-12-23 RT-OPT/surface: a llama.cpp row shows its tuning state, with Tune, Re-tune and Cancel (step 11). Not yet walked.
+- 2026-12-23 LAND-547: "Use" is "Make default"; models the runtime is too old for. Not walked.

@@ -2,11 +2,12 @@
 //! test's), checked, lowered and prepared, with the identity a run reports and pins (its
 //! qualified name, version, IR hash and closure hash) and its `@turn` entry.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ::ratio::frame::FrameOrigin;
 use ::ratio::interp::Entry;
+use ::ratio::ir::{ItemId, ItemKind};
 use ::ratio::{Prepared, QualifiedName, Registry, StdRegistry};
 
 /// Why a package could not be compiled: its diagnostics, as text.
@@ -15,6 +16,21 @@ use ::ratio::{Prepared, QualifiedName, Registry, StdRegistry};
 pub struct ProgramError {
     pub name: String,
     pub problems: String,
+}
+
+/// A harness a program declares with `tool`, which its model can call, and what its closure can
+/// do: itself with every function, harness and tool it can reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramTool {
+    /// The name the model calls it by (`ratio__<package>__<tool>`).
+    pub name: String,
+    /// What the package says it does, as the model reads it.
+    pub description: String,
+    /// The built-ins with effects its closure uses. A frame it runs in may allow fewer.
+    pub effects: BTreeSet<String>,
+    /// The engine's tools its closure names. A tool it picks at run time is not among them, so
+    /// this is never a list of all it can call.
+    pub named_tools: BTreeSet<String>,
 }
 
 /// A package ready to run.
@@ -31,6 +47,8 @@ pub struct Program {
     pub prepared: Arc<Prepared>,
     /// Every built-in that makes an effect, by name, over the whole program (imports included).
     pub effects: BTreeSet<String>,
+    /// The harnesses declared with `tool`, over the whole program, in source order.
+    pub tools: Vec<ProgramTool>,
     /// The IR's `prompts` lines (`prompts "<builtin>" <sha256>`): the built-in prompt texts the
     /// package uses, which its hash covers.
     pub prompts: Vec<String>,
@@ -101,12 +119,111 @@ fn error(name: &str, problems: impl IntoIterator<Item = String>) -> ProgramError
 fn effects_of(program: &::ratio::ir::Program) -> BTreeSet<String> {
     // The IR's debug form names every effect node as `Effect { builtin: "<name>", .. }`; reading
     // it keeps this independent of the IR's expression forms, which change between releases.
-    let text = format!("{program:?}");
-    let marker = "Effect { builtin: \"";
-    text.match_indices(marker)
-        .filter_map(|(at, _)| {
-            let rest = &text[at + marker.len()..];
-            rest.find('"').map(|end| rest[..end].to_owned())
+    quoted_after(&format!("{program:?}"), EFFECT_NODE).collect()
+}
+
+/// How the IR's debug form writes an effect node, up to its built-in's name.
+const EFFECT_NODE: &str = "Effect { builtin: \"";
+
+/// Where the IR's debug form writes the name of an engine's tool: in a tool set or typed as one,
+/// and as the fixed first argument of `tools.call_tool`.
+const TOOL_NAMES: [&str; 2] = [
+    "ToolName(\"",
+    "Effect { builtin: \"tools.call_tool\", args: [Expr { kind: Lit(Str(\"",
+];
+
+/// The modules whose built-ins act outside the program.
+const ACTING: [&str; 7] = [
+    "tools.",
+    "model.",
+    "agents.",
+    "memory.",
+    "commitments.",
+    "session.",
+    "context.",
+];
+
+/// Each text in `debug` that follows `marker` up to the closing quote. The debug form escapes the
+/// quotes in a program's own strings, so none of those reads as a marker that ends in one.
+fn quoted_after<'a>(debug: &'a str, marker: &'a str) -> impl Iterator<Item = String> + 'a {
+    debug.match_indices(marker).filter_map(move |(at, _)| {
+        let rest = &debug[at + marker.len()..];
+        rest.find('"').map(|end| rest[..end].to_owned())
+    })
+}
+
+/// The items that `debug`, an item's debug form, refers to.
+fn references(debug: &str) -> impl Iterator<Item = ItemId> + '_ {
+    const MARKER: &str = "ItemId { module: ";
+    debug.match_indices(MARKER).filter_map(|(at, _)| {
+        let rest = &debug[at + MARKER.len()..];
+        let (module, item) = rest[..rest.find(" }")?].split_once(", item: ")?;
+        Some(ItemId {
+            module: module.parse().ok()?,
+            item: item.parse().ok()?,
+        })
+    })
+}
+
+/// Every lowered item of `program`, by its id.
+fn items(program: &::ratio::ir::Program) -> impl Iterator<Item = (ItemId, &::ratio::ir::Item)> {
+    (0u32..).zip(&program.modules).flat_map(|(module, m)| {
+        (0u32..)
+            .zip(&m.items)
+            .filter_map(move |(item, i)| Some((ItemId { module, item }, i.as_ref()?)))
+    })
+}
+
+/// The program's `tool` declarations with what each one's closure can do.
+fn tools_of(program: &::ratio::ir::Program) -> Vec<ProgramTool> {
+    let declared: Vec<_> = items(program)
+        .filter_map(|(id, item)| match &item.kind {
+            ItemKind::Harness {
+                tool: Some(tool), ..
+            } => Some((id, tool)),
+            _ => None,
+        })
+        .collect();
+    if declared.is_empty() {
+        return Vec::new();
+    }
+    let forms: BTreeMap<ItemId, String> = items(program)
+        .map(|(id, item)| (id, format!("{:?}", item.kind)))
+        .collect();
+    declared
+        .iter()
+        .map(|(id, tool)| {
+            let mut reached = BTreeSet::from([*id]);
+            let mut waiting = vec![*id];
+            let mut effects = BTreeSet::new();
+            let mut named_tools = BTreeSet::new();
+            while let Some(form) = waiting.pop().map(|id| forms.get(&id)) {
+                let Some(form) = form else { continue };
+                effects.extend(quoted_after(form, EFFECT_NODE));
+                // A built-in passed on as a value is called wherever the value goes.
+                effects.extend(
+                    quoted_after(form, "Builtin(\"")
+                        .filter(|name| ACTING.iter().any(|module| name.starts_with(module))),
+                );
+                named_tools.extend(TOOL_NAMES.iter().flat_map(|at| quoted_after(form, at)));
+                // A tool it offers to a model is named, not referred to, and runs under it.
+                let offered = declared
+                    .iter()
+                    .filter(|(_, t)| form.contains(&format!("\"{}\"", t.name)))
+                    .map(|(own, _)| *own);
+                waiting.extend(
+                    references(form)
+                        .chain(offered)
+                        .filter(|next| reached.insert(*next)),
+                );
+            }
+            named_tools.retain(|name| !declared.iter().any(|(_, t)| t.name == *name));
+            ProgramTool {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                effects,
+                named_tools,
+            }
         })
         .collect()
 }
@@ -201,6 +318,7 @@ pub fn compile(registry: &dyn Registry, name: &str) -> Result<Program, ProgramEr
         hash: package.hash_hex(),
         closure_hash: package.closure_hash_hex(),
         effects: effects_of(&program),
+        tools: tools_of(&program),
         prompts,
         constants,
         prepared,

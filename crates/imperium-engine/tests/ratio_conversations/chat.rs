@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn unnegotiated_ratio_tools_are_refused_before_the_model_is_called() {
+fn a_tool_no_ratio_program_declares_is_refused_before_the_model_is_called() {
     let rt = runtime();
     let client = endpoint(SeamSupport::default());
     let host = new_host(
@@ -13,17 +13,17 @@ fn unnegotiated_ratio_tools_are_refused_before_the_model_is_called() {
             card(Structured::None, false, true),
         )],
     );
-    assert!(!host.offers_ratio_tools());
+    assert!(host.offers_ratio_tools());
     append_turn(&host, "Use a tool.");
     let mut request = chat_request();
     request.ratio_tools.push(ratio::host::RatioTool {
-        name: Arc::from("ratio__example__inspect"),
+        name: Arc::from("write_file"),
         description: Arc::from("Inspect the example"),
         parameters: Arc::from(r#"{"type":"object","additionalProperties":false}"#),
     });
     assert!(matches!(
         chat(&host, "turn", 1, request),
-        Err(HostError::Unsupported { .. })
+        Err(HostError::Invalid { .. })
     ));
     assert!(client.calls().is_empty());
 }
@@ -324,6 +324,7 @@ fn instructions_answer_unsupported_with_no_model_call_and_no_change() {
         text: text.to_owned(),
         trusted: false,
         labels: Labels::NONE,
+        image: None,
     };
     let mut req = chat_request();
     req.builtin = Arc::from("model.chat_as");

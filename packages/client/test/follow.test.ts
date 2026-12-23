@@ -58,45 +58,65 @@ test("a scroll up stops following at once and remembers how much was shown", () 
 });
 
 test("the view moving up without reaching the bottom stops following (a scroll bar drag)", () => {
-  const state = nextFollow(FOLLOWING, { type: "scrolled", metrics: at(300), previousTop: 600, count: 4 });
+  const state = nextFollow(FOLLOWING, { type: "scrolled", metrics: at(300), previous: at(600), count: 4 });
   assert.deepEqual(state, { following: false, leftAt: 4, fresh: false });
 });
 
 test("growth and moves down while following keep following", () => {
   // Pinned to the end after growth: the view moved down.
-  assert.equal(nextFollow(FOLLOWING, { type: "scrolled", metrics: at(600), previousTop: 500, count: 4 }), FOLLOWING);
+  assert.equal(nextFollow(FOLLOWING, { type: "scrolled", metrics: at(600), previous: at(500), count: 4 }), FOLLOWING);
   // A one-pixel rounding wobble is not a scroll up.
-  assert.equal(nextFollow(FOLLOWING, { type: "scrolled", metrics: at(400), previousTop: 400.5, count: 4 }), FOLLOWING);
+  assert.equal(nextFollow(FOLLOWING, { type: "scrolled", metrics: at(400), previous: at(400.5), count: 4 }), FOLLOWING);
 });
 
 test("content growth while not following does not change where the reader is", () => {
   const left: FollowState = { following: false, leftAt: 3, fresh: false };
   // Content grew below the view; the browser keeps the place, so scrollTop moves down or not at all.
-  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(320), previousTop: 300, count: 5 }), left);
+  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(320), previous: at(300), count: 5 }), left);
   // A tool group collapsing above the view moves it up, but it was already not following.
-  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(200), previousTop: 300, count: 5 }), left);
+  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(200), previous: at(300), count: 5 }), left);
 });
 
 test("scrolling back to within the threshold of the bottom follows again", () => {
   const left: FollowState = { following: false, leftAt: 3, fresh: true };
   assert.equal(
-    nextFollow(left, { type: "scrolled", metrics: at(600 - FOLLOW_THRESHOLD + 2), previousTop: 400, count: 6 }),
+    nextFollow(left, { type: "scrolled", metrics: at(600 - FOLLOW_THRESHOLD + 2), previous: at(400), count: 6 }),
     FOLLOWING,
   );
-  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(500), previousTop: 400, count: 6 }), left);
+  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(500), previous: at(400), count: 6 }), left);
 });
 
 test("the first steps of a scroll up do not follow again, however small", () => {
   const left = nextFollow(FOLLOWING, { type: "up", count: 3 });
   // A scroll event from before the first step, then steps within the threshold.
   for (const [top, previousTop] of [[600, 600], [599, 600], [577, 599], [570, 577]] as const) {
-    assert.equal(nextFollow(left, { type: "scrolled", metrics: at(top), previousTop, count: 3 }), left);
+    assert.equal(nextFollow(left, { type: "scrolled", metrics: at(top), previous: at(previousTop), count: 3 }), left);
   }
 });
 
 test("content that shrinks up to the end of the view follows again", () => {
   const left: FollowState = { following: false, leftAt: 3, fresh: false };
-  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(600), previousTop: 900, count: 3 }), FOLLOWING);
+  assert.equal(nextFollow(left, { type: "scrolled", metrics: at(600), previous: at(900), count: 3 }), FOLLOWING);
+});
+
+test("a short move up while the scroll bar is held stops following", () => {
+  const drag = { type: "scrolled", metrics: at(580), previous: at(600), count: 4 } as const;
+  assert.deepEqual(nextFollow(FOLLOWING, { ...drag, held: true }), { following: false, leftAt: 4, fresh: false });
+  // Without the scroll bar held, the wheel, key and touch events say who moved the view.
+  assert.equal(nextFollow(FOLLOWING, drag), FOLLOWING);
+  // A held view that stays at the very end (content got shorter) keeps following.
+  const shorter = { scrollTop: 550, scrollHeight: 950, clientHeight: 400 };
+  assert.equal(
+    nextFollow(FOLLOWING, { type: "scrolled", metrics: shorter, previous: at(600), count: 4, held: true }),
+    FOLLOWING,
+  );
+});
+
+test("content that grows above the view does not follow again", () => {
+  const left: FollowState = { following: false, leftAt: 3, fresh: false };
+  // The reader is 20px from the end; 300px appear above and the browser moves the position with them.
+  const grown = { scrollTop: 880, scrollHeight: 1300, clientHeight: 400 };
+  assert.equal(nextFollow(left, { type: "scrolled", metrics: grown, previous: at(580), count: 3 }), left);
 });
 
 test("new output while not following is marked; while following it is not", () => {

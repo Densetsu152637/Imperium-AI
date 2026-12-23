@@ -194,10 +194,13 @@ The session transcript and a subagent's log follow the newest output as the agen
 *Follow new output* (Settings → Chat) is on. Scrolling up by wheel, keyboard (Up, Page Up, Home,
 Shift+Space), touch, or the scroll bar stops following at once, even mid-stream, and from then
 on new text, tool groups opening or closing, and Markdown re-rendering leave the reader's place
-alone (the browser's scroll anchoring keeps what is on screen still). A quiet **Jump to latest**
+alone (the browser's scroll anchoring keeps what is on screen still). A drag of the scroll bar
+counts however short it is. A wheel turn, key or touch drag that cannot move the transcript (it
+is not long enough to scroll, or a scrolling area inside it takes the gesture) changes nothing. A quiet **Jump to latest**
 pill with a down arrow floats over the bottom of the transcript while it is not at the end; it
 shows how many items arrived since following stopped, or a dot when only streamed text did.
-Choosing it, scrolling back down to within 32 px of the bottom, sending a message, or opening another
+Choosing it, scrolling back down to within 32 px of the bottom (content that grows above the view
+does not count), sending a message, or opening another
 session or subagent follows again. A session search hit stops following so the hit stays in view.
 The rules are pure functions in `packages/client/src/sessions/follow.ts` (tested in `packages/client/test/follow.test.ts`);
 `sessions/useFollowScroll.ts` wires them to the transcript for both views, and
@@ -282,6 +285,15 @@ It uses `session.review`, `session.review_hunk`, `session.review_commit`,
 `session.review_pull_request`, and `session.rewind`
 ([review pane](14-projects-and-automation.md#review-pane-implemented)). Sessions outside git say
 why there is nothing to review.
+
+A file a reply names with its line (`src/lib.rs:12`, also with a column or a range, in prose,
+inline code or a Markdown link) opens in the Files panel at that line. Imperium Core resolves the
+path first and judges where it leads: one outside the session's folders does not open, and its
+tooltip says why. A name with no such file stays text. *Open file* on a Review row opens the file at
+its first changed line. A file the session changed says *Changed in this session* in the Files
+panel, and *Show diff* opens the Review panel at it, counted from the session's start. The window's
+`files.*` calls go through the app's own connection (`runtime_user_call`); a window attached to
+another daemon makes them on its own connection, and that daemon decides.
 
 ### Preview and Browser panels (implemented)
 
@@ -1846,6 +1858,14 @@ comment…* and *Always…*, which opens the lasting choices with the effect of 
 shows only what the request offers. An answer that saves rules or switches the mode is marked answered
 once Imperium Core has taken it. On an older Imperium Core the card falls back to its one suggested
 rule and the session allowance. A session in no project (Unsorted) is not offered a rule.
+
+**A harness's own tools.** When the session's Ratio profile declares tools, its waiting cards (the
+transcript's and the Approvals panel's) say what each can do and the permission mode it runs under
+(`src/sessions/useToolEffects.ts`, from `harnesses.check`). A tool that lets a model or the program
+pick at run time is shown as able to run any tool the session allows. While the profile is being
+checked, or when it cannot be or has changed since the session started, the card says that is not known.
+A subagent can run a harness of its own, which is not read: its cards always say its tools are not known, whatever
+the session runs (`ApprovalInfo.agent_id` names the agent that asks).
 
 **Withdrawn approvals.** When the daemon takes a request back unanswered, the transcript card and the
 Approvals panel card lose their buttons and show the reason; the panel card can be dismissed.

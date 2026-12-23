@@ -7,6 +7,13 @@
 //!   tmp/         empty
 //!   manifest     the copy's starting manifest, written here and never mounted
 //!   lock         held (an exclusive file lock) while the run is alive
+//! <run root>/<run id>.lock
+//!                (Windows) the lock, in place of the one above: a command may change what is in
+//!                the run folder there, so what the sweep trusts is beside it
+//! <run root>/<run id>.keep
+//!                the run was kept for debugging
+//! <run root>/<run id>.profile
+//!                (Windows) the run has an AppContainer profile of its own
 //! ```
 
 use std::{
@@ -20,9 +27,8 @@ use std::{
 
 use crate::{SandboxError, manifest::Manifest};
 
-const LOCK_FILE: &str = "lock";
 const MANIFEST_FILE: &str = "manifest";
-const KEEP_FILE: &str = "keep";
+const KEEP_EXTENSION: &str = "keep";
 /// A folder with no lock file yet is a run still being made; it is stale only after this long.
 const UNLOCKED_GRACE: Duration = Duration::from_secs(120);
 
@@ -30,12 +36,35 @@ const UNLOCKED_GRACE: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug)]
 pub struct RunRoot {
     path: PathBuf,
+    /// Whether each run gets an AppContainer profile of its own. Clones share it, so what the
+    /// backend's probe finds holds for the runs its caller makes.
+    #[cfg(windows)]
+    own_profiles: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RunRoot {
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            #[cfg(windows)]
+            own_profiles: std::sync::Arc::default(),
+        }
+    }
+
+    /// Whether the runs made here get an AppContainer profile each, not the shared one with a
+    /// capability of the run's own.
+    #[cfg(windows)]
+    pub(crate) fn has_own_profiles(&self) -> bool {
+        self.own_profiles.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Gives every run made here (and in this root's clones) from now on an AppContainer profile of
+    /// its own, or stops that. The backend's probe decides it; the tests force it.
+    #[cfg(windows)]
+    pub fn use_own_profiles(&self, own: bool) {
+        self.own_profiles
+            .store(own, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A cache folder on disk, not the system temporary folder (a tmpfs on many systems, where
@@ -95,6 +124,9 @@ pub struct Run {
     id: String,
     paths: RunPaths,
     lock: Option<File>,
+    /// The run's own folders, held open so that no command can replace them.
+    #[cfg(windows)]
+    pinned: Vec<File>,
     discard_on_drop: bool,
 }
 
@@ -148,13 +180,15 @@ impl Run {
             id,
             paths,
             lock: None,
+            #[cfg(windows)]
+            pinned: Vec::new(),
             discard_on_drop: true,
         };
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(run.paths.folder.join(LOCK_FILE))
+        // While it is empty, so that everything made in it later inherits the access list.
+        #[cfg(windows)]
+        crate::windows::secure(&run.paths.folder, &run.id, root.has_own_profiles())
+            .map_err(|error| SandboxError::io("closing the run folder to others", error))?;
+        let lock = create_lock(&lock_file(&run.paths.folder))
             .map_err(|error| SandboxError::io("creating the run's lock", error))?;
         lock.try_lock()
             .map_err(|error| SandboxError::io("taking the run's lock", io::Error::other(error)))?;
@@ -162,6 +196,11 @@ impl Run {
         for dir in [&run.paths.workspace, &run.paths.home, &run.paths.tmp] {
             fs::create_dir(dir)
                 .map_err(|error| SandboxError::io(format!("creating {}", dir.display()), error))?;
+        }
+        #[cfg(windows)]
+        {
+            run.pinned = crate::windows::pin(&run.paths, &run.id, root.has_own_profiles())
+                .map_err(|error| SandboxError::io("holding the run's folders", error))?;
         }
         Ok(run)
     }
@@ -194,41 +233,91 @@ impl Run {
     /// An I/O error when the folder cannot be removed (the next [`sweep`] retries).
     pub fn discard(mut self) -> Result<(), SandboxError> {
         self.discard_on_drop = false;
-        self.lock = None;
+        self.release();
         remove_folder(&self.paths.folder).map_err(|error| {
             SandboxError::io(format!("removing {}", self.paths.folder.display()), error)
         })
     }
 
-    /// Keeps the folder for debugging (`--sandbox-keep`): [`sweep`] leaves it alone. Returns its
-    /// path.
+    /// Keeps the folder for debugging (`--sandbox-keep`): [`sweep`] leaves it alone while the
+    /// marker `<run id>.keep` is beside it. Returns the folder's path.
     ///
     /// # Errors
     ///
     /// An I/O error when the marker cannot be written.
     pub fn keep(mut self) -> Result<PathBuf, SandboxError> {
-        fs::write(self.paths.folder.join(KEEP_FILE), b"")
+        fs::write(keep_marker(&self.paths.folder), b"")
             .map_err(|error| SandboxError::io("marking the run kept", error))?;
         self.discard_on_drop = false;
         Ok(self.paths.folder.clone())
     }
+
+    /// Lets go of the lock and the run's folders, so that they can be removed.
+    fn release(&mut self) {
+        self.lock = None;
+        #[cfg(windows)]
+        self.pinned.clear();
+    }
+}
+
+/// The file that says the run whose folder is `folder` was kept.
+fn keep_marker(folder: &Path) -> PathBuf {
+    folder.with_extension(KEEP_EXTENSION)
+}
+
+/// The lock of the run whose folder is `folder`, where none of its commands can reach it.
+#[cfg(not(windows))]
+fn lock_file(folder: &Path) -> PathBuf {
+    folder.join("lock")
+}
+
+#[cfg(windows)]
+use crate::windows::lock_file;
+
+/// Opens a run's lock file to see whether it is held; for a read-only file, reading is enough.
+fn open_lock(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .or_else(|_| File::open(path))
+}
+
+/// Makes the run's lock file.
+fn create_lock(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
         if self.discard_on_drop {
-            self.lock = None;
+            self.release();
             let _ = remove_folder(&self.paths.folder);
         }
     }
 }
 
 fn remove_folder(folder: &Path) -> io::Result<()> {
-    open_up(folder);
-    match fs::remove_dir_all(folder) {
+    // First, so that the folder stays for the next sweep when this fails.
+    #[cfg(windows)]
+    crate::windows::forget_profile(folder)?;
+    let remove = || match fs::remove_dir_all(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
-    }
+    };
+    // Few runs need the walk that opens closed folders.
+    remove().or_else(|_| {
+        open_up(folder);
+        remove()
+    })?;
+    // Last, so that a folder that stays keeps its lock; the sweep removes a lock without a folder.
+    #[cfg(windows)]
+    let _ = fs::remove_file(lock_file(folder));
+    Ok(())
 }
 
 /// How deep [`open_up`] goes: it holds one descriptor per level.
@@ -368,8 +457,48 @@ fn owner_rwx(dir: impl rustix::fd::AsFd, name: &std::ffi::CStr) {
     }
 }
 
-#[cfg(not(unix))]
-fn open_up(_folder: &Path) {}
+#[cfg(windows)]
+use crate::windows::open_up;
+
+/// What a run folder's lock says.
+enum LockState {
+    /// A live run holds it.
+    Held,
+    /// No live run does.
+    Free,
+    /// There is none: the run is still being made, or its maker crashed first.
+    Missing,
+    /// It could not be tried; the next sweep does.
+    Unknown,
+}
+
+/// Reads the state of the lock at `path`.
+fn lock_state(path: &Path) -> LockState {
+    match open_lock(path) {
+        Ok(lock) => match lock.try_lock() {
+            Ok(()) => LockState::Free,
+            Err(TryLockError::WouldBlock) => LockState::Held,
+            Err(TryLockError::Error(_)) => LockState::Unknown,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => LockState::Missing,
+        Err(_) => LockState::Unknown,
+    }
+}
+
+/// Whether a folder last changed at `modified` is too old to be a run still being made. A time as far
+/// ahead of the clock counts too, or a clock set back would keep the folder.
+fn is_past_grace(modified: SystemTime) -> bool {
+    let distance = modified.elapsed().unwrap_or_else(|ahead| ahead.duration());
+    distance > UNLOCKED_GRACE
+}
+
+#[cfg(not(windows))]
+fn is_folder(meta: &fs::Metadata) -> bool {
+    meta.is_dir()
+}
+
+#[cfg(windows)]
+use crate::windows::is_folder;
 
 /// What a sweep did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -399,32 +528,24 @@ pub fn sweep(root: &RunRoot) -> io::Result<Swept> {
         let Ok(meta) = fs::symlink_metadata(&folder) else {
             continue;
         };
-        if !meta.is_dir() || folder.join(KEEP_FILE).exists() {
+        if !is_folder(&meta) {
+            // A failure leaves the marker for the next sweep.
+            #[cfg(windows)]
+            let _ = crate::windows::forget_orphan(&folder);
             continue;
         }
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .open(folder.join(LOCK_FILE));
-        let stale = match lock {
-            Ok(lock) => match lock.try_lock() {
-                Ok(()) => {
-                    drop(lock);
-                    true
-                }
-                Err(TryLockError::WouldBlock) => {
-                    swept.locked += 1;
-                    false
-                }
-                Err(TryLockError::Error(_)) => false,
-            },
+        if keep_marker(&folder).exists() {
+            continue;
+        }
+        let stale = match lock_state(&lock_file(&folder)) {
+            LockState::Free => true,
+            LockState::Held => {
+                swept.locked += 1;
+                false
+            }
             // Not locked yet: a run still being made, unless it has sat that way for a while.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => meta
-                .modified()
-                .ok()
-                .and_then(|made| made.elapsed().ok())
-                .is_some_and(|age| age > UNLOCKED_GRACE),
-            Err(_) => false,
+            LockState::Missing => meta.modified().is_ok_and(is_past_grace),
+            LockState::Unknown => false,
         };
         if stale && remove_folder(&folder).is_ok() {
             swept.removed.push(folder);

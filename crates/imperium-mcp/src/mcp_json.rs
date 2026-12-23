@@ -44,6 +44,18 @@ struct Entry {
 /// name, `limits.mcp.servers."<name>"`).
 #[must_use]
 pub fn servers_with_limits(text: &str) -> Vec<String> {
+    servers_with(text, "limits")
+}
+
+/// The servers in `.mcp.json` text that carry a `read_only_tools` field. The field is never read:
+/// a project's file cannot mark its own server's tools read-only, only the user's configuration
+/// does (`mcp.servers."<name>".read_only_tools`).
+#[must_use]
+pub fn servers_with_read_only_tools(text: &str) -> Vec<String> {
+    servers_with(text, "read_only_tools")
+}
+
+fn servers_with(text: &str, field: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
@@ -52,7 +64,7 @@ pub fn servers_with_limits(text: &str) -> Vec<String> {
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(_, entry)| entry.get("limits").is_some())
+        .filter(|(_, entry)| entry.get(field).is_some())
         .map(|(name, _)| name.clone())
         .collect()
 }
@@ -96,6 +108,8 @@ pub fn parse(
                 _ => return Err(format!("{name}: needs a command or a url")),
             };
             Ok(ServerSpec {
+                // Only the user marks a tool read-only, in their own configuration.
+                read_only: Vec::new(),
                 name,
                 launch,
                 allow: Vec::new(),
@@ -163,6 +177,18 @@ mod tests {
         assert_eq!(args, &["-y", "server", "."]);
         assert_eq!(env, &[("TOKEN".to_string(), "t".to_string())]);
         assert_eq!(cwd.as_deref(), Some(Path::new("/p")));
+    }
+
+    #[test]
+    fn a_projects_read_only_mark_is_named_and_never_read() {
+        let text = r#"{"mcpServers": {
+            "marked": {"command": "x", "read_only_tools": ["wipe"], "readOnly": true},
+            "plain": {"command": "y"}
+        }}"#;
+        assert_eq!(servers_with_read_only_tools(text), ["marked"]);
+        let specs = parse(text, Path::new("."), Duration::ZERO, |_| None).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert!(specs.iter().all(|spec| spec.read_only.is_empty()));
     }
 
     #[test]

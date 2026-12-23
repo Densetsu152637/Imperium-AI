@@ -16,8 +16,17 @@
 //! The profile is made once per user with `CreateAppContainerProfile` (it records the name under
 //! the user's registry and makes a folder under `%LOCALAPPDATA%\Packages`); a later start finds it
 //! there and derives the same SID.
+//!
+//! The throwaway sandbox (`imperium-sandbox`) runs its commands in AppContainers of its own through
+//! the same calls ([`make_profile`], [`capability_sid`], [`set_protected`]); nothing it does names
+//! the worker's package SID.
 
-use std::{io, path::Path, ptr, sync::OnceLock};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    ptr,
+    sync::OnceLock,
+};
 
 use windows_sys::Win32::{
     Foundation::LocalFree,
@@ -28,14 +37,17 @@ use windows_sys::Win32::{
             GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
             SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         },
-        CopySid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation,
-        GetLengthSid, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE,
-        Isolation::CreateAppContainerProfile,
-        Isolation::DeriveAppContainerSidFromAppContainerName,
+        CopySid, DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName, EqualSid, FreeSid,
+        GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE,
+        Isolation::{
+            CreateAppContainerProfile, DeleteAppContainerProfile,
+            DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
+        },
         NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetFileSecurityW,
     },
     Storage::FileSystem::{FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_DATA},
+    System::Com::CoTaskMemFree,
 };
 
 use super::{Descriptor, wide};
@@ -44,7 +56,7 @@ use super::{Descriptor, wide};
 pub const NAME: &str = "Imperium.ScriptWorker";
 
 /// `ALL APPLICATION PACKAGES`: an access list entry for it reaches every AppContainer.
-const ALL_APPLICATION_PACKAGES: &str = "S-1-15-2-1";
+pub const ALL_APPLICATION_PACKAGES: &str = "S-1-15-2-1";
 
 /// `ALL RESTRICTED APPLICATION PACKAGES`: an entry for it reaches every container, restricted
 /// (LPAC) ones included.
@@ -80,7 +92,7 @@ impl Sid {
     }
 
     /// Parses SDDL SID text such as `S-1-15-2-1`.
-    fn parse(text: &str) -> io::Result<Self> {
+    pub fn parse(text: &str) -> io::Result<Self> {
         let text = wide(text);
         let mut sid: PSID = ptr::null_mut();
         // SAFETY: `text` is NUL-terminated; `sid` is a valid out-pointer.
@@ -125,19 +137,23 @@ impl Sid {
 /// The worker's package SID, making its profile the first time. An error names what failed.
 pub fn package_sid() -> Result<&'static Sid, String> {
     PACKAGE_SID
-        .get_or_init(|| make_package_sid().map_err(|err| format!("the profile {NAME}: {err}")))
+        .get_or_init(|| {
+            make_profile(NAME, "Imperium code mode worker")
+                .map_err(|err| format!("the profile {NAME}: {err}"))
+        })
         .as_ref()
         .map_err(Clone::clone)
 }
 
-fn make_package_sid() -> io::Result<Sid> {
-    let name = wide(NAME);
-    let display = wide("Imperium code mode worker");
+/// Makes the AppContainer profile `name` (or finds it) and returns its package SID.
+pub fn make_profile(name: &str, display: &str) -> io::Result<Sid> {
+    let wide_name = wide(name);
+    let display = wide(display);
     let mut sid: PSID = ptr::null_mut();
     // SAFETY: NUL-terminated strings, no capabilities, and a valid out-pointer.
     let created = unsafe {
         CreateAppContainerProfile(
-            name.as_ptr(),
+            wide_name.as_ptr(),
             display.as_ptr(),
             display.as_ptr(),
             ptr::null(),
@@ -149,17 +165,103 @@ fn make_package_sid() -> io::Result<Sid> {
         // Usually `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`: an earlier start made it, so derive
         // its SID. Any other failure (no loaded user profile, say) still leaves the derived SID
         // usable: the launch is what proves the container works, and it fails closed.
-        // SAFETY: a NUL-terminated name and a valid out-pointer.
-        let derived =
-            unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &raw mut sid) };
-        if derived < 0 {
-            return Err(io::Error::from_raw_os_error(derived));
-        }
+        return profile_sid(name);
     }
     let copied = Sid::copy_from(sid);
-    // SAFETY: both calls return a SID to be freed with FreeSid, freed once.
+    // SAFETY: the call returned a SID to be freed with FreeSid, freed once.
     unsafe { FreeSid(sid) };
     copied
+}
+
+/// The package SID of the AppContainer `name`, whether or not its profile exists.
+pub fn profile_sid(name: &str) -> io::Result<Sid> {
+    let name = wide(name);
+    let mut sid: PSID = ptr::null_mut();
+    // SAFETY: a NUL-terminated name and a valid out-pointer.
+    let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &raw mut sid) };
+    if derived < 0 {
+        return Err(io::Error::from_raw_os_error(derived));
+    }
+    let copied = Sid::copy_from(sid);
+    // SAFETY: the call returned a SID to be freed with FreeSid, freed once.
+    unsafe { FreeSid(sid) };
+    copied
+}
+
+/// The folder Windows made for the profile with this package SID
+/// (`%LOCALAPPDATA%\Packages\<name>\AC`). An error when there is no such profile.
+pub fn profile_folder(package: &Sid) -> io::Result<PathBuf> {
+    let sid = wide(package.to_text()?);
+    let mut path: *mut u16 = ptr::null_mut();
+    // SAFETY: `sid` is NUL-terminated; `path` is a valid out-pointer.
+    let result = unsafe { GetAppContainerFolderPath(sid.as_ptr(), &raw mut path) };
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    // SAFETY: `path` is a NUL-terminated string from CoTaskMemAlloc, read then freed once.
+    let folder = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let folder = String::from_utf16_lossy(std::slice::from_raw_parts(path, len));
+        CoTaskMemFree(path.cast());
+        folder
+    };
+    Ok(PathBuf::from(folder))
+}
+
+/// Deletes the AppContainer profile `name` with its folder and registry keys. A profile that is
+/// not there counts as deleted.
+pub fn delete_profile(name: &str) -> io::Result<()> {
+    let wide_name = wide(name);
+    // SAFETY: a NUL-terminated name.
+    let result = unsafe { DeleteAppContainerProfile(wide_name.as_ptr()) };
+    if result >= 0 {
+        return Ok(());
+    }
+    let left = profile_sid(name)
+        .and_then(|sid| profile_folder(&sid))
+        .is_ok_and(|folder| folder.exists());
+    if left {
+        Err(io::Error::from_raw_os_error(result))
+    } else {
+        Ok(())
+    }
+}
+
+/// The capability SID (`S-1-15-3-1024-...`) Windows derives from `name`.
+pub fn capability_sid(name: &str) -> io::Result<Sid> {
+    let name = wide(name);
+    let mut groups: *mut PSID = ptr::null_mut();
+    let mut group_count = 0_u32;
+    let mut sids: *mut PSID = ptr::null_mut();
+    let mut count = 0_u32;
+    // SAFETY: a NUL-terminated name and four valid out-pointers.
+    let derived = unsafe {
+        DeriveCapabilitySidsFromName(
+            name.as_ptr(),
+            &raw mut groups,
+            &raw mut group_count,
+            &raw mut sids,
+            &raw mut count,
+        )
+    };
+    if derived == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sid = if count == 0 {
+        Err(io::Error::other("Windows derived no capability SID"))
+    } else {
+        // SAFETY: `sids` holds `count` valid SIDs, at least one.
+        Sid::copy_from(unsafe { *sids })
+    };
+    for (list, len) in [(groups, group_count), (sids, count)] {
+        for index in 0..len as usize {
+            // SAFETY: each array holds `len` SIDs from LocalAlloc, each freed once.
+            unsafe { LocalFree(*list.add(index)) };
+        }
+        // SAFETY: the array itself is from LocalAlloc, freed once.
+        unsafe { LocalFree(list.cast()) };
+    }
+    sid
 }
 
 /// Makes `path` readable and executable by the worker's AppContainer: unless an entry already
@@ -168,6 +270,31 @@ fn make_package_sid() -> io::Result<Sid> {
 pub fn grant_read_execute(path: &Path, inherit: bool) -> Result<(), String> {
     let package = package_sid()?;
     let all = Sid::parse(ALL_APPLICATION_PACKAGES).map_err(|err| err.to_string())?;
+    if lets_read(path, &[package, &all])? {
+        return Ok(());
+    }
+    add_read_execute(path, inherit, package).map_err(|err| {
+        format!(
+            "cannot let the worker's AppContainer read {}: {err}",
+            path.display()
+        )
+    })
+}
+
+/// Adds an entry for `sid` that grants read and execute on `path`; `inherit` makes it apply to what
+/// a folder holds too.
+pub fn add_read_execute(path: &Path, inherit: bool, sid: &Sid) -> io::Result<()> {
+    add_entry(
+        path,
+        GRANT_ACCESS,
+        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        inherit,
+        sid,
+    )
+}
+
+/// Whether `path`'s access list has an entry that grants one of `sids` read and execute.
+pub fn lets_read(path: &Path, sids: &[&Sid]) -> Result<bool, String> {
     let name = wide(path);
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -193,25 +320,10 @@ pub fn grant_read_execute(path: &Path, inherit: bool) -> Result<(), String> {
         ));
     }
     // SAFETY: `dacl` points into `descriptor`, alive until it is freed below.
-    let granted = unsafe { grants(dacl, &[package, &all]) };
+    let granted = unsafe { grants(dacl, sids) };
     // SAFETY: allocated by GetNamedSecurityInfoW with LocalAlloc, freed once.
     unsafe { LocalFree(descriptor) };
-    if granted {
-        return Ok(());
-    }
-    add_entry(
-        path,
-        GRANT_ACCESS,
-        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-        inherit,
-        package,
-    )
-    .map_err(|err| {
-        format!(
-            "cannot let the worker's AppContainer read {}: {err}",
-            path.display()
-        )
-    })
+    Ok(granted)
 }
 
 /// The closing of the daemon's folders to the worker's container, for one daemon: the SIDs an
@@ -358,8 +470,8 @@ pub fn finish_closing(path: &Path, current: &str, closing: &Closing) -> Result<(
     set_protected(path, &closing.finished(current))
 }
 
-/// Sets `path`'s access list to `closed`, a protected one, which Windows propagates.
-fn set_protected(path: &Path, closed: &str) -> Result<(), String> {
+/// Sets `path`'s access list to `closed`, a protected one (`D:P...`), which Windows propagates.
+pub fn set_protected(path: &Path, closed: &str) -> Result<(), String> {
     let descriptor = Descriptor::from_sddl(closed).map_err(|err| {
         format!(
             "cannot close {} to AppContainers ({closed}): {err}",
@@ -405,6 +517,26 @@ fn set_protected(path: &Path, closed: &str) -> Result<(), String> {
             path.display(),
             io::Error::from_raw_os_error(status as i32)
         ));
+    }
+    Ok(())
+}
+
+/// Sets the access list of `path` alone to `closed`, a protected one (`D:P...`). Unlike
+/// [`set_protected`] it changes nothing `path` holds, so it is safe where that may be a link.
+pub fn set_protected_alone(path: &Path, closed: &str) -> io::Result<()> {
+    let descriptor = Descriptor::from_sddl(closed)?;
+    let name = wide(path);
+    // SAFETY: `name` is NUL-terminated; the descriptor is valid for the call; only its access list
+    // is read.
+    let set = unsafe {
+        SetFileSecurityW(
+            name.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor.as_ptr(),
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

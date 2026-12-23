@@ -84,7 +84,11 @@ fn checked(name: &str, test: bool) -> anyhow::Result<HarnessesCheckResult> {
     block_on(async {
         let (mut client, _) = connect().await?;
         Ok(client
-            .call::<HarnessesCheck>(HarnessesCheckParams { harness, test })
+            .call::<HarnessesCheck>(HarnessesCheckParams {
+                harness,
+                test,
+                session_id: None,
+            })
             .await?)
     })
 }

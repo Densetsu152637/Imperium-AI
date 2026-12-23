@@ -22,3 +22,4 @@ mod environment;
 mod legacy_worktree;
 mod migration;
 mod set;
+mod sync;

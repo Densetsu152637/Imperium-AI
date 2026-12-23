@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::caller::Verdict;
+
 /// The approval record's file name, in [`runtime_dir`].
 pub const RECORD: &str = "user.json";
 
@@ -71,7 +73,8 @@ pub fn copy_dir(data_dir: &Path, sha256: &str) -> PathBuf {
     runtime_dir(data_dir).join("user").join(sha256)
 }
 
-/// What the user approved, as `user.json` records it.
+/// What was approved at a terminal, and who the command was told to run for, as `user.json`
+/// records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     /// The binary the user named.
@@ -88,6 +91,11 @@ pub struct Approval {
     /// said so when approving. Without it, `device = "auto"` runs models on the CPU.
     #[serde(default)]
     pub cuda: bool,
+    /// Who `runtime ncm use` could be told to run for. A terminal that answered is not proof of
+    /// the user: [`Verdict::Unknown`] is kept as that, and is what a file without the field
+    /// reads as.
+    #[serde(default)]
+    pub caller: Verdict,
 }
 
 /// A binary the user named, as shown to them before they approve it.
@@ -181,6 +189,7 @@ pub fn approve(
     data_dir: &Path,
     candidate: &Candidate,
     approved_at: u64,
+    caller: Verdict,
     probe: impl FnOnce(&Path, &Path) -> Probe,
     ask_cuda: impl FnOnce(Option<&str>) -> Result<bool, String>,
 ) -> Result<Approval, String> {
@@ -198,6 +207,7 @@ pub fn approve(
         approved_at,
         version: found.version,
         cuda,
+        caller,
     };
     let record = runtime_dir(data_dir).join(RECORD);
     let text = serde_json::to_string_pretty(&approval).map_err(|error| error.to_string())?;
@@ -612,6 +622,7 @@ mod tests {
             data,
             candidate,
             1,
+            Verdict::User,
             |program, dir| {
                 ran.lock()
                     .unwrap()
@@ -757,6 +768,7 @@ mod tests {
             data.path(),
             &candidate,
             1,
+            Verdict::User,
             |_, _| Probe {
                 version: Some("ncm-server 0.0.0".into()),
                 cuda: None,
@@ -791,6 +803,7 @@ mod tests {
             data.path(),
             &candidate,
             1,
+            Verdict::User,
             |_, _| Probe::default(),
             |_| Err("stdin closed".into()),
         )
@@ -987,5 +1000,25 @@ mod tests {
                 .unwrap_err()
                 .contains("no valid SHA-256")
         );
+    }
+
+    #[test]
+    fn a_record_without_a_caller_reads_as_unknown_never_as_the_user() {
+        let older = r#"{"source": "/x", "sha256": "00", "size": 1, "approved_at": 1}"#;
+        let approval: Approval = serde_json::from_str(older).unwrap();
+        assert_eq!(approval.caller, Verdict::Unknown);
+        assert_eq!(serde_json::to_value(Verdict::Unknown).unwrap(), "unknown");
+    }
+
+    #[test]
+    fn the_record_keeps_who_approved() {
+        let data = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let binary = build(source_dir.path(), b"the server");
+        let candidate = inspect(&binary, &[]).unwrap();
+        approve_with(data.path(), &candidate, "x", &Mutex::new(Vec::new())).unwrap();
+        let record = fs::read_to_string(runtime_dir(data.path()).join(RECORD)).unwrap();
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["caller"], "user");
     }
 }

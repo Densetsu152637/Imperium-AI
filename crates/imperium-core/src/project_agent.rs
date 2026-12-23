@@ -19,8 +19,12 @@
 //! at once but gets its brief only when the machine is quiet, or after `max_defer`. The waiting
 //! brief is kept with the session, so a restart resumes the wait instead of losing it.
 
+mod model;
+
+pub(crate) use model::apply_agent_model;
+
 use imperium_api::time::unix_ms;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -120,6 +124,9 @@ pub struct ProjectAgents {
     /// Each environment agent's launcher, by agent id. It outlives the agent's restarts, so the
     /// limits on the sessions it starts and the reports of sessions already running carry over.
     launchers: Mutex<HashMap<String, Arc<Launcher>>>,
+    /// Agents whose chosen model was cleared and whose session has not been put back on the
+    /// default yet: their next start takes the default, not the model their journal recorded.
+    cleared_models: Mutex<HashSet<String>>,
 }
 
 impl ProjectAgents {
@@ -434,7 +441,7 @@ async fn answer_permissions(
             let (Some(daemon), Some(session)) = (daemon.upgrade(), session.upgrade()) else {
                 return;
             };
-            daemon.bridge_permission(&session, request_id, &tool, summary);
+            daemon.bridge_permission(&session, &event.agent_id, request_id, &tool, summary);
         } else if let SessionEvent::QuestionsAsked {
             request_id,
             questions,
@@ -646,10 +653,7 @@ fn start_environment_agent(
             && daemon.session(id).is_none()
     });
     let resumed = resume_id.is_some();
-    if let Some(id) = &resume_id {
-        daemon.reclaim_archived(id);
-    }
-    let model = resume_id.as_ref().and_then(|id| {
+    let recorded = resume_id.as_ref().and_then(|id| {
         imperium_engine::journalled_model(
             &daemon
                 .data_dir()
@@ -657,6 +661,21 @@ fn start_environment_agent(
                 .join(format!("{id}.jsonl")),
         )
     });
+    // The agent's own model, or the default after it was cleared, checked before anything is
+    // touched: an unusable one leaves the agent not started, naming it.
+    let cleared = daemon.project_agents().model_cleared(&agent.id);
+    let chosen = if agent.model.is_some() || cleared {
+        Some(model::usable(daemon, agent.model.as_deref())?)
+    } else {
+        None
+    };
+    if let Some(id) = &resume_id {
+        daemon.reclaim_archived(id);
+    }
+    let model = chosen
+        .as_ref()
+        .map(|chosen| chosen.spec.clone())
+        .or_else(|| recorded.clone());
     let (session, events) = daemon
         .create_in_environment(
             &env.id,
@@ -706,6 +725,15 @@ fn start_environment_agent(
             return Err(error.to_string());
         }
         daemon.announce_environments();
+    }
+    if cleared {
+        daemon.project_agents().note_model_cleared(&agent.id, false);
+        // Journalled, so a later restart does not bring the old model back.
+        if let Some(chosen) = chosen
+            && recorded.is_some_and(|recorded| recorded != chosen.spec)
+        {
+            model::switch_from_next_turn(daemon, Arc::clone(&session), chosen);
+        }
     }
     daemon.project_agents().lock_environments().insert(
         agent.id.clone(),
@@ -789,6 +817,7 @@ impl SessionLauncher for Launcher {
             model,
             reason: None,
             source: None,
+            session_model: None,
         })
     }
 
@@ -813,6 +842,10 @@ impl SessionLauncher for Launcher {
             .is_some_and(|daemon| crate::initiative::initiative_turn(&daemon, agent))
     }
 
+    fn started_model(&self, session: &str) -> Option<String> {
+        self.daemon.upgrade()?.session(session)?.model()
+    }
+
     fn allows_start_in_plan_mode(&self) -> bool {
         let Target::Environment { agent, .. } = &self.target else {
             return false;
@@ -832,7 +865,7 @@ impl Launcher {
         Box::pin(async move {
             let daemon = self.daemon.upgrade().ok_or("the daemon is stopping")?;
             let mut brief = request.brief.to_string();
-            let mut model = request.model;
+            let mut model = request.model.or(request.session_model).map(str::to_string);
             let mut ticket = None;
             let mut started_by = None;
             let mut announce = None;
@@ -861,8 +894,13 @@ impl Launcher {
                         request.source,
                     )?);
                     brief = crate::initiative::with_source(&brief, request.source);
-                    // The agent does not choose the model of work it starts on its own.
-                    model = None;
+                    // The agent does not choose the model of work it starts on its own: it
+                    // runs on the one the user gave this agent.
+                    // An agent's model may be an alias or a bare local name.
+                    model = match definition.model.as_deref() {
+                        Some(name) => Some(model::usable(&daemon, Some(name))?.spec),
+                        None => request.session_model.map(str::to_string),
+                    };
                 }
                 started_by = Some(StartedBy {
                     environment_id: env.id.clone(),
@@ -907,10 +945,12 @@ impl Launcher {
                 ..SessionOptions::default()
             };
             let created = match &self.target {
-                Target::Folder(project) => daemon.create_session_with(project, model, options),
+                Target::Folder(project) => {
+                    daemon.create_session_with(project, model.as_deref(), options)
+                }
                 Target::Environment { environment, .. }
                 | Target::EnvironmentProject(environment) => {
-                    daemon.create_in_environment(environment, model, options)
+                    daemon.create_in_environment(environment, model.as_deref(), options)
                 }
             };
             let (session, events) = created.map_err(|error| error.to_string())?;

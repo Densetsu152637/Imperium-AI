@@ -89,6 +89,13 @@
   flex: 0 0 auto;
 }
 
+/* The panel a link last led to keeps the height to show what the link points at (LED_MIN,
+   layout/led.ts); the others in its stack share the rest. Not a saved size: it holds until a link
+   leads to another panel or the user moves a divider of the stack. */
+.split-column > .split-cell.led {
+  min-height: calc(192 * var(--px));
+}
+
 .panel.collapsed > .panel-body {
   display: none;
 }

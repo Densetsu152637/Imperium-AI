@@ -268,6 +268,10 @@ mod tests {
         let refused = keeper.tapes.read(1).unwrap_err();
         assert!(refused.contains("0.0.1"), "{refused}");
         assert!(refused.contains(lang::VERSION), "{refused}");
+        // A tape kept by Imperium 0.2.546, whose other format versions are the running ones.
+        std::fs::write(&file, text.replace(&version, "\"ratio\":\"0.8.0\"")).unwrap();
+        let refused = keeper.tapes.read(1).unwrap_err();
+        assert!(refused.contains("recorded by Ratio 0.8.0"), "{refused}");
     }
 
     #[test]

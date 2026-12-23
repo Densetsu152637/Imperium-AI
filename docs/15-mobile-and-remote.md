@@ -20,7 +20,7 @@ never pairs the attacker. `/pair` and `/rpc` answer only to a `Host` that is an 
 error 421. Paired connections are limited to their scopes (`read`: listing sessions,
 schedules, approvals, and projects, following sessions, the pet; `approve`: answering approvals
 and patting the pet); anything else is refused with error `-32005`. `imperium phone devices`
-and `imperium phone revoke <id>` list and unpair phones; a revoked token cannot reconnect.
+and `imperium phone revoke <id>` list and unpair phones; a revoked phone's open connections end and its token cannot reconnect.
 `phone.pair`, `phone.devices` and `phone.revoke`, and `config.set` of a `phone.…` setting, are
 answered only to a process of the user's own on the local socket (the `imperium` command run
 from the user's own terminal; never an agent's command, a hook, an MCP server, a loopback TCP
@@ -86,9 +86,18 @@ one-time code. `--url` gives another address; `phone.public_url` saves one. Behi
 add `--trust system`: the phone then checks the publicly trusted certificate instead of pinning a key.
 This works only for `*.ts.net` addresses.
 
+**The phone app** (`apps/phone`, Tauri 2) pairs from that link or from typed details, with one or
+more computers. Its native side owns the connections, over TLS 1.3 pinned to the paired key
+(`PinnedTls`), and keeps each device token in the Android Keystore or the iOS Keychain, on that
+device only; the page never sees a token and its content security policy allows no network origin.
+It shows requests to allow or deny, sessions to read, and schedule, auto-fix and pull request
+activity. Revoking a phone closes its open connections; the app then shows that computer as not
+paired and deletes its token. When a computer's key changed, the app asks to pair again and never
+accepts the new key by itself. Links made with `--trust system` are not supported by the app yet.
+
 Not yet: everything under [Pairing](#pairing) and [Connectivity](#connectivity) below (key
-exchange, end-to-end encryption, mDNS, the relay), push notifications, the Tauri
-mobile app, replying to sessions from the phone, and per-device scope editing.
+exchange, end-to-end encryption, mDNS, the relay), push notifications,
+replying to sessions from the phone, and per-device scope editing.
 
 ## Scope
 
@@ -134,6 +143,26 @@ format, limits and test vectors are in `crates/imperium-remote-proto/README.md`.
 The daemon's remote listener is off until the first phone is paired and only accepts paired
 keys. (Today it is off until `phone.bind` is set, and accepts paired device tokens.)
 
+## Machine pool (not in release builds yet)
+
+With the `pool` build feature, two of your own computers on the same local network can be paired.
+On the computer that will take work run `imperium pool pair`: it shows a code that works once, for
+five minutes, and waits. On the computer that will send work run `imperium pool pair <code>` (`-`
+reads the code from standard input). A pairing goes one way; for the other direction pair again
+the other way round. `imperium pool peers` lists the paired computers and `imperium pool revoke
+<id>` takes a pairing back (`--right serves` or `--right uses` for one direction). Nothing is sent
+between them yet.
+
+The waiting computer listens on a free port on every network interface, or on `--listen
+<address>`; its firewall must let the other one in. Both the code's addresses and the other
+computer must be on a private, link-local or loopback address. The connection is TLS 1.3 to the
+remote listener's pinned key with a Noise session inside it. Each computer keeps its key in the
+secret store as `imperium.remote.noise`, the paired computers in `<data>/pool/peers.json`, and a
+log of pairings, refusals, revocations and channels in `<data>/pool/audit.jsonl`.
+
+`pool.pair_begin`, `pool.pair_accept`, `pool.peers` and `pool.revoke` are the user's own calls:
+any other caller gets `-32005`, and so does everyone on a server.
+
 ## Notifications
 
 Push notifications need a relay to Apple/Google push services; payloads carry only an opaque ID,
@@ -142,7 +171,7 @@ notifications while open or via periodic background fetch where the OS allows.
 
 ## Technology
 
-- **Tauri 2 mobile** (iOS and Android) reusing the React UI packages and the generated protocol
+- **Tauri 2 mobile** (iOS and Android) reusing `@imperium/client` and `@imperium/ui` and the generated protocol
   types, with a phone-specific layout. A spike confirmed it on an Android emulator and an iOS
   simulator (see [decisions](13-decisions.md), D35).
 - Distribution: Android via GitHub Releases (APK) and Google Play; iOS via TestFlight, then the

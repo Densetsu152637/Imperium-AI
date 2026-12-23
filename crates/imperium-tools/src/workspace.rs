@@ -846,13 +846,13 @@ impl Workspace {
         path: &str,
         write: bool,
     ) -> Result<(), ToolError> {
-        // The signed-in browser profile is neither read nor written by a file tool, in any mode
-        // and whatever a rule or an answer says (see `refuse_access_under`).
-        if self.refuses_access(resolved) {
-            return Err(ToolError::Invalid(format!(
-                "{path}: {}",
-                imperium_policy::permissions::REFUSED_ACCESS_ADVICE
-            )));
+        // The signed-in browser profile, the sessions' scope stores and the daemon's keys are
+        // neither read nor written by a file tool, in any mode and whatever a rule or an answer
+        // says (see `refuse_access_with`).
+        if let Some(advice) =
+            imperium_policy::permissions::refused_access_advice(&plain(resolved).replace('\\', "/"))
+        {
+            return Err(ToolError::Invalid(format!("{path}: {advice}")));
         }
         // What the daemon loads as the user's own configuration is never written by a file tool,
         // in any mode and whatever a rule or an answer says: it would plant an extension no one

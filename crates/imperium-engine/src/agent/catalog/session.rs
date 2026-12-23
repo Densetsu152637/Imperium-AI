@@ -195,12 +195,14 @@ impl Agent {
     /// Turns a `call_tool` call into the call it stands for: the inner tool's name and
     /// arguments with the outer call's id, so the checks, hooks, approvals and events that
     /// follow see the inner tool. Any other call is returned as it is. The flag says whether
-    /// the call came through `call_tool`.
+    /// the call came through `call_tool`. A name a harness's frame did not check as the tool it
+    /// stands for is refused ([`Agent::check_frame_name`]).
     pub(in crate::agent) fn unwrap_call(
         &self,
         call: &ToolCall,
     ) -> Result<(ToolCall, bool), String> {
         if call.function.name != CALL_TOOL || !self.reactive() {
+            self.check_frame_name(&call.function.name)?;
             return Ok((call.clone(), false));
         }
         #[derive(Deserialize)]
@@ -219,6 +221,7 @@ impl Agent {
                 "call_tool does not run {name}; call {name} directly"
             ));
         }
+        self.check_frame_name(&name)?;
         let arguments = inner_arguments(args.arguments);
         let mut inner = call.clone();
         inner.function.name = name;

@@ -90,8 +90,7 @@ struct HarnessRecord {
 }
 
 /// Where a run's commands can run, before the run is made: the backend this machine has (its
-/// probe runs the real thing once), or why there is none. Without one every command is refused:
-/// the session's workspace starts no process on this machine.
+/// probe runs the real thing once), or why there is none. Without one every command is refused.
 pub(crate) fn sandbox_status(mode: EvalSandboxMode, workspace: Option<&str>) -> EvalSandbox {
     if mode == EvalSandboxMode::None {
         return throwaway::status(mode, Err("")).0;
@@ -255,6 +254,8 @@ impl Prepared {
                     .into(),
             );
         }
+        let asked_mode = permission_mode;
+        let permission_mode = at_most_default(asked_mode);
         let plugin_dirs = options
             .plugin_dirs
             .iter()
@@ -308,6 +309,12 @@ impl Prepared {
             return Err("the model's base_url must be an http or https URL".into());
         }
         let record: Shared = Shared::default();
+        if permission_mode != asked_mode {
+            record::lock(&record).warnings.push(format!(
+                "the permission mode {asked_mode} was lowered to {permission_mode}: an evaluation \
+                 run never allows more, and a call that would ask is denied"
+            ));
+        }
         let variant = Arc::new(options.variant.clone());
         let placeholders = Placeholders {
             context_tokens: options.model.context_tokens,
@@ -391,6 +398,7 @@ impl Prepared {
             structured: Structured::None,
             logprobs: false,
             thinking_cap: false,
+            reasoning_stream: false,
         };
         let subagent_replay = replay
             .clone()
@@ -549,6 +557,17 @@ impl Prepared {
             store: Arc::default(),
             limits,
         })
+    }
+}
+
+/// The mode a run is held to: one that allows more than `default` becomes `default`, a stricter
+/// one stays. So a call that would ask is denied, whatever the request named.
+pub(crate) fn at_most_default(mode: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::Plan | PermissionMode::Ask | PermissionMode::Default => mode,
+        PermissionMode::Auto | PermissionMode::AcceptEdits | PermissionMode::Full => {
+            PermissionMode::Default
+        }
     }
 }
 
@@ -815,9 +834,10 @@ impl EvalRun {
     }
 
     /// Makes the run's throwaway sandbox for a session over `workspace` (none: an empty copy),
-    /// and returns the tier its commands run under. `Ok(None)`: no sandbox (none asked, or no
-    /// backend), so the session's commands stay refused. An error refuses the run. A prompt
-    /// preview runs no command and makes none.
+    /// and returns the tier its commands run under (one that refuses them all where there is no
+    /// backend). `Ok(None)`: the run asked for no sandbox, so the session's commands stay refused
+    /// and the caller's folders are read-only to it.
+    /// An error refuses the run. A prompt preview runs no command and makes none.
     pub(crate) fn make_sandbox(
         &self,
         workspace: Option<&std::path::Path>,
@@ -1272,6 +1292,28 @@ mod tests {
         let last = result.last_request.unwrap();
         assert_eq!(last.messages[0]["content"], digest("the last secret"));
         assert_eq!(result.last_reply.unwrap()["content"], digest("I read it"));
+    }
+
+    #[test]
+    fn an_evaluation_is_held_to_the_default_permission_mode() {
+        for (asked, held, lowered) in [
+            (None, PermissionMode::Default, false),
+            (Some("plan"), PermissionMode::Plan, false),
+            (Some("ask"), PermissionMode::Ask, false),
+            (Some("default"), PermissionMode::Default, false),
+            (Some("accept_edits"), PermissionMode::Default, true),
+            (Some("full"), PermissionMode::Default, true),
+        ] {
+            let options: EvalOptions = serde_json::from_value(serde_json::json!({
+                "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
+                "permission_mode": asked,
+            }))
+            .unwrap();
+            let prepared = Prepared::new(&options, false).unwrap();
+            assert_eq!(prepared.permission_mode, held, "{asked:?}");
+            let warnings = record::lock(&prepared.run.record).warnings.clone();
+            assert_eq!(!warnings.is_empty(), lowered, "{asked:?}: {warnings:?}");
+        }
     }
 
     #[test]

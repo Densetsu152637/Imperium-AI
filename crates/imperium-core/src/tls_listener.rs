@@ -591,14 +591,14 @@ fn is_per_connection(error: &std::io::Error) -> bool {
 
 /// A client configuration that trusts exactly one certificate, by its fingerprint: what a phone
 /// does after the user accepts the certificate. For tests of a listener.
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "testing", feature = "pool"))]
 pub fn pinned_client_config(fingerprint: &str) -> Arc<rustls::ClientConfig> {
     pinned_client_config_for(fingerprint, rustls::DEFAULT_VERSIONS)
 }
 
 /// [`pinned_client_config`] offering only `versions` (TLS 1.2 alone, say). For tests of a
 /// listener.
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "testing", feature = "pool"))]
 pub fn pinned_client_config_for(
     fingerprint: &str,
     versions: &[&'static rustls::SupportedProtocolVersion],
@@ -611,8 +611,8 @@ pub fn pinned_client_config_for(
 
 /// A client configuration that trusts exactly the certificates whose key has the pin
 /// `sha256/<base64>` ([`spki_pin_of_certificate`]), offering only `versions`: what a remote
-/// client given the pin does. For tests of a listener.
-#[cfg(any(test, feature = "testing"))]
+/// client given the pin does. For the machine pool (`pool/pairing.rs`) and tests of a listener.
+#[cfg(any(test, feature = "testing", feature = "pool"))]
 pub fn spki_pinned_client_config(
     pin: &str,
     versions: &[&'static rustls::SupportedProtocolVersion],
@@ -620,8 +620,8 @@ pub fn spki_pinned_client_config(
     client_config_pinning(Pin::Spki(pin.to_string()), versions)
 }
 
-/// What a test client compares a server's certificate with.
-#[cfg(any(test, feature = "testing"))]
+/// What such a client compares a server's certificate with.
+#[cfg(any(test, feature = "testing", feature = "pool"))]
 #[derive(Debug)]
 enum Pin {
     /// The certificate's fingerprint, normalised.
@@ -630,7 +630,7 @@ enum Pin {
     Spki(String),
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(any(test, feature = "testing", feature = "pool"))]
 fn client_config_pinning(
     pin: Pin,
     versions: &[&'static rustls::SupportedProtocolVersion],

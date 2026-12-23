@@ -320,6 +320,8 @@ mod tests {
                 "browser_read_page",
                 "browser_find",
                 "browser_get_text",
+                "browser_screenshot",
+                "browser_zoom",
                 "browser_open",
                 "browser_read",
                 "browser_navigate",

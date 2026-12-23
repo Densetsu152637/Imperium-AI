@@ -5,6 +5,7 @@
 //! [`ratio`] holds Ratio's framing rules, which a Ratio turn's text is framed with.
 
 pub mod ratio;
+mod ratio_folds;
 
 pub use crate::tools::ToolOutput;
 

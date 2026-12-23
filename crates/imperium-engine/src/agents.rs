@@ -10,7 +10,7 @@
 use imperium_api::time::unix_ms;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use imperium_api::ChatMessage;
 use imperium_protocol::session::{
@@ -47,6 +47,11 @@ struct Record {
     /// instructions and its narrowed tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     named: Option<NamedAgent>,
+    /// The hosted model the user chose for this subagent's task (a routing rule's,
+    /// `knowledge_model`'s, an `escalate` list's or an agent file's), recorded at its start.
+    /// Only a subagent so chosen goes on with that model once its session is local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chosen: Option<String>,
     /// The tool calls its `run_script` programs made, oldest first (at most
     /// [`MAX_PROGRAM_CALLS`]). They are not in the conversation, which holds only the program's
     /// own call, so what the agent read through a program is found here (knowledge cards).
@@ -57,6 +62,9 @@ struct Record {
     /// was kept: its origin is unknown, so it is treated as limited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_capped: Option<bool>,
+    /// The structured report the subagent owes, when it was started with a report schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<ReportTask>,
 }
 
 /// Most calls of programs kept per agent; the oldest go first.
@@ -84,6 +92,22 @@ pub(crate) struct NamedAgent {
     /// The only tools it may use: what the file listed that its delegator also had. `None`
     /// when the file lists none (it has what any subagent of the session has).
     pub tools: Option<Vec<String>>,
+}
+
+/// A subagent's structured report: what it must match, and what was submitted so far.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ReportTask {
+    pub schema: serde_json::Value,
+    /// How many invalid reports are returned to the subagent before the task fails.
+    pub repairs: u32,
+    /// Invalid or missing reports so far.
+    pub failures: u32,
+    /// What was wrong with the latest one.
+    pub problem: String,
+    /// The report that matched the schema, whole.
+    pub accepted: Option<serde_json::Value>,
+    /// The task ended with this report, or without one; its next run owes a new one.
+    pub finished: bool,
 }
 
 /// What kind of agent a record describes.
@@ -160,6 +184,9 @@ struct State {
     /// What each agent's latest request began with (its system message and tools), kept in
     /// memory for promotion to a knowledge agent.
     prefixes: HashMap<String, Frozen>,
+    /// The shared board each peer agent of a `run_board` run has a place on. In memory only: the
+    /// journal keeps what was posted and read.
+    boards: HashMap<String, Arc<crate::board::Board>>,
 }
 
 /// Every agent's state in a session.
@@ -227,8 +254,10 @@ fn new_record(id: &str, parent: Option<String>, role: &str, task: &str, model: &
         frozen: None,
         turn_started_ms: 0,
         named: None,
+        chosen: None,
         program_calls: Vec::new(),
         turn_capped: None,
+        report: None,
     }
 }
 
@@ -526,6 +555,33 @@ impl AgentStore {
         }
     }
 
+    /// Records that the user chose the model `spec` for `id`'s task.
+    pub(crate) fn set_chosen(&self, id: &str, spec: &str) {
+        let mut state = lock(&self.state);
+        if let Some(record) = state.records.get_mut(id) {
+            record.chosen = Some(spec.to_string());
+            self.write(record);
+        }
+    }
+
+    /// Whether the user chose the model `spec` for `id`'s task.
+    pub(crate) fn chose(&self, id: &str, spec: &str) -> bool {
+        lock(&self.state)
+            .records
+            .get(id)
+            .is_some_and(|record| record.chosen.as_deref() == Some(spec))
+    }
+
+    /// Gives `id` its place on `board`, which it keeps when it is resumed.
+    pub(crate) fn set_board(&self, id: &str, board: Arc<crate::board::Board>) {
+        lock(&self.state).boards.insert(id.to_string(), board);
+    }
+
+    /// The board `id` shares with its peers, if it has one.
+    pub(crate) fn board(&self, id: &str) -> Option<Arc<crate::board::Board>> {
+        lock(&self.state).boards.get(id).cloned()
+    }
+
     /// Records the Ratio harness package subagent `id` runs, for its summary.
     pub(crate) fn set_harness(&self, id: &str, harness: &str) {
         let mut state = lock(&self.state);
@@ -549,6 +605,23 @@ impl AgentStore {
             .records
             .get(id)
             .and_then(|record| record.named.clone())
+    }
+
+    /// Keeps the structured report `id` owes, as it stands.
+    pub(crate) fn set_report(&self, id: &str, report: ReportTask) {
+        let mut state = lock(&self.state);
+        if let Some(record) = state.records.get_mut(id) {
+            record.report = Some(report);
+            self.write(record);
+        }
+    }
+
+    /// The structured report `id` owes, if it was started with a report schema.
+    pub(crate) fn report(&self, id: &str) -> Option<ReportTask> {
+        lock(&self.state)
+            .records
+            .get(id)
+            .and_then(|record| record.report.clone())
     }
 
     pub(crate) fn kind(&self, id: &str) -> AgentKind {

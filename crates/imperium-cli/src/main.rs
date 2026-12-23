@@ -7,6 +7,7 @@ mod api;
 mod approvals;
 mod autostart;
 mod bench;
+mod caller_record;
 mod changes;
 mod chat;
 mod cli;
@@ -28,6 +29,8 @@ mod pack;
 mod permissions;
 mod phone;
 mod plugins;
+#[cfg(feature = "pool")]
+mod pool;
 mod project;
 mod pull;
 mod remote;
@@ -104,6 +107,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Search { command } => search::run(command),
         Command::Run(args) => commands::direct::run_eval(args),
         Command::Resources { watch } => resources::show(watch),
+        Command::Pet(args) => rpc::block_on(async {
+            let (client, _) = rpc::connect().await?;
+            imperium_cli::pet::run(client, args).await
+        }),
         Command::McpServe {
             tools,
             environment,
@@ -128,6 +135,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Harness { command } => commands::harness::run(command),
         Command::Api { command } => commands::api::run(command),
         Command::Phone { command } => commands::phone::run(command),
+        #[cfg(feature = "pool")]
+        Command::Pool { command } => pool::run(command),
         Command::Cloud { command } => commands::cloud::run(command),
         Command::Remote { command } => commands::remote::run(command),
         Command::Server { command } => commands::server::run(command),

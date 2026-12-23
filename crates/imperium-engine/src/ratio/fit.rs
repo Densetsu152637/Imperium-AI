@@ -16,12 +16,16 @@
 //! charged for it, and its usage is added to the reply's, which the frame's ledger is charged.
 //! When nothing useful can be done the request goes out whole, and the endpoint's own error ends
 //! the call.
+//!
+//! The references the turn requires ([`super::SafePoints::required_references`]) are kept before
+//! every other text. When a request has to go out without one of them all the same, the agent is told before the model answers
+//! ([`super::SafePoints::references_left_out`]), and its gate holds the next write.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ::ratio::Labels;
-use ::ratio::host::{Digest, Finish, HostError, Labelled, Usage};
+use ::ratio::host::{Digest, Finish, HostError, Labelled};
 use imperium_api::framing::ratio::{DATA_LINE, frame_data};
 use imperium_api::{ChatMessage, ToolSpec};
 use imperium_protocol::session::TokenCountMethod;
@@ -61,8 +65,6 @@ struct Memory {
     prefixes: HashMap<Digest, Arc<Prefix>>,
     /// By model spec: reported prompt tokens for one estimated token, where that is more.
     factors: HashMap<String, f64>,
-    /// By conversation: what summaries used that no reply has carried to the frame's ledger yet.
-    owed: HashMap<i64, Usage>,
     /// By conversation: how many messages it held when it could not be fitted.
     stalled: HashMap<i64, usize>,
 }
@@ -109,17 +111,6 @@ impl Fits {
             .map_or(base, |seen| base.max(*seen))
     }
 
-    fn owe(&self, conv: i64, usage: &Usage) {
-        add(lock(&self.0).owed.entry(conv).or_default(), usage);
-    }
-
-    /// Adds what the summaries of `conv` used to the usage of its reply.
-    pub(super) fn settle(&self, conv: i64, usage: &mut Usage) {
-        if let Some(owed) = lock(&self.0).owed.remove(&conv) {
-            add(usage, &owed);
-        }
-    }
-
     fn stall(&self, conv: i64, messages: usize) {
         lock(&self.0).stalled.insert(conv, messages);
     }
@@ -131,12 +122,6 @@ impl Fits {
             .get(&conv)
             .is_some_and(|then| (*then..then + RETRY_AFTER).contains(&messages))
     }
-}
-
-fn add(total: &mut Usage, more: &Usage) {
-    total.input_tokens = total.input_tokens.saturating_add(more.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(more.output_tokens);
-    total.cost = total.cost.saturating_add(more.cost);
 }
 
 /// The tokens a request may take, in the units of [`measure`].
@@ -180,7 +165,13 @@ fn measure(messages: &[ChatMessage], tools: &[ToolSpec]) -> Measured {
     let messages = messages
         .iter()
         .map(|message| {
-            estimate_tokens(&serde_json::to_string(message).unwrap_or_default()) + MESSAGE_TOKENS
+            // An image counts as an image, not as the base64 text of its `data:` URL.
+            let (texts, image_tokens) = super::chat::countable(std::slice::from_ref(message));
+            let text = texts
+                .first()
+                .and_then(|message| serde_json::to_string(message).ok())
+                .unwrap_or_default();
+            estimate_tokens(&text) + image_tokens + MESSAGE_TOKENS
         })
         .collect();
     let tools: u64 = tools
@@ -330,6 +321,35 @@ impl Draft {
         }
     }
 
+    /// The references whose loaded text the messages hold.
+    fn held(&self) -> HashSet<String> {
+        let pinned = compact::pinned_context(&self.messages, &self.spans, self.messages.len());
+        kept::held_references(&pinned)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The required references a request with summarised messages does not hold. The main
+    /// conversation has to hold every one; another one, only those it held before it was shortened
+    /// (a program may give a conversation of its own none).
+    fn lacks(&self, call: &ChatCall) -> Vec<String> {
+        if self.covers == 0 {
+            return Vec::new();
+        }
+        let mut required = required_references(call);
+        if required.is_empty() {
+            return required;
+        }
+        let held = self.held();
+        required.retain(|name| !held.contains(name));
+        if !call.main && !required.is_empty() {
+            let before = Draft::whole(&call.snapshot).held();
+            required.retain(|name| before.contains(name));
+        }
+        required
+    }
+
     /// Tells the watch when the text that stands for older messages is labelled as they were.
     fn tell(&self, call: &ChatCall) {
         if let Some(ChatMessage::User { content, .. }) = self.messages.get(1) {
@@ -394,6 +414,33 @@ fn first_cut(messages: &[ChatMessage], measured: &Measured, room: u64) -> usize 
         .map_or(cut, |last| cut.min(last))
 }
 
+/// The references the turn requires, as the agent has them on record. The messages do not say it: a
+/// rule an earlier compaction kept stands there like any other loaded text.
+fn required_references(call: &ChatCall) -> Vec<String> {
+    call.host
+        .safe_points
+        .as_ref()
+        .map(|points| points.required_references())
+        .unwrap_or_default()
+}
+
+/// The conversation as the call's request carries it ([`fit`]). The agent is told which required
+/// references the request lacks before it is sent, so nothing the model answers runs without them.
+///
+/// # Errors
+///
+/// As [`fit`].
+pub(super) async fn fitted(call: &ChatCall) -> Result<Draft, HostError> {
+    let draft = fit(call).await?;
+    let lacking = draft.lacks(call);
+    if !lacking.is_empty()
+        && let Some(points) = &call.host.safe_points
+    {
+        points.references_left_out(&lacking);
+    }
+    Ok(draft)
+}
+
 /// The conversation as the call's request carries it: whole while it fits its model's window,
 /// else with its older messages summarised, else (nothing useful can be done) whole again.
 ///
@@ -401,7 +448,7 @@ fn first_cut(messages: &[ChatMessage], measured: &Measured, room: u64) -> usize 
 ///
 /// A call cancelled or past its deadline while a summary was written, and a budget that is used
 /// up.
-pub(super) async fn fitted(call: &ChatCall) -> Result<Draft, HostError> {
+async fn fit(call: &ChatCall) -> Result<Draft, HostError> {
     let whole = Draft::whole(&call.snapshot);
     let Some(room) = Room::of(call) else {
         return Ok(whole);
@@ -470,15 +517,7 @@ async fn shrink(call: &ChatCall, draft: &Draft, room: &Room) -> Result<Option<Dr
     ]);
     let base = measured.fixed + measured.messages[0] + MESSAGE_TOKENS + estimate_tokens(&notes);
     let pinned = compact::pinned_context(messages, &draft.spans, len);
-    // Read from the stored messages: a summary's block holds the names no more.
-    let required = kept::inlined_references(
-        call.snapshot
-            .view
-            .messages
-            .iter()
-            .filter(|message| message.role == "user")
-            .map(|message| message.text.as_str()),
-    );
+    let required = required_references(call);
     let Some(shares) = kept::shares(
         budget,
         None,
@@ -537,7 +576,7 @@ async fn summarise(
     let mut stream = call.start_summary(request);
     let failed = match collect(&mut stream, None).await {
         Ok(got) => {
-            call.host.fits.owe(call.conv, &got.end.usage);
+            call.cx.compactor.record(got.end.usage);
             if got.end.finish == Finish::Cancelled {
                 return Err(call.cancelled());
             }

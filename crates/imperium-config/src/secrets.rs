@@ -247,6 +247,12 @@ pub trait SecretStore: sealed::Sealed + Send + Sync + fmt::Debug {
         false
     }
 
+    /// The names of every secret the store holds, Imperium's own included, or `None` when it
+    /// cannot list them (an OS keychain). Names only: a value still needs a load.
+    fn stored_names(&self) -> Result<Option<Vec<SecretName>>, SecretError> {
+        Ok(None)
+    }
+
     /// Reads a secret. Returns `None` when no secret has that name.
     fn load(&self, name: &SecretName) -> Result<Option<String>, SecretError> {
         refuse_cloud(name)?;

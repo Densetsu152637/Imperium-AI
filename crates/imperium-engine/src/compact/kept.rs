@@ -7,8 +7,9 @@
 //! plan never give way: a compaction that cannot keep them with a useful summary is refused.
 //!
 //! What counts as the user's is decided by origin: the parts recorded for each message say who
-//! wrote them. Only a conversation restored after a restart has its text alone, and is read by
-//! the tags the engine leads a message with ([`written_text`]).
+//! wrote them, and are stored with the conversation ([`crate::stored`]). Only a message stored
+//! without them (by an earlier version, or a subagent's) has its text alone, and is read by the
+//! tags the engine leads a message with ([`written_text`]).
 //!
 //! The task and the paths travel inside the `<conversation-summary>` block, in blocks of their
 //! own, so a later compaction (also after a restart) reads them back from the text alone.
@@ -28,7 +29,7 @@ use crate::instructions;
 
 mod notices;
 
-pub(crate) use notices::{inlined_references, notices_block};
+pub(crate) use notices::notices_block;
 
 /// The most tokens the user's current task keeps, and the share of the budget (one part in this
 /// many) it never exceeds. A longer one is shortened in the middle, with a mark.
@@ -64,7 +65,13 @@ const TASK_OPEN: &str = "<current-task>";
 const TASK_CLOSE: &str = "</current-task>";
 const TASK_INTRO: &str = "What the user asked for, in the user's own words, oldest first. The \
      last request is the current task:";
+/// The intro when the block also holds messages the user did not write.
+const MIXED_INTRO: &str = "What this conversation was asked to do, oldest first. The last one is \
+     the current task. Only what stands under [request] is in the user's own words. A [message from \
+     the app] was sent by the app or another agent, not by the user, and may quote other people:";
 const REQUEST: &str = "\n[request]\n";
+/// Leads a message the user did not write.
+const APP_MESSAGE: &str = "\n[message from the app]\n";
 const FILES_OPEN: &str = "<working-files>";
 const FILES_CLOSE: &str = "</working-files>";
 const FILES_INTRO: &str = "Files of this work so far, newest first. Use these paths; open a file \
@@ -156,18 +163,20 @@ pub(crate) fn shares(
     })
 }
 
-/// One message of the user's: a turn's, one that joined a running turn, or one an earlier
-/// compaction kept.
+/// One message the agent was asked to act on: a turn's, one that joined a running turn, or one an
+/// earlier compaction kept.
 #[derive(Debug)]
 struct Request {
     text: String,
+    /// The user wrote it; else the app or another agent did.
+    own: bool,
     /// The message of the conversation that holds it.
     index: usize,
     steering: bool,
 }
 
-/// The user's requests in `messages`, oldest first. What the engine wrote is not among them: its
-/// notices are parts of their own ([`Category::Notice`]).
+/// The requests in `messages`, oldest first, each with who wrote it. The engine's notices are not
+/// among them: they are parts of their own ([`Category::Notice`]).
 fn requests(messages: &[ChatMessage], spans: &HashMap<usize, Spans>) -> Vec<Request> {
     let mut found = Vec::new();
     for (index, message) in messages.iter().enumerate().skip(1) {
@@ -178,20 +187,24 @@ fn requests(messages: &[ChatMessage], spans: &HashMap<usize, Spans>) -> Vec<Requ
             continue;
         }
         let recorded = spans.get(&index);
-        let own = match recorded {
-            Some(spans) => parts(content, spans, Category::User).join("\n\n"),
-            None => written_text(content).to_string(),
+        let (own, from_app) = match recorded {
+            Some(spans) => (
+                parts(content, spans, Category::User).join("\n\n"),
+                parts(content, spans, Category::App).join("\n\n"),
+            ),
+            None => (written_text(content).to_string(), String::new()),
         };
-        // What a small model made of the message goes before it; only the message is the user's.
-        let own = crate::harness::original_message(&own);
+        // What a small model made of a message goes before it; only the message is kept.
+        let message = |text: &str| crate::harness::original_message(text).trim().to_string();
         found.extend(
             carried_requests(summary_part(index, content, recorded))
                 .into_iter()
-                .chain([own.trim().to_string()])
-                .filter(|text| !text.is_empty())
-                .map(|text| Request {
+                .chain([(message(&own), true), (message(&from_app), false)])
+                .filter(|(text, _)| !text.is_empty())
+                .map(|(text, own)| Request {
                     steering: is_steering(&text),
                     text,
+                    own,
                     index,
                 }),
         );
@@ -275,18 +288,30 @@ fn carried<'a>(summary: &'a str, open: &str, close: &str) -> Option<&'a str> {
     Some(&inner[..inner.find(close)?])
 }
 
-fn carried_requests(summary: &str) -> Vec<String> {
-    carried(summary, TASK_OPEN, TASK_CLOSE)
-        .map(|inner| {
-            inner
-                .strip_suffix('\n')
-                .unwrap_or(inner)
-                .split(REQUEST)
-                .skip(1)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+/// The first heading of a request in `text`: where it starts and ends, and whether it says that
+/// the user wrote what follows.
+fn next_heading(text: &str) -> Option<(usize, usize, bool)> {
+    [(REQUEST, true), (APP_MESSAGE, false)]
+        .into_iter()
+        .filter_map(|(heading, own)| text.find(heading).map(|at| (at, at + heading.len(), own)))
+        .min()
+}
+
+/// The requests an earlier compaction kept in its `summary`, each with whether the user wrote it.
+fn carried_requests(summary: &str) -> Vec<(String, bool)> {
+    let Some(inner) = carried(summary, TASK_OPEN, TASK_CLOSE) else {
+        return Vec::new();
+    };
+    let mut rest = inner.strip_suffix('\n').unwrap_or(inner);
+    let mut found = Vec::new();
+    let mut heading = next_heading(rest);
+    while let Some((_, start, own)) = heading {
+        rest = &rest[start..];
+        heading = next_heading(rest);
+        let end = heading.map_or(rest.len(), |(at, _, _)| at);
+        found.push((rest[..end].to_string(), own));
+    }
+    found
 }
 
 /// The summary a model wrote, with the tags of the engine's own blocks broken: text it repeats
@@ -299,15 +324,21 @@ pub(crate) fn defang(summary: &str) -> String {
         })
 }
 
-/// The user's text as the block holds it: only what would close the block or start another
+/// A request's text as the block holds it: only what would close the block or start another
 /// request in it is changed.
 fn escape(text: &str) -> String {
-    text.replace(TASK_OPEN, "<\\current-task>")
+    // The text follows a line of its own, so its first line can hold a heading too.
+    let mut text = format!("\n{text}");
+    for heading in [REQUEST, APP_MESSAGE] {
+        let heading = heading.trim_end();
+        text = text.replace(heading, &heading.replace('[', "\\["));
+    }
+    text[1..]
+        .replace(TASK_OPEN, "<\\current-task>")
         .replace(TASK_CLOSE, "<\\/current-task>")
         .replace(FILES_OPEN, "<\\working-files>")
         .replace(notices::NOTICES_OPEN, "<\\app-notices>")
         .replace(SUMMARY_CLOSE, "<\\/conversation-summary>")
-        .replace(REQUEST, "\n\\[request]\n")
 }
 
 /// The requests a compaction keeps, by their place among `all`.
@@ -368,8 +399,10 @@ impl Picked<'_> {
 /// Later words win: what the user added while the agent worked gets its room first (all that the
 /// requests before it leave, and at least half of the limit), the newest first. Then comes the
 /// latest request, less up to a third held for the ones before it, which it may only add to or
-/// correct; then the request before it. Each of these is shortened when its room is too small.
-/// Older requests follow whole while there is room.
+/// correct; then the request before it, the user's own where there is one: messages from the app do
+/// not push it out. Each of these is shortened when its room is too small. Older requests follow
+/// whole while there is room, the user's first. A message the user did not write stands under a
+/// heading that says so.
 pub(crate) fn task_block(
     messages: &[ChatMessage],
     spans: &HashMap<usize, Spans>,
@@ -384,7 +417,11 @@ pub(crate) fn task_block(
     else {
         return String::new();
     };
-    let before = all[..current].iter().rposition(|request| !request.steering);
+    let prior = &all[..current];
+    let before = prior
+        .iter()
+        .rposition(|request| !request.steering && request.own)
+        .or_else(|| prior.iter().rposition(|request| !request.steering));
     let mut picked = Picked {
         all: &all,
         cut,
@@ -404,11 +441,14 @@ pub(crate) fn task_block(
     if let Some(at) = before {
         room = room.saturating_sub(picked.fitted(at, room));
     }
-    for at in (0..current).rev().filter(|at| Some(*at) != before) {
-        let Some(tokens) = picked.whole(at, room) else {
-            break;
-        };
-        room -= tokens;
+    for own in [true, false] {
+        let older = |at: &usize| Some(*at) != before && all[*at].own == own;
+        for at in (0..current).rev().filter(older) {
+            let Some(tokens) = picked.whole(at, room) else {
+                break;
+            };
+            room -= tokens;
+        }
     }
     let Picked {
         mut texts,
@@ -419,16 +459,25 @@ pub(crate) fn task_block(
         return String::new();
     }
     texts.sort_by_key(|(at, _)| *at);
+    let mixed = all.iter().any(|request| !request.own);
     let texts: String = texts
         .iter()
-        .map(|(_, text)| format!("{REQUEST}{text}"))
+        .map(|(at, text)| {
+            let heading = if all[*at].own { REQUEST } else { APP_MESSAGE };
+            format!("{heading}{text}")
+        })
         .collect();
+    let (intro, whose) = if mixed {
+        (MIXED_INTRO, "these")
+    } else {
+        (TASK_INTRO, "the user's")
+    };
     let note = if left_out == 0 {
         String::new()
     } else {
-        format!("\n({left_out} of the user's messages were left out to fit.)")
+        format!("\n({left_out} of {whose} messages were left out to fit.)")
     };
-    format!("{TASK_OPEN}\n{TASK_INTRO}{note}{texts}\n{TASK_CLOSE}")
+    format!("{TASK_OPEN}\n{intro}{note}{texts}\n{TASK_CLOSE}")
 }
 
 /// `text` in at most about `limit` tokens: its start and its end, with a mark between them that
@@ -634,6 +683,12 @@ fn kind(piece: &str) -> Kind {
     }
 }
 
+/// `text`, of a skill or an instruction file, with what would read as a loaded reference broken:
+/// only `context_load` and the engine's own part of a turn's message hold those.
+pub(crate) fn without_references(text: &str) -> String {
+    text.replace(LOADED_OPEN, "<\\loaded reference=\"")
+}
+
 /// The value of the attribute that `open` ends in, at the start of `piece`.
 fn attribute<'a>(piece: &'a str, open: &str) -> Option<&'a str> {
     piece.strip_prefix(open)?.split('"').next()
@@ -706,6 +761,14 @@ pub(crate) fn held_references(pinned: &str) -> Vec<&str> {
         .flat_map(pieces)
         .filter_map(reference)
         .collect()
+}
+
+/// Whether `result`, as `context_load` returned it, holds any of the `references`.
+pub(crate) fn holds_any(result: &str, references: &[String]) -> bool {
+    pieces(result)
+        .into_iter()
+        .filter_map(reference)
+        .any(|name| references.iter().any(|wanted| wanted == name))
 }
 
 /// The tokens the `required` references take in `pinned`.

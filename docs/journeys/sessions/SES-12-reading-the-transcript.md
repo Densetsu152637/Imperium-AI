@@ -19,8 +19,14 @@ Steps
 | 9 | Assumptions and open questions | A turn that ends with them | Entries titled "Assumptions" and "Open questions" |
 | 10 | Subagent notices | A delegation | Entry with the task id, title and model; clicking opens the agent view (SES-10) |
 | 11 | Copy and branch | Hover or focus a message | Actions such as "Branch from here" appear (SES-08); text is selectable for comments (SES-02 step 9) |
+| 12 | Open a file the reply names | Click `src/lib.rs:12` (or Enter on it) | The Files panel opens at line 12 with the line marked; a name outside the session's folders is dotted text whose tooltip says why it does not open |
 | 12 | Thinking that was ended | A local model thinks past its allowance (SET-06) | The reasoning row closes; a notice says how long the model thought, names the effort and its limit, suggests a higher effort first and `runtime.llamacpp.max_thinking_tokens` second, and says the call goes out once more with thinking off; the answer follows in the same turn |
 | 13 | The answer is being checked | A profile that reviews its work (Emperor) after a turn with edits | After the answer, one notice "checking the answer: ..." names the reviewer and the model; the turn stays running until the review ends, and Stop ends it (SES-06) |
+
+A failed or denied tool call shows a "Failed" chip on its row (and on a program card); a folded
+group of calls shows how many failed. The session header shows "N failed tool calls", including
+subagents' calls, with a tooltip saying what is counted; it is absent when nothing failed. Screen
+readers hear "failed" once per row, from the icon.
 
 Success criteria
 
@@ -50,3 +56,5 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (surface-completeness pass).
 - 2026-12-22 65/3b: program card added to the edge branches; not yet walked.
+- 2026-12-23 TOOLFAIL/3: failure chip and session counter; not yet walked.
+- 2026-12-23 LAND-547: step 12, file links. Not walked.

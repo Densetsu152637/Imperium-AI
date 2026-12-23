@@ -84,6 +84,11 @@ pub struct LocalModelListResult {
     /// `models.default`: the model new sessions use, when set.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Why `models.default` is skipped: the installed llama.cpp cannot run the model it names. The
+    /// setting is kept; absent once the model can run or another default is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_notice: Option<String>,
     pub models: Vec<LocalModelRow>,
     /// Files that looked like models but could not be used, with the reason.
     pub skipped: Vec<SkippedModel>,
@@ -127,7 +132,8 @@ pub struct LocalModelRow {
     /// The multimodal projector paired with it, which lets it read images.
     #[serde(default)]
     pub mmproj: Option<String>,
-    /// Why it cannot be used on this machine, when it cannot (such as vLLM models off Linux).
+    /// Why it cannot be used on this machine, when it cannot (such as vLLM models off Linux, or
+    /// a model the installed llama.cpp is too old for), with what to do about it.
     #[serde(default)]
     pub problem: Option<String>,
     /// Why the model reads as one whose refusals were removed (abliterated, uncensored), such as
@@ -146,8 +152,9 @@ pub struct LocalModelRow {
     /// Memory needed with the model's KV pool and settings.
     #[ts(type = "number")]
     pub required_bytes: u64,
-    /// How the model would load on this machine when nothing else is loaded.
-    #[ts(type = "\"gpu\" | \"partial\" | \"cpu\" | \"none\"")]
+    /// How the model would load on this machine when nothing else is loaded; `gpu (experts in
+    /// RAM)` when `cpu_moe_layers` keeps expert tensors out of the GPU.
+    #[ts(type = "\"gpu\" | \"gpu (experts in RAM)\" | \"partial\" | \"cpu\" | \"none\"")]
     pub placement: String,
     /// Layers on the GPU: the loaded server's, else what loading it now would give (the
     /// planner's estimate under its settings, beside the models loaded).
@@ -197,12 +204,14 @@ pub struct LocalModelRow {
     pub pool_reserved_tokens: u32,
     /// False when the model may not be used: the user switched it off ("Use this model" in the
     /// model configuration dialog, `models.disabled`), or local models are off
-    /// (`models.local.enabled`, see [`LocalModelListResult::local_enabled`]). It is not routed
-    /// to, offered to agents, or selectable.
+    /// (`models.local.enabled`, see [`LocalModelListResult::local_enabled`]), or the installed
+    /// llama.cpp is too old for it (`problem` says so). It is not routed to, offered to agents,
+    /// or selectable.
     #[serde(default = "yes")]
     pub enabled: bool,
     /// The model's own switch alone, whatever the global one says: false when the user switched
-    /// this model off. A model runs when `own_enabled` and the global switch are both on.
+    /// this model off. A model runs when `own_enabled` and the global switch are both on and it
+    /// has no `problem`.
     #[serde(default = "yes")]
     pub own_enabled: bool,
     /// The runtime's overhead beside the weights and the KV cache, as the planner works it out

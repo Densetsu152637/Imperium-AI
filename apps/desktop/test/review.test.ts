@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import type { ReviewFile, SessionCheckpoint } from "@imperium/protocol";
 
-import { checkpointLabel, filesIn, lineCounts, lineKind, repoName, reviewBlocked } from "../src/review/review.ts";
+import { checkpointLabel, filesIn, LINE_MARGIN, lineCounts, lineKind, repoName, revealOffset, reviewBlocked } from "../src/review/review.ts";
 
 const turn: SessionCheckpoint = {
   number: 1,
@@ -121,4 +121,36 @@ test("a file's Accept and Reject are drawn at rest, by a rule that outweighs the
   const files = source("review/ReviewFiles.tsx");
   assert.match(files, /<HunkTools shown disabled=\{disabled\} what="this file"/);
   assert.match(files, /<HunkTools disabled=\{disabled\} what="this change"/);
+});
+
+test("Show diff scrolls a file's first changed line into view whole, with room under it, and its name above when both fit", () => {
+  const view = { top: 100, bottom: 256 };
+  const after = (edges: { top: number; bottom: number }, by: number) => ({ top: edges.top - by, bottom: edges.bottom - by });
+  // The row is below the panel's lower edge: the name goes to the top, the line shows under it.
+  let name = { top: 300, bottom: 330 };
+  let line = { top: 356, bottom: 374 };
+  let by = revealOffset(view, name, line);
+  assert.equal(after(name, by).top, view.top + LINE_MARGIN);
+  assert.ok(after(line, by).bottom + LINE_MARGIN <= view.bottom);
+  // The row is above the panel: the same place.
+  name = { top: -200, bottom: -170 };
+  line = { top: -144, bottom: -126 };
+  by = revealOffset(view, name, line);
+  assert.equal(after(name, by).top, view.top + LINE_MARGIN);
+  // A panel too low for both: the line comes first, whole, and never flush with the edge or cut by a part of a pixel.
+  name = { top: 300.4, bottom: 330.4 };
+  line = { top: 520.4, bottom: 538.4 };
+  by = revealOffset(view, name, line);
+  assert.equal(after(line, by).bottom, view.bottom - LINE_MARGIN);
+  assert.ok(after(line, by).top >= view.top);
+});
+
+test("Show diff moves nothing when the name and the changed line already show", () => {
+  const view = { top: 100, bottom: 256 };
+  assert.equal(revealOffset(view, { top: 120, bottom: 150 }, { top: 176, bottom: 194 }), 0);
+  assert.equal(revealOffset(view, { top: 100, bottom: 130 }, { top: 238, bottom: 256 }), 0);
+  // A line cut by a part of a pixel does not show whole: it is scrolled to.
+  assert.ok(revealOffset(view, { top: 120, bottom: 150 }, { top: 238, bottom: 256.4 }) > 0);
+  // The line shows but the name is above the edge: the name comes down.
+  assert.ok(revealOffset(view, { top: 60, bottom: 90 }, { top: 176, bottom: 194 }) < 0);
 });

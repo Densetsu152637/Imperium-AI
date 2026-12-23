@@ -5,13 +5,16 @@ import { GitBranch } from "lucide-react";
 import { useState } from "react";
 import type { PermissionDecision, PermissionRule, Plan, Question } from "@imperium/protocol";
 import { describeRule } from "../components/PermissionsEditor";
-import { ApprovalCard, Badge, Markdown, Notice, ThinkingBlock, ToolCall, type AlwaysChoice, type ApprovalDecision } from "@imperium/ui";
+import { ApprovalCard, Badge, Notice, ThinkingBlock, ToolCall, type AlwaysChoice, type ApprovalDecision } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { describeOutcome, formatCost, formatCount, type Entry } from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { COMMENT_TARGET } from "./CommentLayer";
+import { TranscriptMarkdown } from "./FileLink";
 import { steeredLabel } from "../sessions/queue";
 import { ModelName } from "../components/ModelName";
+import { toolEffectsScope } from "../components/ToolEffectsNote";
+import { agentEffects, type ToolEffects } from "../sessions/toolEffects";
 
 /** A batch of questions from the agent; each starts at its recommended answer. */
 function QuestionsView({
@@ -135,12 +138,14 @@ function PermissionView({
   onRespond,
   onAlwaysAllow,
   agentName,
+  toolEffects,
 }: {
   entry: PermissionEntry;
   capped: boolean;
   onRespond: (requestId: number, decision: PermissionDecision) => void;
   onAlwaysAllow?: (requestId: number, rule: PermissionRule) => void;
   agentName: (agentId: string) => string;
+  toolEffects?: ToolEffects;
 }) {
   const { requestId, agentId } = entry;
   return (
@@ -158,6 +163,7 @@ function PermissionView({
           Allow <strong>{entry.summary}</strong>?
         </>
       }
+      scope={entry.answered ? undefined : toolEffectsScope(agentEffects(agentId, toolEffects))}
       always={alwaysChoices(entry, capped, onRespond, onAlwaysAllow)}
       answered={entry.answered ? cardOutcome(entry) : null}
       decisionText={entry.answered ? describeOutcome(entry) : undefined}
@@ -181,11 +187,14 @@ export function EntryView({
   agentName = (id) => id,
   onBranch,
   capped = false,
+  toolEffects,
 }: {
   entry: Entry;
   rendered: boolean;
   /** The session is capped (review wake): an approval covers one call and cannot be kept for the session. */
   capped?: boolean;
+  /** What the own tools of the session's harness can do, said on the main agent's permission requests; a subagent's say it is not known. */
+  toolEffects?: ToolEffects;
   onRespond: (requestId: number, decision: PermissionDecision) => void;
   onAlwaysAllow?: (requestId: number, rule: PermissionRule) => void;
   onAnswer: (requestId: number, answers: string[]) => void;
@@ -228,7 +237,7 @@ export function EntryView({
       return (
         <div className="message assistant prose" {...{ [COMMENT_TARGET]: "" }}>
           {branch("Branch from here: continue a copy of the conversation up to this reply")}
-          {rendered ? <Markdown>{entry.text}</Markdown> : <pre>{entry.text}</pre>}
+          {rendered ? <TranscriptMarkdown>{entry.text}</TranscriptMarkdown> : <pre>{entry.text}</pre>}
         </div>
       );
     case "thinking":
@@ -253,7 +262,7 @@ export function EntryView({
       );
     case "permission":
       return (
-        <PermissionView entry={entry} capped={capped} onRespond={onRespond} onAlwaysAllow={onAlwaysAllow} agentName={agentName} />
+        <PermissionView entry={entry} capped={capped} onRespond={onRespond} onAlwaysAllow={onAlwaysAllow} agentName={agentName} toolEffects={toolEffects} />
       );
     case "questions":
       return <QuestionsView entry={entry} onAnswer={onAnswer} />;

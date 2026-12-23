@@ -124,6 +124,10 @@ method plugins.set_secret
 method plugins.suggestions
 method plugins.uninstall
 method plugins.update
+method pool.pair_accept
+method pool.pair_begin
+method pool.peers
+method pool.revoke
 method projects.list
 method projects.message
 method pull_requests.auto_merge_challenge
@@ -144,6 +148,8 @@ method schedules.enable
 method schedules.list
 method schedules.run
 method schedules.update
+method scope.pin
+method scope.unpin
 method session.agent_ask
 method session.agent_cancel
 method session.agent_knowledge

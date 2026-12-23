@@ -1,12 +1,13 @@
 use super::*;
 
 /// What a caller is told when a setting only the user's own process may change is not theirs.
-pub(super) const USER_ONLY: &str = "this changes what the daemon launches or trusts (a runtime binary, path, extra arguments, the update policy or the trusted projects), so only a process of your own on the local socket may make the change (not an agent, a mod, a phone or a remote client): the desktop app's settings do this through its own local connection, or run `imperium config set` from your own terminal";
+pub(super) const USER_ONLY: &str = "this changes what the daemon launches or trusts (a runtime binary, path, extra arguments, the update policy or the trusted projects), so only a process of your own on the local socket may make the change (not an agent, a mod, a phone a remote client or what a system service started): the desktop app's settings do this through its own local connection, or run `imperium config set` from your own terminal";
 
 /// Whether the caller behind `peer` is a person's own process on the local socket, never on a
 /// server and never a descendant of the daemon (`daemon_pid`).
 pub(super) async fn local_user(
     state: Arc<DaemonState>,
+    identity: Option<Arc<crate::app_identity::Peer>>,
     peer: Option<(u32, u64)>,
     daemon_pid: u32,
 ) -> bool {
@@ -15,7 +16,9 @@ pub(super) async fn local_user(
     };
     tokio::task::spawn_blocking(move || {
         !state.settings().daemon.server
-            && crate::peer::may_grant_from(pid, daemon_pid, Some(accepted_at))
+            && crate::peer::judged(pid, daemon_pid, Some(accepted_at), || {
+                crate::peer::is_app(&state, identity.as_deref())
+            })
     })
     .await
     .unwrap_or(false)
@@ -94,7 +97,7 @@ impl Connection {
             if let Some(forced) = super::terminal::testing::grant_forced() {
                 return forced;
             }
-            crate::peer::may_grant(&self.state, pid, accepted_at).is_ok()
+            crate::peer::may_grant(&self.state, self.identity.as_deref(), pid, accepted_at).is_ok()
         })
     }
 
@@ -206,8 +209,9 @@ impl Connection {
                     peer => call_later::<ConfigSet, _>(c.params.take(), c.later, |params| {
                         let state = Arc::clone(&self.state);
                         let daemon_pid = self.daemon_pid;
+                        let identity = self.identity.clone();
                         async move {
-                            if !local_user(Arc::clone(&state), peer, daemon_pid).await {
+                            if !local_user(Arc::clone(&state), identity, peer, daemon_pid).await {
                                 return Err(ErrorObject::new(codes::USER_ONLY_SETTING, USER_ONLY));
                             }
                             tokio::task::spawn_blocking(move || crate::config::set(&state, params))
@@ -252,6 +256,7 @@ impl Connection {
                 {
                     self.user_only_setting_gate(&format!("change {}", params.key))?;
                 }
+                crate::local::refuse_unusable_default(&self.state, &params.key, &params.value)?;
                 let key = params.key.clone();
                 let done = crate::config::set(&self.state, params)?;
                 // A cap that went up (or a changed `limits.mode`) is announced with its source.
@@ -284,6 +289,7 @@ impl Connection {
                 c.later,
                 |mut params: ModInstallParams| {
                     let state = Arc::clone(&self.state);
+                    let identity = self.identity.clone();
                     let peer = self.peer;
                     let server = self.on_server();
                     async move {
@@ -314,8 +320,11 @@ impl Connection {
                             let may = match peer {
                                 Some((pid, accepted_at)) => {
                                     let daemon = Arc::clone(&state);
+                                    let identity = identity.clone();
                                     tokio::task::spawn_blocking(move || {
-                                        crate::peer::may_grant(&daemon, pid, accepted_at).is_ok()
+                                        let identity = identity.as_deref();
+                                        crate::peer::may_grant(&daemon, identity, pid, accepted_at)
+                                            .is_ok()
                                     })
                                     .await
                                     .unwrap_or(false)

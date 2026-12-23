@@ -19,7 +19,7 @@ works on the folders directly. Earlier sessions are searchable too, by clients a
 ([session search](#session-search-implemented)), on retrieval primitives memory search shares
 (`imperium_memory::retrieval`: one tokenizer, the embedding interface, vector similarity, rank
 fusion, and snippets). Not yet: embeddings for memory entries, `[[links]]` traversal,
-stale-reference checks, consolidation, import/export, `memory.cloud`, the desktop Memory panel,
+stale-reference checks, consolidation, import/export, applying `memory.cloud` to what a cloud chat model is shown, the desktop Memory panel,
 and the `memory.*` protocol methods.
 
 ## Scopes
@@ -191,6 +191,11 @@ Use pnpm for installs and scripts. **Why:** the user's workspaces rely on pnpm w
   avoid it, compatible with the policy pack's learning lessons).
 - **Links:** `[[name]]` links between entries form a small graph that retrieval can follow.
 - **Index:** each scope has an `INDEX.md`, one line per entry, regenerated automatically.
+
+- **`confidence`** is `confirmed` (you wrote or approved the text) or `inferred` (an agent concluded it). An entry without it is confirmed. A memory an agent saves or edits is marked `inferred`, unless you were shown the whole text and approved it. An edit you approve leaves the mark as it was. A tool approved in advance, or a yes from the program that started the session, does not count as your approval.
+- **`share`** is `local-only` or `default`. An entry without it is `default`. Any other value counts as `local-only`. The case and quotes of the field's name do not matter.
+- **Other fields stay.** Saving, editing or forgetting an entry keeps the fields Imperium does not know, in their order, and an edit changes no other byte of the body.
+- **In `Memory.md`** the two fields are a comment on the line directly under the section's description, or under its heading when it has none: `<!-- share: local-only; confidence: inferred -->`. You may add remarks of your own, separated by `;`, or put each field in a comment line of its own. Agents are not shown those lines, and they do not count towards the 24,000 characters. A `share: local-only` in any other comment of the section, on its heading line too and also after other words, or indented in an entry's front matter, also keeps the entry on your machine; a `default` or `confirmed` there has no effect.
 
 ## Editing and forgetting (implemented)
 
@@ -426,11 +431,8 @@ max_pointer_tokens = 800       # budget for documentation pointers per manifest
 ## Privacy
 
 - Global and environment memory never leave the machine except inside prompts.
-- `memory.cloud` controls what reaches **cloud** models (see the model table's `location` in
-  [04](04-models-and-routing.md#routing)): `allow` (default), `index-only` (names and
-  descriptions, not bodies), or `deny` (memory is offered only to local models).
-- Individual entries can be marked `share: local-only` to keep them away from cloud models
-  regardless of the setting.
+- `memory.cloud` says whether a memory may be sent to a hosted service that works on memories, such as a hosted embedding model: `allow` (default), `index-only` (names and descriptions, not bodies) or `deny`. Every such call asks one function, `may_send_off_machine`, which is true only for `allow` and an entry that is not `share: local-only`.
+- Neither `memory.cloud` nor `share` changes what is put into a cloud chat model's prompt yet.
 - Mark a memory private with `private: true` in its front matter, or with `, private` after the type of a `Memory.md` section (`_The door (project, private)_`). A private memory is never put into a prompt unasked. An agent that asks for it by name or searches for it still gets it, unless it runs a Ratio profile with `ratio.secrets.enabled` on: there it is a secret value, which only `memory.read`, `memory.search` and `memory.recall` give, and which reaches no hosted model, command or network tool. The memory tools of the profile's scripts and subagents refuse it, refuse the whole of a `Memory.md` that has a private section (its other sections can be read by name), and leave it out of a search. Memory files read as files, by a file tool or a command, are not covered: list them in `ratio.secret_paths` to have commands that name them ask. An agent's edit keeps the mark.
 
 ## Interfaces

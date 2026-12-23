@@ -8,6 +8,7 @@ use imperium_models::Endpoint;
 
 mod deadline;
 mod escalate;
+mod named;
 mod resolve;
 mod router;
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod types;
 
 pub(crate) use deadline::*;
 pub use escalate::*;
+pub(crate) use named::*;
 pub use resolve::*;
 pub use router::*;
 pub use types::*;

@@ -143,6 +143,7 @@ fn start(
             structured: ratio::host::Structured::None,
             logprobs: false,
             thinking_cap: false,
+            reasoning_stream: false,
         },
         watch: None,
         keys: Keys::derive(&[7; 32]),

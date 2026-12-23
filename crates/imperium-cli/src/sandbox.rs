@@ -19,8 +19,8 @@ use imperium_config::Paths;
 use imperium_limits::Caps;
 use imperium_sandbox::{
     ApplyOptions, Backend, Bubblewrap, CopyOptions, EnvSpec, ExecOptions, FinishOptions, HostPaths,
-    Outcome, PrepareOptions, Probe, RunRoot, SandboxSpec, build_environment, default_path_dirs,
-    execute, folder_size, host_limits, sweep,
+    Outcome, PrepareOptions, Probe, RunRoot, SandboxSpec, build_environment, canonical_path,
+    default_path_dirs, execute, folder_size, host_limits, sweep,
 };
 use serde::Serialize;
 
@@ -155,24 +155,63 @@ fn caps(memory_mb: Option<u64>, processes: Option<u32>) -> Caps {
     }
 }
 
+/// Whether `sandbox exec` and `status` use the AppContainer on Windows. Off until the backend's
+/// tests have passed there; meanwhile no command runs in it.
+#[cfg(windows)]
+const APPCONTAINER_ON: bool = false;
+
+/// This machine's backend, and the bubblewrap program it runs, if it is that one. On Windows that is
+/// the AppContainer when it is switched on ([`APPCONTAINER_ON`]) and bubblewrap was not asked for.
+struct Found {
+    backend: Box<dyn Backend>,
+    bubblewrap: Option<PathBuf>,
+    /// The bubblewrap came from `PATH`, not from a system path.
+    from_path: bool,
+}
+
+fn discover(root: &RunRoot, choice: BackendChoice, untrusted: &[&Path]) -> anyhow::Result<Found> {
+    #[cfg(windows)]
+    if APPCONTAINER_ON && matches!(choice, BackendChoice::Auto) {
+        // The launcher is this command again: `exec` hands its arguments over first thing.
+        let launcher = (
+            std::env::current_exe().context("finding this program")?,
+            ["sandbox", "exec", "--"].map(OsString::from).to_vec(),
+        );
+        return Ok(Found {
+            backend: Box::new(imperium_sandbox::AppContainer::new(root.clone(), launcher)),
+            bubblewrap: None,
+            from_path: false,
+        });
+    }
+    let (BackendChoice::Auto | BackendChoice::Bwrap) = choice;
+    // A bubblewrap the project could have put there is never run.
+    let backend = Bubblewrap::discover_excluding(root.clone(), untrusted);
+    Ok(Found {
+        bubblewrap: backend.program().map(Path::to_path_buf),
+        from_path: backend.program_is_from_path(),
+        backend: Box::new(backend),
+    })
+}
+
 /// `imperium sandbox exec`. Returns the exit code to leave with.
 pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
+    #[cfg(windows)]
+    if APPCONTAINER_ON && let Some(code) = imperium_sandbox::run_if_launcher(&args.command) {
+        return Ok(code);
+    }
     let paths = Paths::from_env()?;
     let root = run_root()?;
     let _ = sweep(&root);
     let cwd = std::env::current_dir().context("reading the current folder")?;
     let workspace = args.workspace.clone().unwrap_or_else(|| cwd.clone());
-    // A bubblewrap the project could have put there is never run.
-    let backend =
-        Bubblewrap::discover_excluding(root.clone(), &[workspace.as_path(), cwd.as_path()]);
-    let (BackendChoice::Auto | BackendChoice::Bwrap) = args.backend;
-    if let Probe::Unavailable(reason) = backend.probe() {
+    let found = discover(&root, args.backend, &[workspace.as_path(), cwd.as_path()])?;
+    if let Probe::Unavailable(reason) = found.backend.probe() {
         return Ok(could_not_make(format!(
             "no sandbox is available here: {reason}"
         )));
     }
-    if backend.program_is_from_path()
-        && let Some(program) = backend.program()
+    if found.from_path
+        && let Some(program) = &found.bubblewrap
     {
         say(format!(
             "using bubblewrap at {}, not at a system path",
@@ -198,7 +237,7 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
 
     let run_paths = prepared.run.paths().clone();
     // The current folder, mapped to the same place in the copy.
-    let relative = match std::fs::canonicalize(&cwd).ok().and_then(|cwd| {
+    let relative = match canonical_path(&cwd).ok().and_then(|cwd| {
         cwd.strip_prefix(&prepared.workspace)
             .map(Path::to_path_buf)
             .ok()
@@ -269,7 +308,8 @@ pub fn exec(args: ExecArgs) -> anyhow::Result<i32> {
         .enable_all()
         .build()
         .context("starting the runtime")?;
-    let executed = match runtime.block_on(execute(&limits, &backend, &spec, &options)) {
+    let executed = match runtime.block_on(execute(&limits, found.backend.as_ref(), &spec, &options))
+    {
         Ok(executed) => executed,
         Err(error) => return Ok(could_not_make(error)),
     };
@@ -353,10 +393,10 @@ pub fn status(json: bool) -> anyhow::Result<()> {
         .as_ref()
         .and_then(|root| sweep(root).ok())
         .map_or(0, |swept| swept.removed.len());
-    let backend =
-        Bubblewrap::discover(root.clone().unwrap_or_else(|| RunRoot::new(PathBuf::new())));
+    let probed = root.clone().unwrap_or_else(|| RunRoot::new(PathBuf::new()));
+    let found = discover(&probed, BackendChoice::Auto, &[])?;
     let probe = if root.is_some() {
-        backend.probe()
+        found.backend.probe()
     } else {
         Probe::Unavailable(imperium_sandbox::ProbeReason::Other(
             "no cache folder to keep runs in".to_owned(),
@@ -369,8 +409,8 @@ pub fn status(json: bool) -> anyhow::Result<()> {
     let status = Status {
         os: std::env::consts::OS,
         run_root: root.map(|root| root.path().to_path_buf()),
-        backend: backend.name(),
-        program: backend.program().map(Path::to_path_buf),
+        backend: found.backend.name(),
+        program: found.bubblewrap,
         available,
         version,
         reason,
@@ -390,13 +430,16 @@ pub fn status(json: bool) -> anyhow::Result<()> {
     );
     match (&status.reason, status.available) {
         (None, true) => println!(
-            "backend: {} {} ({})",
+            "backend: {}{}{}",
             status.backend,
-            status.version.as_deref().unwrap_or(""),
+            status
+                .version
+                .as_ref()
+                .map_or_else(String::new, |version| format!(" {version}")),
             status
                 .program
                 .as_ref()
-                .map_or_else(String::new, |program| program.display().to_string())
+                .map_or_else(String::new, |program| format!(" ({})", program.display()))
         ),
         (reason, _) => {
             println!(

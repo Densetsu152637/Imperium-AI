@@ -3,10 +3,20 @@
 
 import { useEffect, useState } from "react";
 import type { DaemonClient } from "@imperium/client";
-import type { EnvironmentAgent, EnvironmentAgentCreated, EnvironmentInfo, InitiativeState, Notification } from "@imperium/protocol";
+import type {
+  EnvironmentAgent,
+  EnvironmentAgentCreated,
+  EnvironmentInfo,
+  InitiativeState,
+  LocalModelListResult,
+  ModelListResult,
+  Notification,
+  SessionListResult,
+} from "@imperium/protocol";
 
 import { type PermissionDraft, agentDraftDirty, nameProblem, nameTaken, notStartedNotice, openSuggestions, permissionsChanged, permissionsOfDraft } from "../../sessions/agents";
 import { userCaller, callGated } from "../../daemon/userCall";
+import { type AgentModels, NO_AGENT_MODELS } from "./AgentModel";
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -15,6 +25,8 @@ export type Draft = {
   id: string | null;
   name: string;
   role: string;
+  /** The chosen model; "" for the default. */
+  model: string;
   access: PermissionDraft;
   /** The permissions the form opened with: they are sent only when the user changed them. */
   initial: PermissionDraft;
@@ -90,6 +102,49 @@ export function useAgentSuggestions(client: DaemonClient | null, environment: En
   return suggestions;
 }
 
+/**
+ * The models to choose from and what each agent's session runs on; read again when an agent or
+ * its session changes. A list that cannot be read is reported, and the form still saves.
+ */
+export function useAgentModels(client: DaemonClient | null, agents: EnvironmentAgent[]) {
+  const [choices, setChoices] = useState<AgentModels>(NO_AGENT_MODELS);
+  const [failed, setFailed] = useState<string | null>(null);
+  const watched = agents.map((agent) => `${agent.session_id ?? ""}:${agent.model ?? ""}`).join(",");
+  useEffect(() => {
+    if (!client) return;
+    let live = true;
+    const load = () =>
+      Promise.all([
+        client.call<ModelListResult>("models.list"),
+        client.call<LocalModelListResult>("models.local"),
+        client.call<SessionListResult>("sessions.list"),
+      ]).then(
+        ([table, local, listed]) => {
+          if (!live) return;
+          setFailed(null);
+          setChoices({
+            models: table.models,
+            local: local.models,
+            defaultModel: local.default_model,
+            sessionModels: Object.fromEntries(
+              listed.sessions.flatMap((session) => (session.model ? [[session.session_id, session.model]] : [])),
+            ),
+          });
+        },
+        (failure) => live && setFailed(`Could not load the models: ${message(failure)}`),
+      );
+    void load();
+    const stop = client.onNotification((notification: Notification) => {
+      if (notification.method === "session.updated") void load();
+    });
+    return () => {
+      live = false;
+      stop();
+    };
+  }, [client, watched]);
+  return { choices, failed };
+}
+
 /** Saving and deleting agents; each is its own daemon call that applies at once. */
 export function useAgentActions(client: DaemonClient | null, environment: EnvironmentInfo | null, s: AgentState) {
   const { draft, agents, setBusy, setError, setNotice, setDraft, setDeleting } = s;
@@ -124,6 +179,9 @@ export function useAgentActions(client: DaemonClient | null, environment: Enviro
     }
     setNotice(null);
     const permissions = permissionsChanged(draft.initial, draft.access) ? permissionsOfDraft(draft.access) : undefined;
+    // Sent only when changed: "" goes back to the default model.
+    const saved = agents.find((agent) => agent.id === draft.id)?.model ?? "";
+    const model = draft.model === saved ? undefined : draft.model;
     const outcome: { created: EnvironmentAgentCreated | null; saved: boolean } = { created: null, saved: false };
     const done = await run(async (_c, environment_id) => {
       if (draft.id === null) {
@@ -132,6 +190,7 @@ export function useAgentActions(client: DaemonClient | null, environment: Enviro
           name,
           role: draft.role.trim(),
           permissions,
+          model,
         });
       } else {
         outcome.created = await userCaller.call<EnvironmentAgentCreated>("environments.agent_update", {
@@ -140,6 +199,7 @@ export function useAgentActions(client: DaemonClient | null, environment: Enviro
           name,
           role: draft.role.trim(),
           permissions,
+          model,
         });
         outcome.saved = true;
       }

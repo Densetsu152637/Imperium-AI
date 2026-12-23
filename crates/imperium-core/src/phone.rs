@@ -29,6 +29,7 @@ use imperium_protocol::methods::{DeviceInfo, PairingCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use crate::tls_listener::{self, TlsError, TlsServer};
 use crate::{Connection, DaemonState};
@@ -153,6 +154,16 @@ pub struct Devices {
     path: PathBuf,
     devices: Mutex<Vec<Device>>,
     codes: Mutex<Codes>,
+    /// Told whenever a device was forgotten, so its open connections end ([`Devices::revoked`]).
+    revocations: watch::Sender<()>,
+}
+
+/// What a device's token admits it to.
+#[derive(Debug)]
+struct Admission {
+    device: String,
+    /// The methods its scopes allow.
+    methods: Vec<&'static str>,
 }
 
 /// The address the phone listener may bind: a loopback address, or any address when
@@ -199,6 +210,7 @@ impl Devices {
             path,
             devices: Mutex::new(devices),
             codes: Mutex::new(Codes::default()),
+            revocations: watch::Sender::new(()),
         }
     }
 
@@ -278,8 +290,8 @@ impl Devices {
         Ok((id, token))
     }
 
-    /// The methods a token may call, when it belongs to a paired device.
-    fn allowed(&self, token: &str) -> Option<Vec<&'static str>> {
+    /// Whose token this is and what it may call, when it belongs to a paired device.
+    fn admit(&self, token: &str) -> Option<Admission> {
         let digest = hex(&Sha256::digest(token.as_bytes()));
         let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         let device = devices.iter().find(|device| {
@@ -292,7 +304,10 @@ impl Devices {
         if device.scopes.iter().any(|scope| scope == "approve") {
             methods.extend_from_slice(APPROVE_METHODS);
         }
-        Some(methods)
+        Some(Admission {
+            device: device.id.clone(),
+            methods,
+        })
     }
 
     pub fn list(&self) -> Vec<DeviceInfo> {
@@ -309,7 +324,24 @@ impl Devices {
             .collect()
     }
 
-    /// Forgets a device; it can no longer connect. False when there was none.
+    /// Completes once the device `id` is not paired: at once when it is not now.
+    async fn revoked(&self, id: &str) {
+        // Subscribed before the first look, so a revocation between the two is not missed.
+        let mut revocations = self.revocations.subscribe();
+        while self.is_paired(id) {
+            if revocations.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn is_paired(&self, id: &str) -> bool {
+        let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
+        devices.iter().any(|device| device.id == id)
+    }
+
+    /// Forgets a device: its open connections end and it can no longer connect. False when there
+    /// was none.
     pub fn revoke(&self, id: &str) -> Result<bool, String> {
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         let before = devices.len();
@@ -317,6 +349,8 @@ impl Devices {
         if devices.len() == before {
             return Ok(false);
         }
+        // Before the save: a list that cannot be written does not keep the connections open.
+        self.revocations.send_replace(());
         self.save(&devices).map_err(|error| error.to_string())?;
         Ok(true)
     }
@@ -464,17 +498,24 @@ async fn upgrade(
                 .find_map(|protocol| protocol.trim().strip_prefix(TOKEN_SUBPROTOCOL_PREFIX))
                 .map(str::to_string)
         });
-    let Some(allowed) = from_header
+    let Some(admission) = from_header
         .or(from_protocol)
-        .and_then(|token| daemon.devices().allowed(&token))
+        .and_then(|token| daemon.devices().admit(&token))
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    ws.protocols(["imperium.v0"]).on_upgrade(move |socket| {
-        let announcements = daemon.announcements();
-        let connection = Connection::restricted(daemon, allowed);
-        crate::server::run_connection(socket, connection, announcements)
-    })
+    ws.protocols(["imperium.v0"])
+        .on_upgrade(move |socket| async move {
+            let announcements = daemon.announcements();
+            let connection = Connection::restricted(Arc::clone(&daemon), admission.methods);
+            // The token was checked above, once; a revocation since then ends the connection, even
+            // one that is stuck sending. It goes first, so no request is read after it.
+            tokio::select! {
+                biased;
+                () = daemon.devices().revoked(&admission.device) => {}
+                () = crate::server::run_connection(socket, connection, announcements) => {}
+            }
+        })
 }
 
 #[cfg(test)]
@@ -493,7 +534,7 @@ mod tests {
             devices.pair(&code.code, "again").is_err(),
             "codes work once"
         );
-        let allowed = devices.allowed(&token).unwrap();
+        let allowed = devices.admit(&token).unwrap().methods;
         assert!(allowed.contains(&"approvals.respond"));
         assert!(!allowed.contains(&"session.create"));
         // A phone never manages environments or their agents.
@@ -519,7 +560,7 @@ mod tests {
                 .filter(|method| method.starts_with("schedules."))
                 .eq(&["schedules.list"])
         );
-        assert!(devices.allowed("not-a-token").is_none());
+        assert!(devices.admit("not-a-token").is_none());
         // The token itself is never stored.
         let stored = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
         assert!(!stored.contains(&token));
@@ -527,7 +568,7 @@ mod tests {
         let reloaded = Devices::load(dir.path().join("devices.json"));
         assert_eq!(reloaded.list()[0].name, "Pixel 9");
         assert!(reloaded.revoke(&id).unwrap());
-        assert!(reloaded.allowed(&token).is_none());
+        assert!(reloaded.admit(&token).is_none());
     }
 
     fn host(value: &str) -> HeaderMap {

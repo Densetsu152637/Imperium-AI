@@ -4,6 +4,7 @@ use SettingKind::{Bool, Integer, Number, Path as PathKind, PathList, SecretRef, 
 const STRING: SettingKind = SettingKind::String;
 const WRITE_POLICY: &[&str] = &["auto", "ask", "off"];
 const SESSION_SEARCH_SCOPE: &[&str] = &["environment", "all"];
+const MEMORY_CLOUD: &[&str] = &["allow", "index-only", "deny"];
 const LIST_MODELS: &[&str] = &["root", "all", "off"];
 const HARNESS_MODE: &[&str] = &["auto", "on", "off"];
 
@@ -133,6 +134,7 @@ pub static SETTINGS: &[SettingDef] = &[
     def("memory.session_search", "Session search", Bool, "Index sessions in the background so they can be searched, and let agents search earlier sessions."),
     choice("memory.session_search_scope", "Agents search sessions in", SESSION_SEARCH_SCOPE, "Environment: agents search only their own environment's sessions. All: every environment's."),
     def("memory.embedding_model", "Embedding model", STRING, "Model table id or <endpoint>:<model> of an embedding model for search by meaning; empty searches by keyword only."),
+    choice("memory.cloud", "Memories in hosted services", MEMORY_CLOUD, "Whether Imperium may send a saved memory to a hosted service that works on memories, such as a hosted embedding model: allow (all but entries marked share: local-only), index-only (names and descriptions, never the text), or deny. It does not change what a cloud chat model is shown in its prompt."),
     live(def("policy.personality", "Personality", STRING, "The voice the main agent uses with you: a personality from your personalities folder (which wins) or from a workflow pack. None turns it off; one that is not found falls back to the default. Applies to new sessions; subagents never get one.")),
     live(choice("policy.voice_strength", "Voice strength", &["on", "off"], "on applies the workflow pack's voice-strength rules to the selected personality, so its voice comes through; off leaves the personality's own text alone. Nothing is added when no pack has the rules, or when the personality is none. Applies to new sessions; subagents never get it.")),
     def("workflow.enabled", "Workflow packs", Bool, "Serve workflow packs and project instruction files to agents."),
@@ -249,6 +251,7 @@ pub static SETTINGS: &[SettingDef] = &[
     def("harness.result_spill_min_chars", "Large result minimum (characters)", Integer, "The fewest characters of a tool result kept whole in the conversation before it is saved to a file, whatever the context window."),
     def("harness.clear_stale_results", "Clear stale tool results first", Bool, "When a conversation reaches the compaction threshold, first replace the results of file reads, searches and fetches from older turns with a short stub (the call and its arguments stay), and skip the summary when that frees enough room. Nothing changes below the threshold."),
     def("harness.parallel_reads", "Parallel read-only calls", Integer, "When a model step makes several file reads, listings or searches in a row, run up to this many at the same time (0 or 1 runs them one after another, 8 is the most). Results go back to the model in the order it called them; anything that writes, runs a command or asks for approval keeps its place in the order."),
+    def("harness.peer_board", "Agents on a shared board", Integer, "Let the root agent give one task to several agents at once with run_board: they run on the session's local model, each on its own slot, post to one shared board and read each other's posts, with no manager. The number is the most agents of one run; a run larger than the slots the runtime grants is refused. 0, the default, turns it off."),
     def("harness.clear_after_turns", "Keep tool results of the last (turns)", Integer, "How many of the latest user turns keep their tool results when stale ones are cleared; at least 1."),
     live(choice("harness.code_mode", "Code mode", &["off", "on", "auto"], "Offer the agent run_script, a short sandboxed program that calls its own tools and sends back only what it prints. off: never offered. on: offered to every agent. auto: offered only to an agent whose own model runs on this machine. New sessions use a change at once; a running session keeps what it started with. The worker count and whether the worker is installed are fixed at the first code-mode session until the daemon restarts.")),
     live(def("ratio.enabled", "Ratio profiles", Bool, "Let sessions run a Ratio profile (Emperor, Consul, or one of your own) instead of Imperium's own agent loop. On by default; off, every session runs the native loop and the new-session profile picker is disabled. Only your own settings set it, never an environment's or an agent's (an environment's file can only turn it off). New sessions use a change at once.")),

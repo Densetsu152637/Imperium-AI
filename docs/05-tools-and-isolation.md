@@ -340,10 +340,15 @@ sees trusted pointer, mouse, focus and key events in the order a person makes th
 styles and menus work. An element is named by the `ref_N` a read gave it (`ref`), which is
 scrolled into view (`DOM.scrollIntoViewIfNeeded`) and resolved to the centre of the part of its
 box that is in the viewport (`DOM.getContentQuads`), or a point of the viewport is named with
-`x` and `y` (CSS pixels from its top left corner; a point outside the viewport is refused). There
+`x` and `y` (pixels of `browser_screenshot`'s image, from its top left corner; a point outside the viewport is refused). There
 are no CSS selectors: a call that passes a `selector` fails before anything is asked, with an
 error naming `ref` and `x` and `y`. The tools:
 
+- `browser_screenshot { tab? }` shows the model the tab's viewport as an image. `browser_zoom { region: [left, top, right, bottom], tab? }` shows part of it, enlarged up to 4 times; `region` is in the screenshot's pixels.
+- An image is at most 1568 pixels a side, 1.152 megapixels and 2,000,000 characters of base64. One call hands over at most 8 images.
+- `x` and `y` of the input tools are pixels of the screenshot. They are CSS pixels unless the window is larger than an image may be; then the screenshot is scaled down and the tools scale the point back.
+- Credential fields, card numbers and Imperium keys are black in the image, and so is every embedded frame, since what is inside cannot be checked. The result says so. The boxes are painted in the browser before the image is scaled or returned. If the page keeps changing what has to be hidden, or text its styles draw has to be hidden and has no box, the call fails and no image is returned. A secret drawn as a picture (an `<img>`, a canvas, a video) is not recognised.
+- A model that reads images is shown them after the round's tool results. For another model, a Ratio harness or the MCP bridge, the model that describes attachments writes a description into the result, under the same `[attachments]` settings. If nothing can describe the image, the result and a notice say it was not seen.
 - `browser_navigate { url }`: an http or https URL in the active tab (returns the page like
   `browser_open`), or `back` or `forward` through the tab's history (an error at either end);
   `browser_tab_new { url? }` opens a blank tab or one on a URL. `browser_open` stays as an alias
@@ -560,6 +565,9 @@ they run in the daemon and never go through these calls.
   or apply, its private-network checks accordingly). The proxy does not rely on Private Network
   Access for any refusal above; how Chrome classifies proxied pages is still to be checked in a
   real browser.
+- **Scope stores and signing keys are closed to agents.** `<data>/sessions/*.scopes` and
+  `<data>/keys` are refused to file tools, asked about in commands and hidden from the OS and
+  container tiers ([task scopes](03-agent-engine.md)).
 - **The profile is a secret path.** `<data>/browser` holds the user's sign-ins and cookies. The
   file tools refuse it, for reading as for writing, in every mode and whatever a rule or an answer
   says (`imperium_policy::permissions::refuse_access_under`, checked on the resolved path), and
@@ -950,6 +958,11 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "D:/Notes"]
 trusted_projects = ["D:/Git Repositories/Imperium-AI"]
 ```
 
+**`read_only_tools`.** `[mcp.servers.<name>] read_only_tools = ["lookup"]` in your own
+configuration names the server's tools that only read. A Ratio profile can stop a call to one at
+once and call it from a frame with fewer tools than the session. It skips no question (`allow`
+does). In a project's file it is ignored.
+
 **Imperium as an MCP server (implemented, session level).** `imperium mcp-serve` is an MCP
 server on stdio that lets an external agent such as Claude Code start sessions, follow them,
 read their tool logs and answer their permission requests through the daemon, with everything
@@ -1021,6 +1034,22 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 `browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
+
+**Telling an agent's command from yours.** `imperium` and the daemon judge a caller by one rule, from the processes above it. **A caller is refused only on evidence that an agent is behind it:**
+
+- it, or a process above it that still runs, carries the daemon's spawn mark;
+- a daemon is above it;
+- it is in an agent's unit: the agent job of any daemon whose job can be read (Windows), or a daemon's cgroups (Linux);
+- the Windows Management Instrumentation host is above it, or the Task Scheduler started it or a process above it;
+- for rights the daemon gives, it came through SSH (except the headless run described below).
+
+What cannot be answered (a job that cannot be read, another account's process, a parent that is gone or has no start time, hidden process lists, a failed query) is no evidence: the call goes on and is recorded as `unknown`, never as yours. The installed desktop app, which the daemon recognises by its process, passes even when a service started it, unless it is itself in an agent's unit, carries the mark or has a daemon above it. A daemon that an agent started gives nobody rights that are yours alone. On Windows every command, hook and MCP server the daemon runs for an agent starts in a Job Object the daemon owns; its children join it, cannot leave it, and it ends with the daemon.
+
+On Windows a command of the command line that came through SSH is also refused while a background service runs, and is recorded as `unknown`; with none running it goes on.
+
+**What this guard does not catch.** It stops mistakes and the plain case, not a command that sets out to evade it, so passing is not proof that it was you. A process that has left its parents and dropped the mark is not caught where no agent's unit holds it: on macOS, on Linux without cgroups, and on Windows when the daemon that ran it has a job that cannot be read. On Linux, a command handed to the service manager (`systemd-run`) is not evidence either.
+
+**Who ran what.** Commands of the command line are recorded, not every call to the background service. Each of those commands adds a line to `commands-by-caller.jsonl` in the data folder: the time, the caller (`user`, `agent` or `unknown`), the command in words and whether it went on. No value of an argument is written. A command whose line cannot be written does not run and says why. The approval record of `ncm use` (`user.json`) keeps the same `caller`; a record from before it reads as unknown.
 
 ### Headless runs over SSH
 
@@ -1736,7 +1765,8 @@ checks are and are not):
   `runtime install` (with `--pack` as `runtime.install`'s `pack`), `update` and `use` (a path,
   `--build`, whose switch the daemon makes, or none) write nothing themselves, so a script, an
   alias or a copied `imperium` an agent runs is refused by the daemon all the same.
-  `runtime vllm setup|remove` still run in the command's own process; they refuse when it or a
+  `runtime vllm setup|remove` still run in the command's own process; they refuse when it cannot
+  be told apart while a daemon runs (above), and when it or a
   process it descends from carries the daemon's spawned mark (`IMPERIUM_SPAWNED_BY_DAEMON`),
   which every command the daemon runs for an agent carries. That is a guard, not a boundary: a
   process an agent starts outside its own tree, or a script that does what setup does, is not
@@ -1859,7 +1889,7 @@ the class nor that list.
   gates of the permissions, isolation, phone, API and terminal settings answer first with
   `-32005` (`FORBIDDEN`). On a server the callers cannot be told apart (see
   [server mode](02-architecture.md#server-mode-implemented)).
-- **Other calls that are the user's own (`-32005`):** plugin enable, update and uninstall and marketplace add and remove; model downloads and tests; rewinds and review actions; `environments.add_folder`, `remove_folder` and `delete`; archiving a session the caller did not create or claim. `plugins.install` and a marketplace refresh stay open: a plugin with code waits for the app's approval, a code-free one from a marketplace the user added loads without it. The desktop app makes these through its own connection (`GATED_METHODS` in `userCall.ts`, each listed in `runtime_call.rs`, which a test checks), along with attaching a plain path; a window attached to another daemon sends them on the webview's connection, for that daemon to decide.
+- **Other calls that are the user's own (`-32005`):** plugin enable, update and uninstall and marketplace add and remove; model downloads and tests; rewinds and review actions; `environments.add_folder`, `remove_folder` and `delete`; archiving a session the caller did not create or claim. `plugins.install` and a marketplace refresh stay open: a plugin with code waits for the app's approval, a code-free one from a marketplace the user added loads without it. The desktop app makes these through its own connection (`GATED_METHODS` in `userCall.ts`, each listed in `runtime_call.rs`, which a test checks), along with attaching a plain path; a window attached to another daemon sends them on the webview's connection, for that daemon to decide. The Files panel's reads (`files.roots`, `files.read`, `files.list`, `files.locate`, `files.stat`; never `files.write`) go the same way.
 - **The same settings by other names:** `workspaces.move` (which is `config.set` of
   `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
   models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,
@@ -1990,6 +2020,16 @@ subagent is widened in it, and run a scripted harness subagent end to end: its r
 the parent, an agent file's narrower tools hold, a refused harness starts nothing, a cancelled
 one stops and reports so (also before its first turn), and one started from a harness frame
 narrowed in its budget and attendance has that frame's cap and is unattended.
+
+**Typed tool built-ins.** A profile's `tools.*` built-ins are decided and run as the tools they
+stand for. An extension a profile installs asks the user every time in every permission mode,
+whatever rule or earlier answer exists, is refused where nobody attends, and stays withheld until
+the user approves it in the desktop app. `eval.run_tests` is a `run_command`; an evaluation runs
+it only in its throwaway sandbox.
+
+**Stopping a call.** When a profile cancels a branch, a `run_command` whose line is one command of
+the read-only set stops at once. A line with a second command, a pipe or a redirect, one the set
+does not know, and every command in a session with hooks run to their end.
 
 ### Git rules (implemented)
 
@@ -2534,10 +2574,26 @@ keys masked. It shows at most 20 lines (a longer change loses its middle, with a
 characters of a line, so about 1,000 tokens at most; with `replace_all` the first places, and a
 count of the ones left out. `write_file` over an existing local file of at most 1 MiB says how many
 lines changed.
+When the change left the file with broken syntax that it did not have before, the result of either
+ends with one more line, such as ``syntax check: this change left the `{` on line 2 without its
+closing `}` ``. The check covers Rust, TypeScript, JavaScript, Python, JSON and TOML files and
+looks only for brackets, strings and comments that do not close: it is not a parser, so a missing
+comma, keyword or indentation goes unnoticed, and in a `.tsx` or `.jsx` file (or a `.js` file with
+tags) only braces are counted, and a line is given only when a second reading, which takes every
+quote as text and reads no regular expression, finds a problem too. It gives no line for a file
+that was already broken, a text over 512 KiB, a line over 5,000 bytes, a header marked
+`@generated` or `DO NOT EDIT`, a `node_modules`, `target`, `dist` or `vendor` folder, `*.min.js`,
+`package-lock.json`, or a `write_file` on a remote workspace or over an existing file over 1 MiB.
+It reads only the text
+before and after the change, runs no program, and its words hold nothing from the file.
 Both show this only when a `read_file` of the path would run with nobody asked, both before and
 after the write; the question is the one asked of reads run ahead (rules, mode, safety floor, tool
 lists, skill limits, withheld workflow files, the harness frame, and any `tool.before` or
-`tool.after` hook for reads). Otherwise the result is the first line alone. `tool.before` and
+`tool.after` hook for reads). Otherwise the result is the first line alone. A built-in call at its
+turn, a read run ahead and this question make their checks in one function
+(`Agent::builtin_check`), so a rule added there holds for all three; only the hooks and the
+harness frame are applied to a call at its turn elsewhere (the hooks run, the frame answers at
+dispatch). `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every
@@ -2662,6 +2718,12 @@ can change those files, only the daemon's own checks stand, and `git` run by han
 worktree reads whatever they name.
 `isolation.network` keeps its default (`true`). With `isolation.os_backend = "landlock"` the same
 probe decides the default; the backend then runs commands as described above.
+
+With `isolation.os_backend = "landlock"` the probe is instead `true` run under the Landlock ruleset a
+command gets, `isolation.network` and the user's session sockets included; where it fails the reason
+is `Landlock unavailable: <reason>`. A probe that takes longer than ten seconds has failed. The probe
+runs once, so after changing `isolation.os_backend` restart the daemon for an unset tier to be
+decided again.
 
 Not yet: policy
 forcing tiers per model or agent, GPU flags for containers, Windows AppContainer, and a default
@@ -2830,8 +2892,8 @@ folder and a minimal environment (`PATH` with the environment's own `bin` folder
 `TMPDIR`). They get no workspace, no network, no home folder, no `<config>` or `<data>` beyond the
 environment folder and none of the launcher's environment.
 
-- **Linux.** `bwrap` is found by absolute path only (`/usr/bin/bwrap`, then `/bin/bwrap`, never
-  `PATH`). It runs with `--unshare-all` (network, PID, IPC, UTS, cgroup and, where allowed, user),
+- **Linux.** `bwrap` is the root-owned program the OS tier uses (`/usr/bin/bwrap`, `/bin/bwrap` or
+  `/usr/local/bin/bwrap`, never `PATH`). It runs with `--unshare-all` (network, PID, IPC, UTS, cgroup and, where allowed, user),
   `--die-with-parent`, `--new-session` and `--clearenv`, with the minimal variables set after
   that. The environment folder is bound read-only at its own absolute path, `/usr`, `/lib`,
   `/lib64` and `/lib32` are bound as they exist (or recreated as the links of a merged `/usr`),
@@ -3097,9 +3159,9 @@ sweep.
 
 **Linux (bubblewrap, implemented).** `bwrap --unshare-all --die-with-parent --new-session
 --cap-drop ALL`, with the allow-list binds above; bubblewrap 0.8 and later also get
-`--unshare-user --disable-userns`. bubblewrap is taken from `/usr/bin/bwrap` or
-`/usr/local/bin/bwrap` before `PATH` (`IMPERIUM_SANDBOX_BWRAP` names it outright), and `status`
-says which. A bubblewrap inside the workspace, the current folder or the run root, or one that
+`--unshare-user --disable-userns`. bubblewrap is the root-owned program at
+`/usr/bin/bwrap`, `/bin/bwrap` or `/usr/local/bin/bwrap`, never one on `PATH`
+(`IMPERIUM_SANDBOX_BWRAP` names it outright), and `status` says which. A bubblewrap inside the workspace, the current folder or the run root, or one that
 its group or others can change, is refused and never run, and the probe proves confinement (a
 file in the run folder must not be visible inside) rather than that something started. On x86_64
 and aarch64, every version runs the command under a seccomp program that fails `clone` and
@@ -3150,7 +3212,38 @@ available; CI's `sandbox-noble` job runs the suite both ways. Headless runs (`im
 --headless`) use it on Linux: the daemon makes one run folder per evaluation session and runs
 every command of the session under `Sandbox::Throwaway`, which builds the bubblewrap command for
 the copy and never falls back to an unconfined one; see docs/03-agent-engine.md, "Headless runs
-start no process on the host".
+start no process on the host". Every evaluation session works in the copy unless it asked for
+`--sandbox none`; an ordinary session never does, whatever its harness reads from
+`eval.is_headless`.
+
+The crate also has a macOS backend (Seatbelt) and a Windows one (AppContainer). **Neither is
+switched on**: `imperium sandbox exec`, `status` and headless runs use neither until its tests
+have passed on that system.
+
+**macOS.** Seatbelt (`sandbox-exec`) with a profile that denies by default. A command reads the
+system's program folders (`/usr`, `/bin`, `/sbin`, `/System`, `/Library` without its keychains,
+`/private/etc`, `/opt/homebrew`), its run's `workspace/`, `home/` and `tmp/`, and the read grants.
+It writes only those three run folders, and cannot remove or replace the folders themselves; one
+that is no longer the run's own plain folder refuses the next command. It cannot reach the network,
+the keychain, or the arguments and environment of processes outside its sandbox. The memory and
+process caps are a poll of the process tree; one file is held to the disk cap by `RLIMIT_FSIZE`.
+There is no private `/tmp` (programs should use `TMPDIR`), POSIX semaphores and shared memory are
+refused (Python's `multiprocessing` locks need them), and with a full Xcode selected `/usr/bin/git`
+and `/usr/bin/python3` lead into the Xcode app: use Homebrew's, or grant the app as a read grant.
+The Mach service allowed is `com.apple.system.opendirectoryd.libinfo` (`getpwuid`); with the
+network on, also `com.apple.SystemConfiguration.DNSConfiguration` and
+`com.apple.SystemConfiguration.configd`.
+
+**Windows.** Commands run in the AppContainer `Imperium.Sandbox` at Low integrity, without network
+capabilities. Only the run's own capability opens its folder and its processes. Where Windows
+refuses that, each run gets an AppContainer profile of its own, deleted with the run. A tool chain
+installed for one user, such as Python under `%LOCALAPPDATA%`, is closed to the sandbox: its folder
+is opened once with the `icacls` command the refusal prints, then named as a read grant. The disk
+cap is only the two-second poll, with no per-file limit. The process cap counts the launcher. With
+the network on, the host's own loopback stays closed. The job has no UI restrictions, so the
+clipboard relies on the AppContainer alone. Runs share the container's registry keys and named
+objects. A command can make a folder that denies even its owner; that run folder stays until an
+administrator removes it.
 
 ## Resource caps (implemented in part)
 

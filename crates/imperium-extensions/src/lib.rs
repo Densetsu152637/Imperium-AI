@@ -95,8 +95,47 @@ pub struct Extensions {
     pub agents: Vec<AgentDef>,
     /// Plugins with MCP servers, which start when activated.
     pub plugins: Arc<PluginTools>,
+    /// Every plugin the user has, loaded or not. [`load`] lists the loaded and the turned-off
+    /// ones; the daemon adds those its load-time gate withheld.
+    pub installed: Vec<InstalledPlugin>,
     /// Problems worth telling the user about.
     pub notices: Vec<String>,
+}
+
+/// What a session can be told of an installed plugin, whether or not it was loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPlugin {
+    /// The plugin's name.
+    pub name: String,
+    /// The manifest's description; empty when it has none.
+    pub description: String,
+    /// `user`, or `project` for a plugin of a folder only an environment's configuration added.
+    pub origin: &'static str,
+    /// Not turned off in the settings the session was made with.
+    pub enabled: bool,
+    /// Whether the load-time gate kept it out, whatever `enabled` says.
+    pub withheld: bool,
+    /// Whether it ships Ratio packages (`harnesses/`).
+    pub has_harnesses: bool,
+}
+
+impl InstalledPlugin {
+    /// `plugin` as it stands in a session that has `disabled` turned off.
+    pub fn new(
+        plugin: &plugins::Plugin,
+        origin: &'static str,
+        disabled: &[String],
+        withheld: bool,
+    ) -> Self {
+        InstalledPlugin {
+            name: plugin.name.clone(),
+            description: plugin.description.clone(),
+            origin,
+            enabled: !disabled.contains(&plugin.name),
+            withheld,
+            has_harnesses: !plugins::harness_names(&plugin.root).is_empty(),
+        }
+    }
 }
 
 /// One line of the index for a plugin loaded on use: its name, description and servers.
@@ -269,7 +308,7 @@ pub fn load_with_secrets(
     project_trusted: bool,
     secrets: Option<&plugins::PluginSecrets>,
 ) -> Extensions {
-    let (plugins, mut notices) = load_plugins(sources, secrets);
+    let (plugins, installed, mut notices) = load_plugins(sources, secrets);
     let eager = |name: &str| !sources.lazy || sources.eager.iter().any(|eager| eager == name);
 
     let project = &sources.project_dir;
@@ -325,6 +364,7 @@ pub fn load_with_secrets(
         hooks: Hooks::new(hooks),
         commands: commands::discover(&command_dirs),
         plugins: Arc::new(PluginTools::new(lazy_plugins)),
+        installed,
         notices,
     }
 }
@@ -333,11 +373,12 @@ pub fn load_with_secrets(
 type CommandDir = (PathBuf, String, Option<String>);
 
 /// The plugins found in the plugin folders that are not disabled, with their hooks and
-/// environments set to what their folder allows, and what to tell the user about them.
+/// environments set to what their folder allows; all that were found, the disabled ones included;
+/// and what to tell the user about them.
 fn load_plugins(
     sources: &Sources,
     secrets: Option<&plugins::PluginSecrets>,
-) -> (Vec<plugins::Plugin>, Vec<String>) {
+) -> (Vec<plugins::Plugin>, Vec<InstalledPlugin>, Vec<String>) {
     let mut plugin_dirs = vec![sources.config_dir.join("plugins")];
     plugin_dirs.extend(sources.plugin_dirs.iter().cloned());
     let (mut plugins, notices) = plugins::discover_with(
@@ -350,10 +391,38 @@ fn load_plugins(
             .map(|allowed| (sources.config_dir.join("plugins"), allowed)),
         secrets,
     );
+    let user_roots = user_plugin_roots(sources);
+    let installed = plugins
+        .iter()
+        .map(|plugin| {
+            let origin = if is_under(plugin, &user_roots) {
+                "user"
+            } else {
+                "project"
+            };
+            InstalledPlugin::new(plugin, origin, &sources.disabled_plugins, false)
+        })
+        .collect();
     plugins.retain(|plugin| !sources.disabled_plugins.contains(&plugin.name));
-    restrict_foreign_hooks(&mut plugins, sources);
+    restrict_foreign_hooks(&mut plugins, &user_roots);
     confine_plugin_environments(&mut plugins, sources);
-    (plugins, notices)
+    (plugins, installed, notices)
+}
+
+/// The folders whose plugins are the user's own, resolved.
+fn user_plugin_roots(sources: &Sources) -> Vec<PathBuf> {
+    std::iter::once(sources.config_dir.join("plugins"))
+        .chain(sources.user_plugin_dirs.iter().cloned())
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect()
+}
+
+/// Whether the plugin's folder, resolved, is in one of `roots`.
+fn is_under(plugin: &plugins::Plugin, roots: &[PathBuf]) -> bool {
+    plugin
+        .root
+        .canonicalize()
+        .is_ok_and(|root| roots.iter().any(|dir| root.starts_with(dir)))
 }
 
 /// The user's skill and command folders, then the project's.
@@ -477,19 +546,10 @@ fn project_agent_folders(project: &Path, project_trusted: bool) -> (Vec<AgentFol
 /// Stops the hooks of every plugin outside the user's own folders from rewriting. A repository can
 /// add plugin folders to an environment's configuration, and a plugin there runs commands once
 /// trusted; it still must not rewrite what the user or the model asked.
-fn restrict_foreign_hooks(plugins: &mut [plugins::Plugin], sources: &Sources) {
-    let user_roots: Vec<PathBuf> = std::iter::once(sources.config_dir.join("plugins"))
-        .chain(sources.user_plugin_dirs.iter().cloned())
-        .filter_map(|dir| dir.canonicalize().ok())
-        .collect();
+fn restrict_foreign_hooks(plugins: &mut [plugins::Plugin], user_roots: &[PathBuf]) {
     plugins
         .iter_mut()
-        .filter(|plugin| {
-            !plugin
-                .root
-                .canonicalize()
-                .is_ok_and(|root| user_roots.iter().any(|dir| root.starts_with(dir)))
-        })
+        .filter(|plugin| !is_under(plugin, user_roots))
         .flat_map(|plugin| plugin.hooks.iter_mut())
         .for_each(|hook| hook.may_rewrite = false);
 }
@@ -824,6 +884,44 @@ body
             .find(|hook| hook.origin == "plugin:from-dots")
             .expect("the plugin is found");
         assert!(!dots.may_rewrite);
+    }
+
+    #[test]
+    fn every_plugin_found_is_listed_with_whose_it_is_and_whether_it_is_on() {
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let folder = project.path().join("tools");
+        let plugins = config.path().join("plugins");
+        for (root, name) in [
+            (plugins.join("off"), "off"),
+            (plugins.join("on"), "on"),
+            (folder.join("theirs"), "theirs"),
+        ] {
+            write(
+                &root.join(".claude-plugin/plugin.json"),
+                &format!(r#"{{"name": "{name}", "description": "About {name}"}}"#),
+            );
+        }
+        write(&plugins.join("on/harnesses/flow/main.ratio"), "");
+        let mut sources = sources(config.path(), project.path(), true, &[]);
+        sources.plugin_dirs = vec![folder];
+        sources.disabled_plugins = vec!["off".into()];
+        let listed = |name: &str, origin, enabled, has_harnesses| InstalledPlugin {
+            name: name.into(),
+            description: format!("About {name}"),
+            origin,
+            enabled,
+            withheld: false,
+            has_harnesses,
+        };
+        assert_eq!(
+            load(&sources).installed,
+            [
+                listed("off", "user", false, false),
+                listed("on", "user", true, true),
+                listed("theirs", "project", true, false),
+            ]
+        );
     }
 
     #[test]

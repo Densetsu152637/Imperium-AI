@@ -32,6 +32,16 @@ pub fn credential_keys(server: &str) -> [String; 3] {
     ]
 }
 
+/// Every part a server's sign-in state is kept under: [`credential_keys`]'s three and the client
+/// registration, which outlives a sign-out. A test holds it to every key this module builds.
+const PARTS: [&str; 4] = ["meta", "access", "refresh", "client"];
+
+/// Every key anything of `server`'s sign-in may be stored under, for looking up what must be
+/// kept out of an export. `meta` and `client` hold JSON records, the others a bare token.
+pub fn all_credential_keys(server: &str) -> [String; 4] {
+    PARTS.map(|part| key(server, part))
+}
+
 pub(super) fn store_error(message: String) -> OAuthError {
     OAuthError(format!("the keychain refused the sign-in state: {message}"))
 }
@@ -159,6 +169,65 @@ pub fn is_signed_in(store: &dyn CredentialStore, server: &str, url: &str) -> boo
 /// When a token that lives `expires_in` seconds expires (clamped, never overflowing).
 pub(super) fn expiry(expires_in: u64) -> u64 {
     unix_secs().saturating_add(expires_in.min(MAX_LIFETIME_SECS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PARTS;
+
+    /// The parts of every call to `key(<server>, <part>)` in `source` that [`PARTS`] does not
+    /// list; a part that is not a string literal is returned as written, so it is one of them.
+    fn unlisted(source: &str) -> Vec<String> {
+        source
+            .match_indices("key(")
+            .filter(|(at, _)| {
+                // Not `credential_key(`, and not the function itself.
+                let before = &source[..*at];
+                !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && !before.ends_with("fn ")
+            })
+            .filter_map(|(at, call)| {
+                let arguments = source[at + call.len()..].split(')').next()?;
+                let (_, part) = arguments.trim().trim_end_matches(',').split_once(',')?;
+                let part = part.trim();
+                let listed = PARTS.iter().any(|known| part == format!("\"{known}\""));
+                (!listed).then(|| part.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_part_a_sign_in_is_stored_under_is_listed() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/oauth");
+        let mut calls = 0;
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Without this module, whose fixtures below are not calls.
+            let source = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            calls += source.matches("key(server, \"").count();
+            // `PARTS.map` is where the list itself becomes keys.
+            let source = source.replace("PARTS.map(|part| key(server, part))", "");
+            assert_eq!(
+                unlisted(&source),
+                Vec::<String>::new(),
+                "{}",
+                path.display()
+            );
+        }
+        assert!(calls >= PARTS.len(), "the sources were read");
+    }
+
+    #[test]
+    fn a_new_part_is_noticed() {
+        assert_eq!(unlisted("store.load(&key(server, \"id\"))"), ["\"id\""]);
+        assert_eq!(
+            unlisted("key(\n    &self.server,\n    \"device\",\n)"),
+            ["\"device\""]
+        );
+        assert_eq!(unlisted("key(server, part)"), ["part"]);
+        assert!(unlisted("key(server, \"client\") credential_key(a, b)").is_empty());
+    }
 }
 
 // ---- URLs ----

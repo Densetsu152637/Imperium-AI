@@ -35,6 +35,8 @@ pub enum TermError {
     Png(String),
     #[error("the image is {width} x {height}, more than {MAX_PIXELS} pixels")]
     TooLarge { width: u32, height: u32 },
+    #[error("the strip is not base64")]
+    Base64,
     #[error("the pixel buffer holds {actual} bytes, {expected} were expected")]
     BadBuffer { expected: usize, actual: usize },
     #[error("the strip is {strip} pixels high but the cell is {cell}")]
@@ -179,6 +181,11 @@ pub fn decode_strip(png: &[u8]) -> Result<Rgba, TermError> {
     Rgba::new(width, height, data)
 }
 
+/// [`decode_strip`] for a strip as `pet.strip` sends it: the PNG in base64.
+pub fn decode_strip_base64(text: &str) -> Result<Rgba, TermError> {
+    decode_strip(&unbase64(text).ok_or(TermError::Base64)?)
+}
+
 /// Frame `index` of a strip of equal cells laid out left to right. A strip whose height is not
 /// the cell height is refused.
 pub fn frame(strip: &Rgba, cell: Cell, index: usize) -> Result<Rgba, TermError> {
@@ -314,12 +321,51 @@ pub fn frame_at_offset(
     local_now_ms: u64,
     offset_ms: i64,
 ) -> (usize, bool) {
-    let now = if offset_ms >= 0 {
+    frame_at(
+        durations,
+        looping,
+        since_ms,
+        daemon_now(local_now_ms, offset_ms),
+    )
+}
+
+/// The client's `local_now_ms` on the daemon's clock, with `offset_ms` from [`clock_offset`].
+pub fn daemon_now(local_now_ms: u64, offset_ms: i64) -> u64 {
+    if offset_ms >= 0 {
         local_now_ms.saturating_add(offset_ms.unsigned_abs())
     } else {
         local_now_ms.saturating_sub(offset_ms.unsigned_abs())
+    }
+}
+
+/// How long until [`frame_at`] gives something else, for a client that sleeps between frames.
+/// `None` when it never will: a finished one-shot, or a loop of one frame.
+pub fn until_next_frame(
+    durations: &[u32],
+    looping: bool,
+    since_ms: u64,
+    now_ms: u64,
+) -> Option<u64> {
+    let total: u64 = durations.iter().map(|&d| u64::from(d)).sum();
+    let elapsed = now_ms.saturating_sub(since_ms);
+    let still = if looping {
+        durations.iter().filter(|&&d| d > 0).count() < 2
+    } else {
+        elapsed >= total
     };
-    frame_at(durations, looping, since_ms, now)
+    if still {
+        return None;
+    }
+    let left = elapsed % total;
+    let mut end = 0;
+    durations
+        .iter()
+        .map(|&duration| {
+            end += u64::from(duration);
+            end
+        })
+        .find(|&end| left < end)
+        .map(|end| since_ms.saturating_sub(now_ms) + end - left)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -377,6 +423,31 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// The bytes of standard base64, padded or not; `None` for anything else.
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let digits = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(digits.len() / 4 * 3 + 2);
+    for chunk in digits.chunks(4) {
+        let mut n = 0u32;
+        for (i, &digit) in chunk.iter().enumerate() {
+            let value = match digit {
+                b'A'..=b'Z' => digit - b'A',
+                b'a'..=b'z' => digit - b'a' + 26,
+                b'0'..=b'9' => digit - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            n |= u32::from(value) << (18 - 6 * i);
+        }
+        let [_, bytes @ ..] = n.to_be_bytes();
+        // Two digits hold one byte, three hold two; one digit holds none.
+        let whole = chunk.len().checked_sub(1).filter(|&whole| whole > 0)?;
+        out.extend_from_slice(&bytes[..whole]);
+    }
+    Some(out)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -598,6 +669,43 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn base64_decodes_what_it_encodes_and_refuses_the_rest() {
+        for bytes in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            &[0, 255, 254, 62, 63],
+        ] {
+            assert_eq!(unbase64(&base64(bytes)).as_deref(), Some(bytes));
+        }
+        for text in ["Z", "Zm9vY", "Zm9\n", "Zm-_"] {
+            assert_eq!(unbase64(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_next_frame_starts_when_the_wait_ends() {
+        for looping in [true, false] {
+            let durations = [100, 0, 50, 30];
+            let mut now = 900;
+            // It starts at 1000; the first wait runs over that.
+            for expected in [2, 3] {
+                now += until_next_frame(&durations, looping, 1_000, now).unwrap();
+                assert_eq!(frame_at(&durations, looping, 1_000, now).0, expected);
+                assert_ne!(frame_at(&durations, looping, 1_000, now - 1).0, expected);
+            }
+            assert_eq!(
+                until_next_frame(&durations, looping, 1_000, 1_180),
+                looping.then_some(100)
+            );
+        }
+        assert_eq!(until_next_frame(&[100], true, 0, 5), None);
+        assert_eq!(until_next_frame(&[], false, 0, 5), None);
     }
 
     #[test]

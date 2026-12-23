@@ -28,8 +28,9 @@ impl Agent {
     /// authority of whoever started it, and can be cancelled while it runs.
     ///
     /// The turn's message is built as a native turn's is (RATIO-CTX-GATE): the load manifest,
-    /// recalled memories (`context`) and attached files go before it, and the manifest arms the
-    /// context gate before the harness runs, whether or not its entry appends the turn.
+    /// recalled memories (`context`) and attached files go before it, attached images go beside it
+    /// as image parts, and the manifest arms the context gate before the harness runs, whether or
+    /// not its entry appends the turn.
     pub(super) async fn run_ratio_turn(
         &mut self,
         harness: &crate::ratio::Harness,
@@ -71,10 +72,7 @@ impl Agent {
         if shared.controls.is_stopped() {
             cancel.cancel();
         }
-        if let ControlFlow::Break(outcome) = self
-            .ratio_preflight(harness, &cancel, !rendered.images.is_empty())
-            .await
-        {
+        if let ControlFlow::Break(outcome) = self.ratio_preflight(harness, &cancel).await {
             return outcome;
         }
         // Before anything of the harness runs: the gate is armed here, not by its entry, against
@@ -87,7 +85,10 @@ impl Agent {
             history: &prior_text,
         };
         let parts = self.turn_parts(&text, context, rendered.text, serving);
-        let preamble = self.preamble(parts);
+        let preamble = crate::turn_message::TurnPreamble {
+            images: rendered.images,
+            ..self.preamble(parts)
+        };
         let model = self.model.clone();
         let index = self
             .messages
@@ -101,6 +102,8 @@ impl Agent {
         let watch = Arc::new(RatioLoopWatch::new(
             self.shared.loop_guard,
             turn_cancel.clone(),
+            // The gate was armed as the turn's parts were built.
+            lock(&self.required).clone(),
         ));
         let mut side = self.ratio_side(
             harness,
@@ -132,24 +135,20 @@ impl Agent {
         // A turn the loop guard ended says so, and was not cancelled by anyone.
         let stopped = watch.stopped();
         let cancelled = cancel.is_cancelled();
-        self.settle_ratio(
-            harness,
-            sub,
-            preamble.message(text),
-            run,
-            cancelled,
-            stopped,
-        )
+        let (content, spans) = preamble.message(text);
+        let message = ChatMessage::User {
+            content,
+            images: preamble.images,
+        };
+        self.settle_ratio(harness, sub, (message, spans), run, cancelled, stopped)
     }
 
     /// The checks before a harness turn runs, each ending it as a failed turn: a cancellation
-    /// that came first, a used-up budget. Notes what the harness is not given yet: images, which
-    /// its conversations do not carry (their descriptions and every file's text are given).
+    /// that came first, a used-up budget.
     async fn ratio_preflight(
         &mut self,
         harness: &crate::ratio::Harness,
         cancel: &::ratio::CancelToken,
-        images: bool,
     ) -> ControlFlow<TurnOutcome> {
         if cancel.is_cancelled() {
             self.cancelled = true;
@@ -157,13 +156,6 @@ impl Agent {
                 format!("Cancelled before the harness {} ran.", harness.program.name),
                 Usage::default(),
             ));
-        }
-        if images {
-            self.emit(SessionEvent::Notice {
-                message: "images attached to the message are not given to a Ratio harness yet; \
-                          it read the message's text and the other attached files"
-                    .into(),
-            });
         }
         if let Some(message) = self.budget_stop().await {
             return ControlFlow::Break(self.fail_turn(message, Usage::default()));
@@ -187,23 +179,25 @@ impl Agent {
         let mut spans = HashMap::new();
         let no_text = String::new();
         for (index, message) in self.messages.iter().enumerate() {
-            let (role, content) = match message {
-                ChatMessage::User { content, .. } => ("user", content),
+            let (role, content, images) = match message {
+                ChatMessage::User { content, images } => ("user", content, images.clone()),
                 // An empty answer keeps its place, so that the roles still alternate.
                 ChatMessage::Assistant {
                     content,
                     tool_calls,
-                } if tool_calls.is_empty() => ("assistant", content.as_ref().unwrap_or(&no_text)),
+                } if tool_calls.is_empty() => (
+                    "assistant",
+                    content.as_ref().unwrap_or(&no_text),
+                    Vec::new(),
+                ),
                 _ => continue,
             };
             if let Some(parts) = self.spans.get(&index) {
                 spans.insert(messages.len(), parts.clone());
             }
-            messages.push(crate::ratio::ConvMessage::new(
-                role,
-                content.clone(),
-                labels,
-            ));
+            messages.push(
+                crate::ratio::ConvMessage::new(role, content.clone(), labels).with_images(images),
+            );
         }
         RatioHistory {
             system,
@@ -320,6 +314,13 @@ impl Agent {
             checkpoints: self.shared.checkpoints.clone().filter(|_| sub.is_none()),
             aid_state: self.state.json(),
             queued: Some(Arc::clone(&self.inbox)),
+            session: Arc::new(self.ratio_reads()),
+            classes: self.ratio_classes(),
+            throwaway_commands: matches!(
+                self.workspace.sandbox(),
+                imperium_tools::Sandbox::Throwaway(_)
+            ),
+            hooked: !self.shared.extensions.hooks.is_empty(),
         }
     }
 
@@ -335,6 +336,7 @@ impl Agent {
             &harness.aliases,
             harness.headless,
             run,
+            self.shared.local_session(),
         )
     }
 
@@ -379,7 +381,7 @@ impl Agent {
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
-        message: (String, crate::breakdown::Spans),
+        message: (ChatMessage, crate::breakdown::Spans),
         run: crate::ratio::HarnessRun,
         cancelled: bool,
         stopped: Option<String>,
@@ -397,9 +399,9 @@ impl Agent {
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
-        let (content, spans) = message;
+        let (message, spans) = message;
         self.spans.insert(self.messages.len(), spans);
-        self.messages.push(ChatMessage::user(content));
+        self.messages.push(message);
         let labelled = !turn.labels.is_empty();
         if labelled {
             self.labelled |= turn.labels.bits();
@@ -486,6 +488,7 @@ fn alias_models(
     aliases: &std::collections::BTreeMap<String, Option<String>>,
     headless: bool,
     run: &ResolvedModel,
+    local_session: bool,
 ) -> std::collections::BTreeMap<String, ResolvedModel> {
     if headless {
         return Default::default();
@@ -497,7 +500,10 @@ fn alias_models(
             let row = catalog
                 .iter()
                 .find(|row| row.id == *id || row.model.spec == *id)?;
-            (row.model.spec != run.spec).then(|| (id.clone(), row.model.clone()))
+            // A harness package is not the user choosing a model: a local session's alias of
+            // a hosted row stays at the run's own endpoint.
+            let kept = local_session && row.location == imperium_config::Location::Cloud;
+            (!kept && row.model.spec != run.spec).then(|| (id.clone(), row.model.clone()))
         })
         .collect()
 }
@@ -552,7 +558,7 @@ mod tests {
     #[test]
     fn an_alias_resolves_to_its_own_row_by_id_or_spec() {
         let catalog = [row("big", "a:big"), row("other", "b:other")];
-        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"));
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"), false);
         assert_eq!(resolved["big"].spec, "a:big");
         assert_eq!(
             resolved["b:other"].endpoint.base_url,
@@ -567,8 +573,18 @@ mod tests {
     #[test]
     fn the_runs_own_model_and_a_headless_run_stay_pinned() {
         let catalog = [row("run", "r:run"), row("big", "a:big")];
-        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"));
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"), false);
         assert!(!resolved.contains_key("run"));
-        assert!(alias_models(&catalog, &aliases(), true, &model("r:run")).is_empty());
+        assert!(alias_models(&catalog, &aliases(), true, &model("r:run"), false).is_empty());
+    }
+
+    #[test]
+    fn a_local_sessions_alias_of_a_hosted_row_is_not_used() {
+        let mut near = row("other", "b:other");
+        near.location = Location::Local;
+        let catalog = [row("big", "a:big"), near];
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"), true);
+        assert!(!resolved.contains_key("big"));
+        assert!(resolved.contains_key("b:other"));
     }
 }

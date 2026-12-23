@@ -504,7 +504,13 @@ impl Connection {
             SessionDelete::NAME => {
                 call::<SessionDelete>(c.params.take(), |params: SessionDeleteParams| {
                     if let Some((pid, accepted_at)) = self.delete_gate(&params.session_id)?
-                        && crate::peer::may_grant(&self.state, pid, accepted_at).is_err()
+                        && crate::peer::may_grant(
+                            &self.state,
+                            self.identity.as_deref(),
+                            pid,
+                            accepted_at,
+                        )
+                        .is_err()
                     {
                         return Err(forbidden(NOT_A_USER));
                     }
@@ -793,7 +799,12 @@ impl Connection {
             }
             decision => decision,
         };
-        session.respond(request_id, decision).map_err(stopped)?;
+        let answered = if caller_key.is_some() {
+            session.respond_for_program(request_id, decision)
+        } else {
+            session.respond(request_id, decision)
+        };
+        answered.map_err(stopped)?;
         Ok(Accepted {})
     }
 

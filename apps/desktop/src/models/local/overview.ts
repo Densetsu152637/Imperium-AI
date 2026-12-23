@@ -2,7 +2,18 @@
 // are scanned and which one downloads go to, which models can be removed from disk, and the daemon
 // calls of Remove and Unload, as pure functions over an injected `call` (test/localModelsDialog.test.ts).
 
-import type { LocalModelListResult, LocalModelRow, ModelRemoveResult, ModelTuneStatusResult, RuntimeStatusResult, TunedModel, TuneRun } from "@imperium/protocol";
+import type {
+  ConfigDescribeResult,
+  LocalModelListResult,
+  LocalModelRow,
+  ModelListResult,
+  ModelRemoveResult,
+  ModelTuneStatusResult,
+  ModelUseResult,
+  RuntimeStatusResult,
+  TunedModel,
+  TuneRun,
+} from "@imperium/protocol";
 
 /** Calls a daemon method; the app's `DaemonClient.call` (or `callAsUser`) fits. */
 export type Call = <T>(method: string, params?: unknown) => Promise<T>;
@@ -61,6 +72,12 @@ export const runtimeBuildName = (status: Pick<RuntimeStatusResult, "build">): st
 export const refusalsRemovedTitle = (reason: string): string =>
   `This model's refusals look removed: ${reason}. It does not decide auto-mode permissions unless you allow it.`;
 
+/** What the fit says of a mixture-of-experts model whose expert tensors stay in RAM (`--n-cpu-moe`); empty for any other. */
+export const expertsNote = (row: Pick<LocalModelRow, "cpu_moe_layers" | "cpu_lane">): string => {
+  const layers = row.cpu_moe_layers ?? 0;
+  return layers > 0 && !row.cpu_lane ? ` · experts of ${layers} layer${layers === 1 ? "" : "s"} in RAM` : "";
+};
+
 /** Where an answer to the "make default" offer is remembered, so it is made only once. */
 export const DEFAULT_OFFER_KEY = "imperium.local.defaultOffer";
 
@@ -107,4 +124,71 @@ export const tuningText = (run: TuneRun): string => (run.step ? `Tuning: ${run.s
 /** `runs` (oldest first) with `run` added, or put in the place of its earlier state. */
 export function mergeTuneRun(runs: TuneRun[], run: TuneRun): TuneRun[] {
   return runs.some((one) => one.run_id === run.run_id) ? runs.map((one) => (one.run_id === run.run_id ? run : one)) : [...runs, run];
+}
+
+/**
+ * The model that "Auto-mode classifier without refusals" (`permissions.auto.flagged_model`) names,
+ * as a spec: `known` with null when it names none, `pending` while unread, `unreadable` when the
+ * daemon did not say.
+ */
+export type FlaggedClassifier = { kind: "pending" } | { kind: "unreadable" } | { kind: "known"; spec: string | null };
+
+const FLAGGED_CLASSIFIER_KEY = "permissions.auto.flagged_model";
+
+/** Reads the setting, taking a model table id to its spec, as the daemon's classifier does. */
+export async function flaggedClassifier(call: Call): Promise<FlaggedClassifier> {
+  try {
+    const { entries } = await call<ConfigDescribeResult>("config.describe", {});
+    const entry = entries.find((one) => one.key === FLAGGED_CLASSIFIER_KEY);
+    if (!entry) return { kind: "unreadable" };
+    const named = typeof entry.value === "string" ? entry.value.trim() : "";
+    if (!named) return { kind: "known", spec: null };
+    const { models } = await call<ModelListResult>("models.list");
+    const row = models.find((one) => one.id === named || one.spec === named);
+    return { kind: "known", spec: row?.spec ?? named };
+  } catch {
+    return { kind: "unreadable" };
+  }
+}
+
+/**
+ * Why a row cannot be made the default, or null when it can: a problem the daemon reports, the
+ * model being off (`off`), or removed refusals on a model the settings let classify auto-mode
+ * calls (as the default it is what routing falls back to). A flagged model stays blocked until
+ * the setting has been read.
+ */
+export function defaultBlocked(
+  row: Pick<LocalModelRow, "problem" | "refusals_removed">,
+  spec: string,
+  off: string | null,
+  classifier: FlaggedClassifier,
+): string | null {
+  if (row.problem) return row.problem;
+  if (off !== null) return `Off: ${off}`;
+  if (!row.refusals_removed) return null;
+  if (classifier.kind === "pending") return "Its refusals look removed. Checking the auto-mode classifier setting…";
+  if (classifier.kind === "unreadable") return "Its refusals look removed, and the auto-mode classifier setting could not be read.";
+  if (classifier.spec !== spec) return null;
+  return `Its refusals look removed (${row.refusals_removed}), and as the default it would become the auto-mode classifier: "Auto-mode classifier without refusals" in Settings, Permissions names it. Clear that setting first.`;
+}
+
+/**
+ * Makes a model the default (`models.use`, the user's own setting: `asUser`). A flagged model's
+ * classifier setting is read again first, since it can change while the page is open. Returns why
+ * it was not done, or null.
+ */
+export async function makeDefault(
+  calls: { call: Call; asUser: Call },
+  row: Pick<LocalModelRow, "problem" | "refusals_removed">,
+  spec: string,
+): Promise<string | null> {
+  const classifier: FlaggedClassifier = row.refusals_removed ? await flaggedClassifier(calls.call) : { kind: "pending" };
+  const blocked = defaultBlocked(row, spec, null, classifier);
+  if (blocked !== null) return blocked;
+  try {
+    await calls.asUser<ModelUseResult>("models.use", { model: spec });
+    return null;
+  } catch (failure) {
+    return failure instanceof Error ? failure.message : String(failure);
+  }
 }

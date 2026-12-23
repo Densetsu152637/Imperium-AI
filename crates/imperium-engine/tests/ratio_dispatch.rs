@@ -562,6 +562,7 @@ async fn run(case: &Case, runner: Runner) -> Seen {
                     structured: ratio::host::Structured::None,
                     logprobs: false,
                     thinking_cap: false,
+                    reasoning_stream: false,
                 },
                 watch: Some(Arc::clone(&watch) as Arc<dyn HarnessWatch>),
                 keys: Keys::derive(&[7; 32]),
@@ -1080,7 +1081,8 @@ async fn a_headless_command_is_denied_without_a_throwaway_sandbox() {
         "headless",
         "run_command",
         json!({"command": "echo twin"}),
-        "err",
+        // Refused, not run and failed: a program must not take it for a change.
+        "floor",
     );
     c.mode = PermissionMode::Full;
     c.host_processes = false;

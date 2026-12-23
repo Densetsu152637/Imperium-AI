@@ -136,6 +136,12 @@ export const GATED_METHODS = [
   "session.rewind",
   "session.review_hunk",
   "pull_requests.set_monitor",
+  "files.roots",
+  "files.read",
+  "files.list",
+  "files.locate",
+  "files.stat",
+  "harnesses.check",
 ] as const;
 
 export type GatedMethod = (typeof GATED_METHODS)[number];

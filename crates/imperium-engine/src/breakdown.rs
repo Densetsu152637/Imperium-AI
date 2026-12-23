@@ -24,6 +24,7 @@ use std::time::Duration;
 use imperium_api::{ChatMessage, ToolSpec, Usage};
 use imperium_models::{ChatClient, ModelError, Tokenizer};
 use imperium_protocol::session::TokenCountMethod;
+use serde::{Deserialize, Serialize};
 
 use crate::ResolvedModel;
 use crate::agent::effective_call;
@@ -48,8 +49,10 @@ pub(crate) const PART_SEPARATOR: &str = "\n\n";
 /// The tool whose results are skill instructions.
 pub(crate) const LOAD_SKILL: &str = "load_skill";
 
-/// The kinds of text a request carries, in the order breakdowns list them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The kinds of text a request carries, in the order breakdowns list them. Their names are stored
+/// with a conversation ([`crate::stored`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Category {
     SystemBase,
     /// The index of skills and plugins loaded on use.
@@ -74,6 +77,9 @@ pub(crate) enum Category {
     Assistant,
     ToolResults,
     Overhead,
+    /// The text of a message the app or another agent sent in the user's place: a review wake, a
+    /// schedule, a report. Counted with the user's messages ([`Category::counted_as`]).
+    App,
 }
 
 impl Category {
@@ -113,7 +119,7 @@ impl Category {
             Category::Manifest => "manifest",
             Category::Memories => "memories",
             Category::Attachments => "attachments",
-            Category::User => "user",
+            Category::User | Category::App => "user",
             Category::Notice => "notices",
             Category::Assistant => "assistant",
             Category::ToolResults => "tool_results",
@@ -136,11 +142,19 @@ impl Category {
             Category::Manifest => "Workflow context (manifest and instruction files)",
             Category::Memories => "Recalled memories",
             Category::Attachments => "Attachments",
-            Category::User => "User messages",
+            Category::User | Category::App => "User messages",
             Category::Notice => "Notices from the app",
             Category::Assistant => "Assistant messages",
             Category::ToolResults => "Tool results",
             Category::Overhead => "Chat template and formatting",
+        }
+    }
+
+    /// The category a breakdown counts this one's tokens under.
+    fn counted_as(self) -> Category {
+        match self {
+            Category::App => Category::User,
+            other => other,
         }
     }
 
@@ -401,7 +415,7 @@ impl<'a> Request<'a> {
             segments.extend(
                 parts
                     .into_iter()
-                    .map(|(category, text)| (Some(index), category, text)),
+                    .map(|(category, text)| (Some(index), category.counted_as(), text)),
             );
         }
         for (category, text) in self.tools {

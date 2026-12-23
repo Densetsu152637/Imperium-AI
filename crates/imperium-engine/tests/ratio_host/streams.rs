@@ -33,6 +33,7 @@ fn request(model: &str) -> ModelRequest {
         text: text.to_owned(),
         trusted,
         labels: Labels::NONE,
+        image: None,
     };
     ModelRequest {
         builtin: Arc::from("model.stream"),
@@ -54,6 +55,7 @@ fn request(model: &str) -> ModelRequest {
         secret: false,
         thinking_cap: None,
         require_schema: false,
+        loop_watch: None,
     }
 }
 

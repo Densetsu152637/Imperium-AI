@@ -1,11 +1,14 @@
 //! The throwaway core on every OS: copy, manifest, extraction, apply, sweep, environment, caps.
 
+#[cfg(windows)]
+mod closed;
+
 use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use imperium_sandbox::{
@@ -1158,6 +1161,16 @@ fn the_diff_shows_text_changes_and_names_binary_ones() {
 
 // ---- Run folders, the lock and the sweep -----------------------------------------------------------
 
+/// Where the lock of the run in `folder` is: beside it on Windows, where a command may change what is
+/// in the folder.
+fn lock_of(folder: &Path) -> PathBuf {
+    if cfg!(windows) {
+        folder.with_extension("lock")
+    } else {
+        folder.join("lock")
+    }
+}
+
 #[test]
 fn the_sweep_removes_an_unlocked_folder_and_keeps_a_locked_one() {
     let world = World::new();
@@ -1167,7 +1180,7 @@ fn the_sweep_removes_an_unlocked_folder_and_keeps_a_locked_one() {
     // A crashed run: its folder and an unlocked lock file are all that is left.
     let stale = world.root.path().join("0000000000000000deadbeefdeadbeef");
     put(&stale, "workspace/leftover.txt", "x");
-    fs::write(stale.join("lock"), b"").unwrap();
+    fs::write(lock_of(&stale), b"").unwrap();
     // A folder being made right now has no lock file yet and is given time.
     let fresh = world.root.path().join("00000000000000001111111111111111");
     fs::create_dir_all(fresh.join("workspace")).unwrap();
@@ -1178,12 +1191,16 @@ fn the_sweep_removes_an_unlocked_folder_and_keeps_a_locked_one() {
     assert_eq!(swept.removed, std::slice::from_ref(&stale));
     assert_eq!(swept.locked, 1);
     assert!(!stale.exists());
+    assert!(!lock_of(&stale).exists());
     assert!(fresh.is_dir());
     assert!(live.paths().workspace.join("work.txt").is_file());
     assert!(world.root.path().join("notes.txt").is_file());
 
     // Once the run ends, its folder is gone, and a sweep of a root that does not exist is fine.
+    let lock = lock_of(&live.paths().folder);
+    assert!(lock.is_file());
     live.discard().unwrap();
+    assert!(!lock.exists());
     let swept = sweep(&world.root).unwrap();
     assert!(swept.removed.is_empty());
     assert!(
@@ -1203,6 +1220,175 @@ fn a_kept_run_survives_the_sweep() {
     let swept = sweep(&world.root).unwrap();
     assert!(swept.removed.is_empty());
     assert!(folder.is_dir());
+
+    // Without its marker, beside the folder, it is a stale run like any other.
+    fs::remove_file(folder.with_extension("keep")).unwrap();
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.removed, std::slice::from_ref(&folder));
+    assert!(!folder.exists());
+}
+
+/// On Windows a command may write in the run folder itself, beside `workspace/`.
+#[test]
+fn nothing_in_a_stale_run_folder_keeps_the_sweep_away() {
+    let world = World::new();
+    let stale = world.root.path().join("0000000000000000deadbeefdeadbeef");
+    put(&stale, "workspace/leftover.txt", "x");
+    put(&stale, "keep", "planted");
+    let lock = lock_of(&stale);
+    fs::write(&lock, b"").unwrap();
+    let mut read_only = fs::metadata(&lock).unwrap().permissions();
+    read_only.set_readonly(true);
+    fs::set_permissions(&lock, read_only).unwrap();
+
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.removed, std::slice::from_ref(&stale));
+    assert!(!stale.exists());
+
+    // As its run was killed, the last command put a folder where the lock was, or would be.
+    put(&stale, "lock/planted.txt", "x");
+    if cfg!(windows) {
+        fs::write(lock_of(&stale), b"").unwrap();
+    }
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.removed, std::slice::from_ref(&stale));
+    assert!(!stale.exists());
+
+    // Or there is no lock, and the folder's time is far ahead.
+    put(&stale, "workspace/leftover.txt", "x");
+    set_modified(&stale, SystemTime::now() + Duration::from_secs(86_400));
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.removed, std::slice::from_ref(&stale));
+    assert!(!stale.exists());
+}
+
+fn set_modified(folder: &Path, time: SystemTime) {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS to open a folder.
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    options.open(folder).unwrap().set_modified(time).unwrap();
+}
+
+/// What a command does to a `lock` of its own in the run folder says nothing about the run.
+#[cfg(windows)]
+#[test]
+fn a_lock_in_the_run_folder_is_not_the_runs() {
+    let world = World::new();
+    let run = Run::create(&world.root).unwrap();
+    let folder = run.paths().folder.clone();
+    assert!(!folder.join("lock").exists());
+    put(&folder, "lock/planted.txt", "x");
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!((swept.removed.len(), swept.locked), (0, 1));
+    assert!(folder.is_dir());
+
+    // A crash, while another process holds the planted lock.
+    fs::remove_dir_all(folder.join("lock")).unwrap();
+    let planted = fs::File::create(folder.join("lock")).unwrap();
+    planted.try_lock().unwrap();
+    run.keep().unwrap();
+    fs::remove_file(folder.with_extension("keep")).unwrap();
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.locked, 0);
+    drop(planted);
+    sweep(&world.root).unwrap();
+    assert!(!folder.exists());
+    assert!(!lock_of(&folder).exists());
+}
+
+/// The last command emptied the run folder as its run was killed, and made a link of it or removed it.
+#[cfg(windows)]
+#[test]
+fn a_run_folder_that_is_a_link_or_gone_leaves_nothing() {
+    let world = World::new();
+    let outside = world.dir().join("outside");
+    put(&outside, "theirs.txt", "untouched");
+    let stale = world.root.path().join("0123456789abcdef0123456789abcdef");
+    fs::create_dir_all(world.root.path()).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&stale, &outside])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    fs::write(lock_of(&stale), b"").unwrap();
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.removed, std::slice::from_ref(&stale));
+    assert!(fs::symlink_metadata(&stale).is_err());
+    assert!(!lock_of(&stale).exists());
+    assert_eq!(
+        fs::read_to_string(outside.join("theirs.txt")).unwrap(),
+        "untouched"
+    );
+
+    // Only a run's own lock goes with a missing folder.
+    fs::write(lock_of(&stale), b"").unwrap();
+    let other = world.root.path().join("theirs.lock");
+    fs::write(&other, b"").unwrap();
+    assert!(sweep(&world.root).unwrap().removed.is_empty());
+    assert!(!lock_of(&stale).exists());
+    assert!(other.is_file());
+}
+
+/// Folders (and a file) whose access lists shut the user out are removed all the same, and nothing a
+/// link leads to is changed.
+#[cfg(windows)]
+#[test]
+fn a_folder_closed_to_the_user_is_still_removed() {
+    use imperium_script::windows::{appcontainer::set_protected_alone, current_user_sid, labels};
+    const CLOSED: &str = "D:P(A;OICI;FA;;;SY)";
+    let world = World::new();
+    let outside = world.dir().join("outside");
+    put(&outside, "theirs.txt", "untouched");
+    let access = labels::access_of(&outside).unwrap();
+    let plant = |workspace: &Path| {
+        put(workspace, "shut/inner/f", "x");
+        let link = workspace.join("shut").join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &outside])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        // Listed, but not to be deleted.
+        put(workspace, "stuck/f", "x");
+        let stuck = format!(
+            "D:P(D;;SD;;;WD)(A;OICI;FR;;;{})",
+            current_user_sid().unwrap()
+        );
+        set_protected_alone(&workspace.join("stuck"), &stuck).unwrap();
+        for folder in ["shut/inner", "shut"] {
+            set_protected_alone(&workspace.join(folder), CLOSED).unwrap();
+        }
+        closed::assert_only_system(&workspace.join("shut"));
+    };
+
+    let run = Run::create(&world.root).unwrap();
+    let folder = run.paths().folder.clone();
+    plant(&run.paths().workspace);
+    run.discard().unwrap();
+    assert!(!folder.exists());
+
+    let stale = world.root.path().join("0123456789abcdef0123456789abcdef");
+    fs::create_dir_all(stale.join("workspace")).unwrap();
+    plant(&stale.join("workspace"));
+    fs::write(lock_of(&stale), b"").unwrap();
+    fs::write(stale.join("lock"), b"").unwrap();
+    set_protected_alone(&stale.join("lock"), "D:P(A;;FA;;;SY)").unwrap();
+    let swept = sweep(&world.root).unwrap();
+    assert_eq!(swept.removed, std::slice::from_ref(&stale));
+    assert!(!stale.exists());
+
+    assert_eq!(labels::access_of(&outside).unwrap(), access);
+    assert_eq!(
+        fs::read_to_string(outside.join("theirs.txt")).unwrap(),
+        "untouched"
+    );
 }
 
 #[test]
@@ -1215,7 +1401,14 @@ fn a_run_has_its_own_workspace_home_and_tmp() {
     for run in [&one, &two] {
         let paths = run.paths();
         assert!(paths.workspace.is_dir() && paths.home.is_dir() && paths.tmp.is_dir());
-        assert_eq!(fs::read_dir(&paths.home).unwrap().count(), 0);
+        // On Windows `home/` starts with the folders an AppContainer's `LOCALAPPDATA` and `TEMP`
+        // point at, and nothing else.
+        let in_home: Vec<_> = fs::read_dir(&paths.home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let expected: &[&str] = if cfg!(windows) { &["Packages"] } else { &[] };
+        assert_eq!(in_home, expected);
         assert_eq!(fs::read_dir(&paths.tmp).unwrap().count(), 0);
         assert_eq!(paths.workspace.parent(), Some(paths.folder.as_path()));
     }

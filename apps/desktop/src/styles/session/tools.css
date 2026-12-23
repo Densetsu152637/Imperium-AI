@@ -73,6 +73,17 @@
   color: var(--danger);
 }
 
+/* The failure chip on a row or a group of calls: words, so colour is not the only cue. */
+.tool-failure {
+  flex: none;
+  padding: 0 var(--sp-1);
+  border-radius: var(--radius-xs);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+
 /* Opened: the arguments and result hang off a hairline under the row's chevron. */
 .tool-body,
 .tool-group-calls {

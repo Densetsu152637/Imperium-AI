@@ -395,6 +395,17 @@ its Linux job builds the release daemon, CLI and desktop app.
   plugin list`. The logs (daemon, CLI, agents, tauri-driver) are
   kept as the `presence-e2e-logs` artifact. With `live` the job runs the
   [live scenario](#live-official-marketplace-presence-liveyml) alone.
+  `panes.py` then runs on the same display with a home of its own. Under WebDriver, the Terminal
+  panel must say that terminals are off (WebKit's driver sets `WEBKIT_INSPECTOR_SERVER`, which the
+  relay refuses), a file opens in the Files panel at a line, the folder tree lists, and a file a
+  reply names opens at its line and one outside the session's folders does not. `normal_start.py`
+  then starts the app without a driver, reads its window through the accessibility bus and gives it
+  real clicks and keys: a terminal opened through the real relay answers a typed command, and a mod
+  frame and a Preview page each try `terminal_open` through Tauri's bridge and by a direct request
+  to its IPC address. None may be accepted, and the daemon must run no second terminal. tauri-driver
+  only creates and ends the WebDriver session; the other calls go straight to WebKitWebDriver, and
+  a lost one fails the job and says whether the app runs. A failed run on a `train/` branch keeps
+  its logs too.
 - **macOS and Windows** (`headless`): runs `imperium-ipc`'s presence tests with their output
   shown, so the log records what LocalAuthentication and Windows Hello answer on a runner with
   nobody at it; neither may pass, and Windows must say Hello is unavailable.

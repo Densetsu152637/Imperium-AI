@@ -1,8 +1,11 @@
-import { useId, useState, type FormEvent } from "react";
+import { Field, Notice } from "@imperium/ui";
+import { useState, type FormEvent } from "react";
+
+import { describe } from "./bridge/errors.ts";
 
 /**
  * What the user entered to pair a computer, exactly as typed. The native side parses and checks
- * it (`PairUri` in `imperium-phone-link`): the page decides nothing about what the phone trusts.
+ * it (`src-tauri/src/pairing.rs`): the page decides nothing about what the phone trusts.
  */
 export type PairingEntry =
   | { readonly kind: "link"; readonly uri: string }
@@ -16,7 +19,7 @@ export type PairingEntry =
 
 interface PairingFormProps {
   /** Pairs with the computer. A rejection's message is shown to the user, so it holds no code. */
-  readonly onPair: (entry: PairingEntry) => Promise<void>;
+  readonly onPair: (entry: PairingEntry, device: string) => Promise<void>;
 }
 
 const ONE_TIME_FIELD = {
@@ -24,16 +27,17 @@ const ONE_TIME_FIELD = {
   autoComplete: "off",
   autoCorrect: "off",
   spellCheck: false,
+  required: true,
 } as const;
 
 /** Pairs a computer from the link or the details `imperium phone pair --qr` shows. */
 export function PairingForm({ onPair }: PairingFormProps) {
-  const id = useId();
   const [manual, setManual] = useState(false);
   const [uri, setUri] = useState("");
   const [address, setAddress] = useState("");
   const [key, setKey] = useState("");
   const [code, setCode] = useState("");
+  const [device, setDevice] = useState("Phone");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -46,63 +50,51 @@ export function PairingForm({ onPair }: PairingFormProps) {
       ? { kind: "manual", address: address.trim(), key: key.trim(), code: code.trim() }
       : { kind: "link", uri: uri.trim() };
     try {
-      await onPair(entry);
+      await onPair(entry, device.trim() || "Phone");
       // The code works once: nothing that holds it stays on the page.
       setUri("");
       setCode("");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      setError(describe(reason));
     } finally {
       setBusy(false);
     }
   };
 
-  const field = (
-    name: string,
-    label: string,
-    value: string,
-    change: (value: string) => void,
-    inputMode?: "url",
-  ) => (
-    <p>
-      <label htmlFor={`${id}-${name}`}>{label}</label>
-      <input
-        {...ONE_TIME_FIELD}
-        id={`${id}-${name}`}
-        value={value}
-        onChange={(event) => change(event.target.value)}
-        inputMode={inputMode}
-        aria-describedby={error === null ? undefined : `${id}-error`}
-        required
-      />
-    </p>
-  );
-
   return (
-    <form onSubmit={(event) => void submit(event)} aria-busy={busy}>
+    <form className="stack" onSubmit={(event) => void submit(event)} aria-busy={busy}>
       <p>
         On the computer, run <code>imperium phone pair --qr</code>.
       </p>
       {manual ? (
         <>
-          {field("address", "Address", address, setAddress, "url")}
-          {field("key", "Key", key, setKey)}
-          {field("code", "Code", code, setCode)}
+          <Field label="Address">
+            <input {...ONE_TIME_FIELD} value={address} onChange={(event) => setAddress(event.target.value)} inputMode="url" />
+          </Field>
+          <Field label="Key">
+            <input {...ONE_TIME_FIELD} value={key} onChange={(event) => setKey(event.target.value)} />
+          </Field>
+          <Field label="Code">
+            <input {...ONE_TIME_FIELD} value={code} onChange={(event) => setCode(event.target.value)} />
+          </Field>
         </>
       ) : (
-        field("link", "Pairing link", uri, setUri)
+        <Field label="Pairing link">
+          <input {...ONE_TIME_FIELD} value={uri} onChange={(event) => setUri(event.target.value)} />
+        </Field>
       )}
-      {error !== null && (
-        <p id={`${id}-error`} role="alert">
-          {error}
-        </p>
-      )}
-      <button type="submit" disabled={busy}>
-        {busy ? "Pairing" : "Pair"}
-      </button>
-      <button type="button" disabled={busy} onClick={() => setManual(!manual)}>
-        {manual ? "Paste a link instead" : "Enter the details instead"}
-      </button>
+      <Field label="This phone's name" hint="The computer lists the phone under this name.">
+        <input value={device} onChange={(event) => setDevice(event.target.value)} maxLength={60} autoComplete="off" />
+      </Field>
+      {error !== null && <Notice tone="danger">{error}</Notice>}
+      <div className="actions">
+        <button type="submit" className="primary" disabled={busy}>
+          {busy ? "Pairing" : "Pair"}
+        </button>
+        <button type="button" className="ghost" disabled={busy} onClick={() => setManual(!manual)}>
+          {manual ? "Paste a link instead" : "Enter the details instead"}
+        </button>
+      </div>
     </form>
   );
 }

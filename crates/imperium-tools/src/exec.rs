@@ -247,6 +247,38 @@ mod tests {
         assert!(output.contains("inside"), "{output}");
     }
 
+    /// With no caps too (a test has no cap source), an agent's command and what it starts are in
+    /// this process's agent job.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_command_and_its_children_are_in_the_agent_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let processes = workspace.processes().clone();
+        let id = processes
+            .start(
+                &workspace,
+                r#"powershell -NoProfile -Command "Write-Output \"pid=$PID;\"; Start-Sleep 60""#,
+            )
+            .unwrap();
+        let mut found: Option<u32> = None;
+        for _ in 0..300 {
+            let output = processes.output(&id, Some(0)).unwrap();
+            // The header repeats the command line, so only the text after it counts.
+            found = output
+                .split_once("--- output")
+                .and_then(|(_, text)| text.split_once("pid=")?.1.split_once(';')?.0.parse().ok());
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let pid = found.expect("the command prints its process id");
+        let inside = imperium_limits::windows::in_agent_job(std::process::id(), pid);
+        processes.stop_all_now();
+        assert!(inside.unwrap(), "the command's child is outside the job");
+    }
+
     #[tokio::test]
     async fn commands_past_the_timeout_are_stopped() {
         let dir = tempfile::tempdir().unwrap();

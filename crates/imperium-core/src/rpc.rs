@@ -1904,6 +1904,7 @@ mod tests {
 
     /// The user-only access calls: each hands out or changes a way into this machine.
     fn user_only_calls() -> Vec<(&'static str, Value)> {
+        use imperium_protocol::methods::{PoolPairAccept, PoolPairBegin, PoolPeers, PoolRevoke};
         vec![
             (ModelTune::NAME, json!({"model": "nope"})),
             (ModelTuneCancel::NAME, json!({"run_id": "tune-1"})),
@@ -1937,6 +1938,11 @@ mod tests {
             (WorktreesSync::NAME, json!({"path": "/nowhere/worktree"})),
             (WorktreesLocation::NAME, json!({})),
             (WorktreesLocation::NAME, json!({"move_legacy": true})),
+            // Who may send work to this machine, and where this one sends its own.
+            (PoolPairBegin::NAME, json!({"listen": "127.0.0.1:0"})),
+            (PoolPairAccept::NAME, json!({"code": "imperium-pool-1:x"})),
+            (PoolPeers::NAME, json!({})),
+            (PoolRevoke::NAME, json!({"id": "d1"})),
         ]
     }
 
@@ -2012,6 +2018,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
         assert!(connection.state.devices().list().is_empty(), "{who}");
         assert!(!crate::openai::status(&connection.state).enabled, "{who}");
+        assert!(!connection.state.data_dir().join("pool").exists(), "{who}");
     }
 
     /// Binding, changing or unbinding escalation (`escalation.*`, set or unset with a null value)
@@ -2985,7 +2992,8 @@ mod tests {
             (home, paths, handled)
         };
         // The daemon is some other process: the peer is a person's own, and the change is made.
-        let (_home, paths, handled) = call(u32::MAX - 1);
+        let other = crate::peer::testing::some_other_daemon();
+        let (_home, paths, handled) = call(other.pid);
         let response = handled.deferred.expect("a deferred reply").await;
         match response.outcome {
             Outcome::Result(result) => assert_eq!(result["entry"]["value"], "cpu"),
@@ -3007,6 +3015,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_local_peer_that_is_not_the_daemons_child_may_choose_a_server() {
+        let other = crate::peer::testing::some_other_daemon();
         let mut person = bystander();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let now = std::time::SystemTime::now()
@@ -3020,7 +3029,7 @@ mod tests {
         std::fs::write(&fake, "not a program").unwrap();
         let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
             .with_peer(Some((person.id(), now)))
-            .with_daemon_pid(u32::MAX - 1);
+            .with_daemon_pid(other.pid);
         connection.handle_text(&request(
             1,
             Handshake::NAME,
@@ -3042,6 +3051,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_local_peer_that_is_not_the_daemons_child_may_roll_back_to_an_installed_build() {
+        let other = crate::peer::testing::some_other_daemon();
         let mut person = bystander();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let now = std::time::SystemTime::now()
@@ -3063,7 +3073,7 @@ mod tests {
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None))
             .with_peer(Some((person.id(), now)))
-            .with_daemon_pid(u32::MAX - 1);
+            .with_daemon_pid(other.pid);
         connection.handle_text(&request(
             1,
             Handshake::NAME,

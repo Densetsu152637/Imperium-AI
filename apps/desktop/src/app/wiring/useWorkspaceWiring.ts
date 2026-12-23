@@ -17,11 +17,16 @@ import { appCommandContext, cycleSession, type CommandCtx } from "./appCommandCo
 /** What the wiring takes: the command context without the handler it makes itself. */
 export type WiringInputs = Omit<CommandCtx, "openPanel" | "goToApprovals">;
 
-/** `openAt` (files/openAt.ts) shows the Files panel, which then takes the request; one made with no session open is dropped, not kept for the next one. */
+/**
+ * `openAt` and `openDiff` (files/openAt.ts) show the Files or the Review panel, which then takes the
+ * request; one made with no session open is dropped, not kept for the next one. The panel's stack
+ * makes room for it (layout/led.ts), and in a window too narrow for the panel's column the panel
+ * opens as a sheet (a sheet for a column that is shown is dropped by App).
+ */
 function useFileRequests(isDetached: boolean, hasSession: boolean, showPanel: (id: string) => void): void {
-  const openFilesPanel = useRef(showPanel);
-  openFilesPanel.current = showPanel;
-  useEffect(() => (isDetached ? undefined : onOpenRequest(() => openFilesPanel.current("files"))), [isDetached]);
+  const openRequested = useRef(showPanel);
+  openRequested.current = showPanel;
+  useEffect(() => (isDetached ? undefined : onOpenRequest((panel) => openRequested.current(panel))), [isDetached]);
   useEffect(() => {
     if (!isDetached) setOpenAtSession(hasSession);
   }, [isDetached, hasSession]);
@@ -85,7 +90,11 @@ export function useWorkspaceWiring(inputs: WiringInputs): void {
   // Mods' own palette commands, while the mod is on and running.
   useRegisterCommands("mods", () => modCommandEntries(data.mods?.mods ?? [], (mod) => modEnabled(settings, mod)));
   const showPanel = openPanel(layout, panels);
-  useFileRequests(isDetached, Boolean(state.store.selected), showPanel);
+  useFileRequests(isDetached, Boolean(state.store.selected), (id) => {
+    showPanel(id);
+    state.fold.setLed(id);
+    if (!layout.detached[id]) state.fold.setSheet({ kind: "panel", id });
+  });
   // The command palette's commands, run with the handlers the panels use.
   useRegisterCommands("app", () => appCommands(appCommandContext({ ...inputs, openPanel: showPanel, goToApprovals: approvalsRunner(inputs) })));
   useWorkspaceShortcuts(isDetached, settings.shortcuts, shortcutRunner(inputs));

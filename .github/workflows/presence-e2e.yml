@@ -47,7 +47,7 @@ jobs:
         run: >-
           bash scripts/ci/install-linux-deps.sh
           xvfb at-spi2-core python3-gi gir1.2-atspi-2.0 webkit2gtk-driver polkitd pkexec
-          x11-utils imagemagick
+          x11-utils imagemagick xdotool
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: presence-e2e
@@ -66,7 +66,7 @@ jobs:
         timeout-minutes: 20
         run: bash scripts/ci/presence-e2e/run.sh
       - name: Keep the logs
-        if: always() && !(github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/'))
+        if: always() && (failure() || !(github.event_name == 'push' && startsWith(github.event.ref, 'refs/heads/train/')))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: presence-e2e-logs

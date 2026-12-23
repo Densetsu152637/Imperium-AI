@@ -81,13 +81,15 @@ async fn serve(script: Arc<Script>) -> (String, Arc<Mutex<Vec<Value>>>) {
 }
 
 /// `std:default`'s loop: the model is called on the main conversation with the agent's tools
-/// offered and its calls dispatched, until it answers with no call.
-fn model_loop() -> Program {
-    let source = r#"meta { name: "loop_probe", version: "0.1.0", description: "loop guard test loop" }
+/// offered and its calls dispatched, until it answers with no call. `limits` are further fields of
+/// its `with` block.
+fn model_loop(limits: &str) -> Program {
+    let source =
+        r#"meta { name: "loop_probe", version: "0.1.0", description: "loop guard test loop" }
 
 @turn
 pub harness turn(turn: Turn) -> Reply
-  with { context: main }
+  with { context: mainLIMITS }
 {
   let conv = context.main()
   context.append_turn(conv, turn)
@@ -99,7 +101,8 @@ pub harness turn(turn: Turn) -> Reply
     let results = tools.dispatch_all(conv, reply.tool_calls)
   }
 }
-"#;
+"#
+        .replace("LIMITS", limits);
     let mut reg = MemoryRegistry::new();
     let pkg = PackageId::new(
         Source::User,
@@ -200,6 +203,8 @@ struct Setup {
     message: String,
     /// What [`SPACED`] holds.
     contents: String,
+    /// Limits of the harness's own frame ([`model_loop`]).
+    limits: &'static str,
 }
 
 impl Default for Setup {
@@ -212,6 +217,7 @@ impl Default for Setup {
             local: false,
             message: "go".into(),
             contents: "spaced out\n".into(),
+            limits: "",
         }
     }
 }
@@ -257,6 +263,7 @@ async fn run_turn(script: Arc<Script>, setup: Setup) -> Seen {
         local,
         message,
         contents,
+        limits,
     } = setup;
     let dir = tempfile::tempdir().unwrap();
     let journal = tempfile::tempdir().unwrap();
@@ -275,7 +282,7 @@ async fn run_turn(script: Arc<Script>, setup: Setup) -> Seen {
     let options = SessionOptions {
         ratio_harness: ratio.then(|| {
             Arc::new(Harness {
-                program: model_loop(),
+                program: model_loop(limits),
                 source: "user".into(),
                 aliases: Default::default(),
                 settings: Default::default(),
@@ -290,6 +297,7 @@ async fn run_turn(script: Arc<Script>, setup: Setup) -> Seen {
                     structured: ::ratio::host::Structured::None,
                     logprobs: false,
                     thinking_cap: false,
+                    reasoning_stream: false,
                 },
                 watch: None,
                 keys: Keys::derive(&[7; 32]),
@@ -787,6 +795,10 @@ async fn text_that_is_not_the_models_own_answer_never_becomes_a_call() {
             ("a fenced block", format!("An example:\n```\n{block}\n```")),
             ("an open fence", format!("An example:\n```xml\n{block}")),
             ("an echo", format!("The file said:\n{block}\nand no more.")),
+            (
+                "a name no tool has",
+                as_text("write_fil", &json!({"path": "a.txt", "content": "x"})),
+            ),
         ] {
             only_its_own_calls(what, on_local(ratio), say_once(text), 0).await;
         }
@@ -810,6 +822,24 @@ async fn a_call_written_as_text_is_checked_like_any_other() {
         let seen = run_turn(say_once(read.clone()), denied).await;
         assert_eq!(seen.failed, None, "ratio {ratio}");
         let (_, result) = seen.first_call();
+        assert!(result.contains("rule"), "ratio {ratio}: {result}");
+        assert!(seen.started.is_empty(), "ratio {ratio}");
+
+        // The rule reads the arguments as they were repaired, which is what would run.
+        let raw = Value::String(format!(r#"{{"path": "{SPACED}",}}"#));
+        let denied = Setup {
+            deny: vec![PermissionRule {
+                tool: "read_file".into(),
+                pattern: "**/*Git Notes.txt".into(),
+                action: RuleAction::Deny,
+            }],
+            ..on_local(ratio)
+        };
+        let seen = run_turn(say_once(as_text("read_file", &raw)), denied).await;
+        assert_eq!(seen.failed, None, "ratio {ratio}");
+        let (arguments, result) = seen.first_call();
+        let arguments: Value = serde_json::from_str(&arguments).unwrap();
+        assert_eq!(arguments["path"], SPACED, "ratio {ratio}");
         assert!(result.contains("rule"), "ratio {ratio}: {result}");
         assert!(seen.started.is_empty(), "ratio {ratio}");
 
@@ -879,4 +909,55 @@ async fn an_unknown_tool_is_answered_with_close_names_and_watched_under_both_loo
         assert_eq!(seen.nudged_at(), Some(3), "ratio {ratio}");
         assert!(seen.bodies.len() <= 7, "ratio {ratio}");
     }
+}
+
+/// A frame with limits of its own cannot check a tool that does not exist, but the model is told of
+/// its mistake as it is without them, and the calls are counted as a loop, not as refusals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_tool_in_a_limited_frame_gets_the_native_loops_answer() {
+    let once: Arc<Script> = Arc::new(|n| (n == 0).then(|| ("read_fil", json!({"path": SPACED}))));
+    let native = run_in(
+        Arc::clone(&once),
+        LoopGuardConfig::default(),
+        false,
+        Vec::new(),
+    )
+    .await;
+    let (_, expected) = native.first_call();
+    for limits in [
+        ", permissions: { mode: plan }",
+        r#", permissions: { ask: ["write_file"] }"#,
+        r#", permissions: { deny: ["read_fil"] }"#,
+    ] {
+        let limited = || Setup {
+            limits,
+            ..Setup::default()
+        };
+        let seen = run_turn(Arc::clone(&once), limited()).await;
+        assert_eq!(seen.failed, None, "{limits}");
+        assert_eq!(seen.first_call().1, expected, "{limits}");
+        assert!(!seen.asked, "{limits}");
+        assert!(seen.started.is_empty(), "{limits}");
+
+        let script: Arc<Script> = Arc::new(|n| {
+            let names = ["read_fil", "reed_file", "open_file", "file_read"];
+            (n < 1000).then(|| (names[n % names.len()], json!({"path": SPACED})))
+        });
+        let seen = run_turn(script, limited()).await;
+        let failed = seen.failed.clone().unwrap_or_default();
+        assert!(failed.starts_with(STOPPED), "{limits}: {failed:?}");
+        assert_eq!(seen.nudged_at(), Some(3), "{limits}");
+    }
+
+    // A tool the session has is still refused by the frame.
+    let write: Arc<Script> =
+        Arc::new(|n| (n == 0).then(|| ("write_file", json!({"path": "a.txt", "content": "x"}))));
+    let plan = Setup {
+        limits: ", permissions: { mode: plan }",
+        ..Setup::default()
+    };
+    let seen = run_turn(write, plan).await;
+    let (_, result) = seen.first_call();
+    assert!(result.contains("permission mode"), "{result}");
+    assert_eq!(seen.files.len(), 1, "{:?}", seen.files);
 }

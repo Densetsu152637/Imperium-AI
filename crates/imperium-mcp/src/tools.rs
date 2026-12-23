@@ -103,6 +103,12 @@ impl ToolProvider for McpTools {
             .map(|tool| tool.server.clone())
     }
 
+    fn marked_read_only(&self, name: &str) -> bool {
+        self.servers()
+            .and_then(|servers| servers.find(name))
+            .is_some_and(|tool| tool.read_only)
+    }
+
     /// Asks first unless the server's `allow` list covers the tool. MCP tools may act on
     /// anything, so they wait for required context.
     fn check(&self, name: &str, arguments: &str) -> Result<ToolCheck, String> {

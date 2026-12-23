@@ -10,7 +10,8 @@
 //! floor, hooks, approvals and events).
 //!
 //! **Cancellation.** The host owns the class table ([`ClassTable`]): reads are `abort`, web reads
-//! and MCP tools the user's configuration marks read-only are remote `abort`, every other tool is
+//! and MCP tools the user's configuration marks read-only are remote `abort`, a `run_command` whose
+//! line is one read-only command is `abort` ([`ClassTable::class_of_call`]), every other tool is
 //! `drain`, bounded (browser tools and MCP tools by their own clamps, everything else at Ratio's
 //! [`MAX_DRAIN`](::ratio::host::MAX_DRAIN)). A call cancelled while it waits for an approval or a
 //! hook is withdrawn: [`CallGate`] makes withdrawing and starting one decision under one lock,
@@ -28,6 +29,11 @@
 //! agent decides it under the tool's or pseudo-tool's name, as it decides a provider's tool, and
 //! calls back what the host gave it only once it may run. No model can name one: a pseudo-tool is
 //! refused in a model's calls and in `tools.call_tool`.
+//!
+//! **Renamed tools.** An evaluation variant can give a tool another tool's name, and only the
+//! agent knows the variant's names. The checks above read the name a call carries, so in a frame
+//! that holds a call to less than the session does (`holds_less`) the agent refuses a call
+//! whose name stands for another of the engine's tools.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -36,6 +42,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+mod tool_decls;
 
 use ::ratio::frame::{Mode, Paths, Scope};
 use ::ratio::host::{
@@ -149,6 +157,30 @@ impl ClassTable {
         ToolClass::UNLISTED
     }
 
+    /// The class of one call: a `run_command` in the foreground whose line is a single command of
+    /// the read-only set, run from `cwd`, is an `abort`; a compound or redirected line, one that
+    /// is not recognised and one with no `cwd` known are `drain`, as the tool is.
+    #[must_use]
+    pub fn class_of_call(
+        &self,
+        tool: &str,
+        arguments: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> ToolClass {
+        let reads = tool == "run_command"
+            && !self.configured.contains_key(tool)
+            && matches!(
+                (imperium_tools::Invocation::parse(tool, arguments), cwd),
+                (Ok(imperium_tools::Invocation::RunCommand { command, background: false, .. }), Some(cwd))
+                    if imperium_policy::read_only::is_single_read(&command, cwd)
+            );
+        if reads {
+            ToolClass::abort(false)
+        } else {
+            self.class(tool)
+        }
+    }
+
     /// Whether the user's configuration marks `tool` read-only (an `abort` class of its own).
     fn marks_read_only(&self, tool: &str) -> bool {
         self.configured
@@ -185,6 +217,8 @@ enum GateState {
 /// One call's start-or-withdraw decision, made once under one lock.
 pub struct CallGate {
     state: Mutex<GateState>,
+    /// The call's frame has fewer tools than the session.
+    tools_narrowed: bool,
 }
 
 impl fmt::Debug for CallGate {
@@ -202,11 +236,25 @@ impl Default for CallGate {
     fn default() -> Self {
         CallGate {
             state: Mutex::new(GateState::Waiting(Vec::new())),
+            tools_narrowed: false,
         }
     }
 }
 
 impl CallGate {
+    /// The gate of a call from a frame; `tools_narrowed`: it has fewer tools than the session.
+    fn in_frame(tools_narrowed: bool) -> CallGate {
+        CallGate {
+            tools_narrowed,
+            ..CallGate::default()
+        }
+    }
+
+    /// Whether the call's frame has fewer tools than the session.
+    pub(crate) fn tools_narrowed(&self) -> bool {
+        self.tools_narrowed
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -550,6 +598,17 @@ pub fn call_scope(scope: &Scope) -> CallScope {
     }
 }
 
+/// Whether a frame holds a call to less than a session in `session` mode does: fewer tools
+/// (`tools_narrowed`), a deny or ask rule, folders, or another mode. A mode looser than the
+/// session's counts too, so the doubt falls on the side of refusing.
+pub(crate) fn holds_less(scope: &Scope, tools_narrowed: bool, session: PermissionMode) -> bool {
+    tools_narrowed
+        || !scope.rules.deny.is_empty()
+        || !scope.rules.ask.is_empty()
+        || scope.paths != Paths::Any
+        || call_scope(scope).mode != session
+}
+
 /// The frame's own check, before every other: the tool must be in the frame's tool set.
 ///
 /// # Errors
@@ -599,6 +658,25 @@ fn unconfined(
     }
     None
 }
+
+/// Whether the call installs an extension from a frame nobody attends: an install asks the user
+/// every time, whatever the rules, the mode and earlier answers, so there it is refused before
+/// the agent sees it. A wrapped call is read as the one it stands for.
+fn installs_unattended(scope: &Scope, tool: &str, arguments: &str) -> bool {
+    let call = imperium_api::ToolCall {
+        id: String::new(),
+        kind: "function".to_owned(),
+        function: imperium_api::FunctionCall {
+            name: tool.to_owned(),
+            arguments: arguments.to_owned(),
+        },
+    };
+    !scope.attended && crate::agent::effective_call(&call).function.name == "install_extension"
+}
+
+/// Why an unattended install did not run.
+const INSTALL_UNATTENDED: &str =
+    "`install_extension` asks the user every time, and nobody attends this frame; it did not run";
 
 /// Whether a `load_skill` call's arguments name a skill and no file of it. Arguments that cannot
 /// be read, or hold anything else, are not taken to.
@@ -723,6 +801,8 @@ pub(super) enum Begun {
     Changes,
     /// A call for the dispatcher.
     Dispatch(DispatchCall),
+    /// A read the host answers from what it knows (`tools.tool_search`).
+    Answered(::ratio::host::ToolOutcome),
     /// A model's calls on a conversation (`tools.dispatch`, `tools.dispatch_all`).
     Model(ModelCalls),
 }
@@ -740,6 +820,8 @@ pub(super) struct ModelCalls {
 
 /// One model call of a dispatch, after the host's own checks.
 enum Step {
+    /// A Ratio tool's call, which the interpreter ran: its result, kept as it is.
+    Answered(ToolResult),
     /// Refused here, before the agent saw it: its result.
     Refused(ToolResult),
     /// `turn.changes`, which the host answers itself for the frame's folders.
@@ -800,7 +882,19 @@ impl super::RatioHost {
                 .map(Begun::Model);
         }
         let tool = &*call.tool;
-        check_tools(&scope, tool)?;
+        if super::typed::answers_itself(builtin) {
+            return self.find_tools(frame, call).map(Begun::Answered);
+        }
+        let named = matches!(builtin, "tools.call_tool" | "tools.mcp_call");
+        if let Err(outside) = check_tools(&scope, tool) {
+            // A typed built-in of a tool the session itself lacks: there is no such tool here.
+            let absent = !named && !self.scope.tools.allows(tool);
+            return Err(if absent {
+                super::typed::not_offered(tool)
+            } else {
+                outside
+            });
+        }
         check_secrecy(builtin, tool, &call.args, call.secret)?;
         if PSEUDO_TOOLS.contains(&tool) {
             return Err(HostError::NotFound {
@@ -811,15 +905,17 @@ impl super::RatioHost {
         if changes && scope.paths == Paths::Any {
             return Ok(Begun::Changes);
         }
-        let arguments = match builtin {
-            "tools.call_tool" | "tools.mcp_call" => self.arguments_json(call.arg("arguments"))?,
-            _ => {
-                return Err(HostError::unsupported(format!(
-                    "`{builtin}`: a typed tool built-in's result is not built yet; call the tool \
-                     through `tools.call_tool(\"{tool}\", arguments)`"
-                )));
-            }
+        let arguments = if named {
+            self.arguments_json(call.arg("arguments"))?
+        } else {
+            self.typed_arguments(call)?.to_string()
         };
+        if installs_unattended(&scope, tool, &arguments) {
+            return Err(HostError::Denied {
+                by: DeniedBy::Unattended,
+                message: INSTALL_UNATTENDED.to_owned(),
+            });
+        }
         if self.reads_private_memory(tool, &arguments) {
             return Err(HostError::secrecy(private_refusal(tool)));
         }
@@ -845,7 +941,7 @@ impl super::RatioHost {
                 node: frame.node,
                 width,
             },
-            gate: Arc::new(CallGate::default()),
+            gate: Arc::new(CallGate::in_frame(tools_narrowed)),
             desk: Arc::clone(&self.desk),
             tools_narrowed,
             turn_appended: *super::lock(&self.turn_appended),
@@ -856,7 +952,7 @@ impl super::RatioHost {
 
     /// A call of `name` the host makes itself for a built-in, from `frame`: decided and run by the
     /// agent like the program's own (`host` unset), or decided by it and run by the host.
-    fn own_call(
+    pub(super) fn own_call(
         &self,
         frame: &::ratio::frame::FrameCtx,
         name: &str,
@@ -1053,7 +1149,8 @@ impl super::RatioHost {
     /// `Denied { attenuation }`, and a call with labelled arguments as `Denied { secrecy }`;
     /// only in a frame whose tool set is the session's own does a tool outside it go to the
     /// agent, which refuses it as the native loop refuses a model's call to it (a tool the
-    /// profile removed, an unknown name), so the twins are decided alike.
+    /// profile removed, an unknown name), so the twins are decided alike. A call the interpreter
+    /// routed to a Ratio tool comes with its result, and only that joins the conversation.
     fn begin_model_calls(
         &self,
         frame: &::ratio::frame::FrameCtx,
@@ -1073,6 +1170,7 @@ impl super::RatioHost {
                 message: format!("`{builtin}`: no tool call was given"),
             });
         }
+        let mut answered = tool_decls::answers(&calls, call.answered()?)?;
         let pending = self.convs.pending_calls(conv)?;
         let mut seen = std::collections::BTreeSet::new();
         for c in &calls {
@@ -1090,8 +1188,10 @@ impl super::RatioHost {
                 });
             }
         }
-        if self.dispatcher.is_none() {
-            return Err(super::no_tools(&calls[0].name));
+        if self.dispatcher.is_none()
+            && let Some(c) = calls.iter().find(|c| !answered.contains_key(&c.id))
+        {
+            return Err(super::no_tools(&c.name));
         }
         let offered: Vec<String> = self
             .offered_specs(frame, None)
@@ -1101,6 +1201,9 @@ impl super::RatioHost {
         let steps = calls
             .into_iter()
             .map(|c| {
+                if let Some(result) = answered.remove(&c.id) {
+                    return Step::Answered(result);
+                }
                 let name = c.name.to_string();
                 // Only a frame with the session's own tool set hands an outside tool to the
                 // agent: a narrower frame never lets one through, whatever the agent would do.
@@ -1155,6 +1258,13 @@ impl super::RatioHost {
                         )),
                     ));
                 }
+                if installs_unattended(scope, &name, &c.arguments.value) {
+                    return Step::Refused(ToolResult::denied(
+                        &c,
+                        DeniedBy::Unattended,
+                        plain(format!("error: {INSTALL_UNATTENDED}.")),
+                    ));
+                }
                 let tools_narrowed = scope.tools != self.scope.tools;
                 if let Some(why) = unconfined(
                     scope,
@@ -1179,7 +1289,7 @@ impl super::RatioHost {
                         node: frame.node,
                         width: scope.width,
                     },
-                    gate: Arc::new(CallGate::default()),
+                    gate: Arc::new(CallGate::in_frame(tools_narrowed)),
                     desk: Arc::clone(&self.desk),
                     tools_narrowed,
                     turn_appended: *super::lock(&self.turn_appended),
@@ -1241,6 +1351,7 @@ impl super::RatioHost {
                         }
                         result
                     }
+                    Step::Answered(result) => result,
                     Step::Changes(call, scope) => match host.changes_within(&scope).await {
                         Ok(outcome) => ToolResult::ok(
                             &call,
@@ -1261,7 +1372,7 @@ impl super::RatioHost {
                         let Some(dispatcher) = host.dispatcher.clone() else {
                             return Err(super::no_tools(&dispatch.name));
                         };
-                        let class = host.classes.class(&dispatch.name);
+                        let class = host.class_of(&dispatch);
                         let gate = Arc::clone(&dispatch.gate);
                         let done = run_gated(
                             dispatcher.dispatch(dispatch),
@@ -1341,16 +1452,27 @@ impl super::RatioHost {
         if call.name == crate::turn_changes::TOOL {
             return self.changes_within(&call.scope);
         }
+        let (id, name) = (call.id.clone(), call.name.clone());
+        let run = self.run_dispatch(call, cx, in_defer);
+        Box::pin(async move { outcome_of(run.await?, &id, &name) })
+    }
+
+    /// [`Self::dispatch_call`], with how the call ended as the agent told it.
+    pub(super) fn run_dispatch(
+        self: &Arc<Self>,
+        call: DispatchCall,
+        cx: ::ratio::host::EffectCtx,
+        in_defer: bool,
+    ) -> ::ratio::host::HostFuture<Result<Dispatched, HostError>> {
         let Some(dispatcher) = self.dispatcher.clone() else {
             return super::ready(Err(super::no_tools(&call.name)));
         };
-        let class = self.classes.class(&call.name);
+        let class = self.class_of(&call);
         let gate = Arc::clone(&call.gate);
-        let (id, name) = (call.id.clone(), call.name.clone());
         let run = dispatcher.dispatch(call);
         let stopped = Arc::clone(&self.stopped);
         self.spawn(async move {
-            let done = run_gated(
+            run_gated(
                 run,
                 gate,
                 class,
@@ -1359,9 +1481,16 @@ impl super::RatioHost {
                 stopped,
                 in_defer,
             )
-            .await?;
-            outcome_of(done, &id, &name)
+            .await
         })
+    }
+
+    /// The class a call is cancelled by. Where a hook may rewrite a call, its command line is not
+    /// known here, and a command is `drain`.
+    fn class_of(&self, call: &DispatchCall) -> ToolClass {
+        let cwd = self.info.folders.first().filter(|_| !self.hooked);
+        self.classes
+            .class_of_call(&call.name, &call.arguments, cwd.map(std::path::Path::new))
     }
 }
 
@@ -1377,7 +1506,7 @@ fn not_run(done: Dispatched, name: &str) -> HostError {
 }
 
 /// The built-in's result, or its error, for how a dispatched call ended.
-fn outcome_of(
+pub(super) fn outcome_of(
     done: Dispatched,
     id: &str,
     name: &str,
@@ -1442,6 +1571,49 @@ mod tests {
         for name in table.names() {
             assert!(table.class(&name).is_bounded(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_command_is_an_abort_only_when_it_is_one_plain_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = ClassTable::default();
+        let class = |command: &str, background: bool| {
+            let arguments = serde_json::json!({ "command": command, "background": background });
+            table.class_of_call("run_command", &arguments.to_string(), Some(dir.path()))
+        };
+        assert_eq!(class("git status", false), ToolClass::abort(false));
+        assert_eq!(class("git status", true), ToolClass::UNLISTED);
+        for line in [
+            "git status && git log",
+            "git status | sort",
+            "git status > out.txt",
+            "git status 2>&1",
+            "git status; cargo test",
+            "cargo test",
+        ] {
+            assert_eq!(class(line, false), ToolClass::UNLISTED, "{line}");
+        }
+        let arguments = r#"{"command": "git status"}"#;
+        assert_eq!(
+            table.class_of_call("run_command", arguments, None),
+            ToolClass::UNLISTED
+        );
+        assert_eq!(
+            table.class_of_call("write_file", arguments, Some(dir.path())),
+            ToolClass::UNLISTED
+        );
+    }
+
+    #[test]
+    fn an_unattended_frame_installs_nothing_under_any_name() {
+        let mut scope = Scope::session();
+        let wrapped = r#"{"name": "install_extension", "arguments": {}}"#;
+        scope.attended = true;
+        assert!(!installs_unattended(&scope, "install_extension", "{}"));
+        scope.attended = false;
+        assert!(installs_unattended(&scope, "install_extension", "{}"));
+        assert!(installs_unattended(&scope, "call_tool", wrapped));
+        assert!(!installs_unattended(&scope, "read_file", "{}"));
     }
 
     #[test]
@@ -1560,6 +1732,25 @@ mod tests {
         assert!(kept.truncated);
         // Without a working folder a relative path cannot be placed.
         assert!(within_folders(report(), None, &scope).changes.is_empty());
+    }
+
+    #[test]
+    fn a_frame_holds_less_than_the_session_when_anything_narrows_it() {
+        let full = PermissionMode::Full;
+        let mut session = Scope::session();
+        session.mode = Mode::Full;
+        assert!(!holds_less(&session, false, full));
+        assert!(holds_less(&session, true, full), "fewer tools");
+        assert!(holds_less(&session, false, PermissionMode::Plan), "a mode");
+        let mut folders = in_folder("/work");
+        folders.mode = Mode::Full;
+        assert!(holds_less(&folders, false, full), "folders");
+        let mut deny = session.clone();
+        deny.rules.deny.insert(Arc::from("write_file"));
+        assert!(holds_less(&deny, false, full), "a deny rule");
+        let mut ask = session;
+        ask.rules.ask.insert(Arc::from("write_file"));
+        assert!(holds_less(&ask, false, full), "an ask rule");
     }
 
     #[test]

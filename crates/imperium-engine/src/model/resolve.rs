@@ -43,6 +43,13 @@ impl ResolvedModel {
 pub enum ModelError {
     #[error("no model given and models.default is not set")]
     NoDefault,
+    /// `models.default` names a local model the server in use cannot run: the setting is kept and
+    /// skipped, as if unset, until it can.
+    #[error(
+        "the default model {0} cannot run: it {1}. Your setting is kept; name another model for \
+         this session"
+    )]
+    UnsupportedDefault(String, String),
     #[error("model {0:?} must be written as <endpoint>:<model>")]
     BadSpec(String),
     #[error(

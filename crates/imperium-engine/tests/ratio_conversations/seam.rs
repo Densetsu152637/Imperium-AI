@@ -6,6 +6,7 @@ fn model_request(schema: Option<&str>) -> ModelRequest {
         text: text.to_owned(),
         trusted,
         labels: Labels::NONE,
+        image: None,
     };
     ModelRequest {
         builtin: Arc::from("model.generate_as"),
@@ -27,6 +28,7 @@ fn model_request(schema: Option<&str>) -> ModelRequest {
         secret: false,
         thinking_cap: None,
         require_schema: false,
+        loop_watch: None,
     }
 }
 

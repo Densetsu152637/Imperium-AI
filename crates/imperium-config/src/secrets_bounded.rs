@@ -189,6 +189,10 @@ impl SecretStore for BoundedSecrets {
     fn read_only(&self) -> bool {
         self.inner.read_only()
     }
+
+    fn stored_names(&self) -> Result<Option<Vec<SecretName>>, SecretError> {
+        self.run(|store| store.stored_names())
+    }
 }
 
 #[cfg(test)]

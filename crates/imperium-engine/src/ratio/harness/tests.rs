@@ -193,6 +193,7 @@ fn model_call() -> ::ratio::frame::ModelCall {
             structured: Structured::None,
             logprobs: false,
             thinking_cap: false,
+            reasoning_stream: false,
         },
         min_reply: 1,
     }

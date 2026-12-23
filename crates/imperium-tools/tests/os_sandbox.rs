@@ -595,3 +595,56 @@ async fn a_command_reads_its_own_sessions_attachments_and_no_others() {
     assert!(!text.contains(TOKEN), "{text}");
     assert!(!own.join("new.txt").exists(), "{text}");
 }
+
+/// A session's commands read its saved results and cannot list any scope store, their own
+/// session's included, nor the folder of the daemon's keys.
+#[tokio::test]
+async fn a_command_cannot_list_a_scope_store_or_the_keys() {
+    let _serial = SERIAL.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let home_dir = std::fs::canonicalize(home.path()).unwrap();
+    let workspace = home_dir.join("work");
+    let sessions = home_dir.join("data/sessions");
+    let keys = home_dir.join("data/keys");
+    let (results, store) = (sessions.join("a.results"), sessions.join("a.scopes"));
+    for folder in [&workspace, &results, &store.join("root"), &keys] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(workspace.join("inside.txt"), "visible").unwrap();
+    std::fs::write(results.join("1-grep.txt"), "OWN-RESULT").unwrap();
+    std::fs::write(store.join("root/STORED-SCOPE.json"), TOKEN).unwrap();
+    std::fs::write(keys.join("SIGNING.key"), TOKEN).unwrap();
+    if !sandbox_works(&workspace).await {
+        return;
+    }
+    hide_from_os_sandbox([sessions.clone(), keys.clone()]);
+    reopen_read_grants_under([sessions.clone()]);
+    let grants = [GrantedPath {
+        path: results.clone(),
+        writable: false,
+    }];
+    let reading = format!(
+        "cat '{}' '{}' '{}' 2>&1; echo",
+        results.join("1-grep.txt").display(),
+        store.join("root/STORED-SCOPE.json").display(),
+        keys.join("SIGNING.key").display(),
+    );
+    // Its words name neither file, so either name in what it prints was listed.
+    let listing = format!(
+        "ls -R '{}' '{}' '{}' 2>&1; echo",
+        home_dir.join("data").display(),
+        store.display(),
+        keys.display(),
+    );
+    let read = run(&[&workspace], &grants, &reading).await;
+    let listed = run(&[&workspace], &grants, &listing).await;
+    forget_daemon_paths([sessions, keys]);
+    let (_, read) = read.unwrap();
+    assert!(read.contains("OWN-RESULT"), "{read}");
+    assert!(!read.contains(TOKEN), "{read}");
+    let (_, listed) = listed.unwrap();
+    assert!(
+        !listed.contains("STORED-SCOPE") && !listed.contains("SIGNING"),
+        "{listed}"
+    );
+}

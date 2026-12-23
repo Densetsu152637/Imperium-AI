@@ -17,7 +17,7 @@ Steps
 | 7 | Run one | Choose /code-review, add "main", Enter | The command runs as a built-in review turn; conversation shows it; no raw "/code-review" sent as plain text |
 | 8 | Mention a file | Type "@src" | Picker lists matching files, "Keep typing to narrow the list" when truncated; Enter/Tab picks; chip appears; mentioned directory is named, not uploaded |
 | 9 | Comment on a reply | Select text in an assistant reply | "Comment on selection" popover with textarea placeholder "Comment on this..."; saved comment shows above the composer and leaves with the next message |
-| 10 | Jump to latest | Scroll up during output | "Jump to latest" button (title "Jump to latest and follow new output") appears; click returns and re-follows |
+| 10 | Jump to latest | Scroll up during output | "Jump to latest" button (title "Jump to latest and follow new output") appears, also after a short drag of the scroll bar; a wheel turn that cannot move the transcript changes nothing; click returns and re-follows |
 
 Success criteria
 
@@ -51,3 +51,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: the Send and Queue tooltips name the key chosen in Settings -> Chat (S-03); step 3 and the Offline branch changed.
+- 2026-12-23 BUG-730: step 10: a short scroll bar drag leaves the end; a wheel turn that cannot move the transcript, and content growing above the view, do not change following (#730).

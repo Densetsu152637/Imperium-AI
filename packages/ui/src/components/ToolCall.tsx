@@ -17,6 +17,12 @@ export function ToolCall({ entry }: { entry: ToolEntry }) {
       </span>
       {entry.tool && <span className="tool-name">{entry.tool}</span>}
       <span className="tool-summary">{entry.summary}</span>
+      {/* The cross above already says "failed" to a screen reader; the chip is for the eye. */}
+      {entry.ok === false && (
+        <span className="tool-failure" aria-hidden="true">
+          Failed
+        </span>
+      )}
       {entry.durationMs !== null && <span className="tool-duration">{formatToolDuration(entry.durationMs)}</span>}
     </>
   );

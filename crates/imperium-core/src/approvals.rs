@@ -15,6 +15,7 @@ use imperium_protocol::methods::{
 use tokio::sync::oneshot;
 
 use crate::DaemonState;
+use crate::pets::PetWait;
 
 /// The answer to a request whose text may be edited.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,9 +34,9 @@ enum Reply {
 #[derive(Debug)]
 struct Pending {
     info: ApprovalInfo,
-    /// The session whose call the request stands for, when it is one (a bridged tool call).
-    session_id: Option<String>,
     reply: Reply,
+    /// Keeps the pet waiting; dropped with the request, however it ends.
+    _pet: Option<PetWait>,
 }
 
 /// Why an answer was not taken.
@@ -124,6 +125,12 @@ fn save_id(path: &Path, id: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whose call a request stands for: an agent of a session.
+struct Asker {
+    session_id: String,
+    agent_id: String,
+}
+
 #[derive(Debug)]
 pub struct Approvals {
     ids: Ids,
@@ -144,23 +151,32 @@ impl Approvals {
         daemon: &DaemonState,
         kind: &str,
         summary: String,
-        (text, session_id): (Option<String>, Option<String>),
+        (text, asker): (Option<String>, Option<Asker>),
         reply: Reply,
     ) -> u64 {
         let id = self.ids.next();
+        let (session_id, agent_id) = asker
+            .map(|asker| (asker.session_id, asker.agent_id))
+            .unzip();
         let info = ApprovalInfo {
             id,
             kind: kind.to_string(),
             summary,
             requested_at: Local::now().to_rfc3339(),
             text,
+            session_id,
+            agent_id,
         };
+        // The pet is told the request's id, or the session it stands for, and nothing it says.
+        let pet = daemon
+            .pets()
+            .map(|pets| pets.wait_for_approval(id, info.session_id.as_deref()));
         self.lock().insert(
             id,
             Pending {
                 info: info.clone(),
-                session_id,
                 reply,
+                _pet: pet,
             },
         );
         daemon.announce(APPROVAL_REQUESTED, info);
@@ -194,13 +210,15 @@ impl Approvals {
     }
 
     /// Like [`Self::request`], for a request a session's call waits on: the card is tied to
-    /// the session by its id, so [`Self::deny_session`] finds it whatever the summary says.
+    /// the session by its id, so [`Self::deny_session`] finds it whatever the summary says, and
+    /// names the agent of it that asks (`ROOT_AGENT` for the main one).
     /// Also returns the card's id, for [`Self::withdraw`].
     pub fn request_for_session(
         &self,
         daemon: &DaemonState,
         kind: &str,
         session_id: &str,
+        agent_id: &str,
         summary: String,
     ) -> (u64, oneshot::Receiver<bool>) {
         let (answer, receiver) = oneshot::channel();
@@ -208,7 +226,13 @@ impl Approvals {
             daemon,
             kind,
             summary,
-            (None, Some(session_id.to_string())),
+            (
+                None,
+                Some(Asker {
+                    session_id: session_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                }),
+            ),
             Reply::Plain(answer),
         );
         (id, receiver)
@@ -305,7 +329,9 @@ impl Approvals {
         let ids: Vec<u64> = self
             .lock()
             .iter()
-            .filter(|(_, p)| p.info.kind == kind && p.session_id.as_deref() == Some(session_id))
+            .filter(|(_, p)| {
+                p.info.kind == kind && p.info.session_id.as_deref() == Some(session_id)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -319,7 +345,9 @@ impl Approvals {
         let ids: Vec<u64> = self
             .lock()
             .iter()
-            .filter(|(_, p)| p.info.kind == kind && p.session_id.as_deref() == Some(session_id))
+            .filter(|(_, p)| {
+                p.info.kind == kind && p.info.session_id.as_deref() == Some(session_id)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -342,6 +370,8 @@ impl Approvals {
 
 #[cfg(test)]
 mod tests {
+    use imperium_protocol::session::ROOT_AGENT;
+
     use super::*;
 
     fn daemon() -> (tempfile::TempDir, std::sync::Arc<DaemonState>) {
@@ -357,11 +387,13 @@ mod tests {
     fn a_session_card_is_matched_by_its_id_not_by_its_summary() {
         let (home, state) = daemon();
         let approvals = Approvals::load(home.path());
-        let (_, mut a) = approvals.request_for_session(&state, "tool", "A", "run_command".into());
+        let (_, mut a) =
+            approvals.request_for_session(&state, "tool", "A", ROOT_AGENT, "run_command".into());
         let (_, mut b) = approvals.request_for_session(
             &state,
             "tool",
             "B",
+            ROOT_AGENT,
             "run_command in session B: echo in session A: x".into(),
         );
         approvals.deny_session("A", "tool");
@@ -371,11 +403,39 @@ mod tests {
     }
 
     #[test]
+    fn a_request_names_its_session_and_agent_to_every_client_and_one_without_names_none() {
+        let (home, state) = daemon();
+        let approvals = Approvals::load(home.path());
+        let mut notices = state.announcements();
+        let _tool =
+            approvals.request_for_session(&state, "tool", "A", "task-1", "run_command".into());
+        let _push = approvals.request(&state, "push", "push it".into());
+        let tool = notices.try_recv().unwrap().params;
+        assert_eq!(tool["session_id"], "A");
+        assert_eq!(tool["agent_id"], "task-1");
+        let push = notices.try_recv().unwrap().params;
+        assert_eq!(push.get("session_id"), None, "a request of no session");
+        assert_eq!(push.get("agent_id"), None, "a request of no session");
+        let listed: Vec<_> = approvals
+            .list()
+            .into_iter()
+            .map(|a| (a.session_id, a.agent_id))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (Some("A".to_string()), Some("task-1".to_string())),
+                (None, None)
+            ]
+        );
+    }
+
+    #[test]
     fn a_withdrawn_request_is_gone_and_every_client_is_told_why() {
         let (home, state) = daemon();
         let approvals = Approvals::load(home.path());
         let (id, mut answer) =
-            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+            approvals.request_for_session(&state, "tool", "A", ROOT_AGENT, "run_command".into());
         let mut notices = state.announcements();
         assert!(approvals.withdraw(&state, id, "waited too long"));
         assert!(approvals.list().is_empty());
@@ -444,11 +504,11 @@ mod tests {
         let approvals = Approvals::load(home.path());
         // Queue two requests for session A and one for session B.
         let (id_a1, mut a1) =
-            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+            approvals.request_for_session(&state, "tool", "A", ROOT_AGENT, "run_command".into());
         let (id_a2, mut a2) =
-            approvals.request_for_session(&state, "tool", "A", "run_command".into());
+            approvals.request_for_session(&state, "tool", "A", ROOT_AGENT, "run_command".into());
         let (id_b, mut b) =
-            approvals.request_for_session(&state, "tool", "B", "run_command".into());
+            approvals.request_for_session(&state, "tool", "B", ROOT_AGENT, "run_command".into());
         let mut notices = state.announcements();
         // Withdraw session A.
         approvals.withdraw_session(&state, "A", "tool");

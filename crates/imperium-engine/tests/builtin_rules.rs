@@ -55,9 +55,10 @@ const READS: [&str; 14] = [
 
 /// The agent's own tools that change something outside the conversation, or run a program: with an
 /// ask rule they are tools that would ask, which plan mode refuses.
-const CHANGES: [&str; 13] = [
+const CHANGES: [&str; 14] = [
     "run_script",
     "spawn_agent",
+    "run_board",
     "steer_agent",
     "queue_agent",
     "resume_agent",
@@ -70,6 +71,11 @@ const CHANGES: [&str; 13] = [
     "memory_edit",
     "memory_forget",
 ];
+
+/// The tools only a subagent of one kind of run has, which this session's root agent is never
+/// offered: a board run's two, and the report a task owes (which no rule decides: it changes
+/// nothing outside the conversation).
+const OF_A_RUN: [&str; 3] = ["board_read", "board_post", "submit_report"];
 
 /// The loader tools, offered with `harness.tool_loading` on.
 const LOADERS: [&str; 2] = ["tool_search", "call_tool"];
@@ -384,6 +390,7 @@ fn harness(program: Program, watch: &Arc<Watch>) -> Arc<Harness> {
             structured: ratio::host::Structured::None,
             logprobs: false,
             thinking_cap: false,
+            reasoning_stream: false,
         },
         watch: Some(Arc::clone(watch) as Arc<dyn HarnessWatch>),
         keys: Keys::derive(&[7; 32]),
@@ -528,6 +535,7 @@ async fn run_with(case: Case, program: Option<Program>) -> Seen {
                 clarify: HarnessMode::On,
                 task_scope: HarnessMode::On,
                 code_mode: HarnessMode::On,
+                peer_board: 1,
                 tool_loading: if case.loading {
                     HarnessMode::On
                 } else {
@@ -627,7 +635,12 @@ async fn every_tool_of_the_agents_own_is_listed_here() {
 
         // Also one behind a setting this session does not turn on: every spec the engine defines.
     }
-    let listed: BTreeSet<&str> = READS.into_iter().chain(CHANGES).chain(LOADERS).collect();
+    let listed: BTreeSet<&str> = READS
+        .into_iter()
+        .chain(CHANGES)
+        .chain(LOADERS)
+        .chain(OF_A_RUN)
+        .collect();
     let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agent")];
     let mut defined = 0;
     while let Some(folder) = folders.pop() {

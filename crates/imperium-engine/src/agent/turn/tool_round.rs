@@ -8,7 +8,8 @@ use super::*;
 
 impl Agent {
     /// Runs the answer's tool calls and takes their results into the conversation. Breaks
-    /// with the turn's outcome when the loop guard stops the turn.
+    /// with the turn's outcome when the loop guard stops the turn, or when the structured report
+    /// the task owes has failed for good.
     pub(super) async fn tool_round(
         &mut self,
         run: &mut TurnRun,
@@ -31,6 +32,7 @@ impl Agent {
         // Reads in a row run at the same time (`harness.parallel_reads`), up to the call
         // this index reaches; each call below still goes through `run_tool` in call order.
         let mut ahead_until = 0;
+        self.open_round_images();
         // A program whose call was dropped mid-way (a cancelled turn) left its state behind;
         // it is ended before anything of this round looks at it (`prefetch_reads` asks
         // whether a program is running).
@@ -47,6 +49,7 @@ impl Agent {
         }
         self.clear_prefetched();
         let before_files = self.messages.len();
+        self.take_round_images();
         self.load_instruction_files(&touched);
         self.scope_messages_from(before_files);
         // A plugin activated in this round offers its tools from the next call.
@@ -59,6 +62,9 @@ impl Agent {
         // The user's bare No ends the turn, whatever the loop guard would say of the round.
         if self.turn_declined() {
             return ControlFlow::Continue(());
+        }
+        if let Some(message) = self.report_failed() {
+            return ControlFlow::Break(self.fail_turn(message, run.total));
         }
         self.end_round(run, round_text)
     }
