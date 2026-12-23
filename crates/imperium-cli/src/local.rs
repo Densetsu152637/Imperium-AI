@@ -2,6 +2,7 @@
 //! Nothing is downloaded without the user's yes: `install` and `update` show the size and
 //! source and ask first (or take `--yes`), and refuse while local models are off.
 
+use imperium_local::caller::Verdict;
 use std::path::Path;
 
 use anyhow::Context;
@@ -543,12 +544,44 @@ pub fn list() -> anyhow::Result<()> {
 /// `install`, `update` and `use` to such a caller as well; `vllm setup|remove` run here, so this
 /// is their check.
 pub fn refuse_for_agents(what: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !imperium_local::caller::run_for_an_agent(),
-        "{what} is the user's own call, and this command runs for an agent of the daemon: run it \
-         from your own terminal, or use Local models in the app. Nothing was changed."
-    );
+    judge_caller(what, "Local models")
+}
+
+/// The rule of every command that is the user's own call; `in_app` names where the app does it.
+/// While a daemon runs, a caller that cannot be told apart is refused as an agent is. With none
+/// running there are no agents of ours, so it goes on and is named as unknown, never as the
+/// user: nobody is locked out of a machine whose daemon cannot run.
+pub(crate) fn judge_caller(what: &str, in_app: &str) -> anyhow::Result<()> {
+    let verdict = imperium_local::caller::verdict();
+    let daemon = verdict == Verdict::Unknown && imperium_local::caller::daemon_running();
+    if let Some(note) = caller_rule(what, in_app, verdict, daemon)? {
+        eprintln!("{note}");
+    }
     Ok(())
+}
+
+/// [`judge_caller`] on what was found: the refusal, or the note to print before going on.
+fn caller_rule(
+    what: &str,
+    in_app: &str,
+    verdict: Verdict,
+    daemon_running: bool,
+) -> anyhow::Result<Option<String>> {
+    match verdict {
+        Verdict::User => Ok(None),
+        Verdict::Agent => anyhow::bail!(
+            "{what} is the user's own call, and this command runs for an agent of the daemon: run \
+             it from your own terminal, or use {in_app} in the app. Nothing was changed."
+        ),
+        Verdict::Unknown if daemon_running => anyhow::bail!(
+            "{what} is the user's own call, and this command cannot tell whether it runs for an \
+             agent of the running daemon: run it from a normal terminal window, or use {in_app} \
+             in the app. Nothing was changed."
+        ),
+        Verdict::Unknown => Ok(Some(format!(
+            "note: who runs this command is unknown; no daemon is running, so {what} goes on."
+        ))),
+    }
 }
 
 /// Refuses `what` (a download or an install) while local models are off, the same refusal the
@@ -1034,5 +1067,38 @@ mod tests {
         }
         settings.models.local.enabled = true;
         assert!(refuse_while_local_off(&settings, "installing the llama.cpp runtime").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod caller_rule_tests {
+    use super::{Verdict, caller_rule};
+
+    fn refusal(verdict: Verdict, daemon: bool) -> String {
+        caller_rule("installing", "Local models", verdict, daemon)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn with_a_daemon_running_only_the_user_goes_on() {
+        assert_eq!(
+            caller_rule("installing", "Local models", Verdict::User, true).unwrap(),
+            None
+        );
+        assert!(refusal(Verdict::Agent, true).contains("runs for an agent"));
+        let unknown = refusal(Verdict::Unknown, true);
+        assert!(unknown.contains("cannot tell"), "{unknown}");
+        assert!(unknown.contains("normal terminal window"), "{unknown}");
+        assert!(unknown.contains("Local models in the app"), "{unknown}");
+    }
+
+    #[test]
+    fn without_a_daemon_an_unknown_caller_goes_on_as_unknown_and_an_agent_does_not() {
+        let note = caller_rule("installing", "Local models", Verdict::Unknown, false)
+            .unwrap()
+            .expect("a note");
+        assert!(note.contains("unknown"), "{note}");
+        assert!(refusal(Verdict::Agent, false).contains("runs for an agent"));
     }
 }

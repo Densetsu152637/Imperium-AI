@@ -115,12 +115,7 @@ pub(crate) fn run(command: SearchCommand) -> anyhow::Result<()> {
 
 /// The daemon refuses an agent's command too; this says it before anything is asked.
 fn refuse_for_agents(what: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !imperium_local::caller::run_for_an_agent(),
-        "{what} is the user's own call, and this command runs for an agent of the daemon: run it \
-         from your own terminal, or use Settings, Web and browser in the app. Nothing was changed."
-    );
-    Ok(())
+    crate::local::judge_caller(what, "Settings, Web and browser")
 }
 
 async fn status(client: &mut Client) -> anyhow::Result<LocalSearchStatusResult> {
