@@ -23,10 +23,11 @@
 // the first and the last are marked, because the gutter at the window's edge is theirs alone.
 
 import { ChevronDown, ChevronsDownUp, ChevronsUpDown, ExternalLink, GripVertical, MoveRight, X } from "lucide-react";
-import { useState, useRef, type MouseEvent, type ReactNode, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useState, useRef, type MouseEvent, type ReactNode, type PointerEvent as ReactPointerEvent } from "react";
 
 import { IconButton } from "../components/IconButton";
 import { Menu, type MenuItem } from "../components/Menu";
+import { onOpenRequest } from "../files/openAt.ts";
 import type { DropTarget } from "./arrangement";
 import { classifyColumns, dragShares } from "./fold";
 import { SheetBar } from "./Sheet";
@@ -81,6 +82,7 @@ function Split({
   className,
   collapsed,
   away,
+  led,
   kinds,
   sheet,
   children,
@@ -94,6 +96,11 @@ function Split({
   collapsed?: boolean[];
   /** Children the window has no room for: they draw nothing and give their share to the others, but keep it in the saved sizes. */
   away?: boolean[];
+  /**
+   * The child a link led to (stacks only). It keeps a usable height (styles/shell/columns.css) for as
+   * long as the user has not moved a divider of this stack; sizes the user has set are left as they are.
+   */
+  led?: number;
   /** What each child is (a column's kind, fold.ts), for its minimum width in styles/shell.css. */
   kinds?: (string | undefined)[];
   /** The child open as a sheet (an away one), what it is called and where it opens from; the others are out of reach meanwhile. */
@@ -111,6 +118,7 @@ function Split({
   const container = useRef<HTMLDivElement>(null);
   const gone = (index: number) => away?.[index] ?? false;
   const folded = (index: number) => (collapsed?.[index] ?? false) || gone(index);
+  const roomFor = led !== undefined && !getLayout().sizes[storageKey] ? led : -1;
   // The columns the window shows, for the gutter: the first and the last of them meet its edge.
   const shown = axis === "row" ? children.map((_, index) => index).filter((index) => !gone(index)) : [];
   const edge = (index: number): string | undefined =>
@@ -172,7 +180,7 @@ function Split({
         return (
           <div
             key={index}
-            className={`split-cell${gone(index) ? " away" : folded(index) ? " collapsed" : ""}${sheet?.index === index ? ` sheet-cell sheet-${sheet.side}${sheet.full ? " sheet-full" : ""}` : ""}`}
+            className={`split-cell${gone(index) ? " away" : folded(index) ? " collapsed" : index === roomFor ? " led" : ""}${sheet?.index === index ? ` sheet-cell sheet-${sheet.side}${sheet.full ? " sheet-full" : ""}` : ""}`}
             data-kind={kinds?.[index]}
             data-edge={edge(index)}
             data-sheet={sheet?.index === index ? "" : undefined}
@@ -397,6 +405,9 @@ export function Columns({
 }) {
   const [collapsed, setCollapsed] = useState<string[]>(() => getLayout().collapsed ?? []);
   const [drag, setDrag] = useState<Drag | null>(null);
+  // The panel a link last led to (*Open file*, *Show diff*: files/openAt.ts); its stack makes room for it.
+  const [led, setLed] = useState<string | null>(null);
+  useEffect(() => onOpenRequest(setLed), []);
   // A sheet draws a folded column's panels in a second Columns; what either changed is read back
   // from the layout when the other next shows those columns, and every write starts from the layout.
   const awayKey = away.join(",");
@@ -551,6 +562,7 @@ export function Columns({
                 className={`rail rail-${column.id} rail-${side}`}
                 collapsed={ids.map((id) => collapsed.includes(id) && !(sheet?.column === column.id && sheet.panel === id))}
                 away={sheet?.column === column.id && sheet.panel ? ids.map((id) => id !== sheet.panel) : undefined}
+                led={led !== null && ids.includes(led) ? ids.indexOf(led) : undefined}
               >
                 {column.panels.map((panel, panelIndex) => (
                   <Panel

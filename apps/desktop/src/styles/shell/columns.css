@@ -89,6 +89,12 @@
   flex: 0 0 auto;
 }
 
+/* The panel a link led to (Columns.tsx) keeps the height to show what the link points at; the
+   others in its stack share the rest. Not a saved size: it holds until the user moves a divider. */
+.split-column > .split-cell.led {
+  min-height: calc(192 * var(--px));
+}
+
 .panel.collapsed > .panel-body {
   display: none;
 }

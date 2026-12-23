@@ -1,7 +1,8 @@
 // Links between the panes (stage 8 of the terminal and file panes plan) on the fake daemon: a file
 // a reply names opens in the Files panel at its line; one outside the session's folders does not
 // open and says why, a link inside them that leads out included; a Review row opens its file at the
-// first changed line; and the Files panel's *Show diff* opens the Review panel at the file.
+// first changed line; and the Files panel's *Show diff* opens the Review panel at the file's first
+// changed line, in the stack of every default panel and at the smallest supported window.
 
 import type { Page } from "@playwright/test";
 
@@ -12,16 +13,14 @@ import { FakeFiles } from "./fake-files.ts";
 import { expect, LAYOUT, test } from "./fixtures.ts";
 import { openApp, panel } from "./journeys/journey.ts";
 
-const IDLE = ["agents", "models", "telemetry", "resources", "usage", "worktrees", "browser"];
+/** Files, Terminal and Review start closed, so a link has to open the panel it leads to; every other panel is open. */
+const CLOSED = { hidden: ["files", "terminal", "review"], introduced: ["files", "terminal"] };
 
 test.use({
   viewport: { width: 1440, height: 900 },
   colorScheme: "dark",
-  // Both panels start closed, so a link has to open the one it leads to.
-  // The panels no link leads to are closed: every unplaced one is stacked in one column, where Review
-  // then gets a few lines of height, and *Show diff* brings its row up with the changed lines still
-  // out of sight.
-  store: { layout: { ...LAYOUT, hidden: ["files", "terminal", "review", ...IDLE], introduced: ["files", "terminal"] } },
+  // Every panel this arrangement does not place is stacked in one column with the session.
+  store: { layout: { ...LAYOUT, ...CLOSED } },
 });
 
 const lines = (name: string): string => Array.from({ length: 60 }, (_, at) => `// ${name} line ${at + 1}\n`).join("");
@@ -112,7 +111,8 @@ test("a Review row opens the file at its first changed line", async ({ page, dae
   await expect(row.getByText("let last = tokens.len();")).toBeVisible();
 });
 
-test("Show diff opens the Review panel at the file", async ({ page, daemon }) => {
+/** From a link in the transcript to the Files panel, and from its *Show diff* to the changed line in the Review panel. */
+async function showDiff(page: Page, daemon: FakeDaemon): Promise<void> {
   seed(daemon);
   fakeReview(daemon, "s1");
   replies(daemon, "I wrote notes/scratch.md:1 and left src/lib.rs:12 alone.");
@@ -126,11 +126,37 @@ test("Show diff opens the Review panel at the file", async ({ page, daemon }) =>
   await expect(files.getByText("Changed in this session")).toBeVisible();
   await files.getByRole("button", { name: "Show diff" }).click();
   const row = panel(page, "Review").getByRole("listitem").filter({ hasText: "notes/scratch.md" });
-  await expect(row.getByText("+scratch notes")).toBeInViewport();
+  // The changed line itself, whole, and the name of its file above it.
+  await expect(row.getByText("+scratch notes")).toBeInViewport({ ratio: 1 });
+  await expect(row.getByRole("button", { name: /notes\/scratch\.md/ })).toBeInViewport();
   await expect.poll(() => row.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+}
+
+test("Show diff opens the Review panel at the file's first changed line", async ({ page, daemon }) => {
+  await showDiff(page, daemon);
+  const session = panel(page, "Session");
+  const files = panel(page, "Files");
 
   // A file the session left alone offers no diff.
   await session.getByRole("button", { name: "src/lib.rs:12", exact: true }).click();
   await expect(targetLine(page)).toHaveText("// lib line 12");
   await expect(files.getByRole("button", { name: "Show diff" })).toHaveCount(0);
+});
+
+test.describe("at the smallest supported window", () => {
+  test.use({ viewport: { width: 560, height: 800 } });
+
+  test("Show diff shows the changed line in the stack of every panel", async ({ page, daemon }) => {
+    await showDiff(page, daemon);
+  });
+
+  test.describe("in the default arrangement", () => {
+    // The side column has no room there: a link opens the panel it leads to as a sheet.
+    test.use({ store: { layout: { environment: LAYOUT.environment, session: LAYOUT.session, ...CLOSED } } });
+
+    test("Show diff shows the changed line in a sheet", async ({ page, daemon }) => {
+      await showDiff(page, daemon);
+      await expect(page.getByRole("dialog", { name: "Review" })).toBeVisible();
+    });
+  });
 });

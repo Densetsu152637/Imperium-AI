@@ -27,7 +27,8 @@ Steps
 Success criteria
 
 - Every file kind is shown or explained; keyboard-only flow tree -> viewer -> tree works; the open file and expanded folders survive a panel move or reload of the window (record what is restored).
-- A file the session changed says "Changed in this session" beside its name; *Show diff* opens the Review panel with that file's row unfolded and focused.
+- A file the session changed says "Changed in this session" beside its name; *Show diff* opens the Review panel at that file's first changed line: the row is unfolded and focused, its name stays in view above the line when the panel has the height, and nothing moves when both already show.
+- A link that leads to the Files or the Review panel (a path in the transcript or the terminal, *Open file*, *Show diff*) gives that panel a usable height in its stack, the other panels sharing the rest, until the user moves a divider of that stack; sizes the user set and folded panels stay as they are. In a window too narrow for the panel's column it opens as a sheet.
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
@@ -57,3 +58,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (the critic found the Files panel had none).
 - 2026-12-23 LAND-547: links between the Review and Files panels. Not walked.
+- 2026-12-23 SHOWDIFF/836: *Show diff* scrolls to the first changed line, the panel a link leads to gets a usable height, and at a narrow window it opens as a sheet. Coded check `apps/desktop/e2e/links.spec.ts` at 1440x900 and 560x800. Not walked.
