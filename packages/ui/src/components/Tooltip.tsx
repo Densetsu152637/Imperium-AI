@@ -9,8 +9,7 @@
 // closes it. It still stays while the pointer is over it (WCAG 1.4.13): the pointer's place is
 // compared with its box. That same check hides it when the pointer is found away from both with no
 // leave event (the element moved or was replaced under a resting pointer), unless keyboard focus
-// holds it. One tooltip shows at a time, and while the pointer is over the one that shows, the
-// element underneath it does not open its own in its place: that waits until the pointer has left the box. The element is the only child: the wrapper adds no box.
+// holds it. One tooltip shows at a time. The element is the only child: the wrapper adds no box.
 
 import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -33,7 +32,7 @@ const HOVER_DELAY_MS = 400;
 const LEAVE_DELAY_MS = 120;
 
 /** Hides the tooltip that shows now: opening one closes the other. */
-const shown: { hide: (() => void) | null; over: boolean } = { hide: null, over: false };
+const shown: { hide: (() => void) | null } = { hide: null };
 
 export function Tooltip({
   text,
@@ -71,8 +70,7 @@ export function Tooltip({
   }, []);
   const showAfter = (ms: number) => {
     clear();
-    // The pointer over another tooltip's box is on that tooltip, not yet on this element: ask again later.
-    timer.current = window.setTimeout(() => (shown.hide && shown.hide !== hide && shown.over ? showAfter(HOVER_DELAY_MS) : setOpen(true)), ms);
+    timer.current = window.setTimeout(() => setOpen(true), ms);
   };
   const hideAfter = (ms: number) => {
     clear();
@@ -101,9 +99,9 @@ export function Tooltip({
 
   useEffect(() => {
     if (!open) return;
+    // Wanted also under a resting pointer: the control seen through a tooltip opens its own after its delay, or the pointer on row 2 would keep row 1's details.
     if (shown.hide !== hide) shown.hide?.();
     shown.hide = hide;
-    shown.over = false;
     const onKey = (event: KeyboardEvent) => event.key === "Escape" && hide();
     document.addEventListener("keydown", onKey, true);
     // A scroll moves the tooltip with its element; it goes once the element has scrolled out of the window.
@@ -119,7 +117,6 @@ export function Tooltip({
       if (event.pointerType === "touch") return;
       const box = bubble.current?.getBoundingClientRect();
       const over = box !== undefined && event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
-      if (shown.hide === hide) shown.over = over;
       if (over || anchor.current?.contains(event.target as Node)) {
         window.clearTimeout(timer.current);
         timer.current = 0;
@@ -129,7 +126,7 @@ export function Tooltip({
     };
     document.addEventListener("pointermove", onMove, true);
     return () => {
-      if (shown.hide === hide) Object.assign(shown, { hide: null, over: false });
+      if (shown.hide === hide) shown.hide = null;
       document.removeEventListener("pointermove", onMove, true);
       document.removeEventListener("pointerdown", onOutside, true);
       document.removeEventListener("keydown", onKey, true);

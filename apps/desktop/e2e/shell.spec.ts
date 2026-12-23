@@ -600,48 +600,70 @@ test.describe("the rail's rows (UIX/3)", () => {
     await expect(lines.first()).toHaveText("Fix the parser");
   });
 
-  // #848: the tooltip of the row under a resting pointer covered the next row and took its click.
-  test("a session row's tooltip never takes the click on the control it covers, and stays while the pointer is over it", async ({ page }) => {
+  // #848: the tooltip of the row under a resting pointer covered the next control and took its click.
+  /** Shows the session row's tooltip by hover and waits until it has settled. */
+  async function rowTooltip(page: Page) {
     await openApp(page);
-    const rows = panel(page, "Projects").locator("button.session-row-main");
-    await rows.filter({ hasText: "Fix the parser" }).hover();
+    await panel(page, "Projects").locator("button.session-row-main").filter({ hasText: "Fix the parser" }).hover();
     const tip = page.getByRole("tooltip");
     await expect(tip.locator(".tooltip-line").first()).toHaveText("Fix the parser");
     await tip.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)));
+    return tip;
+  }
 
-    // A point of another control that the tooltip covers. There must be one, or this test proves nothing.
-    const covered = await panel(page, "Projects")
-      .getByRole("button")
-      .evaluateAll((buttons) => {
-        const tipBox = document.querySelector('[role="tooltip"]')!.getBoundingClientRect();
-        for (const button of buttons) {
-          const box = button.getBoundingClientRect();
-          const left = Math.max(box.left, tipBox.left);
-          const right = Math.min(box.right, tipBox.right);
-          const top = Math.max(box.top, tipBox.top);
-          const bottom = Math.min(box.bottom, tipBox.bottom);
-          if (button.matches(".session-row-main") || right - left < 4 || bottom - top < 4) continue;
-          button.addEventListener("click", () => button.setAttribute("data-covered-clicks", "1"));
-          button.setAttribute("data-covered", "");
-          return { x: (left + right) / 2, y: (top + bottom) / 2 };
+  /**
+   * A point of the tooltip's box (which takes no pointer events, so what lies under it is found) over
+   * another control with a tooltip of its own, over one without, or over nothing with a tooltip. The
+   * control is marked `data-covered` and records a click as `data-covered-clicks`. Null when there is none.
+   */
+  const coveredPoint = (page: Page, under: "tipped control" | "control" | "no tooltip") =>
+    page.getByRole("tooltip").evaluate((tip, kind) => {
+      const box = tip.getBoundingClientRect();
+      for (let y = box.top + 3; y < box.bottom - 2; y += 4) {
+        for (let x = box.left + 3; x < box.right - 2; x += 4) {
+          const element = document.elementFromPoint(x, y);
+          const control = element?.closest("button");
+          const tipped = element?.closest(".tooltip-anchor") != null;
+          if (kind === "no tooltip" ? tipped : !control || control.matches(".session-row-main") || (kind === "tipped control" && !tipped)) continue;
+          control?.addEventListener("click", () => control.setAttribute("data-covered-clicks", "1"));
+          control?.setAttribute("data-covered", "");
+          return { x, y };
         }
-        return null;
-      });
-    expect(covered, "the tooltip covers a neighbouring control").not.toBeNull();
+      }
+      return null;
+    }, under);
 
-    // The pointer over the tooltip keeps it (WCAG 1.4.13), past the grace period for leaving the row.
+  test("a session row's tooltip stays while the pointer rests on it", async ({ page }) => {
+    const tip = await rowTooltip(page);
+    const point = await coveredPoint(page, "no tooltip");
+    expect(point, "a point of the tooltip with nothing under it that has a tooltip").not.toBeNull();
     // One move, so no time passes between leaving the row and reaching the tooltip. The wait is longer
-    // than the hover delay of the control underneath plus the grace period: staying has no time limit,
-    // so a slow machine only makes it longer.
-    await page.mouse.move(covered!.x, covered!.y);
+    // than the hover delay plus the grace period: staying has no time limit (WCAG 1.4.13), so a slow
+    // machine only makes it longer.
+    await page.mouse.move(point!.x, point!.y);
     await page.waitForTimeout(700);
     await expect(tip.locator(".tooltip-line").first()).toHaveText("Fix the parser");
+  });
 
-    // The press goes to the control underneath and closes the tooltip.
+  test("a session row's tooltip never takes the press on the control it covers", async ({ page }) => {
+    const tip = await rowTooltip(page);
+    const point = await coveredPoint(page, "control");
+    expect(point, "the tooltip covers a neighbouring control").not.toBeNull();
+    await page.mouse.move(point!.x, point!.y);
     await page.mouse.down();
     await page.mouse.up();
     await expect(page.locator("[data-covered]")).toHaveAttribute("data-covered-clicks", "1");
+    await expect(tip).toHaveCount(0);
+  });
+
+  test("the control seen through a session row's tooltip shows its own tooltip in its place", async ({ page }) => {
+    const tip = await rowTooltip(page);
+    const point = await coveredPoint(page, "tipped control");
+    expect(point, "the tooltip covers a control that has a tooltip").not.toBeNull();
+    // The pointer rests on the covered control: after its hover delay its tooltip replaces the row's.
+    await page.mouse.move(point!.x, point!.y);
     await expect(tip.locator(".tooltip-line").filter({ hasText: "Fix the parser" })).toHaveCount(0);
+    await expect(tip).toHaveCount(1);
   });
 
   test("in a narrow rail a session's row gives the time's place to its title, and the tooltip says the time", async ({ page, daemon }) => {
