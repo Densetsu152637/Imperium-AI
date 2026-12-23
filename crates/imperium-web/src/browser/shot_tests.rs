@@ -222,10 +222,18 @@ async fn secrets_and_frames_are_black_in_the_pixels() {
         assert!(plain[0] > 200.0, "an ordinary field stays visible, {at}");
         assert!(text.contains("card numbers are blacked out"), "{at}");
         assert!(text.contains("1 embedded frame is blacked out"), "{at}");
+        // The marker around the page's text holds the site's port and a random nonce, either of
+        // which can spell one of these numbers.
+        let said: Vec<_> = text
+            .lines()
+            .filter(|line| {
+                !line.starts_with("<page-content") && !line.starts_with("</page-content")
+            })
+            .collect();
         for secret in [
             "hunter2", "4111", "5500", "4012", "5555", "5200", "5105", "6011", "3782",
         ] {
-            assert!(!text.contains(secret), "{at}");
+            assert!(!said.join("\n").contains(secret), "{secret}: {at}");
         }
     }
 }
