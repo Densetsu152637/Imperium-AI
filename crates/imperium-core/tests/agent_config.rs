@@ -793,7 +793,15 @@ async fn run_in_mode(
     answers: &[PermissionDecision],
 ) -> Turn {
     let (session, mut events) = state
-        .create_session(&project.display().to_string(), None)
+        .create_session_with(
+            &project.display().to_string(),
+            None,
+            // A profile that `harness.select` names runs in code mode; chat keeps the native loop.
+            imperium_core::SessionOptions {
+                mode: Some(imperium_protocol::methods::SessionMode::Code),
+                ..Default::default()
+            },
+        )
         .unwrap();
     session.set_permission_mode(mode);
     session.send("manage the config".into()).unwrap();

@@ -348,7 +348,7 @@ async fn the_file_tools_answer_with_records() {
     assert_eq!(parts[1], "1\ntwo 1-2 true 3", "{seen:?}");
     assert_eq!(parts[2], "2 3", "{seen:?}");
     assert_eq!(parts[3], "2 a.txt:2 1", "{seen:?}");
-    assert!(parts[4].contains("NotFound"), "{seen:?}");
+    assert!(parts[4].contains("\"not_found\""), "{seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -369,7 +369,7 @@ async fn a_failing_command_is_a_result_unless_it_is_checked() {
         seen.reply.starts_with("0 hello false | 3 | err: "),
         "{seen:?}"
     );
-    assert!(seen.reply.contains("ToolFailed"), "{seen:?}");
+    assert!(seen.reply.contains("\"tool_failed\""), "{seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -411,12 +411,23 @@ async fn a_typed_call_is_asked_and_refused_as_its_tool_is() {
     assert_eq!(seen.asked[0].0, "write_file");
     assert!(seen.reply.contains("user"), "{seen:?}");
     let denied = Setup {
-        rules: vec![rule("write_file", RuleAction::Deny)],
+        rules: vec![PermissionRule {
+            pattern: "new.txt".into(),
+            ..rule("write_file", RuleAction::Deny)
+        }],
         ..Setup::default()
     };
     let seen = run(denied, &body).await;
     assert!(seen.asked.is_empty(), "{seen:?}");
     assert!(seen.reply.contains("rule"), "{seen:?}");
+    // A rule that denies the tool whatever it is called on takes it out of the session.
+    let gone = Setup {
+        rules: vec![rule("write_file", RuleAction::Deny)],
+        ..Setup::default()
+    };
+    let seen = run(gone, &body).await;
+    assert!(seen.asked.is_empty() && seen.finished == 0, "{seen:?}");
+    assert!(seen.reply.contains("\"not_found\""), "{seen:?}");
 }
 
 fn rule(tool: &str, action: RuleAction) -> PermissionRule {
@@ -467,7 +478,7 @@ async fn web_browser_media_and_mcp_calls_answer_with_records() {
   let voice = tools.media_speak("Hello.")
   let called = tools.mcp_call("srv", "lookup", json.encode({ q: "x" }))
   let listed = tools.mcp_resources("srv").items
-  let prompt = tools.mcp_get_prompt("srv", "p", arguments: { length: "short" })
+  let got = tools.mcp_get_prompt("srv", "p", arguments: { length: "short" })
   let css = "#,
         &said(r##"tools.browser_click("#more")"##),
         "\n",
@@ -524,8 +535,8 @@ async fn what_cannot_be_answered_is_refused_before_anything_runs() {
     let seen = run(setup, &body).await;
     let parts: Vec<&str> = seen.reply.split(" | ").collect();
     assert_eq!(parts.len(), 2, "{seen:?}");
-    assert!(parts[0].contains("NotFound"), "{seen:?}");
-    assert!(parts[1].contains("Unsupported"), "{seen:?}");
+    assert!(parts[0].contains("\"not_found\""), "{seen:?}");
+    assert!(parts[1].contains("\"unsupported\""), "{seen:?}");
     assert!(seen.calls.is_empty(), "{seen:?}");
     assert_eq!(seen.finished, 0, "{seen:?}");
 }
@@ -734,6 +745,8 @@ async fn a_programs_approval_covers_no_install() {
             PermissionDecision::Allow,
             PermissionDecision::deny_with("no"),
         ],
+        // Not full mode, which answers a program's own question itself.
+        mode: PermissionMode::Default,
         ..Setup::default()
     };
     let seen = run(setup, &body).await;
@@ -794,11 +807,11 @@ async fn a_program_pins_messages_and_keeps_artefacts() {
     let parts: Vec<&str> = seen.reply.split(" | ").collect();
     assert_eq!(parts.len(), 3, "{seen:?}");
     assert!(
-        parts[0].starts_with("1 1 a constraint 0 err: ") && parts[0].contains("NotFound"),
+        parts[0].starts_with("1 1 a constraint 0 err: ") && parts[0].contains("\"not_found\""),
         "{seen:?}"
     );
     assert!(parts[1].starts_with("One 2 # One\nfirst part"), "{seen:?}");
-    assert!(parts[2].contains("Invalid"), "{seen:?}");
+    assert!(parts[2].contains("\"invalid\""), "{seen:?}");
 }
 
 // ---- eval.run_tests ----
@@ -815,7 +828,7 @@ fn tests_body() -> String {
     Ok { value } => {
       let last = match value.cases[1].status { pass => "pass", fail => "fail", skip => "skip" }
       "{value.passed} {value.failed} {value.ok} {value.exit_code} {value.cases[1].name} {last}"
-    }
+    },
     Err { error } => "err: {text.show(error)}",
   }
 "#,

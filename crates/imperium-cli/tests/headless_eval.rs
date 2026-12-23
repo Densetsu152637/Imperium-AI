@@ -3236,7 +3236,8 @@ pub harness turn(turn: Turn) -> Reply
         assert_eq!(reply, "ran 3 true", "{:#}", outcome.json);
     } else {
         assert!(reply.starts_with("refused: "), "{:#}", outcome.json);
-        assert!(reply.contains("unattended"), "{reply}");
+        assert!(reply.contains("the command was not run"), "{reply}");
+        assert!(reply.contains("only in a throwaway sandbox"), "{reply}");
     }
     assert!(!workspace.path().join("ran.txt").exists());
 }
